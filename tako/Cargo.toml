@@ -39,7 +39,7 @@ rmcp = { version = "3.7", default-features = false, features = ["server", "trans
 toml_edit = "0.25"
 jsonc-parser = { version = "0.34", features = ["serde", "cst"] }
 # Pingora 0.9 creates zero-capacity buffers, which Tokio 1.54 rejects on every connection.
-tokio = { version = "=1.53.1", features = ["full"] }
+tokio = { version = "=1.53.3", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
 ctrlc.workspace = true
@@ -129,7 +129,7 @@ daemonize = "0.5"
 
 
 [dev-dependencies]
-tokio = { version = "=1.53.1", features = ["test-util"] }
+tokio = { version = "=1.53.3", features = ["test-util"] }
 # Dev channel tests serve each test's replay database from its own host.
 tako-db = { path = "../tako-db", features = ["testing"] }
 # The tako.toml JSON Schema is generated and checked only by tests.
