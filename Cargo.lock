@@ -6505,7 +6505,7 @@ dependencies = [
  "tako-storage",
  "tempfile",
  "terse-litestream",
- "terse-ltx",
+ "terse-ltx 0.1.1",
  "tokio",
  "zeroize",
 ]
@@ -6950,13 +6950,22 @@ dependencies = [
  "crc",
  "rusqlite",
  "tempfile",
- "terse-ltx",
+ "terse-ltx 0.1.0",
 ]
 
 [[package]]
 name = "terse-ltx"
 version = "0.1.0"
 source = "git+https://github.com/TerseAI/terse-ltx?rev=fdc27e08f09a532b8f0b8d72971de4b2772ef86b#fdc27e08f09a532b8f0b8d72971de4b2772ef86b"
+dependencies = [
+ "crc",
+ "lz4_flex",
+]
+
+[[package]]
+name = "terse-ltx"
+version = "0.1.1"
+source = "git+https://github.com/TerseAI/terse-ltx?rev=60e015cd5db7b662662d4c73d6a314f96c6bfc43#60e015cd5db7b662662d4c73d6a314f96c6bfc43"
 dependencies = [
  "crc",
  "lz4_flex",
