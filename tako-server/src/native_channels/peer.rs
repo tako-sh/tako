@@ -3,18 +3,20 @@ use serde::{Deserialize, Serialize};
 use ssh_key::rand_core::{OsRng, RngCore};
 use std::{collections::BTreeMap, io, net::IpAddr};
 use tako_channels::ChannelPublication;
-use tako_network::{
-    AppEnv, DeviceId, LocalDeviceKeys, Member, MemberKind, NetworkId, NodeConfig, RegistrySnapshot,
-};
+use tako_network::{AppEnv, DeviceId, LocalDeviceKeys, Member, MemberKind, NetworkId};
+#[cfg(target_os = "linux")]
+use tako_network::{NodeConfig, RegistrySnapshot};
+#[cfg(target_os = "linux")]
+use tokio::net::TcpStream;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
     sync::oneshot,
 };
 
 pub(super) const NAMESPACE: &str = "tako-channel-peer-v1";
 pub(super) type Roster = BTreeMap<DeviceId, Member>;
 
+#[cfg(target_os = "linux")]
 pub(super) fn roster(
     config: &NodeConfig,
     snapshot: Option<&RegistrySnapshot>,
@@ -171,6 +173,7 @@ impl SessionEnd {
         }
     }
 }
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve(
     stream: TcpStream,

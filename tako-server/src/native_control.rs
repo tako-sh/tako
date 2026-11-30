@@ -1,17 +1,26 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, UNIX_EPOCH};
 
 use pingora_core::Result;
 use pingora_http::ResponseHeader;
 use pingora_proxy::Session;
+#[cfg(target_os = "linux")]
 use tako_network::{MemberKind, NodeConfig, ServerIdentity};
+#[cfg(target_os = "linux")]
 use tokio::sync::Semaphore;
 
-use crate::tls::{CertInfo, CertManager};
+#[cfg(target_os = "linux")]
+use crate::tls::CertInfo;
+use crate::tls::CertManager;
 
 pub struct NativeControl {
+    #[cfg(target_os = "linux")]
     data_dir: PathBuf,
     hostname: String,
+    #[cfg(target_os = "linux")]
     requests: Semaphore,
 }
 
@@ -25,9 +34,22 @@ impl NativeControl {
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
-        if !cfg!(target_os = "linux") {
-            return Err("Native server networking requires Linux".into());
+        #[cfg(target_os = "linux")]
+        {
+            Self::load_configured(data_dir, certificates).map(Some)
         }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = certificates;
+            Err("Native server networking requires Linux".into())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn load_configured(
+        data_dir: &Path,
+        certificates: &CertManager,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let config = NodeConfig::load(data_dir)?;
         let identity = ServerIdentity::renew(config.network_dir(data_dir))?;
         let id = identity.request().device_id_for(&config.network.id)?;
@@ -57,11 +79,11 @@ impl NativeControl {
             // This issuer is local to the network; ACME must not replace it.
             is_self_signed: true,
         });
-        Ok(Some(Self {
+        Ok(Self {
             data_dir: data_dir.into(),
             hostname,
             requests: Semaphore::new(32),
-        }))
+        })
     }
 
     pub fn matches_host(&self, host: &str) -> bool {
@@ -367,6 +389,7 @@ mod bridge {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_rpc_path(path: &str) -> bool {
     matches!(
         path,
@@ -397,6 +420,7 @@ async fn reply(session: &mut Session, status: u16, body: &[u8]) -> Result<bool> 
     Ok(true)
 }
 
+#[cfg(target_os = "linux")]
 async fn reply_with_readiness(session: &mut Session, body: &[u8], ready: bool) -> Result<bool> {
     let mut header = ResponseHeader::build(200, None)?;
     header.insert_header("content-type", "application/json")?;
@@ -416,13 +440,16 @@ async fn reply_with_readiness(session: &mut Session, body: &[u8], ready: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn control_hostname_is_exact_and_rpc_paths_are_reserved() {
         let control = NativeControl {
+            #[cfg(target_os = "linux")]
             data_dir: PathBuf::new(),
             hostname: "node-abc.123.tako.internal".into(),
+            #[cfg(target_os = "linux")]
             requests: Semaphore::new(1),
         };
         assert!(control.matches_host("NODE-ABC.123.TAKO.INTERNAL:443"));

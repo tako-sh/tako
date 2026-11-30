@@ -352,6 +352,7 @@ impl crate::ServerState {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn rollback_app(&self, app_name: &str, version: &str) -> Response {
         self.rollback_app_as(app_name, version, super::Caller::Full)
             .await

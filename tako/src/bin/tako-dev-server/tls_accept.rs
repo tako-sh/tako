@@ -5,7 +5,7 @@ use openssl::x509::X509;
 use pingora_core::listeners::TlsAccept;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use tako::dev::{LocalCA, LocalCAStore};
+use tako_cli::dev::{LocalCA, LocalCAStore};
 
 pub(super) fn load_or_create_ca() -> Result<LocalCA, Box<dyn std::error::Error>> {
     let store = LocalCAStore::new()?;

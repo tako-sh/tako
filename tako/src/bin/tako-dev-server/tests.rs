@@ -6,7 +6,7 @@ use super::redirect::redirect_location;
 use super::*;
 
 use openssl::x509::X509;
-use tako::dev::LocalCA;
+use tako_cli::dev::LocalCA;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::time::Duration;

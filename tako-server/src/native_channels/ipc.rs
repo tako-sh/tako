@@ -1,22 +1,27 @@
-use super::{IO_TIMEOUT, broker::Command, error, wire};
+#[cfg(any(target_os = "linux", test))]
+use super::broker::Command;
+use super::{IO_TIMEOUT, error, wire};
 use crate::channels::ChannelTarget;
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "linux", test))]
 use std::{
     fs::{self, File, OpenOptions},
-    io,
     os::{
         fd::AsRawFd,
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
-    path::{Path, PathBuf},
+    path::Path,
 };
+use std::{io, path::PathBuf};
 use tako_channels::{
     ChannelAuthResponse, ChannelLifecycle, ChannelMessage, ChannelPublishPayload, PresenceMember,
 };
 use tako_network::AppEnv;
+use tokio::{io::AsyncRead, net::UnixStream};
+#[cfg(any(target_os = "linux", test))]
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite},
-    net::{UnixListener, UnixStream},
+    io::{AsyncReadExt, AsyncWrite},
+    net::UnixListener,
     sync::oneshot,
 };
 
@@ -164,6 +169,7 @@ pub(super) enum Notice {
     Notification { notification: Notification },
     Keepalive,
 }
+#[cfg(any(target_os = "linux", test))]
 pub(super) enum Reply {
     Response(Response),
     Subscription(wire::Receiver),
@@ -372,6 +378,7 @@ where
     serve_with_signer(stream, commands, budget, replies, None).await
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) async fn serve_with_signer<S>(
     mut stream: S,
     commands: super::broker::Commands,
@@ -478,12 +485,14 @@ where
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) struct SocketGuard {
     path: PathBuf,
     device: u64,
     inode: u64,
     _lock: File,
 }
+#[cfg(any(target_os = "linux", test))]
 impl Drop for SocketGuard {
     fn drop(&mut self) {
         if let Ok(meta) = fs::symlink_metadata(&self.path)
@@ -495,6 +504,7 @@ impl Drop for SocketGuard {
         }
     }
 }
+#[cfg(any(target_os = "linux", test))]
 pub(super) async fn bind(directory: &Path) -> io::Result<(UnixListener, SocketGuard)> {
     let lock = OpenOptions::new()
         .read(true)
