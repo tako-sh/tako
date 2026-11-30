@@ -61,7 +61,7 @@ unicode-width = "0.2"
 
 # File watching
 notify = "8.2"
-notify-debouncer-mini = "0.7"
+notify-debouncer-mini = "0.8"
 
 # HTTP proxy/server
 openssl.workspace = true
