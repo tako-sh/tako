@@ -68,6 +68,7 @@ pub(crate) fn build_server_with_acme(build: ServerBuildConfig) -> Result<Server>
             "Native network management requires direct TLS; a server-wide mandatory PROXY protocol listener cannot serve native clients",
         ));
     }
+    #[cfg(target_os = "linux")]
     let private_endpoints = native_services
         .as_ref()
         .filter(|_| config.http_port != 80)

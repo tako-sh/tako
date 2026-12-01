@@ -34,6 +34,7 @@ mod native_management;
 mod native_management_listener;
 #[cfg(target_os = "linux")]
 mod native_management_ownership;
+#[cfg(any(target_os = "linux", test))]
 mod native_management_policy;
 mod native_proxy;
 mod native_services;

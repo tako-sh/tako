@@ -133,6 +133,13 @@ pub struct ServerState {
     /// A standby's shared lease on the standby lock, held for as long as
     /// this process may run app instances; release cleanup skips while any
     /// standby holds one.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            dead_code,
+            reason = "the standby lease is held until drop outside Linux"
+        )
+    )]
     pub(crate) standby_lock: parking_lot::Mutex<Option<crate::state_store::DrainLease>>,
     pub(crate) drain_observer_started: AtomicBool,
     pub(crate) proxy_requests: Arc<crate::request_drain::RequestDrain>,

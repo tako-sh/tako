@@ -76,6 +76,8 @@ time = "0.3"
 ssh-key = { version = "0.6", features = ["ed25519", "getrandom"] }
 ipnet = "2.12"
 socket2 = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 hickory-proto = "0.26.1"
 
 [dev-dependencies]
@@ -85,3 +87,6 @@ toml.workspace = true
 h2 = "0.4"
 filetime = "=0.2.30"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
+
+[target.'cfg(not(target_os = "linux"))'.dev-dependencies]
+hickory-proto = "0.26.1"

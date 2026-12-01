@@ -37,6 +37,7 @@ pub enum DnsView {
     },
 }
 
+#[cfg(target_os = "linux")]
 pub fn host_nameservers() -> io::Result<Vec<IpAddr>> {
     for path in ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"] {
         let Ok(text) = std::fs::read_to_string(path) else {
