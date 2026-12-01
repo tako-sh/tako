@@ -92,10 +92,6 @@ npx skills add tako-sh/tako
 
 Install a specific skill with `--skill tako`, `--skill tako-sdk-js`, `--skill tako-sdk-go`, or `--skill tako-sdk-rust`.
 
-## License
-
-MIT — see [LICENSE](LICENSE).
-
 ## Coding agents
 
 Run `tako agents` to configure your coding agents with Tako workflow skills and
@@ -105,3 +101,7 @@ skills are also installable with `npx skills add tako-sh/tako`.
 
 See the [coding agent guide](https://tako.sh/docs/agents/) for supported clients,
 manual MCP setup, and automation options.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
