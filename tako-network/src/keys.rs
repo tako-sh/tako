@@ -245,33 +245,27 @@ mod tests {
     use openssl::pkey::PKey;
 
     #[test]
-    fn openssl_key_files_keep_their_identity_and_private_bytes() {
+    fn openssl_wireguard_key_keeps_its_identity_in_the_pq_key_file() {
         let wg = PKey::generate_x25519().unwrap();
-        let encryption = PKey::generate_x25519().unwrap();
-        let keys = LocalDeviceKeys::generate().unwrap();
-        let payload = SecretFile {
-            version: 2,
-            ssh_private_key: keys.ssh_private_key().unwrap(),
-            wg_private_key: Zeroizing::new(STANDARD.encode(wg.raw_private_key().unwrap())),
-            encryption_private_key: Zeroizing::new(
-                STANDARD.encode(encryption.raw_private_key().unwrap()),
-            ),
-        };
+        let mut keys = LocalDeviceKeys::generate().unwrap();
+        keys.wg = StaticSecret::from(<[u8; 32]>::try_from(wg.raw_private_key().unwrap()).unwrap());
         let dir = crate::private_tempdir();
         let original = dir.path().join("openssl.json");
-        secure_file::save_new(&original, &serde_json::to_vec(&payload).unwrap()).unwrap();
+        keys.save_new(&original).unwrap();
+        let payload: SecretFile =
+            serde_json::from_slice(&secure_file::load(&original).unwrap()).unwrap();
         let loaded = LocalDeviceKeys::load(&original).unwrap();
         assert_eq!(
             loaded.wg_public_key().unwrap().as_bytes().as_slice(),
             wg.raw_public_key().unwrap()
         );
         assert_eq!(
-            loaded
-                .encryption_public_key()
-                .unwrap()
-                .as_bytes()
-                .as_slice(),
-            encryption.raw_public_key().unwrap()
+            loaded.encryption_public_key().unwrap(),
+            keys.encryption_public_key().unwrap()
+        );
+        assert_eq!(
+            loaded.signing_public_key().unwrap(),
+            keys.signing_public_key().unwrap()
         );
         assert_eq!(
             loaded.wireguard_private_key().unwrap(),
@@ -284,6 +278,7 @@ mod tests {
         assert_eq!(saved.wg_private_key, payload.wg_private_key);
         assert_eq!(saved.encryption_private_key, payload.encryption_private_key);
         assert_eq!(saved.ssh_private_key, payload.ssh_private_key);
+        assert_eq!(saved.signing_private_key, payload.signing_private_key);
     }
 }
 
