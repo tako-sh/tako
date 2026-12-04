@@ -11,6 +11,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 openssl.workspace = true
+aws-lc-rs = "1.18"
+hpke = { version = "0.15.2", default-features = false, features = ["alloc", "getrandom", "aes", "x25519", "mlkem", "hkdfsha2"] }
+rustls = { version = "0.23.46", features = ["prefer-post-quantum"] }
 ssh-key = { version = "0.6", features = ["ed25519", "getrandom"] }
 ed25519-dalek = "2.2"
 base64 = "0.23"

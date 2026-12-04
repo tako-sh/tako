@@ -331,7 +331,7 @@ impl SecretRecord {
         if self.value.is_none() {
             return Err(RuntimeError::Invalid("deletion key grants"));
         }
-        key.ciphertext.validate()?;
+        key.validate()?;
         // Different servers can wrap the same content key concurrently. Select
         // one envelope deterministically; either decrypts to that same key.
         let encoded = serde_json::to_vec(key)?;
@@ -369,7 +369,7 @@ impl SecretRecord {
                     return Err(RuntimeError::Invalid("missing issuer secret key"));
                 }
                 for key in self.keys.values() {
-                    key.ciphertext.validate()?;
+                    key.validate()?;
                 }
             }
             None => (),

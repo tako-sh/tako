@@ -511,6 +511,8 @@ pub fn ssh(
             "-o",
             "StrictHostKeyChecking=yes",
             "-o",
+            "KexAlgorithms=mlkem768x25519-sha256",
+            "-o",
             "GlobalKnownHostsFile=/dev/null",
             "-o",
             "UpdateHostKeys=no",

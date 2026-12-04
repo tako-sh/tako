@@ -173,8 +173,6 @@ async fn captured_signature_cannot_answer_fresh_connection_challenge() {
                     &peer::transcript(&hello, &remote, "acceptor").unwrap(),
                 )
                 .unwrap()
-                .to_pem(ssh_key::LineEnding::LF)
-                .unwrap()
             };
             wire::write(&mut attacker, &serde_json::json!({"signature":signature}))
                 .await
@@ -200,12 +198,8 @@ fn signatures_bind_both_identities_challenges_network_and_direction() {
         challenge: [2; 32],
     };
     let bytes = peer::transcript(&hello, &other, "dialer").unwrap();
-    let signature = a
-        .sign(peer::NAMESPACE, &bytes)
-        .unwrap()
-        .to_pem(ssh_key::LineEnding::LF)
-        .unwrap();
-    let key = a.ssh_public_key().unwrap();
+    let signature = a.sign(peer::NAMESPACE, &bytes).unwrap();
+    let key = ma.request;
     peer::verify(&key, &bytes, &signature).unwrap();
     let mut changed = hello.clone();
     changed.challenge[0] ^= 1;

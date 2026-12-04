@@ -9,7 +9,15 @@ Network names are currently immutable and need not be globally unique. If two en
 
 Management uses signed requests over pinned HTTPS. Deploy, status, logs, releases, and scaling do not require a workstation WireGuard interface, TUN device, or SSH agent. Server installation still needs administrator SSH access. Tako networking is the supported enrollment path; see [re-enrollment](/servers/#choose-the-vpn-provider) for older installations.
 
-This protocol-v0 update changes the enrollment format to bind a separate secret-encryption key. Older native identities and profiles require a coordinated upgrade and fresh enrollment; ordinary server upgrade does not migrate them in place. Preserve application data, old network state, and legacy environment keys before rebuilding an existing network. `secrets migrate` preserves app secret values and keys, but does not convert old network identities.
+This protocol-v0 update uses version 3 enrollment and device keys, binding independent WireGuard, SSH, X-Wing encryption, and ML-DSA-65 signing keys. Older native identities and profiles require a coordinated upgrade and fresh enrollment; ordinary server upgrade does not migrate them in place. Preserve application data, old network state, and legacy environment keys before rebuilding an existing network. `secrets migrate` preserves app secret values and keys, but does not convert old network identities.
+
+## Cryptography coverage
+
+Native management HTTPS requires TLS 1.3 with hybrid X25519/ML-KEM-768 key exchange, ML-DSA-65 certificates, and 256-bit traffic encryption. Enrollment, management requests, service leases, channel challenges, and native invocation proofs require both Ed25519 and ML-DSA-65 signatures. Network secret envelopes use hybrid X-Wing HPKE; their content remains encrypted with AES-256-GCM.
+
+Tako SSH connections require `mlkem768x25519-sha256`. Bootstrap servers must support this exchange before installation; interactive SSH also requires OpenSSH 9.9 or newer on the workstation. An older peer fails to connect instead of falling back to classical key exchange. SSH host/user authentication still uses conventional SSH keys.
+
+This is not system-wide post-quantum protection: WireGuard handshakes, Corrosion TLS, public/browser TLS, third-party connections, and release signatures have separate policies. In particular, private traffic protected only by the existing WireGuard transport is still vulnerable to future quantum decryption. Previously recorded traffic and old ciphertext do not gain protection from an upgrade.
 
 ## Create a network and enroll a server
 

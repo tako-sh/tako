@@ -159,8 +159,6 @@ fn revocation_bans_reused_keys_even_with_new_device_ids_and_fresh_approvals() {
             ENROLLMENT_NAMESPACE,
             &reused_wg.request.canonical_bytes().unwrap(),
         )
-        .unwrap()
-        .to_pem(ssh_key::LineEnding::LF)
         .unwrap();
     reused_wg.device_id = reused_wg
         .request
@@ -180,8 +178,6 @@ fn revocation_bans_reused_keys_even_with_new_device_ids_and_fresh_approvals() {
             ENROLLMENT_NAMESPACE,
             &reused_ssh.request.canonical_bytes().unwrap(),
         )
-        .unwrap()
-        .to_pem(ssh_key::LineEnding::LF)
         .unwrap();
     reused_ssh.device_id = reused_ssh
         .request
@@ -214,8 +210,6 @@ fn unverified_copied_key_claim_does_not_quarantine_existing_peer() {
             ENROLLMENT_NAMESPACE,
             &claim.request.canonical_bytes().unwrap(),
         )
-        .unwrap()
-        .to_pem(ssh_key::LineEnding::LF)
         .unwrap();
     claim.device_id = claim.request.device_id_for(&snapshot.network.id).unwrap();
     let attacker_id = claim.device_id.clone();

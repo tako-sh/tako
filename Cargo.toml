@@ -24,7 +24,7 @@ edition = "2024"
 
 [workspace.dependencies]
 async-trait = "0.1"
-openssl = { version = "0.10", features = ["vendored"] }
+openssl = { version = "0.10.81", features = ["vendored"] }
 pingora-core = "0.9"
 pingora-proxy = "0.9"
 pingora-http = "0.9"

@@ -103,12 +103,16 @@ impl DeviceId {
         kind: DeviceKind,
         ssh: &SshPublicKey,
         wg: &WgPublicKey,
+        signing: &SigningPublicKey,
+        encryption: &EncryptionPublicKey,
     ) -> Result<Self> {
-        let mut bytes = b"tako-device-v1\0".to_vec();
+        let mut bytes = b"tako-device-v2\0".to_vec();
         bytes.extend_from_slice(network.as_bytes());
         bytes.push(kind.tag());
         bytes.extend_from_slice(&ssh.parsed()?.to_bytes()?);
         bytes.extend_from_slice(wg.as_bytes());
+        bytes.extend_from_slice(signing.as_bytes());
+        bytes.extend_from_slice(encryption.as_bytes());
         Ok(Self(sha256(&bytes)))
     }
 }
@@ -189,32 +193,72 @@ impl fmt::Display for WgPublicKey {
     }
 }
 
-/// Dedicated X25519 key for secret envelopes. Never used by WireGuard.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct EncryptionPublicKey(WgPublicKey);
-
+/// Validated canonical public keys for independent PQ encryption and signing.
+macro_rules! pq_public_key {
+    ($name:ident, $size:expr) => {
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        pub struct $name(Vec<u8>);
+        impl $name {
+            pub fn as_bytes(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        impl FromStr for $name {
+            type Err = crate::Error;
+            fn from_str(value: &str) -> Result<Self> {
+                if value.len() != $size.div_ceil(3) * 4 {
+                    return Err(invalid(stringify!($name), "invalid key length"));
+                }
+                let bytes = STANDARD
+                    .decode(value)
+                    .map_err(|_| invalid(stringify!($name), "invalid base64"))?;
+                if STANDARD.encode(&bytes) != value {
+                    return Err(invalid(stringify!($name), "noncanonical base64"));
+                }
+                Self::from_bytes(&bytes)
+            }
+        }
+        impl TryFrom<String> for $name {
+            type Error = crate::Error;
+            fn try_from(value: String) -> Result<Self> {
+                value.parse()
+            }
+        }
+        impl From<$name> for String {
+            fn from(value: $name) -> Self {
+                value.to_string()
+            }
+        }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&STANDARD.encode(&self.0))
+            }
+        }
+    };
+}
+pq_public_key!(EncryptionPublicKey, 1216usize);
+pq_public_key!(SigningPublicKey, 1952usize);
 impl EncryptionPublicKey {
-    pub fn from_bytes(bytes: [u8; 32]) -> Result<Self> {
-        Ok(Self(WgPublicKey::from_bytes(bytes)?))
-    }
-
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        self.0.as_bytes()
-    }
-}
-
-impl FromStr for EncryptionPublicKey {
-    type Err = crate::Error;
-
-    fn from_str(value: &str) -> Result<Self> {
-        Ok(Self(value.parse()?))
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        use hpke::{Deserializable, Kem, kem::XWing};
+        <XWing as Kem>::PublicKey::from_bytes(bytes)
+            .map_err(|_| invalid("encryption public key", "invalid X-Wing key"))?;
+        Ok(Self(bytes.to_vec()))
     }
 }
-
-impl fmt::Display for EncryptionPublicKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+impl SigningPublicKey {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        use aws_lc_rs::signature::{ML_DSA_65, ParsedPublicKey};
+        if bytes.len() != 1952 {
+            return Err(invalid(
+                "signing public key",
+                "invalid ML-DSA-65 key length",
+            ));
+        }
+        ParsedPublicKey::new(&ML_DSA_65, bytes)
+            .map_err(|_| invalid("signing public key", "invalid ML-DSA-65 key"))?;
+        Ok(Self(bytes.to_vec()))
     }
 }
 

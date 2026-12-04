@@ -14,7 +14,7 @@ use openssl::{
     ec::{EcGroup, EcKey},
     hash::MessageDigest,
     nid::Nid,
-    pkey::{PKey, Private},
+    pkey::{KeyType, PKey, Private},
     stack::Stack,
     x509::{
         X509, X509Builder, X509NameBuilder, X509PurposeId, X509StoreContext,
@@ -379,6 +379,8 @@ impl ServerIdentity {
             || request.expires_at.is_some()
             || request.wg_public_key != self.keys.wg_public_key()?
             || request.ssh_public_key != self.keys.ssh_public_key()?
+            || request.signing_public_key != self.keys.signing_public_key()?
+            || request.encryption_public_key != self.keys.encryption_public_key()?
         {
             return Err(invalid(
                 "server identity",
@@ -448,6 +450,27 @@ fn new_key() -> Result<PKey<Private>> {
     Ok(PKey::from_ec_key(EcKey::generate(&group)?)?)
 }
 
+fn https_key() -> Result<PKey<Private>> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    openssl::rand::rand_bytes(seed.as_mut())?;
+    Ok(PKey::private_key_from_seed(
+        None,
+        KeyType::ML_DSA_65,
+        None,
+        seed.as_ref(),
+    )?)
+}
+
+fn signature_digest(gossip: bool) -> MessageDigest {
+    // Corrosion's separate TLS implementation still uses ECDSA. Native HTTPS
+    // uses pure ML-DSA; passing SHA-256 here would select the wrong algorithm.
+    if gossip {
+        MessageDigest::sha256()
+    } else {
+        MessageDigest::null()
+    }
+}
+
 fn certificate(key: &PKey<Private>, common_name: &str, days: u32) -> Result<X509Builder> {
     let mut builder = X509::builder()?;
     builder.set_version(2)?;
@@ -474,8 +497,8 @@ fn generate_tls(
     names: &CertificateNames,
     gossip: bool,
 ) -> Result<String> {
-    let ca_key = new_key()?;
-    let leaf_key = new_key()?;
+    let ca_key = if gossip { new_key()? } else { https_key()? };
+    let leaf_key = if gossip { new_key()? } else { https_key()? };
     let mut ca = certificate(
         &ca_key,
         if gossip {
@@ -495,7 +518,7 @@ fn generate_tls(
     )?;
     let ski = SubjectKeyIdentifier::new().build(&ca.x509v3_context(None, None))?;
     ca.append_extension(ski)?;
-    ca.sign(&ca_key, MessageDigest::sha256())?;
+    ca.sign(&ca_key, signature_digest(gossip))?;
     let ca = ca.build();
     let now = current_time()?;
     let leaf = issue_leaf(
@@ -562,7 +585,7 @@ fn issue_leaf(
     leaf.append_extension(aki)?;
     let ski = SubjectKeyIdentifier::new().build(&leaf.x509v3_context(Some(ca), None))?;
     leaf.append_extension(ski)?;
-    leaf.sign(ca_key, MessageDigest::sha256())?;
+    leaf.sign(ca_key, signature_digest(gossip))?;
     Ok(leaf.build())
 }
 
@@ -623,6 +646,12 @@ fn validate_tls(
     }
     let ca_key = PKey::private_key_from_pem(&dir.read_path(&paths.ca_private_key)?)?;
     let leaf_key = PKey::private_key_from_pem(&dir.read_path(&paths.private_key)?)?;
+    if !gossip && (!ca_key.is_a(KeyType::ML_DSA_65) || !leaf_key.is_a(KeyType::ML_DSA_65)) {
+        return Err(invalid(
+            "server TLS",
+            "native HTTPS requires ML-DSA-65 keys",
+        ));
+    }
     if !ca.public_key()?.public_eq(&ca_key)
         || ca_key.public_eq(&leaf_key)
         || !ca.verify(&ca_key)?

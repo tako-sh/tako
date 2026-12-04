@@ -1,11 +1,11 @@
-//! X25519 / HKDF-SHA256 / AES-256-GCM envelopes for network secret keys.
-//! This is separate from SSH and WireGuard, with a fixed domain and caller AAD.
+//! HPKE X-Wing / HKDF-SHA256 / AES-256-GCM key envelopes.
+//! Independently generated recipient keys; content encryption remains AES-256-GCM.
 use base64::{Engine, engine::general_purpose::STANDARD};
+use hpke::{
+    Deserializable, Kem, OpModeR, OpModeS, Serializable, aead::AesGcm256, kdf::HkdfSha256,
+    kem::XWing,
+};
 use openssl::{
-    derive::Deriver,
-    md::Md,
-    pkey::{Id, PKey, Private},
-    pkey_ctx::PkeyCtx,
     rand::rand_bytes,
     symm::{Cipher, decrypt_aead, encrypt_aead},
 };
@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use crate::{EncryptionPublicKey, LocalDeviceKeys, Result, error::invalid};
 
 pub const MAX_SECRET_BYTES: usize = 32 * 1024;
-const DOMAIN: &[u8] = b"tako-network-secret-envelope-v1\0";
+const DOMAIN: &[u8] = b"tako-network-secret-envelope-v2\0";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,8 +28,9 @@ pub struct Ciphertext {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SealedValue {
-    pub ephemeral: EncryptionPublicKey,
-    pub ciphertext: Ciphertext,
+    pub version: u32,
+    pub encapsulated_key: String,
+    pub ciphertext: String,
 }
 
 fn decode(value: &str, max: usize) -> Result<Vec<u8>> {
@@ -100,65 +101,60 @@ impl Ciphertext {
     }
 }
 
-fn derive_key(
-    private: &PKey<Private>,
-    peer: &EncryptionPublicKey,
-    ephemeral: &EncryptionPublicKey,
-    recipient: &EncryptionPublicKey,
-    context: &[u8],
-) -> Result<Zeroizing<[u8; 32]>> {
-    if context.len() > 4096 {
-        return Err(invalid("secret envelope", "context too large"));
-    }
-    let public = PKey::public_key_from_raw_bytes(peer.as_bytes(), Id::X25519)?;
-    let mut derive = Deriver::new(private)?;
-    derive.set_peer(&public)?;
-    let shared = Zeroizing::new(derive.derive_to_vec()?);
-    if shared.iter().all(|byte| *byte == 0) {
-        return Err(invalid("secret envelope", "invalid shared key"));
-    }
-    let mut info = DOMAIN.to_vec();
-    info.extend_from_slice(ephemeral.as_bytes());
-    info.extend_from_slice(recipient.as_bytes());
-    info.extend_from_slice(&(context.len() as u64).to_be_bytes());
-    info.extend_from_slice(context);
-    let mut kdf = PkeyCtx::new_id(Id::HKDF)?;
-    kdf.derive_init()?;
-    kdf.set_hkdf_md(Md::sha256())?;
-    kdf.set_hkdf_salt(DOMAIN)?;
-    kdf.set_hkdf_key(&shared)?;
-    kdf.add_hkdf_info(&info)?;
-    let mut key = Zeroizing::new([0; 32]);
-    kdf.derive(Some(key.as_mut()))?;
-    Ok(key)
-}
-
 impl SealedValue {
+    pub fn validate(&self) -> Result<()> {
+        if self.version != 2 || decode(&self.encapsulated_key, 1120)?.len() != 1120 {
+            return Err(invalid(
+                "secret envelope",
+                "unsupported suite or invalid encapsulation",
+            ));
+        }
+        let ciphertext = decode(&self.ciphertext, MAX_SECRET_BYTES + 16)?;
+        if ciphertext.len() < 16 {
+            return Err(invalid("secret envelope", "missing authentication tag"));
+        }
+        Ok(())
+    }
+
     pub fn seal(recipient: &EncryptionPublicKey, plaintext: &[u8], context: &[u8]) -> Result<Self> {
-        let ephemeral = PKey::generate_x25519()?;
-        let public = EncryptionPublicKey::from_bytes(
-            ephemeral
-                .raw_public_key()?
-                .try_into()
-                .map_err(|_| invalid("secret envelope", "invalid ephemeral key"))?,
-        )?;
-        let key = derive_key(&ephemeral, recipient, &public, recipient, context)?;
+        if plaintext.len() > MAX_SECRET_BYTES || context.len() > 4096 {
+            return Err(invalid("secret envelope", "too large"));
+        }
+        let public = <XWing as Kem>::PublicKey::from_bytes(recipient.as_bytes())
+            .map_err(|_| invalid("secret envelope", "invalid recipient"))?;
+        let (encapsulated, ciphertext) = hpke::single_shot_seal::<AesGcm256, HkdfSha256, XWing>(
+            &OpModeS::Base,
+            &public,
+            DOMAIN,
+            plaintext,
+            context,
+        )
+        .map_err(|_| invalid("secret envelope", "encryption failed"))?;
         Ok(Self {
-            ephemeral: public,
-            ciphertext: Ciphertext::encrypt(&key, plaintext, context)?,
+            version: 2,
+            encapsulated_key: STANDARD.encode(encapsulated.to_bytes()),
+            ciphertext: STANDARD.encode(ciphertext),
         })
     }
 
     pub fn open(&self, keys: &LocalDeviceKeys, context: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        let recipient = keys.encryption_public_key()?;
-        let key = derive_key(
+        self.validate()?;
+        if context.len() > 4096 {
+            return Err(invalid("secret envelope", "context too large"));
+        }
+        let encapsulated =
+            <XWing as Kem>::EncappedKey::from_bytes(&decode(&self.encapsulated_key, 1120)?)
+                .map_err(|_| invalid("secret envelope", "invalid encapsulation"))?;
+        hpke::single_shot_open::<AesGcm256, HkdfSha256, XWing>(
+            &OpModeR::Base,
             &keys.encryption,
-            &self.ephemeral,
-            &self.ephemeral,
-            &recipient,
+            &encapsulated,
+            DOMAIN,
+            &decode(&self.ciphertext, MAX_SECRET_BYTES + 16)?,
             context,
-        )?;
-        self.ciphertext.decrypt(&key, context)
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| invalid("secret envelope", "authentication failed"))
     }
 }
 
@@ -187,10 +183,10 @@ mod tests {
         for component in 0..4 {
             let mut corrupt = sealed.clone();
             match component {
-                0 => corrupt.ephemeral = other.encryption_public_key().unwrap(),
-                1 => corrupt.ciphertext.nonce = STANDARD.encode([1; 12]),
-                2 => corrupt.ciphertext.tag = STANDARD.encode([1; 16]),
-                _ => corrupt.ciphertext.value = STANDARD.encode(b"corrupt value"),
+                0 => corrupt.encapsulated_key = STANDARD.encode([1; 1120]),
+                1 => corrupt.version = 1,
+                2 => corrupt.ciphertext = STANDARD.encode([1; 16]),
+                _ => corrupt.ciphertext = STANDARD.encode(b"corrupt value"),
             }
             assert!(corrupt.open(&keys, context).is_err());
         }
@@ -212,7 +208,7 @@ mod tests {
         assert_eq!(&*first.open(&loaded, b"context").unwrap(), b"value");
         assert!(SealedValue::seal(&public, &vec![0; MAX_SECRET_BYTES + 1], b"context").is_err());
         let mut corrupt = first;
-        corrupt.ciphertext.nonce.push('\n');
+        corrupt.encapsulated_key.push('\n');
         assert!(corrupt.open(&loaded, b"context").is_err());
     }
 }

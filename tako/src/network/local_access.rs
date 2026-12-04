@@ -63,7 +63,7 @@ fn render(
         let host_alias = format!("tako-{id}");
         hosts.push_str(&format!("{host_alias} {}\n", info.ssh_host_key));
         settings.push_str(&format!(
-            "Host {name} {name}.{}.tako.internal\n  HostName {address}\n  User {user}\n  Port {}\n  IdentityFile {}\n  IdentitiesOnly yes\n  IdentityAgent none\n  HostKeyAlias {host_alias}\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  UpdateHostKeys no\n  ProxyCommand none\n  ProxyJump none\n  ControlMaster no\n  ControlPath none\n  ForwardAgent no\n  ForwardX11 no\n",
+            "Host {name} {name}.{}.tako.internal\n  HostName {address}\n  User {user}\n  Port {}\n  IdentityFile {}\n  IdentitiesOnly yes\n  IdentityAgent none\n  HostKeyAlias {host_alias}\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  KexAlgorithms mlkem768x25519-sha256\n  UpdateHostKeys no\n  ProxyCommand none\n  ProxyJump none\n  ControlMaster no\n  ControlPath none\n  ForwardAgent no\n  ForwardX11 no\n",
             alias.id, info.ssh_port, quote_path(identity)?, quote_path(known_hosts)?,
         ));
     }

@@ -48,9 +48,7 @@ impl ServiceLease {
             signature: String::new(),
         };
         lease.validate()?;
-        lease.signature = keys
-            .sign(SERVICE_NAMESPACE, &lease.transcript()?)?
-            .to_pem(ssh_key::LineEnding::LF)?;
+        lease.signature = keys.sign(SERVICE_NAMESPACE, &lease.transcript()?)?;
         Ok(lease)
     }
 
@@ -66,7 +64,7 @@ impl ServiceLease {
     fn validate(&self) -> Result<()> {
         if self.apps.len() > MAX_SERVICES
             || self.apps.windows(2).any(|pair| pair[0] >= pair[1])
-            || self.signature.len() > 2048
+            || self.signature.len() > crate::signature::MAX_SIGNATURE_BYTES
             || self.expires_at <= self.issued_at
             || self.expires_at - self.issued_at > MAX_LEASE_SECONDS
         {
@@ -122,17 +120,9 @@ impl ServiceLease {
                 "wrong network, publisher, or time",
             ));
         }
-        let signature = ssh_key::SshSig::from_pem(&self.signature)?;
-        if signature.hash_alg() != ssh_key::HashAlg::Sha256
-            || signature.to_pem(ssh_key::LineEnding::LF)? != self.signature
-        {
-            return Err(invalid("service lease", "noncanonical signature"));
-        }
-        member.request.ssh_public_key.parsed()?.verify(
-            SERVICE_NAMESPACE,
-            &self.transcript()?,
-            &signature,
-        )?;
+        member
+            .request
+            .verify_signature(SERVICE_NAMESPACE, &self.transcript()?, &self.signature)?;
         Ok(network.address(&member.request.wg_public_key))
     }
 }

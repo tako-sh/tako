@@ -98,7 +98,7 @@ pub struct ServiceSnapshot {
 struct View {
     address: Ipv6Addr,
     peers: BTreeSet<IpAddr>,
-    servers: BTreeMap<DeviceId, (IpAddr, tako_network::SshPublicKey)>,
+    servers: BTreeMap<DeviceId, (IpAddr, tako_network::EnrollmentRequest)>,
     placements: BTreeMap<AppEnv, Vec<Placement>>,
     observed_at: u64,
     valid_until: u64,
@@ -201,7 +201,7 @@ impl ServiceDirectory {
                     member.device_id.clone(),
                     (
                         IpAddr::V6(self.network.address(&member.request.wg_public_key)),
-                        member.request.ssh_public_key.clone(),
+                        member.request.clone(),
                     ),
                 );
             }
@@ -308,7 +308,7 @@ impl ServiceDirectory {
         target: &AppEnv,
         peer: IpAddr,
         now: u64,
-    ) -> Option<tako_network::SshPublicKey> {
+    ) -> Option<tako_network::EnrollmentRequest> {
         if call.network != self.network
             || call.destination != self.local_server
             || &call.target != target

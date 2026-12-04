@@ -4,8 +4,14 @@ This document records the small set of contracts shared by the CLI, server, and 
 
 The protocol version is `0`. Breaking changes are allowed until protocol v1. Change every producer and consumer in the same update. Do not add compatibility shims.
 
-Native enrollment and local device keys use version 2. Requests bind distinct SSH,
-WireGuard, and X25519 secret-encryption keys. Membership and encrypted per-key
+Native enrollment and local device keys use version 3. Requests bind independent
+Ed25519 SSH, X25519 WireGuard, X-Wing encryption, and ML-DSA-65 signing keys.
+Application signatures require both Ed25519 and ML-DSA-65 over a versioned,
+namespace-bound transcript. Secret-key envelopes use version 2 HPKE X-Wing /
+HKDF-SHA256 / AES-256-GCM, with the existing scope context as authenticated data.
+Native management requires pinned ML-DSA-65 certificates and TLS 1.3 with
+X25519MLKEM768 and 256-bit traffic ciphers. Classical-only peers fail closed.
+WireGuard and Corrosion have separate policies; see [PQ migration status](POST_QUANTUM.md). Membership and encrypted per-key
 records replicate between servers through Corrosion; clients pull and publish
 through signed, pinned HTTPS. Invitations are single-use capabilities consumed by
 their issuing server. Old native identities require fresh enrollment. Scoped
