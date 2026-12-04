@@ -42,7 +42,8 @@ while not Path('/run/systemd/private').is_socket():
 run('systemctl', 'start', 'tako-network-helper.socket')
 try:
     for action in ('apply', 'apply', 'isolate'):
-        assert json.loads(run(helper, ident, action))['ok'], 'native helper rejected operation'
+        payload = (network / 'desired.json').read_text() if action == 'apply' else None
+        assert json.loads(run(helper, ident, action, input=payload))['ok'], 'native helper rejected operation'
         assert run('wg', 'show', dev, 'public-key') == public_key, 'WireGuard key was not applied'
         assert run('wg', 'show', dev, 'listen-port') == '51820', 'WireGuard port was not applied'
         interfaces = json.loads(run('ip', '-j', '-6', 'address', 'show', 'dev', dev))

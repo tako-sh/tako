@@ -10,6 +10,7 @@ mod acme;
 pub(crate) mod cloudflare;
 mod dns;
 mod manager;
+pub(crate) mod native;
 mod self_signed;
 mod sni;
 

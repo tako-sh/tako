@@ -29,13 +29,15 @@ if not Path("/dev/net/tun").exists():
     os.mknod("/dev/net/tun", stat.S_IFCHR | 0o600, os.makedev(10, 200))
 private = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
 peer = bytes.fromhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
-with tempfile.NamedTemporaryFile() as key:
+with tempfile.NamedTemporaryFile() as key, tempfile.NamedTemporaryFile() as psk:
     key.write(base64.b64encode(private))
     key.flush()
+    psk.write(base64.b64encode(bytes([91]) * 32))
+    psk.flush()
     if subprocess.run(["ip", "link", "add", "wg-test", "type", "wireguard"], capture_output=True).returncode:
         command("wireguard-go", "wg-test")
     try:
-        command("wg", "set", "wg-test", "private-key", key.name, "peer", base64.b64encode(peer).decode(), "allowed-ips", "fd42::2/128")
+        command("wg", "set", "wg-test", "private-key", key.name, "peer", base64.b64encode(peer).decode(), "preshared-key", psk.name, "allowed-ips", "fd42::2/128")
         command("ip", "addr", "add", "fd42::1/128", "dev", "wg-test")
         command("ip", "link", "set", "wg-test", "up")
         command("ip", "-6", "route", "add", "fd42::2/128", "dev", "wg-test")

@@ -115,6 +115,12 @@ jobs:
           name: signed-bin-tako-darwin-x86_64
           path: signed-dist
 
+      - name: Sign release checksums
+        env:
+          TAKO_SERVER_RELEASE_SIGNING_KEY_PEM: ${{ secrets.TAKO_SERVER_RELEASE_SIGNING_KEY_PEM }}
+          TAKO_RELEASE_MLDSA65_SIGNING_KEY_PEM: ${{ secrets.TAKO_RELEASE_MLDSA65_SIGNING_KEY_PEM }}
+        run: python3 -I scripts/sign-release.py signed-dist
+
       - name: Publish if release is still current
         env:
           GH_TOKEN: ${{ github.token }}

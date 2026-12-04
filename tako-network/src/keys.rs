@@ -143,6 +143,11 @@ impl LocalDeviceKeys {
 
     /// Atomically publishes a new 0600 key file without replacing any existing path.
     pub fn save_new(&self, path: &Path) -> Result<()> {
+        secure_file::save_new(path, &self.to_private_bytes()?)
+    }
+
+    /// Private IPC handoff to the local tunnel helper. Never publish or log.
+    pub fn to_private_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
         let payload = SecretFile {
             version: 3,
             ssh_private_key: self.ssh_private_key()?,
@@ -159,14 +164,21 @@ impl LocalDeviceKeys {
                 STANDARD.encode(Zeroizing::new(self.encryption.to_bytes()).as_slice()),
             ),
         };
-        let bytes = Zeroizing::new(serde_json::to_vec(&payload)?);
-        secure_file::save_new(path, &bytes)
+        Ok(Zeroizing::new(serde_json::to_vec(&payload)?))
     }
 
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = secure_file::load(path)?;
+        Self::from_private_bytes(&bytes)
+    }
+
+    /// Decode a bounded private handoff after the caller authenticates its IPC.
+    pub fn from_private_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > 32 * 1024 {
+            return Err(invalid("key file", "too large"));
+        }
         let payload: SecretFile =
-            serde_json::from_slice(&bytes).map_err(|_| invalid("key file", "invalid encoding"))?;
+            serde_json::from_slice(bytes).map_err(|_| invalid("key file", "invalid encoding"))?;
         if payload.version != 3 {
             return Err(invalid("key file", "unsupported version"));
         }

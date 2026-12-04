@@ -83,6 +83,7 @@ fn connect_with(
         configuration,
         network,
         names,
+        credentials: super::transport::Credentials::new(profile, &keys)?,
     })?;
     Ok(())
 }

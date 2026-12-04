@@ -374,6 +374,7 @@ pub(crate) fn create_tls_settings(
                 )
             })?;
 
+        crate::tls::native::configure(&mut tls_settings);
         tls_settings.enable_h2();
 
         tracing::info!(
@@ -392,6 +393,7 @@ pub(crate) fn create_tls_settings(
             )
         })?;
 
+        crate::tls::native::configure(&mut tls_settings);
         tls_settings.enable_h2();
 
         tracing::info!("TLS enabled with SNI-based certificate selection");
@@ -419,6 +421,7 @@ pub(crate) fn create_tls_settings(
                 )
             })?;
 
+        crate::tls::native::configure(&mut tls_settings);
         tls_settings.enable_h2();
 
         tracing::info!(

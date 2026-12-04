@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 
 use crate::network::{self, Result};
 mod dns;
+mod renewal;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +43,7 @@ pub(super) enum Operation {
         configuration: String,
         network: String,
         names: Vec<ServerName>,
+        credentials: network::transport::Credentials,
     },
     Sync {
         interface: String,
@@ -183,15 +185,25 @@ fn helper() -> Result<Option<String>> {
             configuration,
             network,
             names,
+            credentials,
         } => {
             let config = Configuration::parse(configuration)?;
+            renewal::validate(credentials, &config, network)?;
             dns::validate(network, interface, names, &config)?;
             dns::preflight()?;
             if active_interface(&name_path, interface)?.is_some() {
                 return Err("The network interface is already active".into());
             }
             reject_unmanaged_interface(interface)?;
-            start(interface, config, name_path, lock, network, names)
+            start(
+                interface,
+                config,
+                name_path,
+                lock,
+                network,
+                names,
+                credentials,
+            )
         }
         Operation::Sync {
             interface,
@@ -204,11 +216,8 @@ fn helper() -> Result<Option<String>> {
             let actual = active_interface(&name_path, interface)?
                 .ok_or("The network interface is no longer active")?;
             require_owner(&actual, &config.public_key())?;
-            // BoringTun cannot update an existing peer in place. Preserve live
-            // handshakes when the configuration already matches.
-            if !config.matches_peers(&uapi(&actual, "get=1\n\n")?) {
-                uapi(&actual, &config.uapi())?;
-            }
+            // The daemon owns peer keys and expiry. Changed configurations use
+            // Stop/Start; a DNS refresh must never reinstall unkeyed peers.
             dns::install(network, interface, &actual, names, &config)?;
             Ok(None)
         }
@@ -336,6 +345,7 @@ fn start(
     lock: File,
     network: &str,
     names: &[ServerName],
+    credentials: &network::transport::Credentials,
 ) -> Result<Option<String>> {
     let (mut parent, mut child) = UnixStream::pair()?;
     parent.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -362,6 +372,11 @@ fn start(
                     let actual = active_interface(&name_path, logical)?
                         .ok_or("The tunnel stopped during setup")?;
                     dns::install(network, logical, &actual, names, &config)?;
+                    let credentials = credentials.clone();
+                    let configuration = config.clone();
+                    std::thread::Builder::new()
+                        .name("tunnel-renewal".into())
+                        .spawn(move || renewal::run(actual, configuration, credentials))?;
                     Ok(device)
                 });
             match running {
@@ -370,7 +385,6 @@ fn start(
                     let notified = serde_json::to_writer(&mut child, &reply).is_ok();
                     drop(child);
                     drop(lock);
-                    drop(config);
                     if notified {
                         device.wait();
                     }
@@ -416,7 +430,14 @@ fn start_device(logical: &str, config: &Configuration, name_path: &Path) -> Resu
     network::write_bytes(name_path, logical.as_bytes(), true)?;
     let actual =
         active_interface(name_path, logical)?.ok_or("The tunnel did not create an interface")?;
-    uapi(&actual, &config.uapi())?;
+    // Start with no peers. Only a completed PQ exchange may add one.
+    uapi(
+        &actual,
+        &Zeroizing::new(format!(
+            "set=1\nprivate_key={}\nreplace_peers=true\n\n",
+            hex::encode(config.private_key.as_slice())
+        )),
+    )?;
     require_owner(&actual, &config.public_key())?;
     configure_routes(&actual, config)?;
     Ok(device)
@@ -537,12 +558,14 @@ fn read_bounded(reader: impl Read) -> Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
+#[derive(Clone)]
 struct Configuration {
     private_key: Zeroizing<[u8; 32]>,
     address: Ipv6Addr,
     peers: Vec<Peer>,
 }
 
+#[derive(Clone)]
 struct Peer {
     key: [u8; 32],
     address: Ipv6Addr,
@@ -589,47 +612,6 @@ impl Configuration {
     fn public_key(&self) -> String {
         let secret = boringtun::x25519::StaticSecret::from(*self.private_key);
         STANDARD.encode(boringtun::x25519::PublicKey::from(&secret).as_bytes())
-    }
-
-    fn uapi(&self) -> Zeroizing<String> {
-        let mut value = Zeroizing::new(format!(
-            "set=1\nprivate_key={}\nreplace_peers=true\n",
-            hex::encode(self.private_key.as_slice()),
-        ));
-        for peer in &self.peers {
-            value.push_str(&format!(
-                "public_key={}\nreplace_allowed_ips=true\nallowed_ip={}/128\nendpoint={}\npersistent_keepalive_interval=25\n",
-                hex::encode(peer.key), peer.address, peer.endpoint,
-            ));
-        }
-        value.push('\n');
-        value
-    }
-
-    fn matches_peers(&self, current: &str) -> bool {
-        let sections: Vec<_> = current.split("\npublic_key=").skip(1).collect();
-        sections.len() == self.peers.len()
-            && self.peers.iter().all(|peer| {
-                let key = hex::encode(peer.key);
-                sections.iter().any(|section| {
-                    let mut lines = section.lines();
-                    if lines.next() != Some(key.as_str()) {
-                        return false;
-                    }
-                    let settings: Vec<_> = lines.filter_map(|line| line.split_once('=')).collect();
-                    let values = |name| {
-                        settings
-                            .iter()
-                            .filter(move |(field, _)| *field == name)
-                            .map(|(_, value)| *value)
-                            .collect::<Vec<_>>()
-                    };
-                    values("allowed_ip") == [format!("{}/128", peer.address)]
-                        && values("endpoint") == [peer.endpoint.to_string()]
-                        && values("persistent_keepalive_interval") == ["25"]
-                        && values("preshared_key").is_empty()
-                })
-            })
     }
 }
 
@@ -766,11 +748,6 @@ mod tests {
             fixture.keys.wg_public_key().unwrap().to_string()
         );
         assert_eq!(config.peers.len(), 1);
-        let request = config.uapi();
-        assert!(request.starts_with("set=1\nprivate_key="));
-        assert!(request.contains("replace_peers=true\n"));
-        assert!(request.contains("persistent_keepalive_interval=25\n"));
-        assert!(request.ends_with("\n\n"));
         assert!(Configuration::parse(&text.replace("/128", "/0")).is_err());
         assert!(Configuration::parse(&format!("{text}PostUp = unsafe\n")).is_err());
     }

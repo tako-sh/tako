@@ -106,7 +106,9 @@ impl NativeControl {
     pub async fn handle(&self, session: &mut Session) -> Result<bool> {
         if !session
             .digest()
-            .is_some_and(|digest| digest.ssl_digest.is_some())
+            .and_then(|digest| digest.ssl_digest.as_ref())
+            .and_then(|tls| tls.extension.get::<crate::tls::native::NativeTls>())
+            .is_some_and(|tls| tls.0.eq_ignore_ascii_case(&self.hostname))
         {
             return reply(session, 403, b"{\"error\":\"TLS required\"}").await;
         }
@@ -397,6 +399,7 @@ fn is_rpc_path(path: &str) -> bool {
             | "/v1/network/begin"
             | "/v1/network/complete"
             | "/v1/network/snapshot"
+            | "/v1/network/wireguard-key"
             | "/v1/network/invitation/create"
             | "/v1/network/invitation/claim"
             | "/v1/network/records/pull"

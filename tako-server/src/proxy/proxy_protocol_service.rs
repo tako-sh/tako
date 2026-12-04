@@ -331,6 +331,7 @@ impl ProxyProtocolTlsAcceptor {
         mut builder: SslAcceptorBuilder,
         callbacks: Option<TlsAcceptCallbacks>,
     ) -> Self {
+        crate::tls::native::configure(&mut builder);
         enable_h2(&mut builder);
         Self {
             acceptor: builder.build(),

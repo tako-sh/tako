@@ -1,5 +1,6 @@
 import ipaddress
 import shlex
+import re
 import unittest
 
 from scripts.tests.test_network_helper import helper, desired, ID, DEV
@@ -7,6 +8,9 @@ from scripts.tests.test_network_helper import helper, desired, ID, DEV
 
 def input_verdict(policy, packet):
     """Evaluate the generated input chain's selectors; no claim of nft/kernel execution."""
+    sets = {}
+    for name, contents in re.findall(r'set (live_[a-f0-9]+) \{(.*?)\n\}', policy, re.S):
+        sets['@' + name] = re.findall(r'([a-f0-9:]+) timeout [0-9]+ms', contents)
     rules = policy.split('chain input { type filter hook input priority -10; policy accept;\n')[1].split('\n}\n')[0]
     for rule in rules.splitlines():
         tokens = shlex.split(rule)
@@ -29,6 +33,7 @@ def input_verdict(policy, packet):
                 tokens.pop(0)
             else:
                 values = [tokens.pop(0)]
+            values = [item for value in values for item in sets.get(value, [value])]
             actual = str(packet.get(field))
             contained = actual in values
             if field in ('ip saddr', 'ip daddr', 'ip6 saddr', 'ip6 daddr') and actual != 'None':
