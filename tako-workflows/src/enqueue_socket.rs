@@ -20,7 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tako_core::{Command, ErrorCode, Response, SocketError};
+use tako_core::{
+    Command, ErrorCode, Response, SignalBroadcastResponse, SignalRunResponse, SignalRunStatus,
+    SocketError, WaitForEventResponse,
+};
 use tako_socket::serve_jsonl_connection;
 use tokio::net::UnixListener;
 use tokio::sync::oneshot;
@@ -93,6 +96,36 @@ pub type ChannelPublishFn =
 /// enqueue, claim, or publish as another.
 pub type PeerAuthFn = Arc<dyn Fn(&str, u32) -> Result<(), String> + Send + Sync>;
 
+/// Authorize only `app`, whatever the caller's uid. For sockets mounted into
+/// one app's containers, whose processes have no per-app Unix identity.
+pub fn pinned_app_auth(app: impl Into<String>) -> PeerAuthFn {
+    let pinned = app.into();
+    Arc::new(move |app: &str, _uid| {
+        if app == pinned {
+            Ok(())
+        } else {
+            Err(format!("internal socket app mismatch for {app}"))
+        }
+    })
+}
+
+/// How [`spawn_with_options`] exposes the bound socket file.
+#[derive(Clone, Default)]
+pub struct SocketOptions {
+    /// Mode of the bound socket. `None` keeps the shared socket's 0660 with
+    /// the `tako-app` group; a pinned socket mounted into containers of any
+    /// user uses 0666 behind a directory only Tako can list.
+    pub mode: Option<u32>,
+    pub cache: Option<CacheFn>,
+    pub kv: Option<KvFn>,
+}
+
+pub type CacheFn = Arc<dyn Fn(&str, bool, tako_core::CacheRequest) -> Response + Send + Sync>;
+
+/// Serves one KV call for the authenticated app: `(app, binding token,
+/// request)`. May wait on another server, so it runs on a pool of its own.
+pub type KvFn = Arc<dyn Fn(&str, &str, tako_core::KvRequest) -> Response + Send + Sync>;
+
 /// Routes a validated destination after the socket has authenticated the caller.
 pub type NetworkCallFn =
     Arc<dyn Fn(&str, &str, tako_core::network::NetworkInvocation) -> Response + Send + Sync>;
@@ -142,6 +175,25 @@ pub fn spawn(
     peer_auth: Option<PeerAuthFn>,
     network_call: Option<NetworkCallFn>,
 ) -> std::io::Result<EnqueueSocketHandle> {
+    spawn_with_options(
+        symlink_path,
+        lookup,
+        channel_publish,
+        peer_auth,
+        network_call,
+        SocketOptions::default(),
+    )
+}
+
+/// [`spawn`] with explicit socket file options.
+pub fn spawn_with_options(
+    symlink_path: impl AsRef<Path>,
+    lookup: AppLookup,
+    channel_publish: Option<ChannelPublishFn>,
+    peer_auth: Option<PeerAuthFn>,
+    network_call: Option<NetworkCallFn>,
+    options: SocketOptions,
+) -> std::io::Result<EnqueueSocketHandle> {
     let symlink_path = symlink_path.as_ref().to_path_buf();
     let dir = symlink_path
         .parent()
@@ -166,12 +218,22 @@ pub fn spawn(
 
     let std_listener = std::os::unix::net::UnixListener::bind(&actual_path)?;
     std_listener.set_nonblocking(true)?;
-    configure_socket_permissions(&actual_path)?;
+    match options.mode {
+        Some(mode) => {
+            std::fs::set_permissions(&actual_path, std::fs::Permissions::from_mode(mode))?
+        }
+        None => configure_socket_permissions(&actual_path)?,
+    }
 
-    // Atomically swap symlink: write temp, rename over target.
+    // Atomically swap symlink: write temp, rename over target. The target is
+    // relative so the link also resolves where its directory is mounted at
+    // another path, such as /run/tako inside a container.
     let temp_link = symlink_path.with_extension("tmp");
     let _ = std::fs::remove_file(&temp_link);
-    std::os::unix::fs::symlink(&actual_path, &temp_link)?;
+    let target = actual_path
+        .file_name()
+        .expect("pid-specific socket path has a file name");
+    std::os::unix::fs::symlink(target, &temp_link)?;
     std::fs::rename(&temp_link, &symlink_path)?;
 
     tracing::info!(
@@ -188,6 +250,8 @@ pub fn spawn(
         channel_publish,
         peer_auth,
         network_call,
+        options.cache,
+        options.kv,
         shutdown_rx,
     ));
 
@@ -292,12 +356,22 @@ fn chown_group(path: &Path, gid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The blocking pool a command runs on.
+enum Pool {
+    Storage,
+    Network,
+    Kv,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run(
     listener: UnixListener,
     lookup: AppLookup,
     channel_publish: Option<ChannelPublishFn>,
     peer_auth: Option<PeerAuthFn>,
     network_call: Option<NetworkCallFn>,
+    cache: Option<CacheFn>,
+    kv: Option<KvFn>,
     shutdown_rx: oneshot::Receiver<()>,
 ) {
     tokio::pin!(shutdown_rx);
@@ -311,6 +385,8 @@ async fn run(
                         let channel_publish = channel_publish.clone();
                         let peer_auth = peer_auth.clone();
                         let network_call = network_call.clone();
+                        let cache = cache.clone();
+                        let kv = kv.clone();
                         let peer_uid = stream.peer_cred().ok().map(|cred| cred.uid());
                         tokio::spawn(async move {
                             let _ = serve_jsonl_connection(
@@ -320,8 +396,14 @@ async fn run(
                                     let channel_publish = channel_publish.clone();
                                     let peer_auth = peer_auth.clone();
                                     let network_call = network_call.clone();
+                                    let cache = cache.clone();
+                                    let kv = kv.clone();
                                     async move {
-                                        let is_network = matches!(&cmd, Command::NetworkCall { .. });
+                                        let pool = match &cmd {
+                                            Command::NetworkCall { .. } => Pool::Network,
+                                            Command::Kv { .. } => Pool::Kv,
+                                            _ => Pool::Storage,
+                                        };
                                         let operation = move || {
                                             handle_command(
                                                 &lookup,
@@ -329,15 +411,19 @@ async fn run(
                                                 peer_auth.as_ref(),
                                                 peer_uid,
                                                 network_call.as_ref(),
+                                                cache.as_ref(),
+                                                kv.as_ref(),
                                                 cmd,
                                             )
                                         };
-                                        let result = if is_network {
-                                            crate::blocking::run_network(operation).await
-                                        } else {
-                                            crate::blocking::run(operation)
+                                        let result = match pool {
+                                            Pool::Network => crate::blocking::run_network(operation).await,
+                                            Pool::Kv => crate::blocking::run_kv(operation)
                                                 .await
-                                                .map_err(|error| SocketError::unclassified(error.to_string()))
+                                                .map_err(|error| SocketError::unclassified(error.to_string())),
+                                            Pool::Storage => crate::blocking::run(operation)
+                                                .await
+                                                .map_err(|error| SocketError::unclassified(error.to_string())),
                                         };
                                         match result {
                                             Ok(response) => response,
@@ -400,9 +486,12 @@ fn command_app(cmd: &Command) -> Option<&str> {
         | Command::FailRun { app, .. }
         | Command::DeferRun { app, .. }
         | Command::WaitForEvent { app, .. }
+        | Command::WaitForRun { app, .. }
         | Command::Signal { app, .. }
         | Command::ChannelPublish { app, .. }
         | Command::ChannelClose { app, .. }
+        | Command::Cache { app, .. }
+        | Command::Kv { app, .. }
         | Command::NetworkCall { app, .. } => Some(app),
         _ => None,
     }
@@ -424,12 +513,15 @@ fn write_channel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_command(
     lookup: &AppLookup,
     channel_publish: Option<&ChannelPublishFn>,
     peer_auth: Option<&PeerAuthFn>,
     peer_uid: Option<u32>,
     network_call: Option<&NetworkCallFn>,
+    cache: Option<&CacheFn>,
+    kv: Option<&KvFn>,
     cmd: Command,
 ) -> Response {
     let app = match command_app(&cmd) {
@@ -446,6 +538,21 @@ fn handle_command(
     };
     if let Err(error) = authorize_peer(peer_auth, peer_uid, &app) {
         return Response::error(error);
+    }
+    if let Command::Cache {
+        shared, request, ..
+    } = cmd
+    {
+        return match cache {
+            Some(cache) => cache(&app, shared, request),
+            None => Response::coded_error(ErrorCode::Unavailable, "cache unavailable"),
+        };
+    }
+    if let Command::Kv { token, request, .. } = cmd {
+        return match kv {
+            Some(kv) => kv(&app, &token, request),
+            None => Response::coded_error(ErrorCode::Unavailable, "KV stores are unavailable"),
+        };
     }
 
     if let Command::NetworkCall {
@@ -658,22 +765,67 @@ fn handle_command(
             timeout_at_ms,
             ..
         } => match db.wait_for_event(&id, &worker_id, &step_name, &event_name, timeout_at_ms) {
-            Ok(()) => {
+            Ok(delivered) => {
                 limiter.release_claim(&worker_id);
-                Response::ok(serde_json::json!({}))
+                if delivered {
+                    // A buffered signal satisfied the wait: the run is due now.
+                    (on_enqueue)();
+                }
+                Response::ok(WaitForEventResponse { delivered })
             }
             Err(e) => e.into_socket_error("wait_for_event").into(),
+        },
+        Command::WaitForRun {
+            id,
+            worker_id,
+            step_name,
+            target_name,
+            target_id,
+            timeout_at_ms,
+            ..
+        } => match db.wait_for_run(
+            &id,
+            &worker_id,
+            &step_name,
+            &target_name,
+            &target_id,
+            timeout_at_ms,
+        ) {
+            Ok(delivered) => {
+                limiter.release_claim(&worker_id);
+                if delivered {
+                    // The awaited run had already finished: this run is due now.
+                    (on_enqueue)();
+                }
+                Response::ok(WaitForEventResponse { delivered })
+            }
+            Err(e) => e.into_socket_error("wait_for_run").into(),
         },
         Command::Signal {
             event_name,
             payload,
+            run_id: Some(run_id),
+            ..
+        } => match db.signal_run(&run_id, &event_name, &payload) {
+            Ok(status) => {
+                if status == SignalRunStatus::Delivered {
+                    (on_enqueue)();
+                }
+                Response::ok(SignalRunResponse { status })
+            }
+            Err(e) => e.into_socket_error("signal").into(),
+        },
+        Command::Signal {
+            event_name,
+            payload,
+            run_id: None,
             ..
         } => match db.signal(&event_name, &payload) {
             Ok(woken) => {
                 if woken > 0 {
                     (on_enqueue)();
                 }
-                Response::ok(serde_json::json!({ "woken": woken }))
+                Response::ok(SignalBroadcastResponse { woken })
             }
             Err(e) => e.into_socket_error("signal").into(),
         },

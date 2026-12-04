@@ -1,12 +1,10 @@
 use super::*;
-use crate::config::{
-    EncryptedBackupKey, EncryptedSecretValue, EncryptedStorageCredentials, EnvironmentSecrets,
-};
+use crate::config::{EncryptedSecretValue, EncryptedStorageCredentials, EnvironmentSecrets};
 use crate::crypto::{EncryptionKey, decrypt, encrypt};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) struct RowKey {
-    pub kind: SecretKind,
+    pub kind: RecordKind,
     pub name: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +36,7 @@ pub(super) fn rows(values: Option<&EnvironmentSecrets>) -> Result<Rows> {
     };
     for (name, value) in &values.app {
         add(
-            SecretKind::App,
+            RecordKind::App,
             name,
             &value.value,
             value.expires_on.clone(),
@@ -46,7 +44,7 @@ pub(super) fn rows(values: Option<&EnvironmentSecrets>) -> Result<Rows> {
     }
     for (name, value) in &values.credentials {
         add(
-            SecretKind::Credential,
+            RecordKind::Credential,
             name,
             &value.value,
             value.expires_on.clone(),
@@ -54,17 +52,11 @@ pub(super) fn rows(values: Option<&EnvironmentSecrets>) -> Result<Rows> {
     }
     for (name, value) in &values.storages {
         add(
-            SecretKind::Storage,
+            RecordKind::Storage,
             name,
             &serde_json::to_string(value)?,
             None,
         );
-    }
-    for value in &values.backup_keys {
-        add(SecretKind::BackupKey, &value.id, &value.value, None);
-    }
-    if let Some(active) = values.backup_keys.last() {
-        add(SecretKind::BackupActive, "active", &active.id, None);
     }
     Ok(rows)
 }
@@ -74,50 +66,33 @@ pub(super) fn environment(key_id: String, rows: &Rows) -> Result<EnvironmentSecr
         key_id,
         ..Default::default()
     };
-    let mut active = None;
     for row in rows.values() {
         let value = EncryptedSecretValue::new(row.value.clone(), row.expires_on.clone());
         match row.key.kind {
-            SecretKind::App => {
+            RecordKind::App => {
                 env.app.insert(row.key.name.clone(), value);
             }
-            SecretKind::Credential => {
+            RecordKind::Credential => {
                 env.credentials.insert(row.key.name.clone(), value);
             }
-            SecretKind::Storage => {
+            RecordKind::Storage => {
                 env.storages
                     .insert(row.key.name.clone(), serde_json::from_str(&row.value)?);
             }
-            SecretKind::BackupKey => env.backup_keys.push(EncryptedBackupKey::new(
-                row.key.name.clone(),
-                row.value.clone(),
-            )),
-            SecretKind::BackupActive => active = Some(row.value.clone()),
+            // Database records belong to the network, not an environment, and
+            // legacy app data archive keys belong to nothing.
+            RecordKind::Database
+            | RecordKind::DatabaseKey
+            | RecordKind::BackupKey
+            | RecordKind::BackupActive => {}
         }
-    }
-    if let Some(active) = active {
-        let index = env
-            .backup_keys
-            .iter()
-            .position(|key| key.id == active)
-            .ok_or(
-                "Active backup key has not arrived; sync through the server that published it",
-            )?;
-        let key = env.backup_keys.remove(index);
-        env.backup_keys.push(key);
-    } else if !env.backup_keys.is_empty() {
-        return Err(
-            "Backup key selection has not arrived; sync through the server that published it"
-                .into(),
-        );
     }
     Ok(env)
 }
 
-pub(super) fn plaintext(row: &Row, key: &EncryptionKey) -> Result<SecretContent> {
+pub(super) fn plaintext(row: &Row, key: &EncryptionKey) -> Result<RecordContent> {
     let value = match row.key.kind {
-        SecretKind::BackupActive => row.value.clone(),
-        SecretKind::Storage => {
+        RecordKind::Storage => {
             let mut credentials: EncryptedStorageCredentials = serde_json::from_str(&row.value)?;
             credentials.access_key_id.value = decrypt(&credentials.access_key_id.value, key)?;
             credentials.secret_access_key.value =
@@ -126,7 +101,7 @@ pub(super) fn plaintext(row: &Row, key: &EncryptionKey) -> Result<SecretContent>
         }
         _ => decrypt(&row.value, key)?,
     };
-    Ok(SecretContent {
+    Ok(RecordContent {
         value: Zeroizing::new(value),
         expires_on: row.expires_on.clone(),
     })
@@ -134,16 +109,12 @@ pub(super) fn plaintext(row: &Row, key: &EncryptionKey) -> Result<SecretContent>
 
 pub(super) fn encrypted(
     key: RowKey,
-    content: SecretContent,
+    content: RecordContent,
     encryption: &EncryptionKey,
 ) -> Result<Row> {
     content.validate()?;
     let value = match key.kind {
-        SecretKind::BackupActive => {
-            crate::config::validate_backup_key_id(&content.value)?;
-            content.value.to_string()
-        }
-        SecretKind::Storage => {
+        RecordKind::Storage => {
             let mut credentials: EncryptedStorageCredentials =
                 serde_json::from_str(&content.value)?;
             credentials.access_key_id.value =

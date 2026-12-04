@@ -6,15 +6,99 @@ use std::sync::Arc;
 use std::time::Duration;
 
 impl crate::ServerState {
-    pub(crate) async fn stop_app(&self, app_name: &str) -> Response {
-        tracing::info!(app = app_name, "Stopping app");
+    pub(crate) async fn start_app(&self, app_name: &str, service: Option<&str>) -> Response {
+        self.set_app_running(app_name, service, true).await
+    }
+
+    pub(crate) async fn stop_app(&self, app_name: &str, service: Option<&str>) -> Response {
+        self.set_app_running(app_name, service, false).await
+    }
+
+    async fn set_app_running(
+        &self,
+        app_name: &str,
+        service: Option<&str>,
+        running: bool,
+    ) -> Response {
+        tracing::info!(app = app_name, service, running, "Setting app lifecycle");
         let lock = self.get_deploy_lock(app_name).await;
         let _guard = lock.lock().await;
 
         let Some(app) = self.app_manager.get_app(app_name) else {
             return Response::error(format!("App not found: {app_name}"));
         };
+        let previous = app.config.read().clone();
+        if previous.compose.is_some() {
+            return self.set_compose_running(previous, service, running).await;
+        }
+        if service.is_some() {
+            return Response::error("--service requires a Compose application group");
+        }
         let _lifecycle = app.lifecycle_gate.write().await;
+        let routes = self.routes.read().routes_for_app(app_name);
+        let mut config = previous.clone();
+        config.stopped = !running;
+        if running {
+            if !previous.stopped && app.state() == AppState::Running {
+                return Response::ok(serde_json::json!({"status":"started", "app":app_name}));
+            }
+            let previous_state = app.state();
+            app.update_config(config.clone());
+            self.cold_start.reset(app_name);
+            let result = async {
+                self.app_manager
+                    .start_app_locked(&app)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if config.min_instances == 0 && app.get_instances().is_empty() {
+                    self.app_manager
+                        .spawner()
+                        .spawn(&app, app.allocate_instance())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                let release = crate::release::app_release_root(
+                    &self.runtime.data_dir,
+                    app_name,
+                    &config.version,
+                );
+                let runtime_bin =
+                    crate::release::resolve_release_runtime_bin(&release, &self.runtime.data_dir)
+                        .await?;
+                self.try_sync_app_workflows(app_name, &release, runtime_bin.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.state_store
+                    .upsert_app(&config, &routes)
+                    .map_err(|e| e.to_string())
+            }
+            .await;
+            if let Err(error) = result {
+                if previous.stopped {
+                    self.workflows
+                        .stop(app_name, Duration::from_secs(120))
+                        .await;
+                    let _ = self.app_manager.stop_app_locked(&app).await;
+                } else {
+                    // The operator never stopped this app: keep what was
+                    // already serving and leave cold starts and recovery on.
+                    app.set_state(previous_state);
+                }
+                app.update_config(previous);
+                app.set_last_error(format!("Start failed: {error}"));
+                return Response::error(format!("Start failed: {error}"));
+            }
+            app.reset_recovery();
+            app.clear_last_error();
+            app.set_state(AppState::Running);
+            self.cold_start.mark_ready(app_name);
+            return Response::ok(serde_json::json!({"status":"started", "app":app_name}));
+        }
+        // Persist intent before teardown: a crash cannot silently resume the app.
+        if let Err(error) = self.state_store.upsert_app(&config, &routes) {
+            return Response::error(format!("Could not persist stopped state: {error}"));
+        }
+        app.update_config(config);
         self.cold_start.mark_failed(app_name, "app_stopped");
 
         // Drain workflow worker first so in-flight tasks get a chance to
@@ -56,9 +140,6 @@ impl crate::ServerState {
             Some(app) => app,
             None => return Response::error(format!("App not found: {}", app_name)),
         };
-        if let Some(response) = self.refuse_unresolved_restore(app_name) {
-            return response;
-        }
 
         let previous_config = app.config.read().clone();
         if previous_config.compose.is_some() {
@@ -84,6 +165,18 @@ impl crate::ServerState {
             return Response::error(message);
         }
         next_config.min_instances = effective_instances as u32;
+        if next_config.stopped {
+            let routes = self.routes.read().routes_for_app(app_name);
+            if let Err(error) = self.state_store.upsert_app(&next_config, &routes) {
+                return Response::error(format!("Could not persist replica count: {error}"));
+            }
+            app.update_config(next_config);
+            return Response::ok(serde_json::json!({
+                "status":"scaled", "app":app_name, "instances":effective_instances,
+                "requested_instances":requested_instances, "stopped":true,
+                "standby_limited":self.runtime.standby && effective_instances != requested_instances
+            }));
+        }
         app.update_config(next_config.clone());
 
         let running_before = app
@@ -193,6 +286,9 @@ impl crate::ServerState {
     }
 
     pub(crate) async fn delete_app(&self, app_name: &str) -> Response {
+        if let Some(message) = self.compose_child_delete_error(app_name) {
+            return Response::error(message);
+        }
         // A bare name denotes production. Its filesystem path alone is the
         // shared parent of every environment, so qualify it before any cleanup.
         let (name, environment) = requested_deployment_identity(app_name);
@@ -203,11 +299,12 @@ impl crate::ServerState {
         let lock = self.get_deploy_lock(app_name).await;
         let _guard = lock.lock().await;
 
-        // Drain workflow resources (worker, cron, enqueue socket) + remove
-        // workflow state BEFORE we nuke app_root — the manager owns those files.
+        // Drain workflow resources (worker, cron, enqueue socket). Runs stay
+        // in the workflow database until it is deleted with `tako db delete`.
         self.workflows
-            .delete(app_name, Duration::from_secs(120))
+            .stop(app_name, Duration::from_secs(120))
             .await;
+        self.workflows.retire(app_name);
 
         let app_root = app_root(&self.runtime.data_dir, app_name);
         let owns_compose = app_root.join("compose").is_dir()
@@ -228,12 +325,21 @@ impl crate::ServerState {
             {
                 return Response::error(format!("Delete failed: {error}"));
             }
+            self.retire_compose_socket(app_name).await;
+            let project = tako_compose::production_project(&app_root.join("data/app"));
+            let _ = std::fs::remove_dir_all(
+                crate::compose_runtime::socket_root(&self.runtime.data_dir).join(project),
+            );
         }
         self.app_manager.remove_app(app_name);
+        self.databases.remove_bindings(app_name);
+        if let Ok(scope) = crate::native_channel_client::app_scope(app_name) {
+            self.direct_channel_stores.remove(&scope);
+        }
 
         self.load_balancer.unregister_app(app_name);
         self.cold_start.reset(app_name);
-        self.manual_backup_states.write().remove(app_name);
+        self.restore_failures.write().remove(app_name);
 
         {
             let mut route_table = self.routes.write();
@@ -247,6 +353,8 @@ impl crate::ServerState {
                 e
             );
         }
+        self.channel_credentials_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if let Err(e) = std::fs::remove_dir_all(&app_root)
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -273,5 +381,15 @@ impl crate::ServerState {
             "app": app_name,
             "existed": existed
         }))
+    }
+
+    pub(crate) fn compose_child_delete_error(&self, app_name: &str) -> Option<String> {
+        let (group, service) = app_name.rsplit_once('/')?;
+        let app = self.app_manager.get_app(group)?;
+        let config = app.config.read();
+        config.compose.as_ref()?;
+        Some(format!(
+            "Cannot delete app '{service}' individually: it belongs to application group '{group}'. Remove the service from the Compose file and redeploy, or delete the whole group."
+        ))
     }
 }

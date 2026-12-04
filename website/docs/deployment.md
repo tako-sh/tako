@@ -15,17 +15,18 @@ Use [Native networks](/networks/) to create a network and enroll a host.
 
 ## Configure An Environment
 
-Copy its stable ID from `tako network list --json`:
+An environment in `tako.toml` needs routes and can specify its network:
 
 ```toml
 [envs.production]
-network = "0123456789abcdef0123456789abcdef"
 route = "app.example.com"
 ```
 
-The CLI resolves current trusted server members and uses per-device signed HTTPS. No local WireGuard interface or SSH agent is needed. A scoped deployment requires administrator-provisioned routes and server-level bindings. App secrets remain separate per-environment credentials. See [sandbox enrollment](/networks/#enroll-another-laptop-or-sandbox).
+Set `[envs.production].network` to the stable ID from `tako network list --json`, or let the first `tako deploy --env production` choose and record it in `tako.toml`. Without a configured ID, deploy uses this machine's only network or asks which one in an interactive terminal. Commit the config so every clone and CI run deploys the environment to the same network. Later deploys use the configured network; pass `--network <alias-or-id>` to move the environment to another one, and confirm in a terminal. A move doesn't copy secrets; see [Move an environment to another network](/secrets/#move-an-environment-to-another-network). Without a terminal, a machine with several networks and no configured ID fails and asks for `--network`. See [Choose an environment's network](/networks/#choose-an-environments-network).
 
-Set `servers = ["edge-a", "edge-b"]` alongside `network` to deploy this app to those two members. Omit `servers` to deploy to the entire network. Other applications can choose other members and communicate over the same private network. See [re-enrollment](/servers/#choose-the-vpn-provider) when replacing an external VPN installation.
+The CLI resolves current trusted server members and uses per-device signed HTTPS. No local WireGuard interface or SSH agent is needed. A deploy client sends no secrets and needs no local keys; servers apply the environment's values from the network state. A route already claimed by another app or environment is rejected. See [sandbox enrollment](/networks/#enroll-another-laptop-or-sandbox).
+
+Set `servers = ["edge-a", "edge-b"]` to deploy this app to those two members of the environment's network. Omit `servers` to deploy to the entire network. When the network has no servers yet, an interactive deploy offers to add one. Other applications can choose other members and communicate over the same private network. See [re-enrollment](/servers/#choose-the-vpn-provider) when replacing an external VPN installation.
 
 ## Deploy
 
@@ -34,7 +35,7 @@ tako deploy --env production
 tako deploy --env staging
 ```
 
-Use `tako --config release.toml deploy --env production` for an alternate config. Its parent directory supplies the project root and local secret drafts. Deploy loads cached secrets and resolves server inventory only for the selected environment and network; an expired membership in an unrelated staging network does not block a production deploy. Existing drafts cannot silently move to another app or network when you change configs. See [alternate configurations](/secrets/#use-an-alternate-configuration).
+Use `tako --config release.toml deploy --env production` for an alternate config. That file supplies and records environment networks; its parent directory supplies the project root and local secret drafts. Deploy loads cached secrets and resolves server inventory only for the selected environment and network; an expired membership in an unrelated staging network does not block a production deploy. Unpublished drafts cannot silently move to another app or network when you change configs. See [alternate configurations](/secrets/#use-an-alternate-configuration).
 
 When `--env` is omitted, deploy targets `production`. In an interactive terminal, an implicit production deploy asks for confirmation — but only if `tako.toml` declares more than one deployable environment (`development` doesn't count). With a single environment, there's nothing the deploy could have implicitly missed, so it proceeds without asking. Passing `--env production`, `--yes`, or `-y` also skips the prompt by making the target explicit.
 
@@ -43,6 +44,37 @@ The CLI, server, and release artifact must use the same protocol version. Tako c
 Inspect a mismatch before choosing to force it. For automation, select the environment explicitly and use `--yes` only when the deployment is already authorized.
 
 Deploy validates secrets, storage credentials, provider credentials, routes, server target metadata, workflow/channel storage requirements, and local-storage limitations before build work starts.
+
+## Deploy From CI
+
+Deploy from CI with a deploy client's identity: its keys and network profile in one string. Create it on a full client and pipe it straight into a secret:
+
+```bash
+tako network client add github-ci --network production --deploy shop/production --identity \
+  | gh secret set TAKO_CLIENT_IDENTITY --env production
+```
+
+The identity is printed on stdout; other output goes to stderr. Store it as an **environment** secret, not a repository secret: anyone who can push a branch can run a workflow that prints repository secrets. In the repository's GitHub settings, give the `production` environment a deployment branch rule that allows only `main`, so only reviewed code reaches the job that holds the identity:
+
+```yaml
+# .github/workflows/deploy.yml
+name: Deploy
+on:
+  push:
+    branches: [main]
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - run: curl -fsSL https://tako.sh/install.sh | sh
+      - run: ~/.local/bin/tako deploy --env production --ci
+        env:
+          TAKO_CLIENT_IDENTITY: ${{ secrets.TAKO_CLIENT_IDENTITY }}
+```
+
+With `TAKO_CLIENT_IDENTITY` set, the command acts as that client and keeps its keys in a private temporary directory, never in the Tako home. The identity holds one network, so the deploy needs no `--network`. When `tako.toml` configures a network for the environment, it must be the identity's network. A deploy client only releases code: it reads no secrets or logs, and the servers apply the values full clients published. If the identity leaks, `tako network client revoke github-ci` stops it. Running `tako network client add github-ci --deploy shop/production --identity --yes` replaces it, revoking the old key first. See [Networks](/networks/#enroll-another-laptop-or-sandbox).
 
 ## Build And Artifact Rules
 
@@ -55,7 +87,7 @@ Build precedence:
 
 Tako copies the source root into `.tako/build`, respects `.gitignore`, symlinks `node_modules` from the original tree for JS builds, omits source symlinks, runs build commands, merges assets into `public/`, verifies the resolved `main`, and archives the result without `node_modules`.
 
-The final native artifact includes regular files only; build-created symlinks are omitted too. Do not depend on linked files being deployed. This differs from app data backups, which preserve symlinks.
+The final native artifact includes regular files only; build-created symlinks are omitted too. Do not depend on linked files being deployed.
 
 Native network servers accept compressed artifacts up to 512 MiB. The upload deadline is five minutes plus six seconds per MiB, rounded up. A 102 MiB upload has 15 minutes and 12 seconds to finish. An upload that stops sending data for 30 seconds times out. Transfer errors include the number of bytes received and the declared size.
 
@@ -73,7 +105,7 @@ Native HTTP instances bind `127.0.0.1` on an OS-assigned port and signal readine
 
 ## Compose Releases
 
-[Docker Compose](/docker-compose/) deployments prepare images and update only changed services. The selected stateless HTTP service uses readiness checks, traffic switching, and draining while unchanged dependencies keep running. Stateful services and workers default to stop-first updates. Compose supports one server and one HTTP ingress service with persistent named volumes; rollback restores containers and configuration, not database contents.
+[Docker Compose](/docker-compose/) deployments prepare images and update only changed services. Each stateless `x-tako` app uses readiness checks, traffic switching, and draining while unchanged dependencies keep running. Stateful services and workers default to stop-first updates. Compose supports one server, any number of `x-tako` apps with their own routes, and persistent named volumes; rollback restores containers and configuration, not database contents.
 
 ## Container Releases
 
@@ -100,7 +132,7 @@ release = ""
 
 The release command runs once on the leader server after extract and production install but before rolling update. Followers wait for the leader result. If the command fails, times out, or exits by signal, deploy aborts on every server and leaves the old release serving.
 
-The command runs with the same env as new HTTP instances, plus freshly decrypted secrets as env vars. The hard timeout is 10 minutes.
+The command runs with the same env as new HTTP instances, plus freshly decrypted secrets as env vars. When the environment binds [hosted databases](/databases/) or [KV stores](/kv/), the command also receives temporary bindings to them in `TAKO_BOOTSTRAP_DATA`, so a migration script reads `tako.db.<binding>` or `tako.kv.<binding>` like the app. With KV bindings it also receives `TAKO_INTERNAL_SOCKET` and `TAKO_APP_NAME`, which KV requests go through. The bindings are revoked when the command finishes. Before the command runs, Tako uploads what each bound database with backups configured has captured and records a restore point before the release, snapshots each bound KV store that changed and has backups configured, then applies the project's [migrations](/databases/#migrations). The hard timeout is 10 minutes.
 
 Release commands, production installs, and container builds retain the last 64 KiB of each output stream for diagnostics. Output is drained throughout execution, including when a command writes binary data.
 
@@ -110,7 +142,13 @@ For a native rolling update, each server starts the replacement instances while 
 
 Draining an old instance waits up to 30 seconds for its in-flight requests to finish, including streaming responses such as server-sent events, so a finite stream like a token-by-token answer completes before the instance stops. Upgraded WebSocket connections do not hold the drain: once the other requests finish, Tako sends the instance `SIGTERM` and stops it, which closes those sockets, so clients should reconnect; new connections reach the replacement instances. On `SIGTERM` the JavaScript SDK stops accepting connections and lets in-flight requests and streams finish for up to 8 seconds, then closes what remains abruptly, so clients see an error rather than a truncated response that looks complete. Plain fetch handlers cannot accept WebSocket upgrades. Go and Rust apps that serve WebSockets can close them with code `1012` (service restart) on `SIGTERM`; clients should treat it as a signal to reconnect. The process is killed if it has not exited after a grace period (15 seconds for native processes, 10 seconds for containers by default); connections still open then are reset. For long-lived subscriptions, use Tako [channels](/channels/) and [presence](/presence/): their connections terminate at `tako-server` rather than at an app instance, so app deploys do not close them.
 
-After finalize, each server keeps the active release and prunes non-active releases older than 30 days or beyond 50 total releases. Release files still referenced by Compose containers are retained until those containers are replaced or removed.
+Each server retains the original uploaded archive byte-for-byte, alongside release metadata. The active release also has an extracted working directory with installed dependencies. Deployment and rollback temporarily keep both the current and candidate working directories.
+
+After finalize, inactive working directories are removed once no HTTP instances, draining workflow workers, or Compose containers reference them. Deferred cleanup runs every minute and waits while a standby or server upgrade may still use an older release. A candidate being prepared stays extracted until it is finalized or cleaned up. Dependency-manager caches and container images have separate lifecycles.
+
+Cleanup moves a directory out of the reusable release path before deleting its contents, so an interruption cannot leave a partially deleted release that a later rollback reuses. Cold-start recovery sweeps abandoned extraction, upload, and deletion staging directories.
+
+Non-active releases older than 30 days or beyond 50 total releases are pruned, including their archives. Referenced releases and pending candidates are protected; an abandoned preparation becomes eligible for pruning after 30 days. The periodic sweep also finds interrupted first deployments that never registered an app, so expiration does not require another deployment. Release history and rollback require a retained original archive. Directory-only releases are unsupported, and their inactive working directories are eligible for cleanup.
 
 If desired instances are `0`, deploy still starts one warm instance for the new build so traffic works immediately. It can later idle out.
 
@@ -124,11 +162,11 @@ See [Operations](/operations/#scaling) for changing desired instance counts, sca
 
 ## Secrets And Credentials
 
-Configure [app secrets and provider credentials](/secrets/) before deployment. App secrets feed your SDK; `ssl.cloudflare` and `postgres_url` configure Tako-owned runtime services. Deployment sends the relevant changed values.
+Configure [app secrets and provider credentials](/secrets/) before deployment. App secrets feed your SDK; the `ssl.cloudflare` provider credential configures certificate management. Deployment sends the relevant changed values.
 
 ## Storage And Backups
 
-Use [Storage](/storage/) to bind app files and [Backups](/backups/) to protect the deployed data tree. Backup-only resources are not exposed as app storage bindings.
+Use [Storage](/storage/) to bind app files and [Backups](/backups/) to protect hosted databases and KV stores. Backup-only resources are not exposed as app storage bindings.
 
 ## TLS
 
@@ -136,7 +174,7 @@ See [Routing and TLS](/routing/) for domain routes, certificate providers, wildc
 
 ## Server Maintenance
 
-See [Servers](/servers/#server-maintenance) for reloads, protocol-checked upgrades, recovery, and uninstall behavior.
+See [Servers](/servers/#server-maintenance) for reloads, protocol-checked upgrades, recovery, and server removal.
 
 ## Logs And Releases
 

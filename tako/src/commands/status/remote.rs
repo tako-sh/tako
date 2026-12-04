@@ -55,6 +55,11 @@ pub(super) async fn query_global_server_status(
     let process_uptime = info
         .process_started_at_unix_secs
         .and_then(process_uptime_since);
+    let server_uptime = info
+        .host
+        .as_ref()
+        .and_then(|host| host.uptime_secs)
+        .map(format_duration_human);
     let scoped_apps = client.scoped_apps();
     let routes = if scoped_apps.is_some() {
         Vec::new()
@@ -127,8 +132,9 @@ pub(super) async fn query_global_server_status(
     GlobalServerStatusResult {
         service_status: effective_service_status,
         server_version,
-        server_uptime: None,
+        server_uptime,
         process_uptime,
+        resources: info.host,
         routes,
         apps,
         error,
@@ -141,6 +147,7 @@ fn status_error(message: String) -> GlobalServerStatusResult {
         server_version: None,
         server_uptime: None,
         process_uptime: None,
+        resources: None,
         routes: Vec::new(),
         apps: Vec::new(),
         error: Some(message),
@@ -286,7 +293,9 @@ pub(super) fn expand_status_by_running_builds(
         return vec![status];
     };
 
-    if app_status.builds.is_empty() {
+    if app_status.kind == tako_core::ApplicationKind::ApplicationGroup
+        || app_status.builds.is_empty()
+    {
         return vec![status];
     }
 
@@ -300,6 +309,8 @@ pub(super) fn expand_status_by_running_builds(
             service_status: status.service_status.clone(),
             server_version: status.server_version.clone(),
             app_status: Some(AppStatus {
+                kind: app_status.kind,
+                applications: app_status.applications.clone(),
                 replica_overrides: app_status.replica_overrides.clone(),
                 services: app_status.services.clone(),
                 services_error: app_status.services_error.clone(),

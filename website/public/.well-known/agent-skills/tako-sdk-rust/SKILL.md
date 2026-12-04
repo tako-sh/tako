@@ -49,6 +49,76 @@ when a framework owns its server loop. These helpers report readiness but do not
 Secrets are available through `tako::secret("NAME")` or
 `tako::bootstrap()?.secret("NAME")`.
 
+## Databases
+
+Tako-hosted SQLite databases are created with `tako db create <name>`
+(administrator permission), bound in `[envs.<env>].db`, and served over
+the libSQL HTTP protocol next to the app. `tako::db("main")` returns
+`Option<tako::Db>` with `url()` and `auth_token()`; `Debug` redacts the
+token. `tako::bootstrap()?.databases()` lists every binding.
+
+```rust
+let main = tako::db("main").expect("a database bound as main");
+// Pass main.url() and main.auth_token() to a libSQL HTTP client.
+```
+
+Tako tests the JavaScript drivers; use a Rust client that speaks Hrana over
+HTTP with JSON. `tako dev` and `tako run` serve bindings from
+`.tako/data/databases/<database>.sqlite`. Put SQL migrations in `migrations/`
+(`migrations/<binding>/` for several bindings); Tako applies pending ones on
+deploy, in `tako dev`, and in `tako run`. A migration tool of your own runs as
+the release command; the endpoint is loopback-only on the server. Container
+releases cannot bind databases yet.
+
+## KV stores
+
+Tako-hosted KV stores hold JSON values by key, each with an optional TTL, on
+one server of the network, reachable from apps on every server. Use them for
+values any server may need next: login and WebAuthn challenges, one-time
+tokens, sessions, and feature flags. Create one with `tako kv create <name>`
+(administrator permission) and bind it in `[envs.<env>].kv`, such as
+`kv = { sessions = "<name>" }`; an environment can bind several stores, and
+several apps can bind one. `tako::kv("sessions")` returns
+`Option<tako::Kv>`; requests go through the internal socket with the
+binding's token, and `Debug` never shows it. `tako::bootstrap()?.kv("sessions")`
+and `.kv_stores()` read the same bindings.
+
+```rust
+use std::time::Duration;
+
+/// Blocking calls work without features; with the SDK's `tokio` feature,
+/// `get`, `put`, and `delete` are the async forms.
+fn challenge(user_id: &str, challenge: &str) -> std::io::Result<Option<String>> {
+    let sessions = tako::kv("sessions").expect("a KV store bound as sessions");
+    let key = format!("challenge:{user_id}");
+    // `None` keeps the key until it is deleted.
+    sessions.put_blocking(&key, challenge, Some(Duration::from_secs(300)))?;
+    // Read it on whichever server handles the response, then remove it.
+    let issued: Option<String> = sessions.get_blocking(&key)?;
+    sessions.delete_blocking(&key)?;
+    Ok(issued)
+}
+```
+
+`get_blocking::<T>(key)` returns `io::Result<Option<T>>`, `None` for a
+missing or expired key. `put_blocking(key, &value, ttl)` JSON-encodes any
+`Serialize` value and replaces its TTL; `delete_blocking(key)` succeeds for a
+missing key. Calls stop after 30 seconds. Keys are 1 byte to 1 KiB; values are
+at most 256 KiB of JSON. A rejection is an `io::Error` wrapping
+`tako::KvRejected`; `tako::ErrorCode::of(&error)` is `Some(InvalidRequest)`, or
+`Some(Unavailable)` when the binding changed or the store's server is
+unreachable or restarting. A store has no size limit beyond its server's disk,
+and nothing is evicted. There are no atomic counters, compare-and-set, or
+transactions: concurrent read-modify-write of one key can lose an update.
+
+An environment's `db` and `kv` share one set of binding names, and
+store names share the network's namespace with databases. Every write is on
+disk before it is acknowledged, and stores are backed up like databases
+(`[envs.<env>].backup.storage` or `[kv.<name>].backup`;
+`tako kv backup|backups|restore|export|import`). `tako dev` and `tako run`
+serve bindings from `.tako/data/kv/<store>.redb` through their internal
+sockets. Container releases cannot bind KV stores yet.
+
 ## Presence
 
 Use `PresenceRegistry` and `PresenceDefinition` for a Rust backend consumed by
@@ -100,8 +170,9 @@ partition membership; verified subjects identify users, while each tab has its
 own connection ID. Metadata is untrusted client JSON. The proxy and React hook
 manage leases, disconnect cleanup, and reconnects. Every authorized member of a
 scope sees its roster; permissions are checked again when the configured maximum
-connection lifetime expires. Configure the shared `postgres_url` credential for
-multiple servers; native registration is not detected by the JS deploy preflight.
+connection lifetime expires. Native brokers keep server-bound presence leases
+in memory and exchange them with the network's trusted servers; they never enter
+the replay database.
 
 Local Presence connections run the same auth callbacks as production and use
 in-memory state, so private-room rejection and trusted identities can be
@@ -165,8 +236,14 @@ Invalidate only after commit, using the exact params; `{}` is not a wildcard.
 External writers must invalidate explicitly; Tako does not inspect database
 dependencies. Publication errors do not roll back or retry the database write;
 use an app outbox for durable commit-and-notify. Params are capped at 16 KiB and
-read responses at 1 MiB. Multi-server native apps must explicitly configure shared
-`postgres_url`; JS directory detection does not find Rust registrations. See
+read responses at 1 MiB. Invalidations use the environment's channel replay
+database (a Tako-hosted SQLite database), so they reach every server of the
+network. Because `Cargo.toml` depends on the `tako` crate, a deploy without
+`[envs.<env>.channels].db` uses a generated `channels-<slug>-<hash>` database,
+created automatically on a network with exactly one trusted server; on a larger
+network, create one with `tako db create <name>` and set
+`[envs.<env>.channels].db` first (see
+https://tako.sh/docs/channels/#deploy-replay-storage). See
 https://tako.sh/docs/stores/ for the frontend lifecycle and verify scope isolation,
 reconnection, and offline expiry.
 

@@ -8,7 +8,6 @@ set -eu
 #
 # What it does:
 # - downloads and installs `tako-server`
-# - installs the libvips runtime used by the built-in image optimizer
 # - installs Podman for container releases
 # - creates OS user `tako`
 # - installs systemd units for `tako-server`
@@ -145,11 +144,15 @@ download_file() {
     *)
       auth_header="$(github_auth_header "$src")"
       if need_cmd curl; then
-        if [ -n "$auth_header" ]; then
-          curl -fsSL -H "$auth_header" "$src" -o "$dest"
-        else
-          curl -fsSL "$src" -o "$dest"
+        set -- --retry 3 --retry-max-time 90
+        # curl before 7.71 supports ordinary retries but not --retry-all-errors.
+        if curl --retry-all-errors --version >/dev/null 2>&1; then
+          set -- "$@" --retry-all-errors
         fi
+        if [ -n "$auth_header" ]; then
+          set -- "$@" -H "$auth_header"
+        fi
+        curl -fsSL "$@" "$src" -o "$dest"
       else
         if [ -n "$auth_header" ]; then
           wget --header="$auth_header" -qO "$dest" "$src"
@@ -609,7 +612,7 @@ set -eu
 
 action="${1:-}"
 case "$action" in
-  reload|restart|upgrade-companions|rollback|cleanup-upgrade|implode)
+  reload|restart|upgrade-companions|rollback|cleanup-upgrade|reset|implode)
     [ "$#" -eq 1 ] || { echo "error: expected one maintenance action" >&2; exit 1; }
     ;;
   configure)
@@ -679,7 +682,10 @@ case "$action" in
     if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
     action=restart
     ;;
-  implode)
+  reset|implode)
+    # reset leaves the network and deletes every app, its data and the server's
+    # network identity, keeping the installed packages so the machine can be
+    # added to a network again; implode also removes Tako.
     {
       IFS= read -r tako_user
       IFS= read -r tako_home
@@ -697,6 +703,7 @@ case "$action" in
     case "$tako_home:$tako_socket" in
       *..*) echo "error: invalid install paths" >&2; exit 1 ;;
     esac
+    # Stopping the agent withdraws every peer and network SSH key first.
     if command -v systemctl >/dev/null 2>&1; then
       systemctl stop tako-server tako-server-standby
       systemctl disable tako-server tako-server-standby 2>/dev/null || true
@@ -704,12 +711,15 @@ case "$action" in
         systemctl disable --now tako-network-agent.service
       fi
     fi
-    rm -f /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service /etc/systemd/system/tako-network-agent.service
-    rm -rf /etc/systemd/system/tako-server.service.d
-    if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
+    if [ "$action" = implode ]; then
+      rm -f /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service /etc/systemd/system/tako-network-agent.service
+      rm -rf /etc/systemd/system/tako-server.service.d
+      if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
+    fi
     rm -rf -- "$tako_home"
     rm -f -- "$tako_socket"
     rmdir -- "$(dirname "$tako_socket")" 2>/dev/null || true
+    [ "$action" = implode ] || exit 0
     rm -f /usr/local/bin/tako-server /usr/local/bin/tako-server.prev /usr/local/bin/tako-provision-app /usr/local/bin/tako-server-service /usr/local/bin/tako-server-install-refresh
     rm -f /etc/sudoers.d/tako /etc/tako/isolation.conf
     rm -rf /usr/local/libexec/tako
@@ -733,7 +743,7 @@ EOF
   cat > /etc/sudoers.d/tako <<EOF
 # Managed by Tako install-server.
 # Fixed root-owned helpers validate their arguments; no arbitrary root shell.
-$TAKO_USER ALL=(root) NOPASSWD: /usr/local/bin/tako-provision-app *, $TAKO_SERVER_INSTALL_REFRESH_HELPER *, $TAKO_SERVER_SERVICE_HELPER reload, $TAKO_SERVER_SERVICE_HELPER restart, $TAKO_SERVER_SERVICE_HELPER upgrade-companions, $TAKO_SERVER_SERVICE_HELPER configure *, $TAKO_SERVER_SERVICE_HELPER rollback, $TAKO_SERVER_SERVICE_HELPER cleanup-upgrade, $TAKO_SERVER_SERVICE_HELPER implode
+$TAKO_USER ALL=(root) NOPASSWD: /usr/local/bin/tako-provision-app *, $TAKO_SERVER_INSTALL_REFRESH_HELPER *, $TAKO_SERVER_SERVICE_HELPER reload, $TAKO_SERVER_SERVICE_HELPER restart, $TAKO_SERVER_SERVICE_HELPER upgrade-companions, $TAKO_SERVER_SERVICE_HELPER configure *, $TAKO_SERVER_SERVICE_HELPER rollback, $TAKO_SERVER_SERVICE_HELPER cleanup-upgrade, $TAKO_SERVER_SERVICE_HELPER reset, $TAKO_SERVER_SERVICE_HELPER implode
 EOF
   chmod 0440 /etc/sudoers.d/tako
 
@@ -955,7 +965,7 @@ install_native_network() {
     cp "$native_source" "$tmp_extract/native-helper.py"
     native_source="$tmp_extract/native-helper.py"
   else
-    native_expected="bd918d5e5a6a553de3986af9e03b4c2a3e104f70b9a9cad41eaeb4061dad0f77"
+    native_expected="2cf8aeed2c9eef7e14351e03b698e0b31aff363a8e16383b7dd5616969daa3fa"
     native_source="$tmp_extract/scripts/tako-network-helper.py"
     if [ ! -f "$native_source" ] || [ -L "$native_source" ]; then
       native_source="$tmp_extract/native-helper.py"
@@ -1328,113 +1338,6 @@ install_podman_runtime() {
   fi
 }
 
-apt_available_avif_packages() {
-  for apt_avif_pkg in libheif-plugin-aomenc libheif-plugin-aomdec libheif-plugin-dav1d; do
-    if apt-cache show "$apt_avif_pkg" >/dev/null 2>&1; then
-      printf '%s\n' "$apt_avif_pkg"
-    fi
-  done
-}
-
-install_apt_avif_plugins() {
-  apt_avif_pkgs="$(apt_available_avif_packages | tr '\n' ' ')"
-  if [ -n "$apt_avif_pkgs" ]; then
-    apt-get install -y $apt_avif_pkgs
-  fi
-}
-
-# dnf hosts fall into two groups: real Fedora, where "vips" installs
-# directly, and RHEL-family clones (AlmaLinux/Rocky/RHEL/CentOS Stream),
-# where no repo — including EPEL — ever carries it: Fedora's own package
-# page (https://packages.fedoraproject.org/pkgs/vips/vips/) only builds
-# Fedora branches, and that build requires glibc symbols RHEL9's glibc
-# 2.34 doesn't export. Retrying the plain install after enabling EPEL/CRB
-# can't succeed on the second group, so RHEL-family hosts go straight to
-# Remi's RPM repository (https://rpms.remirepo.net/), which builds vips
-# natively against each RHEL major version. This is also what libvips'
-# own current maintainer recommends for RHEL9:
-# https://github.com/libvips/pyvips/issues/356#issuecomment-1287872830
-dnf_install_with_retry() {
-  for dnf_attempt in 1 2 3; do
-    if dnf install -y --refresh --disablerepo='remi-modular*' "$@"; then
-      return 0
-    fi
-    if [ "$dnf_attempt" -eq 3 ]; then
-      return 1
-    fi
-    # Mirror metadata can change between resolving a mirror and downloading it.
-    dnf clean metadata
-    sleep 5
-  done
-}
-
-install_libvips_from_remi() {
-  el_version="$(rpm -E %rhel 2>/dev/null || true)"
-  case "$el_version" in
-    '' | *[!0-9]*)
-      echo "error: could not detect the RHEL major version (rpm -E %rhel) for Remi's repository" >&2
-      return 1
-      ;;
-  esac
-
-  dnf_install_with_retry epel-release || return 1
-  if need_cmd dnf config-manager; then
-    dnf config-manager --set-enabled crb || true
-  fi
-  # EPEL is already installed; its metadata is not needed to install this RPM.
-  if ! dnf_install_with_retry --disablerepo='epel*' "https://rpms.remirepo.net/enterprise/remi-release-${el_version}.rpm"; then
-    echo "error: failed to install Remi's repository configuration" >&2
-    return 1
-  fi
-  dnf config-manager --set-enabled remi || true
-
-  # install_weak_deps=False: vips' optional codec modules (heif, jxl,
-  # ImageMagick/GraphicsMagick, OpenSlide, Poppler) pull in a desktop-sized
-  # dependency chain (GTK, WebKit, PulseAudio, X11 fonts...) as recommends.
-  # tako-server only needs the base runtime library.
-  # libvips comes from the non-modular repository, not the PHP module streams.
-  dnf_install_with_retry --setopt=install_weak_deps=False vips
-}
-
-install_libvips_runtime() {
-  echo "Installing libvips runtime"
-  if need_cmd apt-get; then
-    apt-get update -y
-    apt_avif_pkgs=
-    apt_avif_pkgs="$(apt_available_avif_packages | tr '\n' ' ')"
-    for apt_vips_pkg in libvips42t64 libvips42 libvips; do
-      if apt-get install -y "$apt_vips_pkg" $apt_avif_pkgs; then
-        return
-      fi
-    done
-    return 1
-  elif need_cmd dnf; then
-    if dnf install -y vips; then
-      return
-    fi
-    install_libvips_from_remi
-  elif need_cmd yum; then
-    yum install -y libvips || yum install -y vips || {
-      yum install -y epel-release
-      yum install -y libvips || yum install -y vips
-    }
-  elif need_cmd pacman; then
-    pacman -Sy --noconfirm vips
-  elif need_cmd zypper; then
-    zypper --non-interactive install libvips42 || zypper --non-interactive install vips
-  else
-    echo "error: unsupported package manager; install libvips manually before starting tako-server" >&2
-    exit 1
-  fi
-}
-
-install_libvips_codec_runtime() {
-  if need_cmd apt-get; then
-    apt-get update -y
-    install_apt_avif_plugins || true
-  fi
-}
-
 missing_runtime_libraries() {
   _bin="$1"
   if ! need_cmd ldd; then
@@ -1449,26 +1352,6 @@ missing_runtime_libraries() {
       print lib
     }
   ' || true
-}
-
-install_missing_tako_server_runtime_deps() {
-  _bin="$1"
-  if ! need_cmd ldd; then
-    return
-  fi
-
-  missing="$(missing_runtime_libraries "$_bin")"
-  if [ -z "$missing" ]; then
-    install_libvips_codec_runtime
-    return
-  fi
-
-  if printf '%s\n' "$missing" | grep -Eq '^libvips(\.|$)'; then
-    install_libvips_runtime
-    return
-  fi
-
-  install_libvips_codec_runtime
 }
 
 verify_tako_server_runtime_deps() {
@@ -1699,7 +1582,6 @@ fi
 
 install -m 0755 "$tmp_bin" /usr/local/bin/tako-server
 echo "OK installed tako-server binary"
-install_missing_tako_server_runtime_deps /usr/local/bin/tako-server
 verify_tako_server_runtime_deps
 ensure_privileged_bind_capability
 

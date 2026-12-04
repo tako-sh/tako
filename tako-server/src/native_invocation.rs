@@ -6,10 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tako_core::network::NetworkInvocation;
-use tako_network::{
-    AppEnv, DeviceId, DeviceKind, EnrollmentRequest, LocalDeviceKeys, NetworkId,
-    services::CLOCK_SKEW_SECONDS,
-};
+use tako_network::{AppEnv, DeviceId, EnrollmentRequest, NetworkId, services::CLOCK_SKEW_SECONDS};
+#[cfg(any(target_os = "linux", test))]
+use tako_network::{DeviceKind, LocalDeviceKeys};
 
 const NAMESPACE: &str = "tako-network-invocation-v1";
 const LIFETIME: u64 = 30;
@@ -28,6 +27,7 @@ pub(crate) struct SignedInvocation {
     pub signature: String,
 }
 impl SignedInvocation {
+    #[cfg(any(target_os = "linux", test))]
     pub fn sign(
         keys: &LocalDeviceKeys,
         network: NetworkId,

@@ -209,16 +209,17 @@ where
                     Err(response) => return response,
                 };
                 if let Err(message) =
-                    inherit_scoped_backup(&state, &permissions, scope.as_ref(), &mut command)
-                {
-                    return error(StatusCode::INTERNAL_SERVER_ERROR, &message);
-                }
-                if let Err(message) =
                     authorize_command(&state, &permissions, scope.as_ref(), &command)
                 {
                     return error(StatusCode::FORBIDDEN, &message);
                 }
-                rpc_response(state.handle_command(command).await)
+                policy::keep_database_bindings(&permissions, &mut command);
+                let caller = if permissions.is_full() {
+                    crate::operations::Caller::Full
+                } else {
+                    crate::operations::Caller::Deploy
+                };
+                rpc_response(state.handle_command_as(command, caller).await)
             })
             .await
             {
@@ -258,7 +259,10 @@ where
             let command = Command::Status {
                 app: metadata.app.clone(),
             };
-            if authorize_command(&state, &permissions, Some(&scope), &command).is_err()
+            // Logs can contain secrets, so they need full access; allowing
+            // Status alone does not allow them.
+            if !permissions.is_full()
+                || authorize_command(&state, &permissions, Some(&scope), &command).is_err()
                 || upload::confined_logs(&state.runtime_config().data_dir, &metadata.app).is_err()
             {
                 return error(StatusCode::FORBIDDEN, "Log access denied");
@@ -321,26 +325,6 @@ where
     .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
 }
 
-/// Called under the management mutation lock after authenticating current authority.
-fn inherit_scoped_backup(
-    state: &ServerState,
-    permissions: &Permissions,
-    scope: Option<&AppEnv>,
-    command: &mut Command,
-) -> Result<(), String> {
-    if !permissions.server_admin
-        && let (Some(scope), Command::Deploy { backup, .. }) = (scope, command)
-        && backup.is_none()
-    {
-        *backup = state
-            .state_store
-            .get_backup(scope.as_str())
-            .map_err(|_| "Cannot read provisioned backup state".to_string())?
-            .map(Box::new);
-    }
-    Ok(())
-}
-
 fn authorize_command(
     state: &ServerState,
     permissions: &Permissions,
@@ -359,41 +343,18 @@ fn authorize_command(
     } else {
         None
     };
-    let ssl = scope
-        .map(|scope| state.state_store.get_ssl(scope.as_str()))
+    let databases: Option<std::collections::HashMap<String, tako_core::DatabaseBinding>> = scope
+        .map(|scope| state.state_store.get_app_databases(scope.as_str()))
         .transpose()
         .map_err(fail)?
-        .flatten()
-        .unwrap_or_default();
-    let credentials = scope
-        .map(|scope| state.state_store.get_runtime_credentials(scope.as_str()))
-        .transpose()
-        .map_err(fail)?;
-    let storages = scope
-        .map(|scope| state.state_store.get_storages(scope.as_str()))
-        .transpose()
-        .map_err(fail)?;
-    let backup = scope
-        .map(|scope| state.state_store.get_backup(scope.as_str()))
-        .transpose()
-        .map_err(fail)?
-        .flatten();
-    let app = match (
-        scope,
-        stored.as_ref(),
-        credentials.as_ref(),
-        storages.as_ref(),
-    ) {
-        (Some(scope), Some(stored), Some(runtime_credentials), Some(storages)) => {
-            Some(ProvisionedApp {
-                scope,
-                routes: &stored.routes,
-                ssl: &ssl,
-                runtime_credentials,
-                storages,
-                backup: backup.as_ref(),
-            })
-        }
+        .map(|bindings| {
+            bindings
+                .into_iter()
+                .map(|(name, binding)| (name, binding.binding))
+                .collect()
+        });
+    let app = match (scope, stored.as_ref(), databases.as_ref()) {
+        (Some(scope), Some(_), Some(databases)) => Some(ProvisionedApp { scope, databases }),
         _ => None,
     };
     policy::authorize_command(

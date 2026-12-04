@@ -30,6 +30,7 @@ use standby::{StandbyPromotionConfig, spawn_standby_monitor};
 use tasks::{
     spawn_health_monitoring, spawn_idle_monitoring, spawn_instance_event_bridge,
     spawn_instance_reconcile, spawn_management_http, spawn_management_socket,
+    spawn_workflow_retries,
 };
 
 pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
@@ -201,11 +202,10 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    // Before any app or workflow store opens app data: at a normal start, a
-    // restore that the previous server's death interrupted is rolled back to
-    // the original data. A standby, an upgrade reload, a promotion child, and
-    // a normal start while another server process (such as a hot standby)
-    // serves this data directory never roll one back.
+    // Only a normal start while no other server process (such as a hot
+    // standby) serves this data directory removes what interrupted release
+    // uploads left. A standby, an upgrade reload and a promotion child never
+    // do.
     let (recovery_mode, recovery_lease) = startup_recovery_mode(
         &data_dir,
         if standby {
@@ -216,12 +216,8 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             crate::operations::RecoveryMode::Primary
         },
     );
-    crate::operations::recover_interrupted_restores(&data_dir, recovery_mode);
-    if recovery_mode != crate::operations::RecoveryMode::Standby {
-        // A backup or restore that still runs, in another server process,
-        // holds the lock in its work directory.
-        crate::operations::sweep_backup_work_dirs(&data_dir, recovery_mode);
-    }
+    crate::operations::sweep_release_staging_dirs(&data_dir, recovery_mode);
+    crate::operations::sweep_retired_archive_state(&data_dir, recovery_mode);
     // This process takes its own shared lease below.
     drop(recovery_lease);
     let state = Arc::new(if let Some(reload_owner) = reload_owner {
@@ -242,19 +238,23 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             runtime,
         )?
     });
+    // Apps restored below reach their databases as soon as they start.
+    if !standby {
+        let server_id = native_config
+            .as_ref()
+            .map(|config| config.server_id.to_string());
+        if let Err(error) = rt.block_on(state.open_databases(server_id)) {
+            tracing::error!(%error, "Failed to open hosted databases");
+        }
+    }
     if let Err(e) = rt.block_on(async {
         let _guard = state.management_lock.lock().await;
         crate::drain_observer::spawn(&rt, state.clone());
         state.ensure_internal_socket_started()?;
-        if native_config.is_some() && !standby {
-            if state.is_draining() {
-                Ok(())
-            } else {
-                state.restore_apps_from_state_store(true).await
-            }
-        } else {
-            state.restore_from_state_store().await
-        }
+        // One app that cannot start must not keep the server, and so every
+        // other app and the management API, down: it stays in the error
+        // state with its last error until a deploy or start fixes it.
+        state.restore_from_state_store().await
     }) {
         tracing::error!("Failed to restore server state from SQLite: {}", e);
         return Err(e.into());
@@ -292,11 +292,18 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     spawn_instance_event_bridge(&rt, state.clone());
     spawn_health_monitoring(&rt, state.clone());
     spawn_instance_reconcile(&rt, state.clone());
+    spawn_workflow_retries(&rt, state.clone());
     spawn_idle_monitoring(&rt, state.clone());
     spawn_certificate_renewals(&rt, state.clone(), args.renewal_interval_hours);
     spawn_management_socket(&rt, state.clone(), socket_listener);
     if !standby {
-        state.clone().start_database_backups(rt.handle());
+        let database_network = native_config
+            .as_ref()
+            .zip(native_services.as_ref())
+            .map(|(config, proxy)| (config.server_id.to_string(), proxy.clone()));
+        if let Err(error) = rt.block_on(state.start_databases(database_network)) {
+            tracing::error!(%error, "Failed to start hosted databases");
+        }
         spawn_management_http(&rt, state.clone(), args.management_host.clone());
         #[cfg(target_os = "linux")]
         if let Some(handoff) = native_handoff {
@@ -314,7 +321,6 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if standby {
-        state.clone().start_unresolved_restore_watch(rt.handle());
         spawn_standby_monitor(
             &rt,
             StandbyPromotionConfig {
@@ -335,7 +341,7 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         http_port: args.http_port,
         https_port: args.https_port,
         enable_https: true,
-        dev_mode: cfg!(debug_assertions),
+        dev_mode: false,
         cert_dir,
         redirect_http_to_https: true,
         response_cache: None,
@@ -360,7 +366,6 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             &state.workflows,
             metrics::server(),
             prometheus::default_registry(),
-            rt.handle(),
         )?;
     }
     if !should_skip_cloudflare_ip_refresh() {
@@ -386,10 +391,11 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         cert_manager: Some(cert_manager),
         cold_start: state.cold_start(),
         cloudflare_ips,
-        channel_postgres_url: Some({
-            let state = state.clone();
-            Arc::new(move |app: &str| state.runtime_postgres_url(app))
-        }),
+        channel_target: {
+            let store = state.state_store.clone();
+            Arc::new(move |app: &str| crate::channels::ChannelTarget::for_app(&store, app))
+        },
+        direct_channel_stores: state.direct_channel_stores.clone(),
         channel_credentials_generation: state.channel_credentials_generation.clone(),
         channel_registry: state.channel_registry.clone(),
     })?;
@@ -405,11 +411,11 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// What startup recovery of backup restores may do. A normal start rolls
-/// back only while no other server process serves this data directory:
+/// What startup cleanup may do. A normal start removes what interrupted
+/// work left only while no other server process serves this data directory:
 /// each holds a shared drain activity lease, a hot standby included, whose
-/// app instances use the same app data. The returned exclusive lease keeps
-/// any from starting to serve until recovery is done.
+/// app instances use the same releases. The returned exclusive lease keeps
+/// any from starting to serve until cleanup is done.
 fn startup_recovery_mode(
     data_dir: &std::path::Path,
     mode: crate::operations::RecoveryMode,
@@ -425,13 +431,13 @@ fn startup_recovery_mode(
         Ok(Some(lease)) => (mode, Some(lease)),
         Ok(None) => {
             tracing::warn!(
-                "Another server process serves this data directory; this start only reports unfinished backup restores"
+                "Another server process serves this data directory; this start leaves interrupted release uploads in place"
             );
             (RecoveryMode::Successor, None)
         }
         Err(error) => {
             tracing::error!(
-                "Cannot tell whether another server process serves this data directory ({error}); this start only reports unfinished backup restores"
+                "Cannot tell whether another server process serves this data directory ({error}); this start leaves interrupted release uploads in place"
             );
             (RecoveryMode::Successor, None)
         }

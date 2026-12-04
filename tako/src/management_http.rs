@@ -123,21 +123,17 @@ impl ManagementClient {
 
     pub(crate) fn can_manage_server(&self) -> bool {
         match &self.signer {
-            ManagementAuth::Native(identity) => identity.permissions.server_admin,
+            ManagementAuth::Native(identity) => identity.permissions.is_full(),
             ManagementAuth::Legacy { .. } => true,
         }
     }
 
     pub(crate) fn scoped_apps(&self) -> Option<Vec<String>> {
         match &self.signer {
-            ManagementAuth::Native(identity) if !identity.permissions.server_admin => Some(
-                identity
-                    .permissions
-                    .deployments
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-            ),
+            ManagementAuth::Native(identity) => identity
+                .permissions
+                .deploy_scopes()
+                .map(|scopes| scopes.iter().map(ToString::to_string).collect()),
             _ => None,
         }
     }
@@ -384,6 +380,7 @@ fn management_rpc_timeout_for_command(command: &Command) -> Duration {
             Duration::from_secs((*timeout_seconds).min(3600) + 30)
         }
         Command::ResumeServer
+        | Command::PrepareReleaseUpload { .. }
         | Command::PrepareRelease { .. }
         | Command::PrepareDeploy { .. }
         | Command::CleanupPreparedDeploy { .. }
@@ -392,12 +389,30 @@ fn management_rpc_timeout_for_command(command: &Command) -> Duration {
         | Command::RunRelease { .. }
         | Command::Deploy { .. }
         | Command::Scale { .. }
-        | Command::BackupNow { .. }
-        | Command::RestoreDatabaseBackup { .. }
-        | Command::RestoreBackup { .. }
+        | Command::Start { .. }
         | Command::Stop { .. }
         | Command::Delete { .. }
-        | Command::Rollback { .. } => MANAGEMENT_DEPLOY_RPC_TIMEOUT,
+        | Command::Rollback { .. }
+        // A server waits for a pinned secret snapshot to replicate to it.
+        | Command::SecretsDigest { .. }
+        // Snapshots, restores, transfers, and queries can outlast a probe.
+        | Command::CreateDatabase { .. }
+        | Command::DeleteDatabase { .. }
+        | Command::ConfigureDatabaseBackup { .. }
+        | Command::GrantDatabases { .. }
+        | Command::SnapshotDatabase { .. }
+        | Command::ListDatabaseSnapshots { .. }
+        | Command::RestoreDatabase { .. }
+        | Command::QueryDatabase { .. }
+        | Command::QueryKv { .. }
+        | Command::MigrateDatabase { .. }
+        | Command::ResetDatabase { .. }
+        | Command::BeginDatabaseImport { .. }
+        | Command::DatabaseImportChunk { .. }
+        | Command::FinishDatabaseImport { .. }
+        | Command::BeginDatabaseExport { .. }
+        | Command::DatabaseExportChunk { .. }
+        | Command::FinishDatabaseExport { .. } => MANAGEMENT_DEPLOY_RPC_TIMEOUT,
         Command::Hello { .. }
         | Command::ServerInfo
         | Command::List
@@ -405,15 +420,10 @@ fn management_rpc_timeout_for_command(command: &Command) -> Duration {
         | Command::EnterUpgrading { .. }
         | Command::ExitUpgrading { .. }
         | Command::InjectChallengeToken { .. }
-        | Command::PrepareReleaseUpload { .. }
         | Command::CheckDeploySpace { .. }
-        | Command::ListDatabaseBackups { .. }
-        | Command::ListBackups { .. }
-        | Command::BackupStatus { .. }
-        | Command::BackupDownloadUrl { .. }
+        | Command::DatabaseStatus { .. }
         | Command::Status { .. }
         | Command::ListReleases { .. }
-        | Command::UpdateSecrets { .. }
         | Command::GetSecretsHash { .. }
         | Command::EnqueueRun { .. }
         | Command::Signal { .. }
@@ -431,7 +441,10 @@ fn management_rpc_timeout_for_command(command: &Command) -> Duration {
         | Command::FailRun { .. }
         | Command::DeferRun { .. }
         | Command::WaitForEvent { .. }
+        | Command::WaitForRun { .. }
         | Command::NetworkCall { .. }
+        | Command::Cache { .. }
+        | Command::Kv { .. }
         | Command::ChannelPublish { .. }
         | Command::ChannelClose { .. } => MANAGEMENT_RPC_TIMEOUT,
     }
@@ -610,8 +623,16 @@ mod tests {
     #[test]
     fn release_lifecycle_commands_use_long_rpc_timeout() {
         assert_eq!(
+            management_rpc_timeout_for_command(&Command::PrepareReleaseUpload {
+                app: "demo/production".into(),
+                version: "v1".into(),
+            }),
+            MANAGEMENT_DEPLOY_RPC_TIMEOUT
+        );
+        assert_eq!(
             management_rpc_timeout_for_command(&Command::Stop {
-                app: "demo/production".into()
+                app: "demo/production".into(),
+                service: None,
             }),
             MANAGEMENT_DEPLOY_RPC_TIMEOUT
         );
@@ -628,7 +649,7 @@ mod tests {
             management_rpc_timeout_for_command(&Command::PrepareRelease {
                 app: "demo".to_string(),
                 path: "/opt/tako/apps/demo/production/releases/v1".to_string(),
-                secrets: Default::default(),
+                secrets_digest: None,
                 force: false,
             }),
             MANAGEMENT_DEPLOY_RPC_TIMEOUT
@@ -640,11 +661,10 @@ mod tests {
                 path: "/opt/tako/apps/demo/production/releases/v1".to_string(),
                 routes: vec!["demo.tako.sh".to_string()],
                 source_ip: tako_core::SourceIpMode::Direct,
-                secrets: None,
-                runtime_credentials: None,
+                secrets_digest: None,
                 storages: None,
+                databases: None,
                 ssl: tako_core::SslBinding::default(),
-                backup: None,
                 force: false,
             }),
             MANAGEMENT_DEPLOY_RPC_TIMEOUT

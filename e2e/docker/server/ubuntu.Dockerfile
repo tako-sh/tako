@@ -1,10 +1,19 @@
-FROM docker:28.4.0-dind@sha256:2ceb471176ad51e37145d43ce7cbf0fa5d644a2b185bd537f0ef695fb3a37497 AS docker
+FROM docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679 AS docker
 
-FROM ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c
+FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
 
 ENV DEBIAN_FRONTEND=noninteractive
 
+# An Ubuntu mirror close to the builder, such as GitHub runners' Azure one;
+# without it, packages come from archive.ubuntu.com.
+ARG APT_MIRROR=
+
 RUN --mount=type=secret,id=proxy_ca,mode=0444 \
+  if [ -n "$APT_MIRROR" ]; then \
+    sed -i -e "s|http://archive.ubuntu.com/ubuntu|$APT_MIRROR|g" \
+      -e "s|http://security.ubuntu.com/ubuntu|$APT_MIRROR|g" \
+      /etc/apt/sources.list.d/ubuntu.sources; \
+  fi; \
   if [ -s /run/secrets/proxy_ca ]; then \
     export SSL_CERT_FILE=/run/secrets/proxy_ca CURL_CA_BUNDLE=/run/secrets/proxy_ca NODE_EXTRA_CA_CERTS=/run/secrets/proxy_ca; \
     printf 'Acquire::https::CaInfo "/run/secrets/proxy_ca";\n' > /tmp/e2e-apt.conf; \
@@ -23,7 +32,6 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
         curl \
         git \
         iptables \
-        libvips42 \
         netcat-openbsd \
         npm \
         sudo \
@@ -41,8 +49,9 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
 
 
 # The disposable host runs its own engine; never mount the executor's socket.
+# Docker 29 dind ships no containerd binary; dockerd starts its embedded one.
 COPY --from=docker /usr/local/bin/docker /usr/bin/docker
-COPY --from=docker /usr/local/bin/docker-proxy /usr/local/bin/docker-init /usr/local/bin/dockerd /usr/local/bin/containerd /usr/local/bin/containerd-shim-runc-v2 /usr/local/bin/runc /usr/local/bin/
+COPY --from=docker /usr/local/bin/docker-proxy /usr/local/bin/docker-init /usr/local/bin/dockerd /usr/local/bin/containerd-shim-runc-v2 /usr/local/bin/runc /usr/local/bin/
 COPY --from=docker /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 
 # Pre-install tako-server (with dummy binary, installer creates user/service)

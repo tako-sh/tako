@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -67,6 +67,12 @@ pub struct WorkerSpec {
     /// Storage bindings to hand the worker via fd 3.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub storages: HashMap<String, tako_core::StorageBinding>,
+    /// Database connections to hand the worker via fd 3.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub databases: HashMap<String, tako_core::DatabaseConnection>,
+    /// KV store connections to hand the worker via fd 3.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub kv: HashMap<String, tako_core::KvConnection>,
     /// Optional per-line log sink. When `Some`, the supervisor pipes
     /// stdout/stderr and forwards each line. When `None`, inherits the
     /// parent's stdio (production default — lets journald/systemd capture
@@ -76,9 +82,35 @@ pub struct WorkerSpec {
     pub isolation: Option<tako_spawn::ProcessIsolation>,
     /// Named worker groups. Empty uses a single default lane.
     pub lanes: Vec<WorkerLane>,
+    /// Workers run outside Tako, such as always-on Compose services. The
+    /// supervisor never spawns them; they claim work through the socket.
+    pub external: bool,
 }
 
 impl WorkerSpec {
+    /// A runtime whose workers Tako never spawns. `build` is the release the
+    /// workers run, which alone may register schedules.
+    pub fn external(app: &str, build: &str) -> Self {
+        Self {
+            app: app.to_string(),
+            workers: 0,
+            // Each worker sets its own concurrency (`TAKO_WORKER_CONCURRENCY`).
+            concurrency: u32::MAX,
+            idle_timeout_ms: 0,
+            command: Vec::new(),
+            cwd: PathBuf::new(),
+            env: HashMap::from([("TAKO_BUILD".to_string(), build.to_string())]),
+            secrets: HashMap::new(),
+            storages: HashMap::new(),
+            databases: HashMap::new(),
+            kv: HashMap::new(),
+            log_sink: None,
+            isolation: None,
+            lanes: Vec::new(),
+            external: true,
+        }
+    }
+
     /// Env vars this supervisor always sets for workers, independent of
     /// the caller-supplied `env`. Caller's `env` is layered on top.
     fn resolved_lanes(&self) -> Vec<WorkerLane> {
@@ -153,6 +185,10 @@ struct State {
 }
 
 impl WorkerSupervisor {
+    pub(crate) fn working_directory(&self) -> &Path {
+        &self.spec.cwd
+    }
+
     pub(crate) fn begin_drain(&self) {
         let mut state = self.state.lock();
         if state.shutting_down {
@@ -204,6 +240,9 @@ impl WorkerSupervisor {
     /// Launch all always-on workers. No-op when `workers == 0`
     /// (scale-to-zero: `wake()` spawns on demand).
     pub async fn start(&self) -> Result<(), SupervisorError> {
+        if self.spec.external {
+            return Ok(());
+        }
         let mut state = self.state.lock();
         for lane in self.spec.resolved_lanes() {
             for _ in 0..lane.workers {
@@ -233,6 +272,10 @@ impl WorkerSupervisor {
     }
 
     fn wake_lanes(&self, lanes: &[WorkerLane]) -> Result<(), SupervisorError> {
+        if self.spec.external {
+            // External workers poll for work and register their schedules.
+            return Ok(());
+        }
         let mut state = self.state.lock();
         if state.shutting_down {
             return Ok(());
@@ -279,6 +322,14 @@ impl WorkerSupervisor {
     /// possibly process the job.
     pub fn check_startup_health(&self) -> Result<(), String> {
         let mut state = self.state.lock();
+        if self.spec.external {
+            // The queue is durable: accept work while external workers start.
+            return if state.shutting_down {
+                Err("workflow runtime is draining".into())
+            } else {
+                Ok(())
+            };
+        }
         Self::process_exits(&mut state, self.spec.log_sink.as_ref());
         match Self::unhealthy_reason(&state) {
             Some(reason) => Err(reason),
@@ -488,9 +539,16 @@ impl WorkerSupervisor {
         #[cfg(unix)]
         let bootstrap_token = nanoid::nanoid!(32);
         #[cfg(unix)]
-        let (bootstrap_read_end, bootstrap_writer) =
-            create_bootstrap_pipe(&bootstrap_token, &self.spec.secrets, &self.spec.storages)
-                .map_err(SupervisorError::Spawn)?;
+        let (bootstrap_read_end, bootstrap_writer) = create_bootstrap_pipe(
+            &bootstrap_token,
+            tako_core::bootstrap::Bindings {
+                secrets: &self.spec.secrets,
+                storages: &self.spec.storages,
+                databases: &self.spec.databases,
+                kv: &self.spec.kv,
+            },
+        )
+        .map_err(SupervisorError::Spawn)?;
         #[cfg(unix)]
         let bootstrap_fd: RawFd = bootstrap_read_end.as_raw_fd();
         #[cfg(unix)]
@@ -602,13 +660,12 @@ fn join_secrets_writer_after_spawn(
 #[cfg(unix)]
 fn create_bootstrap_pipe(
     token: &str,
-    secrets: &HashMap<String, String>,
-    storages: &HashMap<String, tako_core::StorageBinding>,
+    bindings: tako_core::bootstrap::Bindings<'_>,
 ) -> std::io::Result<(
     std::os::fd::OwnedFd,
     std::thread::JoinHandle<std::io::Result<()>>,
 )> {
-    let bytes = tako_core::bootstrap::envelope_bytes(token, secrets, storages);
+    let bytes = tako_core::bootstrap::envelope_bytes(token, bindings);
     tako_spawn::create_payload_pipe(bytes)
 }
 
@@ -650,13 +707,20 @@ fn collect_worker_group_names(
     }
 }
 
-fn is_workflow_source(path: &std::path::Path) -> bool {
-    if path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts")
-        })
+/// Whether `path` is a JS definition file the SDK discovers: a source file
+/// that is not hidden, a `_`-prefixed helper or a type declaration. The
+/// deploy client and the server share it to agree on when a release runs
+/// workflows.
+pub fn is_js_definition_source(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.')
+        || name.starts_with('_')
+        || [".d.ts", ".d.mts", ".d.cts"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+        || !path.is_file()
     {
         return false;
     }
@@ -664,6 +728,19 @@ fn is_workflow_source(path: &std::path::Path) -> bool {
         path.extension().and_then(|ext| ext.to_str()),
         Some("ts" | "tsx" | "js" | "mjs" | "mts")
     )
+}
+
+/// Whether a JS release's `workflows/` directory defines any workflow.
+pub fn has_js_workflow_sources(workflows_dir: &std::path::Path) -> bool {
+    std::fs::read_dir(workflows_dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| is_js_definition_source(&entry.path()))
+    })
+}
+
+fn is_workflow_source(path: &std::path::Path) -> bool {
+    is_js_definition_source(path)
 }
 
 fn collect_worker_names_from_source(source: &str, names: &mut std::collections::BTreeSet<String>) {

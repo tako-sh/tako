@@ -1,6 +1,6 @@
-FROM docker:28.4.0-dind@sha256:2ceb471176ad51e37145d43ce7cbf0fa5d644a2b185bd537f0ef695fb3a37497 AS docker
+FROM docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679 AS docker
 
-FROM almalinux:10@sha256:5a4b41a427c9717be8f4ac2a32aa22efbae5f9124fbcb79a6765394f312acfe8
+FROM almalinux:10@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375
 
 RUN --mount=type=secret,id=proxy_ca,mode=0444 \
   if [ -s /run/secrets/proxy_ca ]; then \
@@ -26,28 +26,10 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
-# The dummy server below has no dynamic dependencies. Install the real server's
-# image runtime here so every fixture does not need to bootstrap Remi again.
-RUN --mount=type=secret,id=proxy_ca,mode=0444 \
-  set -eu; \
-  cp /etc/dnf/dnf.conf /tmp/e2e-dnf.conf; \
-  trap 'cp /tmp/e2e-dnf.conf /etc/dnf/dnf.conf; rm -f /tmp/e2e-dnf.conf' EXIT; \
-  if [ -s /run/secrets/proxy_ca ]; then \
-    printf '\nsslcacert=/run/secrets/proxy_ca\n' >> /etc/dnf/dnf.conf; \
-  fi; \
-  printf '\nmax_parallel_downloads=1\n' >> /etc/dnf/dnf.conf; \
-  dnf install -y epel-release dnf-plugins-core; \
-  dnf config-manager --set-enabled crb; \
-  dnf install -y --disablerepo='epel*' "https://rpms.remirepo.net/enterprise/remi-release-$(rpm -E %rhel).rpm"; \
-  dnf config-manager --set-enabled remi; \
-  dnf install -y --disablerepo='remi-modular*' --setopt=install_weak_deps=False vips; \
-  dnf clean all; \
-  rm -rf /var/cache/dnf
-
-
 # The disposable host runs its own engine; never mount the executor's socket.
+# Docker 29 dind ships no containerd binary; dockerd starts its embedded one.
 COPY --from=docker /usr/local/bin/docker /usr/bin/docker
-COPY --from=docker /usr/local/bin/docker-proxy /usr/local/bin/docker-init /usr/local/bin/dockerd /usr/local/bin/containerd /usr/local/bin/containerd-shim-runc-v2 /usr/local/bin/runc /usr/local/bin/
+COPY --from=docker /usr/local/bin/docker-proxy /usr/local/bin/docker-init /usr/local/bin/dockerd /usr/local/bin/containerd-shim-runc-v2 /usr/local/bin/runc /usr/local/bin/
 COPY --from=docker /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 
 # Pre-install tako-server (with dummy binary, installer creates user/service)
@@ -92,7 +74,6 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
   if [ -s /run/secrets/proxy_ca ]; then \
     printf '\nsslcacert=/run/secrets/proxy_ca\n' >> /etc/dnf/dnf.conf; \
   fi; \
-  dnf config-manager --set-disabled 'remi-modular*'; \
   dnf makecache; \
   dnf clean packages
 

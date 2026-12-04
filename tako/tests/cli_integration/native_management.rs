@@ -34,20 +34,18 @@ fn admit(
             now,
         )
         .unwrap();
+    let client = matches!(kind, MemberKind::Laptop).then(|| request.name.clone());
     let member = snapshot
         .approve(
             verified,
             Approval {
                 kind,
-                permissions: Permissions {
-                    network_admin: true,
-                    server_admin: true,
-                    ..Default::default()
-                },
+                permissions: Permissions::Full,
                 approved_by: approver,
-                independent_admin: false,
+                independent_root: false,
                 created_at: now,
                 expires_at: None,
+                client,
             },
         )
         .unwrap();
@@ -99,6 +97,9 @@ impl Fixture {
             None,
         );
         let mut trusted_servers = BTreeMap::new();
+        // Approve each server against the laptop-only registry so fixtures can
+        // model registries from before active server names had to be unique.
+        let laptop_only = snapshot.clone();
         for (index, name) in names.iter().enumerate() {
             let server_keys = LocalDeviceKeys::generate().unwrap();
             let request = server_keys
@@ -118,13 +119,15 @@ impl Fixture {
                 https_spki_sha256: None,
                 corrosion_ca_certificate_pem: None,
             };
+            let mut scratch = laptop_only.clone();
             admit(
-                &mut snapshot,
+                &mut scratch,
                 &server_keys,
                 request,
                 MemberKind::Server(info.clone()),
                 Some(own.clone()),
             );
+            snapshot.members.push(scratch.members.pop().unwrap());
             trusted_servers.insert(id, info);
         }
         let servers = trusted_servers.keys().cloned().collect();
@@ -141,7 +144,8 @@ impl Fixture {
         fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
         fs::write(
             tako_home.join("networks/identities.json"),
-            serde_json::to_vec(&serde_json::json!([{"id":network,"device":own}])).unwrap(),
+            serde_json::to_vec(&serde_json::json!([{"id":network,"device":own,"alias":"fleet"}]))
+                .unwrap(),
         )
         .unwrap();
         fs::write(tako_home.join("config.toml"), "").unwrap();
@@ -178,10 +182,11 @@ impl Fixture {
         let index_path = self.tako_home.join("networks/identities.json");
         let mut index: Vec<serde_json::Value> =
             serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
-        let other_index: Vec<serde_json::Value> = serde_json::from_slice(
+        let mut other_index: Vec<serde_json::Value> = serde_json::from_slice(
             &fs::read(other.tako_home.join("networks/identities.json")).unwrap(),
         )
         .unwrap();
+        other_index[0]["alias"] = "fleet-2".into();
         index.extend(other_index);
         fs::write(index_path, serde_json::to_vec(&index).unwrap()).unwrap();
     }
@@ -206,8 +211,8 @@ fn same_named_networks_keep_distinct_servers_and_lifecycle_selectors() {
     let status = first.status();
     let servers = status["servers"].as_array().unwrap();
     assert_eq!(servers.len(), 2);
-    for fixture in [&first, &second] {
-        let expected = format!("fleet/{}/edge", fixture.profile.snapshot.network.id);
+    for (fixture, alias) in [(&first, "fleet"), (&second, "fleet-2")] {
+        let expected = format!("{alias}/edge");
         assert!(servers.iter().any(|server| server["name"] == expected));
         // Project selection uses the network ID and the same unique selector.
         fs::write(first.directory.path().join("tako.toml"), format!(
@@ -218,8 +223,8 @@ fn same_named_networks_keep_distinct_servers_and_lifecycle_selectors() {
             &[
                 "--ci",
                 "--dry-run",
-                "backups",
-                "now",
+                "scale",
+                "2",
                 "--env",
                 "production",
                 "--server",
@@ -237,8 +242,8 @@ fn same_named_networks_keep_distinct_servers_and_lifecycle_selectors() {
             "--dry-run",
             "network",
             "server",
-            "uninstall",
-            "fleet/edge",
+            "remove",
+            "edge",
             "--yes",
         ],
         first.directory.path(),
@@ -247,7 +252,7 @@ fn same_named_networks_keep_distinct_servers_and_lifecycle_selectors() {
     );
     assert!(!ambiguous.status.success());
     assert!(
-        stderr_str(&ambiguous).contains("not found"),
+        stderr_str(&ambiguous).contains("Pass --network"),
         "{}",
         stderr_str(&ambiguous)
     );
@@ -260,19 +265,25 @@ fn deploy_ignores_unrelated_inactive_networks_but_rejects_a_selected_inactive_ne
         let mut stale = Fixture::with_servers(&["edge"]);
         let own = stale.profile.snapshot.network.initial_admin.clone();
         if revoked {
-            let revocation = stale
+            // Another device revoked this one.
+            let member = stale
                 .profile
                 .snapshot
-                .plan_revocation(
-                    tako_network::RevocationId::random().unwrap(),
-                    &own,
-                    &own,
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs(),
-                )
+                .members
+                .iter()
+                .find(|member| member.device_id == own)
                 .unwrap();
+            let revocation = tako_network::Revocation::of(
+                tako_network::RevocationId::random().unwrap(),
+                member,
+                own.clone(),
+                Default::default(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .unwrap();
             stale.profile.snapshot.revocations.push(revocation);
         } else {
             stale
@@ -360,20 +371,20 @@ fn selected_environment_ignores_another_environments_inactive_secret_cache() {
     );
 
     let edit = run_tako_with_stdin_and_env(
-        &["--ci", "secrets", "set", "TOKEN", "--env", "production"],
+        &["--ci", "secret", "set", "TOKEN", "--env", "production"],
         healthy.directory.path(),
         "local-value\n",
         &healthy.home,
         &healthy.tako_home,
     );
     assert!(edit.status.success(), "{}", stderr_str(&edit));
-    let path = healthy.directory.path().join(".tako/secrets.local.json");
+    let path = healthy.directory.path().join(".tako/state.local.json");
     let before = fs::read(&path).unwrap();
     let state: serde_json::Value = serde_json::from_slice(&before).unwrap();
     assert!(state["environments"].get("production").is_some());
     assert!(state["environments"].get("staging").is_none());
     let rejected = run_tako_with_stdin_and_env(
-        &["--ci", "secrets", "set", "TOKEN", "--env", "staging"],
+        &["--ci", "secret", "set", "TOKEN", "--env", "staging"],
         healthy.directory.path(),
         "must-not-be-written\n",
         &healthy.home,
@@ -455,9 +466,8 @@ fn project_native_environment_never_falls_back_to_legacy_inventory() {
     fs::write(directory.path().join("tako.toml"), format!("name = 'demo'\nimage = 'example/demo:latest'\n[envs.production]\nnetwork = '{id}'\nroute = 'demo.example.com'\n")).unwrap();
     for command in [
         vec!["logs"],
-        vec!["scale", "2"],
-        vec!["releases", "list"],
-        vec!["backups", "status"],
+        vec!["scale", "2", "--env", "production"],
+        vec!["release", "list"],
         vec!["deploy", "--yes"],
     ] {
         let mut args = vec!["--ci", "--dry-run"];
@@ -466,11 +476,82 @@ fn project_native_environment_never_falls_back_to_legacy_inventory() {
         assert!(!output.status.success(), "{args:?}");
         let error = stderr_str(&output);
         assert!(
-            error.contains(&format!("Network '{id}' is not configured")),
+            error.contains(&id) && error.contains("hasn't joined"),
             "{args:?}: {error}"
         );
         assert!(!error.contains("No SSH keys"), "{args:?}: {error}");
     }
+}
+
+#[test]
+fn secret_network_recording_uses_only_the_selected_config() {
+    let fixture = Fixture::with_servers(&["edge"]);
+    let project = fixture.directory.path();
+    let original =
+        "# deployment\nname = 'demo'\n[envs.production]\nroute = 'demo.example.test' # public\n";
+    let default = project.join("tako.toml");
+    let alternate = project.join("release.toml");
+    fs::write(&default, original).unwrap();
+    fs::write(&alternate, original).unwrap();
+
+    let preview = run_tako_with_env(
+        &[
+            "--ci",
+            "--config",
+            "release",
+            "--network",
+            "fleet",
+            "--dry-run",
+            "secret",
+            "sync",
+            "--env",
+            "production",
+        ],
+        project,
+        &fixture.home,
+        &fixture.tako_home,
+    );
+    assert!(preview.status.success(), "{}", stderr_str(&preview));
+    assert_eq!(fs::read_to_string(&alternate).unwrap(), original);
+    assert!(!project.join(".tako").exists());
+
+    let set = run_tako_with_stdin_and_env(
+        &[
+            "--ci",
+            "--config",
+            "release",
+            "--network",
+            "fleet",
+            "secret",
+            "set",
+            "TOKEN",
+            "--env",
+            "production",
+        ],
+        project,
+        "local draft",
+        &fixture.home,
+        &fixture.tako_home,
+    );
+    assert!(set.status.success(), "{}", stderr_str(&set));
+    let written = fs::read_to_string(&alternate).unwrap();
+    assert!(written.starts_with(original), "{written}");
+    let config: toml::Value = toml::from_str(&written).unwrap();
+    assert_eq!(
+        config["envs"]["production"]["network"].as_str(),
+        Some(fixture.profile.snapshot.network.id.to_string().as_str())
+    );
+    assert_eq!(fs::read_to_string(&default).unwrap(), original);
+    assert!(!project.join(".tako/project.json").exists());
+
+    let list = run_tako_with_env(
+        &["--ci", "--config", "release", "--json", "secret", "list"],
+        project,
+        &fixture.home,
+        &fixture.tako_home,
+    );
+    assert!(list.status.success(), "{}", stderr_str(&list));
+    assert!(stdout_str(&list).contains("TOKEN") || stderr_str(&list).contains("TOKEN"));
 }
 
 #[test]
@@ -486,19 +567,19 @@ fn secret_sync_dry_run_preserves_drafts_with_retry_expired() {
     )
     .unwrap();
     let set = run_tako_with_stdin_and_env(
-        &["--ci", "secrets", "set", "TOKEN", "--env", "production"],
+        &["--ci", "secret", "set", "TOKEN", "--env", "production"],
         project,
         "local draft",
         &fixture.home,
         &fixture.tako_home,
     );
     assert!(set.status.success(), "{}", stderr_str(&set));
-    let draft = project.join(".tako/secrets.local.json");
+    let draft = project.join(".tako/state.local.json");
     let before = fs::read(&draft).unwrap();
     let preview = run_tako_with_env(
         &[
             "--ci",
-            "secrets",
+            "secret",
             "sync",
             "--env",
             "production",
@@ -614,8 +695,8 @@ fn project_operations_use_each_apps_placement_on_a_shared_network() {
                 &[
                     "--ci",
                     "--dry-run",
-                    "backups",
-                    "now",
+                    "scale",
+                    "2",
                     "--env",
                     "production",
                     "--server",

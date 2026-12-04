@@ -8,7 +8,7 @@ the transport and trust-chain work below has been implemented and verified.
 
 | Surface | Choice | Security boundary |
 | --- | --- | --- |
-| Native secret-key envelopes, including shared backup keys | HPKE X-Wing (X25519 + ML-KEM-768), HKDF-SHA256, AES-256-GCM | Fresh encapsulation per envelope; static recipients, no forward secrecy after recipient-key compromise |
+| Native secret-key envelopes | HPKE X-Wing (X25519 + ML-KEM-768), HKDF-SHA256, AES-256-GCM | Fresh encapsulation per envelope; static recipients, no forward secrecy after recipient-key compromise |
 | Native enrollment, RPCs, service leases, channel challenges, invocation proofs | Mandatory Ed25519 **and** ML-DSA-65 | Both sign the same versioned, namespace-bound transcript; all verifiers use the admitted key pair |
 | Native management HTTPS | TLS 1.3, X25519MLKEM768, ML-DSA-65 CA/leaf and handshake signatures, AES-256-GCM or ChaCha20-Poly1305 | Only the pinned CA; no classical KEX/signature fallback, TLS 1.2, resumption or early data |
 | Bootstrap/admin SSH and native interactive SSH | `mlkem768x25519-sha256` only | PQ session confidentiality; host/user authentication remains classical |

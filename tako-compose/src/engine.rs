@@ -42,6 +42,38 @@ impl ServiceContainer {
 }
 
 impl ComposeRuntime {
+    pub async fn container_healthy(&self, id: &str) -> Result<bool, String> {
+        let Some(container) = inspect_container(id, self.development).await? else {
+            return Ok(false);
+        };
+        if !container.healthy() {
+            return Ok(false);
+        }
+        let Some(port) = container.port else {
+            return Ok(false);
+        };
+        if let Some(sdk) = self.sdk_for(&container.service) {
+            return Ok(sdk_ready(port, &sdk.health_host, &sdk.token).await);
+        }
+        Ok(http_ready(port).await)
+    }
+
+    /// The runtime of an `sdk: true` service, which answers Tako's SDK check.
+    fn sdk_for(&self, service: &str) -> Option<&crate::SdkRuntime> {
+        self.sdk.as_ref().filter(|_| self.config.is_sdk(service))
+    }
+
+    /// Why an HTTP app's container is not ready, for deploy and dev errors.
+    pub fn readiness_error(&self, service: &str) -> String {
+        if self.sdk_for(service).is_some() {
+            format!(
+                "service '{service}' is marked sdk: true but didn't answer Tako's SDK health check"
+            )
+        } else {
+            format!("Compose service '{service}' did not become ready")
+        }
+    }
+
     pub async fn containers(&self) -> Result<Vec<ServiceContainer>, String> {
         project_containers(&self.project, self.development).await
     }
@@ -174,6 +206,68 @@ impl ComposeRuntime {
         }
         Ok(())
     }
+}
+
+/// A published TCP port can be accepted by docker-proxy before the container
+/// listens. Require an HTTP response from the app; any status (including 404
+/// or 405) is sufficient, without requiring an application health endpoint.
+async fn http_ready(port: u16) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        stream
+            .write_all(b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut prefix = [0u8; 12];
+        stream.read_exact(&mut prefix).await?;
+        Ok::<_, std::io::Error>(
+            (&prefix[..9] == b"HTTP/1.0 " || &prefix[..9] == b"HTTP/1.1 ")
+                && (b'1'..=b'5').contains(&prefix[9])
+                && prefix[10..].iter().all(u8::is_ascii_digit),
+        )
+    })
+    .await
+    .is_ok_and(|result| result.unwrap_or(false))
+}
+
+/// SDK readiness: `GET /status` on the app's internal host with its token.
+/// The SDK answers with a success status that echoes the token, which a
+/// plain server on the same port cannot.
+async fn sdk_ready(port: u16, host: &str, token: &str) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const TOKEN_HEADER: &str = "x-tako-internal-token";
+    let request = format!(
+        "GET /status HTTP/1.1\r\nHost: {host}\r\n{TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        stream.write_all(request.as_bytes()).await?;
+        let mut response = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !response.windows(4).any(|w| w == b"\r\n\r\n") && response.len() < 8192 {
+            let read = stream.read(&mut chunk).await?;
+            if read == 0 {
+                break;
+            }
+            response.extend_from_slice(&chunk[..read]);
+        }
+        let response = String::from_utf8_lossy(&response);
+        let mut lines = response.split("\r\n");
+        let status = lines.next().unwrap_or_default();
+        let success = status
+            .split(' ')
+            .nth(1)
+            .is_some_and(|code| code.len() == 3 && code.starts_with('2'));
+        let echoed = lines
+            .take_while(|line| !line.is_empty())
+            .filter_map(|line| line.split_once(':'))
+            .any(|(name, value)| {
+                name.trim().eq_ignore_ascii_case(TOKEN_HEADER) && value.trim() == token
+            });
+        Ok::<_, std::io::Error>(status.starts_with("HTTP/1.") && success && echoed)
+    })
+    .await
+    .is_ok_and(|result| result.unwrap_or(false))
 }
 
 pub(crate) async fn stop_container(id: &str, development: bool) -> Result<(), String> {
@@ -311,6 +405,73 @@ fn escape_interpolation(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn readiness_requires_an_http_response_instead_of_a_proxy_tcp_accept() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (response, expected) in [
+            (b"".as_slice(), false),
+            (
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".as_slice(),
+                true,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 256];
+                let length = stream.read(&mut request).await.unwrap();
+                assert!(request[..length].starts_with(b"HEAD / HTTP/1.1"));
+                stream.write_all(response).await.unwrap();
+            });
+            assert_eq!(http_ready(port).await, expected);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_readiness_requires_success_and_the_echoed_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (response, expected) in [
+            (
+                "HTTP/1.1 200 OK\r\nx-tako-internal-token: secret\r\nContent-Length: 0\r\n\r\n",
+                true,
+            ),
+            // A plain server that answers every request is not an SDK.
+            ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", false),
+            (
+                "HTTP/1.1 200 OK\r\nX-Tako-Internal-Token: other\r\n\r\n",
+                false,
+            ),
+            (
+                "HTTP/1.1 403 Forbidden\r\nx-tako-internal-token: secret\r\n\r\n",
+                false,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 512];
+                let length = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..length]).into_owned();
+                assert!(request.starts_with("GET /status HTTP/1.1\r\n"), "{request}");
+                assert!(request.contains("Host: shop.tako\r\n"), "{request}");
+                assert!(
+                    request.contains("x-tako-internal-token: secret\r\n"),
+                    "{request}"
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            assert_eq!(
+                sdk_ready(port, "shop.tako", "secret").await,
+                expected,
+                "{response}"
+            );
+            server.await.unwrap();
+        }
+    }
 
     #[test]
     fn resolved_values_survive_compose_interpolation() {

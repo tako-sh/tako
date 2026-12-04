@@ -80,23 +80,15 @@ fn migrate_schema_on(
         )?;
     }
 
-    if from_version < 7 {
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS app_backups (
-                app TEXT NOT NULL PRIMARY KEY,
-                encrypted_data BLOB NOT NULL
-            );",
-        )?;
+    if from_version < 15 {
+        // Continuous WAL capture was replaced by hosted database snapshots.
+        tx.execute_batch("DROP TABLE IF EXISTS database_replicas;")?;
     }
 
-    if from_version < 8 {
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS app_runtime_credentials (
-                app TEXT NOT NULL PRIMARY KEY,
-                encrypted_data BLOB NOT NULL
-            );",
-        )?;
-    }
+    // `app_backups` (app data archives) and `app_runtime_credentials` (the
+    // Postgres URL of workflow and channel stores) are no longer used. An
+    // earlier server process still reads them while a reload hands over,
+    // so a later schema version drops them.
 
     ensure_schema_objects(tx)?;
     let has_deadline: bool = tx.query_row(
@@ -105,6 +97,17 @@ fn migrate_schema_on(
     )?;
     if !has_deadline {
         tx.execute_batch("ALTER TABLE server_drain ADD COLUMN deadline_unix_ms INTEGER NOT NULL DEFAULT 0 CHECK(deadline_unix_ms >= 0);")?;
+    }
+    // Hosted databases created before KV stores existed are SQLite.
+    let has_engine: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('databases') WHERE name = 'engine')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_engine {
+        tx.execute_batch(
+            "ALTER TABLE databases ADD COLUMN engine TEXT NOT NULL DEFAULT 'sqlite';",
+        )?;
     }
     ensure_default_rows(tx)?;
     tx.execute_batch(&format!("PRAGMA user_version = {STATE_SCHEMA_VERSION};"))?;
@@ -153,7 +156,7 @@ fn ensure_schema_objects(conn: &rusqlite::Connection) -> Result<(), StateStoreEr
             encrypted_data BLOB NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS app_runtime_credentials (
+        CREATE TABLE IF NOT EXISTS app_compose_tokens (
             app TEXT NOT NULL PRIMARY KEY,
             encrypted_data BLOB NOT NULL
         );
@@ -173,6 +176,13 @@ fn ensure_schema_objects(conn: &rusqlite::Connection) -> Result<(), StateStoreEr
             encrypted_data BLOB NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS app_release_routing (
+            app TEXT NOT NULL,
+            version TEXT NOT NULL,
+            routing TEXT NOT NULL,
+            PRIMARY KEY (app, version)
+        );
+
         CREATE TABLE IF NOT EXISTS app_compose_scales (
             app TEXT NOT NULL,
             service TEXT NOT NULL,
@@ -180,17 +190,31 @@ fn ensure_schema_objects(conn: &rusqlite::Connection) -> Result<(), StateStoreEr
             PRIMARY KEY (app, service)
         );
 
+        CREATE TABLE IF NOT EXISTS app_lifecycle (
+            app TEXT NOT NULL PRIMARY KEY,
+            stopped INTEGER NOT NULL CHECK (stopped IN (0, 1)),
+            compose_stopped TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS app_compose_pending (
             app TEXT NOT NULL PRIMARY KEY,
             project TEXT NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS database_replicas (
+        CREATE TABLE IF NOT EXISTS databases (
+            name TEXT NOT NULL PRIMARY KEY,
+            generation TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            encrypted_data BLOB NOT NULL,
+            engine TEXT NOT NULL DEFAULT 'sqlite'
+        );
+
+        CREATE TABLE IF NOT EXISTS app_databases (
             app TEXT NOT NULL PRIMARY KEY,
             encrypted_data BLOB NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS app_backups (
+        CREATE TABLE IF NOT EXISTS database_grants (
             app TEXT NOT NULL PRIMARY KEY,
             encrypted_data BLOB NOT NULL
         );",

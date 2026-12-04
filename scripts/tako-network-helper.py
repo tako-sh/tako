@@ -115,7 +115,7 @@ def validate(data, ident):
             result['listen_port'] != 8787, 'listen_port must be 443 or 1024..65535 except reserved gossip port 8787')
     result['ssh_port'] = data.get('ssh_port', 22)
     require(type(result['ssh_port']) is int and 1 <= result['ssh_port'] <= 65535 and
-            result['ssh_port'] not in (53, 80, 443, 9844, 9850), 'invalid or reserved SSH port')
+            result['ssh_port'] not in (53, 80, 443, 9844, 9845, 9847, 9848, 9850), 'invalid or reserved SSH port')
     require(isinstance(data['peers'], list) and len(data['peers']) <= 256, 'too many peers')
     prefix = ipaddress.IPv6Network(result['address'].split('/')[0] + '/48', strict=False)
     ids, addresses, keys = {result['device_id']}, {result['address']}, set()
@@ -296,7 +296,7 @@ def firewall(state):
             if peer['kind'] == 'server':
                 lines.append(f'{match} udp dport 8787 accept')
                 lines.append(f'{match} udp sport 8787 ct state established ct direction reply accept')
-                lines.append(f'{match} tcp dport 9850 accept')
+                lines.append(f'{match} tcp dport {{ 9847, 9848, 9850 }} accept')
             if 'ssh_public_key' in peer:
                 lines.append(f'{match} tcp dport {config.get("ssh_port", 22)} accept')
             lines.append(f'{match} tcp dport {{ 53, 80, 443, 9844 }} accept')
@@ -311,7 +311,7 @@ def firewall(state):
             lines.append(f'{match} tcp dport {{ 53, 80 }} accept')
             lines.append(f'{match} udp dport 53 accept')
             lines.append(f'iifname "{name}" drop')
-    lines.extend(['udp dport 8787 drop', 'tcp dport 9850 drop', '}',
+    lines.extend(['udp dport 8787 drop', 'tcp dport { 9847, 9848, 9850 } drop', '}',
                   'chain forward { type filter hook forward priority -10; policy accept;'])
     for ident in state['networks']:
         lines.extend([f'iifname "{interface(ident)}" drop', f'oifname "{interface(ident)}" drop'])
@@ -322,14 +322,53 @@ def firewall(state):
     return '\n'.join(lines) + '\n'
 
 
-def ssh_authorizations(state):
+LOOPBACK_FORWARDING = ('permitopen="127.0.0.1:*",permitopen="localhost:*",permitopen="[::1]:*",'
+                       'permitlisten="localhost:1"')
+NO_FORWARDING = 'no-port-forwarding'
+_forwarding = None
+
+
+def sshd_version(output):
+    match = re.search(r'OpenSSH_(\d+)\.(\d+)', output)
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def forwarding_options():
+    """Key options for port forwarding that this host's sshd can parse.
+
+    sshd ignores a key line with an option it does not know, so an unsupported
+    option would lock every network administrator out. permitlisten needs
+    OpenSSH 7.8; older or unidentified servers keep forwarding disabled.
+    """
+    global _forwarding
+    if _forwarding is None:
+        try:
+            # Recent sshd prints its version for -V; older ones print it in
+            # the usage text for the unknown option.
+            result = subprocess.run(['/usr/sbin/sshd', '-V'], capture_output=True, text=True,
+                                    timeout=5, check=False)
+            version = sshd_version(result.stdout + result.stderr)
+        except (OSError, subprocess.SubprocessError):
+            version = None
+        _forwarding = LOOPBACK_FORWARDING if version and version >= (7, 8) else NO_FORWARDING
+    return _forwarding
+
+
+def ssh_authorizations(state, forwarding=None):
+    forwarding = forwarding or forwarding_options()
     lines = []
     for config in state['networks'].values():
         for peer in config['peers']:
             if 'ssh_public_key' in peer:
                 ip = peer['address'].split('/')[0]
-                lines.append(f'from="{ip}",no-agent-forwarding,no-X11-forwarding,no-port-forwarding '
-                             f'{peer["ssh_public_key"]}')
+                # Local forwarding reaches only the server's loopback, which the
+                # shell this key grants can already reach; it lets `ssh -L` and
+                # editors such as VS Code Remote-SSH work. OpenSSH has no key
+                # option that disables remote forwarding alone, so permitlisten
+                # names privileged port 1, which the unprivileged tako account
+                # can never bind: every `-R` request is refused.
+                lines.append(f'from="{ip}",no-agent-forwarding,no-X11-forwarding,'
+                             f'{forwarding} {peer["ssh_public_key"]}')
     return '\n'.join(sorted(set(lines))) + ('\n' if lines else '')
 
 
@@ -583,7 +622,7 @@ class Host:
             require(active == 'active', 'native service DNS requires active systemd-resolved')
             dev = interface(ident)
             installed = {'dns': [config['address'].split('/')[0]],
-                         'domain': ['~' + ident + '.tako.internal'], 'default-route': ['no']}
+                         'domain': ['~tako'], 'default-route': ['no']}
             current = {setting: self.dns_values(dev, setting) for setting in installed}
             previous = config.get('dns_settings')
             if previous:

@@ -5,6 +5,7 @@ use clap::Subcommand;
 use std::collections::BTreeSet;
 use std::path::Path;
 
+mod clear;
 mod key;
 mod sync;
 #[cfg(test)]
@@ -100,6 +101,17 @@ pub enum SecretCommands {
         /// Publish current drafts as new operations when a previous retry expired
         #[arg(long)]
         retry_expired: bool,
+    },
+
+    /// Delete every app secret in an environment from its network now
+    Clear {
+        /// Environment to clear
+        #[arg(long)]
+        env: String,
+
+        /// Confirm without prompting
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 
     /// Manage encryption keys used for secrets
@@ -238,7 +250,7 @@ async fn run_async(
             crate::network::secrets::migrate(&context.project_dir)?;
             output::success("Migrated secrets to this worktree's local drafts");
             output::hint(
-                "Commit the deletion of .tako/secrets.json. Deploy or run `tako secrets sync` to publish the drafts; Git history is unchanged.",
+                "Commit the deletion of .tako/secrets.json. Deploy or run `tako secret sync` to publish the drafts; Git history is unchanged.",
             );
             Ok(())
         }
@@ -261,6 +273,7 @@ async fn run_async(
         SecretCommands::Sync { env, retry_expired } => {
             sync_secrets(&context, env.as_deref(), retry_expired).await
         }
+        SecretCommands::Clear { env, yes } => clear::clear_secrets(&context, &env, yes).await,
         SecretCommands::Key(SecretKeyCommands::Export { env }) => {
             let env = resolve_secret_environment(&context, env.as_deref(), "Key environment")?;
             export_key(&context, &env).await
@@ -458,6 +471,21 @@ fn read_secret_value_and_expires_on_in_wizard(
     }
 }
 
+/// A secret edit for an environment that already has a network, or one named
+/// with `--network`, binds its draft to that network and records it. Without
+/// either, the draft stays local until the environment's first deploy or sync.
+fn record_env_network(
+    context: &crate::commands::project_context::ProjectContext,
+    env: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    crate::commands::env_network::resolve_if_known(
+        &context.config_path,
+        env,
+        crate::commands::env_network::Purpose::Record,
+    )?;
+    Ok(())
+}
+
 fn resolve_secret_set_input(
     context: &crate::commands::project_context::ProjectContext,
     requested_env: Option<&str>,
@@ -465,7 +493,10 @@ fn resolve_secret_set_input(
     requested_expires_on: Option<String>,
 ) -> Result<Option<SecretSetInput>, Box<dyn std::error::Error>> {
     let secrets = match requested_env {
-        Some(env) => context.load_secrets_for_environment(Some(env))?,
+        Some(env) => {
+            record_env_network(context, env)?;
+            context.load_secrets_for_environment(Some(env))?
+        }
         None => crate::config::SecretsStore::load_for_key_recovery(&context.project_dir)?,
     };
     let requested_expires_on = requested_expires_on
@@ -535,6 +566,7 @@ fn resolve_secret_set_input(
 
         match choice {
             SecretEnvironmentChoice::Existing(env) => {
+                record_env_network(context, &env)?;
                 let secrets = context.load_secrets_for_environment(Some(&env))?;
                 if secrets.contains(&env, name) {
                     wizard.set_visible("Override", true);
@@ -624,6 +656,7 @@ fn resolve_secret_set_input(
                         continue 'name;
                     }
 
+                    record_env_network(context, &env)?;
                     let secrets = context.load_secrets_for_environment(Some(&env))?;
                     if secrets.contains(&env, name) {
                         wizard.set_visible("Override", true);
@@ -750,6 +783,9 @@ async fn remove_secret(
     env: Option<&str>,
     assume_yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(env) = env {
+        record_env_network(context, env)?;
+    }
     let mut secrets = context.load_secrets_for_environment(env)?;
 
     if let Some(env) = env {

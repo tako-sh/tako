@@ -44,6 +44,7 @@ fn test_command_serialization() {
 #[test]
 fn app_status_recovery_is_omitted_when_empty_and_roundtrips() {
     let quiet = serde_json::json!({
+        "kind": "application",
         "name": "my-app/production",
         "version": "v1",
         "instances": [],
@@ -75,6 +76,28 @@ fn app_status_recovery_is_omitted_when_empty_and_roundtrips() {
     ] {
         assert_eq!(serde_json::to_value(reason).unwrap(), wire);
     }
+}
+
+#[test]
+fn compose_group_status_roundtrips_service_identities() {
+    let wire = serde_json::json!({
+        "kind": "application_group", "name": "shop/production", "version": "v1",
+        "state": "running", "last_error": null, "instances": [], "builds": [],
+        "applications": [
+            {"name": "shop/production/web", "service": "web", "kind": "http", "sdk": true, "state": "running", "routes": ["example.com"], "instances": []},
+            {"name": "shop/production/api", "service": "api", "kind": "http", "sdk": false, "state": "stopped", "routes": ["api.example.com"], "instances": []},
+            {"name": "shop/production/private", "service": "private", "kind": "http", "sdk": false, "state": "running", "routes": [], "instances": []},
+            {"name": "shop/production/worker", "service": "worker", "kind": "worker", "sdk": true, "state": "running", "routes": [], "instances": []}
+        ]
+    });
+    let status: AppStatus = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(status.kind, ApplicationKind::ApplicationGroup);
+    assert_eq!(status.applications.len(), 4);
+    assert_eq!(
+        status.applications[3].kind,
+        crate::compose::ComposeServiceKind::Worker
+    );
+    assert_eq!(serde_json::to_value(status).unwrap(), wire);
 }
 
 #[test]
@@ -119,7 +142,7 @@ fn test_prepare_release_command_roundtrip() {
     let cmd = Command::PrepareRelease {
         app: "my-app".to_string(),
         path: "/opt/tako/apps/my-app/releases/v1".to_string(),
-        secrets: HashMap::from([("DATABASE_PASSWORD".into(), "new-deployment-secret".into())]),
+        secrets_digest: Some("digest".into()),
         force: false,
     };
     let json = serde_json::to_string(&cmd).unwrap();
@@ -129,12 +152,12 @@ fn test_prepare_release_command_roundtrip() {
         Command::PrepareRelease {
             app,
             path,
-            secrets,
+            secrets_digest,
             force,
         } => {
             assert_eq!(app, "my-app");
             assert_eq!(path, "/opt/tako/apps/my-app/releases/v1");
-            assert_eq!(secrets["DATABASE_PASSWORD"], "new-deployment-secret");
+            assert_eq!(secrets_digest.as_deref(), Some("digest"));
             assert!(!force);
         }
         _ => panic!("Expected PrepareRelease command"),
@@ -155,8 +178,9 @@ fn release_upload_commands_roundtrip() {
             routes: vec!["*.example.com".to_string()],
             ssl: SslBinding {
                 provider: SslProvider::LetsEncrypt,
-                cloudflare_api_token: Some("token".to_string()),
+                cloudflare_api_token: None,
             },
+            secrets_digest: Some("digest".to_string()),
             force: false,
         },
         Command::CleanupRelease {
@@ -194,19 +218,15 @@ fn test_deploy_command_serialization_includes_scaling() {
         path: "/opt/tako/apps/my-app/releases/v1".to_string(),
         routes: vec!["example.com".to_string()],
         source_ip: SourceIpMode::Auto,
-        secrets: Some(HashMap::from([(
-            "API_KEY".to_string(),
-            "secret123".to_string(),
-        )])),
-        runtime_credentials: None,
+        secrets_digest: Some("digest".to_string()),
         storages: None,
+        databases: None,
         ssl: SslBinding::default(),
-        backup: None,
         force: false,
     };
     let json = serde_json::to_string(&cmd).unwrap();
     assert!(json.contains(r#""command":"deploy""#));
-    assert!(json.contains(r#""secrets":{"API_KEY":"secret123"}"#));
+    assert!(json.contains(r#""secrets_digest":"digest""#));
 }
 
 #[test]
@@ -217,14 +237,13 @@ fn test_deploy_command_serialization_includes_ssl_binding() {
         path: "/opt/tako/apps/my-app/releases/v1".to_string(),
         routes: vec!["example.com".to_string()],
         source_ip: SourceIpMode::Auto,
-        secrets: None,
-        runtime_credentials: None,
+        secrets_digest: None,
         storages: None,
+        databases: None,
         ssl: SslBinding {
             provider: SslProvider::Cloudflare,
             cloudflare_api_token: Some("token".to_string()),
         },
-        backup: None,
         force: false,
     };
 
@@ -235,189 +254,6 @@ fn test_deploy_command_serialization_includes_ssl_binding() {
 }
 
 #[test]
-fn backup_binding_serializes_backup_keys() {
-    let binding = BackupBinding {
-        databases: Vec::new(),
-        shared_databases: Vec::new(),
-        storage: StorageBinding {
-            provider: crate::StorageProvider::S3,
-            bucket: Some("bucket".to_string()),
-            endpoint: Some("https://s3.example.com".to_string()),
-            region: Some("auto".to_string()),
-            access_key_id: Some("access".to_string()),
-            secret_access_key: Some("secret".to_string()),
-            force_path_style: false,
-            public_base_url: None,
-            path: None,
-            signing_key: None,
-        },
-        backup_keys: vec![BackupKeyBinding {
-            id: "backup-key-0123456789abcdef".to_string(),
-            key_base64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
-        }],
-        retention_days: DEFAULT_BACKUP_RETENTION_DAYS,
-    };
-
-    let json = serde_json::to_string(&binding).unwrap();
-    assert!(json.contains(r#""backup_keys":[{"id":"backup-key-0123456789abcdef""#));
-    let parsed: BackupBinding = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed.backup_keys.len(), 1);
-    assert_eq!(parsed.backup_keys[0].id, "backup-key-0123456789abcdef");
-}
-
-#[test]
-fn backup_info_serializes_encryption_metadata() {
-    let info = BackupInfo {
-        id: "b1".to_string(),
-        app: "demo".to_string(),
-        environment: "production".to_string(),
-        server: "la".to_string(),
-        created_at_unix_secs: 1_778_220_000,
-        size_bytes: 123,
-        sha256_hex: "abc".to_string(),
-        archive_key: "_tako/backups/demo/production/la/b1.tar.zst.enc".to_string(),
-        manifest_key: "_tako/backups/demo/production/la/b1.json".to_string(),
-        encryption: BackupEncryptionInfo {
-            algorithm: "aes-256-gcm".to_string(),
-            key_id: "backup-key-0123456789abcdef".to_string(),
-            nonce_base64: "nonce".to_string(),
-            tag_base64: "tag".to_string(),
-        },
-        kind: BackupKind::Full,
-        database_digest: None,
-        databases: Vec::new(),
-    };
-
-    let json = serde_json::to_string(&info).unwrap();
-    assert!(json.contains(r#""algorithm":"aes-256-gcm""#));
-    assert!(json.contains(r#""kind":"full""#));
-    assert!(!json.contains("database_digest"));
-    assert!(json.contains(r#""key_id":"backup-key-0123456789abcdef""#));
-    let parsed: BackupInfo = serde_json::from_str(&json).unwrap();
-    assert_eq!(
-        parsed.encryption.key_id.as_str(),
-        "backup-key-0123456789abcdef"
-    );
-}
-
-#[test]
-fn backup_info_requires_encryption_metadata() {
-    let json = r#"{
-        "id":"b1",
-        "app":"demo",
-        "environment":"production",
-        "server":"la",
-        "created_at_unix_secs":1778220000,
-        "size_bytes":123,
-        "sha256_hex":"abc",
-        "archive_key":"_tako/backups/demo/production/la/b1.tar.zst.enc",
-        "manifest_key":"_tako/backups/demo/production/la/b1.json"
-    }"#;
-
-    assert!(serde_json::from_str::<BackupInfo>(json).is_err());
-}
-
-#[test]
-fn backup_info_without_kind_reads_as_full_archive() {
-    let json = r#"{
-        "id":"b1", "app":"demo", "environment":"production", "server":"la",
-        "created_at_unix_secs":1778220000, "size_bytes":123, "sha256_hex":"abc",
-        "archive_key":"a", "manifest_key":"m",
-        "encryption":{"algorithm":"aes-256-gcm","key_id":"k","nonce_base64":"n","tag_base64":"t"}
-    }"#;
-    let parsed: BackupInfo = serde_json::from_str(json).unwrap();
-    assert_eq!(parsed.kind, BackupKind::Full);
-    assert_eq!(parsed.database_digest, None);
-
-    let mut snapshot = parsed;
-    snapshot.kind = BackupKind::Databases;
-    snapshot.database_digest = Some("digest".into());
-    let json = serde_json::to_value(&snapshot).unwrap();
-    assert_eq!(json["kind"], "databases");
-    assert_eq!(json["database_digest"], "digest");
-    assert!(json.get("databases").is_none());
-
-    snapshot.databases = vec!["app/data.sqlite".into(), "tako/workflows.sqlite".into()];
-    let json = serde_json::to_value(&snapshot).unwrap();
-    assert_eq!(
-        json["databases"],
-        serde_json::json!(["app/data.sqlite", "tako/workflows.sqlite"])
-    );
-}
-
-/// The download is saved in the current directory under this name, so it
-/// never comes from the storage index, which anyone with bucket write
-/// access can edit.
-#[test]
-fn backup_archive_file_name_is_built_from_the_validated_id_and_kind() {
-    let mut info: BackupInfo = serde_json::from_value(serde_json::json!({
-        "id": "d1800000000-abc_DEF-9", "app": "demo", "environment": "production", "server": "la",
-        "created_at_unix_secs": 1, "size_bytes": 1, "sha256_hex": "",
-        "archive_key": "_tako/backups/demo/production/la/.envrc",
-        "manifest_key": "m", "kind": "databases",
-        "encryption": {"algorithm": "", "key_id": "", "nonce_base64": "", "tag_base64": ""}
-    }))
-    .unwrap();
-    assert_eq!(
-        info.archive_file_name().unwrap(),
-        "d1800000000-abc_DEF-9.databases.tar.zst.enc"
-    );
-    info.kind = BackupKind::Full;
-    info.id = "b1800000000-abcdefgh".into();
-    assert_eq!(
-        info.archive_file_name().unwrap(),
-        "b1800000000-abcdefgh.tar.zst.enc"
-    );
-    for id in [
-        "", "Makefile", "b", "b-abc", "b1-", "b1abc", "b1-../x", "b1-a/b", "b1-a.b", "x1-abc",
-        // The kind letter must match the kind.
-        "d1-abc", "b1-abc\n",
-    ] {
-        info.id = id.into();
-        assert!(info.archive_file_name().is_err(), "{id:?}");
-    }
-}
-
-#[test]
-fn backup_restore_response_reports_database_changes_only_for_snapshots() {
-    let backup: BackupInfo = serde_json::from_value(serde_json::json!({
-        "id": "b1", "app": "demo", "environment": "production", "server": "la",
-        "created_at_unix_secs": 1, "size_bytes": 1, "sha256_hex": "",
-        "archive_key": "a", "manifest_key": "m",
-        "encryption": {"algorithm": "", "key_id": "", "nonce_base64": "", "tag_base64": ""}
-    }))
-    .unwrap();
-    let full = BackupRestoreResponse {
-        backup: backup.clone(),
-        databases: None,
-    };
-    let json = serde_json::to_value(&full).unwrap();
-    assert!(json.get("databases").is_none());
-    assert_eq!(json["backup"]["id"], "b1");
-
-    let restored = BackupRestoreResponse {
-        backup,
-        databases: Some(RestoredDatabases {
-            replaced: vec!["app/data.sqlite".into()],
-            created: vec!["app/new.sqlite".into()],
-            untouched: vec!["app/other.sqlite".into()],
-        }),
-    };
-    let parsed: BackupRestoreResponse =
-        serde_json::from_value(serde_json::to_value(&restored).unwrap()).unwrap();
-    assert_eq!(parsed, restored);
-}
-
-#[test]
-fn backup_status_defaults_to_no_registered_databases() {
-    let status: BackupStatusResponse =
-        serde_json::from_str(r#"{"app":"demo/production","enabled":true}"#).unwrap();
-    assert!(status.databases.is_empty());
-    let json = serde_json::to_value(status).unwrap();
-    assert!(json.get("next_backup_at_unix_secs").is_none());
-}
-
-#[test]
 fn test_deploy_command_serialization_includes_source_ip_mode() {
     let cmd = Command::Deploy {
         app: "my-app".to_string(),
@@ -425,11 +261,10 @@ fn test_deploy_command_serialization_includes_source_ip_mode() {
         path: "/opt/tako/apps/my-app/releases/v1".to_string(),
         routes: vec!["example.com".to_string()],
         source_ip: SourceIpMode::TrustedProxy,
-        secrets: None,
-        runtime_credentials: None,
+        secrets_digest: None,
         storages: None,
+        databases: None,
         ssl: SslBinding::default(),
-        backup: None,
         force: false,
     };
 
@@ -451,18 +286,16 @@ fn test_deploy_command_deserialization_defaults_secrets_when_missing() {
     match cmd {
         Command::Deploy {
             source_ip,
-            secrets,
+            secrets_digest,
             storages,
             ssl,
-            backup,
             force,
             ..
         } => {
             assert_eq!(source_ip, SourceIpMode::Auto);
-            assert!(secrets.is_none());
+            assert!(secrets_digest.is_none());
             assert!(storages.is_none());
             assert_eq!(ssl.provider, SslProvider::LetsEncrypt);
-            assert!(backup.is_none());
             assert!(!force);
         }
         _ => panic!("Expected deploy command"),
@@ -866,11 +699,10 @@ fn test_deploy_with_none_secrets_keeps_existing() {
         path: "/opt/tako/apps/my-app/releases/v1".to_string(),
         routes: vec!["example.com".to_string()],
         source_ip: SourceIpMode::Auto,
-        secrets: None,
-        runtime_credentials: None,
+        secrets_digest: None,
         storages: None,
+        databases: None,
         ssl: SslBinding::default(),
-        backup: None,
         force: false,
     };
     let json = serde_json::to_string(&cmd).unwrap();
@@ -878,17 +710,15 @@ fn test_deploy_with_none_secrets_keeps_existing() {
     match parsed {
         Command::Deploy {
             source_ip,
-            secrets,
+            secrets_digest,
             storages,
             ssl,
-            backup,
             ..
         } => {
             assert_eq!(source_ip, SourceIpMode::Auto);
-            assert!(secrets.is_none());
+            assert!(secrets_digest.is_none());
             assert!(storages.is_none());
             assert_eq!(ssl.provider, SslProvider::LetsEncrypt);
-            assert!(backup.is_none());
         }
         _ => panic!("Expected deploy command"),
     }
@@ -903,7 +733,7 @@ fn parses_run_release_command() {
             "path": "/var/lib/tako/my-app/releases/abc1234",
             "command_line": "bun run db:migrate",
             "vars": {"NODE_ENV": "production"},
-            "secrets": {"DATABASE_URL": "postgres://x"}
+            "secrets_digest": "digest"
         }"#;
     let cmd: Command = serde_json::from_str(json).unwrap();
     match cmd {
@@ -913,18 +743,17 @@ fn parses_run_release_command() {
             path,
             command_line,
             vars,
-            secrets,
+            secrets_digest,
+            databases,
             force,
         } => {
+            assert!(databases.is_empty());
             assert_eq!(app, "my-app");
             assert_eq!(version, "abc1234");
             assert!(path.contains("releases"));
             assert_eq!(command_line, "bun run db:migrate");
             assert_eq!(vars.get("NODE_ENV").map(String::as_str), Some("production"));
-            assert_eq!(
-                secrets.get("DATABASE_URL").map(String::as_str),
-                Some("postgres://x")
-            );
+            assert_eq!(secrets_digest.as_deref(), Some("digest"));
             assert!(!force);
         }
         _ => panic!("Expected RunRelease command"),
@@ -951,6 +780,25 @@ fn test_server_runtime_info_pid_roundtrip() {
         metrics_port: Some(9898),
         server_name: Some("la".to_string()),
         server_identity: Some("SHA256:testidentity".to_string()),
+        host: Some(HostStats {
+            uptime_secs: Some(86_400),
+            cpu: Some(CpuStats {
+                cores: 4,
+                load_average: Some([0.5, 0.25, 0.125]),
+            }),
+            memory: Some(MemoryStats {
+                total_bytes: 8 << 30,
+                available_bytes: 6 << 30,
+                swap_total_bytes: 0,
+                swap_free_bytes: 0,
+            }),
+            disk: Some(DiskStats {
+                path: "/var/lib/tako".to_string(),
+                total_bytes: 40 << 30,
+                used_bytes: 10 << 30,
+                available_bytes: 28 << 30,
+            }),
+        }),
     };
     let json = serde_json::to_string(&info).unwrap();
     let parsed: ServerRuntimeInfo = serde_json::from_str(&json).unwrap();
@@ -962,6 +810,29 @@ fn test_server_runtime_info_pid_roundtrip() {
         parsed.server_identity.as_deref(),
         Some("SHA256:testidentity")
     );
+    assert_eq!(parsed.host, info.host);
+}
+
+#[test]
+fn server_runtime_info_without_host_stats_still_parses() {
+    let parsed: ServerRuntimeInfo = serde_json::from_value(serde_json::json!({
+        "pid": 1,
+        "arch": "aarch64",
+        "libc": "musl",
+        "mode": "normal",
+        "socket": "/var/run/tako/tako.sock",
+        "data_dir": "/var/lib/tako",
+        "http_port": 80,
+        "https_port": 443,
+        "no_acme": false,
+        "acme_staging": false,
+        "renewal_interval_hours": 12,
+        "host": { "uptime_secs": 60 },
+    }))
+    .unwrap();
+    let host = parsed.host.unwrap();
+    assert_eq!(host.uptime_secs, Some(60));
+    assert!(host.cpu.is_none() && host.memory.is_none() && host.disk.is_none());
 }
 
 #[test]
@@ -1110,12 +981,10 @@ fn workflow_run_operator_responses_roundtrip() {
     };
     let list = ListWorkflowRunsResponse {
         app: "a/b".into(),
-        store: WorkflowStoreKind::Postgres,
         runs: vec![summary],
         has_more: false,
     };
     let json = serde_json::to_value(&list).unwrap();
-    assert_eq!(json["store"], "postgres");
     assert_eq!(json["runs"][0]["status"], "pending");
     assert!(json["runs"][0]["run_at_ms"].is_null());
     assert_eq!(
@@ -1131,7 +1000,6 @@ fn workflow_run_operator_responses_roundtrip() {
     };
     let detail = GetWorkflowRunResponse {
         app: "a/b".into(),
-        store: WorkflowStoreKind::Sqlite,
         run: Some(WorkflowRunDetail {
             id: "run-1".into(),
             name: "send-email".into(),
@@ -1163,10 +1031,17 @@ fn workflow_run_operator_responses_roundtrip() {
                 event_name: "approval".into(),
                 expires_at_ms: None,
             }],
+            signals: vec![WorkflowRunSignal {
+                event_name: "shipped".into(),
+                received_at_ms: 2,
+                bytes: 17,
+            }],
+            signals_total: 1,
         }),
     };
     let json = serde_json::to_value(&detail).unwrap();
     assert!(json["run"]["result"].get("preview").is_none());
+    assert_eq!(json["run"]["signals"][0]["event_name"], "shipped");
     assert_eq!(json["run"]["payload"]["preview"], "{\"a\":");
     assert_eq!(
         serde_json::from_value::<GetWorkflowRunResponse>(json).unwrap(),
@@ -1175,7 +1050,6 @@ fn workflow_run_operator_responses_roundtrip() {
 
     let transition = WorkflowRunTransition {
         app: "a/b".into(),
-        store: WorkflowStoreKind::Sqlite,
         id: "run-1".into(),
         previous_status: WorkflowRunStatus::Dead,
         status: WorkflowRunStatus::Pending,

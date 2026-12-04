@@ -112,8 +112,23 @@ impl Database {
         options: Options,
         local: Arc<dyn ReplicaStore>,
     ) -> Result<Self> {
+        Self::with_store_from(path, options, local, 0)
+    }
+
+    /// Opens capture like [`Self::with_store`], at a position of at least `floor`.
+    ///
+    /// A new capture owner of a replica that another process may still write to can
+    /// start far above that replica's position. Their captures then never share a
+    /// transaction ID, so a restore chain never mixes segments from both. The first
+    /// capture is a full image, as after any reopen.
+    pub fn with_store_from(
+        path: impl AsRef<Path>,
+        options: Options,
+        local: Arc<dyn ReplicaStore>,
+        floor: u64,
+    ) -> Result<Self> {
         let path = path.as_ref();
-        let position = recorded_position(local.as_ref())?;
+        let position = recorded_position(local.as_ref())?.max(floor);
         let writer = open_writer(path, options.busy_timeout)?;
         ensure_wal(&writer, &wal_path(path))?;
         Self::attach(path, options, local, writer, position)

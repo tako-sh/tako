@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
 use crate::config::{ConfigError, Result, ServerInventory, TakoToml};
 
 /// Validation result with warnings
@@ -64,7 +66,11 @@ pub fn validate_tako_toml(config: &TakoToml) -> ValidationResult {
     for (env_name, env_config) in &config.envs {
         let is_development = env_name == "development";
 
-        if !is_development && env_config.route.is_none() && env_config.routes.is_none() {
+        if config.compose.is_none()
+            && !is_development
+            && env_config.route.is_none()
+            && env_config.routes.is_none()
+        {
             result.error(format!(
                 "Environment '{}' must define either 'route' or 'routes'",
                 env_name
@@ -92,24 +98,113 @@ pub fn validate_tako_toml(config: &TakoToml) -> ValidationResult {
                         .to_string(),
                 );
             }
-        } else if servers.is_empty()
-            && config
-                .envs
-                .get(env_name)
-                .is_none_or(|env| env.network.is_none())
-        {
-            result.warn(format!(
-                "Environment '{}' has no servers configured",
-                env_name
-            ));
         }
     }
 
     for warning in config.ignored_reserved_var_warnings() {
         result.warn(warning);
     }
+    for warning in database_binding_gaps(config)
+        .into_iter()
+        .chain(kv_binding_gaps(config))
+    {
+        result.warn(warning);
+    }
+    for warning in databases_without_backups(config) {
+        result.warn(warning);
+    }
 
     result
+}
+
+/// Databases that deployed environments bind without a backup storage, so
+/// their deploys configure no snapshots.
+fn databases_without_backups(config: &TakoToml) -> Vec<String> {
+    let mut envs: Vec<_> = config
+        .envs
+        .iter()
+        .filter(|(name, _)| name.as_str() != "development")
+        .collect();
+    envs.sort_by(|a, b| a.0.cmp(b.0));
+    let mut warnings = Vec::new();
+    for (env, env_config) in envs {
+        let mut databases: Vec<&String> = env_config.databases.values().collect();
+        databases.sort();
+        databases.dedup();
+        for database in databases {
+            if crate::commands::storage::database_backup_setting(config, env, database).is_none() {
+                warnings.push(format!(
+                    "Database '{database}' gets no snapshots in '{env}': set [envs.{env}].backup.storage, or `backup = \"<storage>\"` in [db.{database}], to a private S3 storage."
+                ));
+            }
+        }
+        let mut stores: Vec<&String> = env_config.kv.values().collect();
+        stores.sort();
+        stores.dedup();
+        for store in stores {
+            if crate::commands::storage::database_backup_setting(config, env, store).is_none() {
+                warnings.push(format!(
+                    "KV store '{store}' gets no snapshots in '{env}': set [envs.{env}].backup.storage, or `backup = \"<storage>\"` in [kv.{store}], to a private S3 storage."
+                ));
+            }
+        }
+    }
+    warnings
+}
+
+/// Database bindings that some environments declare and others do not. App
+/// code reads databases by binding name, so one missing from an environment
+/// fails only once the app runs there. Development counts only when it lists
+/// its own bindings; otherwise it binds every name the others use.
+fn database_binding_gaps(config: &TakoToml) -> Vec<String> {
+    binding_gaps(config, |env| &env.databases, "database", "db")
+}
+
+/// [`database_binding_gaps`] for KV stores: app code reads `tako.kv.<name>`
+/// in every environment, so one missing from an environment is `undefined`
+/// there although the generated types declare it.
+fn kv_binding_gaps(config: &TakoToml) -> Vec<String> {
+    binding_gaps(config, |env| &env.kv, "KV store", "kv")
+}
+
+fn binding_gaps(
+    config: &TakoToml,
+    bindings: impl Fn(&crate::config::EnvConfig) -> &HashMap<String, String>,
+    noun: &str,
+    key: &str,
+) -> Vec<String> {
+    let envs: BTreeMap<&str, BTreeSet<&str>> = config
+        .envs
+        .iter()
+        .filter(|(name, env)| name.as_str() != "development" || !bindings(env).is_empty())
+        .map(|(name, env)| {
+            (
+                name.as_str(),
+                bindings(env).keys().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    let all: BTreeSet<&str> = envs.values().flatten().copied().collect();
+    let mut warnings = Vec::new();
+    for (env, bound) in &envs {
+        for binding in all.difference(bound) {
+            let others: Vec<String> = envs
+                .iter()
+                .filter(|(_, other)| other.contains(binding))
+                .map(|(name, _)| format!("'{name}'"))
+                .collect();
+            let placeholder = match key {
+                "kv" => "store",
+                _ => "database",
+            };
+            warnings.push(format!(
+                "Environment '{env}' does not bind {noun} '{binding}', which {} {}; the app has no '{binding}' {noun} in '{env}'. Bind one with `{binding} = \"<{placeholder}>\"` in [envs.{env}].{key}",
+                others.join(", "),
+                if others.len() == 1 { "binds" } else { "bind" },
+            ));
+        }
+    }
+    warnings
 }
 
 /// Validate global server inventory configuration.
@@ -130,39 +225,6 @@ pub fn validate_server_inventory(config: &ServerInventory) -> ValidationResult {
     result
 }
 
-/// Validate that tako.toml server references exist in global server inventory.
-/// If `deploy_env` is set, only validates servers in that environment.
-pub fn validate_server_references(
-    tako_config: &TakoToml,
-    servers_config: &ServerInventory,
-    deploy_env: Option<&str>,
-) -> ValidationResult {
-    let mut result = ValidationResult::new();
-
-    for (env_name, env_config) in &tako_config.envs {
-        if let Some(env) = deploy_env
-            && env_name != env
-        {
-            continue;
-        }
-        // Native placement is validated against trusted membership during target resolution.
-        if env_config.network.is_some() {
-            continue;
-        }
-        for server_name in &env_config.servers {
-            if !servers_config.contains(server_name) {
-                result.error(format!(
-                    "Server '{}' is configured in tako.toml but not found in enrolled network membership. Set this environment's network ID in tako.toml. \
-                      Run 'tako network server add --name {} <host>' to add it.",
-                    server_name, server_name
-                ));
-            }
-        }
-    }
-
-    result
-}
-
 /// Full configuration validation
 pub fn validate_full_config(
     tako_config: &TakoToml,
@@ -173,11 +235,9 @@ pub fn validate_full_config(
 
     result.merge(validate_tako_toml(tako_config));
     result.merge(validate_server_inventory(servers_config));
-    result.merge(validate_server_references(
-        tako_config,
-        servers_config,
-        deploy_env,
-    ));
+    // Placement is checked against the network's trusted membership when the
+    // deploy resolves its targets.
+    let _ = deploy_env;
 
     result
 }
@@ -185,7 +245,135 @@ pub fn validate_full_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{EnvConfig, ServerEntry, ServerInventory, TakoToml};
+    use crate::config::{EnvConfig, TakoToml};
+
+    fn env_with_databases(bindings: &[(&str, &str)]) -> EnvConfig {
+        EnvConfig {
+            databases: bindings
+                .iter()
+                .map(|(binding, database)| (binding.to_string(), database.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn binding_warnings(config: &TakoToml) -> Vec<String> {
+        validate_tako_toml(config)
+            .warnings
+            .into_iter()
+            .filter(|w| w.contains("does not bind database"))
+            .collect()
+    }
+
+    #[test]
+    fn warns_when_an_environment_lacks_a_database_binding_others_have() {
+        let mut config = TakoToml::default();
+        config.envs.insert(
+            "production".into(),
+            env_with_databases(&[("main", "shop"), ("analytics", "events")]),
+        );
+        config.envs.insert(
+            "staging".into(),
+            env_with_databases(&[("main", "shop_staging")]),
+        );
+        config.envs.insert("preview".into(), EnvConfig::default());
+
+        assert_eq!(
+            binding_warnings(&config),
+            [
+                "Environment 'preview' does not bind database 'analytics', which 'production' binds; the app has no 'analytics' database in 'preview'. Bind one with `analytics = \"<database>\"` in [envs.preview].db",
+                "Environment 'preview' does not bind database 'main', which 'production', 'staging' bind; the app has no 'main' database in 'preview'. Bind one with `main = \"<database>\"` in [envs.preview].db",
+                "Environment 'staging' does not bind database 'analytics', which 'production' binds; the app has no 'analytics' database in 'staging'. Bind one with `analytics = \"<database>\"` in [envs.staging].db",
+            ]
+        );
+    }
+
+    #[test]
+    fn warns_when_an_environment_lacks_a_kv_binding_others_have() {
+        let mut config = TakoToml::default();
+        let env = |kv: &[(&str, &str)]| EnvConfig {
+            kv: kv
+                .iter()
+                .map(|(binding, store)| (binding.to_string(), store.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        config.envs.insert(
+            "production".into(),
+            env(&[("sessions", "auth-sessions"), ("flags", "flags")]),
+        );
+        config.envs.insert(
+            "staging".into(),
+            env(&[("sessions", "auth-sessions-staging")]),
+        );
+        let warnings: Vec<String> = validate_tako_toml(&config)
+            .warnings
+            .into_iter()
+            .filter(|w| w.contains("does not bind KV store"))
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "Environment 'staging' does not bind KV store 'flags', which 'production' binds; the app has no 'flags' KV store in 'staging'. Bind one with `flags = \"<store>\"` in [envs.staging].kv",
+            ]
+        );
+    }
+
+    #[test]
+    fn different_databases_under_the_same_binding_are_expected() {
+        let mut config = TakoToml::default();
+        config
+            .envs
+            .insert("production".into(), env_with_databases(&[("main", "shop")]));
+        config.envs.insert(
+            "staging".into(),
+            env_with_databases(&[("main", "shop_staging")]),
+        );
+        // Development without its own bindings binds every name.
+        config
+            .envs
+            .insert("development".into(), EnvConfig::default());
+        assert!(binding_warnings(&config).is_empty());
+
+        // With its own bindings, development must cover the same names.
+        config.envs.insert(
+            "development".into(),
+            env_with_databases(&[("cache", "cache")]),
+        );
+        let warnings = binding_warnings(&config);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings[0].starts_with("Environment 'development' does not bind database 'main'"));
+    }
+
+    #[test]
+    fn databases_bound_without_a_backup_storage_warn() {
+        let backup_warnings = |config: &TakoToml| -> Vec<String> {
+            validate_tako_toml(config)
+                .warnings
+                .into_iter()
+                .filter(|w| w.contains("gets no snapshots"))
+                .collect()
+        };
+        let mut config = TakoToml::default();
+        config
+            .envs
+            .insert("production".into(), env_with_databases(&[("main", "shop")]));
+        // Development databases are local files with no snapshots.
+        config.envs.insert(
+            "development".into(),
+            env_with_databases(&[("main", "shop")]),
+        );
+        assert_eq!(
+            backup_warnings(&config),
+            [
+                "Database 'shop' gets no snapshots in 'production': set [envs.production].backup.storage, or `backup = \"<storage>\"` in [db.shop], to a private S3 storage."
+            ]
+        );
+        config.envs.get_mut("production").unwrap().backup = Some(crate::config::BackupConfig {
+            storage: "private_backups".into(),
+        });
+        assert!(backup_warnings(&config).is_empty());
+    }
 
     #[test]
     fn validate_tako_toml_rejects_environment_without_routes() {
@@ -352,46 +540,5 @@ mod tests {
 
         let result = validate_tako_toml(&tako_config);
         assert!(result.errors.iter().all(|error| !error.contains("shared")));
-    }
-
-    #[test]
-    fn validate_server_references_skips_servers_for_other_envs() {
-        let mut tako_config = TakoToml::default();
-        tako_config.envs.insert(
-            "production".to_string(),
-            EnvConfig {
-                route: Some("prod.example.com".to_string()),
-                servers: vec!["prod-server".to_string()],
-                ..Default::default()
-            },
-        );
-        tako_config.envs.insert(
-            "staging".to_string(),
-            EnvConfig {
-                route: Some("staging.example.com".to_string()),
-                servers: vec!["staging-server".to_string()],
-                ..Default::default()
-            },
-        );
-
-        // Only prod-server is in global config
-        let mut servers_config = ServerInventory::default();
-        servers_config.servers.insert(
-            "prod-server".to_string(),
-            ServerEntry {
-                host: "prod.example.com".to_string(),
-                port: 22,
-                description: None,
-                ..Default::default()
-            },
-        );
-
-        // Deploying to production: staging-server missing from global config is not an error
-        let result = validate_server_references(&tako_config, &servers_config, Some("production"));
-        assert!(result.errors.is_empty());
-
-        // Without env filter: staging-server missing is an error
-        let result = validate_server_references(&tako_config, &servers_config, None);
-        assert!(result.errors.iter().any(|e| e.contains("staging-server")));
     }
 }

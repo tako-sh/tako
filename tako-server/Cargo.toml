@@ -9,11 +9,13 @@ name = "tako-server"
 path = "src/main.rs"
 
 [dependencies]
-tako-backup = { path = "../tako-backup" }
+tako-db = { path = "../tako-db" }
 tako-network = { path = "../tako-network" }
 zeroize = "1"
 tako-channels = { path = "../tako-channels" }
 tako-core = { path = "../tako-core" }
+tako-cache = { path = "../tako-cache" }
+tako-kv = { path = "../tako-kv" }
 tako-compose = { path = "../tako-compose" }
 tako-images = { path = "../tako-images" }
 tako-runtime = { path = "../tako-runtime" }
@@ -22,7 +24,7 @@ tako-spawn = { path = "../tako-spawn" }
 tako-workflows = { path = "../tako-workflows" }
 clap = { version = "4.6", features = ["derive", "env"] }
 # Pingora 0.9 creates zero-capacity buffers, which Tokio 1.54 rejects on every connection.
-tokio = { version = "=1.53.1", features = ["full", "signal"] }
+tokio = { version = "=1.53.3", features = ["full", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
@@ -35,8 +37,9 @@ pingora-http = "0.9"
 pingora-cache = "0.9"
 pingora-prometheus = "0.9"
 openssl.workspace = true
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+getrandom = "0.4"
 rusqlite.workspace = true
-tako-sqlite = { path = "../tako-sqlite" }
 tako-storage = { path = "../tako-storage" }
 object_store = { version = "=0.14.2", default-features = false, features = ["fs", "aws"] }
 futures-util = "0.3"
@@ -55,9 +58,10 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 tempfile = "=3.27.0"
 tar = "0.4"
-flate2 = "1.1"
+flate2.workspace = true
 zstd = "0.14"
 nanoid = "0.5"
+tako-backup = { path = "../tako-backup" }
 bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1.11", features = ["http1", "server", "client"] }
@@ -66,21 +70,23 @@ mimalloc = "0.1"
 percent-encoding = "2"
 prometheus = "0.14"
 hostname = "0.4"
-sha2 = "0.11"
+sha2 = { version = "0.11", features = ["zeroize"] }
 hex = "0.4"
 time = "0.3"
 ssh-key = { version = "0.6", features = ["ed25519", "getrandom"] }
 ipnet = "2.12"
 socket2 = "0.6"
-hickory-proto = "0.26.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-landlock = "0.4.7"
-rusqlite = { workspace = true, features = ["backup"] }
+hickory-proto = "0.26.1"
 
 [dev-dependencies]
+tako-db = { path = "../tako-db", features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 toml.workspace = true
 h2 = "0.4"
-filetime = "=0.2.29"
+filetime = "=0.2.30"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
+
+[target.'cfg(not(target_os = "linux"))'.dev-dependencies]
+hickory-proto = "0.26.1"

@@ -26,7 +26,7 @@ async fn concurrent_transport() {
         .parse()
         .unwrap();
     assert!(body_size > 0 && write_size > 0);
-    let ca = tako::dev::LocalCA::generate().unwrap();
+    let ca = tako_cli::dev::LocalCA::generate().unwrap();
     let cert = ca.generate_leaf_cert("app.test").unwrap();
     let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     acceptor

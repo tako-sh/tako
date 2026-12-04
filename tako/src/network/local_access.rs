@@ -1,4 +1,4 @@
-//! User-owned OpenSSH aliases for active system connections.
+//! User-owned OpenSSH aliases that `tako connect` installs for private servers.
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::{Profile, Result};
 use crate::config::LocalNetwork;
+use tako_network::services::server_label;
 use tako_network::{LocalDeviceKeys, MemberKind};
 
 fn directory(alias: &LocalNetwork) -> Result<PathBuf> {
@@ -13,36 +14,44 @@ fn directory(alias: &LocalNetwork) -> Result<PathBuf> {
 }
 
 pub(crate) fn install(alias: &LocalNetwork, profile: &Profile) -> Result<()> {
-    configure(alias, profile, true)
+    configure(alias, profile, true, &[])
 }
 
-pub(crate) fn preflight(alias: &LocalNetwork, profile: &Profile) -> Result<()> {
-    configure(alias, profile, false)
+/// Check for alias collisions without writing. `replacing` lists networks whose
+/// managed blocks will be removed first, so a switch is checked before it starts.
+pub(crate) fn preflight(alias: &LocalNetwork, profile: &Profile, replacing: &[&str]) -> Result<()> {
+    configure(alias, profile, false, replacing)
 }
 
-fn configure(alias: &LocalNetwork, profile: &Profile, write: bool) -> Result<()> {
+fn configure(
+    alias: &LocalNetwork,
+    profile: &Profile,
+    write: bool,
+    replacing: &[&str],
+) -> Result<()> {
     let keys = LocalDeviceKeys::load(&super::keys_path(&profile.request().request_id)?)?;
     let own = profile
         .request()
         .device_id_for(&profile.snapshot().network.id)?;
     let permissions = profile.snapshot().permissions(&own, super::now()?)?;
-    let Some(ref user) = permissions.ssh_user else {
+    let Some(ref user) = permissions.ssh_user() else {
         return if write { remove(alias) } else { Ok(()) };
     };
     let directory = directory(alias)?;
-    super::private_directory(&directory)?;
+    if write {
+        super::private_directory(&directory)?;
+    }
     let identity = directory.join("identity");
     let known_hosts = directory.join("known_hosts");
-    let (hosts, settings) = render(alias, profile, user.as_str(), &identity, &known_hosts)?;
+    let (hosts, settings) = render(profile, user.as_str(), &identity, &known_hosts)?;
     if write {
         super::write_bytes(&identity, keys.ssh_private_key()?.as_bytes(), true)?;
         super::write_bytes(&known_hosts, hosts.as_bytes(), true)?;
     }
-    edit_ssh_config(&alias.id, Some(&settings), write)
+    edit_ssh_config(&alias.id, Some(&settings), write, replacing)
 }
 
 fn render(
-    alias: &LocalNetwork,
     profile: &Profile,
     user: &str,
     identity: &Path,
@@ -50,11 +59,35 @@ fn render(
 ) -> Result<(String, String)> {
     let mut hosts = String::new();
     let mut settings = String::new();
-    for (id, member) in super::server_members(profile)? {
+    let servers = super::server_members(profile)?;
+    let named = |name: &str| {
+        [
+            name.to_owned(),
+            format!("{name}.{}", tako_network::services::PRIVATE_DOMAIN),
+        ]
+    };
+    let mut uses = std::collections::BTreeMap::<String, usize>::new();
+    for member in servers.values() {
+        let Some(label) = server_label(member.request.name.as_str()) else {
+            continue;
+        };
+        for pattern in named(&label) {
+            *uses.entry(pattern).or_default() += 1;
+        }
+    }
+    for (id, member) in servers {
         let MemberKind::Server(info) = &member.kind else {
             unreachable!()
         };
-        let name = member.request.name.as_str().to_ascii_lowercase();
+        // Dotted names are not `.tako` names, and OpenSSH applies the first
+        // matching stanza, so a name another server shares would reach only one
+        // of them. Those servers get their device ID, which `tako ssh` accepts.
+        let patterns = match server_label(member.request.name.as_str()) {
+            Some(label) if named(&label).iter().all(|pattern| uses[pattern] == 1) => {
+                named(&label).join(" ")
+            }
+            _ => id.to_string(),
+        };
         let address = profile
             .snapshot()
             .network
@@ -63,15 +96,15 @@ fn render(
         let host_alias = format!("tako-{id}");
         hosts.push_str(&format!("{host_alias} {}\n", info.ssh_host_key));
         settings.push_str(&format!(
-            "Host {name} {name}.{}.tako.internal\n  HostName {address}\n  User {user}\n  Port {}\n  IdentityFile {}\n  IdentitiesOnly yes\n  IdentityAgent none\n  HostKeyAlias {host_alias}\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  KexAlgorithms mlkem768x25519-sha256\n  UpdateHostKeys no\n  ProxyCommand none\n  ProxyJump none\n  ControlMaster no\n  ControlPath none\n  ForwardAgent no\n  ForwardX11 no\n",
-            alias.id, info.ssh_port, quote_path(identity)?, quote_path(known_hosts)?,
+            "Host {patterns}\n  HostName {address}\n  User {user}\n  Port {}\n  IdentityFile {}\n  IdentitiesOnly yes\n  IdentityAgent none\n  HostKeyAlias {host_alias}\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  KexAlgorithms mlkem768x25519-sha256\n  UpdateHostKeys no\n  ProxyCommand none\n  ProxyJump none\n  ControlMaster no\n  ControlPath none\n  ForwardAgent no\n  ForwardX11 no\n",
+            info.ssh_port, quote_path(identity)?, quote_path(known_hosts)?,
         ));
     }
     Ok((hosts, settings))
 }
 
 pub(crate) fn remove(alias: &LocalNetwork) -> Result<()> {
-    edit_ssh_config(&alias.id, None, true)?;
+    edit_ssh_config(&alias.id, None, true, &[])?;
     let directory = directory(alias)?;
     for name in ["identity", "known_hosts"] {
         match fs::remove_file(directory.join(name)) {
@@ -97,16 +130,27 @@ pub(crate) fn quote_path(path: &Path) -> Result<String> {
     ))
 }
 
-fn edit_ssh_config(network: &str, settings: Option<&str>, write: bool) -> Result<()> {
+fn edit_ssh_config(
+    network: &str,
+    settings: Option<&str>,
+    write: bool,
+    replacing: &[&str],
+) -> Result<()> {
     let directory = dirs::home_dir()
         .ok_or("Cannot find the SSH configuration directory")?
         .join(".ssh");
     if settings.is_none() && !directory.join("config").exists() {
         return Ok(());
     }
-    super::private_directory(&directory)?;
-    let lock = super::private_file(&directory.join(".tako-config.lock"), true)?;
-    lock.lock()?;
+    // A preview only reads, so it must not create `~/.ssh` or the lock file.
+    let _lock = if write {
+        super::private_directory(&directory)?;
+        let lock = super::private_file(&directory.join(".tako-config.lock"), true)?;
+        lock.lock()?;
+        Some(lock)
+    } else {
+        None
+    };
     let path = directory.join("config");
     let mut previous = String::new();
     let mode = match OpenOptions::new()
@@ -136,8 +180,11 @@ fn edit_ssh_config(network: &str, settings: Option<&str>, write: bool) -> Result
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0o600,
         Err(error) => return Err(error.into()),
     };
+    if !write {
+        return check_switch(&previous, network, settings, replacing);
+    }
     let contents = config_contents(&previous, network, settings)?;
-    if !write || contents == previous {
+    if contents == previous {
         return Ok(());
     }
     let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
@@ -148,6 +195,20 @@ fn edit_ssh_config(network: &str, settings: Option<&str>, write: bool) -> Result
     temporary.as_file().sync_all()?;
     temporary.persist(path)?;
     Ok(())
+}
+
+/// Validate `network`'s block as if the `replacing` networks were already removed.
+fn check_switch(
+    previous: &str,
+    network: &str,
+    settings: Option<&str>,
+    replacing: &[&str],
+) -> Result<()> {
+    let mut remaining = previous.to_string();
+    for other in replacing {
+        remaining = config_contents(&remaining, other, None)?;
+    }
+    config_contents(&remaining, network, settings).map(drop)
 }
 
 fn config_contents(previous: &str, network: &str, settings: Option<&str>) -> Result<String> {
@@ -205,6 +266,7 @@ mod tests {
     fn openssh_reads_the_approved_alias_without_leaking_settings_to_other_hosts() {
         let fixture = crate::network::tests::fixture();
         let alias = LocalNetwork {
+            alias: "test".into(),
             name: "test".into(),
             id: fixture.profile.snapshot().network.id.to_string(),
             device: "11".repeat(32),
@@ -212,8 +274,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let identity = directory.path().join("device key %h");
         let known_hosts = directory.path().join("known hosts");
-        let (_, settings) =
-            render(&alias, &fixture.profile, "tako", &identity, &known_hosts).unwrap();
+        let (_, settings) = render(&fixture.profile, "tako", &identity, &known_hosts).unwrap();
         let original = "Host *\n  User personal\n  ProxyCommand unwanted-proxy\n";
         let installed = config_contents(original, &alias.id, Some(&settings)).unwrap();
         let config = directory.path().join("config");
@@ -245,9 +306,52 @@ mod tests {
         assert!(config_contents("Host=\"server\"\n", &alias.id, Some(&settings)).is_err());
     }
     #[test]
+    fn switch_preflight_ignores_only_the_networks_being_replaced() {
+        let settings = "Host foobar foobar.tako\n  HostName fd42::1\n";
+        let connected = config_contents("", "a", Some(settings)).unwrap();
+        assert!(check_switch(&connected, "b", Some(settings), &[]).is_err());
+        check_switch(&connected, "b", Some(settings), &["a"]).unwrap();
+        let personal = format!("{connected}Host foobar\n  HostName example.com\n");
+        assert!(check_switch(&personal, "b", Some(settings), &["a"]).is_err());
+    }
+
+    #[test]
+    fn servers_sharing_a_name_get_distinct_device_id_aliases() {
+        let (server, twin, patterns) = colliding_aliases("SERVER");
+        let mut expected = vec![server, twin];
+        expected.sort();
+        assert_eq!(patterns, expected);
+        // A dotted name is not a `.tako` label, even when it looks like one.
+        let (_, twin, patterns) = colliding_aliases("server.tako");
+        let mut expected = vec!["server server.tako".to_owned(), twin];
+        expected.sort();
+        assert_eq!(patterns, expected);
+    }
+
+    fn colliding_aliases(twin_name: &str) -> (String, String, Vec<String>) {
+        let mut fixture = crate::network::tests::fixture();
+        let twin = crate::network::tests::add_legacy_server(&mut fixture, twin_name);
+        let directory = tempfile::tempdir().unwrap();
+        let (_, settings) = render(
+            &fixture.profile,
+            "tako",
+            &directory.path().join("identity"),
+            &directory.path().join("known_hosts"),
+        )
+        .unwrap();
+        let mut patterns: Vec<_> = settings
+            .lines()
+            .filter_map(|line| line.strip_prefix("Host "))
+            .map(str::to_owned)
+            .collect();
+        patterns.sort();
+        (fixture.server.to_string(), twin.to_string(), patterns)
+    }
+
+    #[test]
     fn ssh_config_preserves_user_settings_and_other_networks() {
         let original = "Host personal\n  HostName example.com\nHost *\n  ServerAliveInterval 30\n";
-        let settings = "Host foobar foobar.a.tako.internal\n  HostName fd42::1\n";
+        let settings = "Host foobar foobar.tako\n  HostName fd42::1\n";
         let installed = config_contents(original, "a", Some(settings)).unwrap();
         assert!(installed.ends_with(original));
         assert_eq!(

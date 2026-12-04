@@ -5,10 +5,10 @@
 //! separately, and retain handler validation and process isolation. These read-only
 //! checks neither authenticate a request nor provide race-free filesystem handles.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Component, Path};
-use tako_core::{BackupBinding, Command, SslBinding, SslProvider, StorageBinding, StorageProvider};
+use tako_core::{Command, DatabaseBinding, StorageBinding, StorageProvider};
 use tako_network::{AppEnv, Permissions};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +23,6 @@ pub(crate) enum CommandClass<'a> {
 /// Classification alone grants nothing. New protocol variants must be reviewed.
 pub(crate) fn classify(command: &Command) -> CommandClass<'_> {
     match command {
-        Command::RestoreDatabaseBackup { shared: true, .. } => CommandClass::ServerAdmin,
         Command::Hello { .. } | Command::ServerInfo => CommandClass::AuthenticatedProbe,
         Command::CheckDeploySpace { .. } => CommandClass::DeploymentPreflight,
         Command::List
@@ -32,7 +31,29 @@ pub(crate) fn classify(command: &Command) -> CommandClass<'_> {
         | Command::ResumeServer
         | Command::EnterUpgrading { .. }
         | Command::ExitUpgrading { .. }
-        | Command::InjectChallengeToken { .. } => CommandClass::ServerAdmin,
+        | Command::InjectChallengeToken { .. }
+        | Command::CreateDatabase { .. }
+        | Command::DeleteDatabase { .. }
+        | Command::DatabaseStatus { .. }
+        | Command::ConfigureDatabaseBackup { .. }
+        | Command::GrantDatabases { .. }
+        | Command::SnapshotDatabase { app: None, .. }
+        | Command::ListDatabaseSnapshots { .. }
+        | Command::RestoreDatabase { .. }
+        | Command::QueryDatabase { .. }
+        | Command::QueryKv { .. }
+        | Command::MigrateDatabase { app: None, .. }
+        | Command::ResetDatabase { .. }
+        | Command::BeginDatabaseImport { .. }
+        | Command::DatabaseImportChunk { .. }
+        | Command::FinishDatabaseImport { .. }
+        | Command::BeginDatabaseExport { .. }
+        | Command::DatabaseExportChunk { .. }
+        | Command::FinishDatabaseExport { .. } => CommandClass::ServerAdmin,
+        // Before its release command, a deployer may snapshot a database its
+        // app environment uses; the handler checks that relationship.
+        Command::SnapshotDatabase { app: Some(app), .. }
+        | Command::MigrateDatabase { app: Some(app), .. } => CommandClass::Application { app },
         Command::RegisterSchedules { .. }
         | Command::ClaimRun { .. }
         | Command::HeartbeatRun { .. }
@@ -43,8 +64,11 @@ pub(crate) fn classify(command: &Command) -> CommandClass<'_> {
         | Command::FailRun { .. }
         | Command::DeferRun { .. }
         | Command::WaitForEvent { .. }
+        | Command::WaitForRun { .. }
         | Command::NetworkCall { .. }
         | Command::ChannelPublish { .. }
+        | Command::Cache { .. }
+        | Command::Kv { .. }
         | Command::ChannelClose { .. } => CommandClass::InternalWorker,
         Command::PrepareRelease { app, .. }
         | Command::PrepareReleaseUpload { app, .. }
@@ -54,20 +78,14 @@ pub(crate) fn classify(command: &Command) -> CommandClass<'_> {
         | Command::FinalizeRelease { app, .. }
         | Command::RunRelease { app, .. }
         | Command::Deploy { app, .. }
-        | Command::BackupNow { app, .. }
-        | Command::ListDatabaseBackups { app, .. }
-        | Command::ListBackups { app }
-        | Command::BackupStatus { app }
-        | Command::BackupDownloadUrl { app, .. }
-        | Command::RestoreDatabaseBackup { app, .. }
-        | Command::RestoreBackup { app, .. }
         | Command::Scale { app, .. }
-        | Command::Stop { app }
+        | Command::Start { app, .. }
+        | Command::Stop { app, .. }
         | Command::Delete { app }
         | Command::Status { app }
         | Command::ListReleases { app }
         | Command::Rollback { app, .. }
-        | Command::UpdateSecrets { app, .. }
+        | Command::SecretsDigest { app, .. }
         | Command::GetSecretsHash { app }
         | Command::EnqueueRun { app, .. }
         | Command::Signal { app, .. }
@@ -78,17 +96,12 @@ pub(crate) fn classify(command: &Command) -> CommandClass<'_> {
     }
 }
 
-/// A trusted snapshot for exactly one deployment. Never construct from request
-/// metadata or substitute empty values when reading server state fails.
-/// Routes must already be provisioned by an administrator. Existing overlapping
-/// route claims and shared external credentials are not repaired by this policy.
+/// The database bindings this server holds for one app environment. Never
+/// construct from request metadata or substitute empty values when reading
+/// server state fails.
 pub(crate) struct ProvisionedApp<'a> {
     pub scope: &'a AppEnv,
-    pub routes: &'a [String],
-    pub ssl: &'a SslBinding,
-    pub runtime_credentials: &'a HashMap<String, String>,
-    pub storages: &'a HashMap<String, StorageBinding>,
-    pub backup: Option<&'a BackupBinding>,
+    pub databases: &'a HashMap<String, DatabaseBinding>,
 }
 
 pub(crate) struct PolicyContext<'a> {
@@ -108,6 +121,32 @@ impl fmt::Display for Denial {
 
 impl std::error::Error for Denial {}
 
+/// Whether a requested binding names the database a provisioned one does.
+/// Peer keys are issued by servers to administrators: one left out keeps the
+/// provisioned key, and one sent must be that key.
+fn keeps_binding(requested: &DatabaseBinding, provisioned: &DatabaseBinding) -> bool {
+    provisioned.same_target(requested)
+        && requested
+            .peer_key
+            .as_ref()
+            .is_none_or(|key| provisioned.peer_key.as_ref() == Some(key))
+}
+
+/// Whether a requested binding set keeps the provisioned one.
+fn same_bindings(
+    requested: &HashMap<String, DatabaseBinding>,
+    provisioned: &HashMap<String, DatabaseBinding>,
+) -> bool {
+    requested.len() == provisioned.len()
+        && requested.iter().all(|(name, binding)| {
+            provisioned
+                .get(name)
+                .is_some_and(|current| keeps_binding(binding, current))
+        })
+}
+
+const DATABASES_DENIED: Denial =
+    Denial("Scoped deployment cannot change database bindings; a full client must deploy them.");
 const SCOPE_REQUIRED: Denial = Denial("An explicit app/environment scope is required.");
 const SCOPE_MISMATCH: Denial = Denial("Command app must exactly match the app/environment scope.");
 const SCOPE_DENIED: Denial = Denial("Deployment permission is required for this app/environment.");
@@ -119,14 +158,8 @@ const MANAGED_PATH_DENIED: Denial = Denial(
 );
 const STATE_REQUIRED: Denial =
     Denial("Trusted provisioned state for this app/environment is required.");
-const ROUTES_DENIED: Denial = Denial(
-    "Scoped deployment must preserve the provisioned routes; a server administrator must provision route changes.",
-);
-const SSL_DENIED: Denial = Denial(
-    "Scoped deployment must preserve provisioned SSL credentials and provider; unresolved staged credentials are not allowed.",
-);
-const BACKUP_DENIED: Denial =
-    Denial("Scoped deployment must preserve the provisioned backup target and keys.");
+const DEPLOY_ONLY: Denial =
+    Denial("Deploy clients can only deploy, roll back, and read status and releases.");
 
 /// Also use for authenticated non-RPC app descriptors (logs and artifact uploads).
 /// Uploads still require version, managed-path, and archive validation.
@@ -144,7 +177,7 @@ pub(crate) fn authorize_app(
     // AppEnv permits a few names that existing server release handlers reject.
     crate::release::validate_app_name(scope.as_str())
         .map_err(|_| Denial("App/environment scope is not a valid managed deployment name."))?;
-    if !permissions.server_admin && !permissions.can_deploy(scope) {
+    if !permissions.can_deploy(scope) {
         return Err(SCOPE_DENIED);
     }
     Ok(())
@@ -167,16 +200,14 @@ pub(crate) fn authorize_command(
         }
         CommandClass::AuthenticatedProbe => return Ok(()),
         CommandClass::ServerAdmin => {
-            return if permissions.server_admin {
+            return if permissions.is_full() {
                 Ok(())
             } else {
-                Err(Denial(
-                    "This command requires server administrator permission.",
-                ))
+                Err(Denial("This command requires full access."))
             };
         }
         CommandClass::DeploymentPreflight => {
-            return if permissions.server_admin {
+            return if permissions.is_full() {
                 Ok(())
             } else {
                 let scope = scope.ok_or(SCOPE_REQUIRED)?;
@@ -186,6 +217,9 @@ pub(crate) fn authorize_command(
         CommandClass::Application { app } => {
             let scope = scope.ok_or(SCOPE_REQUIRED)?;
             authorize_app(permissions, scope, app)?;
+            if !permissions.is_full() && !deploy_client_command(command) {
+                return Err(DEPLOY_ONLY);
+            }
             scope
         }
     };
@@ -193,7 +227,9 @@ pub(crate) fn authorize_command(
     let app_root = Path::new("apps").join(scope.as_str());
     let releases = app_root.join("releases");
     validate_managed_directories(context.data_dir, &releases)?;
-    // Backup, workflow and runtime handlers also access these app-owned roots.
+    let archives = app_root.join("archives");
+    validate_managed_directories(context.data_dir, &archives)?;
+    // Workflow and runtime handlers also access these app-owned roots.
     validate_managed_directories(context.data_dir, &app_root.join("data/app"))?;
     validate_managed_directories(context.data_dir, &app_root.join("data/tako"))?;
     // Exhaustive again: adding a variant requires reviewing its extra effects,
@@ -202,100 +238,104 @@ pub(crate) fn authorize_command(
         Command::PrepareRelease { path, .. } => {
             validate_release_path(context.data_dir, scope, path)?;
         }
-        Command::PrepareDeploy {
-            version,
-            path,
-            routes,
-            ssl,
-            ..
-        } => {
+        // A deploy client may make the first deploy of its app environment
+        // and change its routes, SSL provider and the plain configuration of
+        // its bindings: servers fill every secret part from the pinned
+        // snapshot, and reject routes another app environment claims.
+        Command::PrepareDeploy { version, path, .. } => {
             validate_version_path(context.data_dir, &releases, version)?;
             validate_release_path(context.data_dir, scope, path)?;
-            if !permissions.server_admin {
-                let provisioned = provisioned_app(context, scope)?;
-                preserve_routes(provisioned, routes)?;
-                preserve_ssl(provisioned, ssl)?;
-            }
         }
         Command::Deploy {
             version,
             path,
-            routes,
-            ssl,
-            runtime_credentials,
             storages,
-            backup,
+            databases,
             ..
         } => {
             validate_version_path(context.data_dir, &releases, version)?;
             validate_release_path(context.data_dir, scope, path)?;
-            if !permissions.server_admin {
-                let provisioned = provisioned_app(context, scope)?;
-                preserve_routes(provisioned, routes)?;
-                preserve_ssl(provisioned, ssl)?;
-                if runtime_credentials
-                    .as_ref()
-                    .is_some_and(|value| value != provisioned.runtime_credentials)
-                {
-                    return Err(Denial(
-                        "Scoped deployment cannot change server-held runtime credentials.",
-                    ));
+            if !permissions.is_full() {
+                if let Some(storages) = storages {
+                    validate_local_storages(context.data_dir, scope, storages)?;
                 }
-                if storages
-                    .as_ref()
-                    .is_some_and(|value| value != provisioned.storages)
-                {
-                    return Err(Denial(
-                        "Scoped deployment cannot change provisioned storage paths, endpoints, or credentials.",
-                    ));
-                }
-                validate_local_storages(context.data_dir, scope, provisioned.storages)?;
-                if backup.as_deref() != provisioned.backup {
-                    return Err(BACKUP_DENIED);
+                // Scoped clients assert provisioned targets; they cannot grant or remove one.
+                if let Some(requested) = databases.as_ref().filter(|set| !set.is_empty()) {
+                    let current = provisioned_app(context, scope)?.databases;
+                    // A deploy client asserts only its runtime services'
+                    // targets (`@channels`, `@workflows`); each must match
+                    // what a full client committed.
+                    let matches = if requested
+                        .keys()
+                        .all(|name| tako_core::is_runtime_binding(name))
+                    {
+                        requested.iter().all(|(name, binding)| {
+                            current
+                                .get(name)
+                                .is_some_and(|current| keeps_binding(binding, current))
+                        })
+                    } else {
+                        same_bindings(requested, current)
+                    };
+                    if !matches {
+                        return Err(DATABASES_DENIED);
+                    }
                 }
             }
         }
-        Command::RunRelease { version, path, .. } => {
+        Command::RunRelease {
+            version,
+            path,
+            databases,
+            ..
+        } => {
             validate_version_path(context.data_dir, &releases, version)?;
             validate_release_path(context.data_dir, scope, path)?;
+            if !permissions.is_full() && !databases.is_empty() {
+                let provisioned = provisioned_app(context, scope)?;
+                if databases.iter().any(|(name, binding)| {
+                    name == tako_core::CHANNEL_REPLAY_BINDING
+                        || !provisioned
+                            .databases
+                            .get(name)
+                            .is_some_and(|current| keeps_binding(binding, current))
+                }) {
+                    return Err(DATABASES_DENIED);
+                }
+            }
         }
+        Command::SnapshotDatabase { .. } | Command::MigrateDatabase { .. } => {}
         Command::PrepareReleaseUpload { version, .. }
         | Command::CleanupPreparedDeploy { version, .. }
         | Command::CleanupRelease { version, .. }
         | Command::FinalizeRelease { version, .. } => {
             validate_version_path(context.data_dir, &releases, version)?;
+            validate_version_path(context.data_dir, &archives, version)?;
         }
         Command::Rollback { version, .. } => {
             validate_version_path(context.data_dir, &releases, version)?;
+            validate_version_path(context.data_dir, &archives, version)?;
             let path = context.data_dir.join(&releases).join(version);
-            validate_release_path(context.data_dir, scope, path.to_str().ok_or(PATH_DENIED)?)?;
-            if !permissions.server_admin {
-                let provisioned = provisioned_app(context, scope)?;
-                preserve_routes(provisioned, provisioned.routes)?;
-                preserve_ssl(provisioned, provisioned.ssl)?;
-                validate_local_storages(context.data_dir, scope, provisioned.storages)?;
+            if path.is_dir() {
+                validate_release_path(context.data_dir, scope, path.to_str().ok_or(PATH_DENIED)?)?;
+            }
+            let archive = context
+                .data_dir
+                .join(&archives)
+                .join(version)
+                .join("release.tar.zst");
+            let metadata = std::fs::symlink_metadata(archive).map_err(|_| PATH_DENIED)?;
+            if !metadata.file_type().is_file() {
+                return Err(PATH_DENIED);
             }
         }
-        Command::BackupNow { backup, .. } => {
-            if !permissions.server_admin
-                && let Some(backup) = backup
-                && Some(backup.as_ref()) != provisioned_app(context, scope)?.backup
-            {
-                return Err(BACKUP_DENIED);
-            }
-        }
-        Command::ListDatabaseBackups { .. }
-        | Command::ListBackups { .. }
-        | Command::BackupStatus { .. }
-        | Command::BackupDownloadUrl { .. }
-        | Command::RestoreDatabaseBackup { .. }
-        | Command::RestoreBackup { .. }
-        | Command::Scale { .. }
+        Command::Scale { .. }
+        | Command::Start { .. }
         | Command::Stop { .. }
         | Command::Delete { .. }
         | Command::Status { .. }
         | Command::ListReleases { .. }
-        | Command::UpdateSecrets { .. }
+        | Command::SecretsDigest { .. }
         | Command::GetSecretsHash { .. }
         | Command::EnqueueRun { .. }
         | Command::Signal { .. }
@@ -323,9 +363,28 @@ pub(crate) fn authorize_command(
         | Command::FailRun { .. }
         | Command::DeferRun { .. }
         | Command::WaitForEvent { .. }
+        | Command::WaitForRun { .. }
         | Command::NetworkCall { .. }
         | Command::ChannelPublish { .. }
-        | Command::ChannelClose { .. } => {
+        | Command::ChannelClose { .. }
+        | Command::Cache { .. }
+        | Command::Kv { .. }
+        | Command::CreateDatabase { .. }
+        | Command::DeleteDatabase { .. }
+        | Command::DatabaseStatus { .. }
+        | Command::ConfigureDatabaseBackup { .. }
+        | Command::GrantDatabases { .. }
+        | Command::ListDatabaseSnapshots { .. }
+        | Command::RestoreDatabase { .. }
+        | Command::QueryDatabase { .. }
+        | Command::QueryKv { .. }
+        | Command::ResetDatabase { .. }
+        | Command::BeginDatabaseImport { .. }
+        | Command::DatabaseImportChunk { .. }
+        | Command::FinishDatabaseImport { .. }
+        | Command::BeginDatabaseExport { .. }
+        | Command::DatabaseExportChunk { .. }
+        | Command::FinishDatabaseExport { .. } => {
             return Err(Denial(
                 "Command is not an application management operation.",
             ));
@@ -345,32 +404,25 @@ fn provisioned_app<'a, 'b>(
         .ok_or(STATE_REQUIRED)
 }
 
-fn preserve_routes(app: &ProvisionedApp<'_>, requested: &[String]) -> Result<(), Denial> {
-    let existing: BTreeSet<_> = app.routes.iter().collect();
-    let requested_set: BTreeSet<_> = requested.iter().collect();
-    if existing.is_empty() || existing != requested_set || requested.len() != requested_set.len() {
-        return Err(ROUTES_DENIED);
-    }
-    crate::release::validate_deploy_routes(requested).map_err(|_| ROUTES_DENIED)
-}
-
-fn preserve_ssl(app: &ProvisionedApp<'_>, requested: &SslBinding) -> Result<(), Denial> {
-    if requested != app.ssl {
-        return Err(SSL_DENIED);
-    }
-    // Match resolve_deploy_ssl_binding's token requirement. Refuse its fallback
-    // to staged state: that state is not part of this checked snapshot.
-    let needs_token = requested.provider == SslProvider::Cloudflare
-        || app.routes.iter().any(|route| route.starts_with("*."));
-    if needs_token
-        && requested
-            .cloudflare_api_token
-            .as_deref()
-            .is_none_or(|token| token.trim().is_empty())
-    {
-        return Err(SSL_DENIED);
-    }
-    Ok(())
+/// What a deploy client may send in its app environments.
+fn deploy_client_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::PrepareRelease { .. }
+            | Command::PrepareReleaseUpload { .. }
+            | Command::PrepareDeploy { .. }
+            | Command::Deploy { .. }
+            | Command::RunRelease { .. }
+            | Command::FinalizeRelease { .. }
+            | Command::CleanupPreparedDeploy { .. }
+            | Command::CleanupRelease { .. }
+            | Command::SnapshotDatabase { .. }
+            | Command::MigrateDatabase { .. }
+            | Command::SecretsDigest { .. }
+            | Command::Status { .. }
+            | Command::ListReleases { .. }
+            | Command::Rollback { .. }
+    )
 }
 
 fn validate_version_path(data_dir: &Path, releases: &Path, version: &str) -> Result<(), Denial> {
@@ -456,6 +508,16 @@ fn validate_managed_directories(data_dir: &Path, relative: &Path) -> Result<(), 
     Ok(())
 }
 
+/// After authorization checks the original assertions, dispatch a scoped deploy
+/// with the entire committed binding set (including its server-issued keys).
+pub(crate) fn keep_database_bindings(permissions: &Permissions, command: &mut Command) {
+    if !permissions.is_full()
+        && let Command::Deploy { databases, .. } = command
+    {
+        *databases = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,10 +529,7 @@ mod tests {
         scope: AppEnv,
         permissions: Permissions,
         routes: Vec<String>,
-        ssl: SslBinding,
-        runtime_credentials: HashMap<String, String>,
-        storages: HashMap<String, StorageBinding>,
-        backup: Option<BackupBinding>,
+        databases: HashMap<String, DatabaseBinding>,
     }
 
     impl Fixture {
@@ -479,14 +538,14 @@ mod tests {
             for app in ["demo/staging", "demo/production", "other/staging"] {
                 std::fs::create_dir_all(dir.path().join("apps").join(app).join("releases/v1"))
                     .unwrap();
+                let archive = dir.path().join("apps").join(app).join("archives/v1");
+                std::fs::create_dir_all(&archive).unwrap();
+                std::fs::write(archive.join("release.tar.zst"), b"original").unwrap();
             }
             let scope: AppEnv = tako_core::deployment_app_id("demo", "staging")
                 .parse()
                 .unwrap();
-            let permissions = Permissions {
-                deployments: [scope.clone()].into_iter().collect(),
-                ..Permissions::default()
-            };
+            let permissions = Permissions::Deploy([scope.clone()].into_iter().collect());
             Self {
                 dir,
                 scope,
@@ -495,10 +554,7 @@ mod tests {
                     "demo.example.test/api/*".into(),
                     "demo.example.test/assets/*".into(),
                 ],
-                ssl: SslBinding::default(),
-                runtime_credentials: HashMap::new(),
-                storages: HashMap::new(),
-                backup: None,
+                databases: HashMap::new(),
             }
         }
 
@@ -507,11 +563,7 @@ mod tests {
                 data_dir: self.dir.path(),
                 app: Some(ProvisionedApp {
                     scope: &self.scope,
-                    routes: &self.routes,
-                    ssl: &self.ssl,
-                    runtime_credentials: &self.runtime_credentials,
-                    storages: &self.storages,
-                    backup: self.backup.as_ref(),
+                    databases: &self.databases,
                 }),
             }
         }
@@ -539,11 +591,11 @@ mod tests {
                 .entry("path")
                 .or_insert(json!(self.release(self.scope.as_str())));
             object.entry("routes").or_insert(json!(self.routes));
-            object.entry("ssl").or_insert(json!(self.ssl));
+            object
+                .entry("ssl")
+                .or_insert(json!(tako_core::SslBinding::default()));
             object.entry("secrets").or_insert(json!({}));
-            object.entry("backup_id").or_insert(json!("backup-1"));
-            object.entry("database").or_insert(json!("app.sqlite"));
-            object.entry("shared").or_insert(json!(false));
+            object.entry("reason").or_insert(json!("release"));
             object.entry("command_line").or_insert(json!("true"));
             object.entry("payload").or_insert(json!({}));
             object.entry("name").or_insert(json!("job"));
@@ -571,20 +623,14 @@ mod tests {
         "finalize_release",
         "run_release",
         "deploy",
-        "backup_now",
-        "list_database_backups",
-        "restore_database_backup",
-        "list_backups",
-        "backup_status",
-        "backup_download_url",
-        "restore_backup",
+        "snapshot_database",
         "scale",
         "stop",
         "delete",
         "status",
         "list_releases",
         "rollback",
-        "update_secrets",
+        "secrets_digest",
         "get_secrets_hash",
         "enqueue_run",
         "signal",
@@ -595,14 +641,230 @@ mod tests {
     ];
 
     #[test]
-    fn restoring_shared_data_requires_server_administrator_permission() {
-        let mut f = Fixture::new();
-        let command = f.decode_command(json!({"command":"restore_database_backup", "shared":true}));
-        assert_eq!(classify(&command), CommandClass::ServerAdmin);
-        assert!(f.authorize(&command).is_err());
-        f.permissions.server_admin = true;
-        assert!(f.authorize(&command).is_ok());
+    fn database_administration_requires_server_administrator_permission() {
+        let id = "shop";
+        for command in [
+            json!({"command":"create_database","name":id,"generation":"0123456789abcdef0123456789abcdef","backup_key_base64":"a2V5"}),
+            json!({"command":"delete_database","name":id}),
+            json!({"command":"database_status"}),
+            json!({"command":"configure_database_backup","name":id,"backup":null}),
+            json!({"command":"grant_databases","app":"demo/staging","databases":[id]}),
+            json!({"command":"snapshot_database","name":id,"reason":"manual","app":null}),
+            json!({"command":"list_database_snapshots","name":id}),
+            json!({"command":"restore_database","name":id}),
+            json!({"command":"query_database","name":id,"sql":"SELECT 1"}),
+            json!({"command":"migrate_database","name":id,"owner":"demo","migrations":[]}),
+            json!({"command":"reset_database","name":id}),
+            json!({"command":"begin_database_import","name":id,"size_bytes":1,"sha256":"00"}),
+            json!({"command":"begin_database_export","name":id}),
+        ] {
+            let command: Command = serde_json::from_value(command).unwrap();
+            assert_eq!(classify(&command), CommandClass::ServerAdmin, "{command:?}");
+        }
+        // The pre-release snapshot is the app deployer's; the server checks the
+        // app uses the database.
+        let release: Command = serde_json::from_value(json!({
+            "command": "snapshot_database", "name": id, "reason": "release", "app": "demo/staging"
+        }))
+        .unwrap();
+        assert!(
+            matches!(classify(&release), CommandClass::Application { .. }),
+            "{:?}",
+            classify(&release)
+        );
+        // So are its own app's migrations, on a database its app uses.
+        let migrations: Command = serde_json::from_value(json!({
+            "command": "migrate_database", "name": id, "owner": "demo",
+            "migrations": [{"name": "0001_initial.sql", "sql": "SELECT 1"}],
+            "app": "demo/staging"
+        }))
+        .unwrap();
+        assert_eq!(
+            classify(&migrations),
+            CommandClass::Application {
+                app: "demo/staging"
+            }
+        );
     }
+
+    #[test]
+    fn scoped_deploys_cannot_change_database_bindings() {
+        let f = Fixture::new();
+        let binding = json!({"main": {"name": "shop", "server": "edge"}});
+        let deploy = f.decode_command(json!({"command":"deploy","databases":binding}));
+        assert_eq!(f.authorize(&deploy), Err(DATABASES_DENIED));
+        let release = f.decode_command(json!({"command":"run_release","databases":binding}));
+        assert_eq!(f.authorize(&release), Err(DATABASES_DENIED));
+        let unchanged = f.decode_command(json!({"command":"deploy","databases":null}));
+        assert_eq!(f.authorize(&unchanged), Ok(()));
+    }
+
+    #[test]
+    fn scoped_deploys_assert_their_committed_runtime_bindings() {
+        let mut f = Fixture::new();
+        let binding = |name: &str| DatabaseBinding {
+            name: name.into(),
+            server: "edge".into(),
+            peer_key: None,
+            engine: tako_core::DatabaseEngine::Sqlite,
+        };
+        f.databases.insert("main".into(), binding("shop"));
+        f.databases
+            .insert(tako_core::CHANNEL_REPLAY_BINDING.into(), binding("replay"));
+        f.databases
+            .insert(tako_core::WORKFLOWS_BINDING.into(), binding("runs"));
+        let deploy = |f: &Fixture, databases: Value| {
+            f.decode_command(json!({"command":"deploy","databases":databases}))
+        };
+        let runtime = |workflows: &str| {
+            json!({
+                "@channels": {"name": "replay", "server": "edge"},
+                "@workflows": {"name": workflows, "server": "edge"},
+            })
+        };
+        assert_eq!(f.authorize(&deploy(&f, runtime("runs"))), Ok(()));
+        let workflows = json!({"@workflows": {"name": "runs", "server": "edge"}});
+        assert_eq!(f.authorize(&deploy(&f, workflows)), Ok(()));
+        // A different target, or a binding never committed, needs a full client.
+        assert_eq!(
+            f.authorize(&deploy(&f, runtime("other"))),
+            Err(DATABASES_DENIED)
+        );
+        f.databases.remove(tako_core::WORKFLOWS_BINDING);
+        assert_eq!(
+            f.authorize(&deploy(&f, runtime("runs"))),
+            Err(DATABASES_DENIED)
+        );
+    }
+
+    #[test]
+    fn an_empty_database_set_from_a_deploy_client_keeps_the_bindings() {
+        let mut f = Fixture::new();
+        f.databases.insert(
+            "main".into(),
+            DatabaseBinding {
+                name: "shop".into(),
+                server: "edge".into(),
+                peer_key: None,
+                engine: tako_core::DatabaseEngine::Sqlite,
+            },
+        );
+        let databases = |command: &Command| match command {
+            Command::Deploy { databases, .. } => databases.clone(),
+            _ => unreachable!(),
+        };
+        let mut empty = f.decode_command(json!({"command":"deploy","databases":{}}));
+        assert_eq!(f.authorize(&empty), Ok(()));
+        keep_database_bindings(&f.permissions, &mut empty);
+        assert_eq!(databases(&empty), None);
+        assert_eq!(f.authorize(&empty), Ok(()));
+
+        // A different, non-empty set is still refused.
+        let other = json!({"main": {"name": "shop", "server": "other"}});
+        let moved = f.decode_command(json!({"command":"deploy","databases":other}));
+        assert_eq!(f.authorize(&moved), Err(DATABASES_DENIED));
+
+        // A full client's empty set still removes the bindings.
+        let mut full = f.decode_command(json!({"command":"deploy","databases":{}}));
+        keep_database_bindings(&Permissions::Full, &mut full);
+        assert_eq!(databases(&full), Some(HashMap::new()));
+    }
+
+    #[test]
+    fn scoped_release_commands_keep_provisioned_bindings_without_their_keys() {
+        let mut f = Fixture::new();
+        f.databases.insert(
+            "main".into(),
+            DatabaseBinding {
+                name: "shop".into(),
+                server: "edge".into(),
+                peer_key: Some("issued-by-edge".into()),
+                engine: tako_core::DatabaseEngine::Sqlite,
+            },
+        );
+        // Deployers without administration never see peer keys.
+        let same = json!({"main": {"name": "shop", "server": "edge"}});
+        let release = f.decode_command(json!({"command":"run_release","databases":same}));
+        assert_eq!(f.authorize(&release), Ok(()));
+        let moved = json!({"main": {"name": "shop", "server": "other"}});
+        let release = f.decode_command(json!({"command":"run_release","databases":moved}));
+        assert_eq!(f.authorize(&release), Err(DATABASES_DENIED));
+        // Nor can they replace the issued key, on a release or a deploy.
+        let rekeyed = json!({"main": {"name": "shop", "server": "edge", "peer_key": "guessed"}});
+        let release = f.decode_command(json!({"command":"run_release","databases":rekeyed}));
+        assert_eq!(f.authorize(&release), Err(DATABASES_DENIED));
+        let deploy = f.decode_command(json!({"command":"deploy","databases":rekeyed}));
+        assert_eq!(f.authorize(&deploy), Err(DATABASES_DENIED));
+        // The issued key itself is accepted.
+        let issued =
+            json!({"main": {"name": "shop", "server": "edge", "peer_key": "issued-by-edge"}});
+        let deploy = f.decode_command(json!({"command":"deploy","databases":issued}));
+        assert_eq!(f.authorize(&deploy), Ok(()));
+    }
+
+    #[test]
+    fn scoped_replay_assertions_require_a_provisioned_target_and_never_deliver_it_to_releases() {
+        let mut f = Fixture::new();
+        let replay = json!({"@channels":{"name":"streams","server":"edge"}});
+        let mut deploy = f.decode_command(json!({"command":"deploy","databases": replay}));
+        assert_eq!(f.authorize(&deploy), Err(DATABASES_DENIED));
+        f.databases = serde_json::from_value(json!({
+            "@channels":{"name":"streams","server":"edge","peer_key":"service-key"},
+            "main":{"name":"orders","server":"edge","peer_key":"app-key"}
+        }))
+        .unwrap();
+        assert_eq!(f.authorize(&deploy), Ok(()));
+        keep_database_bindings(&f.permissions, &mut deploy);
+        assert!(matches!(
+            deploy,
+            Command::Deploy {
+                databases: None,
+                ..
+            }
+        ));
+        for altered in [
+            json!({"@channels":{"name":"other","server":"edge"}}),
+            json!({"@channels":{"name":"streams","server":"edge2"}}),
+            json!({"@channels":{"name":"streams","server":"edge","peer_key":"app-key"}}),
+            json!({"main":{"name":"streams","server":"edge"}}),
+        ] {
+            for command in ["deploy", "run_release"] {
+                assert_eq!(
+                    f.authorize(&f.decode_command(json!({"command":command,"databases":altered}))),
+                    Err(DATABASES_DENIED)
+                );
+            }
+        }
+        assert_eq!(
+            f.authorize(&f.decode_command(json!({"command":"run_release","databases":replay}))),
+            Err(DATABASES_DENIED)
+        );
+        for admin in [
+            json!({"command":"reset_database","name":"streams"}),
+            json!({"command":"grant_databases","app":"demo/staging#channels","databases":["streams"]}),
+            json!({"command":"query_database","name":"streams","sql":"SELECT 1"}),
+        ] {
+            assert!(f.authorize(&f.decode_command(admin)).is_err());
+        }
+    }
+
+    /// Everything else in an app environment needs full access, including
+    /// scaling, deletion, workflow commands and logs.
+    const DEPLOY_CLIENT_COMMANDS: &[&str] = &[
+        "prepare_release",
+        "prepare_release_upload",
+        "prepare_deploy",
+        "cleanup_prepared_deploy",
+        "cleanup_release",
+        "finalize_release",
+        "run_release",
+        "deploy",
+        "snapshot_database",
+        "status",
+        "list_releases",
+        "rollback",
+        "secrets_digest",
+    ];
 
     #[test]
     fn all_application_commands_require_exact_explicit_app_and_environment() {
@@ -615,7 +877,17 @@ mod tests {
                     app: f.scope.as_str()
                 }
             );
-            assert_eq!(f.authorize(&command), Ok(()), "{name}");
+            let expected = if DEPLOY_CLIENT_COMMANDS.contains(name) {
+                Ok(())
+            } else {
+                Err(DEPLOY_ONLY)
+            };
+            assert_eq!(f.authorize(&command), expected, "{name}");
+            assert_eq!(
+                authorize_command(&Permissions::Full, Some(&f.scope), &command, &f.context()),
+                Ok(()),
+                "{name}"
+            );
             assert_eq!(
                 authorize_command(&f.permissions, None, &command, &f.context()),
                 Err(SCOPE_REQUIRED),
@@ -657,12 +929,9 @@ mod tests {
     }
 
     #[test]
-    fn public_worker_impersonation_is_denied_even_for_server_admin() {
+    fn public_worker_impersonation_is_denied_even_for_full_clients() {
         let f = Fixture::new();
-        let admin = Permissions {
-            server_admin: true,
-            ..f.permissions.clone()
-        };
+        let admin = Permissions::Full;
         for name in [
             "register_schedules",
             "claim_run",
@@ -690,17 +959,10 @@ mod tests {
     }
 
     #[test]
-    fn network_admin_and_ssh_are_not_server_or_deployment_authority() {
+    fn deploy_clients_have_no_server_or_unlisted_deployment_authority() {
         let f = Fixture::new();
-        let network_admin = Permissions {
-            network_admin: true,
-            ssh_user: Some("developer".parse().unwrap()),
-            ..Permissions::default()
-        };
-        let admin = Permissions {
-            server_admin: true,
-            ..Permissions::default()
-        };
+        let network_admin = Permissions::Deploy(Default::default());
+        let admin = Permissions::Full;
         for command in [
             Command::List,
             Command::Routes,
@@ -753,7 +1015,13 @@ mod tests {
         ] {
             assert_eq!(classify(&command), CommandClass::AuthenticatedProbe);
             assert!(
-                authorize_command(&Permissions::default(), None, &command, &f.context()).is_ok()
+                authorize_command(
+                    &Permissions::Deploy(Default::default()),
+                    None,
+                    &command,
+                    &f.context()
+                )
+                .is_ok()
             );
         }
         let command = Command::CheckDeploySpace {
@@ -767,73 +1035,50 @@ mod tests {
         );
         assert_eq!(
             authorize_command(
-                &Permissions::default(),
+                &Permissions::Deploy(Default::default()),
                 Some(&f.scope),
                 &command,
                 &f.context()
             ),
             Err(SCOPE_DENIED)
         );
-        let invalid = Permissions {
-            ssh_user: Some("root".parse().unwrap()),
-            ..Permissions::default()
-        };
+        let invalid = Permissions::Deploy(
+            (0..1025)
+                .map(|index| format!("app{index}/prod").parse().unwrap())
+                .collect(),
+        );
         assert!(authorize_command(&invalid, None, &Command::ServerInfo, &f.context()).is_err());
     }
 
     #[test]
-    fn route_takeover_and_ownership_changes_are_denied_despite_force() {
+    fn deploy_clients_may_make_the_first_deploy_and_change_routes_ssl_and_plain_bindings() {
         let f = Fixture::new();
-        for name in ["prepare_deploy", "deploy"] {
-            for force in [false, true] {
-                for routes in [
-                    vec!["victim.example.test"],
-                    vec!["*.example.test"],
-                    vec!["demo.example.test/*"],
-                    vec!["demo.example.test/api/private"],
-                    vec!["demo.example.test/api/*"],
-                    vec![],
-                ] {
-                    let command =
-                        f.decode_command(json!({"command":name,"routes":routes,"force":force}));
-                    assert_eq!(
-                        f.authorize(&command),
-                        Err(ROUTES_DENIED),
-                        "{name} {routes:?}"
-                    );
-                }
-            }
-            let command =
-                f.decode_command(json!({"command":name,"routes":[f.routes[1],f.routes[0]]}));
-            assert_eq!(f.authorize(&command), Ok(()));
-            let command = f.decode_command(
-                json!({"command":name,"routes":[f.routes[0],f.routes[1],f.routes[0]]}),
-            );
-            assert_eq!(f.authorize(&command), Err(ROUTES_DENIED));
-        }
-    }
-
-    #[test]
-    fn missing_or_cross_scope_provisioning_cannot_grant_routes() {
-        let mut f = Fixture::new();
-        let command = f.command("deploy");
         let missing = PolicyContext {
             data_dir: f.dir.path(),
             app: None,
         };
+        for name in ["prepare_deploy", "deploy"] {
+            let command = f.decode_command(json!({
+                "command": name,
+                "routes": ["new.example.test", "*.example.test"],
+                "ssl": {"provider": "cloudflare"},
+                "storages": {"files": storage(), "media": s3()},
+            }));
+            assert_eq!(f.authorize(&command), Ok(()), "{name}");
+            assert_eq!(
+                authorize_command(&f.permissions, Some(&f.scope), &command, &missing),
+                Ok(()),
+                "{name}: no provisioned state"
+            );
+        }
+        // Database bindings need grants, which only full clients make.
+        let bound = f.decode_command(
+            json!({"command":"deploy","databases":{"main":{"name":"shop","server":"edge"}}}),
+        );
         assert_eq!(
-            authorize_command(&f.permissions, Some(&f.scope), &command, &missing),
+            authorize_command(&f.permissions, Some(&f.scope), &bound, &missing),
             Err(STATE_REQUIRED)
         );
-        let other: AppEnv = "other/staging".parse().unwrap();
-        let mut context = f.context();
-        context.app.as_mut().unwrap().scope = &other;
-        assert_eq!(
-            authorize_command(&f.permissions, Some(&f.scope), &command, &context),
-            Err(STATE_REQUIRED)
-        );
-        f.routes.clear();
-        assert_eq!(f.authorize(&f.command("deploy")), Err(ROUTES_DENIED));
     }
 
     #[test]
@@ -902,9 +1147,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlinks_cannot_redirect_releases_or_the_app_root() {
+    fn rollback_accepts_archived_releases_but_rejects_redirected_archives() {
         use std::os::unix::fs::symlink;
         let f = Fixture::new();
+        let unarchived = f.dir.path().join("apps/demo/staging/releases/unarchived");
+        std::fs::create_dir_all(&unarchived).unwrap();
+        assert!(
+            f.authorize(&f.decode_command(json!({"command":"rollback","version":"unarchived"})))
+                .is_err()
+        );
+        let root = f.dir.path().join("apps/demo/staging/archives/old");
+        std::fs::create_dir_all(&root).unwrap();
+        let archive = root.join("release.tar.zst");
+        std::fs::write(&archive, b"archive").unwrap();
+        let command = f.decode_command(json!({"command":"rollback","version":"old"}));
+        assert_eq!(f.authorize(&command), Ok(()));
+        std::fs::remove_file(&archive).unwrap();
+        symlink(f.dir.path().join("outside.tar.zst"), &archive).unwrap();
+        assert!(f.authorize(&command).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+        symlink(f.release("other/staging"), &root).unwrap();
+        assert!(f.authorize(&command).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_cannot_redirect_releases_or_the_app_root() {
+        use std::os::unix::fs::symlink;
+        // Confinement applies to every client; full access reaches every command.
+        let mut f = Fixture::new();
+        f.permissions = Permissions::Full;
         let releases = f.dir.path().join("apps/demo/staging/releases");
         symlink(f.release("other/staging"), releases.join("escape")).unwrap();
         for name in ["prepare_release", "prepare_deploy", "run_release", "deploy"] {
@@ -948,20 +1220,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn backup_and_runtime_data_roots_cannot_redirect_to_another_deployment() {
+    fn runtime_data_roots_cannot_redirect_to_another_deployment() {
         use std::os::unix::fs::symlink;
         for relative in ["data", "data/app", "data/tako"] {
-            let f = Fixture::new();
+            // Confinement applies to every client; full access reaches every command.
+            let mut f = Fixture::new();
+            f.permissions = Permissions::Full;
             let link = f.dir.path().join("apps/demo/staging").join(relative);
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
             symlink(f.dir.path().join("apps/other/staging"), &link).unwrap();
-            for name in [
-                "backup_now",
-                "restore_backup",
-                "enqueue_run",
-                "deploy",
-                "run_release",
-            ] {
+            for name in ["enqueue_run", "deploy", "run_release"] {
                 assert_eq!(
                     f.authorize(&f.command(name)),
                     Err(MANAGED_PATH_DENIED),
@@ -971,36 +1239,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ssl_provider_tokens_and_unresolved_staging_cannot_be_changed() {
-        let mut f = Fixture::new();
-        for name in ["prepare_deploy", "deploy"] {
-            for ssl in [
-                json!({"provider":"cloudflare","cloudflare_api_token":"attacker-secret"}),
-                json!({"provider":"letsencrypt","cloudflare_api_token":"attacker-secret"}),
-            ] {
-                let error = f
-                    .authorize(&f.decode_command(json!({"command":name,"ssl":ssl,"force":true})))
-                    .unwrap_err();
-                assert_eq!(error, SSL_DENIED);
-                assert!(!error.to_string().contains("attacker-secret"));
-            }
-        }
-        f.ssl.provider = SslProvider::Cloudflare;
-        assert_eq!(f.authorize(&f.command("deploy")), Err(SSL_DENIED));
-        f.ssl.cloudflare_api_token = Some("provisioned-token".into());
-        assert_eq!(f.authorize(&f.command("deploy")), Ok(()));
-        assert_eq!(
-            f.authorize(
-                &f.decode_command(json!({"command":"deploy","ssl":{"provider":"cloudflare"}}))
-            ),
-            Err(SSL_DENIED)
-        );
-        f.ssl = SslBinding::default();
-        f.routes = vec!["*.example.test".into()];
-        assert_eq!(f.authorize(&f.command("deploy")), Err(SSL_DENIED));
-    }
-
     fn storage() -> StorageBinding {
         serde_json::from_value(
             json!({"provider":"local","path":"storage/files","signing_key":"key"}),
@@ -1008,85 +1246,16 @@ mod tests {
         .unwrap()
     }
 
-    fn backup() -> BackupBinding {
+    fn s3() -> StorageBinding {
         serde_json::from_value(json!({
-            "storage":{"provider":"s3","bucket":"demo-staging","endpoint":"https://storage.example.test", "access_key_id":"key-id","secret_access_key":"secret"},
-            "backup_keys":[{"id":"key-1","key_base64":"secret-key"}],"retention_days":7
-        })).unwrap()
+            "provider":"s3","resource":"media","bucket":"demo-media","endpoint":"https://storage.example.test"
+        }))
+        .unwrap()
     }
 
     #[test]
-    fn runtime_credentials_and_local_or_remote_storage_are_frozen() {
-        let mut f = Fixture::new();
-        f.runtime_credentials
-            .insert("provider-key".into(), "server-secret".into());
-        f.storages.insert("files".into(), storage());
-        assert_eq!(f.authorize(&f.command("deploy")), Ok(()));
-        let command = f.decode_command(json!({"command":"deploy", "runtime_credentials":f.runtime_credentials,"storages":f.storages}));
-        assert_eq!(f.authorize(&command), Ok(()));
-        for value in [json!({}), json!({"provider-key":"attacker-secret"})] {
-            let command = f.decode_command(
-                json!({"command":"deploy","runtime_credentials":value,"force":true}),
-            );
-            assert!(
-                f.authorize(&command)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("runtime credentials")
-            );
-        }
-        for value in [
-            json!({}),
-            json!({"files":{"provider":"local","path":"/etc","signing_key":"x"}}),
-            json!({"files":{"provider":"local","path":"/managed/other/production"}}),
-            json!({"files":{"provider":"s3","endpoint":"http://127.0.0.1","bucket":"other"}}),
-        ] {
-            let command =
-                f.decode_command(json!({"command":"deploy","storages":value,"force":true}));
-            assert!(
-                f.authorize(&command)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("storage")
-            );
-        }
-        // Application secrets are a distinct, writable resource within this scope.
-        assert_eq!(
-            f.authorize(
-                &f.decode_command(json!({"command":"update_secrets","secrets":{"APP_KEY":"new"}}))
-            ),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn backup_binding_is_preserved_by_scoped_deploy_rollback_and_backup_now() {
-        let mut f = Fixture::new();
-        let unprovisioned = f.decode_command(json!({"command":"backup_now","backup":backup()}));
-        assert_eq!(f.authorize(&unprovisioned), Err(BACKUP_DENIED));
-        f.backup = Some(backup());
-        assert_eq!(f.authorize(&f.command("deploy")), Err(BACKUP_DENIED));
-        assert_eq!(f.authorize(&f.command("rollback")), Ok(()));
-        assert_eq!(f.authorize(&f.command("backup_now")), Ok(()));
-        for name in ["deploy", "backup_now"] {
-            assert_eq!(
-                f.authorize(&f.decode_command(json!({"command":name,"backup":f.backup}))),
-                Ok(())
-            );
-            let mut changed = backup();
-            changed.storage.bucket = Some("other-production".into());
-            assert_eq!(
-                f.authorize(
-                    &f.decode_command(json!({"command":name,"backup":changed,"force":true}))
-                ),
-                Err(BACKUP_DENIED)
-            );
-        }
-    }
-
-    #[test]
-    fn retained_local_storage_does_not_authorize_cross_app_filesystem_access() {
-        let mut f = Fixture::new();
+    fn deploy_client_local_storage_stays_inside_its_data_directory() {
+        let f = Fixture::new();
         for path in [
             "/etc",
             "/managed/other/production",
@@ -1098,28 +1267,25 @@ mod tests {
         ] {
             let mut binding = storage();
             binding.path = Some(path.into());
-            f.storages.insert("files".into(), binding);
-            for name in ["deploy", "rollback"] {
-                let error = f.authorize(&f.command(name)).unwrap_err();
-                assert!(
-                    error.to_string().starts_with("Local storage"),
-                    "{name}: {path}"
-                );
-            }
+            let command = f.decode_command(
+                json!({"command":"deploy","storages":{"files":binding},"force":true}),
+            );
+            let error = f.authorize(&command).unwrap_err();
+            assert!(error.to_string().starts_with("Local storage"), "{path}");
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn retained_local_storage_cannot_follow_a_cross_app_symlink() {
-        let mut f = Fixture::new();
+    fn deploy_client_local_storage_cannot_follow_a_cross_app_symlink() {
+        let f = Fixture::new();
         let root = f.dir.path().join("apps/demo/staging/data/app/storage");
         std::fs::create_dir_all(&root).unwrap();
         std::os::unix::fs::symlink(f.dir.path().join("apps/other/staging"), root.join("files"))
             .unwrap();
-        f.storages.insert("files".into(), storage());
+        let command = f.decode_command(json!({"command":"deploy","storages":{"files":storage()}}));
         assert!(
-            f.authorize(&f.command("deploy"))
+            f.authorize(&command)
                 .unwrap_err()
                 .to_string()
                 .starts_with("Local storage")
@@ -1127,15 +1293,12 @@ mod tests {
     }
 
     #[test]
-    fn server_admin_can_provision_but_never_bypass_path_confinement() {
+    fn full_clients_can_provision_but_never_bypass_path_confinement() {
         let mut f = Fixture::new();
-        f.permissions = Permissions {
-            server_admin: true,
-            ..Permissions::default()
-        };
+        f.permissions = Permissions::Full;
         let command = f.decode_command(json!({"command":"deploy", "routes":["new.example.test"],
             "ssl":{"provider":"cloudflare","cloudflare_api_token":"admin-token"},
-            "runtime_credentials":{"key":"value"}, "storages":{"files":storage()}, "backup":backup()}));
+            "storages":{"files":storage()}}));
         assert_eq!(f.authorize(&command), Ok(()));
         assert_eq!(
             f.authorize(&f.decode_command(

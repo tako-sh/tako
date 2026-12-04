@@ -9,6 +9,7 @@ use serde::Deserialize;
 #[cfg(all(test, unix, feature = "axum"))]
 mod axum_shutdown_tests;
 pub mod error;
+mod kv;
 pub mod network;
 pub mod presence;
 #[cfg(feature = "axum")]
@@ -20,7 +21,8 @@ pub mod stores;
 mod stores_http;
 #[cfg(all(test, unix))]
 mod wire_fixtures;
-pub use error::{ErrorCode, Rejected};
+pub use error::{ErrorCode, KvRejected, Rejected};
+pub use kv::Kv;
 pub use presence::{
     PresenceAuth, PresenceDefinition, PresenceGrant, PresenceMember, PresenceRegistry,
     PresenceSnapshot, PresenceVerifyInput,
@@ -35,7 +37,7 @@ pub const INTERNAL_TOKEN_HEADER: &str = "X-Tako-Internal-Token";
 
 static BOOTSTRAP: OnceLock<Result<Bootstrap, BootstrapError>> = OnceLock::new();
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct Bootstrap {
     #[serde(default)]
     token: Option<String>,
@@ -43,6 +45,69 @@ pub struct Bootstrap {
     secrets: HashMap<String, String>,
     #[serde(default)]
     storages: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    databases: HashMap<String, Db>,
+    #[serde(default)]
+    kv: HashMap<String, Kv>,
+}
+
+/// A connection to a Tako-hosted database bound to the app in `tako.toml`
+/// (`[envs.<env>].db`). Tako serves it over the libSQL HTTP protocol
+/// next to the app, so libSQL clients connect with [`Db::url`] and
+/// [`Db::auth_token`]:
+///
+/// ```no_run
+/// let main = tako::db("main").expect("a database bound as main");
+/// // libsql::Builder::new_remote(main.url().into(), main.auth_token().into())
+/// # let _ = main;
+/// ```
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct Db {
+    url: String,
+    #[serde(rename = "authToken")]
+    auth_token: String,
+}
+
+impl Db {
+    /// The database endpoint.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The token that authorizes this app's binding. Treat it as a secret.
+    pub fn auth_token(&self) -> &str {
+        &self.auth_token
+    }
+}
+
+impl fmt::Debug for Db {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Db")
+            .field("url", &self.url)
+            .field("auth_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl fmt::Debug for Bootstrap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Storage bindings can carry access keys, so only names are shown.
+        struct Names<'a, V>(&'a HashMap<String, V>);
+        impl<V> fmt::Debug for Names<'_, V> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_map()
+                    .entries(self.0.keys().map(|name| (name, "[REDACTED]")))
+                    .finish()
+            }
+        }
+        f.debug_struct("Bootstrap")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("secrets", &Names(&self.secrets))
+            .field("storages", &Names(&self.storages))
+            .field("databases", &self.databases)
+            .field("kv", &self.kv)
+            .finish()
+    }
 }
 
 impl Bootstrap {
@@ -61,6 +126,26 @@ impl Bootstrap {
     pub fn storages(&self) -> &HashMap<String, serde_json::Value> {
         &self.storages
     }
+
+    /// The database bound as `name`.
+    pub fn db(&self, name: &str) -> Option<&Db> {
+        self.databases.get(name)
+    }
+
+    /// Every database binding, by name.
+    pub fn databases(&self) -> &HashMap<String, Db> {
+        &self.databases
+    }
+
+    /// The KV store bound as `name`.
+    pub fn kv(&self, name: &str) -> Option<&Kv> {
+        self.kv.get(name)
+    }
+
+    /// Every KV store binding, by name.
+    pub fn kv_stores(&self) -> &HashMap<String, Kv> {
+        &self.kv
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,7 +161,7 @@ impl fmt::Display for BootstrapError {
             Self::InvalidJson(err) => write!(f, "invalid Tako bootstrap JSON: {err}"),
             Self::InvalidEnvelope => write!(
                 f,
-                "Tako bootstrap must be {{token: string, secrets: object, storages?: object}}",
+                "Tako bootstrap must be {{token: string, secrets: object, storages?: object, databases?: object, kv?: object}}",
             ),
             Self::ReadFd(err) => write!(f, "failed to read Tako bootstrap fd: {err}"),
         }
@@ -92,10 +177,51 @@ pub fn bootstrap() -> Result<&'static Bootstrap, BootstrapError> {
     }
 }
 
+/// The secret `name`, or `None` when it is not configured.
+///
+/// # Panics
+///
+/// In a Compose service that isn't marked `sdk: true` in `x-tako`, with a
+/// message that names the missing setting.
 pub fn secret(name: &str) -> Option<String> {
+    if let Some(hint) = compose_sdk_hint() {
+        panic!("{hint}");
+    }
     bootstrap()
         .ok()
         .and_then(|bootstrap| bootstrap.secret(name).map(str::to_string))
+}
+
+/// Set by Tako on every Compose service with `x-tako`.
+pub const COMPOSE_SERVICE_ENV: &str = "TAKO_COMPOSE_SERVICE";
+
+/// Why the Tako runtime is unavailable in a Compose service that isn't
+/// marked `sdk: true`: Tako marks every `x-tako` service but gives the
+/// runtime only to SDK ones. `None` outside Compose and in SDK services.
+pub fn compose_sdk_hint() -> Option<String> {
+    let service = std::env::var(COMPOSE_SERVICE_ENV)
+        .ok()
+        .filter(|service| !service.is_empty())?;
+    if internal_token().is_some() {
+        return None;
+    }
+    Some(format!(
+        "this Compose service ('{service}') isn't marked `sdk: true` in x-tako, so it has no Tako runtime for secrets, channels or workflows; add `sdk: true` to services.{service}.x-tako in the Compose file"
+    ))
+}
+
+/// The database bound to this app as `name`.
+pub fn db(name: &str) -> Option<Db> {
+    bootstrap()
+        .ok()
+        .and_then(|bootstrap| bootstrap.db(name).cloned())
+}
+
+/// The KV store bound to this app as `name`.
+pub fn kv(name: &str) -> Option<Kv> {
+    bootstrap()
+        .ok()
+        .and_then(|bootstrap| bootstrap.kv(name).cloned())
 }
 
 pub fn internal_token() -> Option<&'static str> {
@@ -118,10 +244,16 @@ pub async fn listener() -> io::Result<tokio::net::TcpListener> {
 }
 
 pub fn is_internal_status_request(host: Option<&str>, path: &str) -> bool {
-    path == "/status"
-        && host
-            .map(host_without_port)
-            .is_some_and(|host| host.ends_with(".tako"))
+    path == "/status" && host.is_some_and(is_internal_host)
+}
+
+/// Tako's server addresses SDK endpoints as `<app>.tako`: exactly one label.
+/// Multi-label `.tako` names such as `api.prod.tako` are private network
+/// traffic and belong to the application.
+pub(crate) fn is_internal_host(host: &str) -> bool {
+    host_without_port(host)
+        .strip_suffix(".tako")
+        .is_some_and(|app| !app.is_empty() && !app.contains('.'))
 }
 
 pub fn status_body() -> serde_json::Value {
@@ -150,9 +282,9 @@ fn parse_bootstrap_data(data: &str) -> Result<Bootstrap, BootstrapError> {
         || !value
             .get("secrets")
             .is_some_and(serde_json::Value::is_object)
-        || value
-            .get("storages")
-            .is_some_and(|storages| !storages.is_object())
+        || ["storages", "databases", "kv"]
+            .iter()
+            .any(|key| value.get(key).is_some_and(|field| !field.is_object()))
     {
         return Err(BootstrapError::InvalidEnvelope);
     }
@@ -171,6 +303,28 @@ fn read_bootstrap_env() -> Option<String> {
 fn clear_bootstrap_env() {
     unsafe {
         std::env::remove_var(BOOTSTRAP_DATA_ENV);
+    }
+}
+
+/// Marks the bootstrap pipe close-on-exec as the program loads, before
+/// `main`: the SDK reads it only on first use, and a subprocess started
+/// before then must not inherit it and read the app's secrets and database
+/// tokens. The process itself can still read it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[used]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+static CLOSE_BOOTSTRAP_ON_EXEC: extern "C" fn() = close_bootstrap_on_exec;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+extern "C" fn close_bootstrap_on_exec() {
+    if fd_is_fifo(3) {
+        unsafe {
+            let flags = libc::fcntl(3, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(3, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
     }
 }
 
@@ -399,6 +553,39 @@ mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
 
+    #[test]
+    fn compose_services_without_sdk_explain_the_missing_marker_on_first_use() {
+        #[cfg(unix)]
+        if !in_subprocess(
+            "tests::compose_services_without_sdk_explain_the_missing_marker_on_first_use",
+        ) {
+            return;
+        }
+        let _guard = env_lock().lock().unwrap();
+        unsafe {
+            std::env::remove_var(BOOTSTRAP_DATA_ENV);
+            std::env::remove_var("TAKO_INTERNAL_SOCKET");
+            std::env::remove_var("TAKO_APP_NAME");
+            std::env::set_var(COMPOSE_SERVICE_ENV, "web");
+        }
+        let hint = compose_sdk_hint().unwrap();
+        assert!(
+            hint.contains("isn't marked `sdk: true` in x-tako"),
+            "{hint}"
+        );
+        assert!(hint.contains("services.web.x-tako"), "{hint}");
+        let error = crate::network::Client::from_env().unwrap_err();
+        assert_eq!(error.to_string(), hint);
+        assert_eq!(crate::StoreError::RuntimeUnavailable.to_string(), hint);
+        let panic = std::panic::catch_unwind(|| secret("API_KEY")).unwrap_err();
+        assert_eq!(panic.downcast_ref::<String>(), Some(&hint));
+        unsafe {
+            std::env::remove_var(COMPOSE_SERVICE_ENV);
+        }
+        assert_eq!(compose_sdk_hint(), None);
+        assert_eq!(secret("API_KEY"), None);
+    }
+
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
@@ -428,6 +615,61 @@ mod tests {
 
         assert_eq!(bootstrap.token(), Some("tok"));
         assert_eq!(bootstrap.secret("DATABASE_URL"), Some("postgres://db"));
+    }
+
+    #[test]
+    fn bootstrap_debug_redacts_credentials() {
+        let bootstrap = parse_bootstrap_data(
+            r#"{"token":"tok-value","secrets":{"API_KEY":"secret-value"},"storages":{"media":{"secret_access_key":"storage-value"}},"databases":{"main":{"url":"http://127.0.0.1:9845","authToken":"db-value"}},"kv":{"sessions":{"token":"kv-value"}}}"#,
+        )
+        .unwrap();
+        let debug = format!("{bootstrap:?}");
+
+        for value in [
+            "tok-value",
+            "secret-value",
+            "storage-value",
+            "db-value",
+            "kv-value",
+        ] {
+            assert!(!debug.contains(value), "{value} leaked: {debug}");
+        }
+        for name in ["API_KEY", "media", "main", "sessions"] {
+            assert!(debug.contains(name), "{name} missing: {debug}");
+        }
+    }
+
+    #[test]
+    fn parses_database_bindings() {
+        let bootstrap = parse_bootstrap_data(
+            r#"{"token":"tok","secrets":{},"databases":{"main":{"url":"http://127.0.0.1:9845","authToken":"secret"}}}"#,
+        )
+        .unwrap();
+        let main = bootstrap.db("main").unwrap();
+        assert_eq!(main.url(), "http://127.0.0.1:9845");
+        assert_eq!(main.auth_token(), "secret");
+        assert!(!format!("{main:?}").contains("secret"));
+        assert!(bootstrap.db("other").is_none());
+
+        let err =
+            parse_bootstrap_data(r#"{"token":"tok","secrets":{},"databases":[]}"#).unwrap_err();
+        assert_eq!(err, BootstrapError::InvalidEnvelope);
+    }
+
+    #[test]
+    fn parses_kv_bindings() {
+        let bootstrap = parse_bootstrap_data(
+            r#"{"token":"tok","secrets":{},"kv":{"sessions":{"token":"secret"}}}"#,
+        )
+        .unwrap();
+        let sessions = bootstrap.kv("sessions").unwrap();
+        assert_eq!(sessions, &Kv::new("secret"));
+        assert!(!format!("{sessions:?}").contains("secret"));
+        assert!(bootstrap.kv("other").is_none());
+        assert_eq!(bootstrap.kv_stores().len(), 1);
+
+        let err = parse_bootstrap_data(r#"{"token":"tok","secrets":{},"kv":[]}"#).unwrap_err();
+        assert_eq!(err, BootstrapError::InvalidEnvelope);
     }
 
     #[test]
@@ -507,6 +749,11 @@ mod tests {
         assert!(is_internal_status_request(Some("app.tako:3000"), "/status"));
         assert!(!is_internal_status_request(Some("example.com"), "/status"));
         assert!(!is_internal_status_request(Some("app.tako"), "/"));
+        assert!(!is_internal_status_request(
+            Some("api.prod.tako"),
+            "/status"
+        ));
+        assert!(!is_internal_status_request(Some(".tako"), "/status"));
     }
 
     #[test]

@@ -1,9 +1,12 @@
 mod bootstrap;
 mod compose;
 mod control;
+mod databases;
 mod dev_channels;
+mod dev_workflows;
 mod identity;
 mod image;
+mod kv;
 mod lan;
 mod local_dns;
 mod network;
@@ -75,11 +78,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Also triggers wake-on-request for idle registered apps.
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<DevEvent>();
 
-    // Shared channel store — used both by the proxy (SSE subscribe + HTTP
+    // Shared channel stores — used both by the proxy (SSE subscribe + HTTP
     // publish from the outside) and by the internal socket's
     // `Command::ChannelPublish` handler (server-side publish from app/workflow
-    // code). Same store so both paths see the same messages.
+    // code). Same stores so both paths see the same messages. Registrations
+    // hand each app its replay database.
     let channels = dev_channels::DevChannelStore::new();
+    let ca = load_or_create_ca()?;
+    let proxy_ca_pem = ca.ca_cert_pem().to_owned();
     // Start the Pingora proxy in a dedicated thread.
     // We exit the whole process when the control-plane tells us to shut down.
     {
@@ -107,7 +113,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Dynamic per-SNI cert generation: OpenSSL rejects `*.tako` wildcards
         // (single-label TLD), so we generate a cert per hostname on the fly.
-        let ca = load_or_create_ca()?;
         let resolver = DevCertResolver::new(ca);
         let callbacks: Box<dyn TlsAccept + Send + Sync> = Box::new(resolver);
         // Keep dev HTTPS on HTTP/1.1. The dev E2E path holds an SSE response
@@ -125,9 +130,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listen_addr = args.listen_addr;
     let listen_port = listen_port_from_addr(&listen_addr);
 
-    let loopback_ip = args.dns_ip.parse::<std::net::Ipv4Addr>()?;
-    let local_dns = local_dns::start(LOCAL_DNS_LISTEN_ADDR, loopback_ip).await?;
-    tracing::info!(listen = %local_dns.listen_addr(), "local DNS server listening");
+    let local_dns = if let Some(ip) = &args.dns_ip {
+        let dns = local_dns::start(LOCAL_DNS_LISTEN_ADDR, ip.parse()?).await?;
+        tracing::info!(listen = %dns.listen_addr(), "local DNS server listening");
+        Some(dns)
+    } else {
+        None
+    };
 
     let sock = default_socket_path();
     if let Some(parent) = sock.parent() {
@@ -163,15 +172,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(sock = %sock.display(), "tako-dev-server listening");
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let ca_pem = paths::tako_data_dir()
-        .ok()
-        .and_then(|dir| std::fs::read(dir.join("ca").join("ca.crt")).ok());
-    start_http_redirect_server(HTTP_REDIRECT_LISTEN_ADDR, shutdown_rx.clone(), ca_pem).await?;
-    tracing::info!(listen = %HTTP_REDIRECT_LISTEN_ADDR, "http redirect server listening");
+    if local_dns.is_some() {
+        start_http_redirect_server(
+            HTTP_REDIRECT_LISTEN_ADDR,
+            shutdown_rx.clone(),
+            Some(proxy_ca_pem.as_bytes().to_vec()),
+        )
+        .await?;
+        tracing::info!(listen = %HTTP_REDIRECT_LISTEN_ADDR, "http redirect server listening");
+    }
     // Bring up the internal socket early (shared for workflows + channels),
     // so app registrations can call DevWorkflows::ensure() immediately.
     let data_dir = paths::tako_data_dir().unwrap_or_else(|_| PathBuf::from("."));
     let workflows = Arc::new(tako_workflows::WorkflowManager::new(&data_dir));
+    workflows.set_store_resolver(dev_workflows::resolver());
 
     // Server-side channel `.publish()` and `.close()` — go through the internal
     // socket straight to the channel store, no HTTPS/auth roundtrip.
@@ -191,37 +205,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
 
-    let internal_socket_path = match workflows.start_socket() {
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to start internal socket; workflow enqueue / channel publish will not work");
-            None
-        }
-        Ok(()) => {
-            let path = workflows.socket_path();
-            tracing::info!(socket = %path.display(), "internal socket listening");
-            Some(path)
-        }
-    };
-
     let events_for_relay = events.clone();
     let mut st = State::new(
         shutdown_tx,
         routes,
         events,
-        true,
-        local_dns.port(),
+        local_dns.is_some(),
+        local_dns.as_ref().map_or(0, local_dns::LocalDns::port),
         listen_port,
         listen_addr,
-        args.dns_ip,
+        args.dns_ip.unwrap_or_else(|| "127.0.0.1".to_string()),
     );
-    st.internal_socket = internal_socket_path;
+    st.proxy_ca_pem = Some(proxy_ca_pem);
     st.workflows = Some(workflows.clone());
+    st.channels = Some(channels.clone());
 
-    // Open the SQLite state store (persistent registrations only; runtime state is in-memory).
-    let db_path = paths::tako_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("dev-server.sqlite");
-    match state::DevStateStore::open(db_path) {
+    // Open the state store (persistent registrations only; runtime state is in-memory).
+    let data_dir = paths::tako_data_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // Earlier releases kept registrations in SQLite; their orphans still count.
+    for (project_dir, config_path) in
+        state::take_legacy_registrations(&data_dir.join("dev-server.sqlite"))
+    {
+        state::kill_orphaned_process(&project_dir, &config_path);
+    }
+    match state::DevStateStore::open(data_dir.join("dev-server.redb")) {
         Ok(db) => {
             // Kill any orphaned app processes from a previous (crashed) server run.
             if let Ok(apps) = db.list() {
@@ -237,7 +244,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let state = Arc::new(Mutex::new(st));
+    {
+        let registry = Arc::downgrade(&state);
+        let caches = tako_cache::Caches::default();
+        workflows.set_cache(Arc::new(move |name, shared, request| {
+            let scope = registry.upgrade().and_then(|state| {
+                let state = state.lock().ok()?;
+                let app = state.apps.values().find(|app| app.name == name)?;
+                let data = std::path::Path::new(app.env.get("TAKO_DATA_DIR")?);
+                Some((data.parent()?.join("tako"), app.environment.clone()))
+            });
+            match scope {
+                Some((_, environment)) if shared => {
+                    caches.reply_shared(&data_dir, &environment, request)
+                }
+                Some((dir, _)) => caches.reply(&dir, request),
+                None => tako_core::Response::error("unknown development cache"),
+            }
+        }));
+        let registry = Arc::downgrade(&state);
+        workflows.set_kv(Arc::new(move |name, token, request| {
+            // Stores are bound per registration; find the calling app's.
+            let config_path = registry.upgrade().and_then(|state| {
+                let state = state.lock().ok()?;
+                state
+                    .apps
+                    .iter()
+                    .find(|(_, app)| app.name == name)
+                    .map(|(config_path, _)| config_path.clone())
+            });
+            match config_path {
+                Some(config_path) => kv::call(&config_path, token, request),
+                None => tako_core::Response::coded_error(
+                    tako_core::ErrorCode::Unavailable,
+                    format!("{name} is not running under the dev server"),
+                ),
+            }
+        }));
+    }
     network::install(&state, &workflows);
+    start_internal_socket(&state, &workflows);
 
     // Events relay: broadcast to subscribers + trigger wake-on-request.
     {
@@ -285,6 +331,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             }
+        }
+    }
+}
+
+fn start_internal_socket(state: &Mutex<State>, workflows: &tako_workflows::WorkflowManager) {
+    match workflows.start_socket() {
+        Ok(()) => state.lock().unwrap().internal_socket = Some(workflows.socket_path()),
+        Err(error) => {
+            tracing::warn!(%error, "internal socket unavailable; continuing without SDK socket services")
         }
     }
 }

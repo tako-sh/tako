@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use super::internal_app_host;
 
 /// Configuration for an app
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppConfig {
     /// App name
     pub name: String,
@@ -23,12 +23,23 @@ pub struct AppConfig {
     pub compose: Option<tako_core::compose::ComposeConfig>,
     /// Persistent CLI replica overrides, separate from release defaults.
     pub compose_replicas: BTreeMap<String, u32>,
+    /// Explicit operator stop, distinct from on-demand scaling.
+    pub stopped: bool,
+    /// Individually stopped Compose apps; replica overrides remain intact.
+    pub compose_stopped: BTreeSet<String>,
+    /// The Compose group's SDK token, loaded from encrypted server state.
+    pub compose_token: Option<String>,
+    /// Host directory of the Compose group's pinned internal socket, while
+    /// the group has `sdk: true` services.
+    pub compose_socket_dir: Option<PathBuf>,
     /// Non-secret environment variables (read from app.json in release dir)
     pub env_vars: HashMap<String, String>,
     /// Secret environment variables (loaded from encrypted server state)
     pub secrets: HashMap<String, String>,
     /// Storage bindings loaded from encrypted server state.
     pub storages: HashMap<String, tako_core::StorageBinding>,
+    /// App and server-owned database bindings, with their tokens.
+    pub databases: HashMap<String, crate::state_store::AppDatabase>,
     /// Client source-IP mode for requests routed to this app.
     pub source_ip: tako_core::SourceIpMode,
     /// Public image optimizer configuration from app.json.
@@ -45,6 +56,18 @@ pub struct AppConfig {
     pub startup_timeout: Duration,
     /// Idle timeout (for on-demand scaling)
     pub idle_timeout: Duration,
+}
+
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("name", &self.name)
+            .field("environment", &self.environment)
+            .field("version", &self.version)
+            .field("launch", &self.launch)
+            .field("stopped", &self.stopped)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,9 +108,14 @@ impl Default for AppConfig {
             container_options: Default::default(),
             compose: None,
             compose_replicas: BTreeMap::new(),
+            stopped: false,
+            compose_stopped: BTreeSet::new(),
+            compose_token: None,
+            compose_socket_dir: None,
             env_vars: HashMap::new(),
             secrets: HashMap::new(),
             storages: HashMap::new(),
+            databases: HashMap::new(),
             source_ip: tako_core::SourceIpMode::Auto,
             images: tako_images::ImagesConfig::default(),
             min_instances: 1,

@@ -80,15 +80,14 @@ fn test_env_servers_reject_invalid_server_name() {
     let toml = r#"
 [envs.production]
 route = "api.example.com"
-servers = ["INVALID_NAME"]
+servers = ["not a server"]
 "#;
     assert!(TakoToml::parse(toml).is_err());
 }
 
 #[test]
 fn native_placement_rejects_an_explicit_empty_list_or_invalid_selector() {
-    let network = "a".repeat(32);
-    let base = format!("[envs.production]\nroute = 'shop.example.com'\nnetwork = '{network}'");
+    let base = "[envs.production]\nroute = 'shop.example.com'";
     assert!(
         TakoToml::parse(&format!("{base}\nservers = []"))
             .unwrap_err()
@@ -97,4 +96,26 @@ fn native_placement_rejects_an_explicit_empty_list_or_invalid_selector() {
     );
     assert!(TakoToml::parse(&format!("{base}\nservers = ['other/edge']")).is_err());
     assert!(TakoToml::parse(&format!("{base}\nservers = ['01.Web_a']")).is_ok());
+}
+
+#[test]
+fn an_environment_network_is_a_stable_id() {
+    let config = TakoToml::parse(&format!(
+        "[envs.production]\nroute = 'shop.example.com'\nnetwork = '{}'",
+        "a".repeat(32)
+    ))
+    .unwrap();
+    assert_eq!(
+        config.envs["production"].network.as_deref(),
+        Some("a".repeat(32).as_str())
+    );
+    for network in ["fleet", "", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "123"] {
+        assert!(
+            TakoToml::parse(&format!(
+                "[envs.production]\nroute = 'shop.example.com'\nnetwork = '{network}'"
+            ))
+            .is_err(),
+            "{network}"
+        );
+    }
 }

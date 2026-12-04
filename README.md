@@ -42,8 +42,7 @@ Set up a deployment host:
 ```bash
 tako network create production
 tako network server add ubuntu@203.0.113.10 --network production --name edge
-tako network list --json
-# Set [envs.production].network in tako.toml to the stable network ID.
+tako network list
 # Custom public ports:
 tako network server add ubuntu@203.0.113.10 --network production --http-port 8080 --https-port 8443
 ```
@@ -55,11 +54,12 @@ tako init    # prompts for app name + route, offers wildcard HTTPS setup, writes
 tako network server add my-server
 # Optional: Let’s Encrypt wildcard certificates via Cloudflare DNS-01; traffic can stay DNS-only/direct.
 # Use a user or account API token with Zone Read and DNS Write for the matching Cloudflare zone.
-tako credentials set ssl.cloudflare --env production --expires-on "in 90 days"
+tako credential set ssl.cloudflare --env production --expires-on "in 90 days"
 # Optional: Cloudflare Origin CA certificates for Cloudflare-proxied apps.
 # Set ssl = "cloudflare" in tako.toml, then store a token with Zone / SSL and Certificates / Edit:
-tako credentials set ssl.cloudflare --env production --expires-on "in 90 days"
+tako credential set ssl.cloudflare --env production --expires-on "in 90 days"
 tako deploy
+# The first deploy records the network in tako.toml; commit it.
 ```
 
 ## Quick links
@@ -92,10 +92,6 @@ npx skills add tako-sh/tako
 
 Install a specific skill with `--skill tako`, `--skill tako-sdk-js`, `--skill tako-sdk-go`, or `--skill tako-sdk-rust`.
 
-## License
-
-MIT — see [LICENSE](LICENSE).
-
 ## Coding agents
 
 Run `tako agents` to configure your coding agents with Tako workflow skills and
@@ -105,3 +101,7 @@ skills are also installable with `npx skills add tako-sh/tako`.
 
 See the [coding agent guide](https://tako.sh/docs/agents/) for supported clients,
 manual MCP setup, and automation options.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

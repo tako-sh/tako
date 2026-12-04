@@ -24,7 +24,6 @@ export const TAKO_INTERNAL_CHANNELS_AUTHORIZE_PATH = "/channels/authorize";
 export const TAKO_INTERNAL_CHANNELS_REGISTRY_PATH = "/channels/registry";
 /** Header used to authenticate SDK-internal requests. */
 export const TAKO_INTERNAL_TOKEN_HEADER = "x-tako-internal-token";
-const LOOPBACK_INTERNAL_HOSTS = new Set(["127.0.0.1", "localhost", "0.0.0.0"]);
 
 function baseAppName(value: string): string {
   const [appName = ""] = value.trim().toLowerCase().split("/");
@@ -56,18 +55,29 @@ function runtimeAppName(): string | null {
   return appName && appName.length > 0 ? appName : null;
 }
 
+// Only `<app>.tako` is internal. Loopback hosts carry ordinary local traffic
+// (healthchecks, curl) and belong to the app.
 function isInternalHost(host: string | null): boolean {
   if (!host) {
     return false;
-  }
-  if (LOOPBACK_INTERNAL_HOSTS.has(host)) {
-    return true;
   }
   const appName = runtimeAppName();
   if (appName) {
     return host === internalAppHost(appName);
   }
-  return host.endsWith(TAKO_INTERNAL_HOST_SUFFIX) && host.length > TAKO_INTERNAL_HOST_SUFFIX.length;
+  return isSingleLabelInternalHost(host);
+}
+
+/**
+ * Tako addresses SDK endpoints as `<app>.tako`: exactly one label. Multi-label
+ * `.tako` names such as `api.prod.tako` are private network traffic for the app.
+ */
+export function isSingleLabelInternalHost(host: string): boolean {
+  if (!host.endsWith(TAKO_INTERNAL_HOST_SUFFIX)) {
+    return false;
+  }
+  const app = host.slice(0, -TAKO_INTERNAL_HOST_SUFFIX.length);
+  return app.length > 0 && !app.includes(".");
 }
 
 function internalToken(): string | null {

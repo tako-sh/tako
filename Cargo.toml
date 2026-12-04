@@ -7,15 +7,17 @@ members = [
   "tako-network",
   "tako-compose",
   "tako-socket",
-  "tako-sqlite",
   "tako-storage",
   "tako-runtime",
   "tako-channels",
+  "tako-cache",
+  "tako-kv",
   "tako",
   "tako-server",
   "tako-spawn",
   "tako-workflows",
   "tako-images",
+  "tako-db",
   "sdk/rust",
 ]
 
@@ -23,29 +25,22 @@ members = [
 edition = "2024"
 
 [workspace.dependencies]
-async-trait = "0.1"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 openssl = { version = "0.10.81", features = ["vendored"] }
-pingora-core = "0.9"
-pingora-proxy = "0.9"
-pingora-http = "0.9"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ctrlc = "3.5"
-clap = { version = "4.6", features = ["derive"] }
 tokio = { version = "1.53", features = ["full"] }
 reqwest = { version = "0.13", features = ["json"] }
-tower-http = { version = "0.7", features = ["fs", "trace"] }
-tower = "0.5"
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.1"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
 
-# Pingora 0.9 buffer-lifetime fixes; provenance and removal criteria in vendor/README.md.
+# Pingora 0.9 buffer-lifetime fixes and Rust compression backend; see vendor/README.md.
 [patch.crates-io]
 pingora-core = { path = "vendor/pingora-core" }

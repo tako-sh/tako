@@ -1,15 +1,44 @@
 ---
 title: "Backups"
-description: "Continuously back up selected SQLite databases, share data between apps on a server, and create or restore encrypted manual app-directory archives."
+description: "Back up Tako-hosted databases continuously with point-in-time restore, and KV stores with encrypted snapshots."
 ---
 
-Tako automatically backs up the SQLite databases you explicitly select in `tako.toml`. Full app-directory archives are manual: deploys and timers no longer create them. Use [release rollback](/operations/#logs-and-releases) to recover code and a backup to recover data.
+Tako backs up the data it hosts. Everything else is yours to protect:
 
-## Configure a destination
+| Data                                                   | Protection                                                                                                                                   | Configure                                             |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| [Hosted databases](/databases/)                        | Continuous encrypted backups: changes every 10 seconds, restorable to any moment of the last 7 days, with daily and on-demand full snapshots | `[envs.<env>].backup.storage` or `[db.<name>].backup` |
+| [KV stores](/kv/)                                      | Encrypted snapshots: hourly while changing, before release commands and restores, and on demand                                              | `[envs.<env>].backup.storage` or `[kv.<name>].backup` |
+| Files in `TAKO_DATA_DIR` and `TAKO_SHARED_DATA_DIR`    | Not backed up by Tako; copy them yourself, or keep objects that must survive in an S3 [storage](/storage/)                                   | —                                                     |
+| Compose named volumes, external databases, S3 contents | Protect separately                                                                                                                           | —                                                     |
+| Network membership, shared secrets, device keys        | Protect separately                                                                                                                           | —                                                     |
+
+Use [release rollback](/operations/#logs-and-releases) to recover code and a backup to recover data.
+
+## Back up hosted databases
+
+Set the environment's `backup.storage` (or `[db.<name>].backup` for one database) to a private S3-compatible storage resource and deploy. The database's server then backs it up continuously: every 10 seconds it uploads the transactions committed since the last upload, and it records a restore point before each deploy's release command, before migrations, and before a restore, import, or reset:
 
 ```toml
 [envs.production]
-backup = { storage = "private_backups", databases = ["app.sqlite"], shared_databases = ["accounts.sqlite"] }
+db = { main = "main" }
+backup = { storage = "private_backups" }
+```
+
+```bash
+tako db backups main --json
+tako db restore main --at 15m
+tako db restore main --snapshot <id>
+tako db backup main
+```
+
+Backups are encrypted with the database's own key, which the network stores for full clients. Any moment of the last 7 days can be restored. Full snapshots, captured daily while the database changes and on demand with `tako db backup`, are kept longer: all from the last 24 hours, then one per day for 7 days and one per week for 4 weeks. See [Databases](/databases/#back-up-and-restore) for the full behavior, import and export, and recovery onto another server.
+
+## Configure the destination
+
+```toml
+[envs.production]
+backup = { storage = "private_backups" }
 
 [storages.private_backups]
 provider = "s3"
@@ -19,162 +48,45 @@ region = "auto"
 ```
 
 ```bash
-tako storages credentials private_backups --env production
+tako storage credentials private_backups --env production
 tako deploy --env production
 ```
 
-`databases` contains normalized paths relative to `TAKO_DATA_DIR`. `shared_databases` contains paths relative to `TAKO_SHARED_DATA_DIR`. Use database filenames, not `-wal`, `-shm`, or `-journal` files. Absolute paths, traversal, symlinks, hard links, and duplicate paths are refused. Each list supports up to 64 databases. An empty list selects none; Tako does not discover databases automatically.
+The environment's `backup.storage` is the default destination of every hosted database and KV store it binds; `[db.<name>].backup` and `[kv.<name>].backup` override it for one. The destination must be private S3-compatible storage without `public_base_url`. A backup-only storage resource is not exposed through `tako.storages` unless separately bound to the app. Keep the storage credentials: the server cannot reach its backups without them.
 
-When upgrading from scheduled backups, add these lists to keep SQLite backups automatic. An existing `backup = { storage = "private_backups" }` configuration now enables manual app-directory archives only. Scheduled and post-deploy archives stop; their existing history remains downloadable and restorable.
+### Upgrade from SQLite file capture
 
-The destination must be private S3-compatible storage without `public_base_url`. A backup-only storage resource is not exposed through `tako.storages` unless separately bound to the app. Keep the environment-managed backup keys and storage credentials: the server cannot recover encrypted backups without them.
+Earlier versions listed SQLite files in `backup = { databases = [...], shared_databases = [...] }` and captured them continuously. Those fields are rejected now. Move each database to a hosted database:
 
-## Know the backup boundary
+1. `tako db create <name> --server <server>`, then bind it with `db = { <binding> = "<name>" }` under `[envs.production]` in `tako.toml`. Its backups go to the environment's `backup.storage`, or to `[db.<name>].backup`.
+2. During a write freeze, copy the existing file to your machine, checkpoint it (`PRAGMA wal_checkpoint(TRUNCATE)`), and run `tako db import <name> <file>`.
+3. Change the app to use `tako.db.<binding>` and deploy.
 
-`TAKO_DATA_DIR` remains private to an app/environment. `TAKO_SHARED_DATA_DIR` is shared by apps on one server, including different environments on that server. Each server belongs to one network. This directory is local disk, not a network filesystem or a way to share SQLite across servers. Use subdirectories to distinguish unrelated datasets.
+Capture history uploaded by earlier versions stays in its bucket, but this version cannot restore it.
 
-Apps retain separate Unix users. Tako grants shared-directory access through their common group and pre-creates configured database files with group-write permissions. For other shared files, apps must create files and directories writable by that group. Never put app-private secrets in the shared directory.
+## Files in the data directories
 
-SQLite supports multiple local processes. Use WAL mode, short write transactions, and a busy timeout; SQLite still permits only one writer at a time. Coordinate schema migrations between the apps.
+`TAKO_DATA_DIR` is private to an app/environment. `TAKO_SHARED_DATA_DIR` is shared by apps on one server, including different environments on that server. Both are local disk, not network filesystems. Tako does not back up, discover, or capture anything in them: files there, including SQLite files and [local storage](/storage/) objects, are lost with the server. Copy them yourself if they must survive, or keep them in a hosted database or an S3 storage.
 
-| Data | Protection |
-| --- | --- |
-| Selected app SQLite databases | Automatic encrypted WAL capture and upload |
-| Selected shared SQLite databases | One automatic backup stream per database on the server |
-| Other files under app `data/app/` and `data/tako/` | Manual full-directory archive |
-| Tako workflow state | Included in manual full-directory archives |
-| Arbitrary files in the shared directory | Not included in an app's full-directory archive; copy them separately during coordinated downtime |
-| Compose named volumes, external databases, S3 contents | Protect separately |
-| Network membership, shared secrets, device keys | Protect separately |
-
-Manual archives exclude transient channel/cache databases and retain symlinks as symlinks. They do not follow a symlink to include shared data.
-
-## Know what is captured when
-
-Tako captures and uploads committed SQLite changes about once per minute. Idle databases generate no new upload traffic. Failed uploads back off from one minute to at most fifteen minutes while local capture continues. Check status for errors and the last uploaded TXID: local capture alone does not protect against losing the server.
-
-A database has one capture worker, local spool, encrypted remote history, and retention policy. Two apps selecting the same shared path reuse that stream. They must specify the same destination; conflicting buckets, endpoints, regions, or addressing modes are rejected before deploy. Removing one declaration leaves capture running for the remaining apps. Removing the last declaration stops capture and preserves the existing history. Once registration completes successfully, each declaring app's backup key can recover the shared database's encryption key. Check `backups status` for registration errors before relying on a newly added key.
-
-Remote SQLite history is scoped to the network and exact server name. Servers with the same name in different networks can use the same bucket without sharing a replica.
-
-Recovery points are capture TXIDs, not SQL transaction IDs or arbitrary timestamps. Tako retains seven days of capture points and a base sufficient to restore them. Cleanup runs daily, so retained history can approach eight days. Upload times are publication times, not precise database transaction times. Retention runs only while the database remains configured.
-
-The spool is private server data outside app directories. A filesystem lease prevents a reload or another server process on the same data directory from starting a second backup stream. Capture runs in a separate confined process so ordinary backup readers cannot release its SQLite locks.
-
-## Create and inspect
-
-```bash
-# Manual full app-directory archive
-tako backups now --env production --server la
-# Manual archives, including database snapshots created by older servers
-tako backups list --env production --server la --json
-# Continuous capture/upload status
-tako backups status --env production --json
-# Recovery points for one selected database
-tako backups list --database app.sqlite --env production --server la
-tako backups list --database accounts.sqlite --shared --env production --server la
-```
-
-SQLite status includes `database`, `shared`, `replica_id`, `consumers`, `active`, `captured_txid`, `uploaded_txid`, `uploaded_at_unix_secs`, and `error`. Archive status reports the last manual full archive and its retention. Full archives retain 30 days by default; their cleanup runs when an archive is created, not on a timer.
-
-A deployment grant can operate the app's already-provisioned private backups. Shared database restores require a server administrator because they interrupt every app on the server.
-
-Download a manual archive with `tako backups download <backup-id> --env production --server la`. The result is an encrypted zstd-compressed tar archive. Continuous SQLite history is restored through the database commands below, rather than downloaded as a tar archive.
-
-## Restore data
-
-```bash
-# Restore the newest uploaded capture
-tako backups restore --database app.sqlite --latest --env production --server la
-# Restore an explicitly selected capture
-tako backups restore --database app.sqlite --txid 42 --env production --server la
-# Restore a shared database (pauses all apps on this server)
-tako backups restore --database accounts.sqlite --shared --latest --env production --server la
-# Restore a manual full-directory archive
-tako backups restore <backup-id> --env production --server la
-```
-
-Choose the server explicitly when the environment has multiple servers. Restore downloads and verifies the selected history before replacing live data. A private database restore stops the owning app and all its workflow workers, removes stale SQLite sidecars, swaps the database, and restarts the app. Other files remain unchanged. If restart fails, Tako attempts to stop the failed runtime and put the original files back.
-
-A shared database restore pauses **all apps on that server**. Backup declarations are not an access-control list: an undeclared app may open the shared file later, so an open-file scan cannot establish a safe list of consumers. Tako persists the server drain intent, stops consumers, closes capture, holds the database's exclusive lease, swaps the database, and resumes the server. A crash or incomplete cleanup leaves the server drained rather than allowing writes into a partial restore. The original files are retained until restart succeeds.
-
-A standby process using the same data directory must be stopped before restoring. Tako refuses the restore while it holds the standby lease. Restore also excludes uploads and retention for the selected database. After restoring an older point, capture starts a new snapshot above the previous highest TXID, preserving later history rather than overwriting it.
-
-Manual full-directory restores replace the app's `data/app/` and `data/tako/` together. This can rewind workflow state. They pause that app's SQLite capture while files are replaced. Existing `databases` archives from older Tako versions remain restorable; new scheduled database archives are no longer produced.
-
-## Resolve an unfinished restore
-
-A restore Tako did not finish leaves `apps/<app>/<env>/.data-restore-prev-<id>/` or
-`.data-restore-abandoned-<id>/` beside the app's `data/` directory, below the Tako
-data directory (`/var/lib/tako` by default). The directory holds the original data
-and a record, `restore.json`, whose `state` says what the live data is:
-
-- `"original"`: the original data was put back in full. Nothing to do beyond
-  removing the directory.
-- `"restored"`: the restore completed and only its cleanup or the restart failed.
-  The live data is the restored data. Nothing to do beyond removing the directory.
-- `"swapping"`, or a record Tako cannot read: the live data may be partly
-  restored, with some databases restored and others original. Tako keeps the app
-  stopped: server starts do not start it or its workflows, a running standby
-  stops it within seconds, requests do not cold start it, `tako status` shows the
-  reason as its error, and deploys, release commands, `tako scale`, secret
-  updates, and `tako backups now` are refused with the same message. Continuous SQLite capture pauses while the app is blocked. A manual backup is refused.
-
-A directory without `restore.json` means the live data is whole, either the
-original or the restored data; remove it.
-
-Shared database restores leave these directories below `shared/`, beside
-`shared/data/`. The same states and database recovery steps apply, with every app
-kept stopped while repairing shared data. Once the files and restore record are
-resolved, use `tako network server resume <server>` to clear the persisted drain
-and restart the apps.
-
-To go back to the original data after a partial restore, with the app stopped,
-work as the user that owns the app data:
-
-1. For a **database snapshot** restore, the directory holds each original database
-   at its path below `data/` (for example `app/data.sqlite`), together with the
-   `-wal`, `-shm`, and `-journal` files it had. Put back every database it holds:
-   first remove the live `-wal`, `-shm`, and `-journal` files beside the live
-   database, then move the kept database and its own sidecar files into place,
-   replacing the live database. Never copy only the database file back while
-   another database's sidecar files sit beside it: SQLite would apply them to the
-   original database and corrupt it. A database listed in `restore.json` with
-   `"existed": false` was created by the restore and has no original; remove it
-   and its sidecar files if you do not want it.
-2. For a **full** restore, the directory holds the original data tree as `data/`
-   (and, if Tako began to put it back, the restored tree as `restored/`). Move the
-   live `apps/<app>/<env>/data` aside, then move `<directory>/data` to
-   `apps/<app>/<env>/data`. If `<directory>/data` is missing and `restore.json`
-   says `"had_data": true`, the original tree is already live. With
-   `"had_data": false` the app had no data before the restore, so there is no
-   original tree: a live `data` is the restored one. Move it aside to go back to
-   no data; the next start creates an empty one.
-
-To keep the restored data instead, run the restore again after removing the
-directory. Either way, then remove the leftover directory and start the app with
-`tako deploy`. A normal server restart also starts it.
-
+Apps retain separate Unix users. Tako grants shared-directory access through their common group; apps must create shared files and directories writable by that group. Never put app-private secrets in the shared directory.
 
 ## Recover on a fresh server
 
-1. Enroll the replacement server in the same network with the lost server's name. Restore access to the app's backup configuration, backup keys, and storage credentials, then deploy it.
-2. List available SQLite points with `tako backups list --database <path> --server <name>`. Add `--shared` for a shared database.
-3. Restore the selected point using `--latest` or `--txid`. If uploads or workflow state also need recovery, restore the relevant manual directory archive first, then restore the SQLite point.
+1. Enroll the replacement server in the network. Restore access to the app's backup configuration and storage credentials.
+2. Recover each hosted database with `tako db restore <name> --latest --server <new-server>`, and each KV store with `tako kv restore <name> --latest --server <new-server>`. Each keeps its name and points its network record at the new server. A KV store without backups cannot be recovered: once the lost server is removed from the network, `tako kv delete <name>` forgets it, and `tako kv create <name> --server <new-server>` creates an empty one under the same name.
+3. Deploy the app to the replacement server.
 4. Verify known records and app behavior before sending traffic to the replacement.
-
-If remote history exists but the local spool is missing, Tako pauses capture until an explicit restore. It does not make a new empty database the latest recovery point. A fresh deploy creates no full-directory backup.
 
 ## Know the limits
 
-Capture requires WAL-capable local SQLite and, on Linux, Landlock ABI 3. Do not replace or truncate a database file while capture is running. Application processes outside Tako's supervision must also stop before restore. The server reserves 512 MiB of free disk for capture; insufficient space pauses capture and appears in status. Remote retention does not bound a local spool during a prolonged upload outage.
+Each database is backed up on its own: backups of several databases are not a transactionally consistent snapshot across them. Coordinate app writes when that consistency is required.
 
-Manual archives require temporary space for the snapshot, compressed archive, and encrypted archive, plus the disk reserve. They are not a transactionally consistent snapshot across multiple databases or arbitrary files being modified concurrently. Coordinate app writes when that consistency is required.
+A database restore needs free space for about three times what it downloads plus 256 MiB on the server's data disk, counting the space other restores and transfers in progress on that server still hold. Until storage accepts them, captures wait on the server's disk. The server uploads for up to eight databases at once, giving each upload time for its size, so one whose storage is slow does not hold up the others. A failed upload is retried with backoff, at most 15 minutes apart, and reported by `tako db status`.
 
 ## Verify recovery
 
-Inspect backup status and app logs, request the app, and check known records and files. Test recovery before depending on it. See [backup troubleshooting](/troubleshooting/#backups-fail) for setup and credential failures.
+Inspect `tako db status --json`, `tako kv status --json`, and app logs, request the app, and check known records. Test recovery before depending on it. See [backup troubleshooting](/troubleshooting/#backups-fail) for setup and credential failures.
 
 ## Container data
 
-Standalone container releases mount private app data at `/tako/data` by default and shared data at `/tako/shared-data`. Compose services receive the managed shared mount and `TAKO_SHARED_DATA_DIR`; named volumes remain outside Tako's backups. Select SQLite files under the shared mount with `shared_databases`. A Compose restore stops the affected stack, and a shared restore stops all stacks and native apps on that server.
+Standalone container releases mount private app data at `/tako/data` by default and shared data at `/tako/shared-data`. Compose services receive the managed shared mount and `TAKO_SHARED_DATA_DIR`. Neither these mounts nor named volumes are backed up by Tako. Container and Compose releases cannot bind hosted databases yet.

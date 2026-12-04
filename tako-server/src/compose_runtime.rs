@@ -30,6 +30,77 @@ use tako_compose::{render_override, validate_model};
 #[cfg(test)]
 use tako_core::compose::ComposeConfig;
 
+/// `{data_dir}/runtime/compose`. Only Tako can traverse it, so host users
+/// cannot reach the sockets below it.
+pub(crate) fn socket_root(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join("runtime").join("compose")
+}
+
+/// Create a group's socket directory. The root is 0700; the project
+/// directory is 0711, so a container of any user reaches the socket
+/// through its mount but cannot list the directory.
+pub(crate) fn prepare_socket_dir(
+    data_dir: &Path,
+    project: &str,
+) -> Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = socket_root(data_dir);
+    let directory = root.join(project);
+    std::fs::create_dir_all(&directory)
+        .map_err(|e| format!("create Compose socket directory: {e}"))?;
+    for (path, mode) in [(&root, 0o700), (&directory, 0o711)] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("protect Compose socket directory: {e}"))?;
+    }
+    Ok(directory)
+}
+
+/// The Tako runtime of a group's `sdk: true` services: group identity and
+/// token, all group secrets, S3 storages only and no databases, which
+/// containers cannot reach.
+pub(crate) fn sdk_runtime(
+    config: &crate::instances::AppConfig,
+) -> Option<tako_compose::SdkRuntime> {
+    if !config.compose.as_ref()?.has_sdk_services() {
+        return None;
+    }
+    let token = config.compose_token.clone()?;
+    let socket_dir = config.compose_socket_dir.clone()?;
+    let data_dir = config
+        .env_vars
+        .get(crate::release::TAKO_APP_DATA_DIR_ENV)?
+        .into();
+    let storages: HashMap<_, _> = config
+        .storages
+        .iter()
+        .filter(|(_, binding)| binding.provider == tako_core::StorageProvider::S3)
+        .map(|(name, binding)| (name.clone(), binding.clone()))
+        .collect();
+    let envelope = tako_core::bootstrap::envelope_string(
+        &token,
+        tako_core::bootstrap::Bindings {
+            secrets: &config.secrets,
+            storages: &storages,
+            databases: &HashMap::new(),
+            kv: &HashMap::new(),
+        },
+    );
+    Some(tako_compose::SdkRuntime {
+        app_name: config.deployment_id(),
+        token,
+        envelope,
+        build: config
+            .env_vars
+            .get("TAKO_BUILD")
+            .cloned()
+            .unwrap_or_else(|| config.version.clone()),
+        environment: config.environment.clone(),
+        socket_dir,
+        data_dir,
+        health_host: crate::instances::internal_app_host(&config.name),
+    })
+}
+
 pub(crate) fn for_config(config: &crate::instances::AppConfig) -> Result<ComposeRuntime, String> {
     let mut env = config.env_vars.clone();
     env.extend(config.secrets.clone());
@@ -42,6 +113,7 @@ pub(crate) fn for_config(config: &crate::instances::AppConfig) -> Result<Compose
             data.clone(),
         );
     }
+    env.insert("ENV".into(), config.environment.clone());
     if let Some(data) = config.env_vars.get(crate::release::TAKO_APP_DATA_DIR_ENV) {
         env.insert(crate::release::TAKO_APP_DATA_DIR_ENV.into(), data.clone());
     }
@@ -54,7 +126,12 @@ pub(crate) fn for_config(config: &crate::instances::AppConfig) -> Result<Compose
         env,
     )
     .map(|runtime| {
-        let runtime = runtime.with_replicas(config.compose_replicas.clone());
+        let mut runtime = runtime
+            .with_replicas(config.compose_replicas.clone())
+            .with_stopped(config.stopped, config.compose_stopped.clone());
+        if let Some(sdk) = sdk_runtime(config) {
+            runtime = runtime.with_sdk(sdk);
+        }
         match NATIVE_NETWORK.get() {
             Some(network) => runtime.with_native_network(network.clone()),
             None => runtime,
@@ -72,7 +149,9 @@ pub(crate) async fn prepare(
         .clone()
         .ok_or("Compose release is missing compose settings")?;
     let directory = safe_subdir(release, &manifest.app_dir)?;
-    ComposeRuntime::new(directory, config, env.clone())?
+    let mut env = env.clone();
+    env.insert("ENV".into(), manifest.environment.clone());
+    ComposeRuntime::new(directory, config, env)?
         .prepare(&manifest.version)
         .await
 }
@@ -83,18 +162,11 @@ mod tests {
 
     #[test]
     fn override_replaces_public_ports_and_pins_each_service() {
-        let config = ComposeConfig {
-            file: "compose.yaml".into(),
-            service: "web".into(),
-            port: 8080,
-            health_path: "/".into(),
-            health_host: None,
-        };
         let images = BTreeMap::from([
             ("web".into(), "local:web-v1".into()),
             ("db".into(), "local:db-v1".into()),
         ]);
-        let output = render_override(&images, &config, 45001);
+        let output = render_override(&images, &BTreeMap::from([("web".into(), (45001, 8080))]));
         assert!(output.contains("ports: !override [\"127.0.0.1:45001:8080\"]"));
         assert!(output.contains("scale: 1\n    deploy:\n      replicas: 1"));
         assert!(output.contains("image: \"local:db-v1\"\n    ports: !override []"));
@@ -126,10 +198,7 @@ mod tests {
         std::fs::write(dir.path().join("compose.yaml"), "services: {}\n").unwrap();
         let config = ComposeConfig {
             file: "compose.yaml".into(),
-            service: "web".into(),
-            port: 8080,
-            health_path: "/".into(),
-            health_host: None,
+            services: Default::default(),
         };
         let production = HashMap::from([(
             TAKO_APP_DATA_DIR_ENV.into(),
@@ -156,10 +225,10 @@ mod tests {
         std::fs::create_dir_all(&release).unwrap();
         let config = ComposeConfig {
             file: "compose.yaml".into(),
-            service: "web".into(),
-            port: 8080,
-            health_path: "/".into(),
-            health_host: None,
+            services: serde_json::from_value(
+                json!({"web":{"envs":{"production":{"route":"fixture.localhost"}}}}),
+            )
+            .unwrap(),
         };
         std::fs::write(release.join("app.json"), json!({
             "protocol_version":tako_core::PROTOCOL_VERSION,
@@ -192,7 +261,14 @@ mod tests {
             .handle_command(tako_core::Command::PrepareRelease {
                 app: app.into(),
                 path: release.display().to_string(),
-                secrets: HashMap::from([("DB_PASSWORD".into(), "fixture-only".into())]),
+                secrets_digest: Some(crate::secret_snapshot::test_file::pin(
+                    dir.path(),
+                    app,
+                    crate::secret_snapshot::test_file::TestScope {
+                        app: [("DB_PASSWORD".into(), "fixture-only".into())].into(),
+                        ..Default::default()
+                    },
+                )),
                 force: false,
             })
             .await;
@@ -235,13 +311,13 @@ mod tests {
         .unwrap();
         let config = ComposeConfig {
             file: "compose.yaml".into(),
-            service: "web".into(),
-            port: 8080,
-            health_path: "/".into(),
-            health_host: None,
+            services: serde_json::from_value(
+                json!({"web":{"envs":{"production":{"route":"delete.localhost"}}}}),
+            )
+            .unwrap(),
         };
         let release = crate::release::app_release_root(dir.path(), name, "v1");
-        let yaml = "services:\n  web:\n    image: docker.io/library/busybox:1.37\n    command: [httpd, -f, -p, '8080', -h, /www]\n    volumes: ['./public:/www:ro', 'state:/state']\nvolumes:\n  state:\n";
+        let yaml = "services:\n  web:\n    expose: ['8080']\n    x-tako: {envs: {production: {route: delete.localhost}}}\n    image: docker.io/library/busybox:1.37\n    command: [httpd, -f, -p, '8080', -h, /www]\n    volumes: ['./public:/www:ro', 'state:/state']\nvolumes:\n  state:\n";
         struct Cleanup(String);
         impl Drop for Cleanup {
             fn drop(&mut self) {
@@ -348,10 +424,10 @@ mod tests {
             std::fs::create_dir_all(&release).unwrap();
             let config = ComposeConfig {
                 file: "compose.yaml".into(),
-                service: "web".into(),
-                port: 8080,
-                health_path: "/".into(),
-                health_host: None,
+                services: serde_json::from_value(
+                    json!({"web":{"envs":{"production":{"route":"transition.localhost"}}}}),
+                )
+                .unwrap(),
             };
             std::fs::write(release.join("app.json"), json!({
                 "protocol_version":tako_core::PROTOCOL_VERSION,
@@ -361,6 +437,8 @@ mod tests {
             std::fs::write(release.join("compose.yaml"), r#"
 services:
   web:
+    expose: ["8080"]
+    x-tako: {envs: {production: {route: transition.localhost}}}
     image: docker.io/library/busybox:1.37
     command: [sh, -c, 'mkdir -p /www; echo compose > /www/index.html; exec httpd -f -p 8080 -h /www']
   worker:

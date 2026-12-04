@@ -1,9 +1,10 @@
-mod backup;
-pub(crate) use backup::{
-    DatabaseReplicas, ManualBackupState, RecoveryMode, measure_database_tree,
-    recover_interrupted_restores, run_restore_worker, snapshot_data_tree, snapshot_database_tree,
-    sweep_backup_work_dirs,
-};
+/// Who sent a management command. A deploy client may not add a route that
+/// shares requests with another app environment's route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Caller {
+    Full,
+    Deploy,
+}
 mod compose;
 mod deploy;
 mod dispatch;
@@ -13,8 +14,11 @@ mod lifecycle;
 pub(crate) mod logs;
 mod queries;
 mod release_artifacts;
-pub(crate) use release_artifacts::available_bytes as replica_available_bytes;
+pub(crate) use release_artifacts::{RecoveryMode, available_bytes, sweep_release_staging_dirs};
 mod releases;
-mod secrets;
+mod retired_archives;
+#[cfg(test)]
+pub(crate) use releases::ReleaseRun;
+pub(crate) use retired_archives::sweep_retired_archive_state;
 mod tls;
 mod workflows;

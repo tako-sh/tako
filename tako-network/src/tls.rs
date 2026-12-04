@@ -163,4 +163,113 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn pinned_reqwest_interoperates_with_the_openssl_server_stack() {
+        use openssl::{
+            pkey::PKey,
+            ssl::{SslAcceptor, SslMethod},
+            x509::X509,
+        };
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            time::Duration,
+        };
+        let temp = crate::private_tempdir();
+        let network = NetworkId::random().unwrap();
+        let identity = ServerIdentity::prepare(
+            temp.path().join("identity"),
+            network.clone(),
+            "test".parse().unwrap(),
+            "192.0.2.1:51820".parse().unwrap(),
+            LocalDeviceKeys::generate()
+                .unwrap()
+                .ssh_public_key()
+                .unwrap(),
+            22,
+            443,
+        )
+        .unwrap();
+        let id = identity.request().device_id.as_ref().unwrap().to_string();
+        let host = format!("node-{}.{}.tako.internal", &id[..32], network);
+        let paths = identity.tls_paths();
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+        acceptor
+            .set_certificate(&X509::from_pem(&fs::read(&paths.certificate).unwrap()).unwrap())
+            .unwrap();
+        acceptor
+            .set_private_key(
+                &PKey::private_key_from_pem(&fs::read(&paths.private_key).unwrap()).unwrap(),
+            )
+            .unwrap();
+        acceptor.check_private_key().unwrap();
+        let acceptor = acceptor.build();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = reqwest::blocking::Client::builder()
+            .use_preconfigured_tls(
+                client_config(
+                    identity
+                        .server_info()
+                        .https_certificate_pem
+                        .as_ref()
+                        .unwrap()
+                        .as_bytes(),
+                )
+                .unwrap(),
+            )
+            .no_proxy()
+            .resolve(&host, address)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) => panic!("TLS server accept failed: {e}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut stream = acceptor.accept(stream).unwrap();
+            assert_eq!(stream.ssl().version_str(), "TLSv1.3");
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.extend_from_slice(&byte);
+                assert!(request.len() < 4096);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+        let response = client
+            .get(format!("https://{host}:{}/", address.port()))
+            .send();
+        server.join().unwrap();
+        assert_eq!(
+            response
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .unwrap(),
+            "ok"
+        );
+    }
 }

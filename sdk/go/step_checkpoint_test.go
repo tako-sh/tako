@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -193,6 +194,31 @@ func TestReusedStepNameKillsTheRunWithoutSpendingRetries(t *testing.T) {
 	}
 }
 
+func TestReservedStepNameKillsTheRunWithoutRunningTheStep(t *testing.T) {
+	s := workerEnv(t)
+	ran := false
+	RegisterWorkflow("reserved", func(ctx *WorkflowContext, _ json.RawMessage) error {
+		return ctx.Step.Run("__wait:approval", nil, func() (any, error) {
+			ran = true
+			return nil, nil
+		})
+	})
+	id := s.seed("reserved", 5)
+	runUntil(t, func() bool { return s.status(id) != "pending" && s.status(id) != "running" })
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if task := s.tasks[id]; task.Status != "dead" || task.Attempts != 1 {
+		t.Fatalf("status = %s after %d attempts", task.Status, task.Attempts)
+	}
+	if !strings.Contains(s.errors[id], `step name "__wait:approval" starts with "__"`) {
+		t.Fatalf("stored error = %q", s.errors[id])
+	}
+	if ran {
+		t.Fatal("a reserved step name must not run its body")
+	}
+}
+
 func TestStepCheckpointFailureDoesNotCacheSuccess(t *testing.T) {
 	api, server := checkpointAPI(t, map[string]any{}, "charge")
 	calls := 0
@@ -264,5 +290,21 @@ func TestSleepCompletionCheckpointFailureIsRetried(t *testing.T) {
 				t.Fatal("retry did not persist completion")
 			}
 		})
+	}
+}
+
+// Retries + 1 must not wrap to zero attempts, which skipped the step body and
+// reported success without saving anything.
+func TestMaxRetriesStillRunsTheStep(t *testing.T) {
+	api, server := checkpointAPI(t, map[string]any{}, "")
+	calls := 0
+	var got string
+	err := api.Run("charge", &got, func() (any, error) { calls++; return "receipt", nil },
+		StepRunOpts{Retries: math.MaxUint32})
+	if err != nil || calls != 1 || got != "receipt" {
+		t.Fatalf("run: %q, %d calls, %v", got, calls, err)
+	}
+	if saved := server.find(api.runID).StepState["charge"]; saved != "receipt" {
+		t.Fatalf("saved step: %v", saved)
 	}
 }

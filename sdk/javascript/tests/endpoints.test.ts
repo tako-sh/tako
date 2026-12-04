@@ -4,6 +4,7 @@ import {
   TAKO_INTERNAL_CHANNELS_REGISTRY_PATH,
   TAKO_INTERNAL_TOKEN_HEADER,
   handleTakoEndpoint,
+  isSingleLabelInternalHost,
 } from "../src/tako/endpoints";
 import { injectBootstrap } from "../src/tako/secrets";
 import type { TakoStatus } from "../src/types";
@@ -67,6 +68,20 @@ describe("handleTakoEndpoint", () => {
     const response = await invoke("test-app.tako", "test-token");
     expect(response?.status).toBe(404);
     expect(response?.headers.get(TAKO_INTERNAL_TOKEN_HEADER)).toBe("test-token");
+  });
+
+  test("leaves private network names to the app", async () => {
+    delete process.env["TAKO_APP_NAME"];
+    const request = new Request("http://test-app.production.tako/status");
+    const response = await handleTakoEndpoint(request, mockStatus, channels);
+    expect(response).toBeNull();
+  });
+
+  test("internal hosts are exactly one label before .tako", () => {
+    expect(isSingleLabelInternalHost("app.tako")).toBe(true);
+    expect(isSingleLabelInternalHost("api.prod.tako")).toBe(false);
+    expect(isSingleLabelInternalHost(".tako")).toBe(false);
+    expect(isSingleLabelInternalHost("app.tako.test")).toBe(false);
   });
 
   test("returns null for non-internal host paths", async () => {
@@ -158,14 +173,18 @@ describe("handleTakoEndpoint", () => {
       expect(response).toBeNull();
     });
 
-    test("returns status for loopback host with valid token", async () => {
-      const request = new Request("http://127.0.0.1:3000/status", {
-        headers: { [TAKO_INTERNAL_TOKEN_HEADER]: "test-token" },
-      });
-      const response = await handleTakoEndpoint(request, mockStatus, channels);
-
-      expect(response).not.toBeNull();
-      expect(response!.status).toBe(200);
+    // Loopback is ordinary local traffic, such as `tako.sh healthcheck`
+    // probing http://127.0.0.1:3000/health. Tako addresses SDK endpoints as
+    // `<app>.tako` only, so loopback requests belong to the app.
+    test("leaves loopback hosts to the app", async () => {
+      for (const host of ["127.0.0.1:3000", "localhost:3000", "0.0.0.0:3000", "localhost"]) {
+        for (const path of ["/health", "/status"]) {
+          for (const headers of [{}, { [TAKO_INTERNAL_TOKEN_HEADER]: "test-token" }]) {
+            const request = new Request(`http://${host}${path}`, { headers });
+            expect(await handleTakoEndpoint(request, mockStatus, channels)).toBeNull();
+          }
+        }
+      }
     });
   });
 

@@ -2,9 +2,7 @@ use clap::Subcommand;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::config::{
-    EncryptedSecretValue, POSTGRES_CREDENTIAL_NAME, SSL_CLOUDFLARE_CREDENTIAL_NAME,
-};
+use crate::config::{EncryptedSecretValue, SSL_CLOUDFLARE_CREDENTIAL_NAME};
 use crate::output;
 
 #[derive(Subcommand)]
@@ -140,30 +138,23 @@ fn normalize_credential_name(name: &str) -> String {
 }
 
 fn credential_options() -> Vec<(String, String, &'static str)> {
-    vec![
-        (
-            SSL_CLOUDFLARE_CREDENTIAL_NAME.to_string(),
-            SSL_CLOUDFLARE_CREDENTIAL_NAME.to_string(),
-            "Cloudflare certificates",
-        ),
-        (
-            POSTGRES_CREDENTIAL_NAME.to_string(),
-            POSTGRES_CREDENTIAL_NAME.to_string(),
-            "Shared channel and workflow storage",
-        ),
-    ]
+    vec![(
+        SSL_CLOUDFLARE_CREDENTIAL_NAME.to_string(),
+        SSL_CLOUDFLARE_CREDENTIAL_NAME.to_string(),
+        "Cloudflare certificates",
+    )]
 }
 
 fn resolve_credential_name(requested: Option<&str>) -> Result<String, Box<dyn std::error::Error>> {
     if let Some(name) = requested {
         let name = normalize_credential_name(name);
-        crate::config::validate_credential_name(&name)?;
+        crate::config::validate_settable_credential_name(&name)?;
         return Ok(name);
     }
 
     if !output::is_interactive() {
         return Err(
-            "Missing required credential name. Run `tako credentials set <name>` or run interactively to choose one."
+            "Missing required credential name. Run `tako credential set <name>` or run interactively to choose one."
                 .into(),
         );
     }
@@ -302,7 +293,7 @@ fn list_credentials(
             .collect::<Vec<_>>();
         return output::json_result(serde_json::json!({
             "ok": true,
-            "command": "credentials",
+            "command": "credential",
             "credentials": listed,
         }));
     }
@@ -454,7 +445,7 @@ fn save_credential_value(
     expires_on: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let name = normalize_credential_name(name);
-    crate::config::validate_credential_name(&name)?;
+    crate::config::validate_settable_credential_name(&name)?;
     secrets.ensure_env_key_id(env)?;
     let key =
         crate::commands::secret::load_or_create_key_for_set(env, &secrets, Some(project_dir))?;
@@ -464,51 +455,6 @@ fn save_credential_value(
     Ok(())
 }
 
-pub(crate) fn decrypt_ssl_binding(
-    env: &str,
-    provider: tako_core::SslProvider,
-    routes: &[String],
-    secrets: &crate::config::SecretsStore,
-    usage_path: Option<&Path>,
-) -> Result<tako_core::SslBinding, Box<dyn std::error::Error>> {
-    let needs_token = provider == tako_core::SslProvider::Cloudflare
-        || (provider == tako_core::SslProvider::LetsEncrypt
-            && crate::validation::letsencrypt_routes_need_cloudflare_token(routes));
-    if !needs_token {
-        return Ok(tako_core::SslBinding::default());
-    }
-
-    let Some(encrypted) = secrets.get_credential(env, SSL_CLOUDFLARE_CREDENTIAL_NAME) else {
-        return Err(missing_ssl_cloudflare_credential_message(env, provider).into());
-    };
-    let key = crate::commands::secret::load_secret_key(env, secrets, usage_path)?;
-    let token = crate::crypto::decrypt(&encrypted.value, &key)?;
-    if token.trim().is_empty() {
-        return Err(format!("Credential {SSL_CLOUDFLARE_CREDENTIAL_NAME} cannot be empty.").into());
-    }
-    Ok(tako_core::SslBinding {
-        provider,
-        cloudflare_api_token: Some(token),
-    })
-}
-
-pub(crate) fn decrypt_runtime_credentials(
-    env: &str,
-    secrets: &crate::config::SecretsStore,
-    usage_path: Option<&Path>,
-) -> Result<std::collections::HashMap<String, String>, Box<dyn std::error::Error>> {
-    let Some(encrypted) = secrets.get_credential(env, POSTGRES_CREDENTIAL_NAME) else {
-        return Ok(std::collections::HashMap::new());
-    };
-
-    let key = crate::commands::secret::load_secret_key(env, secrets, usage_path)?;
-    let value = crate::crypto::decrypt(&encrypted.value, &key)
-        .map_err(|e| format!("Failed to decrypt credential '{POSTGRES_CREDENTIAL_NAME}': {e}"))?;
-    let mut decrypted = std::collections::HashMap::with_capacity(1);
-    decrypted.insert(POSTGRES_CREDENTIAL_NAME.to_string(), value);
-    Ok(decrypted)
-}
-
 pub(crate) fn missing_ssl_cloudflare_credential_message(
     env: &str,
     provider: tako_core::SslProvider,
@@ -516,12 +462,12 @@ pub(crate) fn missing_ssl_cloudflare_credential_message(
     match provider {
         tako_core::SslProvider::Cloudflare => {
             format!(
-                "Cloudflare SSL requires credential {SSL_CLOUDFLARE_CREDENTIAL_NAME}. Run `tako credentials set {SSL_CLOUDFLARE_CREDENTIAL_NAME} --env {env}`."
+                "Cloudflare SSL requires credential {SSL_CLOUDFLARE_CREDENTIAL_NAME}. Run `tako credential set {SSL_CLOUDFLARE_CREDENTIAL_NAME} --env {env}`."
             )
         }
         tako_core::SslProvider::LetsEncrypt => {
             format!(
-                "Let’s Encrypt wildcard routes require credential {SSL_CLOUDFLARE_CREDENTIAL_NAME}. Run `tako credentials set {SSL_CLOUDFLARE_CREDENTIAL_NAME} --env {env}`."
+                "Let’s Encrypt wildcard routes require credential {SSL_CLOUDFLARE_CREDENTIAL_NAME}. Run `tako credential set {SSL_CLOUDFLARE_CREDENTIAL_NAME} --env {env}`."
             )
         }
     }
@@ -577,8 +523,8 @@ mod tests {
             set_credential_value(
                 project.path(),
                 "production",
-                "POSTGRES_URL",
-                "postgres://runtime",
+                "SSL.CLOUDFLARE",
+                "cf-token",
                 None,
             )
             .unwrap();
@@ -586,12 +532,12 @@ mod tests {
             let secrets = crate::config::SecretsStore::load_from_dir(project.path()).unwrap();
             assert!(
                 secrets
-                    .get_credential("production", POSTGRES_CREDENTIAL_NAME)
+                    .get_credential("production", SSL_CLOUDFLARE_CREDENTIAL_NAME)
                     .is_some()
             );
             assert!(
                 secrets
-                    .get_credential("production", "POSTGRES_URL")
+                    .get_credential("production", "SSL.CLOUDFLARE")
                     .is_none()
             );
         });
@@ -606,17 +552,14 @@ mod tests {
                 .iter()
                 .map(|(label, _, _)| label.as_str())
                 .collect::<Vec<_>>(),
-            vec![SSL_CLOUDFLARE_CREDENTIAL_NAME, POSTGRES_CREDENTIAL_NAME]
+            vec![SSL_CLOUDFLARE_CREDENTIAL_NAME]
         );
         assert_eq!(
             options
                 .into_iter()
                 .map(|(_, credential, _)| credential)
                 .collect::<Vec<_>>(),
-            vec![
-                SSL_CLOUDFLARE_CREDENTIAL_NAME.to_string(),
-                POSTGRES_CREDENTIAL_NAME.to_string()
-            ]
+            vec![SSL_CLOUDFLARE_CREDENTIAL_NAME.to_string()]
         );
     }
 
@@ -650,22 +593,13 @@ mod tests {
         assert_eq!(envs, vec!["production", "staging"]);
         assert_eq!(
             rows,
-            vec![
-                CredentialStatusRow {
-                    name: POSTGRES_CREDENTIAL_NAME.to_string(),
-                    envs: vec![
-                        ("production".to_string(), false),
-                        ("staging".to_string(), false)
-                    ]
-                },
-                CredentialStatusRow {
-                    name: SSL_CLOUDFLARE_CREDENTIAL_NAME.to_string(),
-                    envs: vec![
-                        ("production".to_string(), true),
-                        ("staging".to_string(), false)
-                    ]
-                },
-            ]
+            vec![CredentialStatusRow {
+                name: SSL_CLOUDFLARE_CREDENTIAL_NAME.to_string(),
+                envs: vec![
+                    ("production".to_string(), true),
+                    ("staging".to_string(), false)
+                ]
+            },]
         );
     }
 
@@ -710,57 +644,7 @@ mod tests {
 
         assert_eq!(
             err.to_string(),
-            "Missing required credential name. Run `tako credentials set <name>` or run interactively to choose one."
+            "Missing required credential name. Run `tako credential set <name>` or run interactively to choose one."
         );
-    }
-
-    #[test]
-    fn decrypt_ssl_binding_reports_credentials_command_when_missing() {
-        let err = decrypt_ssl_binding(
-            "production",
-            tako_core::SslProvider::Cloudflare,
-            &["app.example.com".to_string()],
-            &crate::config::SecretsStore::default(),
-            None,
-        )
-        .unwrap_err();
-
-        assert_eq!(
-            err.to_string(),
-            "Cloudflare SSL requires credential ssl.cloudflare. Run `tako credentials set ssl.cloudflare --env production`."
-        );
-    }
-
-    #[test]
-    fn decrypt_runtime_credentials_only_includes_postgres_url() {
-        with_temp_tako_home(|| {
-            let project = tempfile::TempDir::new().unwrap();
-            set_credential_value(
-                project.path(),
-                "production",
-                SSL_CLOUDFLARE_CREDENTIAL_NAME,
-                "cloudflare-token",
-                None,
-            )
-            .unwrap();
-            set_credential_value(
-                project.path(),
-                "production",
-                POSTGRES_CREDENTIAL_NAME,
-                "postgres://runtime",
-                None,
-            )
-            .unwrap();
-
-            let secrets = crate::config::SecretsStore::load_from_dir(project.path()).unwrap();
-            let runtime =
-                decrypt_runtime_credentials("production", &secrets, Some(project.path())).unwrap();
-
-            assert_eq!(runtime.len(), 1);
-            assert_eq!(
-                runtime.get(POSTGRES_CREDENTIAL_NAME).map(String::as_str),
-                Some("postgres://runtime")
-            );
-        });
     }
 }

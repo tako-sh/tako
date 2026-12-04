@@ -9,13 +9,15 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { networkFixture } from "../helpers/network";
 import { TakoTerminal, run } from "../helpers/terminal";
-import { mkdtemp, realpath, writeFile, rm, mkdir } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, realpath, writeFile, rm, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+
+const TAKO_BIN =
+  process.env.TAKO_BIN ?? resolve(import.meta.dirname, "..", "..", "..", "target", "debug", "tako");
 
 let tempDir: string;
 let takoHome: string;
-let networkId: string;
 
 beforeEach(async () => {
   // Network persistence rejects symlink ancestors, including macOS /var.
@@ -42,8 +44,8 @@ async function setupProject(
   let takoToml = `name = "dry-run-app"\nruntime = "node"\npreset = "node"\nmain = "index.ts"\n\n[envs.${envName}]\nroute = "dry-run-app.example.com"\n`;
   if (serverNames.length > 0) {
     const network = networkFixture(takoHome, serverEntries);
-    networkId = network;
-    takoToml += `network = "${network}"\nservers = [${serverNames.map((n) => `"${n}"`).join(", ")}]\n`;
+    takoToml += `servers = [${serverNames.map((n) => `"${n}"`).join(", ")}]\n`;
+    takoToml += `network = "${network}"\n`;
   }
   await writeFile(join(tempDir, "tako.toml"), takoToml);
 }
@@ -60,7 +62,80 @@ describe("--dry-run appears in help", () => {
   });
 });
 
+describe("application lifecycle", () => {
+  for (const action of ["start", "stop"]) {
+    test(`${action} previews the selected Compose app without contacting its server`, async () => {
+      await setupProject({ servers: { prod: { host: "10.0.0.1" } } });
+      const { term, exitCode } = await run(
+        ["--dry-run", action, "--service", "api", "--env", "production"],
+        {
+          cwd: tempDir,
+          env: { HOME: tempDir, TAKO_HOME: takoHome },
+        },
+      );
+      expect(exitCode).toBe(0);
+      expect(term.fullText()).toContain("dry-run-app/production / api");
+      expect(term.fullText()).toContain("prod");
+    });
+  }
+
+  test("child deletion fails with group guidance before resolving a deployment", async () => {
+    const { term, exitCode } = await run(["delete", "--service", "api", "--yes"], {
+      cwd: tempDir,
+      cols: 240,
+      env: { HOME: tempDir, TAKO_HOME: takoHome },
+    });
+    expect(exitCode).not.toBe(0);
+    expect(term.fullText()).toContain("Cannot delete app 'api' individually");
+    expect(term.fullText()).toContain("whole group");
+  });
+});
+
 describe("deploy --dry-run", () => {
+  test("previews replay and SQL creation from offline membership without editing the config", async () => {
+    await setupProject({ servers: { solo: { host: "10.0.0.1" } } });
+    const configPath = join(tempDir, "tako.toml");
+    await appendFile(configPath, 'db = { main = "orders" }\n');
+    const config = await readFile(configPath, "utf8");
+    await mkdir(join(tempDir, "src/channels"), { recursive: true });
+    await writeFile(join(tempDir, "src/channels/chat.ts"), 'export default defineChannel("chat");');
+    // A terminal merges stderr into stdout; --json reserves stdout for the result.
+    const child = Bun.spawn([TAKO_BIN, "--json", "--dry-run", "deploy"], {
+      cwd: tempDir,
+      env: { ...process.env, HOME: tempDir, TAKO_HOME: takoHome },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [exitCode, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    if (exitCode !== 0) throw new Error(`deploy --dry-run exited ${exitCode}\n${stderr}`);
+    const result = JSON.parse(stdout);
+    expect(result.channel_database).toMatchObject({ implicit: true, server: "solo" });
+    expect(result.create_databases).toEqual([
+      { name: result.channel_database.name, server: "solo" },
+      { name: "orders", server: "solo" },
+    ]);
+    expect(await readFile(configPath, "utf8")).toBe(config);
+  });
+
+  test("requires database placement even when only one of two network servers is a deploy target", async () => {
+    await setupProject({ servers: { east: { host: "10.0.0.1" }, west: { host: "10.0.0.2" } } });
+    const path = join(tempDir, "tako.toml");
+    const config = (await readFile(path, "utf8")).replace('["east", "west"]', '["east"]');
+    await writeFile(path, config + '[envs.production.channels]\ndb = "chat-replay"\n');
+    const { term, exitCode } = await run(["--dry-run", "deploy"], {
+      cwd: tempDir,
+      cols: 400,
+      env: { HOME: tempDir, TAKO_HOME: takoHome },
+    });
+    expect(exitCode).toBe(1);
+    expect(term.fullText()).toContain("tako db create chat-replay --server west --network");
+    expect(term.fullText()).toContain("tako db create chat-replay --server east --network");
+  });
+
   test("shows app summary when env is auto-resolved", async () => {
     await setupProject({ servers: { prod: { host: "10.0.0.1" } } });
 
@@ -205,42 +280,6 @@ describe("servers add --dry-run", () => {
   });
 });
 
-describe("backups --dry-run", () => {
-  test("download names no file until the server reports the backup kind", async () => {
-    await setupProject({ servers: { prod: { host: "10.0.0.1" } } });
-    const { screen, exitCode } = await run(["--dry-run", "backups", "download", "d1-abc"], {
-      cwd: tempDir,
-      env: { HOME: tempDir, TAKO_HOME: takoHome },
-    });
-
-    expect(exitCode).toBe(0);
-    expect(screen).toContain("Download backup d1-abc");
-    expect(screen).not.toContain(".tar.zst.enc");
-  });
-
-  test("download keeps an explicit output path", async () => {
-    await setupProject({ servers: { prod: { host: "10.0.0.1" } } });
-    const { screen, exitCode } = await run(
-      ["--dry-run", "backups", "download", "d1-abc", "--output", "snap.enc"],
-      { cwd: tempDir, env: { HOME: tempDir, TAKO_HOME: takoHome } },
-    );
-
-    expect(exitCode).toBe(0);
-    expect(screen).toContain("Download backup d1-abc to snap.enc");
-  });
-
-  test("restore skips without contacting the server", async () => {
-    await setupProject({ servers: { prod: { host: "10.0.0.1" } } });
-    const { screen, exitCode } = await run(["--dry-run", "backups", "restore", "d1-abc", "--yes"], {
-      cwd: tempDir,
-      env: { HOME: tempDir, TAKO_HOME: takoHome },
-    });
-
-    expect(exitCode).toBe(0);
-    expect(screen).toContain("Restore backup");
-  });
-});
-
 describe("--dry-run --ci", () => {
   test("produces plain dry-run output without colors", async () => {
     expect(
@@ -294,15 +333,14 @@ describe("container and Compose deployment plans", () => {
       `name = "compose-app"
 [compose]
 file = "compose.yaml"
-service = "web"
-port = 80
 [envs.production]
-network = "${networkId}"
-route = "compose.example.com"
 servers = ["prod"]
 `,
     );
-    await writeFile(join(tempDir, "compose.yaml"), "services:\n  web:\n    image: nginx:alpine\n");
+    await writeFile(
+      join(tempDir, "compose.yaml"),
+      "services:\n  web:\n    image: nginx:alpine\n    x-tako:\n      envs:\n        production:\n          route: compose.example.com\n",
+    );
     const { exitCode, screen } = await run(["--dry-run", "deploy"], {
       cwd: tempDir,
       env: { HOME: tempDir, TAKO_HOME: takoHome },
@@ -322,7 +360,6 @@ sdk = false
 port = 80
 health_path = "/"
 [envs.production]
-network = "${networkId}"
 route = "image.example.com"
 servers = ["prod"]
 `,

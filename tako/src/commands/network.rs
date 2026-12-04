@@ -1,6 +1,5 @@
 mod client;
 
-use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -24,132 +23,112 @@ pub enum NetworkCommands {
     /// Invite, inspect, and revoke clients
     #[command(subcommand)]
     Client(client::ClientCommands),
-    /// Join a network using a single-use invitation
+    /// Join a network with a single-use invitation or a client identity
     Join {
-        #[arg(long)]
-        name: Option<String>,
-        /// Read the invitation from standard input instead of the protected prompt
+        /// Read the invitation or identity from standard input instead of the
+        /// protected prompt
         #[arg(long)]
         invitation_stdin: bool,
+        /// This machine's name for the network (asked when omitted)
+        #[arg(long)]
+        alias: Option<String>,
     },
-    /// Create a private network and this machine's administrator identity
-    Create { name: String },
-    /// Generate this machine's keys and write a public enrollment request
-    Request {
+    /// Create a private network with this machine as its first full client
+    Create {
+        /// The network's shared name
+        name: String,
+        /// This machine's name for the network (defaults to its name)
         #[arg(long)]
-        name: Option<String>,
-        /// Optional network ID or shared name
-        #[arg(long)]
-        network: Option<String>,
-        #[arg(long, value_name = "FILE")]
-        output: PathBuf,
-    },
-    /// Approve a machine's request with explicit permissions
-    Approve {
-        file: PathBuf,
-        #[arg(long)]
-        network: Option<String>,
-        #[arg(long, value_name = "FILE")]
-        output: PathBuf,
-        /// Grant network and server administration
-        #[arg(long)]
-        admin: bool,
-        /// Grant a Tako administrator shell (requires --admin)
-        #[arg(long, requires = "admin")]
-        ssh: bool,
-        /// Grant deployment scope as app/environment; repeat for additional scopes
-        #[arg(long, value_name = "APP/ENV")]
-        deploy: Vec<tako_network::AppEnv>,
-        /// Expire this device's membership after this many seconds.
-        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=31_536_000))]
-        expires_in: Option<u64>,
-    },
-    /// Revoke a device and approvals derived from it
-    Revoke {
-        device: String,
-        #[arg(long)]
-        network: Option<String>,
+        alias: Option<String>,
     },
     /// Refresh and inspect network membership
     Status { network: Option<String> },
-    /// Import an approved profile for keys generated on this machine
-    Import { file: PathBuf },
     /// Export public network configuration without private keys or app secrets
     Export {
         network: Option<String>,
         #[arg(long, value_name = "FILE")]
         output: PathBuf,
     },
-    /// List this machine's networks and stable IDs
+    /// List this machine's networks with their aliases and stable IDs
     #[command(visible_alias = "ls")]
     List,
+    /// Change this machine's alias for a network
+    Rename {
+        /// Current alias or stable ID
+        network: String,
+        /// New alias
+        alias: String,
+    },
 }
 
-pub fn run(command: NetworkCommands, config_path: Option<&Path>) -> Result<()> {
+pub fn run(command: NetworkCommands) -> Result<()> {
     match command {
         NetworkCommands::Sync { network: value } => {
-            let alias = network::resolve_network(value.as_deref(), config_path)?;
+            let alias = network::resolve_network(value.as_deref())?;
             if !output::is_dry_run() {
-                network::secrets::pull(&alias, None)?;
+                network::state::pull(&alias, None)?;
             }
             finish(
                 "Synchronized network state",
-                serde_json::json!({"network":alias.name,"dry_run":output::is_dry_run()}),
+                serde_json::json!({"network":alias.alias,"dry_run":output::is_dry_run()}),
             )
         }
-        NetworkCommands::Server(command) => super::server::run(command, config_path),
-        NetworkCommands::Client(command) => client::run(command, config_path),
+        NetworkCommands::Server(command) => super::server::run(command),
+        NetworkCommands::Client(command) => client::run(command),
         NetworkCommands::Join {
-            name,
             invitation_stdin,
-        } => client::join(name.as_deref(), invitation_stdin),
-        NetworkCommands::Create { name } => create(&name),
-        NetworkCommands::Request {
-            name,
-            network,
-            output,
-        } => request(name.as_deref(), network.as_deref(), &output),
-        NetworkCommands::Import { file } => import(&file),
-        NetworkCommands::Export { network, output } => {
-            export(network.as_deref(), config_path, &output)
-        }
+            alias,
+        } => client::join(invitation_stdin, alias.as_deref()),
+        NetworkCommands::Create { name, alias } => create(&name, alias.as_deref()),
+        NetworkCommands::Export { network, output } => export(network.as_deref(), &output),
         NetworkCommands::List => list(),
-        NetworkCommands::Approve {
-            file,
-            network,
-            output,
-            admin,
-            ssh,
-            deploy,
-            expires_in,
-        } => approve(
-            &file,
-            network.as_deref(),
-            config_path,
-            &output,
-            Permissions {
-                network_admin: admin,
-                server_admin: admin,
-                ssh_user: ssh.then(|| "tako".parse()).transpose()?,
-                deployments: deploy.into_iter().collect(),
-            },
-            expires_in,
-        ),
-        NetworkCommands::Revoke { device, network } => {
-            revoke(&device, network.as_deref(), config_path)
+        NetworkCommands::Rename { network, alias } => {
+            if output::is_dry_run() {
+                return finish(
+                    "Would rename the network on this machine",
+                    serde_json::json!({"dry_run": true, "network": network, "alias": alias}),
+                );
+            }
+            let renamed = LocalNetworks::rename(&network, &alias)?;
+            finish(
+                &format!("Renamed network {network} to {}", renamed.alias),
+                serde_json::to_value(&renamed)?,
+            )
         }
-        NetworkCommands::Status { network } => status(network.as_deref(), config_path),
+        NetworkCommands::Status { network } => status(network.as_deref()),
+    }
+}
+
+/// Servers only peer with full clients, so a deploy client has nothing to join.
+fn require_full_client(profile: &Profile) -> Result<()> {
+    let own = profile
+        .request()
+        .device_id_for(&profile.snapshot().network.id)?;
+    if !profile.snapshot().is_full(&own, network::now()?)? {
+        return Err(
+            "Deploy clients cannot join the private network; they manage apps over HTTPS only."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Full access unless the client is restricted to deploying some scopes.
+pub(super) fn access(deploy: Vec<tako_network::AppEnv>) -> Permissions {
+    if deploy.is_empty() {
+        Permissions::Full
+    } else {
+        Permissions::deploy(deploy)
     }
 }
 
 pub(super) fn manage_server(
     device: &str,
     value: Option<&str>,
-    config_path: Option<&Path>,
     command: tako_core::Command,
 ) -> Result<()> {
     use crate::management_http::{ManagementClient, ManagementTarget, NativeTarget, parse_ok_data};
-    let alias = network::resolve_network(value, config_path)?;
+    let alias = network::resolve_network(value)?;
     let profile = if output::is_dry_run() {
         network::load_profile(&alias)?
     } else {
@@ -166,7 +145,7 @@ pub(super) fn manage_server(
     if output::is_dry_run() {
         return finish(
             "Would update server drain state",
-            serde_json::json!({"dry_run": true, "network": alias.name, "device": id, "command": command}),
+            serde_json::json!({"dry_run": true, "network": alias.alias, "device": id, "command": command}),
         );
     }
     let target = ManagementTarget::Native(NativeTarget {
@@ -200,32 +179,26 @@ pub(super) fn manage_server(
     }
     if output::is_json() {
         output::json_result(
-            serde_json::json!({"network": alias.name, "device": id, "result": result}),
+            serde_json::json!({"network": alias.alias, "device": id, "result": result}),
         )?;
     }
     Ok(())
 }
 
-fn create(name: &str) -> Result<()> {
+fn create(name: &str, alias: Option<&str>) -> Result<()> {
     crate::config::validate_network_name(name)?;
-    let aliases = LocalNetworks::load()?;
-    if aliases
-        .networks
-        .values()
-        .any(|network| network.name == name)
-    {
-        return Err(format!("Network '{name}' already exists").into());
-    }
+    let networks = LocalNetworks::load()?;
+    let alias = choose_alias(&networks, name, alias, "create")?;
     if output::is_dry_run() {
         return finish(
             "Would create a network and local device keys",
-            serde_json::json!({"dry_run": true, "name": name}),
+            serde_json::json!({"dry_run": true, "name": name, "alias": alias}),
         );
     }
     let id = NetworkId::random()?;
     let keys = LocalDeviceKeys::generate()?;
-    let request =
-        keys.enrollment_request(Some(id.clone()), DeviceKind::Laptop, device_name(None)?)?;
+    let client = device_name(None)?;
+    let request = keys.enrollment_request(Some(id.clone()), DeviceKind::Laptop, client.clone())?;
     let now = network::now()?;
     let (challenge, pending) = WgChallenge::begin(&request, id.clone(), now, now + 60)?;
     let verified = pending.verify(&keys.answer_challenge(&challenge, &request, now)?, now)?;
@@ -243,92 +216,71 @@ fn create(name: &str) -> Result<()> {
         verified,
         Approval {
             kind: MemberKind::Laptop,
-            permissions: Permissions {
-                network_admin: true,
-                server_admin: true,
-                ssh_user: Some("tako".parse()?),
-                deployments: BTreeSet::new(),
-            },
+            permissions: Permissions::Full,
             approved_by: None,
-            independent_admin: false,
+            independent_root: false,
             created_at: now,
             expires_at: None,
+            client: Some(client),
         },
     )?);
     network::store_keys(&request.request_id, &keys)?;
-    let alias = network::save_profile(&Profile::Created { request, snapshot })?;
+    let local = network::save_profile_as(&Profile::Created { request, snapshot }, Some(&alias))?;
     finish(
-        &format!("Created network {name}"),
-        serde_json::to_value(&alias)?,
+        &format!("Created network {}", network::network_label(&local)),
+        serde_json::to_value(&local)?,
     )?;
     output::hint(&format!(
-        "Add a server with `tako network server add <admin@host> --network {name}`."
+        "Add a server with `tako network server add <admin@host> --network {}`.",
+        local.alias
     ));
     Ok(())
 }
 
-fn request(name: Option<&str>, network: Option<&str>, destination: &Path) -> Result<()> {
-    let name = device_name(name)?;
-    let network = network
-        .map(|value| -> Result<NetworkId> {
-            if let Ok(id) = value.parse::<NetworkId>() {
-                return Ok(id);
-            }
-            Ok(LocalNetworks::load()?.select(Some(value))?.id.parse()?)
-        })
-        .transpose()?;
-    if output::is_dry_run() {
-        return finish(
-            "Would generate local device keys and an enrollment request",
-            serde_json::json!({"dry_run": true, "output": destination}),
-        );
+/// This machine's alias for a network named `name` that it is about to
+/// create or join. An explicit alias must be free. Otherwise a join asks,
+/// suggesting the name or a numbered variant, and a create uses the name when
+/// it is free. Without a terminal, a taken name fails instead of quietly
+/// becoming `name-2`, so a script's next `--network name` cannot reach the
+/// older network.
+pub(super) fn choose_alias(
+    networks: &LocalNetworks,
+    name: &str,
+    alias: Option<&str>,
+    action: &str,
+) -> Result<String> {
+    let free = |alias: &str| -> Result<()> {
+        crate::config::validate_network_alias(alias)?;
+        match networks.find(alias) {
+            Some(other) => Err(format!(
+                "Alias '{alias}' already names network {} on this machine. Pass --alias with another name.",
+                other.id
+            )
+            .into()),
+            None => Ok(()),
+        }
+    };
+    if let Some(alias) = alias {
+        free(alias)?;
+        return Ok(alias.to_string());
     }
-    let keys = LocalDeviceKeys::generate()?;
-    let request = keys.enrollment_request_expiring(
-        network,
-        DeviceKind::Laptop,
-        name,
-        Some(network::now()? + 24 * 60 * 60),
-    )?;
-    network::store_keys(&request.request_id, &keys)?;
-    if let Err(error) = network::write_json(destination, &request, false) {
-        let _ = std::fs::remove_file(network::keys_path(&request.request_id)?);
-        return Err(error);
+    let suggested = networks.free_alias(name);
+    if action == "create" && suggested == name {
+        return Ok(suggested);
     }
-    finish(
-        "Wrote enrollment request",
-        serde_json::json!({"output": destination, "request_id": request.request_id, "name": request.name}),
-    )?;
-    output::hint("Transfer this request to an administrator. Private keys remain on this machine.");
-    Ok(())
+    if !output::is_interactive() {
+        free(name)?;
+        return Ok(name.to_string());
+    }
+    let alias = output::TextField::new("Alias for this network")
+        .with_hint("Commands on this machine name the network by its alias.")
+        .with_default(&suggested)
+        .prompt_validated(|value| free(value.trim()).map_err(|error| error.to_string()))?;
+    Ok(alias.trim().to_string())
 }
 
-fn import(path: &Path) -> Result<()> {
-    let profile: Profile = network::read_json(path)?;
-    let id = profile.snapshot().network.id.to_string();
-    let name = profile.snapshot().network.name.as_str();
-    let keys = LocalDeviceKeys::load(&network::keys_path(&profile.request().request_id)?)
-        .map_err(|_| "This profile needs the keys from its enrollment request. Run `tako network request` on this machine and have an administrator approve it.")?;
-    profile.validate(&keys)?;
-    if output::is_dry_run() {
-        return finish(
-            "Would import the network profile",
-            serde_json::json!({"dry_run": true, "name": name, "id": id}),
-        );
-    }
-    let alias = network::save_profile(&profile)?;
-    finish(
-        &format!("Imported network {name}"),
-        serde_json::to_value(alias)?,
-    )?;
-    output::hint(&format!(
-        "Use `tako ssh <server> --network {name}` for private SSH access."
-    ));
-    Ok(())
-}
-
-fn export(value: Option<&str>, config_path: Option<&Path>, destination: &Path) -> Result<()> {
-    let alias = network::resolve_network(value, config_path)?;
+fn export(value: Option<&str>, destination: &Path) -> Result<()> {
+    let alias = network::resolve_network(value)?;
     let profile = network::load_profile(&alias)?;
     if output::is_dry_run() {
         return finish(
@@ -349,14 +301,15 @@ fn export(value: Option<&str>, config_path: Option<&Path>, destination: &Path) -
 
 fn list() -> Result<()> {
     let networks = LocalNetworks::load()?;
+    let mut listed: Vec<_> = networks.networks.values().collect();
+    listed.sort_by(|a, b| a.alias.cmp(&b.alias));
     if output::is_json() {
-        return output::json_result(
-            serde_json::json!({"networks": networks.networks.values().collect::<Vec<_>>()}),
-        );
+        return output::json_result(serde_json::json!({ "networks": listed }));
     }
-    for network in networks.networks.values() {
-        output::info(&network.name);
-        tracing::info!("{}", network.name);
+    for network in listed {
+        let line = network::network_label(network);
+        output::info(&line);
+        tracing::info!("{line}");
     }
     if networks.networks.is_empty() {
         output::hint("No networks configured. Run `tako network create <name>`.");
@@ -389,31 +342,200 @@ fn finish(message: &str, value: serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-pub fn connect(value: Option<&str>, config_path: Option<&Path>) -> Result<()> {
-    let alias = network::resolve_network(value, config_path)?;
+pub fn connect(value: Option<&str>) -> Result<()> {
+    let alias = network::resolve_network(value)?;
     if output::is_dry_run() {
-        network::load_profile(&alias)?;
+        let profile = network::load_profile(&alias)?;
+        require_full_client(&profile)?;
         return finish(
             "Would connect to the network",
-            serde_json::json!({"dry_run": true, "network": alias.name}),
+            serde_json::json!({"dry_run": true, "network": alias.alias}),
         );
     }
     let profile = network::client::refresh(&alias)?;
+    require_full_client(&profile)?;
+    // One network owns `.tako` names at a time, so connecting switches. Hold a
+    // machine-wide lock so concurrent connects cannot both find nothing to replace.
+    let _switch = switch_lock()?;
+    // Check the new network first so a rejected switch keeps the current connection.
+    let others: Vec<_> = connected_networks()?
+        .into_iter()
+        .filter(|(other, _)| other.id != alias.id)
+        .collect();
+    let replacing: Vec<&str> = others.iter().map(|(other, _)| other.id.as_str()).collect();
     let _lifecycle = network::wireguard::lifecycle_lock(&alias)?;
-    network::local_access::preflight(&alias, &profile)?;
-    network::wireguard::connect(&alias, &profile)?;
+    network::local_access::preflight(&alias, &profile, &replacing)?;
+    // Teardown and setup can both fail after the preflight. Bring back what the
+    // switch disconnected, including a partly torn-down network, rather than
+    // leaving no network connected.
+    for (index, (other, other_profile)) in others.iter().enumerate() {
+        if let Err(error) = teardown(other, other_profile) {
+            restore_all(&others[..=index]);
+            return Err(error);
+        }
+        output::muted(&format!("Disconnected from {}", other.alias));
+    }
+    if let Err(error) = network::wireguard::connect(&alias, &profile) {
+        restore_all(&others);
+        return Err(error);
+    }
     network::local_access::install(&alias, &profile).map_err(|error| {
         format!("The network is connected, but SSH aliases could not be installed: {error}")
     })?;
-    finish(
-        &format!("Connected to {}", alias.name),
-        serde_json::json!({"network": alias.name, "connected": true}),
-    )
+    let unreachable = {
+        let _t = output::timed("Check WireGuard handshakes");
+        output::with_spinner_silent("Checking servers", || {
+            network::wireguard::unreachable_servers(&profile, HANDSHAKE_WAIT)
+        })
+    };
+    output::success(&format!("Connected to {}", alias.alias));
+    let (unreachable, check_error) = match unreachable {
+        Ok(servers) => (servers, None),
+        Err(error) => {
+            let message = format!("Could not check server reachability: {error}");
+            output::warning(&message);
+            tracing::warn!("{message}");
+            (Vec::new(), Some(error.to_string()))
+        }
+    };
+    for server in &unreachable {
+        if let MemberKind::Server(info) = &server.kind {
+            // `warning` is pretty-only; tracing keeps it in --ci and --verbose transcripts.
+            let message = format!(
+                "No WireGuard handshake with {}. Check that UDP {} reaches {}.",
+                server.request.name,
+                info.wireguard_endpoint.port(),
+                info.wireguard_endpoint.ip()
+            );
+            output::warning(&message);
+            tracing::warn!("{message}");
+        }
+    }
+    if output::is_json() {
+        let unreachable: Vec<_> = unreachable
+            .iter()
+            .map(|server| server.request.name.to_string())
+            .collect();
+        // Without a completed check, report reachability as unknown rather
+        // than an empty list that would read as "every server answered".
+        output::json_result(serde_json::json!({
+            "network": alias.alias,
+            "connected": true,
+            "reachability_checked": check_error.is_none(),
+            "reachability_error": check_error,
+            "unreachable_servers": if check_error.is_none() {
+                serde_json::json!(unreachable)
+            } else {
+                serde_json::Value::Null
+            },
+        }))?;
+    }
+    Ok(())
 }
 
-pub fn disconnect(value: Option<&str>, config_path: Option<&Path>) -> Result<()> {
-    let alias = network::resolve_network(value, config_path)?;
-    // Local teardown must remain possible after membership expires or is revoked.
+/// Long enough for a first handshake across continents, short enough to wait on.
+const HANDSHAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub fn disconnect(value: Option<&str>) -> Result<()> {
+    // Read connected networks under the same lock that connect switches with.
+    let _switch = if output::is_dry_run() {
+        None
+    } else {
+        Some(switch_lock()?)
+    };
+    let value = value.or(network::network_flag());
+    let targets = match value {
+        Some(_) => {
+            let alias = network::resolve_network(value)?;
+            let profile = local_profile(&alias)?;
+            vec![(alias, profile)]
+        }
+        None => connected_networks()?,
+    };
+    let names: Vec<_> = targets
+        .iter()
+        .map(|(alias, _)| alias.alias.clone())
+        .collect();
+    if output::is_dry_run() {
+        return finish(
+            "Would disconnect from the network",
+            serde_json::json!({"dry_run": true, "networks": names}),
+        );
+    }
+    if targets.is_empty() {
+        return finish(
+            "Not connected to a network",
+            serde_json::json!({"networks": names, "connected": false}),
+        );
+    }
+    for (alias, profile) in &targets {
+        teardown(alias, profile)?;
+        output::success(&format!("Disconnected from {}", alias.alias));
+    }
+    if output::is_json() {
+        output::json_result(serde_json::json!({"networks": names, "connected": false}))?;
+    }
+    Ok(())
+}
+
+fn teardown(alias: &crate::config::LocalNetwork, profile: &Profile) -> Result<()> {
+    let _lifecycle = network::wireguard::lifecycle_lock(alias)?;
+    network::wireguard::disconnect(alias, profile)?;
+    network::local_access::remove(alias)
+}
+
+fn restore_all(networks: &[(crate::config::LocalNetwork, Profile)]) {
+    for (alias, profile) in networks {
+        match restore(alias, profile) {
+            Ok(()) => output::muted(&format!("Reconnected to {}", alias.alias)),
+            Err(error) => {
+                output::warning(&format!("Could not reconnect to {}: {error}", alias.alias))
+            }
+        }
+    }
+}
+
+fn restore(alias: &crate::config::LocalNetwork, profile: &Profile) -> Result<()> {
+    let _lifecycle = network::wireguard::lifecycle_lock(alias)?;
+    network::wireguard::connect(alias, profile)?;
+    network::local_access::install(alias, profile)
+}
+
+/// Serializes network switches on this machine; one network owns `.tako`.
+fn switch_lock() -> Result<std::fs::File> {
+    let directory = crate::paths::network_state_dir()?.join("networks");
+    network::private_directory(&directory)?;
+    let lock = network::private_file(&directory.join("connect.lock"), true)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// Networks with an owned local connection configuration.
+fn connected_networks() -> Result<Vec<(crate::config::LocalNetwork, Profile)>> {
+    let mut connected = Vec::new();
+    for alias in LocalNetworks::load()?.networks.into_values() {
+        let profile = match local_profile(&alias) {
+            Ok(profile) => profile,
+            // A live connection must not be mistaken for none: switching would
+            // leave two networks claiming `.tako`.
+            Err(error) if network::wireguard::has_saved_connection(&alias)? => {
+                return Err(format!(
+                    "Network {} is connected, but its profile cannot be verified: {error}",
+                    alias.alias
+                )
+                .into());
+            }
+            Err(_) => continue,
+        };
+        if network::wireguard::is_connected(&alias, &profile)? {
+            connected.push((alias, profile));
+        }
+    }
+    Ok(connected)
+}
+
+/// Local teardown must remain possible after membership expires or is revoked.
+fn local_profile(alias: &crate::config::LocalNetwork) -> Result<Profile> {
     let profile: Profile = network::read_json(&alias.profile_path()?)?;
     if profile.snapshot().network.id.to_string() != alias.id
         || profile
@@ -426,28 +548,11 @@ pub fn disconnect(value: Option<&str>, config_path: Option<&Path>) -> Result<()>
     }
     profile.snapshot().validate()?;
     profile.request().verify()?;
-    if output::is_dry_run() {
-        return finish(
-            "Would disconnect from the network",
-            serde_json::json!({"dry_run": true, "network": alias.name}),
-        );
-    }
-    let _lifecycle = network::wireguard::lifecycle_lock(&alias)?;
-    network::wireguard::disconnect(&alias, &profile)?;
-    network::local_access::remove(&alias)?;
-    finish(
-        &format!("Disconnected from {}", alias.name),
-        serde_json::json!({"network": alias.name, "connected": false}),
-    )
+    Ok(profile)
 }
 
-pub fn ssh(
-    server: &str,
-    value: Option<&str>,
-    config_path: Option<&Path>,
-    remote_command: &[String],
-) -> Result<()> {
-    let alias = network::resolve_network(value, config_path)?;
+pub fn ssh(server: &str, value: Option<&str>, remote_command: &[String]) -> Result<()> {
+    let alias = network::resolve_network(value)?;
     let profile = if output::is_dry_run() {
         network::load_profile(&alias)?
     } else {
@@ -472,13 +577,12 @@ pub fn ssh(
         .device_id_for(&profile.snapshot().network.id)?;
     let permissions = profile.snapshot().permissions(&own, network::now()?)?;
     let user = permissions
-        .ssh_user
-        .as_ref()
-        .ok_or("This device has no SSH permission")?;
+        .ssh_user()
+        .ok_or("Deploy clients have no SSH access")?;
     if output::is_dry_run() {
         return finish(
             "Would connect using the approved SSH identity",
-            serde_json::json!({"dry_run": true, "network": alias.name, "server": id.to_string(), "user": user.as_str()}),
+            serde_json::json!({"dry_run": true, "network": alias.alias, "server": id.to_string(), "user": user.as_str()}),
         );
     }
     let keys = LocalDeviceKeys::load(&network::keys_path(&profile.request().request_id)?)?;
@@ -492,11 +596,8 @@ pub fn ssh(
         .network
         .id
         .address(&member.request.wg_public_key);
-    let proxy = network::ssh_tunnel::proxy_command(
-        &std::env::current_exe()?,
-        &alias.name,
-        &id.to_string(),
-    )?;
+    let proxy =
+        network::ssh_tunnel::proxy_command(&std::env::current_exe()?, &alias.id, &id.to_string())?;
     let mut command = std::process::Command::new("ssh");
     command
         .args([
@@ -540,101 +641,17 @@ pub fn ssh(
         &id.to_string(),
         &command,
         &format!("{}@{address}", user.as_str()),
-        &format!("{user}:{}:{}:{address}", info.ssh_port, info.ssh_host_key),
+        &network::ssh_session::settings(
+            user.as_str(),
+            info.ssh_port,
+            &info.ssh_host_key.to_string(),
+            &address.to_string(),
+        ),
         remote_command,
     )?;
     if !status.success() {
         return Err(format!("SSH exited with {status}").into());
     }
-    Ok(())
-}
-
-fn approve(
-    file: &Path,
-    value: Option<&str>,
-    config_path: Option<&Path>,
-    destination: &Path,
-    permissions: Permissions,
-    expires_in: Option<u64>,
-) -> Result<()> {
-    use tako_network::api::{ApproveRequest, RpcRequest, RpcResponse};
-    let request: tako_network::EnrollmentRequest = network::read_json(file)?;
-    request.verify()?;
-    permissions.validate()?;
-    if request.kind != DeviceKind::Laptop {
-        return Err("Use `tako network server add --network` to enroll a server".into());
-    }
-    let alias = network::resolve_network(value, config_path)?;
-    request.device_id_for(&alias.id.parse()?)?;
-    if output::is_dry_run() {
-        return finish(
-            "Would approve the enrollment request",
-            serde_json::json!({"dry_run": true, "network": alias.name, "device": request.name, "permissions": permissions, "expires_in": expires_in}),
-        );
-    }
-    if destination.try_exists()? {
-        return Err("Approval output already exists; choose a new file".into());
-    }
-    let profile = network::client::refresh(&alias)?;
-    let now = network::now()?;
-    let expires_at = request.expires_at.unwrap_or(now + 86400).min(now + 86400);
-    if expires_at <= now {
-        return Err("Enrollment request has expired".into());
-    }
-    let grant = ApproveRequest {
-        pending_id: tako_network::RequestId::random()?,
-        request,
-        kind: MemberKind::Laptop,
-        permissions,
-        expires_at,
-        member_expires_at: expires_in.map(|seconds| now + seconds),
-    };
-    let issuer = network::client::available_server(&profile)?;
-    let response = network::client::call(
-        &profile,
-        &issuer,
-        RpcRequest::Approve(Box::new(grant.clone())),
-    )?;
-    let RpcResponse::Pending(approved) = response else {
-        return Err("Unexpected approval response".into());
-    };
-    validate_pending_approval(&profile, &issuer, &grant, &approved)?;
-    let device = approved.request.name.to_string();
-    network::write_json(destination, &Profile::Pending { profile: approved }, false)?;
-    finish(
-        "Wrote approved network profile",
-        serde_json::json!({"network": alias.name, "device": device, "output": destination}),
-    )?;
-    output::hint(
-        "Transfer the profile through a trusted channel. On the new machine, run `tako network import <file>`, then use `tako ssh <server>` for private SSH access.",
-    );
-    Ok(())
-}
-
-fn revoke(device: &str, value: Option<&str>, config_path: Option<&Path>) -> Result<()> {
-    let alias = network::resolve_network(value, config_path)?;
-    if output::is_dry_run() {
-        let revocation = network::revocation::project(&alias, device)?;
-        return finish(
-            "Would revoke the device and its delegated approvals",
-            serde_json::json!({"dry_run": true, "network": alias.name, "device": revocation.target}),
-        );
-    }
-    let revocation = network::revocation::run(&alias, device)?;
-    if alias.device != revocation.target.to_string() {
-        if let Err(error) = network::secrets::pull(&alias, None) {
-            output::hint(&format!(
-                "Membership changed; refresh the secret cache later with `tako network sync`: {error}"
-            ));
-        }
-    }
-    finish(
-        "Recorded device revocation",
-        serde_json::json!({"network": alias.name, "revocation": revocation, "enforcement": "pending"}),
-    )?;
-    output::hint(
-        "Servers enforce the revocation as it reaches them. Unreachable servers remain pending.",
-    );
     Ok(())
 }
 
@@ -674,8 +691,8 @@ pub(crate) fn validate_pending_approval(
     Ok(())
 }
 
-fn status(value: Option<&str>, config_path: Option<&Path>) -> Result<()> {
-    let alias = network::resolve_network(value, config_path)?;
+fn status(value: Option<&str>) -> Result<()> {
+    let alias = network::resolve_network(value)?;
     let profile = if output::is_dry_run() {
         network::load_profile(&alias)?
     } else {
@@ -687,7 +704,7 @@ fn status(value: Option<&str>, config_path: Option<&Path>) -> Result<()> {
             serde_json::json!({"network": alias, "members": members, "revocations": profile.snapshot().revocations}),
         );
     }
-    output::success(&format!("Network {}", alias.name));
+    output::success(&format!("Network {}", network::network_label(&alias)));
     for (id, member) in members {
         let role = if matches!(member.kind, MemberKind::Server(_)) {
             "server"

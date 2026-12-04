@@ -61,15 +61,23 @@ async fn run_async(
     match cmd {
         ReleaseCommands::List { env } => {
             let env = resolve_env_name(env.as_deref(), &tako_config)?;
-            let servers =
-                super::helpers::load_management_servers(Some(&tako_config), Some(&env)).await?;
+            let servers = super::env_network::servers(
+                &context.config_path,
+                &env,
+                super::env_network::Purpose::Use,
+            )
+            .await?;
             let server_names = resolve_server_names_for_env(&tako_config, &servers, &env)?;
             list_releases(&app_name, &env, &server_names, &servers).await
         }
         ReleaseCommands::Rollback { release, env, yes } => {
             let env = resolve_env_name(env.as_deref(), &tako_config)?;
-            let servers =
-                super::helpers::load_management_servers(Some(&tako_config), Some(&env)).await?;
+            let servers = super::env_network::servers(
+                &context.config_path,
+                &env,
+                super::env_network::Purpose::Use,
+            )
+            .await?;
             let server_names = resolve_server_names_for_env(&tako_config, &servers, &env)?;
             rollback_release(&app_name, &release, &env, yes, &server_names, &servers).await
         }
@@ -197,7 +205,7 @@ async fn list_releases(
     if output::is_json() {
         return output::json_result(serde_json::json!({
             "ok": true,
-            "command": "releases",
+            "command": "release",
             "app": app_name,
             "environment": env,
             "releases": releases,

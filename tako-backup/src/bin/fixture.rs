@@ -28,7 +28,7 @@ fn main() -> Result<()> {
         }
         "capture" => {
             let spool = Path::new(args.get(3).context("missing spool")?);
-            let mut capture = Capture::open(database, spool)?;
+            let mut capture = Capture::open(database, spool, 0)?;
             reply("ready")?;
             for line in stdin.lock().lines() {
                 match line?.as_str() {

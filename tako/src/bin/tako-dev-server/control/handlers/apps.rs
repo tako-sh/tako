@@ -19,6 +19,11 @@ use crate::{advertised_https_port, app_short_host, default_hosts};
 use super::super::state::State;
 
 pub(super) struct RegisterAppArgs {
+    pub(super) app_namespace: String,
+    pub(super) config_file: String,
+    pub(super) environment: String,
+    pub(super) compose_default_host: Option<String>,
+    pub(super) compose_base_host: Option<String>,
     pub(super) compose: Option<tako_core::compose::ComposeConfig>,
     pub(super) config_path: String,
     pub(super) project_dir: String,
@@ -30,10 +35,48 @@ pub(super) struct RegisterAppArgs {
     pub(super) secrets: HashMap<String, String>,
     pub(super) images: Box<tako_images::ImagesConfig>,
     pub(super) storages: HashMap<String, tako_core::StorageBinding>,
+    pub(super) databases: HashMap<String, String>,
+    pub(super) kv: HashMap<String, String>,
     pub(super) client_pid: Option<u32>,
     pub(super) readiness_failure_hint: Option<String>,
     pub(super) worker_command: Option<Vec<String>>,
     pub(super) workflow_retention_ms: Option<i64>,
+}
+
+/// What workflow workers of a dev app receive in their bootstrap envelope.
+struct WorkerBindings {
+    env: HashMap<String, String>,
+    storages: HashMap<String, tako_core::StorageBinding>,
+    secrets: HashMap<String, String>,
+    databases: HashMap<String, tako_core::DatabaseConnection>,
+    kv: HashMap<String, tako_core::KvConnection>,
+}
+
+// Call after locking the registration key. A rename claims both names until the old
+// workflow runtime has stopped; ordering also handles simultaneous renames.
+async fn lock_runtime_names(
+    state: &Arc<Mutex<State>>,
+    config_path: &str,
+    new_name: Option<&str>,
+) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+    let old_name = state
+        .lock()
+        .unwrap()
+        .apps
+        .get(config_path)
+        .map(|app| app.name.clone());
+    let mut names: Vec<_> = old_name.as_deref().into_iter().chain(new_name).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut guards = Vec::new();
+    for name in names {
+        guards.push(
+            crate::compose::runtime_name_lock(state, name)
+                .lock_owned()
+                .await,
+        );
+    }
+    guards
 }
 
 pub(super) async fn register_app(
@@ -41,7 +84,12 @@ pub(super) async fn register_app(
     args: RegisterAppArgs,
 ) -> Result<Response, Box<dyn std::error::Error + Send + Sync>> {
     let RegisterAppArgs {
+        app_namespace,
+        config_file,
+        environment,
         compose,
+        compose_default_host,
+        compose_base_host,
         config_path,
         project_dir,
         app_name,
@@ -52,6 +100,8 @@ pub(super) async fn register_app(
         secrets,
         images,
         storages,
+        databases,
+        kv,
         client_pid,
         readiness_failure_hint,
         worker_command,
@@ -61,31 +111,60 @@ pub(super) async fn register_app(
     cancel_app_startup(&state, &config_path);
     let lock = crate::compose::app_lock(&state, &config_path);
     let _guard = lock.lock().await;
+    let app_name = sanitize_app_name(&app_name);
+    // Clients disambiguate names from a snapshot. Serialize claims across config keys
+    // so simultaneous starts cannot share a workflow/internal-call identity.
+    let _name_guards = lock_runtime_names(&state, &config_path, Some(&app_name)).await;
+    if state
+        .lock()
+        .unwrap()
+        .apps
+        .iter()
+        .any(|(key, app)| key != &config_path && app.name == app_name)
+    {
+        return Ok(Response::Error {
+            message: format!(
+                "Dev app name '{app_name}' is already registered. Retry `tako dev` to select an available name."
+            ),
+        });
+    }
     let compose = compose
         .map(|config| {
             let directory = Path::new(&project_dir)
                 .canonicalize()
                 .map_err(|e| e.to_string())?;
-            let canonical_config = Path::new(&config_path)
+            let canonical_config = Path::new(&config_file)
                 .canonicalize()
                 .map_err(|e| e.to_string())?;
-            let mut environment = env.clone();
-            environment.extend(secrets.clone());
-            tako_compose::ComposeRuntime::development(
-                directory,
-                config,
-                environment,
-                &format!(
+            // The CLI's resolved process environment includes secrets, with runtime-owned
+            // names protected. Merge other SDK-only secrets without replacing those values.
+            let mut compose_env = secrets.clone();
+            compose_env.extend(env.clone());
+            compose_env.insert("ENV".into(), environment.clone());
+            let identity = if environment == "development" {
+                format!(
                     "{}:{}",
                     canonical_config.display(),
                     variant.as_deref().unwrap_or_default()
-                ),
-            )
+                )
+            } else {
+                format!(
+                    "{}:{environment}:{}",
+                    canonical_config.display(),
+                    variant.as_deref().unwrap_or_default()
+                )
+            };
+            tako_compose::ComposeRuntime::development(directory, config, compose_env, &identity)
+                .map(|runtime| {
+                    runtime.with_development_hosts(
+                        compose_default_host.unwrap_or_else(|| app_short_host(&app_name)),
+                        compose_base_host,
+                    )
+                })
         })
         .transpose()?;
     crate::compose::stop(&state, &config_path).await?;
 
-    let app_name = sanitize_app_name(&app_name);
     let route_id = format!("reg:{}", config_path);
 
     let existing_bootstrap = {
@@ -100,8 +179,51 @@ pub(super) async fn register_app(
             .map_err(|e| format!("failed to generate dev bootstrap token: {e}"))?,
     };
 
+    let compose = compose
+        .map(|runtime| {
+            crate::compose::with_sdk(
+                &state,
+                runtime,
+                crate::compose::DevelopmentSdk {
+                    app_name: &app_name,
+                    token: &bootstrap_token,
+                    env: &env,
+                    secrets: &secrets,
+                    storages: &storages,
+                },
+            )
+        })
+        .transpose()?;
+    // The channel replay binding first: it never changes for a registration,
+    // so a later failure leaves it as the running app holds it.
+    provision_channels(&state, &config_path, &project_dir, &app_name).await?;
+    crate::dev_workflows::provision(&config_path, &project_dir, &app_name)
+        .await
+        .map_err(|e| format!("failed to serve the local workflow database: {e}"))?;
+    // KV stores next: if a database then fails to open, the KV bindings
+    // go back to what the running app holds, and neither changes.
+    let kv_before = crate::kv::snapshot(&config_path).await;
+    let kv = crate::kv::connect(&config_path, &kv)
+        .await
+        .map_err(|e| format!("failed to serve local KV stores: {e}"))?;
+    let databases = match crate::databases::connect(&config_path, &databases).await {
+        Ok(databases) => databases,
+        Err(error) => {
+            if let Err(restore) = crate::kv::restore(&config_path, kv_before).await {
+                tracing::warn!(config_path = %config_path, "Could not restore local KV bindings: {restore}");
+            }
+            return Err(format!("failed to serve local databases: {error}").into());
+        }
+    };
+    let app_kv = kv.clone();
     let app_storages = storages.clone();
     let app_secrets = secrets.clone();
+    let app_databases = databases.clone();
+    let app_env = env.clone();
+    let data_dir = env
+        .get("TAKO_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(&project_dir).join(".tako/data/app"));
 
     {
         let s = state.lock().unwrap();
@@ -112,7 +234,15 @@ pub(super) async fn register_app(
         }
     }
 
-    let (url, workflows, internal_socket, worker_log_buffer, worker_app_root, old_app_name) = {
+    let (
+        url,
+        workflows,
+        internal_socket,
+        worker_log_buffer,
+        worker_app_root,
+        old_app_name,
+        compose_workflows,
+    ) = {
         let mut s = state.lock().unwrap();
         s.cancel_idle_exit();
         let old_app_name = s.apps.get(&config_path).map(|app| app.name.clone());
@@ -129,7 +259,13 @@ pub(super) async fn register_app(
         };
 
         if let Some(db) = &s.db {
-            let _ = db.register(&config_path, &project_dir, &app_name, variant.as_deref());
+            let _ = db.register(
+                &config_path,
+                &config_file,
+                &project_dir,
+                &app_name,
+                variant.as_deref(),
+            );
         }
 
         let log_buffer = s
@@ -149,12 +285,28 @@ pub(super) async fn register_app(
             .map(|a| a.upstream_port)
             .unwrap_or(0);
 
-        // The new registration has no process or tunnel yet. Its recovery
-        // snapshot must not replay the previous registration's ready/error state.
-        s.events.forget_app(&config_path);
+        let tunnel = old_app_name.as_deref().and_then(|old_name| {
+            crate::tunnel::carry_over_tunnel(
+                &mut s,
+                &config_path,
+                (old_name, &old_hosts),
+                (&app_name, &hosts),
+            )
+        });
+        // The new registration has no process yet. Its recovery snapshot must
+        // not replay the previous registration's ready/error state.
+        if tunnel.is_some() {
+            s.events.forget_app_status(&config_path);
+        } else {
+            s.events.forget_app(&config_path);
+        }
+        let compose_workflows = compose.clone();
         s.apps.insert(
             config_path.clone(),
             RuntimeApp {
+                app_namespace,
+                config_file: config_file.clone(),
+                environment,
                 compose,
                 project_dir: project_dir.clone(),
                 name: app_name.clone(),
@@ -169,11 +321,13 @@ pub(super) async fn register_app(
                 log_buffer,
                 pid: None,
                 client_pid,
-                tunnel: None,
+                tunnel,
                 readiness_failure_hint,
                 bootstrap_token: bootstrap_token.clone(),
                 secrets,
                 storages,
+                databases,
+                kv,
             },
         );
 
@@ -193,17 +347,19 @@ pub(super) async fn register_app(
                 bindings: app_storages.clone(),
                 root: {
                     use sha2::{Digest, Sha256};
-                    let config = Path::new(&config_path)
+                    let config = Path::new(&config_file)
                         .strip_prefix(Path::new(&project_dir))
-                        .unwrap_or_else(|_| Path::new(&config_path));
+                        .unwrap_or_else(|_| Path::new(&config_file));
                     let identity =
                         format!("{}\n{}", config.display(), variant.as_deref().unwrap_or(""));
-                    Path::new(&project_dir)
-                        .join(".tako/data/tako/storages")
+                    data_dir
+                        .parent()
+                        .unwrap_or(&data_dir)
+                        .join("tako/storages")
                         .join(hex::encode(Sha256::digest(identity.as_bytes())))
                         .join("objects")
                 },
-                legacy_root: Path::new(&project_dir).join(".tako/data/app"),
+                legacy_root: data_dir,
             },
         );
         if let Some(ref mut mdns) = s.mdns {
@@ -236,22 +392,36 @@ pub(super) async fn register_app(
             worker_log_buffer,
             worker_app_root,
             old_app_name,
+            compose_workflows,
         )
     };
 
-    ensure_workflow_runtime(
-        workflows.clone(),
-        internal_socket,
-        &app_name,
-        &project_dir,
-        worker_command.as_deref(),
+    if !crate::compose::ensure_workflows(
+        workflows.as_ref(),
+        compose_workflows.as_ref(),
         workflow_retention_ms,
-        worker_app_root.as_deref(),
-        app_storages,
-        app_secrets,
-        worker_log_buffer,
     )
-    .await;
+    .await
+    {
+        ensure_workflow_runtime(
+            workflows.clone(),
+            internal_socket,
+            &app_name,
+            &project_dir,
+            worker_command.as_deref(),
+            workflow_retention_ms,
+            worker_app_root.as_deref(),
+            WorkerBindings {
+                env: app_env,
+                storages: app_storages,
+                secrets: app_secrets,
+                databases: app_databases,
+                kv: app_kv,
+            },
+            worker_log_buffer,
+        )
+        .await;
+    }
     if let (Some(workflows), Some(old_app_name)) = (workflows, old_app_name)
         && old_app_name != app_name
     {
@@ -277,10 +447,16 @@ async fn ensure_workflow_runtime(
     worker_command: Option<&[String]>,
     workflow_retention_ms: Option<i64>,
     worker_app_root: Option<&str>,
-    storages: HashMap<String, tako_core::StorageBinding>,
-    secrets: HashMap<String, String>,
+    bindings: WorkerBindings,
     log_buffer: Option<state::LogBuffer>,
 ) {
+    let WorkerBindings {
+        env,
+        storages,
+        secrets,
+        databases,
+        kv,
+    } = bindings;
     let Some(workflows) = workflows else {
         return;
     };
@@ -310,8 +486,8 @@ async fn ensure_workflow_runtime(
         }) as tako_workflows::WorkerLogSink
     });
     let spec_app = app.clone();
-    let spec_fn = move |_db_path: PathBuf| tako_workflows::WorkerSpec {
-        env: build_worker_env(&spec_app, &cwd, &socket, app_root.as_deref()),
+    let spec = tako_workflows::WorkerSpec {
+        env: build_worker_env(&spec_app, &env, &socket, app_root.as_deref()),
         app: spec_app.clone(),
         workers: 0,
         concurrency: 500,
@@ -321,10 +497,13 @@ async fn ensure_workflow_runtime(
         cwd,
         secrets,
         storages,
+        databases,
+        kv,
         log_sink,
         isolation: None,
+        external: false,
     };
-    if let Err(e) = workflows.ensure(&app, workflow_retention_ms, spec_fn).await {
+    if let Err(e) = workflows.ensure(&app, workflow_retention_ms, spec).await {
         tracing::warn!(
             app = %app,
             error = %e,
@@ -333,10 +512,37 @@ async fn ensure_workflow_runtime(
     }
 }
 
+/// Serve the project's dev replay database to the app's channel store.
+async fn provision_channels(
+    state: &Arc<Mutex<State>>,
+    config_path: &str,
+    project_dir: &str,
+    app_name: &str,
+) -> Result<(), String> {
+    let Some(channels) = state.lock().unwrap().channels.clone() else {
+        return Ok(());
+    };
+    crate::dev_channels::provision(&channels, config_path, project_dir, app_name)
+        .await
+        .map_err(|e| format!("failed to serve the local channel replay database: {e}"))
+}
+
+async fn release_channels(state: &Arc<Mutex<State>>, config_path: &str) {
+    let channels = state.lock().unwrap().channels.clone();
+    crate::dev_channels::release(channels.as_ref(), config_path).await;
+}
+
 pub(super) async fn unregister_app(state: &Arc<Mutex<State>>, config_path: String) -> Response {
     cancel_app_startup(state, &config_path);
     let lock = crate::compose::app_lock(state, &config_path);
     let _guard = lock.lock().await;
+    let _name_guards = lock_runtime_names(state, &config_path, None).await;
+    // Retire the routes before stopping their containers.
+    state
+        .lock()
+        .unwrap()
+        .routes
+        .set_active(&format!("reg:{config_path}"), false);
     if let Err(message) = crate::compose::stop(state, &config_path).await {
         return Response::Error { message };
     }
@@ -397,7 +603,12 @@ pub(super) async fn unregister_app(state: &Arc<Mutex<State>>, config_path: Strin
         && !app_name.is_empty()
     {
         workflows.stop(&app_name, Duration::from_secs(1)).await;
+        workflows.stop_pinned_socket(&app_name).await;
     }
+    crate::databases::release(&config_path).await;
+    crate::kv::release(&config_path).await;
+    release_channels(state, &config_path).await;
+    crate::dev_workflows::release(&config_path, &app_name).await;
 
     Response::AppUnregistered { config_path }
 }
@@ -406,6 +617,57 @@ pub(super) async fn restart_app(state: &Arc<Mutex<State>>, config_path: String) 
     cancel_app_startup(state, &config_path);
     let lock = crate::compose::app_lock(state, &config_path);
     let _guard = lock.lock().await;
+    let refreshed = {
+        let s = state.lock().unwrap();
+        s.apps
+            .get(&config_path)
+            .and_then(|app| app.compose.as_ref())
+            .map(|runtime| runtime.reload_development())
+            .transpose()
+    };
+    let refreshed = match refreshed {
+        Ok(runtime) => runtime,
+        Err(message) => return Response::Error { message },
+    };
+    // A restart can add or remove sdk: true services.
+    let refreshed = match refreshed {
+        Some(runtime) => {
+            let app = state.lock().unwrap().apps.get(&config_path).map(|app| {
+                (
+                    app.name.clone(),
+                    app.bootstrap_token.clone(),
+                    app.env.clone(),
+                    app.secrets.clone(),
+                    app.storages.clone(),
+                )
+            });
+            match app {
+                Some((app_name, token, env, secrets, storages)) => match crate::compose::with_sdk(
+                    state,
+                    runtime,
+                    crate::compose::DevelopmentSdk {
+                        app_name: &app_name,
+                        token: &token,
+                        env: &env,
+                        secrets: &secrets,
+                        storages: &storages,
+                    },
+                ) {
+                    Ok(runtime) => Some(runtime),
+                    Err(message) => return Response::Error { message },
+                },
+                None => Some(runtime),
+            }
+        }
+        None => None,
+    };
+    // A new PID is published before readiness. Retire the previous routes
+    // before stopping containers so that PID cannot expose stale ports.
+    state
+        .lock()
+        .unwrap()
+        .routes
+        .set_active(&format!("reg:{config_path}"), false);
     if let Err(message) = crate::compose::stop(state, &config_path).await {
         return Response::Error { message };
     }
@@ -420,8 +682,13 @@ pub(super) async fn restart_app(state: &Arc<Mutex<State>>, config_path: String) 
                 app.worker_command.clone(),
                 app.workflow_retention_ms,
                 app.env.get("TAKO_APP_ROOT").cloned(),
-                app.storages.clone(),
-                app.secrets.clone(),
+                WorkerBindings {
+                    env: app.env.clone(),
+                    storages: app.storages.clone(),
+                    secrets: app.secrets.clone(),
+                    databases: app.databases.clone(),
+                    kv: app.kv.clone(),
+                },
                 app.log_buffer.clone(),
             )
         })
@@ -435,6 +702,9 @@ pub(super) async fn restart_app(state: &Arc<Mutex<State>>, config_path: String) 
                 state::remove_pid_file(&app.project_dir, &config_path);
             }
             app.is_idle = true;
+            if refreshed.is_some() {
+                app.compose = refreshed;
+            }
         }
     }
 
@@ -446,24 +716,45 @@ pub(super) async fn restart_app(state: &Arc<Mutex<State>>, config_path: String) 
         worker_command,
         workflow_retention_ms,
         app_root,
-        storages,
-        secrets,
+        bindings,
         log_buffer,
     )) = restart
     {
-        ensure_workflow_runtime(
-            workflows,
-            internal_socket,
-            &app_name,
-            &project_dir,
-            worker_command.as_deref(),
+        let compose = state
+            .lock()
+            .unwrap()
+            .apps
+            .get(&config_path)
+            .and_then(|app| app.compose.clone());
+        // The reload removed the last sdk: true service; nothing mounts the
+        // group's pinned socket any more.
+        if let Some(workflows) = workflows.as_ref()
+            && compose
+                .as_ref()
+                .is_some_and(|runtime| runtime.sdk().is_none())
+        {
+            workflows.stop_pinned_socket(&app_name).await;
+        }
+        if !crate::compose::ensure_workflows(
+            workflows.as_ref(),
+            compose.as_ref(),
             workflow_retention_ms,
-            app_root.as_deref(),
-            storages,
-            secrets,
-            Some(log_buffer),
         )
-        .await;
+        .await
+        {
+            ensure_workflow_runtime(
+                workflows,
+                internal_socket,
+                &app_name,
+                &project_dir,
+                worker_command.as_deref(),
+                workflow_retention_ms,
+                app_root.as_deref(),
+                bindings,
+                Some(log_buffer),
+            )
+            .await;
+        }
     }
 
     let log_buffer = {
@@ -574,11 +865,11 @@ fn generate_dev_secret() -> Result<String, getrandom::Error> {
 
 pub(super) fn build_worker_env(
     app: &str,
-    project_dir: &Path,
+    app_env: &HashMap<String, String>,
     internal_socket: &Path,
     app_root: Option<&str>,
 ) -> HashMap<String, String> {
-    let mut env = HashMap::new();
+    let mut env = app_env.clone();
     env.insert(
         tako_core::instance_env::TAKO_APP_NAME_ENV.into(),
         app.to_string(),
@@ -587,16 +878,7 @@ pub(super) fn build_worker_env(
         tako_core::instance_env::TAKO_INTERNAL_SOCKET_ENV.into(),
         internal_socket.to_string_lossy().to_string(),
     );
-    env.insert(
-        "TAKO_DATA_DIR".into(),
-        project_dir
-            .join(".tako")
-            .join("data")
-            .join("app")
-            .to_string_lossy()
-            .to_string(),
-    );
-    if let Ok(shared) = tako::paths::shared_data_dir() {
+    if let Ok(shared) = tako_cli::paths::shared_data_dir() {
         env.insert("TAKO_SHARED_DATA_DIR".into(), shared.display().to_string());
     }
     if let Some(app_root) = app_root {

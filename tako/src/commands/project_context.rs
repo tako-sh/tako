@@ -19,17 +19,17 @@ impl ProjectContext {
         let config = crate::config::TakoToml::load_from_file(&self.config_path)?;
         match env {
             Some(env) => {
+                // `--network` applies to this read; it records nothing.
+                crate::commands::env_network::resolve_if_known(
+                    &self.config_path,
+                    env,
+                    crate::commands::env_network::Purpose::Use,
+                )
+                .map_err(crate::config::ConfigError::Validation)?;
                 crate::config::SecretsStore::load_for_environment(&self.project_dir, &config, env)
             }
             None => crate::config::SecretsStore::load_with_config(&self.project_dir, &config),
         }
-    }
-
-    pub fn config_key(&self) -> String {
-        std::fs::canonicalize(&self.config_path)
-            .unwrap_or_else(|_| self.config_path.clone())
-            .to_string_lossy()
-            .to_string()
     }
 }
 
@@ -102,6 +102,9 @@ fn resolve_existing_from_cwd(
 ) -> Result<ProjectContext, Box<dyn std::error::Error>> {
     let context = resolve_from_cwd(cwd, config)?;
     if !context.config_path.is_file() {
+        if config.is_none() {
+            return Err("tako.toml not found".into());
+        }
         return Err(format!("Config file not found: {}", context.config_path.display()).into());
     }
     Ok(context)

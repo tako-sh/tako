@@ -109,6 +109,79 @@ Returns time since process start.
 
 Returns a secret value by name. Prefer the generated `Secrets` struct instead of calling this directly.
 
+### `tako.GetDB(name string) (tako.DB, bool)`
+
+Returns the hosted database bound as `name` in `[envs.<env>].db`, or `false` when the environment does not bind it. `tako.DBNames()` lists bound names.
+
+### `tako.GetKV(name string) (*tako.KV, bool)`
+
+Returns the KV store bound as `name` in `[envs.<env>].kv`, or `false` when the environment does not bind it. `tako.KVNames()` lists bound names, sorted.
+
+## Databases
+
+Tako-hosted SQLite databases are created with `tako db create <name>` (administrator permission) and served over the libSQL HTTP protocol next to the app. `Database` has `URL` and `AuthToken`; `DSN()` returns the URL with `authToken` as a query parameter for the `libsql` driver of `libsql-client-go`:
+
+```go
+import (
+	"database/sql"
+	"log"
+
+	_ "github.com/tursodatabase/libsql-client-go/libsql"
+	"tako.sh"
+)
+
+main, ok := tako.GetDB("main")
+if !ok {
+	log.Fatal("no database is bound as main")
+}
+db, err := sql.Open("libsql", main.DSN())
+```
+
+Formatting a `Database` with `%v` or `%#v`, or encoding it as JSON, redacts the token; do not log `DSN()`. `tako dev` and `tako run` serve bindings from `.tako/data/databases/<database>.sqlite`. Put SQL migrations in `migrations/` (`migrations/<binding>/` for several bindings); Tako applies pending ones on deploy, in `tako dev`, and in `tako run`. A migration tool of your own runs as the release command: the endpoint is loopback-only on the server. Tako tests `libsql-client-go` with `DSN()`; other Go drivers must speak Hrana over HTTP with JSON. Container releases cannot bind databases yet.
+
+## KV stores
+
+Tako-hosted KV stores hold JSON values by key, each with an optional TTL, on one server of the network, reachable from apps on every server. Use them for values any server may need next: login and WebAuthn challenges, one-time tokens, sessions, and feature flags. Create one with `tako kv create <name> --server <server>` (administrator permission) and bind it with `kv = { sessions = "<name>" }` under `[envs.<env>]`; an environment can bind several stores, and several apps can bind one. `*tako.KV` has `Get`, `Put`, and `Delete`, sent through the internal socket with the binding's token:
+
+```go
+import (
+	"context"
+	"errors"
+	"time"
+
+	"tako.sh"
+)
+
+type Challenge struct {
+	Challenge string `json:"challenge"`
+}
+
+func issue(ctx context.Context, userID, challenge string) error {
+	sessions, ok := tako.GetKV("sessions")
+	if !ok {
+		return errors.New("no KV store bound as sessions")
+	}
+	// Without tako.WithTTL the key stays until deleted.
+	return sessions.Put(ctx, "challenge:"+userID, Challenge{challenge}, tako.WithTTL(5*time.Minute))
+}
+
+// Reads the challenge on whichever server handles the response, then removes it.
+func consume(ctx context.Context, userID string) (Challenge, bool, error) {
+	var issued Challenge
+	sessions, ok := tako.GetKV("sessions")
+	if !ok {
+		return issued, false, errors.New("no KV store bound as sessions")
+	}
+	found, err := sessions.Get(ctx, "challenge:"+userID, &issued)
+	if err != nil || !found {
+		return issued, found, err
+	}
+	return issued, true, sessions.Delete(ctx, "challenge:"+userID)
+}
+```
+
+`Get(ctx, key, &value)` JSON-decodes into `value` and reports whether the key was set; a missing or expired key leaves `value` unchanged. `Put` JSON-encodes the value and replaces its TTL; `Delete` succeeds for a missing key. Each call honors `ctx` and stops after 30 seconds. Keys are 1 byte to 1 KiB; values are at most 256 KiB of JSON. Rejections are `*tako.ServerError`; match them with `errors.Is(err, tako.ErrInvalidRequest)` or `tako.ErrUnavailable` (binding changed, store's server unreachable or restarting). A store has no size limit beyond its server's disk, and nothing is evicted. There are no atomic counters, compare-and-set, or transactions: concurrent read-modify-write of one key can lose an update. Formatting a `*KV` or encoding it as JSON shows only its binding name. An environment's `db` and `kv` share one set of binding names, and store names share the network's namespace with databases. Every write is on disk before it is acknowledged, and stores are backed up like databases (`[envs.<env>].backup.storage` or `[kv.<name>].backup`; `tako kv backup|backups|restore|export|import`). `tako dev` and `tako run` serve bindings from `.tako/data/kv/<store>.redb` through their internal sockets. Container releases cannot bind KV stores yet.
+
 ## Secrets
 
 Secrets are accessed via a generated struct — type-safe with autocompletion:
@@ -183,7 +256,7 @@ func registerChatPresence() {
 
 A React frontend uses `usePresence` from `tako.sh/react` with the same public name, params, and authorization token. The Go SDK registers backend policies; it does not create a browser or native WebSocket client. `tako.PresenceSnapshot` and `tako.PresenceMember` expose the wire shapes for consumers that manage their own connections. Member metadata is `json.RawMessage` and must be validated before use.
 
-Every browser tab has its own server-assigned connection ID. The verified `Subject` identifies the user across tabs; deduplicate subjects when counting people. Presence metadata and membership are ephemeral, have no durable replay, and are scoped to the deployed app/environment. Shared Postgres carries membership across production servers. Local development uses in-memory state and runs the same auth callbacks as production, so private-room rejection and trusted identities can be verified with `tako dev`.
+Every browser tab has its own server-assigned connection ID. The verified `Subject` identifies the user across tabs; deduplicate subjects when counting people. Presence metadata and membership are ephemeral, have no durable replay, and are scoped to the deployed app/environment. Native brokers keep server-bound presence leases in memory and exchange them with the network's trusted servers; they never enter the replay database. Local development uses in-memory state and runs the same auth callbacks as production, so private-room rejection and trusted identities can be verified with `tako dev`.
 
 ## Stores
 
@@ -238,8 +311,14 @@ Invalidation carries no snapshot data and affects only exact params (nil means
 writers must explicitly invalidate; no SQL dependency tracking is performed.
 Invalidation failure does not undo or retry the committed database write. Use
 an application outbox for durable commit-and-notify. Params are limited to 16 KiB
-and read responses to 1 MiB. Multi-server Go apps must explicitly configure shared
-`postgres_url`; JS directory detection does not find inline Go registrations.
+and read responses to 1 MiB. Invalidations use the environment's channel replay
+database (a Tako-hosted SQLite database), so they reach every server of the
+network. Because `go.mod` depends on `tako.sh`, a deploy without
+`[envs.<env>.channels].db` uses a generated `channels-<slug>-<hash>` database,
+created automatically on a network with exactly one trusted server; on a larger
+network, create one with `tako db create <name>` and set
+`[envs.<env>.channels].db` first (see
+https://tako.sh/docs/channels/#deploy-replay-storage).
 See https://tako.sh/docs/stores/ and verify isolation, reconnects, and cache expiry.
 
 ## Internal Protocol
@@ -293,7 +372,7 @@ tako.ListenAndServe(mux)
 
 ## Ephemeral Channels
 
-Register `tako.ChannelDefinition{ChannelLifecycleConfig: tako.ChannelLifecycleConfig{Ephemeral: true}}` with `tako.Channels.Register`. Leave `ReplayWindowMs` zero; registration panics if a nonzero replay window is supplied. Authorization grants cannot change the definition's delivery mode. This supports local dev, single-server production, and native server networks without shared Postgres. Ephemeral events never enter replay storage, have `id: ""`, reach only connected subscribers, and use a bounded 64-message buffer that skips evicted events for slow subscribers. Shared Postgres rejects ephemeral publishing/subscribing. Native peers forward live events without per-event database access; disconnected peers miss events, and ordering is per originating broker rather than global. Test two live subscribers, then disconnect one and verify it receives only new events after reconnect. Go supports registration and WebSocket browser publishing; the JavaScript SDK provides the server-side publish and close helpers, and Go has neither. Channel params select separate streams; `Verify` must still check that the caller may use them. `ParamsSchema` properties cannot be named `from` or `last_message_id` (reserved on channel routes); `Register` panics if one is declared, and also when `ParamsSchema` is not one object schema with its params under top-level `properties` (a top-level `$ref`, or an `allOf`, `anyOf`, `oneOf`, `not`, or `if` that declares a property the top-level `properties` lacks; one that only adds constraints, such as `required` or a `const` on a declared property, is allowed). tako-server rejects channel and presence params that `ParamsSchema` does not list under `properties` unless it sets `"additionalProperties": true`; a nil `ParamsSchema` takes no params.
+Register `tako.ChannelDefinition{ChannelLifecycleConfig: tako.ChannelLifecycleConfig{Ephemeral: true}}` with `tako.Channels.Register`. Leave `ReplayWindowMs` zero; registration panics if a nonzero replay window is supplied. Authorization grants cannot change the definition's delivery mode. This supports local dev, single-server production, and native server networks, in broker memory. Ephemeral events never enter replay storage, have `id: ""`, reach only connected subscribers, and use a bounded 64-message buffer that skips evicted events for slow subscribers. Native peers forward live events without per-event database access; disconnected peers miss events, and ordering is per originating broker rather than global. Test two live subscribers, then disconnect one and verify it receives only new events after reconnect. Go supports registration and WebSocket browser publishing; the JavaScript SDK provides the server-side publish and close helpers, and Go has neither. Channel params select separate streams; `Verify` must still check that the caller may use them. `ParamsSchema` properties cannot be named `from` or `last_message_id` (reserved on channel routes); `Register` panics if one is declared, and also when `ParamsSchema` is not one object schema with its params under top-level `properties` (a top-level `$ref`, or an `allOf`, `anyOf`, `oneOf`, `not`, or `if` that declares a property the top-level `properties` lacks; one that only adds constraints, such as `required` or a `const` on a declared property, is allowed). tako-server rejects channel and presence params that `ParamsSchema` does not list under `properties` unless it sets `"additionalProperties": true`; a nil `ParamsSchema` takes no params.
 
 ## Network primitive callers
 
@@ -305,7 +384,7 @@ A rejected call returns a `*tako.ServerError` with the server's `Code`; match it
 
 Direct network calls use `tako.Call(ctx, "users.lookup", input)` and return `json.RawMessage` without enqueueing or automatic retries. `tako.Result(ctx, "reports.generate", id)` polls for a retained workflow result; cancel or set a context deadline to stop waiting without cancelling the run. `WorkflowResultError` carries the run ID and terminal status.
 
-The separate Go worker SDK (`github.com/tako-sh/tako/sdk/go`, imported here as `workflow`) keeps the `error` handler return. Call `ctx.SetResult(value)` to set the run's result: the last call wins, values that do not JSON-encode return an error, and a run that never calls it completes with null. `workflow.Result(ctx, name, runID)` reads a Go-owned run's status, result, and error once and returns nil for a missing run; poll pending or running runs with your own deadline. The worker honors the attempt budget stored on each run. `workflow.Enqueue` stores a `WithMaxAttempts` budget only in a process that registered the workflow; pass `EnqueueOpts.MaxAttempts` elsewhere. Step names must be unique within a run: `ctx.Step.Run`, `Sleep`, and `WaitFor` share one namespace, and using a name twice in one execution returns an error that marks the run `dead` immediately, so put an index or id in names used in loops and return the error. The Go worker has no automatic durable child-call API.
+The separate Go worker SDK (`github.com/tako-sh/tako/sdk/go`, imported here as `workflow`) keeps the `error` handler return. Call `ctx.SetResult(value)` to set the run's result: the last call wins, values that do not JSON-encode return an error, and a run that never calls it completes with null. `workflow.Result(ctx, name, runID)` reads a Go-owned run's status, result, and error once and returns nil for a missing run; poll pending or running runs with your own deadline. The worker honors the attempt budget stored on each run. `workflow.Enqueue` stores a `WithMaxAttempts` budget only in a process that registered the workflow; pass `EnqueueOpts.MaxAttempts` elsewhere. Step names must be unique within a run: `ctx.Step.Run`, `Sleep`, and `WaitFor` share one namespace, and using a name twice in one execution returns an error that marks the run `dead` immediately, so put an index or id in names used in loops and return the error. `ctx.Step.WaitFor` timeouts count from the first time the run reached the wait. `workflow.Signal(ctx, event, payload)` wakes runs already waiting and returns the woken count; `workflow.SignalRun(ctx, runID, event, payload)` delivers to one run and keeps the payload until its `WaitFor` if it is not waiting yet, returning `SignalDelivered`, `SignalBuffered`, `SignalDuplicate`, `SignalFinished`, or `SignalMissing`. A full inbox (1,000 signals or 8 MiB) returns an error matching `workflow.ErrSignalInboxFull`. The Go worker has no automatic durable child-call API.
 
 For cross-language DTOs, list file paths or HTTP(S) URLs in root-level `schemas` and run `tako gen` before building. It writes `tako_imports.go` in `build.cwd` or project root using the existing Go package. Names include app, primitive, kind, and field: `MailSendEmailWorkflowPayload`, `UsersLookupHandlerResult`; address constants end in `Address`, and named channel messages have `Message` constants and `Data` DTOs. Pass payload DTOs to existing SDK calls and decode results with `json.Unmarshal`. Optional fields use `tako.Optional[T]{Set:true, Value:value}`; nullable types use pointers. Generated marshalers preserve absent versus null on Go 1.21. Fixed tuples and explicit unions have generated types; unsupported structures fail generation.
 

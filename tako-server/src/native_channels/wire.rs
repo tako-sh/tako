@@ -1,22 +1,29 @@
 use super::{IO_TIMEOUT, error};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{io, sync::Arc};
+#[cfg(any(target_os = "linux", test))]
+use tokio::sync::mpsc;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{OwnedSemaphorePermit, Semaphore},
 };
 use zeroize::Zeroizing;
 
 pub(super) const MAX_FRAME: usize = 1024 * 1024;
 #[derive(Clone)]
-pub(super) struct Budget(Arc<Semaphore>, Arc<Semaphore>);
+pub(super) struct Budget(
+    Arc<Semaphore>,
+    #[cfg(any(target_os = "linux", test))] Arc<Semaphore>,
+);
 impl Budget {
     pub fn new(bytes: usize) -> Self {
         Self(
             Arc::new(Semaphore::new(bytes)),
+            #[cfg(any(target_os = "linux", test))]
             Arc::new(Semaphore::new(bytes)),
         )
     }
+    #[cfg(any(target_os = "linux", test))]
     pub async fn wait(&self, bytes: usize) -> io::Result<OwnedSemaphorePermit> {
         self.0
             .clone()
@@ -30,6 +37,7 @@ impl Budget {
             .try_acquire_many_owned(bytes as u32)
             .map_err(|_| error("channel byte budget exhausted"))
     }
+    #[cfg(any(target_os = "linux", test))]
     fn take_ephemeral(&self, bytes: usize) -> io::Result<OwnedSemaphorePermit> {
         self.1
             .clone()
@@ -41,6 +49,7 @@ pub(super) struct Received<T> {
     pub value: T,
     _bytes: OwnedSemaphorePermit,
 }
+#[cfg(any(target_os = "linux", test))]
 impl<T> Received<T> {
     pub fn into_ephemeral(mut self, budget: &Budget) -> io::Result<Self> {
         self._bytes = budget.take_ephemeral(self._bytes.num_permits())?;
@@ -50,11 +59,13 @@ impl<T> Received<T> {
         (self.value, self._bytes)
     }
 }
+#[cfg(any(target_os = "linux", test))]
 pub(super) struct Packet {
     pub bytes: Arc<Zeroizing<Vec<u8>>>,
     _global: OwnedSemaphorePermit,
     _local: OwnedSemaphorePermit,
 }
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone)]
 pub(super) struct Sender {
     tx: mpsc::Sender<Packet>,
@@ -64,10 +75,12 @@ pub(super) struct Sender {
     id: Arc<()>,
     dropped: Arc<std::sync::atomic::AtomicU64>,
 }
+#[cfg(any(target_os = "linux", test))]
 pub(super) struct Receiver {
     reliable: mpsc::Receiver<Packet>,
     ephemeral: mpsc::Receiver<Packet>,
 }
+#[cfg(any(target_os = "linux", test))]
 impl Receiver {
     pub async fn recv(&mut self) -> Option<Packet> {
         // Reliable/control traffic has reserved queue and byte capacity.
@@ -90,6 +103,7 @@ impl Receiver {
             .or_else(|_| self.ephemeral.try_recv())
     }
 }
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn queue(global: Budget) -> (Sender, Receiver) {
     let (tx, rx) = mpsc::channel(64);
     let (ephemeral, live_rx) = mpsc::channel(64);
@@ -108,6 +122,7 @@ pub(super) fn queue(global: Budget) -> (Sender, Receiver) {
         },
     )
 }
+#[cfg(any(target_os = "linux", test))]
 impl Sender {
     pub fn session(&self) -> Arc<()> {
         self.id.clone()

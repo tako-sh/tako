@@ -31,8 +31,17 @@ use ws::ChannelWebSocketAuth;
 mod drain;
 mod ws;
 
+/// Channel and store requests reached a route of a Compose service that
+/// does not run the Tako SDK runtime.
+pub(crate) fn plain_service_channel_error(service: &str) -> String {
+    format!(
+        "Compose service '{service}' isn't marked sdk: true in x-tako, so it cannot serve channels; route /_tako/channels through an sdk: true service"
+    )
+}
+
 struct SharedAppResolver {
     app_name: String,
+    compose_service: Option<Arc<str>>,
     lb: Arc<crate::lb::LoadBalancer>,
     cold_start: Arc<crate::scaling::ColdStartManager>,
     draining: Arc<std::sync::atomic::AtomicBool>,
@@ -46,12 +55,13 @@ struct SharedAppResolver {
 impl tako_channels::shared::AppResolver for SharedAppResolver {
     async fn resolve(&self) -> std::result::Result<AppAuthorizer, ChannelError> {
         self.check_generation()?;
-        let BackendResolution::Ready { backend, .. } = super::backend::resolve_app_backend(
+        let BackendResolution::Ready { backend, .. } = super::backend::resolve_service_backend(
             &self.lb,
             &self.cold_start,
             &self.draining,
             &self.spawn_gate,
             &self.app_name,
+            self.compose_service.as_deref(),
         )
         .await
         else {
@@ -87,6 +97,17 @@ impl SharedAppResolver {
         }
         Ok(())
     }
+}
+
+/// Why an app's channel store could not be opened, logged with the app.
+fn channel_store_error(app_name: &str, error: ChannelError) -> ChannelError {
+    match &error {
+        ChannelError::NotProvisioned => {
+            tracing::warn!(app = %app_name, "channel request for an app without channels");
+        }
+        _ => tracing::error!("channel store unavailable for {app_name}: {error}"),
+    }
+    error
 }
 
 impl TakoProxy {
@@ -183,6 +204,26 @@ impl TakoProxy {
                 return self.write_channel_error(session, error).await;
             }
         };
+        // Only an SDK service can authorize channels and load stores. Say so
+        // instead of failing authorization against a plain service.
+        if let Some(service) = ctx.compose_service.as_deref()
+            && let Some(app) = self.lb.app_manager().get_app(app_name)
+            && app
+                .config
+                .read()
+                .compose
+                .as_ref()
+                .is_some_and(|compose| !compose.is_sdk(service))
+        {
+            ctx.observation.set_handler("channel", "error");
+            return self
+                .write_json_response(
+                    session,
+                    404,
+                    &serde_json::json!({"error": plain_service_channel_error(service)}),
+                )
+                .await;
+        }
         let is_store = route.channel.starts_with(STORE_CHANNEL_PREFIX);
         if is_store && !valid_store_name(&route.channel[STORE_CHANNEL_PREFIX.len()..]) {
             return self
@@ -216,7 +257,10 @@ impl TakoProxy {
                 .await;
         }
 
-        let backend = match self.resolve_backend(app_name).await {
+        let backend = match self
+            .resolve_service_backend(app_name, ctx.compose_service.as_deref())
+            .await
+        {
             BackendResolution::Ready {
                 backend,
                 cold_start_wait,
@@ -264,12 +308,13 @@ impl TakoProxy {
                 Ok(store) => store,
                 Err(error) => {
                     return self
-                        .write_channel_error(session, ChannelError::Storage(error.to_string()))
+                        .write_channel_error(session, channel_store_error(app_name, error))
                         .await;
                 }
             };
             let app = Arc::new(SharedAppResolver {
                 app_name: app_name.to_owned(),
+                compose_service: ctx.compose_service.clone(),
                 lb: self.lb.clone(),
                 cold_start: self.cold_start.clone(),
                 draining: self.draining.clone(),
@@ -376,22 +421,12 @@ impl TakoProxy {
             let store = match self.channel_store_for_app(app_name).await {
                 Ok(store) => store,
                 Err(error) => {
-                    tracing::error!("channel store unavailable for {app_name}: {error}");
                     ctx.observation.set_handler_result("error");
                     return self
-                        .write_channel_error(
-                            session,
-                            ChannelError::Storage(format!("open store: {error}")),
-                        )
+                        .write_channel_error(session, channel_store_error(app_name, error))
                         .await;
                 }
             };
-
-            if meta.lifecycle.ephemeral
-                && let Err(error) = store.ensure_ephemeral_supported()
-            {
-                return self.write_channel_error(session, error).await;
-            }
 
             if use_first_frame_auth {
                 let Some(endpoint) = instance.endpoint() else {
@@ -509,13 +544,9 @@ impl TakoProxy {
         let store = match self.channel_store_for_app(app_name).await {
             Ok(store) => store,
             Err(error) => {
-                tracing::error!("channel store unavailable for {app_name}: {error}");
                 ctx.observation.set_handler_result("error");
                 return self
-                    .write_channel_error(
-                        session,
-                        ChannelError::Storage(format!("open store: {error}")),
-                    )
+                    .write_channel_error(session, channel_store_error(app_name, error))
                     .await;
             }
         };

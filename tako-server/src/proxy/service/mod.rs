@@ -40,8 +40,14 @@ impl TakoProxy {
         self.lb.unregister_app(app_name);
         self.routes.write().remove_app_routes(app_name);
         self.static_servers.write().remove(app_name);
-        self.channel_stores.write().remove(app_name);
-        self.channel_credentials.write().remove(app_name);
+        if let Some(cell) = self.channel_stores.write().remove(app_name)
+            && let Some(store) = cell.get()
+        {
+            store.detach();
+        }
+        if let Ok(scope) = crate::native_channel_client::app_scope(app_name) {
+            self.channel_credentials.write().remove(scope.as_str());
+        }
         self.channel_registry.invalidate(app_name);
     }
 }
@@ -58,6 +64,7 @@ pub struct RequestCtx {
     pub(super) backend_long_lived: bool,
     pub(super) is_https: bool,
     pub(super) matched_route_path: Option<Arc<str>>,
+    pub(super) compose_service: Option<Arc<str>>,
     pub(super) request_timer: Option<RequestTimer>,
     /// Client IP for per-IP rate limit tracking (released in logging phase)
     pub(super) client_ip: Option<IpAddr>,
@@ -162,6 +169,7 @@ impl ProxyHttp for TakoProxy {
             backend_long_lived: false,
             is_https: false,
             matched_route_path: None,
+            compose_service: None,
             request_timer: None,
             client_ip: None,
             body_bytes_received: 0,
@@ -335,12 +343,30 @@ impl ProxyHttp for TakoProxy {
             .insert_header("X-Request-ID", ctx.observation.request_id())
             .unwrap();
 
+        // Forwarding headers describe what this proxy resolved under the
+        // route's source IP policy, never values the client sent.
         if let Some(ip) = ctx.client_ip {
             upstream_request
                 .insert_header("X-Forwarded-For", ip_header_value(ip))
                 .unwrap();
+            upstream_request
+                .insert_header("X-Real-IP", ip_header_value(ip))
+                .unwrap();
         } else {
             let _ = upstream_request.remove_header("X-Forwarded-For");
+            let _ = upstream_request.remove_header("X-Real-IP");
+        }
+        // The upstream request carries the client's URI and Host header.
+        let host = request_host(upstream_request).to_owned();
+        match hyper::header::HeaderValue::from_str(&host) {
+            Ok(host) if !host.is_empty() => {
+                upstream_request
+                    .insert_header("X-Forwarded-Host", host)
+                    .unwrap();
+            }
+            _ => {
+                let _ = upstream_request.remove_header("X-Forwarded-Host");
+            }
         }
 
         let _ = upstream_request.remove_header("Forwarded");

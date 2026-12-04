@@ -5,7 +5,9 @@ use std::process::Command;
 use super::adapter::{BuildAdapter, detect_build_adapter};
 use crate::config::{DEFAULT_JS_APP_ROOT, TakoToml};
 use typegen_path::resolve_declaration_path;
-pub(crate) use typegen_path::{generated_declaration_parent_dirs, is_generated_declaration_path};
+pub(crate) use typegen_path::{
+    generated_declaration_parent_dirs, generated_output_dir, is_generated_declaration_path,
+};
 
 mod network;
 mod typegen_path;
@@ -63,38 +65,47 @@ fn read_env_names(project_dir: &Path) -> Vec<String> {
     names.into_iter().collect()
 }
 
-/// Read secret names from the local drafts and published cache for the "development" environment.
-///
-/// Falls back to all secret names across all environments if no development
-/// environment exists. Returns an empty vec if the file doesn't exist or is
-/// malformed.
-fn read_secret_names(
-    project_dir: &Path,
-    config: Option<&TakoToml>,
-    environment: Option<&str>,
-) -> Vec<String> {
-    let store = match (config, environment) {
-        (Some(config), Some(env)) => {
-            crate::config::SecretsStore::load_for_environment(project_dir, config, env)
-        }
-        (Some(config), None) => crate::config::SecretsStore::load_with_config(project_dir, config),
-        (None, _) => crate::config::SecretsStore::load_from_dir(project_dir),
-    };
-    let Ok(store) = store else {
-        return vec![];
-    };
-    if let Some(development) = store.get_env("development") {
-        let mut names: Vec<_> = development.keys().cloned().collect();
-        names.sort();
-        names
-    } else {
-        store.all_secret_names()
+/// Read storage binding names from `tako.toml` environment assignments, or
+/// from the selected config when one was given, across all environments.
+fn read_storage_names(project_dir: &Path, config: Option<&TakoToml>) -> Vec<String> {
+    match config {
+        Some(config) => config_binding_names(config, |env| &env.storages),
+        None => read_binding_names(project_dir, "storages"),
     }
 }
 
-/// Read storage binding names from `tako.toml` environment assignments.
-/// Development names are preferred because that is what `tako dev` injects.
-fn read_storage_names(project_dir: &Path) -> Vec<String> {
+/// Read database binding names across all environments.
+fn read_database_names(project_dir: &Path, config: Option<&TakoToml>) -> Vec<String> {
+    match config {
+        Some(config) => config_binding_names(config, |env| &env.databases),
+        None => read_binding_names(project_dir, "db"),
+    }
+}
+
+/// Read KV store binding names across all environments.
+fn read_kv_names(project_dir: &Path, config: Option<&TakoToml>) -> Vec<String> {
+    match config {
+        Some(config) => config_binding_names(config, |env| &env.kv),
+        None => read_binding_names(project_dir, "kv"),
+    }
+}
+
+/// [`read_binding_names`] for a loaded config.
+fn config_binding_names(
+    config: &TakoToml,
+    bindings: impl Fn(&crate::config::EnvConfig) -> &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    config
+        .envs
+        .values()
+        .flat_map(|env| bindings(env).keys().cloned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Binding names from every environment.
+fn read_binding_names(project_dir: &Path, key: &str) -> Vec<String> {
     let config_path = project_dir.join("tako.toml");
     let Ok(content) = fs::read_to_string(&config_path) else {
         return Vec::new();
@@ -108,18 +119,10 @@ fn read_storage_names(project_dir: &Path) -> Vec<String> {
         return Vec::new();
     };
 
-    if let Some(dev) = envs.get("development")
-        && let Some(storages) = dev.get("storages").and_then(|s| s.as_table())
-    {
-        let mut names: Vec<String> = storages.keys().cloned().collect();
-        names.sort();
-        return names;
-    }
-
     let mut names_set = std::collections::BTreeSet::new();
     for env_value in envs.values() {
-        if let Some(storages) = env_value.get("storages").and_then(|s| s.as_table()) {
-            for name in storages.keys() {
+        if let Some(bindings) = env_value.get(key).and_then(|s| s.as_table()) {
+            for name in bindings.keys() {
                 names_set.insert(name.clone());
             }
         }
@@ -260,6 +263,49 @@ fn build_storages_block(names: &[String]) -> String {
     out
 }
 
+fn build_kv_block(names: &[String]) -> String {
+    if names.is_empty() {
+        return "  /**\n   * Project-specific KV store bindings from `tako.toml`.\n   *\n   * No KV stores are currently bound for this project. After you bind one,\n   * this interface is regenerated with typed readonly bindings.\n   */\n  export interface TakoKv {}\n\n".to_string();
+    }
+    let mut out = String::from(
+        "  /**\n   * Project-specific KV store bindings from `tako.toml`.\n   *\n   * Each binding stores JSON values: `get(key)`, `put(key, value, { ttl })`\n   * with an optional TTL in milliseconds, and `delete(key)`.\n   */\n  export interface TakoKv {\n",
+    );
+    for name in names {
+        out.push_str(&format!(
+            "    /** KV store binding `{name}`. Read it with `tako.kv.{}`. */\n",
+            ts_property_name(name)
+        ));
+        out.push_str(&format!(
+            "    readonly {}: import(\"tako.sh\").TakoKvStore;\n",
+            ts_property_name(name)
+        ));
+    }
+    out.push_str("  }\n\n");
+    out
+}
+
+fn build_databases_block(names: &[String]) -> String {
+    if names.is_empty() {
+        return "  /**\n   * Project-specific database bindings from `tako.toml`.\n   *\n   * No databases are currently bound for this project. After you bind one,\n   * this interface is regenerated with typed readonly bindings.\n   */\n  export interface TakoDb {}\n\n".to_string();
+    }
+
+    let mut out = String::from(
+        "  /**\n   * Project-specific database bindings from `tako.toml`.\n   *\n   * Each binding is `{ url, authToken }`, ready for `createClient` from\n   * `@libsql/client` or `connect` from `@tursodatabase/serverless`.\n   */\n  export interface TakoDb {\n",
+    );
+    for name in names {
+        out.push_str(&format!(
+            "    /** Database binding `{name}`. Read it with `tako.db.{}`. */\n",
+            ts_property_name(name)
+        ));
+        out.push_str(&format!(
+            "    readonly {}: import(\"tako.sh\").TakoDbConnection;\n",
+            ts_property_name(name)
+        ));
+    }
+    out.push_str("  }\n\n");
+    out
+}
+
 fn push_indented_block(out: &mut String, block: &str, spaces: usize) {
     let indent = " ".repeat(spaces);
     for line in block.lines() {
@@ -352,6 +398,8 @@ declare global {
 fn build_declarations(
     secret_names: &[String],
     storage_names: &[String],
+    database_names: &[String],
+    kv_names: &[String],
     env_names: &[String],
     var_names: &[String],
     channel_types: &str,
@@ -362,6 +410,8 @@ fn build_declarations(
     out.push_str(&build_type_registry_block(env_names));
     out.push_str(&build_secrets_block(secret_names));
     out.push_str(&build_storages_block(storage_names));
+    out.push_str(&build_databases_block(database_names));
+    out.push_str(&build_kv_block(kv_names));
     if !channel_types.trim().is_empty() {
         push_indented_block(&mut out, channel_types, 2);
         out.push('\n');
@@ -440,11 +490,32 @@ fn write_tako_declarations_with_network_options(
     environment: Option<&str>,
     update: bool,
 ) -> std::io::Result<JsGeneratedFilesResult> {
-    let secret_names = read_secret_names(project_dir, config, environment);
-    let storage_names = read_storage_names(project_dir);
-    let env_names = read_env_names(project_dir);
-    let var_names = read_var_names(project_dir);
-    let path = resolve_declaration_path(project_dir);
+    let secret_names = super::secret_names(project_dir, config, environment)?;
+    let storage_names = read_storage_names(project_dir, config);
+    let database_names = read_database_names(project_dir, config);
+    let kv_names = read_kv_names(project_dir, config);
+    let (env_names, var_names) = if let Some(config) = config {
+        use std::collections::BTreeSet;
+        let envs: BTreeSet<_> = ["development", "production"]
+            .into_iter()
+            .chain(config.envs.keys().map(String::as_str))
+            .chain(config.vars_per_env.keys().map(String::as_str))
+            .chain(environment)
+            .map(str::to_owned)
+            .collect();
+        let vars: BTreeSet<_> = config
+            .vars
+            .keys()
+            .chain(config.vars_per_env.values().flat_map(|vars| vars.keys()))
+            .filter(|name| name.as_str() != "ENV")
+            .cloned()
+            .collect();
+        (envs.into_iter().collect(), vars.into_iter().collect())
+    } else {
+        (read_env_names(project_dir), read_var_names(project_dir))
+    };
+    let output_dir = generated_output_dir(project_dir, &js_app_root_dir(project_dir, app_root));
+    let path = resolve_declaration_path(&output_dir);
     let mut channel_types = generate_channel_types_with_command(
         project_dir,
         app_root,
@@ -476,6 +547,8 @@ fn write_tako_declarations_with_network_options(
     let content = build_declarations(
         &secret_names,
         &storage_names,
+        &database_names,
+        &kv_names,
         &env_names,
         &var_names,
         &channel_types,
@@ -483,20 +556,27 @@ fn write_tako_declarations_with_network_options(
     let wrote_declarations = write_if_changed(&path, &content)?;
     let wrote_contracts = match network {
         Some(network) => {
-            let mut written = write_if_changed(
-                &path
-                    .parent()
-                    .unwrap_or(project_dir)
-                    .join("tako.exports.d.ts"),
-                &network.contracts,
-            )?;
-            let parent = path.parent().unwrap_or(project_dir);
-            written |=
-                super::schemas::write_generated(&parent.join("tako.imports.ts"), &network.imports)?;
-            written |= super::schemas::write_generated(
-                &project_dir.join("tako-schema.json"),
-                &network.schema,
-            )?;
+            let parent = path.parent().unwrap_or(&output_dir);
+            let exports = parent.join("tako.exports.d.ts");
+            let imports = parent.join("tako.imports.ts");
+            let schema = output_dir.join("tako-schema.json");
+            let mut written = false;
+            if let Some(files) = &network.files {
+                written |= write_if_changed(&exports, &files.contracts)?;
+                written |= super::schemas::write_generated(&imports, &files.imports)?;
+                written |= super::schemas::write_generated(&schema, &files.schema)?;
+            } else if network_files_belong_to(&schema, &network.app)? {
+                // An app that stops exporting or importing keeps no stale
+                // copies. The three files are written together, so the schema
+                // says which app owns them; another app's files are left alone.
+                remove_generated(&exports, |text| {
+                    text.starts_with("/** AUTO-GENERATED BY TAKO")
+                })?;
+                remove_generated(&imports, |text| {
+                    text.starts_with("// Generated by tako gen.")
+                })?;
+                remove_generated(&schema, |_| true)?;
+            }
             written |= network.resolved.commit()?;
             written
         }
@@ -507,6 +587,31 @@ fn write_tako_declarations_with_network_options(
         wrote_contracts,
         wrote_scaffolds: false,
     })
+}
+
+/// Whether the network files beside `schema` are `app`'s: its generated schema
+/// names `app`, or there is no schema at all.
+fn network_files_belong_to(schema: &Path, app: &str) -> std::io::Result<bool> {
+    match fs::read_to_string(schema) {
+        Ok(text) => Ok(
+            serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|schema| {
+                schema["$comment"] == super::schemas::COMMENT && schema["x-tako"]["app"] == app
+            }),
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// Remove a file Tako generated earlier, recognized by `generated`. Files a
+/// person wrote are left alone.
+fn remove_generated(path: &Path, generated: impl Fn(&str) -> bool) -> std::io::Result<()> {
+    match fs::read_to_string(path) {
+        Ok(text) if generated(&text) => fs::remove_file(path),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn write_if_changed(path: &Path, content: &str) -> std::io::Result<bool> {
@@ -536,14 +641,18 @@ fn generate_channel_types_with_command(
         return Ok(String::new());
     }
 
-    let output =
-        match channel_codegen_command(project_dir, &channels_dir, declaration_dir, codegen_command)
-            .output()
-        {
-            Ok(output) => output,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
-            Err(err) => return Err(err),
-        };
+    let output = match channel_codegen_command(
+        project_dir,
+        &channels_dir,
+        declaration_dir,
+        codegen_command,
+    )?
+    .output()
+    {
+        Ok(output) => output,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(err) => return Err(err),
+    };
     if !output.status.success() {
         return Err(std::io::Error::other(format!(
             "channel generation failed: {}",
@@ -558,7 +667,7 @@ fn channel_codegen_command(
     channels_dir: &Path,
     declaration_dir: &Path,
     codegen_command: &impl Fn() -> Command,
-) -> Command {
+) -> std::io::Result<Command> {
     let repo_script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("tako crate lives under repo root")
@@ -570,17 +679,68 @@ fn channel_codegen_command(
             .arg(channels_dir)
             .arg(declaration_dir);
         command.current_dir(project_dir);
-        return command;
+        return Ok(command);
     }
 
     let mut command = codegen_command();
     command
-        .arg("run")
-        .arg("tako-sh-gen-channel-types")
+        .arg(sdk_tool_path(project_dir, "tako-gen-channel-types")?)
         .arg(channels_dir)
         .arg(declaration_dir);
     command.current_dir(project_dir);
-    command
+    Ok(command)
+}
+
+/// Resolve the installed SDK's entrypoint directly; package-manager bin links
+/// may be missing even when the package is installed.
+fn sdk_tool_path(project_dir: &Path, tool: &str) -> std::io::Result<PathBuf> {
+    let Some(manifest) = project_dir
+        .ancestors()
+        .map(|dir| dir.join("node_modules/tako.sh/package.json"))
+        .find(|path| path.is_file())
+    else {
+        return Err(std::io::Error::other(format!(
+            "Tako JavaScript SDK is not installed. Run `{}`.",
+            sdk_update_command(project_dir)
+        )));
+    };
+    let package: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    let package_dir = fs::canonicalize(manifest.with_file_name(""))?;
+    let entrypoint = package["bin"][tool]
+        .as_str()
+        .map(|path| package_dir.join(path));
+    if let Some(path) = &entrypoint
+        && path.is_file()
+    {
+        return Ok(path.clone());
+    }
+    if package_dir.join("src/index.ts").is_file() && package["scripts"]["build"].is_string() {
+        let action = if entrypoint.is_some() {
+            "Build"
+        } else {
+            "Update and build"
+        };
+        return Err(std::io::Error::other(format!(
+            "{action} the workspace Tako JavaScript SDK: run `bun run build` in '{}', then retry.",
+            package_dir.display()
+        )));
+    }
+    let installed = package["version"].as_str().unwrap_or("unknown");
+    Err(std::io::Error::other(format!(
+        "Tako JavaScript SDK ({installed}) is incomplete or incompatible with this CLI. Reinstall it with `{}`.",
+        sdk_update_command(project_dir)
+    )))
+}
+
+fn sdk_update_command(project_dir: &Path) -> String {
+    let context = tako_runtime::PluginContext {
+        project_dir,
+        package_manager: None,
+    };
+    tako_runtime::runtime_def_for(detect_build_adapter(project_dir).id(), Some(&context))
+        .and_then(|runtime| runtime.package_manager.add)
+        .map(|add| add.replace("{package}", "tako.sh@latest"))
+        .unwrap_or_else(|| "bun add tako.sh@latest".into())
 }
 
 fn generate_store_types_with_command(
@@ -601,7 +761,7 @@ fn generate_store_types_with_command(
     if repo_script.is_file() {
         command.arg(repo_script);
     } else {
-        command.arg("run").arg("tako-sh-gen-store-types");
+        command.arg(sdk_tool_path(project_dir, "tako-gen-store-types")?);
     }
     command
         .arg(&stores_dir)

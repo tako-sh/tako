@@ -12,6 +12,7 @@ unit-rust:
     cargo test -p tako-cli --test cli_integration
 
 unit-js:
+    bun run --filter 'tako.sh' build
     bun test --cwd sdk/javascript
 
 unit-go:
@@ -21,9 +22,14 @@ unit-go:
 workspace:
     cargo test --workspace
 
-# Embedded SQLite capture, upload, retention, and recovery tests.
+# Hosted database engine, protocol, and HTTP tests.
+database:
+    cargo test --locked -p tako-db
+
+# Continuous database backups: capture, upload, restore, and retention.
 terse:
     cargo test --locked -p tako-backup
+    cargo test --locked --manifest-path vendor/terse-litestream/Cargo.toml
 
 # Reproduce a storage history workload; omit the seed to run the built-in corpus.
 histories seed="":

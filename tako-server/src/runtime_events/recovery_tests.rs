@@ -553,11 +553,10 @@ async fn successful_deploy_resets_the_backoff() {
         path: path.to_string_lossy().into_owned(),
         routes: vec!["deployed.example.com".into()],
         source_ip: tako_core::SourceIpMode::Auto,
-        secrets: Some(HashMap::new()),
-        runtime_credentials: None,
+        secrets_digest: None,
         storages: Some(HashMap::new()),
+        databases: None,
         ssl: tako_core::SslBinding::default(),
-        backup: None,
         force: false,
     };
 
@@ -663,64 +662,6 @@ async fn an_app_in_error_keeps_its_minimum_after_its_restart_history_settles() {
 }
 
 #[tokio::test]
-async fn a_backup_holding_the_deploy_lock_does_not_hold_back_native_recovery() {
-    let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
-    let state = test_state(dir.path());
-    let app = running_app(&state, dir.path(), "backed-up", 1, sh(READY));
-    let name = app.name();
-    let instance = healthy_instance(&app);
-
-    // A backup takes the deploy lock for a snapshot that can take minutes.
-    let backup = state.lock_deploy_for_backup(&name).await;
-    // Meanwhile the app crashes twice: once replaced at once, then backed off.
-    handle_health_event(&state, dead(&app, &instance)).await;
-    assert_eq!(live(&app), 1);
-    let replacement = app.get_instances().remove(0);
-    handle_health_event(&state, dead(&app, &replacement)).await;
-    assert!(app.get_instances().is_empty());
-
-    tick_after_backoff(&state).await;
-    assert_eq!(
-        live(&app),
-        1,
-        "recovery waited for the backup to release the deploy lock"
-    );
-    let started = app.get_instances().remove(0);
-
-    // Any other holder of the deploy lock still keeps recovery out.
-    drop(backup);
-    handle_health_event(&state, dead(&app, &started)).await;
-    {
-        let lock = state.get_deploy_lock(&name).await;
-        let _deploying = lock.lock().await;
-        tick_after_backoff(&state).await;
-        assert!(app.get_instances().is_empty(), "spawned under a deploy");
-    }
-
-    // A slot claimed during a backup is part of the instance set the next
-    // operation sees: a scale-down that follows the backup retires it.
-    let backup = state.lock_deploy_for_backup(&name).await;
-    tick_after_backoff(&state).await;
-    assert_eq!(live(&app), 1);
-    drop(backup);
-    let response = state
-        .handle_command(Command::Scale {
-            app: name.clone(),
-            instances: Some(0),
-            service: None,
-            reset: false,
-        })
-        .await;
-    assert!(response.is_ok(), "scale-down after a backup must succeed");
-    assert_eq!(
-        app.get_instances().len(),
-        0,
-        "the scale-down missed an instance"
-    );
-    state.app_manager.stop_app(&name).await.unwrap();
-}
-
-#[tokio::test]
 async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
     let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
     let state = test_state(dir.path());
@@ -732,8 +673,6 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
         try_lock_deploy_for_background(app_ref, lock_ref, BackgroundWork::AutomaticRecovery, now)
     };
     let priority = || app.deploy_lock_access.lock().operator_priority_until;
-    let update_secrets =
-        || state.update_secrets(&name, HashMap::from([("FIX".into(), "1".into())]));
     let release_dir = dir.path().join("apps/crash-loop/production/releases/v1");
     std::fs::create_dir_all(&release_dir).unwrap();
     std::fs::write(
@@ -750,15 +689,16 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
     .unwrap();
     let release_path = release_dir.to_string_lossy().into_owned();
     let run_release = || {
-        state.run_release(
-            &name,
-            "v1",
-            &release_path,
-            "true",
-            HashMap::new(),
-            HashMap::new(),
-            false,
-        )
+        state.run_release(crate::operations::ReleaseRun {
+            app_name: &name,
+            version: "v1",
+            path: &release_path,
+            command_line: "true",
+            vars: HashMap::new(),
+            secrets: HashMap::new(),
+            databases: HashMap::new(),
+            force: false,
+        })
     };
     let error = |response: Response| match response {
         Response::Error { message, .. } => message,
@@ -775,7 +715,7 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
         let _deploying = lock.lock().await;
         let started = std::time::Instant::now();
         assert!(
-            error(update_secrets().await)
+            error(run_release().await)
                 == format!(
                     "Deploy already in progress for app '{name}'. Please wait and try again."
                 ),
@@ -787,19 +727,18 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
 
     // Recovery holds the lock briefly: the operator waits it out.
     let held = recovery(Instant::now()).unwrap();
-    let (response, ()) = tokio::join!(update_secrets(), async {
+    let (response, ()) = tokio::join!(run_release(), async {
         tokio::time::sleep(OPERATOR_DEPLOY_LOCK_WAIT / 4).await;
         drop(held);
     });
     assert!(response.is_ok(), "operator must outwait a short recovery");
-    assert_eq!(app.config.read().secrets["FIX"], "1");
     assert_eq!(priority(), None);
 
     // Recovery holds it longer (think: a Compose reconcile waiting for a
     // hanging container). Both operations fail after the short wait, saying
     // why, and recovery yields the lock to the retry from then on.
     let held = recovery(Instant::now()).unwrap();
-    for response in [update_secrets().await, run_release().await] {
+    for response in [run_release().await, run_release().await] {
         assert!(
             error(response) == recovering,
             "operator must report automatic recovery contention"
@@ -824,7 +763,7 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
     // the window it opened expires on its own.
     let held = recovery(Instant::now()).unwrap();
     assert!(
-        tokio::time::timeout(OPERATOR_DEPLOY_LOCK_WAIT / 4, update_secrets())
+        tokio::time::timeout(OPERATOR_DEPLOY_LOCK_WAIT / 4, run_release())
             .await
             .is_err()
     );

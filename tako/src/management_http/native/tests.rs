@@ -26,6 +26,7 @@ fn identity() -> Identity {
     Identity {
         target: NativeTarget {
             network: crate::config::LocalNetwork {
+                alias: "fleet".into(),
                 name: "fleet".into(),
                 id: network_id.to_string(),
                 device: keys
@@ -40,10 +41,7 @@ fn identity() -> Identity {
         kind: DeviceKind::Laptop,
         keys,
         info,
-        permissions: Permissions {
-            deployments: ["demo/production".parse().unwrap()].into(),
-            ..Default::default()
-        },
+        permissions: Permissions::Deploy(["demo/production".parse().unwrap()].into()),
     }
 }
 

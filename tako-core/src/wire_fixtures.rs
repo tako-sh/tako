@@ -16,11 +16,13 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::bootstrap::envelope_bytes;
+use crate::bootstrap::{Bindings, envelope_bytes};
+use crate::database::{DatabaseConnection, KvConnection};
 use crate::network::NetworkRequest;
 use crate::{
     Command, EnqueueOpts, EnqueueRunResponse, ErrorCode, Response, RunPayload, RunResult,
-    ScheduleSpec, StorageBinding, StorageProvider,
+    ScheduleSpec, SignalBroadcastResponse, SignalRunResponse, SignalRunStatus, StorageBinding,
+    StorageProvider, WaitForEventResponse,
 };
 
 const FIXTURE_DIR: &str = "test-support/wire";
@@ -276,11 +278,33 @@ fn commands() -> Vec<Fixture> {
             },
         ),
         command(
+            "wait_for_run",
+            Command::WaitForRun {
+                app: APP.into(),
+                id: RUN_ID.into(),
+                worker_id: CLAIM.into(),
+                step_name: "__workflow:[\"\",0]:outcome".into(),
+                target_name: WORKFLOW.into(),
+                target_id: "child:run-2".into(),
+                timeout_at_ms: Some(AT_MS + 30_000),
+            },
+        ),
+        command(
             "signal",
             Command::Signal {
                 app: APP.into(),
                 event_name: "order-approved".into(),
                 payload: json!({"orderId": "42"}),
+                run_id: None,
+            },
+        ),
+        command(
+            "signal-run",
+            Command::Signal {
+                app: APP.into(),
+                event_name: "order-approved".into(),
+                payload: json!({"orderId": "42"}),
+                run_id: Some(RUN_ID.into()),
             },
         ),
         command(
@@ -322,6 +346,92 @@ fn commands() -> Vec<Fixture> {
                 params: Value::Null,
                 build: Some("v7".into()),
                 payload: json!({"type":"tako.store.invalidate", "data":{}, "scopeParams":{"chatId":"chat-a"}}),
+            },
+        ),
+        command(
+            "cache-get",
+            Command::Cache {
+                app: APP.into(),
+                shared: false,
+                request: crate::CacheRequest::Get {
+                    key: "profile:1".into(),
+                },
+            },
+        ),
+        command(
+            "cache-put",
+            Command::Cache {
+                app: APP.into(),
+                shared: false,
+                request: crate::CacheRequest::Put {
+                    key: "profile:1".into(),
+                    json: "null".into(),
+                    ttl_ms: 60_000,
+                },
+            },
+        ),
+        command(
+            "cache-delete",
+            Command::Cache {
+                app: APP.into(),
+                shared: false,
+                request: crate::CacheRequest::Delete {
+                    key: "profile:1".into(),
+                },
+            },
+        ),
+        command(
+            "cache-get-shared",
+            Command::Cache {
+                app: APP.into(),
+                shared: true,
+                request: crate::CacheRequest::Get {
+                    key: "catalog:v1".into(),
+                },
+            },
+        ),
+        command(
+            "kv-get",
+            Command::Kv {
+                app: APP.into(),
+                token: "kv-token-example".into(),
+                request: crate::KvRequest::Get {
+                    key: "session:1".into(),
+                },
+            },
+        ),
+        command(
+            "kv-put",
+            Command::Kv {
+                app: APP.into(),
+                token: "kv-token-example".into(),
+                request: crate::KvRequest::Put {
+                    key: "session:1".into(),
+                    json: r#"{"user":"u1"}"#.into(),
+                    ttl_ms: Some(86_400_000),
+                },
+            },
+        ),
+        command(
+            "kv-put-no-ttl",
+            Command::Kv {
+                app: APP.into(),
+                token: "kv-token-example".into(),
+                request: crate::KvRequest::Put {
+                    key: "settings".into(),
+                    json: "1".into(),
+                    ttl_ms: None,
+                },
+            },
+        ),
+        command(
+            "kv-delete",
+            Command::Kv {
+                app: APP.into(),
+                token: "kv-token-example".into(),
+                request: crate::KvRequest::Delete {
+                    key: "session:1".into(),
+                },
             },
         ),
         command(
@@ -369,6 +479,7 @@ fn replies() -> Vec<Fixture> {
     let mut replies = vec![
         // Worker writes acknowledge with an empty object.
         reply("ok", Response::ok(json!({}))),
+        reply("cache-hit-null", Response::ok("null")),
         // Nothing due on claim_run; no retained run on get_run_result.
         reply("ok-null", Response::ok(Value::Null)),
         reply(
@@ -412,8 +523,21 @@ fn replies() -> Vec<Fixture> {
                 error: Some("smtp timeout".into()),
             }),
         ),
-        // The workflow socket builds the signal reply with `json!`.
-        reply("signal", Response::ok(json!({"woken": 2}))),
+        reply("signal", Response::ok(SignalBroadcastResponse { woken: 2 })),
+        reply(
+            "signal-run",
+            Response::ok(SignalRunResponse {
+                status: SignalRunStatus::Buffered,
+            }),
+        ),
+        reply(
+            "wait_for_event",
+            Response::ok(WaitForEventResponse { delivered: false }),
+        ),
+        reply(
+            "wait_for_event-delivered",
+            Response::ok(WaitForEventResponse { delivered: true }),
+        ),
     ];
     for code in ErrorCode::ALL {
         replies.push(reply(
@@ -449,6 +573,7 @@ fn bootstrap() -> Fixture {
             "uploads".to_string(),
             StorageBinding {
                 provider: StorageProvider::S3,
+                resource: None,
                 bucket: Some("demo-uploads".into()),
                 endpoint: Some("https://s3.example.com".into()),
                 region: Some("auto".into()),
@@ -464,6 +589,7 @@ fn bootstrap() -> Fixture {
             "files".to_string(),
             StorageBinding {
                 provider: StorageProvider::Local,
+                resource: None,
                 bucket: None,
                 endpoint: None,
                 region: None,
@@ -476,7 +602,27 @@ fn bootstrap() -> Fixture {
             },
         ),
     ]);
-    let json = serde_json::from_slice(&envelope_bytes("tok-abc", &secrets, &storages)).unwrap();
+    let databases = HashMap::from([(
+        "main".to_string(),
+        DatabaseConnection {
+            url: "http://127.0.0.1:9845".into(),
+            auth_token: "token-example".into(),
+        },
+    )]);
+    let kv = HashMap::from([(
+        "sessions".to_string(),
+        KvConnection::new("kv-token-example"),
+    )]);
+    let json = serde_json::from_slice(&envelope_bytes(
+        "tok-abc",
+        Bindings {
+            secrets: &secrets,
+            storages: &storages,
+            databases: &databases,
+            kv: &kv,
+        },
+    ))
+    .unwrap();
     Fixture {
         path: "bootstrap.json".into(),
         json,
@@ -486,8 +632,20 @@ fn bootstrap() -> Fixture {
                 serde_json::from_value(file["secrets"].clone()).unwrap();
             let storages: HashMap<String, StorageBinding> =
                 serde_json::from_value(file["storages"].clone()).unwrap();
-            let rebuilt: Value =
-                serde_json::from_slice(&envelope_bytes(token, &secrets, &storages)).unwrap();
+            let databases: HashMap<String, DatabaseConnection> =
+                serde_json::from_value(file["databases"].clone()).unwrap();
+            let kv: HashMap<String, KvConnection> =
+                serde_json::from_value(file["kv"].clone()).unwrap();
+            let rebuilt: Value = serde_json::from_slice(&envelope_bytes(
+                token,
+                Bindings {
+                    secrets: &secrets,
+                    storages: &storages,
+                    databases: &databases,
+                    kv: &kv,
+                },
+            ))
+            .unwrap();
             assert_eq!(
                 &rebuilt, file,
                 "bootstrap.json is not the envelope it describes"

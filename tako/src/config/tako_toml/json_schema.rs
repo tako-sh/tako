@@ -21,6 +21,7 @@ pub(super) const CHECKED_IN_PATH: &str = "website/public/schemas/tako-toml.json"
 pub(super) const UPDATE_ENV: &str = "TAKO_UPDATE_SCHEMA";
 
 const NAME_PATTERN: &str = "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$";
+pub(super) const DATABASE_NAME_PATTERN: &str = "^[a-z][a-z0-9_-]{0,62}$";
 const NON_BLANK_PATTERN: &str = "\\S";
 
 /// Generate the `tako.toml` JSON Schema.
@@ -35,6 +36,7 @@ pub(super) fn generate() -> Value {
     let images = reference::<tako_images::ImagesConfig>(&mut generator);
     let env = reference::<EnvConfig>(&mut generator);
     let storage = reference::<StorageResourceConfig>(&mut generator);
+    let database = reference::<DatabaseResourceConfig>(&mut generator);
     let worker = reference::<WorkflowWorkerConfig>(&mut generator);
     let mut definitions = generator.take_definitions(true);
 
@@ -147,7 +149,7 @@ pub(super) fn generate() -> Value {
             "type": "string",
             "description": "Prebuilt container image reference, such as `registry/name:tag`. `container`, `image`, and `[compose]` are mutually exclusive.",
         },
-        "compose": merge(compose, json!({ "description": "Docker Compose release: one Compose project on one server, with one HTTP service exposed by Tako." })),
+        "compose": merge(compose, json!({ "description": "Docker Compose application group on one server. Services with x-tako are apps; other services are managed only by Compose." })),
         "container_options": merge(container_options, json!({ "description": "Container release options. Require `container` or `image`." })),
         "release": {
             "type": "string",
@@ -181,20 +183,25 @@ pub(super) fn generate() -> Value {
             "properties": {
                 "development": merge(env.clone(), json!({ "description": "Local development with `tako dev`. Routes are optional and default to `<name>.test`." })),
             },
-            "additionalProperties": {
-                "allOf": [
-                    env,
-                    {
-                        "anyOf": [{ "required": ["route"] }, { "required": ["routes"] }],
-                    },
-                ],
-            },
+            "additionalProperties": env,
         },
         "storages": {
             "type": "object",
             "description": "S3-compatible storage resources, bound to environments with `[envs.<env>].storages`. `local` is built in and cannot be declared.",
             "propertyNames": { "pattern": "^[a-z0-9_-]+$", "not": { "const": "local" } },
             "additionalProperties": storage,
+        },
+        "db": {
+            "type": "object",
+            "description": "Per-database settings for Tako-hosted SQLite databases, which environments bind in `[envs.<env>].db`. Create databases with `tako db create`.",
+            "propertyNames": { "pattern": DATABASE_NAME_PATTERN },
+            "additionalProperties": database,
+        },
+        "kv": {
+            "type": "object",
+            "description": "Per-store settings for Tako-hosted KV stores, which environments bind in `[envs.<env>].kv`. Create stores with `tako kv create`.",
+            "propertyNames": { "pattern": DATABASE_NAME_PATTERN },
+            "additionalProperties": database,
         },
         "servers": {
             "type": "object",
@@ -217,6 +224,9 @@ pub(super) fn generate() -> Value {
         "properties": properties,
         "additionalProperties": false,
         "$defs": definitions,
+        "if": { "required": ["compose"] },
+        "then": { "properties": { "envs": { "additionalProperties": { "not": { "anyOf": [{ "required": ["route"] }, { "required": ["routes"] }] } } } } },
+        "else": { "properties": { "envs": { "properties": { "development": {} }, "additionalProperties": { "anyOf": [{ "required": ["route"] }, { "required": ["routes"] }] } } } },
     });
     clean(&mut schema);
     schema

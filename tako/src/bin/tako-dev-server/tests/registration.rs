@@ -1,21 +1,45 @@
 use super::*;
 
 #[tokio::test]
-async fn register_app_roundtrip() {
+async fn stale_name_choices_cannot_register_two_callers_under_one_runtime_identity() {
+    let (state, tmp) = test_state();
     let (a, b) = tokio::net::UnixStream::pair().unwrap();
-    let (shutdown_tx, _shutdown_rx) = watch::channel(false);
-    let st = State::new(
-        shutdown_tx,
-        proxy::Routes::default(),
-        EventsHub::default(),
-        true,
-        53535,
-        8443,
-        "127.0.0.1:8443".to_string(),
-        "127.0.0.1".to_string(),
-    );
-    let _ = test_workflows();
-    let state = Arc::new(Mutex::new(st));
+    let handler = tokio::spawn(handle_client(a, state.clone()));
+    let (r, mut w) = b.into_split();
+    let mut responses = BufReader::new(r).lines();
+    for (environment, key) in [("development", "/app.toml"), ("test", "test:/app.toml")] {
+        let request = serde_json::json!({
+            "type":"RegisterApp", "environment":environment, "config_path":key, "config_file":"/app.toml",
+            "app_name":"same", "app_namespace":"same", "project_dir":tmp.path(), "command":["true"],
+            "hosts":["same.test"], "env":{}
+        });
+        w.write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let response: Response =
+            serde_json::from_str(&responses.next_line().await.unwrap().unwrap()).unwrap();
+        match environment {
+            "development" => assert!(matches!(response, Response::AppRegistered { .. })),
+            _ => assert!(
+                matches!(response, Response::Error { message } if message.contains("already registered"))
+            ),
+        }
+    }
+    assert_eq!(state.lock().unwrap().apps.len(), 1);
+    drop(w);
+    handler.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn plain_app_can_register_when_internal_socket_startup_fails() {
+    let (a, b) = tokio::net::UnixStream::pair().unwrap();
+    let (state, tmp) = test_state();
+    let workflows = Arc::new(tako_workflows::WorkflowManager::new(tmp.path()));
+    workflows.set_store_resolver(crate::dev_workflows::resolver());
+    std::fs::create_dir(workflows.socket_path()).unwrap(); // prevent publishing the socket
+    state.lock().unwrap().workflows = Some(workflows.clone());
+    start_internal_socket(&state, &workflows);
+    assert!(state.lock().unwrap().internal_socket.is_none());
     let h = tokio::spawn(async move { handle_client(a, state).await });
 
     let (r, mut w) = b.into_split();
@@ -23,6 +47,8 @@ async fn register_app_roundtrip() {
 
     let req = serde_json::json!({
         "type": "RegisterApp",
+        "app_namespace": "my-app", "environment": "development",
+        "config_file": "/tmp/test-proj/tako.toml",
         "config_path": "/tmp/test-proj/tako.toml",
         "project_dir": "/tmp/test-proj",
         "app_name": "my-app",
@@ -72,6 +98,7 @@ async fn register_app_starts_workflow_engine_when_worker_command_provided() {
 
     let workflows_dir = tempfile::TempDir::new().unwrap();
     let workflows = Arc::new(tako_workflows::WorkflowManager::new(workflows_dir.path()));
+    workflows.set_store_resolver(crate::dev_workflows::resolver());
     workflows.start_socket().unwrap();
     let internal_socket = workflows.socket_path();
 
@@ -102,6 +129,7 @@ async fn register_app_starts_workflow_engine_when_worker_command_provided() {
     let config_path = proj.path().join("tako.toml").to_string_lossy().to_string();
     let req = serde_json::json!({
         "type": "RegisterApp",
+        "app_namespace": "wf-app", "environment": "development", "config_file": config_path,
         "config_path": config_path,
         "project_dir": proj.path().to_string_lossy(),
         "app_name": "wf-app",
@@ -150,6 +178,7 @@ async fn restart_app_reconfigures_workflow_runtime_when_worker_command_registere
 
     let workflows_dir = tempfile::TempDir::new().unwrap();
     let workflows = Arc::new(tako_workflows::WorkflowManager::new(workflows_dir.path()));
+    workflows.set_store_resolver(crate::dev_workflows::resolver());
     workflows.start_socket().unwrap();
     let internal_socket = workflows.socket_path();
 
@@ -180,6 +209,7 @@ async fn restart_app_reconfigures_workflow_runtime_when_worker_command_registere
     let config_path = proj.path().join("tako.toml").to_string_lossy().to_string();
     let req = serde_json::json!({
         "type": "RegisterApp",
+        "app_namespace": "wf-app", "environment": "development", "config_file": config_path,
         "config_path": config_path,
         "project_dir": proj.path().to_string_lossy(),
         "app_name": "wf-app",
@@ -226,6 +256,7 @@ async fn register_app_without_worker_command_stops_existing_workflow_runtime() {
 
     let workflows_dir = tempfile::TempDir::new().unwrap();
     let workflows = Arc::new(tako_workflows::WorkflowManager::new(workflows_dir.path()));
+    workflows.set_store_resolver(crate::dev_workflows::resolver());
     workflows.start_socket().unwrap();
     let internal_socket = workflows.socket_path();
 
@@ -256,6 +287,7 @@ async fn register_app_without_worker_command_stops_existing_workflow_runtime() {
 
     let req = serde_json::json!({
         "type": "RegisterApp",
+        "app_namespace": "wf-app", "environment": "development", "config_file": config_path,
         "config_path": config_path,
         "project_dir": proj.path().to_string_lossy(),
         "app_name": "wf-app",
@@ -273,6 +305,7 @@ async fn register_app_without_worker_command_stops_existing_workflow_runtime() {
 
     let req = serde_json::json!({
         "type": "RegisterApp",
+        "app_namespace": "wf-app", "environment": "development", "config_file": config_path,
         "config_path": config_path,
         "project_dir": proj.path().to_string_lossy(),
         "app_name": "wf-app",
@@ -302,6 +335,7 @@ async fn register_app_with_new_name_stops_previous_workflow_runtime() {
 
     let workflows_dir = tempfile::TempDir::new().unwrap();
     let workflows = Arc::new(tako_workflows::WorkflowManager::new(workflows_dir.path()));
+    workflows.set_store_resolver(crate::dev_workflows::resolver());
     workflows.start_socket().unwrap();
     let internal_socket = workflows.socket_path();
 
@@ -333,6 +367,7 @@ async fn register_app_with_new_name_stops_previous_workflow_runtime() {
     for app_name in ["old-wf-app", "new-wf-app"] {
         let req = serde_json::json!({
             "type": "RegisterApp",
+            "app_namespace": app_name, "environment": "development", "config_file": config_path,
             "config_path": config_path,
             "project_dir": proj.path().to_string_lossy(),
             "app_name": app_name,
@@ -366,6 +401,7 @@ async fn unregister_app_stops_workflow_runtime() {
 
     let workflows_dir = tempfile::TempDir::new().unwrap();
     let workflows = Arc::new(tako_workflows::WorkflowManager::new(workflows_dir.path()));
+    workflows.set_store_resolver(crate::dev_workflows::resolver());
     workflows.start_socket().unwrap();
     let internal_socket = workflows.socket_path();
 
@@ -396,6 +432,7 @@ async fn unregister_app_stops_workflow_runtime() {
 
     let req = serde_json::json!({
         "type": "RegisterApp",
+        "app_namespace": "wf-app", "environment": "development", "config_file": config_path,
         "config_path": config_path,
         "project_dir": proj.path().to_string_lossy(),
         "app_name": "wf-app",
@@ -436,6 +473,7 @@ async fn register_app_skips_workflow_engine_when_no_workflows_dir() {
 
     let workflows_dir = tempfile::TempDir::new().unwrap();
     let workflows = Arc::new(tako_workflows::WorkflowManager::new(workflows_dir.path()));
+    workflows.set_store_resolver(crate::dev_workflows::resolver());
     workflows.start_socket().unwrap();
 
     let st = State::new(
@@ -457,6 +495,7 @@ async fn register_app_skips_workflow_engine_when_no_workflows_dir() {
     let config_path = proj.path().join("tako.toml").to_string_lossy().to_string();
     let req = serde_json::json!({
         "type": "RegisterApp",
+        "app_namespace": "plain-app", "environment": "development", "config_file": config_path,
         "config_path": config_path,
         "project_dir": proj.path().to_string_lossy(),
         "app_name": "plain-app",
@@ -542,6 +581,7 @@ async fn register_app_with_variant_roundtrip() {
 
     let req = serde_json::json!({
         "type": "RegisterApp",
+        "app_namespace": "my-app", "environment": "development", "config_file": "/proj/my-app/preview.toml",
         "config_path": "/proj/my-app/preview.toml",
         "project_dir": "/proj/my-app",
         "app_name": "my-app-staging",
@@ -595,6 +635,7 @@ async fn register_app_without_variant_has_none() {
 
     let req = serde_json::json!({
         "type": "RegisterApp",
+        "app_namespace": "my-app", "environment": "development", "config_file": "/proj/my-app/tako.toml",
         "config_path": "/proj/my-app/tako.toml",
         "project_dir": "/proj/my-app",
         "app_name": "my-app",
@@ -640,6 +681,7 @@ async fn variant_and_non_variant_coexist_in_list() {
     // Register "app-foo" without variant from /proj1
     let req = serde_json::json!({
         "type": "RegisterApp",
+        "app_namespace": "app", "environment": "development", "config_file": "/proj1/tako.toml",
         "config_path": "/proj1/tako.toml",
         "project_dir": "/proj1",
         "app_name": "app-foo",
@@ -658,6 +700,7 @@ async fn variant_and_non_variant_coexist_in_list() {
     //  this tests that both can coexist with different project_dirs)
     let req = serde_json::json!({
         "type": "RegisterApp",
+        "app_namespace": "app", "environment": "development", "config_file": "/proj2/tako.toml",
         "config_path": "/proj2/tako.toml",
         "project_dir": "/proj2",
         "app_name": "app-foo-proj2",
@@ -710,6 +753,7 @@ async fn register_app_spawns_process_and_sets_pid() {
 
     let req = serde_json::json!({
         "type": "RegisterApp",
+        "app_namespace": "spawn-test", "environment": "development", "config_file": "/tmp/test-spawn/tako.toml",
         "config_path": "/tmp/test-spawn/tako.toml",
         "project_dir": tmp.path().to_str().unwrap(),
         "app_name": "spawn-test",
@@ -761,6 +805,9 @@ async fn unregister_app_kills_running_process() {
         s.apps.insert(
             "/tmp/test-kill/tako.toml".to_string(),
             state::RuntimeApp {
+                app_namespace: "app".into(),
+                config_file: "/tmp/tako.toml".into(),
+                environment: "development".into(),
                 compose: None,
                 project_dir: tmp.path().to_string_lossy().to_string(),
                 name: "kill-test".to_string(),
@@ -780,6 +827,8 @@ async fn unregister_app_kills_running_process() {
                 bootstrap_token: "dev-token".to_string(),
                 secrets: std::collections::HashMap::new(),
                 storages: std::collections::HashMap::new(),
+                databases: Default::default(),
+                kv: Default::default(),
             },
         );
     }
@@ -816,15 +865,27 @@ fn variant_persisted_in_sqlite() {
     let s = state.lock().unwrap();
     let db = s.db.as_ref().unwrap();
 
-    db.register("/proj/tako.toml", "/proj", "my-app", Some("staging"))
-        .unwrap();
+    db.register(
+        "/proj/tako.toml",
+        "/proj/tako.toml",
+        "/proj",
+        "my-app",
+        Some("staging"),
+    )
+    .unwrap();
     let app = db.get("/proj/tako.toml").unwrap().unwrap();
     assert_eq!(app.name, "my-app");
     assert_eq!(app.variant.as_deref(), Some("staging"));
 
     // Re-register without variant clears it.
-    db.register("/proj/tako.toml", "/proj", "my-app", None)
-        .unwrap();
+    db.register(
+        "/proj/tako.toml",
+        "/proj/tako.toml",
+        "/proj",
+        "my-app",
+        None,
+    )
+    .unwrap();
     let app = db.get("/proj/tako.toml").unwrap().unwrap();
     assert!(app.variant.is_none());
 }
@@ -857,6 +918,9 @@ async fn wake_on_request_spawns_exactly_one_process() {
         s.apps.insert(
             config_path.clone(),
             state::RuntimeApp {
+                app_namespace: "app".into(),
+                config_file: "/tmp/tako.toml".into(),
+                environment: "development".into(),
                 compose: None,
                 project_dir: tmp.path().to_str().unwrap().to_string(),
                 name: "wake-race-test".to_string(),
@@ -876,6 +940,8 @@ async fn wake_on_request_spawns_exactly_one_process() {
                 bootstrap_token: "dev-token".to_string(),
                 secrets: std::collections::HashMap::new(),
                 storages: std::collections::HashMap::new(),
+                databases: Default::default(),
+                kv: Default::default(),
             },
         );
         s.routes.set_routes(

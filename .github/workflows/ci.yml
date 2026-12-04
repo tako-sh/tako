@@ -22,7 +22,9 @@ jobs:
   alma-fixture:
     name: ${{ matrix.check_name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Usually about 4 minutes, but installing the fixture's packages took
+    # over 19 when Ubuntu's mirrors were slow and dropped connections.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -38,7 +40,10 @@ jobs:
 
       - name: Verify fixture sudo account
         run: |
-          docker build -f e2e/docker/server/${{ matrix.os }}.Dockerfile -t tako-host-fixture .
+          # The Azure mirror next to GitHub's runners; archive.ubuntu.com
+          # can be too slow for the fixture's packages within the timeout.
+          docker build --build-arg APT_MIRROR=http://azure.archive.ubuntu.com/ubuntu \
+            -f e2e/docker/server/${{ matrix.os }}.Dockerfile -t tako-host-fixture .
           if ! docker run --rm --privileged tako-host-fixture sh -ec '
             su -s /bin/sh tako -c "sudo -n -l"
           '; then
@@ -69,7 +74,7 @@ jobs:
     name: Detect changes
     runs-on: ubuntu-latest
     outputs:
-      website_only: ${{ steps.filter.outputs.website_only }}
+      docs_only: ${{ steps.filter.outputs.docs_only }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -82,7 +87,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "website_only=false" >> "$GITHUB_OUTPUT"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -93,39 +98,28 @@ jobs:
           fi
 
           if [ -z "$base" ] || [[ "$base" =~ ^0+$ ]]; then
-            echo "website_only=false" >> "$GITHUB_OUTPUT"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-            echo "website_only=false" >> "$GITHUB_OUTPUT"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          git diff --name-only "$base" "${{ github.sha }}" > changed-files.txt
-          if [ -s changed-files.txt ] && ! grep -Ev '^(website/|$)' changed-files.txt >/dev/null; then
-            echo "website_only=true" >> "$GITHUB_OUTPUT"
+          # Include both paths of a rename so a move out of the source tree still runs CI.
+          git diff --name-only --no-renames "$base" "${{ github.sha }}" > changed-files.txt
+          if [ -s changed-files.txt ] && ! grep -Ev '^(website/|README\.md$)' changed-files.txt >/dev/null; then
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
           else
-            echo "website_only=false" >> "$GITHUB_OUTPUT"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
           fi
 
   rust:
     name: Rust
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.website_only != 'true'
+    if: needs.detect-changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:18@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432/tcp
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -135,8 +129,8 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt
           rustup default stable
 
-      - name: Install libvips
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvips-dev libheif-plugin-aomenc
+      - name: Install image codec build tools
+        run: sh scripts/install-image-build-deps.sh
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -159,21 +153,20 @@ jobs:
           CORROSION_BIN="$corrosion_test_dir/corrosion" python3 e2e/network/corrosion-state.py
 
       - name: Run workspace tests
-        env:
-          TAKO_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:${{ job.services.postgres.ports['5432'] }}/postgres
         run: |
           cargo test --workspace --locked --lib --bins
+          cargo test -p tako-cli --locked --test cli_integration -- --test-threads=1
           cargo test -p tako-network --locked --test '*'
-          cargo test -p tako-server --locked --test backup_snapshot --test backup_live_wal --test backup_standby
+          cargo test -p tako-db --locked
           cargo test -p tako-backup --locked --test recovery
+          cargo test --locked --manifest-path vendor/terse-litestream/Cargo.toml
 
       - name: Run Compose integration tests
         run: |
           cargo test -p tako-compose --locked --lib -- --ignored --test-threads=1
           cargo test -p tako-server --locked --bin tako-server compose_runtime::tests -- --ignored --test-threads=1
           cargo test -p tako-server --locked --bin tako-server tests::compose_scaling -- --ignored --test-threads=1
-          cargo test -p tako-server --locked --bin tako-server compose_preparation_survives_app_data_restore -- --ignored --test-threads=1
-          cargo test -p tako-cli --locked --bin tako-dev-server tests::compose::compose_registration_restart_stop_and_shutdown_keep_redis_data -- --ignored --test-threads=1
+          cargo test -p tako-cli --locked --bin tako-dev-server tests::compose -- --ignored --test-threads=1
 
       - name: Test patched Pingora buffering and protocols
         env:
@@ -193,14 +186,14 @@ jobs:
   go:
     name: Go SDK
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.website_only != 'true'
+    if: needs.detect-changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.27"
 
@@ -232,7 +225,7 @@ jobs:
   bun:
     name: Bun
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.website_only != 'true'
+    if: needs.detect-changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -270,13 +263,10 @@ jobs:
       - name: Make binaries executable
         run: chmod +x .e2e-bin/tako .e2e-bin/tako-dev-server .e2e-bin/tako-dev-proxy
 
-      - name: Install libvips runtime
-        run: sh scripts/install-libvips-runtime.sh
-
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
-          node-version: 24
+          node-version: 26
 
       - name: Setup Bun
         run: bash scripts/install-bun.sh "${{ env.BUN_VERSION }}"
@@ -327,13 +317,10 @@ jobs:
       - name: Make binaries executable
         run: chmod +x .e2e-bin/tako .e2e-bin/tako-dev-server .e2e-bin/tako-dev-proxy
 
-      - name: Install libvips
-        run: sh scripts/install-libvips-runtime.sh
-
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
-          node-version: 24
+          node-version: 26
 
       - name: Setup Bun
         run: bash scripts/install-bun.sh "${{ env.BUN_VERSION }}"
@@ -402,7 +389,7 @@ jobs:
         if: steps.changes.outputs.website == 'true'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
-          node-version: 24
+          node-version: 26
 
       - name: Setup Bun
         if: steps.changes.outputs.website == 'true'
@@ -445,7 +432,7 @@ jobs:
   build-x86_64-glibc:
     name: Build x86_64 (glibc)
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.website_only != 'true'
+    if: needs.detect-changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     # Build inside Debian 11 container for glibc 2.31 compat (supports Debian 11+, Ubuntu 22.04+, RHEL 9+, Amazon Linux 2023)
     container: rust:1.98-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9
@@ -458,10 +445,13 @@ jobs:
           # Bullseye is retained for glibc 2.31; its security packages left the live mirror after EOL.
           sed -i 's|^deb http://deb.debian.org/debian-security |deb [check-valid-until=no] https://archive.debian.org/debian-security |' /etc/apt/sources.list
           apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
-          apt-get -o Acquire::Retries=5 install -y --no-install-recommends cmake pkg-config libssl-dev libvips-dev
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends cmake pkg-config libssl-dev
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install image codec build tools
+        run: sh scripts/install-image-build-deps.sh
 
       - name: Build
         env:
@@ -493,7 +483,7 @@ jobs:
   build-aarch64-glibc:
     name: Build aarch64 (glibc)
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.website_only != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: needs.detect-changes.outputs.docs_only != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     # 24.04-arm is the only GitHub-hosted ARM runner available
     runs-on: ubuntu-26.04-arm
     # Build inside Debian 11 container for glibc 2.31 compat (same as x86_64)
@@ -507,10 +497,13 @@ jobs:
           # Bullseye is retained for glibc 2.31; its security packages left the live mirror after EOL.
           sed -i 's|^deb http://deb.debian.org/debian-security |deb [check-valid-until=no] https://archive.debian.org/debian-security |' /etc/apt/sources.list
           apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
-          apt-get -o Acquire::Retries=5 install -y --no-install-recommends cmake pkg-config libssl-dev libvips-dev
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends cmake pkg-config libssl-dev
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install image codec build tools
+        run: sh scripts/install-image-build-deps.sh
 
       - name: Build
         env:
@@ -542,7 +535,7 @@ jobs:
   build-darwin:
     name: Build macOS CLI (aarch64)
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.website_only != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: needs.detect-changes.outputs.docs_only != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: macos-26
     steps:
       - name: Checkout
@@ -553,8 +546,8 @@ jobs:
           rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
           rustup default stable
 
-      - name: Install libvips
-        run: sh scripts/install-libvips-runtime.sh
+      - name: Install image codec build tools
+        run: sh scripts/install-image-build-deps.sh
 
       - name: Build
         env:
@@ -585,6 +578,9 @@ jobs:
     env:
       DOCKER_BUILDKIT: "1"
       COMPOSE_DOCKER_CLI_BUILD: "1"
+      # The Azure Ubuntu mirror next to GitHub's runners, for the server
+      # image's packages.
+      APT_MIRROR: http://azure.archive.ubuntu.com/ubuntu
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -603,9 +599,6 @@ jobs:
 
       - name: Make binaries executable
         run: chmod +x .e2e-bin/glibc/*
-
-      - name: Install libvips runtime
-        run: sh scripts/install-libvips-runtime.sh
 
       - name: Run E2E suites
         env:

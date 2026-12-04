@@ -1,5 +1,6 @@
 //! Bounded, signed native RPC messages shared by clients and server transports.
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     AppEnv, DeviceId, DeviceKind, EnrollmentRequest, LocalDeviceKeys, MemberKind, NetworkId,
@@ -44,10 +45,41 @@ pub enum RuntimeError {
     Corrosion(&'static str),
     #[error("local runtime database error: {0}")]
     Database(#[from] rusqlite::Error),
+    #[error("local runtime journal error: {0}")]
+    Journal(#[from] redb::Error),
     #[error("runtime I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid runtime JSON: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+macro_rules! journal_errors {
+    ($($error:ty),*) => {$(
+        impl From<$error> for RuntimeError {
+            fn from(error: $error) -> Self {
+                Self::Journal(error.into())
+            }
+        }
+    )*};
+}
+journal_errors!(
+    redb::DatabaseError,
+    redb::TransactionError,
+    redb::TableError,
+    redb::StorageError,
+    redb::CommitError,
+    redb::SetDurabilityError
+);
+
+impl RuntimeError {
+    /// The journal failed to write to disk. redb then refuses every later
+    /// write until the database is opened again.
+    pub fn journal_needs_reopen(&self) -> bool {
+        matches!(
+            self,
+            Self::Journal(redb::Error::Io(_) | redb::Error::PreviousIo)
+        )
+    }
 }
 
 /// The commitment binds an authenticated identity to one management operation.
@@ -110,6 +142,9 @@ pub struct ApproveRequest {
     pub permissions: Permissions,
     pub expires_at: u64,
     pub member_expires_at: Option<u64>,
+    /// The client name a laptop is admitted under. Servers have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<crate::DeviceName>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,10 +170,10 @@ pub enum RpcRequest {
         proof: WgProof,
     },
     Snapshot,
-    PullSecrets {
+    PullRecords {
         scope: Option<AppEnv>,
     },
-    PublishSecret(Box<crate::shared::SecretMutation>),
+    PublishRecord(Box<crate::shared::RecordMutation>),
     Revoke {
         id: RevocationId,
         target: DeviceId,
@@ -155,8 +190,8 @@ impl RpcRequest {
             Self::Begin { .. } => "/v1/network/begin",
             Self::Complete { .. } => "/v1/network/complete",
             Self::Snapshot => "/v1/network/snapshot",
-            Self::PullSecrets { .. } => "/v1/network/secrets/pull",
-            Self::PublishSecret(_) => "/v1/network/secrets/publish",
+            Self::PullRecords { .. } => "/v1/network/records/pull",
+            Self::PublishRecord(_) => "/v1/network/records/publish",
             Self::Revoke { .. } => "/v1/network/revoke",
         }
     }
@@ -230,7 +265,7 @@ impl SignedRequest {
         }
         bytes.extend_from_slice(&self.timestamp.to_be_bytes());
         bytes.extend_from_slice(self.nonce.as_bytes());
-        bytes.extend_from_slice(&openssl::sha::sha256(&body));
+        bytes.extend_from_slice(&Sha256::digest(&body));
         Ok(bytes)
     }
 
@@ -264,8 +299,8 @@ pub enum RpcResponse {
     },
     Active(NetworkPublicProfile),
     Snapshot(RegistrySnapshot),
-    Secrets(crate::shared::SharedSnapshot),
-    SecretPublished(crate::shared::SecretReceipt),
+    Records(crate::shared::SharedSnapshot),
+    RecordPublished(crate::shared::RecordReceipt),
     Revoked(Revocation),
 }
 
@@ -333,6 +368,6 @@ mod tests {
         assert!(
             serde_json::from_str::<RpcRequest>(r#"{"type":"snapshot","root_admin":true}"#).is_err()
         );
-        assert!(serde_json::from_str::<RpcRequest>(r#"{"type":"independent_admin"}"#).is_err());
+        assert!(serde_json::from_str::<RpcRequest>(r#"{"type":"independent_root"}"#).is_err());
     }
 }

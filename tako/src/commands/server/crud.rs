@@ -6,7 +6,7 @@ fn pad_to_display_width(value: &str, width: usize) -> String {
     format!("{value}{}", " ".repeat(width.saturating_sub(value.width())))
 }
 
-fn removal_option_label(name: &str, entry: &crate::config::ServerEntry) -> String {
+fn revocation_option_label(name: &str, entry: &crate::config::ServerEntry) -> String {
     match entry.description.as_deref().map(str::trim) {
         Some(description) if !description.is_empty() => {
             format!("{name} ({description})  {}:{}", entry.host, entry.port)
@@ -15,19 +15,20 @@ fn removal_option_label(name: &str, entry: &crate::config::ServerEntry) -> Strin
     }
 }
 
-fn removal_prompt(name: &str, entry: &crate::config::ServerEntry) -> String {
+fn revocation_prompt(name: &str, entry: &crate::config::ServerEntry) -> String {
     if entry.native.is_some() {
-        format!(
-            "Revoke network membership and delegated approvals for {}?",
-            output::strong(name)
-        )
+        format!("Revoke network membership for {}?", output::strong(name))
     } else {
         format!("Remove {}?", output::strong(name))
     }
 }
 
-pub(super) async fn remove_server(name: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
-    let servers = crate::commands::helpers::load_management_servers(None, None).await?;
+pub(super) async fn revoke_server(
+    name: Option<&str>,
+    network: Option<&str>,
+    assume_yes: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let servers = crate::commands::helpers::load_management_servers(None).await?;
 
     if servers.is_empty() {
         output::error("No servers configured.");
@@ -38,36 +39,41 @@ pub(super) async fn remove_server(name: Option<&str>) -> Result<(), Box<dyn std:
         return Ok(());
     }
 
+    let networks = crate::config::LocalNetworks::load()?;
     if let Some(name) = name {
-        if !servers.contains(name) {
-            return Err(format!("Server '{}' not found.", name).into());
-        }
+        let name =
+            &crate::commands::helpers::resolve_server_selector(&networks, &servers, name, network)?;
 
         if output::is_dry_run() {
-            output::dry_run_skip(&format!("Remove server {}", output::strong(name)));
+            output::dry_run_skip(&format!(
+                "Revoke network membership for {}",
+                output::strong(name)
+            ));
             return Ok(());
         }
 
-        let confirm = output::confirm(&removal_prompt(name, servers.get(name).unwrap()), false)?;
-
-        if !confirm {
+        refuse_last_server(name, servers.get(name).unwrap(), &servers, assume_yes)?;
+        if !assume_yes
+            && !output::confirm(&revocation_prompt(name, servers.get(name).unwrap()), false)?
+        {
             output::operation_cancelled();
             return Ok(());
         }
 
-        remove_entry(name, servers.get(name).unwrap())?;
+        revoke_entry(name, servers.get(name).unwrap())?;
 
-        output::success(&format!("Removed {}", output::strong(name)));
+        output::success(&format!("Revoked {}", output::strong(name)));
         return Ok(());
     }
 
     if !output::is_interactive() {
         return Err(
-            "No server name provided and selection requires an interactive terminal. Run 'tako network server remove <name>'."
+            "No server name provided and selection requires an interactive terminal. Run 'tako network server revoke <name>'."
                 .into(),
         );
     }
 
+    let choices = crate::commands::helpers::server_choices(&networks, &servers, network)?;
     let mut step = 0;
     let mut selected_name = String::new();
 
@@ -75,21 +81,19 @@ pub(super) async fn remove_server(name: Option<&str>) -> Result<(), Box<dyn std:
         match step {
             // Step 0: Select server
             0 => {
-                let mut names = servers.names();
-                names.sort_unstable();
-                let options: Vec<(String, String)> = names
-                    .into_iter()
+                let options: Vec<(String, String)> = choices
+                    .iter()
                     .filter_map(|server_name| {
                         servers.get(server_name).map(|entry| {
                             (
-                                removal_option_label(server_name, entry),
-                                server_name.to_string(),
+                                revocation_option_label(server_name, entry),
+                                server_name.clone(),
                             )
                         })
                     })
                     .collect();
 
-                match output::select("Select server to remove", None, options) {
+                match output::select("Select server to revoke", None, options) {
                     Ok(name) => {
                         output::muted(&format!("Server: {name}"));
                         selected_name = name;
@@ -101,13 +105,24 @@ pub(super) async fn remove_server(name: Option<&str>) -> Result<(), Box<dyn std:
             }
             // Step 1: Confirm
             1 => {
-                match output::confirm(
-                    &removal_prompt(&selected_name, servers.get(&selected_name).unwrap()),
-                    false,
-                ) {
+                refuse_last_server(
+                    &selected_name,
+                    servers.get(&selected_name).unwrap(),
+                    &servers,
+                    assume_yes,
+                )?;
+                let confirmed = if assume_yes {
+                    Ok(true)
+                } else {
+                    output::confirm(
+                        &revocation_prompt(&selected_name, servers.get(&selected_name).unwrap()),
+                        false,
+                    )
+                };
+                match confirmed {
                     Ok(true) => {
-                        remove_entry(&selected_name, servers.get(&selected_name).unwrap())?;
-                        output::success(&format!("Removed {}", output::strong(&selected_name)));
+                        revoke_entry(&selected_name, servers.get(&selected_name).unwrap())?;
+                        output::success(&format!("Revoked {}", output::strong(&selected_name)));
                         return Ok(());
                     }
                     Ok(false) => {
@@ -125,20 +140,53 @@ pub(super) async fn remove_server(name: Option<&str>) -> Result<(), Box<dyn std:
     }
 }
 
-fn remove_entry(
+/// Revoking a network's last server leaves nothing to deploy to and no
+/// server to admit or recover clients, so it needs `--yes`, as removal does.
+fn refuse_last_server(
+    name: &str,
+    entry: &crate::config::ServerEntry,
+    servers: &crate::config::ServerInventory,
+    assume_yes: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(target) = &entry.native else {
+        return Ok(());
+    };
+    // Unlike removal, which deletes data, membership that cannot be refreshed
+    // does not block a revocation: an unreachable server is often why it is
+    // revoked. The inventory or a successful refresh must show no other one.
+    if !super::remove::is_last_server(servers, entry)
+        && !matches!(super::remove::other_server_remains(target), Ok(false))
+    {
+        return Ok(());
+    }
+    let reason = format!("is the last server in network {}", target.network.alias);
+    if !assume_yes {
+        return Err(format!(
+            "{name} {reason}. Revoking it leaves nothing to deploy to and no server to recover client access from. Pass --yes to revoke it anyway."
+        )
+        .into());
+    }
+    output::warning(&format!("{} {reason}", output::strong(name)));
+    Ok(())
+}
+
+fn revoke_entry(
     name: &str,
     entry: &crate::config::ServerEntry,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if output::is_dry_run() {
-        output::dry_run_skip(&format!("Remove server {}", output::strong(name)));
+        output::dry_run_skip(&format!(
+            "Revoke network membership for {}",
+            output::strong(name)
+        ));
         return Ok(());
     }
     if let Some(target) = &entry.native {
         tokio::task::block_in_place(|| {
             crate::network::revocation::run(&target.network, &target.server_id.to_string())?;
-            if let Err(error) = crate::network::secrets::pull(&target.network, None) {
+            if let Err(error) = crate::network::state::pull(&target.network, None) {
                 output::hint(&format!(
-                    "Membership changed; refresh the secret cache with `tako network sync`: {error}"
+                    "Membership changed; refresh network state with `tako network sync`: {error}"
                 ));
             }
             Ok(())
@@ -149,7 +197,7 @@ fn remove_entry(
 }
 
 pub(super) async fn list_servers() -> Result<(), Box<dyn std::error::Error>> {
-    let servers = crate::commands::helpers::load_management_servers(None, None).await?;
+    let servers = crate::commands::helpers::load_management_servers(None).await?;
 
     if servers.is_empty() {
         if output::is_json() {
@@ -204,7 +252,7 @@ pub(super) async fn list_servers() -> Result<(), Box<dyn std::error::Error>> {
                 serde_json::json!({
                     "name": name,
                     "host": entry.host,
-                    "network": entry.native.as_ref().map(|target| &target.network.name),
+                    "network": entry.native.as_ref().map(|target| &target.network.alias),
                     "port": entry.port,
                     "http_port": entry.http_port,
                     "https_port": entry.https_port,
@@ -263,12 +311,16 @@ pub(super) async fn list_servers() -> Result<(), Box<dyn std::error::Error>> {
 
 pub(super) async fn restart_server(
     name: &str,
+    network: Option<&str>,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::ssh::{SshClient, SshConfig};
 
-    let servers = crate::commands::helpers::load_management_servers(None, None).await?;
+    let servers = crate::commands::helpers::load_management_servers(None).await?;
 
+    let networks = crate::config::LocalNetworks::load()?;
+    let name =
+        &crate::commands::helpers::resolve_server_selector(&networks, &servers, name, network)?;
     let server = servers
         .get(name)
         .ok_or_else(|| format!("Server '{}' not found.", name))?;

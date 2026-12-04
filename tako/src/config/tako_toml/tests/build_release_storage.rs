@@ -183,6 +183,52 @@ storages = { uploads = "prod_uploads", cache = "local" }
 }
 
 #[test]
+fn channel_replay_database_is_optional_and_scoped_to_each_environment() {
+    let config = TakoToml::parse(
+        r#"
+[envs.production]
+route = "chat.example.com"
+[envs.production.channels]
+db = "chat-prod-replay"
+
+[envs.staging]
+route = "staging.example.com"
+[envs.staging.channels]
+db = "chat_stage2-"
+
+[envs.development]
+"#,
+    )
+    .unwrap();
+
+    for (name, expected) in [
+        ("production", Some("chat-prod-replay")),
+        ("staging", Some("chat_stage2-")),
+        ("development", None),
+    ] {
+        let env = &config.envs[name];
+        assert_eq!(env.channels.as_ref().map(|c| c.db.as_str()), expected);
+        assert!(env.databases.is_empty());
+    }
+}
+
+#[test]
+fn channel_replay_database_rejects_invalid_names_and_fields() {
+    let table = "[envs.development.channels]";
+    for name in ["", "Chat", "9chat", "chat.db", " chat ", &"a".repeat(64)] {
+        let err = TakoToml::parse(&format!("{table}\ndb = '{name}'")).unwrap_err();
+        assert!(err.to_string().contains("database name"), "{err}");
+    }
+    for (fields, expected) in [
+        ("", "missing field `db`"),
+        ("database = 'chat'", "unknown field `database`"),
+    ] {
+        let err = TakoToml::parse(&format!("{table}\n{fields}")).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}
+
+#[test]
 fn parses_backup_storage_reference() {
     let config = TakoToml::parse(
         r#"
@@ -209,9 +255,12 @@ backup = { storage = "r2" }
 }
 
 #[test]
-fn backup_database_paths_are_explicit_and_validated_in_each_scope() {
-    let config = |paths: &str| {
-        format!(
+fn backup_database_lists_point_to_hosted_databases() {
+    for paths in [
+        r#"databases = ["app.sqlite"]"#,
+        r#"shared_databases = ["team/orders.db"]"#,
+    ] {
+        let err = TakoToml::parse(&format!(
             r#"
 name = "demo"
 [storages.backups]
@@ -223,22 +272,10 @@ region = "local"
 route = "demo.example.test"
 backup = {{ storage = "backups", {paths} }}
 "#
-        )
-    };
-    let parsed = TakoToml::parse(&config(
-        r#"databases = ["app.sqlite"], shared_databases = ["team/orders.db"]"#,
-    ))
-    .unwrap();
-    let backup = parsed.envs["production"].backup.as_ref().unwrap();
-    assert_eq!(backup.databases, ["app.sqlite"]);
-    assert_eq!(backup.shared_databases, ["team/orders.db"]);
-    for paths in [
-        r#"databases = ["../private.db"]"#,
-        r#"shared_databases = ["/absolute.db"]"#,
-        r#"shared_databases = ["a.db", "a.db"]"#,
-        r#"databases = ["a.db-wal"]"#,
-    ] {
-        assert!(TakoToml::parse(&config(paths)).is_err(), "{paths}");
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("tako db import"), "{err}");
     }
 }
 
@@ -503,11 +540,8 @@ fn compose_validates_deployment_boundaries() {
     let base = r#"
 [compose]
 file = "compose.yaml"
-service = "web"
-port = 8080
 [envs.production]
 servers = ["one"]
-route = "compose.example.com"
 "#;
     TakoToml::parse(base).unwrap();
     assert!(TakoToml::parse(&base.replace("[\"one\"]", "[\"one\", \"two\"]")).is_err());
@@ -533,4 +567,121 @@ fn container_runtime_rejects_invalid_paths_and_health() {
             "{options}"
         );
     }
+}
+
+#[test]
+fn compose_loads_service_routes_and_local_app_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tako.toml"),
+        "name = 'shop'\n[compose]\nfile = 'compose.yaml'\n[envs.production]\nservers = ['prod']\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("compose.yaml"), "services:\n  web:\n    image: nginx\n    x-tako:\n      envs:\n        production:\n          route: example.com\n  api:\n    image: nginx\n    x-tako:\n      envs:\n        production:\n          route: api.example.com\n  private:\n    image: nginx\n    x-tako: {http: true}\n  redis:\n    image: redis\n").unwrap();
+    let config = TakoToml::load_from_dir(dir.path()).unwrap();
+    assert_eq!(
+        config.get_routes("production").unwrap(),
+        ["api.example.com", "example.com"]
+    );
+    let compose = config.compose.unwrap();
+    assert_eq!(compose.services.len(), 3);
+    assert!(!compose.services.contains_key("redis"));
+    let dev = compose.for_local_environment("development", "shop-preview.tako", Some("shop.tako"));
+    assert_eq!(
+        dev.routes("development"),
+        [
+            "api.shop-preview.tako",
+            "private.shop-preview.tako",
+            "web.shop-preview.tako"
+        ]
+    );
+    assert!(TakoToml::parse("[compose]\nfile='compose.yaml'\nport=3000").is_err());
+    std::fs::write(
+        dir.path().join("compose.yaml"),
+        "services:\n  private:\n    image: nginx\n    x-tako: {}\n",
+    )
+    .unwrap();
+    let error = TakoToml::load_from_dir(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("`http: true`"), "{error}");
+    assert!(
+        TakoToml::parse("[compose]\nfile='compose.yaml'\n[envs.production]\nroute='example.com'")
+            .is_err()
+    );
+}
+
+#[test]
+fn kv_bindings_parse_and_share_names_with_databases() {
+    let config = TakoToml::parse(
+        "[envs.production]\nroute = \"shop.example.com\"\ndb = { main = \"main\" }\nkv = { auth = \"sessions\" }\n",
+    )
+    .unwrap();
+    assert_eq!(config.envs["production"].kv["auth"], "sessions");
+
+    let shared = TakoToml::parse(
+        "[envs.production]\nroute = \"shop.example.com\"\ndb = { main = \"main\" }\nkv = { main = \"sessions\" }\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        shared.contains("binds 'main' in both db and kv"),
+        "{shared}"
+    );
+
+    let invalid = TakoToml::parse(
+        "[envs.production]\nroute = \"shop.example.com\"\nkv = { Auth = \"sessions\" }\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        invalid.contains("must start with a lowercase letter"),
+        "{invalid}"
+    );
+
+    let replay = TakoToml::parse(
+        "[envs.production]\nroute = \"shop.example.com\"\nkv = { auth = \"sessions\" }\nchannels.db = \"sessions\"\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        replay.contains("channel replay needs a SQLite database"),
+        "{replay}"
+    );
+}
+
+#[test]
+fn kv_stores_take_their_backup_storage_from_their_own_table_or_the_environment() {
+    let storages = "[storages.kv_backups]\nprovider = \"s3\"\nbucket = \"b\"\nendpoint = \"https://s3.example.test\"\nregion = \"auto\"\n\n[storages.env_backups]\nprovider = \"s3\"\nbucket = \"e\"\nendpoint = \"https://s3.example.test\"\nregion = \"auto\"\n";
+    let config = TakoToml::parse(&format!(
+        "[envs.production]\nroute = \"shop.example.com\"\nkv = {{ auth = \"sessions\", limits = \"rate-limits\" }}\nbackup = {{ storage = \"env_backups\" }}\n\n[kv.sessions]\nbackup = \"kv_backups\"\n\n{storages}"
+    ))
+    .unwrap();
+    assert_eq!(config.kv["sessions"].backup.as_deref(), Some("kv_backups"));
+    assert_eq!(
+        crate::commands::storage::database_backup_setting(&config, "production", "sessions"),
+        Some(("kv_backups".into(), "[kv.sessions].backup".into()))
+    );
+    assert_eq!(
+        crate::commands::storage::database_backup_setting(&config, "production", "rate-limits"),
+        Some((
+            "env_backups".into(),
+            "[envs.production].backup.storage".into()
+        ))
+    );
+
+    let missing = TakoToml::parse("[kv.sessions]\nbackup = \"nowhere\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        missing.contains("[kv.sessions].backup references missing storage"),
+        "{missing}"
+    );
+    let both = TakoToml::parse(&format!(
+        "[db.sessions]\nbackup = \"kv_backups\"\n\n[kv.sessions]\nbackup = \"kv_backups\"\n\n{storages}"
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        both.contains("both [db.sessions] and [kv.sessions]"),
+        "{both}"
+    );
 }

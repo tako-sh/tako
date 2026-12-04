@@ -1,5 +1,6 @@
 use super::*;
 use crate::invitation::{ClaimInvitation, CreateInvitation};
+use subtle::ConstantTimeEq;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -7,7 +8,7 @@ struct StoredInvitation {
     grant: CreateInvitation,
     approver: DeviceId,
     #[serde(default)]
-    independent_admin: bool,
+    independent_root: bool,
     claim: Option<crate::EnrollmentRequest>,
 }
 
@@ -32,11 +33,17 @@ impl<S: RegistryStore> ServerRuntime<S> {
         self.advance_clock(now)?;
         let snapshot = self.snapshot()?;
         self.require_server(&snapshot, now)?;
-        if !grant.permissions.network_admin
-            || !grant.permissions.server_admin
-            || grant.member_expires_at.is_some()
-        {
+        if !grant.permissions.is_full() || grant.member_expires_at.is_some() {
             return Err(RuntimeError::Denied);
+        }
+        // Recovery adds a client; replacing an active one goes through a full client.
+        let names = snapshot.client_names();
+        if snapshot.effective_members(now)?.keys().any(|id| {
+            names
+                .get(id)
+                .is_some_and(|name| name.eq_ignore_ascii_case(grant.client.as_str()))
+        }) {
+            return Err(RuntimeError::Conflict("client name"));
         }
         self.store_invitation(grant, self.config.server_id.clone(), true, snapshot, now)
     }
@@ -45,12 +52,12 @@ impl<S: RegistryStore> ServerRuntime<S> {
         &mut self,
         grant: CreateInvitation,
         approver: DeviceId,
-        independent_admin: bool,
+        independent_root: bool,
         snapshot: RegistrySnapshot,
         now: u64,
     ) -> RuntimeResult<RpcResponse> {
         grant.permissions.validate()?;
-        if !independent_admin {
+        if !independent_root {
             let parent = snapshot
                 .effective_members(now)?
                 .get(&approver)
@@ -85,47 +92,40 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 "invitation issuer requires HTTPS pin",
             ));
         }
-        self.db.execute(
-            "DELETE FROM invitations WHERE expires<=?1",
-            [sql_time(now)?],
-        )?;
-        let previous: Option<String> = self
-            .db
-            .query_row(
-                "SELECT payload FROM invitations WHERE id=?1",
-                [grant.id.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?;
+        // One write transaction: expired invitations are collected, then this
+        // one is matched or added; an error leaves the journal unchanged.
+        let id = grant.id.to_string();
+        let txn = write(&self.db)?;
+        INVITATIONS.purge_through(&txn, journal_time(now)?)?;
+        let previous = txn
+            .open_table(INVITATIONS.0)?
+            .get(id.as_str())?
+            .map(|row| row.value().1.to_owned());
         if let Some(previous) = previous {
             let previous: StoredInvitation = serde_json::from_str(&previous)?;
             if previous.grant != grant
                 || previous.approver != approver
-                || previous.independent_admin != independent_admin
+                || previous.independent_root != independent_root
             {
                 return Err(RuntimeError::Conflict("invitation ID"));
             }
         } else {
-            let count: i64 = self
-                .db
-                .query_row("SELECT count(*) FROM invitations", [], |r| r.get(0))?;
-            if count >= self.config.limits.max_pending as i64 {
+            if INVITATIONS.count(&txn)? >= self.config.limits.max_pending as u64 {
                 return Err(RuntimeError::Capacity("invitations"));
             }
-            self.db.execute(
-                "INSERT INTO invitations VALUES (?1, ?2, ?3)",
-                params![
-                    grant.id.to_string(),
-                    sql_time(grant.expires_at)?,
-                    serde_json::to_string(&StoredInvitation {
-                        grant: grant.clone(),
-                        approver,
-                        independent_admin,
-                        claim: None
-                    })?
-                ],
+            INVITATIONS.put(
+                &txn,
+                &id,
+                journal_time(grant.expires_at)?,
+                &serde_json::to_string(&StoredInvitation {
+                    grant: grant.clone(),
+                    approver,
+                    independent_root,
+                    claim: None,
+                })?,
             )?;
         }
+        txn.commit()?;
         Ok(RpcResponse::InvitationCreated { id: grant.id })
     }
 
@@ -141,19 +141,18 @@ impl<S: RegistryStore> ServerRuntime<S> {
         {
             return Err(RuntimeError::Denied);
         }
-        let payload: Option<String> = self
-            .db
-            .query_row(
-                "SELECT payload FROM invitations WHERE id=?1 AND expires>?2",
-                params![claim.id.to_string(), sql_time(now)?],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let mut invitation: StoredInvitation =
-            serde_json::from_str(&payload.ok_or(RuntimeError::PendingUnavailable)?)?;
-        if !openssl::memcmp::eq(
-            claim.token.hash()?.as_bytes(),
-            invitation.grant.token_hash.as_bytes(),
+        let live = journal_time(now)?;
+        let payload = INVITATIONS
+            .get(&self.db, &claim.id.to_string())?
+            .and_then(|(expires, payload)| (expires > live).then_some(payload))
+            .ok_or(RuntimeError::PendingUnavailable)?;
+        let mut invitation: StoredInvitation = serde_json::from_str(&payload)?;
+        if !bool::from(
+            claim
+                .token
+                .hash()?
+                .as_bytes()
+                .ct_eq(invitation.grant.token_hash.as_bytes()),
         ) {
             return Err(RuntimeError::Authentication);
         }
@@ -171,12 +170,13 @@ impl<S: RegistryStore> ServerRuntime<S> {
             permissions: invitation.grant.permissions.clone(),
             expires_at: invitation.grant.expires_at,
             member_expires_at: invitation.grant.member_expires_at,
+            client: Some(invitation.grant.client.clone()),
         };
         self.check_grant(
             &Entitlement {
                 grant: grant.clone(),
                 approver: invitation.approver.clone(),
-                independent_admin: invitation.independent_admin,
+                independent_root: invitation.independent_root,
                 candidate: None,
             },
             &snapshot,
@@ -185,14 +185,17 @@ impl<S: RegistryStore> ServerRuntime<S> {
         // Bind before any next step. A failed response can only resume this same
         // signed enrollment; the token cannot admit a second device.
         invitation.claim = Some(claim.request);
-        self.db.execute(
-            "UPDATE invitations SET payload=?1 WHERE id=?2",
-            params![serde_json::to_string(&invitation)?, claim.id.to_string()],
+        let txn = write(&self.db)?;
+        INVITATIONS.update(
+            &txn,
+            &claim.id.to_string(),
+            &serde_json::to_string(&invitation)?,
         )?;
+        txn.commit()?;
         self.approve_pending_with_authority(
             grant,
             invitation.approver,
-            invitation.independent_admin,
+            invitation.independent_root,
             snapshot,
             now,
         )

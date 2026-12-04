@@ -131,8 +131,13 @@ fn target<'a>(
             .map(|member| (member.device_id.clone(), member))
             .collect()
     };
+    let names = snapshot.client_names();
     let mut matches = members.into_values().filter(|member| {
-        member.device_id.to_string() == device || member.request.name.as_str() == device
+        member.device_id.to_string() == device
+            || match names.get(&member.device_id) {
+                Some(client) => client.eq_ignore_ascii_case(device),
+                None => member.request.name.as_str() == device,
+            }
     });
     match (matches.next(), matches.next()) {
         (Some(member), None) => Ok(member),
@@ -309,7 +314,7 @@ fn publish(
     result.map_err(|error| {
         format!(
         "Revocation {} remains pending with issuer {}; retry device {} on network '{}': {error}",
-        journal.expected.id, journal.issuer, journal.expected.target, alias.name
+        journal.expected.id, journal.issuer, journal.expected.target, alias.alias
     ).into()
     })
 }

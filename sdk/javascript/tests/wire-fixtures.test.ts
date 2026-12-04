@@ -10,6 +10,9 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { setChannelSocketCloser, setChannelSocketPublisher } from "../src/channels";
 import { defineChannel } from "../src/channels/define";
+import { loadDb } from "../src/db";
+import { loadKv } from "../src/kv";
+import { cache } from "../src/cache";
 import { call, channel, setNetworkCaller, workflow } from "../src/network";
 import { defineStore } from "../src/stores/define";
 import { initBootstrapFromFd } from "../src/tako/secrets-fd";
@@ -164,7 +167,20 @@ describe("workflow commands match the wire fixtures", () => {
       "wait_for_event-no_timeout",
       () => client.waitForEvent(RUN_ID, CLAIM, "approval", "order-approved", null),
     ],
+    [
+      "wait_for_run",
+      () =>
+        client.waitForRun(
+          RUN_ID,
+          CLAIM,
+          `__workflow:${JSON.stringify(["", 0])}:outcome`,
+          "send-email",
+          "child:run-2",
+          new Date(AT_MS + 30_000),
+        ),
+    ],
     ["signal", () => client.signal("order-approved", { orderId: "42" })],
+    ["signal-run", () => client.signalRun(RUN_ID, "order-approved", { orderId: "42" })],
   ];
 
   for (const [name, send] of cases) {
@@ -172,6 +188,7 @@ describe("workflow commands match the wire fixtures", () => {
       // Replies the call can parse; the shapes are checked below.
       if (name.startsWith("enqueue_run")) socket.reply("replies/enqueue_run.json");
       if (name === "signal") socket.reply("replies/signal.json");
+      if (name === "signal-run") socket.reply("replies/signal-run.json");
       if (name === "claim_run" || name === "get_run_result") socket.reply("replies/ok-null.json");
       await send();
       expect(socket.take()).toEqual(fixture(`commands/${name}.json`));
@@ -193,6 +210,47 @@ describe("channel, store, and network commands match the wire fixtures", () => {
     setChannelSocketPublisher(null);
     setChannelSocketCloser(null);
     setNetworkCaller(null);
+  });
+
+  test("cache commands preserve JSON null and distinguish misses", async () => {
+    await cache.put("profile:1", null, { ttl: 60_000 });
+    expect(socket.take()).toEqual(fixture("commands/cache-put.json"));
+    socket.reply("replies/cache-hit-null.json");
+    expect(await cache.get("profile:1")).toBeNull();
+    expect(socket.take()).toEqual(fixture("commands/cache-get.json"));
+    await cache.delete("profile:1");
+    expect(socket.take()).toEqual(fixture("commands/cache-delete.json"));
+    socket.reply("replies/ok-null.json");
+    expect(await cache.get("profile:1", { shared: false })).toBeUndefined();
+    expect(socket.take()).toEqual(fixture("commands/cache-get.json"));
+    socket.reply("replies/ok-null.json");
+    expect(await cache.get("catalog:v1", { shared: true })).toBeUndefined();
+    expect(socket.take()).toEqual(fixture("commands/cache-get-shared.json"));
+  });
+
+  test("kv commands carry the binding token and an optional TTL", async () => {
+    injectBootstrap({ token: "t", secrets: {}, kv: { sessions: { token: "kv-token-example" } } });
+    try {
+      const sessions = loadKv()["sessions"]!;
+      await sessions.put("session:1", { user: "u1" }, { ttl: 86_400_000 });
+      expect(socket.take()).toEqual(fixture("commands/kv-put.json"));
+      await sessions.put("settings", 1);
+      expect(socket.take()).toEqual(fixture("commands/kv-put-no-ttl.json"));
+      socket.reply("replies/cache-hit-null.json");
+      expect(await sessions.get("session:1")).toBeNull();
+      expect(socket.take()).toEqual(fixture("commands/kv-get.json"));
+      socket.reply("replies/ok-null.json");
+      expect(await sessions.get("session:1")).toBeUndefined();
+      expect(socket.take()).toEqual(fixture("commands/kv-get.json"));
+      await sessions.delete("session:1");
+      expect(socket.take()).toEqual(fixture("commands/kv-delete.json"));
+      socket.reply("replies/error-unavailable.json");
+      const refused = await sessions.put("session:1", 1).catch((e: unknown) => e);
+      expect((refused as TakoError).reason).toBe("unavailable");
+      expect(socket.take()).toBeDefined();
+    } finally {
+      injectBootstrap({ token: null, secrets: {} });
+    }
   });
 
   test("channel_publish", async () => {
@@ -313,6 +371,26 @@ describe("reply fixtures parse to the expected values", () => {
     expect(await client.signal("order-approved", null)).toBe(2);
   });
 
+  test("a run-addressed signal returns what happened to the payload", async () => {
+    socket.reply("replies/signal-run.json");
+    expect(await client.signalRun(RUN_ID, "order-approved", null)).toBe("buffered");
+    socket.reply("replies/ok-null.json");
+    const err = await client.signalRun(RUN_ID, "order-approved", null).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(TakoError);
+    expect((err as TakoError).code).toBe("TAKO_PROTOCOL");
+  });
+
+  test("wait_for_event reports whether a buffered signal satisfied the wait", async () => {
+    socket.reply("replies/wait_for_event.json");
+    socket.reply("replies/wait_for_event-delivered.json");
+    socket.reply("replies/ok.json");
+    const wait = () => client.waitForEvent(RUN_ID, CLAIM, "approval", "order-approved", null);
+    expect(await wait()).toEqual({ delivered: false });
+    expect(await wait()).toEqual({ delivered: true });
+    // An older server replies with an empty object.
+    expect(await wait()).toEqual({ delivered: false });
+  });
+
   test("worker writes resolve on the ok reply", async () => {
     socket.reply("replies/ok.json");
     expect(await client.heartbeat(RUN_ID, CLAIM, 30_000)).toBeUndefined();
@@ -323,7 +401,7 @@ describe("reply fixtures parse to the expected values", () => {
     .sort();
 
   test("every error fixture is covered", () => {
-    expect(errorFixtures.length).toBeGreaterThanOrEqual(9);
+    expect(errorFixtures.length).toBeGreaterThanOrEqual(10);
   });
 
   for (const name of errorFixtures) {
@@ -347,14 +425,25 @@ describe("bootstrap fixture", () => {
     injectBootstrap({ token: null, secrets: {} });
   });
 
-  test("populates the token, secrets, and storage bindings", () => {
+  test("populates the token, secrets, storage, database, and KV bindings", () => {
     const text = readFileSync(join(WIRE_DIR, "bootstrap.json"), "utf8");
     initBootstrapFromFd(() => text);
-    const envelope = fixture("bootstrap.json") as { storages: Record<string, unknown> };
+    const envelope = fixture("bootstrap.json") as {
+      storages: Record<string, unknown>;
+      databases: Record<string, { url: string; authToken: string }>;
+      kv: Record<string, { token: string }>;
+    };
     expect(getInternalToken()).toBe("tok-abc");
     const secrets = loadSecrets<Record<string, string>>();
     expect(secrets["DATABASE_URL"]).toBe("postgres://db/app");
     expect(secrets["API_KEY"]).toBe("key-123");
     expect({ ...getStorageBindings() }).toEqual(envelope.storages);
+    const main = loadDb()["main"];
+    expect(main?.url).toBe(envelope.databases["main"]!.url);
+    expect(main?.authToken).toBe(envelope.databases["main"]!.authToken);
+    const sessions = loadKv()["sessions"];
+    expect(sessions).toBeDefined();
+    expect(JSON.stringify(sessions)).toBe(JSON.stringify({ kv: "sessions" }));
+    expect(JSON.stringify(sessions)).not.toContain(envelope.kv["sessions"]!.token);
   });
 });

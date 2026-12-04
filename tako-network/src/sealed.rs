@@ -1,13 +1,13 @@
 //! HPKE X-Wing / HKDF-SHA256 / AES-256-GCM key envelopes.
 //! Independently generated recipient keys; content encryption remains AES-256-GCM.
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit, Payload},
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hpke::{
     Deserializable, Kem, OpModeR, OpModeS, Serializable, aead::AesGcm256, kdf::HkdfSha256,
     kem::XWing,
-};
-use openssl::{
-    rand::rand_bytes,
-    symm::{Cipher, decrypt_aead, encrypt_aead},
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -48,7 +48,7 @@ fn decode(value: &str, max: usize) -> Result<Vec<u8>> {
 
 pub fn random_content_key() -> Result<Zeroizing<[u8; 32]>> {
     let mut key = Zeroizing::new([0; 32]);
-    rand_bytes(key.as_mut())?;
+    getrandom::fill(key.as_mut()).map_err(|_| invalid("randomness", "OS entropy unavailable"))?;
     Ok(key)
 }
 
@@ -58,16 +58,18 @@ impl Ciphertext {
             return Err(invalid("encrypted value", "too large"));
         }
         let mut nonce = [0; 12];
-        rand_bytes(&mut nonce)?;
-        let mut tag = [0; 16];
-        let value = encrypt_aead(
-            Cipher::aes_256_gcm(),
-            key,
-            Some(&nonce),
-            context,
-            plaintext,
-            &mut tag,
-        )?;
+        getrandom::fill(&mut nonce).map_err(|_| invalid("randomness", "OS entropy unavailable"))?;
+        let encrypted = Aes256Gcm::new(key.into())
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: context,
+                },
+            )
+            .map_err(|_| invalid("encrypted value", "encryption failed"))?;
+        // The wire envelope stores the tag separately; RustCrypto appends it.
+        let (value, tag) = encrypted.split_at(encrypted.len() - 16);
         Ok(Self {
             nonce: STANDARD.encode(nonce),
             value: STANDARD.encode(value),
@@ -88,16 +90,20 @@ impl Ciphertext {
         if context.len() > 4096 {
             return Err(invalid("encrypted value", "context too large"));
         }
-        decrypt_aead(
-            Cipher::aes_256_gcm(),
-            key,
-            Some(&decode(&self.nonce, 12)?),
-            context,
-            &decode(&self.value, MAX_SECRET_BYTES)?,
-            &decode(&self.tag, 16)?,
-        )
-        .map(Zeroizing::new)
-        .map_err(|_| invalid("encrypted value", "authentication failed"))
+        let nonce = Nonce::try_from(decode(&self.nonce, 12)?.as_slice())
+            .map_err(|_| invalid("encrypted value", "invalid nonce"))?;
+        let mut encrypted = decode(&self.value, MAX_SECRET_BYTES)?;
+        encrypted.extend_from_slice(&decode(&self.tag, 16)?);
+        Aes256Gcm::new(key.into())
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &encrypted,
+                    aad: context,
+                },
+            )
+            .map(Zeroizing::new)
+            .map_err(|_| invalid("encrypted value", "authentication failed"))
     }
 }
 
@@ -161,6 +167,47 @@ impl SealedValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_ciphertext_still_interoperates_with_openssl() {
+        use openssl::symm::{Cipher, decrypt_aead, encrypt_aead};
+        let key = random_content_key().unwrap();
+        let context = b"network/app/production/API_KEY/revision";
+        for plaintext in [Vec::new(), b"secret".to_vec(), vec![0x83; MAX_SECRET_BYTES]] {
+            let encrypted = Ciphertext::encrypt(&key, &plaintext, context).unwrap();
+            let nonce = STANDARD.decode(&encrypted.nonce).unwrap();
+            let value = STANDARD.decode(&encrypted.value).unwrap();
+            let tag = STANDARD.decode(&encrypted.tag).unwrap();
+            assert_eq!(
+                decrypt_aead(
+                    Cipher::aes_256_gcm(),
+                    key.as_slice(),
+                    Some(&nonce),
+                    context,
+                    &value,
+                    &tag
+                )
+                .unwrap(),
+                plaintext
+            );
+            let mut tag = [0; 16];
+            let value = encrypt_aead(
+                Cipher::aes_256_gcm(),
+                key.as_slice(),
+                Some(&nonce),
+                context,
+                &plaintext,
+                &mut tag,
+            )
+            .unwrap();
+            let compatible = Ciphertext {
+                nonce: STANDARD.encode(nonce),
+                value: STANDARD.encode(value),
+                tag: STANDARD.encode(tag),
+            };
+            assert_eq!(*compatible.decrypt(&key, context).unwrap(), plaintext);
+        }
+    }
 
     #[test]
     fn envelope_binds_recipient_context_and_every_ciphertext_component() {

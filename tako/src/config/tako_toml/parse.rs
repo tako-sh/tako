@@ -23,7 +23,44 @@ impl TakoToml {
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let content = fs::read_to_string(path.as_ref())
             .map_err(|e| ConfigError::FileRead(path.as_ref().to_path_buf(), e))?;
-        let config = Self::parse(&content)?;
+        let mut config = Self::parse(&content)?;
+        if let Some(compose) = &mut config.compose {
+            *compose = tako_compose::load_config(
+                path.as_ref()
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
+                &compose.file,
+            )
+            .map_err(ConfigError::Validation)?;
+            for (service, settings) in &compose.services {
+                for (environment, settings) in &settings.envs {
+                    for route in settings.routes() {
+                        if environment == "development" {
+                            crate::validation::validate_dev_route(
+                                &route,
+                                config.name.as_deref().unwrap_or("app"),
+                            )
+                            .map_err(|e| {
+                                ConfigError::Validation(format!("Compose service '{service}': {e}"))
+                            })?;
+                        } else {
+                            crate::validation::validate_route(&route).map_err(|e| {
+                                ConfigError::Validation(format!("Compose service '{service}': {e}"))
+                            })?;
+                        }
+                    }
+                }
+            }
+            if compose.has_sdk_services() {
+                validate_compose_sdk_workflows(&config.workflows)?;
+                for server in config.servers.per_server.values() {
+                    if let Some(workflows) = &server.workflows {
+                        validate_compose_sdk_workflows(workflows)?;
+                    }
+                }
+            }
+        }
         Ok(config)
     }
 
@@ -44,6 +81,16 @@ impl TakoToml {
         let (runtime, runtime_version_pin) = parse_runtime_spec(&raw)?;
         let container = parse_optional_string(&raw, "container")?;
         let image = parse_optional_string(&raw, "image")?;
+        if raw
+            .get("compose")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|table| table.keys().any(|key| key != "file"))
+        {
+            return Err(ConfigError::Validation(
+                "[compose] accepts only file; configure each service under x-tako in compose.yaml"
+                    .into(),
+            ));
+        }
         let compose = raw
             .get("compose")
             .map(|value| value.clone().try_into())
@@ -65,6 +112,8 @@ impl TakoToml {
         let workflows = parse_workflows_config(&raw, "workflows", true)?.unwrap_or_default();
         let images = parse_images_config(&raw)?;
         let storages = parse_storage_resources(&raw)?;
+        let databases = parse_database_resources(&raw, "db")?;
+        let kv = parse_database_resources(&raw, "kv")?;
         let mut config = TakoToml {
             name,
             schemas,
@@ -87,6 +136,8 @@ impl TakoToml {
             workflows,
             images,
             storages,
+            databases,
+            kv,
             ..TakoToml::default()
         };
 
@@ -116,11 +167,16 @@ impl TakoToml {
         // Parse [envs.*] sections
         if let Some(table) = parse_optional_table(&raw, "envs")? {
             for (env_name, env_value) in table {
-                let env_config: EnvConfig = toml::from_str(&toml::to_string(env_value)?)?;
-                if env_config.network.is_some()
-                    && env_value.get("servers").is_some()
-                    && env_config.servers.is_empty()
+                if let Some(backup) = env_value.get("backup")
+                    && (backup.get("databases").is_some()
+                        || backup.get("shared_databases").is_some())
                 {
+                    return Err(ConfigError::Validation(format!(
+                        "[envs.{env_name}].backup no longer lists SQLite files. Create a hosted database with `tako db create`, load the file with `tako db import`, and bind it in [envs.{env_name}].db. Hosted databases are backed up to the storage set in [db.<name>].backup."
+                    )));
+                }
+                let env_config: EnvConfig = toml::from_str(&toml::to_string(env_value)?)?;
+                if env_value.get("servers").is_some() && env_config.servers.is_empty() {
                     return Err(ConfigError::Validation(format!(
                         "[envs.{env_name}].servers is empty. List at least one server or omit the field to target the whole network."
                     )));
@@ -184,6 +240,35 @@ fn parse_storage_resources(raw: &toml::Value) -> Result<HashMap<String, StorageR
         resources.insert(name.clone(), resource);
     }
 
+    Ok(resources)
+}
+
+/// `[db.*]` or `[kv.*]`: per-database settings, keyed by name.
+fn parse_database_resources(
+    raw: &toml::Value,
+    section: &str,
+) -> Result<HashMap<String, DatabaseResourceConfig>> {
+    let mut resources = HashMap::new();
+    let Some(databases) = raw.get(section) else {
+        return Ok(resources);
+    };
+    let table = databases
+        .as_table()
+        .ok_or_else(|| ConfigError::Validation(format!("'{section}' must be a table")))?;
+    for (name, value) in table {
+        if section == "db"
+            && let Some(key) = ["id", "server", "access"]
+                .into_iter()
+                .find(|key| value.get(key).is_some())
+        {
+            return Err(ConfigError::Validation(format!(
+                "[db.{name}].{key} is no longer set in tako.toml: the network state records where each database lives. Remove it; `tako db list` shows the network's databases."
+            )));
+        }
+        let resource: DatabaseResourceConfig = toml::from_str(&toml::to_string(value)?)
+            .map_err(|e| ConfigError::Validation(format!("[{section}.{name}]: {e}")))?;
+        resources.insert(name.clone(), resource);
+    }
     Ok(resources)
 }
 
@@ -564,4 +649,21 @@ fn parse_string_array(raw: &toml::Value, key: &str) -> Result<Option<Vec<String>
         out.push(s.to_string());
     }
     Ok(Some(out))
+}
+
+/// Compose SDK workflow workers are always-on Compose services. Tako never
+/// spawns them, so worker commands, counts and concurrency do not apply.
+fn validate_compose_sdk_workflows(workflows: &WorkflowsConfig) -> Result<()> {
+    let configures_workers = |worker: &WorkflowWorkerConfig| {
+        worker.run.is_some() || worker.workers.is_some() || worker.concurrency.is_some()
+    };
+    if configures_workers(&workflows.base)
+        || !workflows.groups.is_empty()
+        || workflows.groups.values().any(configures_workers)
+    {
+        return Err(ConfigError::Validation(
+            "Compose groups with sdk: true services run workflow workers as Compose services; remove [workflows] run, workers, concurrency and worker groups (set TAKO_WORKFLOW_WORKER and TAKO_WORKER_CONCURRENCY in the worker's Compose environment)".into(),
+        ));
+    }
+    Ok(())
 }

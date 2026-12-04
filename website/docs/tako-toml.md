@@ -1,9 +1,9 @@
 ---
 title: "tako.toml Reference"
-description: "Look up Tako project configuration for identity, runtimes, builds, routes, variables, storage, backups, images, workflows, and deployment targets."
+description: "Look up Tako project configuration for identity, runtimes, builds, routes, variables, storage, databases, KV stores, backups, images, workflows, and deployment targets."
 ---
 
-`tako.toml` describes one app: identity, runtime, build, routes, variables, storage bindings, backups, SSL provider, source-IP policy, workflows, and target servers. App secrets, storage credentials, and provider credentials are encrypted in ignored `.tako/secrets.local.json` and encrypted network state, not stored in this file.
+`tako.toml` describes one app: identity, runtime, build, routes, variables, storage, database, and KV store bindings, backups, SSL provider, source-IP policy, workflows, networks, and target servers. App secrets, storage credentials, and provider credentials are encrypted in ignored `.tako/state.local.json` and encrypted network state, not stored in this file.
 
 App-scoped commands use `./tako.toml` by default. `-c path/to/config` selects another config file and treats that file's parent directory as the app directory.
 
@@ -58,7 +58,7 @@ App names are DNS-compatible. They use lowercase letters, numbers, and hyphens, 
 
 `[container_options]` supports `port` (default 3000), `sdk` (default true), `health_path` (default `/status`), optional `health_host` for plain images, `data_dir` (default `/tako/data`), optional `user = { uid = 1000, gid = 1000 }`, `secret_env = ["DATABASE_URL"]`, `command = ["arg"]`, and `entrypoint = "/program"`. Paths must be absolute, non-root paths without parent traversal. Options require `container` or `image`. See [Container releases](/docker/).
 
-`[compose]` requires `file`, `service`, and `port`; `health_path` defaults to `/`, and optional `health_host` sets the HTTP Host header. The Compose file must be inside the app directory. Each environment must target one server. See [Docker Compose](/docker-compose/) for networking, volumes, and update behavior.
+`[compose]` accepts only `file`, inside the app directory. A Compose project is an application group; services with `x-tako` are apps, and services without it remain ordinary Docker services. Put per-app routes in `services.<name>.x-tako.envs.<environment>` in Compose, using `route` or `routes` and optional `source_ip`. Group environments in `tako.toml` keep deployment settings and cannot define routes. Tako infers app ports from Compose exposure or image `EXPOSE` and uses Docker health checks. Each environment targets one server. See [Docker Compose](/docker-compose/) for networking, volumes, and update behavior.
 
 When `container`, `image`, or `[compose]` is set, native release fields are invalid: `main`, `start`, `assets`, `[build]`, and `[[build_stages]]`. For `container` and `image`, `tako dev` uses a CLI command override, the dev command, or runtime/preset dev defaults. For `[compose]`, `tako dev` builds and starts the Compose stack; configure commands and source mounts in Compose instead of a native dev command.
 
@@ -74,7 +74,7 @@ idle_timeout = 300
 ssl = "letsencrypt"
 source_ip = "auto"
 storages = { uploads = "prod_uploads" }
-backup = { storage = "private_backups", databases = ["app.sqlite"], shared_databases = ["accounts.sqlite"] }
+backup = { storage = "private_backups" }
 
 [envs.staging]
 routes = ["staging.example.com", "example.com/api/*"]
@@ -86,13 +86,14 @@ Each environment can use either `route` or `routes`, not both. Non-development d
 
 Routes support exact hosts, wildcard hosts, host-plus-path routes, and wildcard-plus-path routes. Path-only routes are invalid.
 
-Environment tables accept route declarations, `network`, `servers`, `storages`, `backup`, `source_ip`, `ssl`, `idle_timeout`, and `release`. Put environment variables in `[vars]` or `[vars.<env>]`, not in `[envs.<env>]`.
+Environment tables accept route declarations, `network`, `servers`, `storages`, `db`, `kv`, `channels`, `workflows`, `backup`, `source_ip`, `ssl`, `idle_timeout`, and `release`. Put environment variables in `[vars]` or `[vars.<env>]`, not in `[envs.<env>]`.
 
-`network` identifies a native network by its stable 32-character hexadecimal ID. Within that network, `servers` selects deployment hosts by enrolled name or server device ID. Omit `servers` to target every trusted server member. A supplied list must be nonempty, and every entry must identify exactly one trusted server. Native management uses pinned HTTPS. See [Native networks](/networks/).
+`[envs.<env>].network` is the stable 32-character lowercase hexadecimal network ID from `tako network list --json`. Local aliases are not accepted in the config. Set it explicitly or let the first deploy record its chosen network, then commit the config. `development` runs locally and cannot set `network`. See [Choose an environment's network](/networks/#choose-an-environments-network).
+
+Within the environment's network, `servers` selects deployment hosts by enrolled name or server device ID. Omit `servers` to target every trusted server in the network. A supplied list must be nonempty, and every entry must identify exactly one trusted server. Native management uses pinned HTTPS. See [Native networks](/networks/).
 
 ```toml
 [envs.production]
-network = "0123456789abcdef0123456789abcdef"
 servers = ["edge-a", "edge-b"]
 route = "app.example.com"
 ```
@@ -183,15 +184,78 @@ force_path_style = false
 public_base_url = "https://cdn.example.com/uploads"
 ```
 
-Top-level storage resources store non-secret metadata. S3 resources require `bucket`, `endpoint`, and `region`; endpoints and public base URLs must use HTTPS. Set `force_path_style = true` when your S3-compatible provider needs path-style bucket URLs instead of virtual-hosted bucket URLs. Credentials are set by `tako storages add` or `tako storages credentials` and stored encrypted in ignored `.tako/secrets.local.json` and encrypted network state.
+Top-level storage resources store non-secret metadata. S3 resources require `bucket`, `endpoint`, and `region`; endpoints and public base URLs must use HTTPS. Set `force_path_style = true` when your S3-compatible provider needs path-style bucket URLs instead of virtual-hosted bucket URLs. Credentials are set by `tako storage add` or `tako storage credentials` and stored encrypted in ignored `.tako/state.local.json` and encrypted network state.
 
 `local` is a built-in resource name. Bind to it with `storages = { uploads = "local" }`; do not declare `[storages.local]`. Local storage deploys only to single-server environments. In `development`, undeclared storage resources default to local storage.
+
+## Databases
+
+```toml
+[envs.production]
+db = { main = "main" }
+
+[envs.development]
+db = { main = "main" }
+
+# Optional: back this database up to another storage than backup.storage.
+[db.main]
+backup = "private_backups"
+```
+
+`[envs.<env>].db` maps app-facing binding names, read as `tako.db.<binding>`, to database names in the environment's network. On a one-server network a full client's deploy creates missing databases there. On a larger network, first run `tako db create <name> --server <server>` with full access; the database can live outside this app's target servers. Development uses local files in `.tako/data/databases/<database-name>.sqlite`. Without `[envs.development].db`, development binds the app SQL aliases from the other environments.
+
+`[db.<name>]` is optional and has one field:
+
+| Field    | Purpose                                                                                                                                                                                                                                                                                           |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `backup` | Private S3 storage resource that receives the database's encrypted continuous backups, instead of the deploying environment's `backup.storage`. It must use provider `s3` and no `public_base_url`. Without either, the database is not backed up; removing them and deploying stops its backups. |
+
+`id`, `server`, and `access` are rejected: run `tako db list` to see where databases live. Binding and database names start with a lowercase letter and contain lowercase letters, digits, `-`, and `_`, at most 63 characters. SQL migrations live in `migrations/` (see [Migrations](/databases/#migrations)). Container and Compose releases cannot expose app SQL bindings. See [Databases](/databases/).
+
+## Channel replay
+
+```toml
+[envs.production.channels]
+db = "chat-prod-replay"
+```
+
+The table is optional. When present, `db` is the name of a hosted SQLite database used by the channel runtime, not an app SQL alias. Without it, channel-capable deploys use a generated app/environment database. The same single-server creation and multi-server placement rules apply as for app databases. Multiple environments can explicitly name one database without sharing rooms. `tako dev` keeps replay in the project's `.tako/data/tako/channels.sqlite`. See [Deploy Replay Storage](/channels/#deploy-replay-storage) before changing a running environment's database.
+
+## Workflow Storage
+
+```toml
+[envs.production.workflows]
+db = "shop-workflows"
+```
+
+The table is optional. When present, `db` is the name of the hosted SQLite database that holds the environment's workflow runs; it is not an app SQL alias and app code never receives its token. Without it, a deploy of a release that runs workflows uses a generated app/environment database, created by a full client on a one-server network. On a larger network, create the database with `tako db create <name> --server <server>` and name it here. Channels and workflows may name the same database. `tako dev` keeps runs in the project's `.tako/data/tako/workflows.sqlite`. See [Workflows](/workflows/#storage-and-multiple-servers).
+
+## KV Stores
+
+```toml
+[envs.production]
+db = { main = "main" }
+kv = { auth = "sessions", limits = "rate-limits" }
+
+[envs.staging]
+kv = { auth = "sessions_staging" }
+
+# Optional: snapshot this store to another storage than backup.storage.
+[kv.sessions]
+backup = "private_backups"
+```
+
+`[envs.<env>].kv` maps app-facing binding names, read as `tako.kv.<binding>` (Go `tako.GetKV`, Rust `tako::kv`), to the names of KV stores created with `tako kv create`. Databases and KV stores share the network's records, so a deploy fails when the bound name is missing from the network or belongs to a database. An environment's `db` and `kv` share one set of binding names: binding a name in both is a validation error. Binding and store names follow the database naming rules.
+
+Development uses `[envs.development].kv` when it is set; otherwise it binds every `kv` name used by any environment, taking the store from the first environment in name order. `tako dev` and `tako run` serve those stores from `.tako/data/kv/<store-name>.redb`.
+
+`[kv.<name>]` is optional and has one field, `backup`: the private S3 storage resource that receives the store's encrypted snapshots, instead of the deploying environment's `backup.storage`, with the same rules as `[db.<name>].backup`. A name cannot have both a `[db.<name>]` and a `[kv.<name>]` table. `tako kv delete` removes a deleted store's bindings and `[kv.<name>]` table and preserves the rest of the file. Container and Compose releases cannot bind KV stores yet. See [KV stores](/kv/).
 
 ## Backups
 
 ```toml
 [envs.production]
-backup = { storage = "private_backups", databases = ["app.sqlite"], shared_databases = ["accounts.sqlite"] }
+backup = { storage = "private_backups" }
 
 [storages.private_backups]
 provider = "s3"
@@ -200,9 +264,9 @@ endpoint = "https://example.r2.cloudflarestorage.com"
 region = "auto"
 ```
 
-`databases` selects relative SQLite paths under `TAKO_DATA_DIR`; `shared_databases` selects paths under `TAKO_SHARED_DATA_DIR`. Both lists default to empty, allow up to 64 paths each, and reject duplicates, traversal, symlinks, and SQLite sidecar names. Selected databases use continuous encrypted backups. Shared declarations on the same server reuse one history and must use the same destination. Full app-directory archives are manual (`tako backups now`). See [Backups](/backups/) for restore commands and retention.
+`backup` names the default backup storage of the hosted databases and KV stores the environment binds, unless `[db.<name>].backup` or `[kv.<name>].backup` names another. Files in the app's data directories are not backed up. The former `databases` and `shared_databases` lists are rejected with instructions to move each file to a hosted database. See [Backups](/backups/) for restore commands and retention.
 
-Backup storage must be private S3-compatible storage. `public_base_url` and local storage are rejected for backups. Backup resources are not exposed to `tako.storages` unless they are also listed in `[envs.<env>].storages`. Backup archives preserve symlinks as symlinks.
+Backup storage must be private S3-compatible storage. `public_base_url` and local storage are rejected for backups. Backup resources are not exposed to `tako.storages` unless they are also listed in `[envs.<env>].storages`.
 
 ## SSL Credentials
 
@@ -213,10 +277,10 @@ Use `ssl = "cloudflare"` for Cloudflare Origin CA certificates. This also requir
 Set provider credentials with:
 
 ```bash
-tako credentials set ssl.cloudflare --env production
+tako credential set ssl.cloudflare --env production
 ```
 
-Provider credentials are encrypted in ignored `.tako/secrets.local.json` and encrypted network state, not stored in `tako.toml`.
+Provider credentials are encrypted in ignored `.tako/state.local.json` and encrypted network state, not stored in `tako.toml`.
 
 ## Workflows
 
@@ -236,7 +300,7 @@ Production supervises one scale-to-zero lane per JavaScript worker group, select
 
 The parser accepts `run` in named worker groups. It accepts `workers` and `concurrency` in `[workflows]`, `[workflows.<group>]`, `[servers.<server>.workflows]`, and `[servers.<server>.workflows.<group>]`. Parsed count/concurrency precedence is defaults (`workers = 0`, `concurrency = 10`), app base, app group, server base, then server group. These parsed counts and overrides do not yet control production supervision; do not rely on them to tune running workers. `run` must be a non-empty array of non-empty strings. Group and server names follow the app-name rules.
 
-In multi-server environments, JS workflows require `postgres_url` unless every workflow opts into local per-server execution. Go workflow deployments require `postgres_url` for multi-server environments. Native networks support bounded channel replication, presence leases, and invalidation fanout separately from workflow storage. Durable channel replay, presence, and store notifications can use SQLite across servers without `postgres_url`; ephemeral channels use memory-only delivery. Configured Postgres credentials remain in use and must be valid. See [Channels](/channels/#deploy-replay-storage) and [Workflows](/workflows/) for their separate storage requirements.
+Workflow runs live in a hosted database that every server of the environment shares. On a one-server network a full client's deploy creates it; on a larger network, create it with `tako db create <name> --server <server>` and name it in `[envs.<env>.workflows].db`. See [Workflows](/workflows/#storage-and-multiple-servers).
 
 ## Complete Example
 
@@ -261,7 +325,9 @@ API_URL = "https://staging-api.example.com"
 route = "app.example.com"
 servers = ["la", "nyc"]
 storages = { uploads = "prod_uploads" }
-backup = { storage = "private_backups", databases = ["app.sqlite"], shared_databases = ["accounts.sqlite"] }
+db = { main = "main" }
+kv = { auth = "sessions" }
+backup = { storage = "private_backups" }
 ssl = "letsencrypt"
 source_ip = "auto"
 

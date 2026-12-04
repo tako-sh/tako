@@ -25,11 +25,12 @@ fn invocations_require_server_attestation_and_bind_target_body_and_nonce() {
             verified,
             Approval {
                 kind: MemberKind::Laptop,
-                permissions: Permissions::default(),
+                permissions: Permissions::Deploy(Default::default()),
                 approved_by: Some(registry.network.initial_admin.clone()),
-                independent_admin: false,
+                independent_root: false,
                 created_at: 1,
                 expires_at: None,
+                client: Some(request.name.clone()),
             },
         )
         .unwrap();
@@ -135,15 +136,12 @@ pub(super) fn fixture() -> (RegistrySnapshot, LocalDeviceKeys, ServiceDirectory)
                     https_spki_sha256: None,
                     https_port: 443,
                 }),
-                permissions: Permissions {
-                    network_admin: true,
-                    server_admin: true,
-                    ..Default::default()
-                },
+                permissions: Permissions::Full,
                 approved_by: None,
-                independent_admin: false,
+                independent_root: false,
                 created_at: 1,
                 expires_at: None,
+                client: None,
             },
         )
         .unwrap();
@@ -178,7 +176,7 @@ fn private_host_requires_actual_destination_and_peer_even_for_local_app() {
     let lease = lease(&registry, &keys, &["api/prod"], 10);
     directory.replace(&registry, &[lease], 10).unwrap();
     let wg = IpAddr::V6(registry.network.id.address(&keys.wg_public_key().unwrap()));
-    let host = format!("api.prod.{}.tako.internal", registry.network.id);
+    let host = "api.prod.tako".to_string();
     assert_eq!(
         directory.route(&host, wg, wg, 10),
         PrivateRoute::Local("api/prod".parse().unwrap())
@@ -206,7 +204,7 @@ fn private_host_requires_actual_destination_and_peer_even_for_local_app() {
         PrivateRoute::Local("api/prod".parse().unwrap())
     );
     assert_eq!(
-        directory.route("unknown.tako.internal", wg, wg, 10),
+        directory.route("a.b.unknown.tako", wg, wg, 10),
         PrivateRoute::Forbidden
     );
     assert_eq!(
@@ -235,11 +233,15 @@ fn withdrawal_stale_replay_expiry_and_revocation_remove_placements() {
     assert!(directory.placements(&app, 20).is_empty());
     registry.members[0].expires_at = None;
     let id = registry.members[0].device_id.clone();
-    registry.revocations.push(
-        registry
-            .plan_revocation(tako_network::RevocationId::random().unwrap(), &id, &id, 15)
-            .unwrap(),
-    );
+    let revocation = tako_network::Revocation::of(
+        tako_network::RevocationId::random().unwrap(),
+        &registry.members[0],
+        id.clone(),
+        [id].into(),
+        15,
+    )
+    .unwrap();
+    registry.revocations.push(revocation);
     assert!(directory.replace(&registry, &[fresh], 15).is_err());
     assert!(directory.placements(&app, 15).is_empty());
 }
@@ -330,15 +332,16 @@ fn compose_may_relay_but_wireguard_requests_cannot_loop() {
         kind: member.kind.clone(),
         permissions: member.permissions.clone(),
         approved_by: Some(member.device_id.clone()),
-        independent_admin: false,
+        independent_root: false,
         created_at: 2,
         expires_at: None,
+        client: member.client.clone(),
     };
     member = registry.approve(verified, approval).unwrap();
     registry.members.push(member);
     let remote = lease(&registry, &remote_keys, &["api/prod"], 10);
     directory.replace(&registry, &[remote], 10).unwrap();
-    let host = format!("api.prod.{}.tako.internal", registry.network.id);
+    let host = "api.prod.tako".to_string();
     let local_ip = IpAddr::V6(registry.network.id.address(&keys.wg_public_key().unwrap()));
     let remote_ip = registry
         .network

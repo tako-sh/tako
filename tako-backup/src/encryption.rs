@@ -19,6 +19,19 @@ use zeroize::Zeroize;
 
 const MAGIC: &[u8; 8] = b"TAKOLTX1";
 
+/// The most an object holds: it is sealed as one AES-GCM message, which
+/// encrypts at most 2^39 - 256 bits (RFC 5116), just under 64 GiB.
+pub const MAX_SEALED_BYTES: u64 = (1 << 36) - 32;
+
+/// Fails for a payload larger than one object can hold.
+pub fn ensure_sealable(bytes: u64) -> Result<()> {
+    ensure!(
+        bytes <= MAX_SEALED_BYTES,
+        "{bytes} bytes is more than one encrypted object holds ({MAX_SEALED_BYTES} bytes, the AES-GCM limit)"
+    );
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Key {
     pub id: String,
@@ -117,6 +130,7 @@ fn mapped(file: &std::fs::File) -> Result<Bytes> {
 }
 
 fn seal_payload(key: &Key, context: &[u8], payload: PutPayload) -> Result<Bytes> {
+    ensure_sealable(payload.content_length() as u64)?;
     let mut file = tempfile::tempfile()?;
     let mut nonce = [0; 12];
     openssl::rand::rand_bytes(&mut nonce)?;
@@ -201,6 +215,48 @@ pub struct EncryptedStore {
 }
 
 impl EncryptedStore {
+    /// Seals `payload` like a PUT does, then uploads it in parts of
+    /// `part_bytes`, for objects too large for one request. Multipart
+    /// writes cannot be made conditional here, so unlike `put_opts` with
+    /// [`PutMode::Create`](object_store::PutMode::Create) this replaces an
+    /// existing object; the caller checks for one first.
+    pub async fn put_sealed_in_parts(
+        &self,
+        path: &ObjectPath,
+        payload: PutPayload,
+        part_bytes: usize,
+    ) -> object_store::Result<()> {
+        let key = self
+            .keys
+            .last()
+            .ok_or_else(|| error(anyhow::anyhow!("replica encryption key is missing")))?
+            .clone();
+        let context = self.context(path);
+        let sealed = tokio::task::spawn_blocking(move || seal_payload(&key, &context, payload))
+            .await
+            .map_err(error)?
+            .map_err(error)?;
+        let mut upload = self
+            .inner
+            .put_multipart_opts(path, PutMultipartOptions::default())
+            .await?;
+        let part_bytes = part_bytes.max(1);
+        let uploaded = async {
+            let mut offset = 0;
+            while offset < sealed.len() {
+                let end = (offset + part_bytes).min(sealed.len());
+                upload.put_part(sealed.slice(offset..end).into()).await?;
+                offset = end;
+            }
+            upload.complete().await.map(|_| ())
+        }
+        .await;
+        if uploaded.is_err() {
+            let _ = upload.abort().await;
+        }
+        uploaded
+    }
+
     pub fn new(inner: Arc<dyn ObjectStore>, keys: Vec<Key>, domain: String) -> Result<Self> {
         ensure!(!keys.is_empty(), "replica encryption key is missing");
         Ok(Self {
@@ -426,6 +482,13 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn objects_stop_at_the_aes_gcm_limit() {
+        assert!(ensure_sealable(MAX_SEALED_BYTES).is_ok());
+        let error = ensure_sealable(MAX_SEALED_BYTES + 1).unwrap_err();
+        assert!(error.to_string().contains("AES-GCM limit"), "{error}");
     }
 
     #[test]

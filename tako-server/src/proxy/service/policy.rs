@@ -100,6 +100,7 @@ impl TakoProxy {
         let route_match = private_app
             .map(|app| crate::routing::SelectedRoute {
                 app: app.into(),
+                service: None,
                 path: None,
                 source_ip: tako_core::SourceIpMode::Direct,
             })
@@ -266,6 +267,7 @@ impl TakoProxy {
         };
         let app_name = route_match.app;
         ctx.matched_route_path = route_match.path;
+        ctx.compose_service = route_match.service.clone();
         ctx.observation
             .set_app_route(&app_name, ctx.matched_route_path.as_deref());
 
@@ -277,9 +279,6 @@ impl TakoProxy {
             let Some(app) = self.lb.app_manager().get_app(&app_name) else {
                 return native::reject(session, 404).await;
             };
-            // Restore swaps the data tree under this gate. Finish each storage
-            // operation before that swap, even when no app worker is running.
-            let _storage = app.lifecycle_gate.read().await;
             let bindings = app.config.read().storages.clone();
             let paths =
                 crate::release::app_runtime_data_paths(self.lb.app_manager().data_dir(), &app_name);
@@ -336,7 +335,10 @@ impl TakoProxy {
             }
         }
 
-        let backend = match self.resolve_backend(&app_name).await {
+        let backend = match self
+            .resolve_service_backend(&app_name, route_match.service.as_deref())
+            .await
+        {
             BackendResolution::Ready {
                 backend,
                 cold_start_wait,

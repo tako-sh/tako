@@ -4,7 +4,6 @@ use tempfile::TempDir;
 
 #[test]
 fn release_snapshot_rechecks_expiry_after_a_valid_preflight_snapshot() {
-    let project = TempDir::new().unwrap();
     let mut config = TakoToml::default();
     config
         .envs
@@ -14,8 +13,7 @@ fn release_snapshot_rechecks_expiry_after_a_valid_preflight_snapshot() {
     secrets
         .set("production", "API_KEY", "encrypted".into())
         .unwrap();
-    let initial =
-        validate_release_secret_snapshot(project.path(), &config, &secrets, "production", 1, true);
+    let initial = validate_release_secret_snapshot(&config, &secrets, "production", 1, true);
     assert!(
         !initial.has_errors(),
         "The initial snapshot should be valid"
@@ -31,14 +29,8 @@ fn release_snapshot_rechecks_expiry_after_a_valid_preflight_snapshot() {
         .unwrap()
         .expires_on = Some("2000-01-01".into());
     for configure in [false, true] {
-        let result = validate_release_secret_snapshot(
-            project.path(),
-            &config,
-            &secrets,
-            "production",
-            1,
-            configure,
-        );
+        let result =
+            validate_release_secret_snapshot(&config, &secrets, "production", 1, configure);
         assert!(
             result
                 .errors
@@ -51,7 +43,6 @@ fn release_snapshot_rechecks_expiry_after_a_valid_preflight_snapshot() {
 
 #[test]
 fn release_snapshot_rechecks_removed_credentials_only_for_binding_administrators() {
-    let project = TempDir::new().unwrap();
     let mut config = TakoToml::default();
     config.envs.insert(
         "production".into(),
@@ -69,8 +60,7 @@ fn release_snapshot_rechecks_removed_credentials_only_for_binding_administrators
             crate::config::EncryptedSecretValue::new("encrypted".into(), None),
         )
         .unwrap();
-    let initial =
-        validate_release_secret_snapshot(project.path(), &config, &secrets, "production", 1, true);
+    let initial = validate_release_secret_snapshot(&config, &secrets, "production", 1, true);
     assert!(
         !initial.has_errors(),
         "The initial snapshot should be valid"
@@ -78,8 +68,7 @@ fn release_snapshot_rechecks_removed_credentials_only_for_binding_administrators
     secrets
         .remove_credential("production", crate::config::SSL_CLOUDFLARE_CREDENTIAL_NAME)
         .unwrap();
-    let result =
-        validate_release_secret_snapshot(project.path(), &config, &secrets, "production", 1, true);
+    let result = validate_release_secret_snapshot(&config, &secrets, "production", 1, true);
     assert!(
         result
             .errors
@@ -89,15 +78,7 @@ fn release_snapshot_rechecks_removed_credentials_only_for_binding_administrators
     );
     // Scoped deployment clients reuse the server's provisioned credentials.
     assert!(
-        !validate_release_secret_snapshot(
-            project.path(),
-            &config,
-            &secrets,
-            "production",
-            1,
-            false,
-        )
-        .has_errors()
+        !validate_release_secret_snapshot(&config, &secrets, "production", 1, false,).has_errors()
     );
 }
 
@@ -474,116 +455,14 @@ fn resolve_deploy_servers_errors_for_non_production_without_mapping() {
     assert!(err.contains("No servers configured for environment 'staging'"));
 }
 
-#[test]
-fn persist_server_env_mapping_updates_env_server_list() {
-    let temp_dir = TempDir::new().unwrap();
-    std::fs::write(
-        temp_dir.path().join("tako.toml"),
-        r#"
-name = "test-app"
-
-[envs.production]
-route = "app.example.com"
-"#,
-    )
-    .unwrap();
-
-    persist_server_env_mapping(
-        &temp_dir.path().join("tako.toml"),
-        "tako-server",
-        "production",
-    )
-    .unwrap();
-
-    let saved = TakoToml::load_from_dir(temp_dir.path()).unwrap();
-    assert_eq!(saved.get_servers_for_env("production"), vec!["tako-server"]);
-}
-
 #[tokio::test]
-async fn resolve_deploy_servers_with_setup_persists_single_server_mapping() {
-    let config = TakoToml {
-        name: Some("test-app".to_string()),
-        envs: [(
-            "production".to_string(),
-            EnvConfig {
-                route: Some("app.example.com".to_string()),
-                ..Default::default()
-            },
-        )]
-        .into_iter()
-        .collect(),
-        ..Default::default()
-    };
-    let mut servers = ServerInventory::default();
-    servers.servers.insert(
-        "solo".to_string(),
-        ServerEntry {
-            host: "127.0.0.1".to_string(),
-            port: 22,
-            description: None,
-            ..Default::default()
-        },
-    );
-
-    let temp_dir = TempDir::new().unwrap();
-    std::fs::write(
-        temp_dir.path().join("tako.toml"),
-        r#"
-name = "test-app"
-
-[envs.production]
-route = "app.example.com"
-"#,
-    )
-    .unwrap();
-
-    let resolved = resolve_deploy_server_names_with_setup(
-        &config,
-        &mut servers,
-        "production",
-        &temp_dir.path().join("tako.toml"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(resolved, vec!["solo".to_string()]);
-
-    let saved = TakoToml::load_from_dir(temp_dir.path()).unwrap();
-    assert_eq!(saved.get_servers_for_env("production"), vec!["solo"]);
-}
-
-#[tokio::test]
-async fn resolve_deploy_servers_with_setup_requires_interactive_selection_when_multiple_servers() {
+async fn resolve_deploy_servers_with_setup_reports_the_error_without_a_network() {
     let config = TakoToml::default();
     let mut servers = ServerInventory::default();
-    servers.servers.insert(
-        "a".to_string(),
-        ServerEntry {
-            host: "10.0.0.1".to_string(),
-            port: 22,
-            description: None,
-            ..Default::default()
-        },
-    );
-    servers.servers.insert(
-        "b".to_string(),
-        ServerEntry {
-            host: "10.0.0.2".to_string(),
-            port: 22,
-            description: Some("backup".to_string()),
-            ..Default::default()
-        },
-    );
-
-    let temp_dir = TempDir::new().unwrap();
-    let err = resolve_deploy_server_names_with_setup(
-        &config,
-        &mut servers,
-        "production",
-        &temp_dir.path().join("tako.toml"),
-    )
-    .await
-    .unwrap_err();
-    assert!(err.contains("No servers configured for environment 'production'"));
+    let err = resolve_deploy_server_names_with_setup(&config, &mut servers, "production")
+        .await
+        .unwrap_err();
+    assert!(err.contains("No servers"), "{err}");
 }
 
 #[test]

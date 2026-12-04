@@ -23,10 +23,26 @@ fn sleep_spec(cwd: PathBuf, workers: u32, sleep_secs: &str) -> WorkerSpec {
         env: HashMap::new(),
         secrets: HashMap::new(),
         storages: HashMap::new(),
+        databases: HashMap::new(),
+        kv: HashMap::new(),
         log_sink: None,
         isolation: None,
         lanes: Vec::new(),
+        external: false,
     }
+}
+
+#[tokio::test]
+async fn external_workers_are_never_spawned_and_stay_healthy_until_drained() {
+    let sup = WorkerSupervisor::new(WorkerSpec::external("shop/production", "v1"));
+    sup.start().await.unwrap();
+    sup.wake().unwrap();
+    sup.bootstrap_schedules().unwrap();
+    assert!(!sup.is_running());
+    assert_eq!(sup.remaining_children(), 0);
+    assert_eq!(sup.check_startup_health(), Ok(()));
+    sup.begin_drain();
+    assert!(sup.check_startup_health().is_err());
 }
 
 #[test]
@@ -121,9 +137,12 @@ async fn shutdown_reaps_children_that_ignore_sigterm() {
         env: HashMap::new(),
         secrets: HashMap::new(),
         storages: HashMap::new(),
+        databases: HashMap::new(),
+        kv: HashMap::new(),
         log_sink: None,
         isolation: None,
         lanes: Vec::new(),
+        external: false,
     };
     let sup = WorkerSupervisor::new(spec);
     sup.start().await.unwrap();
@@ -159,9 +178,12 @@ fn failing_spec(cwd: PathBuf) -> WorkerSpec {
         env: HashMap::new(),
         secrets: HashMap::new(),
         storages: HashMap::new(),
+        databases: HashMap::new(),
+        kv: HashMap::new(),
         log_sink: None,
         isolation: None,
         lanes: Vec::new(),
+        external: false,
     }
 }
 
@@ -223,9 +245,12 @@ async fn clean_idle_exit_does_not_mark_unhealthy() {
         env: HashMap::new(),
         secrets: HashMap::new(),
         storages: HashMap::new(),
+        databases: HashMap::new(),
+        kv: HashMap::new(),
         log_sink: None,
         isolation: None,
         lanes: Vec::new(),
+        external: false,
     };
     let sup = WorkerSupervisor::new(spec);
     sup.wake().unwrap();
@@ -246,9 +271,12 @@ async fn background_reaper_collects_clean_idle_exit_without_poll() {
         env: HashMap::new(),
         secrets: HashMap::new(),
         storages: HashMap::new(),
+        databases: HashMap::new(),
+        kv: HashMap::new(),
         log_sink: None,
         isolation: None,
         lanes: Vec::new(),
+        external: false,
     };
     let sup = WorkerSupervisor::new(spec);
     sup.wake().unwrap();
@@ -275,9 +303,12 @@ async fn wake_accepts_clean_exit_when_worker_closes_bootstrap_pipe() {
         env: HashMap::new(),
         secrets: HashMap::from([("BIG_SECRET".to_string(), "x".repeat(1024 * 1024))]),
         storages: HashMap::new(),
+        databases: HashMap::new(),
+        kv: HashMap::new(),
         log_sink: None,
         isolation: None,
         lanes: Vec::new(),
+        external: false,
     };
     let sup = WorkerSupervisor::new(spec);
 
@@ -300,6 +331,7 @@ fn bootstrap_pipe_envelope_has_token_and_secrets() {
         "uploads".to_string(),
         tako_core::StorageBinding {
             provider: tako_core::StorageProvider::Local,
+            resource: None,
             bucket: None,
             endpoint: None,
             region: None,
@@ -313,8 +345,16 @@ fn bootstrap_pipe_envelope_has_token_and_secrets() {
     )]);
     let token = "worker-token-abc";
 
-    let (read_end, writer) =
-        create_bootstrap_pipe(token, &secrets, &storages).expect("create pipe");
+    let (read_end, writer) = create_bootstrap_pipe(
+        token,
+        tako_core::bootstrap::Bindings {
+            secrets: &secrets,
+            storages: &storages,
+            databases: &HashMap::new(),
+            kv: &HashMap::new(),
+        },
+    )
+    .expect("create pipe");
 
     let mut buf = String::new();
     let mut file = std::fs::File::from(read_end);
@@ -347,8 +387,16 @@ fn bootstrap_pipe_is_always_created_even_with_empty_secrets() {
     let token = "still-has-a-token";
 
     let storages = HashMap::new();
-    let (read_end, writer) =
-        create_bootstrap_pipe(token, &secrets, &storages).expect("create pipe");
+    let (read_end, writer) = create_bootstrap_pipe(
+        token,
+        tako_core::bootstrap::Bindings {
+            secrets: &secrets,
+            storages: &storages,
+            databases: &HashMap::new(),
+            kv: &HashMap::new(),
+        },
+    )
+    .expect("create pipe");
 
     let mut buf = String::new();
     let mut file = std::fs::File::from(read_end);
@@ -373,9 +421,12 @@ async fn effective_env_sets_concurrency_and_idle_timeout() {
         env: HashMap::from([("FOO".to_string(), "bar".to_string())]),
         secrets: HashMap::new(),
         storages: HashMap::new(),
+        databases: HashMap::new(),
+        kv: HashMap::new(),
         log_sink: None,
         isolation: None,
         lanes: Vec::new(),
+        external: false,
     };
     let env = spec.effective_env(&spec.resolved_lanes()[0]);
     assert_eq!(

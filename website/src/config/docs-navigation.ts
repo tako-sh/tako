@@ -27,6 +27,8 @@ export const docsNavigation = [
     title: "Primitives",
     pages: [
       "secrets",
+      "databases",
+      "kv",
       "storage",
       "images",
       "cache",

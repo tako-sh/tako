@@ -55,7 +55,12 @@ pub(crate) async fn handle_client(
             }
             Request::RegisterApp(request) => {
                 let RegisterAppRequest {
+                    app_namespace,
+                    config_file,
+                    environment,
                     compose,
+                    compose_default_host,
+                    compose_base_host,
                     config_path,
                     project_dir,
                     app_name,
@@ -66,6 +71,8 @@ pub(crate) async fn handle_client(
                     secrets,
                     images,
                     storages,
+                    databases,
+                    kv,
                     client_pid,
                     readiness_failure_hint,
                     worker_command,
@@ -74,7 +81,12 @@ pub(crate) async fn handle_client(
                 apps::register_app(
                     Arc::clone(&state),
                     apps::RegisterAppArgs {
+                        app_namespace,
+                        config_file,
+                        environment,
                         compose,
+                        compose_default_host,
+                        compose_base_host,
                         config_path,
                         project_dir,
                         app_name,
@@ -85,6 +97,8 @@ pub(crate) async fn handle_client(
                         secrets,
                         images,
                         storages,
+                        databases,
+                        kv,
                         client_pid,
                         readiness_failure_hint,
                         worker_command,
