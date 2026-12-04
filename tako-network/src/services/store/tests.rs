@@ -24,7 +24,7 @@ use crate::{
 use std::cell::RefCell;
 
 thread_local! {
-    static ROWS: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
+    static ROWS: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
     static BATCHES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 

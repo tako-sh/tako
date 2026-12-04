@@ -172,7 +172,6 @@ mod tests {
             let mut statement = db.prepare(body[0].as_str().unwrap()).unwrap();
             let columns = statement
                 .column_names()
-                .into_iter()
                 .map(str::to_string)
                 .collect::<Vec<_>>();
             let rows = statement
