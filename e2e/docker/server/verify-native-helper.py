@@ -90,6 +90,7 @@ try:
                 data, sender = echo.recvfrom(1024)
                 echo.sendto(data, sender)
             except socket.timeout:
+                # Wake periodically so stopping the fixture can join the thread.
                 pass
     worker = threading.Thread(target=echo_packets)
     worker.start()

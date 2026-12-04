@@ -320,10 +320,7 @@ fn bounded_output_with_input(
                     if matches!(
                         error.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    ()
-                }
+                    ) => {}
                 Err(error) => return Err(error.into()),
             }
             if remaining.is_empty() {

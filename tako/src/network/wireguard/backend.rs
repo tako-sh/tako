@@ -43,7 +43,7 @@ pub(super) enum Operation {
         configuration: String,
         network: String,
         names: Vec<ServerName>,
-        credentials: network::transport::Credentials,
+        credentials: Box<network::transport::Credentials>,
     },
     Sync {
         interface: String,
