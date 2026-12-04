@@ -33,7 +33,7 @@ export default defineStore("messages", {
     });
     return rows.map((row) => ({ id: row.id, text: row.text }));
   },
-  offline: { maxAgeMs: 60 * 60 * 1000, version: "1" },
+  offline: { maxAgeMs: 60 * 60 * 1000, version: "0" },
 });
 ```
 
@@ -61,7 +61,7 @@ messages := tako.RegisterStore("messages", tako.StoreDefinition{
         if err := json.Unmarshal(input.Params, &params); err != nil { return nil, err }
         return listMessages(ctx, params.ChatID, input.Subject)
     },
-    Offline: &tako.StoreOfflineConfig{MaxAgeMs: 3_600_000, Version: "1"},
+    Offline: &tako.StoreOfflineConfig{MaxAgeMs: 3_600_000, Version: "0"},
 })
 
 // After the database transaction commits:
@@ -123,7 +123,7 @@ export function Messages({
     params: { chatId },
     authorization: token,
     cacheScope: userId,
-    cacheVersion: "1",
+    cacheVersion: "0",
   });
 
   if (!data && status === "loading") return <p>Loading messages…</p>;

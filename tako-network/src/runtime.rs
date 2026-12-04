@@ -1947,9 +1947,9 @@ mod tests {
         let mut runtime = fixture.open();
         let signed = fixture.signed(&fixture.admin, RpcRequest::Snapshot, 10);
         for (method, path, now) in [
-            ("GET", "/v1/network/snapshot", 10),
-            ("POST", "/v1/network/approve", 10),
-            ("POST", "/v1/network/snapshot", 131),
+            ("GET", "/v0/network/snapshot", 10),
+            ("POST", "/v0/network/approve", 10),
+            ("POST", "/v0/network/snapshot", 131),
         ] {
             assert!(matches!(
                 runtime.handle(signed.clone(), method, path, now),
@@ -1957,7 +1957,7 @@ mod tests {
             ));
         }
         runtime
-            .handle(signed, "POST", "/v1/network/snapshot", 10)
+            .handle(signed, "POST", "/v0/network/snapshot", 10)
             .unwrap();
         fixture
             .call(&mut runtime, &fixture.admin, RpcRequest::Snapshot, 11)

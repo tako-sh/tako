@@ -505,7 +505,7 @@ mod tests {
             relay(
                 Path::new("/does-not-exist"),
                 "POST",
-                "/v1/network/invitations",
+                "/v0/network/invitations",
                 &encoded
             )
             .await
@@ -526,7 +526,7 @@ mod tests {
         for (method, path) in [
             (authority::METHOD, authority::PATH),
             ("POST", authority::PATH),
-            (authority::METHOD, "/v1/network/authorize"),
+            (authority::METHOD, "/v0/network/authorize"),
             ("POST", "/internal/other"),
         ] {
             assert!(matches!(
@@ -536,7 +536,7 @@ mod tests {
                 ))
             ));
         }
-        assert!(!authority::reserved_route("POST", "/v1/network/authorize"));
+        assert!(!authority::reserved_route("POST", "/v0/network/authorize"));
         let fixture = super::super::tests::Fixture::new();
         let signed = SignedRequest::sign(
             &fixture.admin,

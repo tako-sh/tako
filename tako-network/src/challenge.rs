@@ -92,7 +92,7 @@ impl WgChallenge {
     }
 
     fn transcript(&self) -> Vec<u8> {
-        let mut bytes = b"tako-wg-possession-v1\0".to_vec();
+        let mut bytes = b"tako-wg-possession-v0\0".to_vec();
         bytes.extend_from_slice(self.network_id.as_bytes());
         bytes.extend_from_slice(self.device_id.as_bytes());
         bytes.extend_from_slice(self.request_digest.as_bytes());

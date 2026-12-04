@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CLOUDFLARE_IPS_URL: &str = "https://api.cloudflare.com/client/v4/ips";
-const CLOUDFLARE_IP_CACHE_VERSION: u8 = 1;
+const CLOUDFLARE_IP_CACHE_VERSION: u8 = 0;
 
 const STATIC_CLOUDFLARE_CIDRS: &[&str] = &[
     "173.245.48.0/20",
@@ -307,7 +307,7 @@ mod tests {
         let cache_path = temp.path().join("cloudflare-ips.json");
         std::fs::write(
             &cache_path,
-            r#"{"version":1,"fetched_at_unix_secs":123,"ipv4_cidrs":["not-a-cidr"],"ipv6_cidrs":[]}"#,
+            r#"{"version":0,"fetched_at_unix_secs":123,"ipv4_cidrs":["not-a-cidr"],"ipv6_cidrs":[]}"#,
         )
         .unwrap();
 

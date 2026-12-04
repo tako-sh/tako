@@ -223,7 +223,7 @@ async fn wait_connected(client: &reqwest::Client, base: &str, host: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let info: serde_json::Value = client
-                .get(format!("{base}/v1/tunnels/{host}"))
+                .get(format!("{base}/v0/tunnels/{host}"))
                 .send()
                 .await
                 .unwrap()

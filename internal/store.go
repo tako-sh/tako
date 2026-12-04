@@ -20,7 +20,7 @@ var storeNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$`)
 type StoreOfflineConfig struct {
 	// MaxAgeMs is the maximum age of a persisted result, in milliseconds.
 	MaxAgeMs int64 `json:"maxAgeMs"`
-	// Version identifies the cached result shape. An empty version becomes "1".
+	// Version identifies the cached result shape. An empty version becomes "0".
 	Version string `json:"version"`
 }
 
@@ -98,7 +98,7 @@ func RegisterStore(name string, definition StoreDefinition) *Store {
 			panic("tako: store offline MaxAgeMs must be a positive safe integer")
 		}
 		if offline.Version == "" {
-			offline.Version = "1"
+			offline.Version = "0"
 		}
 		if len(offline.Version) > 128 {
 			panic("tako: store offline Version must be at most 128 bytes")

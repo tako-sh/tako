@@ -301,7 +301,7 @@
     }
   },
   "x-tako": {
-    "version": 1,
+    "version": 0,
     "app": "demo",
     "primitives": [
       {

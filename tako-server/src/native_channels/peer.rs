@@ -13,7 +13,7 @@ use tokio::{
     sync::oneshot,
 };
 
-pub(super) const NAMESPACE: &str = "tako-channel-peer-v1";
+pub(super) const NAMESPACE: &str = "tako-channel-peer-v0";
 pub(super) type Roster = BTreeMap<DeviceId, Member>;
 
 #[cfg(target_os = "linux")]

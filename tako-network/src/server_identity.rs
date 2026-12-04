@@ -121,7 +121,7 @@ impl Prepared {
     fn parse(bytes: &[u8]) -> Result<Self> {
         let prepared: Self = serde_json::from_slice(bytes)
             .map_err(|_| invalid("server identity", "invalid prepared metadata"))?;
-        if prepared.version != 1 {
+        if prepared.version != 0 {
             return Err(invalid("server identity", "unsupported prepared version"));
         }
         Ok(prepared)
@@ -167,7 +167,7 @@ impl ServerIdentity {
         if let Some(bytes) = dir.read_optional(RENEWAL_JOURNAL)? {
             let renewal: Renewal = serde_json::from_slice(&bytes)
                 .map_err(|_| invalid("leaf renewal", "invalid journal"))?;
-            if renewal.version != 1 || renewal.prepared_digest != digest {
+            if renewal.version != 0 || renewal.prepared_digest != digest {
                 return Err(invalid(
                     "leaf renewal",
                     "journal does not bind prepared identity",
@@ -188,7 +188,7 @@ impl ServerIdentity {
         dir.discard_stage()?;
         let names = certificate_names(&identity.prepared.config, identity.request())?;
         let renewal = Renewal {
-            version: 1,
+            version: 0,
             prepared_digest: digest,
             https: LeafUpdate::plan(&materials[0], &names, false, now)?,
             gossip: LeafUpdate::plan(&materials[1], &names, true, now)?,
@@ -312,7 +312,7 @@ impl ServerIdentity {
             keys,
             keys_path,
             prepared: Prepared {
-                version: 1,
+                version: 0,
                 config,
                 request,
                 server_info,

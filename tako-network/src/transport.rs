@@ -207,7 +207,7 @@ fn context(
     generation: &RequestId,
     expires_at: u64,
 ) -> Vec<u8> {
-    let mut bytes = b"tako-wireguard-psk-v1\0".to_vec();
+    let mut bytes = b"tako-wireguard-psk-v0\0".to_vec();
     bytes.extend_from_slice(network.as_bytes());
     bytes.extend_from_slice(server.as_bytes());
     bytes.extend_from_slice(peer.as_bytes());

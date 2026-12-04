@@ -17,7 +17,7 @@ use object_store::{
 use openssl::symm::{Cipher, Crypter, Mode, decrypt_aead, encrypt_aead};
 use zeroize::Zeroize;
 
-const MAGIC: &[u8; 8] = b"TAKOLTX1";
+const MAGIC: &[u8; 8] = b"TAKOLTX0";
 
 /// The most an object holds: it is sealed as one AES-GCM message, which
 /// encrypts at most 2^39 - 256 bits (RFC 5116), just under 64 GiB.
@@ -267,7 +267,7 @@ impl EncryptedStore {
     }
 
     fn context(&self, path: &ObjectPath) -> Vec<u8> {
-        format!("tako replica v1\0{}\0{path}", self.domain).into_bytes()
+        format!("tako replica v0\0{}\0{path}", self.domain).into_bytes()
     }
 }
 

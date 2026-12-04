@@ -206,9 +206,9 @@ impl HostedRunsDb {
         ));
         let results = db.client.batch(&init)?;
         let (version,): (i64,) = one(results.into_iter().last().ok_or_else(invalid)?)?;
-        if version > schema::VERSION {
+        if version != schema::VERSION {
             return Err(RunsDbError::UnsupportedBackend(format!(
-                "the hosted workflow store has schema version {version}; this server supports up to {}",
+                "the hosted workflow store has schema version {version}; this server requires {}",
                 schema::VERSION
             )));
         }

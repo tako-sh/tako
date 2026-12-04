@@ -55,7 +55,7 @@ fn stream_body() -> (
 fn request<B>(body: B) -> Request<B> {
     Request::builder()
         .method(Method::POST)
-        .uri("/v1/management/rpc")
+        .uri("/v0/management/rpc")
         .header("host", "node.tako.internal")
         .header("x-tako-network-authorization", "original-signed-envelope")
         .body(body)
@@ -79,7 +79,7 @@ async fn relay_streams_before_upload_eof_and_dispatches_once_with_original_reque
                     assert_eq!(incoming.method(), Method::PATCH);
                     assert_eq!(
                         incoming.uri().path_and_query().unwrap().as_str(),
-                        "/v1/management/rpc?unchanged=%2F"
+                        "/v0/management/rpc?unchanged=%2F"
                     );
                     assert_eq!(
                         incoming.headers()["x-tako-network-authorization"],
@@ -124,7 +124,7 @@ async fn relay_streams_before_upload_eof_and_dispatches_once_with_original_reque
         };
         let mut command = request(body);
         *command.method_mut() = Method::PATCH;
-        *command.uri_mut() = "/v1/management/rpc?unchanged=%2F".parse().unwrap();
+        *command.uri_mut() = "/v0/management/rpc?unchanged=%2F".parse().unwrap();
         command
             .headers_mut()
             .append("x-repeated", "one".parse().unwrap());
@@ -289,9 +289,9 @@ async fn primary_rejects_oversized_headers_and_never_pipelines_dispatch() {
             }, EXCHANGE_TIME);
             let caller = async {
                 let raw = if oversized {
-                    format!("GET /v1/management/rpc HTTP/1.1\r\nHost: node.tako.internal\r\nX-Large: {}\r\n\r\n", "x".repeat(MAX_HEADER_BYTES))
+                    format!("GET /v0/management/rpc HTTP/1.1\r\nHost: node.tako.internal\r\nX-Large: {}\r\n\r\n", "x".repeat(MAX_HEADER_BYTES))
                 } else {
-                    "GET /v1/management/rpc HTTP/1.1\r\nHost: node.tako.internal\r\n\r\n".repeat(2)
+                    "GET /v0/management/rpc HTTP/1.1\r\nHost: node.tako.internal\r\n\r\n".repeat(2)
                 };
                 let _ = peer.write_all(raw.as_bytes()).await;
                 let mut response = Vec::new();

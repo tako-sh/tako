@@ -271,7 +271,7 @@ impl ApiServer {
                     assert!(length <= tako_network::api::MAX_RPC_BYTES);
                     let mut bytes = vec![0; length];
                     stream.read_exact(&mut bytes).unwrap();
-                    let (status, body) = if headers.starts_with("POST /v1/management/rpc ") {
+                    let (status, body) = if headers.starts_with("POST /v0/management/rpc ") {
                         let command: tako_core::Command = serde_json::from_slice(&bytes).unwrap();
                         let app = tako_core::deployment_app_id("demo", "production");
                         assert!(
@@ -464,7 +464,7 @@ fn cached_network_secrets_do_not_block_legacy_key_recovery() {
         let key = fs::read_to_string(&key_path).unwrap();
         let bundle = URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(&serde_json::json!({
-                "version": 1, "id": key_id, "key": key.trim(),
+                "version": 0, "id": key_id, "key": key.trim(),
             }))
             .unwrap(),
         );
@@ -682,7 +682,7 @@ fn client_identities_work_from_the_environment_or_join_without_touching_the_home
     };
     let created = add("github-ci", &["--deploy", "demo/production"]);
     let identity = created["identity"].as_str().unwrap().to_owned();
-    assert!(identity.starts_with("tako-identity-v2-"));
+    assert!(identity.starts_with("tako-identity-v0-"));
     assert!(identity.len() <= 48 * 1024);
     assert!(created.get("invitation").is_none());
 

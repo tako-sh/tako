@@ -224,7 +224,7 @@ impl RecordAddress {
     pub fn context(&self, network: &NetworkId, operation: &RequestId) -> RuntimeResult<Vec<u8>> {
         self.validate()?;
         Ok(serde_json::to_vec(&(
-            "tako-shared-secret-v1",
+            "tako-shared-secret-v0",
             network,
             self,
             operation,
@@ -250,7 +250,7 @@ pub struct RecordMutation {
 impl RecordMutation {
     pub fn context(&self, network: &NetworkId) -> RuntimeResult<Vec<u8>> {
         Ok(serde_json::to_vec(&(
-            "tako-secret-command-v2",
+            "tako-secret-command-v0",
             network,
             &self.address,
             &self.id,
@@ -532,7 +532,7 @@ impl SharedRecord {
 
     fn key_context(&self, network: &NetworkId, recipient: &DeviceId) -> RuntimeResult<Vec<u8>> {
         Ok(serde_json::to_vec(&(
-            "tako-shared-secret-key-v1",
+            "tako-shared-secret-key-v0",
             network,
             &self.address,
             &self.id,

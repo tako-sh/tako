@@ -47,18 +47,18 @@ pub fn resolve(project: &Path, sources: &[String], update: bool) -> io::Result<R
             return Err(invalid("schema lock is too large"));
         }
         let lock: Lock = serde_json::from_slice(&fs::read(&lock_path)?)?;
-        if lock.version != 1 {
+        if lock.version != 0 {
             return Err(invalid("unsupported schema lock version"));
         }
         lock
     } else {
         Lock {
-            version: 1,
+            version: 0,
             ..Default::default()
         }
     };
     let mut next = Lock {
-        version: 1,
+        version: 0,
         ..Default::default()
     };
     let mut manifests = Vec::new();

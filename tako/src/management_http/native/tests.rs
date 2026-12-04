@@ -51,7 +51,7 @@ fn verify(
     method: &str,
     path: &str,
 ) -> bool {
-    let mut transcript = b"tako-network-native-rpc-v1\0".to_vec();
+    let mut transcript = b"tako-network-native-rpc-v0\0".to_vec();
     transcript.extend_from_slice(signed.network_id.as_bytes());
     transcript.extend_from_slice(signed.server_id.as_bytes());
     transcript.extend_from_slice(signed.signer.as_bytes());
@@ -92,9 +92,9 @@ fn native_request_binds_exact_bytes_scope_method_and_server_without_ssh_auth() {
         action.sha256(),
         hex::encode(Sha256::digest(serde_json::to_vec(&command).unwrap()))
     );
-    assert!(verify(&signed, &key, "POST", "/v1/network/authorize"));
-    assert!(!verify(&signed, &key, "GET", "/v1/network/authorize"));
-    assert!(!verify(&signed, &key, "POST", "/v1/management/rpc"));
+    assert!(verify(&signed, &key, "POST", "/v0/network/authorize"));
+    assert!(!verify(&signed, &key, "GET", "/v0/network/authorize"));
+    assert!(!verify(&signed, &key, "POST", "/v0/management/rpc"));
     let mut tampered = signed.clone();
     tampered.request = RpcRequest::Authorize {
         action: rpc_action(
@@ -106,22 +106,22 @@ fn native_request_binds_exact_bytes_scope_method_and_server_without_ssh_auth() {
         )
         .unwrap(),
     };
-    assert!(!verify(&tampered, &key, "POST", "/v1/network/authorize"));
+    assert!(!verify(&tampered, &key, "POST", "/v0/network/authorize"));
     tampered = signed.clone();
     tampered.request = RpcRequest::Authorize {
         action: rpc_action(&command, b"changed", None).unwrap(),
     };
-    assert!(!verify(&tampered, &key, "POST", "/v1/network/authorize"));
+    assert!(!verify(&tampered, &key, "POST", "/v0/network/authorize"));
 
     tampered = signed.clone();
     tampered.server_id = LocalDeviceKeys::generate()
         .unwrap()
         .device_id(&signed.network_id, DeviceKind::Server)
         .unwrap();
-    assert!(!verify(&tampered, &key, "POST", "/v1/network/authorize"));
+    assert!(!verify(&tampered, &key, "POST", "/v0/network/authorize"));
     tampered = signed.clone();
     tampered.network_id = NetworkId::random().unwrap();
-    assert!(!verify(&tampered, &key, "POST", "/v1/network/authorize"));
+    assert!(!verify(&tampered, &key, "POST", "/v0/network/authorize"));
 
     let client = ManagementClient {
         http: identity.client(MANAGEMENT_RPC_TIMEOUT).unwrap(),
@@ -141,7 +141,7 @@ fn native_request_binds_exact_bytes_scope_method_and_server_without_ssh_auth() {
         Some(network::client::hostname(&signed.network_id, &signed.server_id).as_str())
     );
     assert_eq!(request.url().port(), Some(8443));
-    assert_eq!(request.url().path(), "/v1/management/rpc");
+    assert_eq!(request.url().path(), "/v0/management/rpc");
     assert_eq!(request.body().unwrap().as_bytes().unwrap(), body);
     assert!(
         !request
@@ -194,7 +194,7 @@ fn upload_and_log_descriptors_are_distinct_authorization_kinds() {
         assert!(
             identity
                 .url(endpoint)
-                .ends_with(&format!("/v1/management/{endpoint}"))
+                .ends_with(&format!("/v0/management/{endpoint}"))
         );
     }
 }

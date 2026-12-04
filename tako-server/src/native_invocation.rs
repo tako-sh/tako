@@ -10,7 +10,7 @@ use tako_network::{AppEnv, DeviceId, EnrollmentRequest, NetworkId, services::CLO
 #[cfg(any(target_os = "linux", test))]
 use tako_network::{DeviceKind, LocalDeviceKeys};
 
-const NAMESPACE: &str = "tako-network-invocation-v1";
+const NAMESPACE: &str = "tako-network-invocation-v0";
 const LIFETIME: u64 = 30;
 
 #[derive(Clone, Serialize, Deserialize)]

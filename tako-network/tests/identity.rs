@@ -327,7 +327,7 @@ fn classical_component_of_hybrid_enrollment_proof_is_verifiable_by_openssh() {
     let proof: serde_json::Value = serde_json::from_str(&request.proof).unwrap();
     std::fs::write(&signature, proof["ed25519"].as_str().unwrap()).unwrap();
     let message = request.canonical_bytes().unwrap();
-    let mut transcript = b"tako-hybrid-signature-v1\0".to_vec();
+    let mut transcript = b"tako-hybrid-signature-v0\0".to_vec();
     transcript.extend_from_slice(&(ENROLLMENT_NAMESPACE.len() as u64).to_be_bytes());
     transcript.extend_from_slice(ENROLLMENT_NAMESPACE.as_bytes());
     transcript.extend_from_slice(&(message.len() as u64).to_be_bytes());

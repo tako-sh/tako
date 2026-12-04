@@ -699,7 +699,7 @@ fn image_error_body(status: u16) -> &'static str {
 
 fn image_etag(bytes: &[u8], content_type: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"tako-image-response-v1");
+    hasher.update(b"tako-image-response-v0");
     hasher.update(b"\n");
     hasher.update(content_type.as_bytes());
     hasher.update(b"\n");
@@ -715,7 +715,7 @@ fn source_cache_key(
     matched_route_path: Option<&str>,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"tako-image-source-v1");
+    hasher.update(b"tako-image-source-v0");
     hasher.update(b"\napp\n");
     hasher.update(app_name.as_bytes());
     hasher.update(b"\nroot\n");

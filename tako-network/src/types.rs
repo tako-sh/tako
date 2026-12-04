@@ -79,10 +79,10 @@ random_id!(NetworkId, RequestId, RevocationId, BootId);
 
 impl NetworkId {
     pub fn address(&self, key: &WgPublicKey) -> Ipv6Addr {
-        let mut network_input = b"tako-network-prefix-v1\0".to_vec();
+        let mut network_input = b"tako-network-prefix-v0\0".to_vec();
         network_input.extend_from_slice(self.as_bytes());
         let network_hash = Sha256::digest(&network_input);
-        let mut host_input = b"tako-network-host-v1\0".to_vec();
+        let mut host_input = b"tako-network-host-v0\0".to_vec();
         host_input.extend_from_slice(self.as_bytes());
         host_input.extend_from_slice(key.as_bytes());
         let host_hash = Sha256::digest(&host_input);
@@ -103,7 +103,7 @@ impl DeviceId {
         signing: &SigningPublicKey,
         encryption: &EncryptionPublicKey,
     ) -> Result<Self> {
-        let mut bytes = b"tako-device-v2\0".to_vec();
+        let mut bytes = b"tako-device-v0\0".to_vec();
         bytes.extend_from_slice(network.as_bytes());
         bytes.push(kind.tag());
         bytes.extend_from_slice(&ssh.parsed()?.to_bytes()?);

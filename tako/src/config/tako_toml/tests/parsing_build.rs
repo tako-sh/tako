@@ -2,7 +2,7 @@ use super::super::*;
 
 #[test]
 fn schemas_are_a_root_array_of_paths_or_http_urls() {
-    let config=TakoToml::parse("schemas = [\"../mail/tako-schema.json\", \"https://example.com/users/v1/tako-schema.json\"]").unwrap();
+    let config=TakoToml::parse("schemas = [\"../mail/tako-schema.json\", \"https://example.com/users/v0/tako-schema.json\"]").unwrap();
     assert_eq!(config.schemas.len(), 2);
     for source in [
         "",

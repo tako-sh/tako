@@ -87,7 +87,7 @@ struct ExportedKeyBundle {
 
 pub(super) fn encode_key_bundle(key_id: &str, key: &crate::crypto::EncryptionKey) -> String {
     let bundle = ExportedKeyBundle {
-        version: 1,
+        version: 0,
         id: key_id.to_string(),
         key: key.to_base64(),
     };
@@ -104,7 +104,7 @@ pub(super) fn decode_key_bundle(
         .map_err(|e| format!("Invalid key payload: {e}"))?;
     let bundle: ExportedKeyBundle =
         serde_json::from_slice(&json).map_err(|e| format!("Invalid key payload: {e}"))?;
-    if bundle.version != 1 {
+    if bundle.version != 0 {
         return Err(format!("Unsupported key version: {}", bundle.version).into());
     }
     crate::crypto::KeyStore::for_key_id(&bundle.id)?;

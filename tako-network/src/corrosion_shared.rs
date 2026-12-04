@@ -315,7 +315,7 @@ mod tests {
         let recipient = LocalDeviceKeys::generate().unwrap();
         let recipient_id = recipient.device_id(&network, DeviceKind::Laptop).unwrap();
         let recipient_context = serde_json::to_vec(&(
-            "tako-shared-secret-key-v1",
+            "tako-shared-secret-key-v0",
             &network,
             &record.address,
             &record.id,
@@ -366,7 +366,7 @@ mod tests {
             let extra_keys = LocalDeviceKeys::generate().unwrap();
             let extra_id = extra_keys.device_id(&network, DeviceKind::Laptop).unwrap();
             let context = serde_json::to_vec(&(
-                "tako-shared-secret-key-v1",
+                "tako-shared-secret-key-v0",
                 &network,
                 &record.address,
                 &record.id,

@@ -269,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_from_schema_nine_preserves_apps_without_overrides() {
+    fn reopen_preserves_apps_without_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
         let store = SqliteStateStore::new(path.clone(), [7; 32]);
@@ -281,11 +281,6 @@ mod tests {
             ..Default::default()
         };
         store.upsert_app(&config, &["old.example".into()]).unwrap();
-        store
-            .lock_conn()
-            .unwrap()
-            .execute_batch("DROP TABLE app_compose_scales; PRAGMA user_version = 9;")
-            .unwrap();
         drop(store);
         let store = SqliteStateStore::new(path, [7; 32]);
         store.init().unwrap();

@@ -234,7 +234,7 @@ mod unix {
             return Err("SSH host key changed after preparation".into());
         }
         let config = NodeConfig {
-            version: 1,
+            version: 0,
             network: snapshot.network.clone(),
             server_id: device.clone(),
             bootstrap: snapshot,

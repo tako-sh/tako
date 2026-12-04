@@ -73,7 +73,7 @@ impl Identity {
 
     pub(super) fn url(&self, endpoint: &str) -> String {
         format!(
-            "https://{}:{}/v1/management/{endpoint}",
+            "https://{}:{}/v0/management/{endpoint}",
             self.hostname(),
             self.info.https_port
         )

@@ -5,7 +5,7 @@ export interface NetworkSchema {
   $schema: string;
   $comment: string;
   $defs: Record<string, Schema>;
-  "x-tako": { version: 1; app: string; primitives: Array<Record<string, unknown>> };
+  "x-tako": { version: 0; app: string; primitives: Array<Record<string, unknown>> };
 }
 
 /** Export the JSON wire shape, independently of TypeScript declaration syntax. */

@@ -19,7 +19,7 @@ pub(super) async fn create_tunnel_challenge(
     app_name: &str,
     public_key: &str,
 ) -> Result<TunnelChallenge, String> {
-    let url = format!("{}/v1/tunnel-challenges", base_url.trim_end_matches('/'));
+    let url = format!("{}/v0/tunnel-challenges", base_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .connect_timeout(TUNNEL_API_TIMEOUT)
         .timeout(TUNNEL_API_TIMEOUT)
@@ -52,7 +52,7 @@ pub(super) async fn create_tunnel(
     nonce: &str,
     signature: &str,
 ) -> Result<CreatedTunnel, String> {
-    let url = format!("{}/v1/tunnels", base_url.trim_end_matches('/'));
+    let url = format!("{}/v0/tunnels", base_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .connect_timeout(TUNNEL_API_TIMEOUT)
         .timeout(TUNNEL_API_TIMEOUT)
@@ -100,7 +100,7 @@ pub(super) fn tunnel_connect_url(
     } else {
         return Err("tunnel URL must start with http:// or https://".to_string());
     };
-    let mut url = reqwest::Url::parse(&format!("{ws_base}/v1/tunnels/connect"))
+    let mut url = reqwest::Url::parse(&format!("{ws_base}/v0/tunnels/connect"))
         .map_err(|error| format!("invalid tunnel URL: {error}"))?;
     url.query_pairs_mut()
         .append_pair("host", host)

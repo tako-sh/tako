@@ -109,7 +109,7 @@ export default defineStore("messages", {
     },
   },
   load: ({ params, subject, signal }) => listMessages(params.chatId, { subject, signal }),
-  offline: { maxAgeMs: 3_600_000, version: "1" },
+  offline: { maxAgeMs: 3_600_000, version: "0" },
 });
 ```
 
@@ -126,7 +126,7 @@ const { data, status, isStale, error, refresh } = useStore("messages", {
   params: { chatId },
   authorization: token,
   cacheScope: userId,
-  cacheVersion: "1",
+  cacheVersion: "0",
 });
 ```
 

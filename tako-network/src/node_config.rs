@@ -53,7 +53,7 @@ impl NodeFiles {
 
 impl NodeConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.version != 1 || self.network != self.bootstrap.network {
+        if self.version != 0 || self.network != self.bootstrap.network {
             return Err(invalid("node config", "version or network mismatch"));
         }
         self.bootstrap.validate()?;

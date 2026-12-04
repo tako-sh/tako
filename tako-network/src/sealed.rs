@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use crate::{EncryptionPublicKey, LocalDeviceKeys, Result, error::invalid};
 
 pub const MAX_SECRET_BYTES: usize = 32 * 1024;
-const DOMAIN: &[u8] = b"tako-network-secret-envelope-v2\0";
+const DOMAIN: &[u8] = b"tako-network-secret-envelope-v0\0";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,7 +109,7 @@ impl Ciphertext {
 
 impl SealedValue {
     pub fn validate(&self) -> Result<()> {
-        if self.version != 2 || decode(&self.encapsulated_key, 1120)?.len() != 1120 {
+        if self.version != 0 || decode(&self.encapsulated_key, 1120)?.len() != 1120 {
             return Err(invalid(
                 "secret envelope",
                 "unsupported suite or invalid encapsulation",
@@ -137,7 +137,7 @@ impl SealedValue {
         )
         .map_err(|_| invalid("secret envelope", "encryption failed"))?;
         Ok(Self {
-            version: 2,
+            version: 0,
             encapsulated_key: STANDARD.encode(encapsulated.to_bytes()),
             ciphertext: STANDARD.encode(ciphertext),
         })

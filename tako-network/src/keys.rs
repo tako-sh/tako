@@ -149,7 +149,7 @@ impl LocalDeviceKeys {
     /// Private IPC handoff to the local tunnel helper. Never publish or log.
     pub fn to_private_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
         let payload = SecretFile {
-            version: 3,
+            version: 0,
             ssh_private_key: self.ssh_private_key()?,
             wg_private_key: self.wireguard_private_key()?,
             signing_private_key: Zeroizing::new(
@@ -179,7 +179,7 @@ impl LocalDeviceKeys {
         }
         let payload: SecretFile =
             serde_json::from_slice(bytes).map_err(|_| invalid("key file", "invalid encoding"))?;
-        if payload.version != 3 {
+        if payload.version != 0 {
             return Err(invalid("key file", "unsupported version"));
         }
         let ssh = ssh_key::PrivateKey::from_openssh(payload.ssh_private_key.as_bytes())?;

@@ -4,8 +4,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const ENROLLMENT_VERSION: u32 = 3;
-pub const ENROLLMENT_NAMESPACE: &str = "tako-network-enrollment-v3";
+pub const ENROLLMENT_VERSION: u32 = 0;
+pub const ENROLLMENT_NAMESPACE: &str = "tako-network-enrollment-v0";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

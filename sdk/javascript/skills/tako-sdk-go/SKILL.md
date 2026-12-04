@@ -280,7 +280,7 @@ messages := tako.RegisterStore("messages", tako.StoreDefinition{
     Load: func(ctx context.Context, input tako.StoreLoadInput) (any, error) {
         return loadMessages(ctx, input.Params, input.Subject)
     },
-    Offline: &tako.StoreOfflineConfig{MaxAgeMs: 3_600_000, Version: "1"},
+    Offline: &tako.StoreOfflineConfig{MaxAgeMs: 3_600_000, Version: "0"},
 })
 
 // Commit the database write first, then handle any publication error:
@@ -297,7 +297,7 @@ including local development. Omit `Auth` for public reads; cookie-only auth uses
 `MaxConnectionLifetimeMs` configure subscription lifetime.
 
 React frontends use `useStore<Data>("messages", { params, authorization,
-cacheScope: userId, cacheVersion: "1" })` from `tako.sh/react`. Go registers
+cacheScope: userId, cacheVersion: "0" })` from `tako.sh/react`. Go registers
 backend behavior; the browser SDK manages reconnect catch-up and optional
 IndexedDB caching. Persistence requires both `Offline` and a stable non-secret
 scope per reader/tenant; no token is persisted. Offline version defaults to

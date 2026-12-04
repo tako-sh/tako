@@ -11,18 +11,11 @@ impl SqliteStateStore {
         let version: i32 =
             conn.query_row("PRAGMA user_version;", [], |row| row.get::<_, i64>(0))? as i32;
 
-        if version > STATE_SCHEMA_VERSION {
+        if version != STATE_SCHEMA_VERSION {
             return Err(StateStoreError::UnsupportedSchemaVersion { found: version });
         }
 
-        if version == 0 {
-            initialize_schema(&mut conn)
-        } else if version < STATE_SCHEMA_VERSION {
-            migrate_schema(&mut conn, version)
-        } else {
-            ensure_schema_objects(&conn)?;
-            ensure_default_rows(&conn)
-        }
+        initialize_schema(&mut conn)
     }
 }
 
@@ -32,85 +25,6 @@ fn initialize_schema(conn: &mut rusqlite::Connection) -> Result<(), StateStoreEr
     ensure_default_rows(&tx)?;
     tx.execute_batch(&format!("PRAGMA user_version = {STATE_SCHEMA_VERSION};"))?;
     tx.commit()?;
-    Ok(())
-}
-
-fn migrate_schema(
-    conn: &mut rusqlite::Connection,
-    from_version: i32,
-) -> Result<(), StateStoreError> {
-    let tx = conn.unchecked_transaction()?;
-    migrate_schema_on(&tx, from_version)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_schema_on(
-    tx: &rusqlite::Transaction<'_>,
-    from_version: i32,
-) -> Result<(), StateStoreError> {
-    if from_version < 2 {
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS app_secrets (
-                app TEXT NOT NULL PRIMARY KEY,
-                encrypted_data BLOB NOT NULL
-            );",
-        )?;
-    }
-
-    if from_version < 3 {
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS app_storages (
-                app TEXT NOT NULL PRIMARY KEY,
-                encrypted_data BLOB NOT NULL
-            );",
-        )?;
-    }
-
-    if from_version < 5 {
-        tx.execute_batch("ALTER TABLE apps ADD COLUMN source_ip TEXT NOT NULL DEFAULT 'auto';")?;
-    }
-
-    if from_version < 6 {
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS app_ssl (
-                app TEXT NOT NULL PRIMARY KEY,
-                encrypted_data BLOB NOT NULL
-            );",
-        )?;
-    }
-
-    if from_version < 15 {
-        // Continuous WAL capture was replaced by hosted database snapshots.
-        tx.execute_batch("DROP TABLE IF EXISTS database_replicas;")?;
-    }
-
-    // `app_backups` (app data archives) and `app_runtime_credentials` (the
-    // Postgres URL of workflow and channel stores) are no longer used. An
-    // earlier server process still reads them while a reload hands over,
-    // so a later schema version drops them.
-
-    ensure_schema_objects(tx)?;
-    let has_deadline: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('server_drain') WHERE name = 'deadline_unix_ms')",
-        [], |row| row.get(0),
-    )?;
-    if !has_deadline {
-        tx.execute_batch("ALTER TABLE server_drain ADD COLUMN deadline_unix_ms INTEGER NOT NULL DEFAULT 0 CHECK(deadline_unix_ms >= 0);")?;
-    }
-    // Hosted databases created before KV stores existed are SQLite.
-    let has_engine: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('databases') WHERE name = 'engine')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_engine {
-        tx.execute_batch(
-            "ALTER TABLE databases ADD COLUMN engine TEXT NOT NULL DEFAULT 'sqlite';",
-        )?;
-    }
-    ensure_default_rows(tx)?;
-    tx.execute_batch(&format!("PRAGMA user_version = {STATE_SCHEMA_VERSION};"))?;
     Ok(())
 }
 

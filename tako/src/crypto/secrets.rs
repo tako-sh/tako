@@ -89,7 +89,7 @@ pub fn derive_key_from_passphrase(passphrase: &str, key_id: &str) -> Result<Encr
         ));
     }
 
-    let salt = format!("tako-secrets-v1:{key_id}");
+    let salt = format!("tako-secrets-v0:{key_id}");
     let key = pbkdf2::pbkdf2_hmac_array::<sha2::Sha256, KEY_SIZE>(
         passphrase.as_bytes(),
         salt.as_bytes(),

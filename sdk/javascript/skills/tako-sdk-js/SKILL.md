@@ -588,7 +588,7 @@ export default defineStore("messages", {
     },
   },
   load: ({ params, subject, signal }) => listMessages(params.chatId, { subject, signal }),
-  offline: { maxAgeMs: 3_600_000, version: "1" },
+  offline: { maxAgeMs: 3_600_000, version: "0" },
 });
 ```
 
@@ -609,7 +609,7 @@ const { data, status, isStale, error, refresh } = useStore("messages", {
   params: { chatId },
   authorization: token,
   cacheScope: userId,
-  cacheVersion: "1",
+  cacheVersion: "0",
 });
 ```
 
@@ -758,7 +758,7 @@ Within a workflow, `.run()` durably saves the child ID before enqueue, reuses it
 
 ```toml
 # tako.toml — paths resolve from this file, including sibling apps
-schemas = ["../mail/tako-schema.json", "https://schemas.example.com/users/v1/tako-schema.json"]
+schemas = ["../mail/tako-schema.json", "https://schemas.example.com/users/v0/tako-schema.json"]
 ```
 
 Commit `tako-schema.lock`: it embeds hashed remote schemas and supports offline generation. Use `tako gen --update-schemas` to refresh; ordinary generation rereads local files and uses the remote lock. Migrate handwritten imports by listing producer schemas, removing the handwritten file, and rerunning generation. No `github:` shorthand or external JSON Schema references are supported. JSON data only; optional and nullable remain distinct. Native consumers get Go/Rust DTOs from the same schema; 64-bit integers must use decimal strings or explicit JavaScript-safe bounds. Unsupported native structural types fail instead of becoming unknown.

@@ -13,7 +13,7 @@ pub use source::{ImageSource, ip_is_private_or_local};
 use source::{parse_source, validate_pattern_list, validate_public_source_allowed};
 pub use transform::{TransformLimits, TransformOptions, TransformedImage, transform_image};
 
-pub const IMAGE_BASE_PATH: &str = "/_tako/image/v1";
+pub const IMAGE_BASE_PATH: &str = "/_tako/image/v0";
 pub const PUBLIC_IMAGE_BASE_PATH: &str = "/_tako/image";
 pub const DEFAULT_PRIVATE_BROWSER_CACHE_MAX_AGE: Duration = Duration::from_secs(604_800);
 pub const MAX_PRIVATE_BROWSER_CACHE_MAX_AGE: Duration = Duration::from_secs(31_536_000);
@@ -697,7 +697,7 @@ fn signature(secret: &str, encoded_payload: &str) -> Result<String, ImageError> 
     }
     let mut mac =
         HmacSha256::new_from_slice(secret.as_bytes()).map_err(|_| ImageError::InvalidSignature)?;
-    mac.update(b"v1\n");
+    mac.update(b"v0\n");
     mac.update(encoded_payload.as_bytes());
     let bytes = mac.finalize().into_bytes();
     Ok(URL_SAFE_NO_PAD.encode(bytes))

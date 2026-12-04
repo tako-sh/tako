@@ -3,10 +3,10 @@
 //!
 //! An export is a redb file of its own, written from one consistent read
 //! of a store. Its layout is independent of the store's internal tables,
-//! and versioned, so a newer Tako still reads older exports:
+//! and uses the current Tako v0 format:
 //!
 //! - `entries`: key → `(expires_at_ms, json)`, with 0 for no expiry;
-//! - `meta`: `format` (1), `created_at_ms` and `keys`.
+//! - `meta`: `format` (0), `created_at_ms` and `keys`.
 
 use std::path::{Path, PathBuf};
 
@@ -14,7 +14,7 @@ use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Tab
 
 use crate::store::{Stats, StoreError, storage, weight};
 
-pub const FORMAT_VERSION: u64 = 1;
+pub const FORMAT_VERSION: u64 = 0;
 
 const ENTRIES: TableDefinition<&str, (u64, &[u8])> = TableDefinition::new("entries");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
@@ -115,7 +115,7 @@ impl Reader {
             .ok_or_else(not_export)?;
         if format != FORMAT_VERSION {
             return Err(invalid(format!(
-                "The export uses format {format}; this Tako reads format {FORMAT_VERSION}. Upgrade Tako to import it."
+                "The export uses format {format}; this Tako reads format {FORMAT_VERSION}."
             )));
         }
         let keys = meta.get("keys").map_err(storage)?.map_or(0, |v| v.value());

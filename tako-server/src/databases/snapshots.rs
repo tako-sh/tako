@@ -45,7 +45,7 @@ const SCHEDULER_CONCURRENCY: usize = 4;
 /// How long a data object may go without a manifest before pruning deletes
 /// it. An upload still in progress has none yet.
 const ORPHAN_AGE_SECS: i64 = 24 * 60 * 60;
-const MANIFEST_FORMAT: u32 = 1;
+const MANIFEST_FORMAT: u32 = 0;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Manifest {
@@ -1242,7 +1242,7 @@ async fn restore_from(
 ) -> Result<serde_json::Value, String> {
     if manifest.format != MANIFEST_FORMAT {
         return Err(format!(
-            "Snapshot {} is in format {}, which this server cannot read (it reads format {MANIFEST_FORMAT}); upgrade the server.",
+            "Snapshot {} is in format {}, which this server cannot read (it reads format {MANIFEST_FORMAT}).",
             manifest.snapshot.id, manifest.format
         ));
     }

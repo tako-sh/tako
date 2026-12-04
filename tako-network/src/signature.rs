@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Result, SigningPublicKey, SshPublicKey, error::invalid};
 
 pub const MAX_SIGNATURE_BYTES: usize = 6 * 1024;
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 0;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,7 +18,7 @@ pub(crate) struct Signature {
 }
 
 pub(crate) fn transcript(namespace: &str, message: &[u8]) -> Vec<u8> {
-    let mut bytes = b"tako-hybrid-signature-v1\0".to_vec();
+    let mut bytes = b"tako-hybrid-signature-v0\0".to_vec();
     bytes.extend_from_slice(&(namespace.len() as u64).to_be_bytes());
     bytes.extend_from_slice(namespace.as_bytes());
     bytes.extend_from_slice(&(message.len() as u64).to_be_bytes());
@@ -121,7 +121,7 @@ mod tests {
             );
         }
         let mut signature: Signature = serde_json::from_str(&encoded).unwrap();
-        signature.version = 0;
+        signature.version = u32::MAX;
         assert!(
             verify(
                 &ssh,

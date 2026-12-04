@@ -8,7 +8,7 @@ use crate::{
     Revocation, RevocationId, WgChallenge, WgProof,
 };
 
-pub const RPC_NAMESPACE: &str = "tako-network-rpc-v1";
+pub const RPC_NAMESPACE: &str = "tako-network-rpc-v0";
 // A maximum-size admission record still needs the outer hybrid signature and
 // RPC framing. Keep the record/storage limits independent of transport overhead.
 pub const MAX_RPC_BYTES: usize = crate::corrosion::MAX_RECORD_BYTES + 16 * 1024;
@@ -186,17 +186,17 @@ pub enum RpcRequest {
 impl RpcRequest {
     pub fn path(&self) -> &'static str {
         match self {
-            Self::WireguardKey { .. } => "/v1/network/wireguard-key",
-            Self::Authorize { .. } => "/v1/network/authorize",
-            Self::CreateInvitation(_) => "/v1/network/invitation/create",
-            Self::ClaimInvitation(_) => "/v1/network/invitation/claim",
-            Self::Approve(_) => "/v1/network/approve",
-            Self::Begin { .. } => "/v1/network/begin",
-            Self::Complete { .. } => "/v1/network/complete",
-            Self::Snapshot => "/v1/network/snapshot",
-            Self::PullRecords { .. } => "/v1/network/records/pull",
-            Self::PublishRecord(_) => "/v1/network/records/publish",
-            Self::Revoke { .. } => "/v1/network/revoke",
+            Self::WireguardKey { .. } => "/v0/network/wireguard-key",
+            Self::Authorize { .. } => "/v0/network/authorize",
+            Self::CreateInvitation(_) => "/v0/network/invitation/create",
+            Self::ClaimInvitation(_) => "/v0/network/invitation/claim",
+            Self::Approve(_) => "/v0/network/approve",
+            Self::Begin { .. } => "/v0/network/begin",
+            Self::Complete { .. } => "/v0/network/complete",
+            Self::Snapshot => "/v0/network/snapshot",
+            Self::PullRecords { .. } => "/v0/network/records/pull",
+            Self::PublishRecord(_) => "/v0/network/records/publish",
+            Self::Revoke { .. } => "/v0/network/revoke",
         }
     }
 }
@@ -259,7 +259,7 @@ impl SignedRequest {
         if body.len() > MAX_RPC_BYTES {
             return Err(RuntimeError::Capacity("RPC body"));
         }
-        let mut bytes = b"tako-network-native-rpc-v1\0".to_vec();
+        let mut bytes = b"tako-network-native-rpc-v0\0".to_vec();
         bytes.extend_from_slice(self.network_id.as_bytes());
         bytes.extend_from_slice(self.server_id.as_bytes());
         bytes.extend_from_slice(self.signer.as_bytes());

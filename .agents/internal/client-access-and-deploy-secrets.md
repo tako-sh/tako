@@ -234,7 +234,7 @@ check.
   claims it as the new device and answers the WireGuard possession challenge
   (`tako-network/src/challenge.rs:35`) in-process, since it holds every key.
   The approver is the issuing device, which `client list` shows.
-- Contents (as built): the prefix `tako-identity-v1-` and base64url JSON with the
+- Contents (as built): the prefix `tako-identity-v0-` and base64url JSON with the
   joined device's active profile and its key file. The profile includes the
   membership snapshot and the server pins, so using an identity needs no network
   call before the first command; commands refresh membership from the servers as

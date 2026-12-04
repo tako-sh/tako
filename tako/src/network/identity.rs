@@ -9,7 +9,7 @@ use super::{Profile, Result};
 use crate::config::LocalNetwork;
 
 pub(crate) const ENV: &str = "TAKO_CLIENT_IDENTITY";
-const PREFIX: &str = "tako-identity-v2-";
+const PREFIX: &str = "tako-identity-v0-";
 /// GitHub limits a secret to 48 KiB.
 const MAX_BYTES: usize = 48 * 1024;
 // Bound expansion independently of the compressed environment-variable limit.
@@ -80,7 +80,7 @@ fn decode(value: &str) -> Result<Contents> {
     let encoded = value
         .trim()
         .strip_prefix(PREFIX)
-        .ok_or("Not a Tako client identity, or one from a newer Tako version")?;
+        .ok_or("Unsupported Tako client identity format")?;
     let compressed = Zeroizing::new(
         base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(encoded)
@@ -395,9 +395,9 @@ mod tests {
     }
 
     #[test]
-    fn identity_decoding_bounds_input_and_expansion_and_rejects_old_or_broken_frames() {
+    fn identity_decoding_bounds_input_and_expansion_and_rejects_broken_frames() {
         assert!(decode(&"x".repeat(MAX_BYTES + 1)).is_err());
-        assert!(decode("tako-identity-v1-e30").is_err());
+        assert!(decode("tako-identity-v0-e30").is_err());
         for bytes in [
             b"not zstd".to_vec(),
             zstd::bulk::compress(b"{}", 3).unwrap(),
@@ -493,11 +493,16 @@ mod tests {
 
     #[test]
     fn identities_and_invitations_are_told_apart_by_prefix() {
-        assert!(is_identity("  tako-identity-v1-abc"));
+        assert!(is_identity("  tako-identity-v0-abc"));
         assert!(!is_identity("tako-invite-abc"));
-        let error = store("tako-identity-v9-abc", None).unwrap_err().to_string();
-        assert!(error.contains("newer Tako version"), "{error}");
-        let error = store("tako-identity-v2-!!!", None).unwrap_err().to_string();
+        let error = store("tako-identity-unsupported-abc", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Unsupported Tako client identity format"),
+            "{error}"
+        );
+        let error = store("tako-identity-v0-!!!", None).unwrap_err().to_string();
         assert!(error.contains("malformed"), "{error}");
     }
 }

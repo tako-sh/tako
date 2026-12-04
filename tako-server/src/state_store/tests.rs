@@ -26,18 +26,13 @@ fn drain_survives_reopen_and_upgrade_mode_changes() {
 }
 
 #[test]
-fn drain_migration_preserves_existing_apps_and_upgrade_mode() {
+fn repeated_initialization_preserves_existing_apps_and_upgrade_mode() {
     let (_temp, store) = temp_store();
     store.init().unwrap();
     store
         .upsert_app(&sample_config(), &["demo.test".into()])
         .unwrap();
     store.set_server_mode(UpgradeMode::Upgrading).unwrap();
-    store
-        .lock_conn()
-        .unwrap()
-        .execute_batch("DROP TABLE server_drain; PRAGMA user_version = 10;")
-        .unwrap();
     store.init().unwrap();
     assert!(!store.drain_requested().unwrap());
     assert_eq!(store.load_apps().unwrap().len(), 1);
@@ -102,7 +97,7 @@ fn init_creates_schema() {
 }
 
 #[test]
-fn init_rejects_newer_unknown_schema() {
+fn init_rejects_unknown_schema() {
     let (_temp, store) = temp_store();
     store.raw_execute_batch("PRAGMA user_version = 999;");
 
@@ -276,29 +271,12 @@ fn set_and_get_secrets_round_trip() {
 }
 
 #[test]
-fn migration_leaves_retired_tables_for_an_earlier_process() {
-    // During a reload the earlier process still reads these tables, so the
-    // migration leaves them in place and a later schema version drops them.
+fn initial_schema_has_no_retired_tables() {
     let (_temp, store) = temp_store();
     store.init().unwrap();
-    store
-        .lock_conn()
-        .unwrap()
-        .execute_batch(
-            "CREATE TABLE app_backups (app TEXT NOT NULL PRIMARY KEY, encrypted_data BLOB NOT NULL);
-             INSERT INTO app_backups VALUES ('my-app/production', x'00');
-             PRAGMA user_version = 16;",
-        )
-        .unwrap();
-    store.init().unwrap();
-    assert_eq!(
-        store.raw_query_i64("SELECT COUNT(*) FROM app_backups;", ()),
-        1
-    );
-    assert_eq!(
-        store.raw_query_i64("PRAGMA user_version;", ()) as i32,
-        STATE_SCHEMA_VERSION
-    );
+    assert_eq!(store.raw_query_i64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('app_backups', 'app_runtime_credentials', 'database_replicas');", ()), 0);
+    assert_eq!(store.raw_query_i64("PRAGMA user_version;", ()), 0);
 }
 
 #[test]
@@ -373,56 +351,29 @@ fn secrets_encrypted_with_wrong_key_cannot_be_read() {
 }
 
 #[test]
-fn migrate_v1_to_current_adds_secret_tables() {
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("state.sqlite");
-
-    // Create a v1 database manually
-    {
-        let store = SqliteStateStore::new(db_path.clone(), TEST_KEY);
-        store.raw_execute_batch(
-                "CREATE TABLE apps (
-                    name TEXT NOT NULL,
-                    environment TEXT NOT NULL,
-                    version TEXT NOT NULL,
-                    min_instances INTEGER NOT NULL,
-                    max_instances INTEGER NOT NULL,
-                    PRIMARY KEY (name, environment)
-                );
-                CREATE TABLE app_routes (
-                    name TEXT NOT NULL,
-                    environment TEXT NOT NULL,
-                    route TEXT NOT NULL,
-                    PRIMARY KEY (name, environment, route),
-                    FOREIGN KEY(name, environment) REFERENCES apps(name, environment) ON DELETE CASCADE
-                );
-                CREATE TABLE server_state (
-                    id INTEGER PRIMARY KEY CHECK(id = 1),
-                    server_mode TEXT NOT NULL
-                );
-                CREATE TABLE upgrade_lock (
-                    id INTEGER PRIMARY KEY CHECK(id = 1),
-                    owner TEXT NOT NULL,
-                    acquired_at_unix_secs INTEGER NOT NULL
-                );
-                INSERT INTO server_state (id, server_mode) VALUES (1, 'normal');
-                PRAGMA user_version = 1;",
-            );
+fn incompatible_schema_is_rejected_without_modifying_its_data() {
+    for version in [-1, 1, i32::MAX] {
+        let (_temp, store) = temp_store();
+        store.raw_execute_batch(&format!("CREATE TABLE sentinel (value TEXT); INSERT INTO sentinel VALUES ('keep'); PRAGMA user_version = {version};"));
+        assert!(
+            matches!(store.init(), Err(StateStoreError::UnsupportedSchemaVersion { found }) if found == version)
+        );
+        assert_eq!(
+            store.raw_query_i64("PRAGMA user_version;", ()),
+            i64::from(version)
+        );
+        assert_eq!(
+            store.raw_query_strings("SELECT value FROM sentinel;", 0),
+            ["keep"]
+        );
+        assert_eq!(
+            store.raw_query_i64(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table';",
+                ()
+            ),
+            1
+        );
     }
-
-    // Open with current code — should migrate to the latest schema.
-    let store = SqliteStateStore::new(db_path, TEST_KEY);
-    store.init().unwrap();
-
-    // Verify migration: app_secrets table exists and works.
-    let secrets = HashMap::from([("KEY".to_string(), "value".to_string())]);
-    store.set_secrets("test-app", &secrets).unwrap();
-    let loaded = store.get_secrets("test-app").unwrap();
-    assert_eq!(loaded.get("KEY"), Some(&"value".to_string()));
-
-    // Verify version bumped
-    let version = store.raw_query_i64("PRAGMA user_version;", ());
-    assert_eq!(version as i32, STATE_SCHEMA_VERSION);
 }
 
 #[test]
@@ -452,16 +403,10 @@ fn load_or_create_device_key_sets_mode_0600() {
 }
 
 #[test]
-fn drain_deadline_migrates_from_v11_and_is_shared_by_reopened_store() {
+fn drain_deadline_is_shared_by_reopened_store() {
     let (dir, store) = temp_store();
     store.init().unwrap();
-    store.lock_conn().unwrap().execute_batch(
-        "DROP TABLE server_drain;
-         CREATE TABLE server_drain (id INTEGER PRIMARY KEY CHECK(id = 1), requested INTEGER NOT NULL CHECK(requested IN (0, 1)));
-         INSERT INTO server_drain VALUES (1, 1);
-         PRAGMA user_version = 11;",
-    ).unwrap();
-    store.init().unwrap();
+    store.set_drain_requested(true).unwrap();
     assert!(store.drain_requested().unwrap());
     assert_eq!(store.drain_deadline_unix_ms().unwrap(), 0);
     store.request_drain_until(1_800_000_123_456).unwrap();

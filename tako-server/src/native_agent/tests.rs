@@ -95,7 +95,7 @@ impl Fixture {
             initial_admin: admin_id,
         };
         let config = NodeConfig {
-            version: 1,
+            version: 0,
             network: network.clone(),
             server_id,
             bootstrap: RegistrySnapshot {
@@ -425,20 +425,20 @@ fn actual_method_path_and_nonce_are_checked_by_guarded_runtime() {
     .unwrap();
     assert!(
         runtime
-            .handle(signed.clone(), "GET", "/v1/network/snapshot", 2)
+            .handle(signed.clone(), "GET", "/v0/network/snapshot", 2)
             .is_err()
     );
     assert!(
         runtime
-            .handle(signed.clone(), "POST", "/v1/network/revoke", 2)
+            .handle(signed.clone(), "POST", "/v0/network/revoke", 2)
             .is_err()
     );
     runtime
-        .handle(signed.clone(), "POST", "/v1/network/snapshot", 2)
+        .handle(signed.clone(), "POST", "/v0/network/snapshot", 2)
         .unwrap();
     assert!(
         runtime
-            .handle(signed, "POST", "/v1/network/snapshot", 2)
+            .handle(signed, "POST", "/v0/network/snapshot", 2)
             .is_err()
     );
 }
@@ -594,7 +594,7 @@ fn guarded_runtime_retries_exact_durable_denial_after_local_store_recovers() {
     let mut runtime = open();
     assert!(
         runtime
-            .handle(sign(id.clone(), 2), "POST", "/v1/network/revoke", 2)
+            .handle(sign(id.clone(), 2), "POST", "/v0/network/revoke", 2)
             .is_err()
     );
     assert!(backend.borrow().revocations.is_empty());
@@ -604,7 +604,7 @@ fn guarded_runtime_retries_exact_durable_denial_after_local_store_recovers() {
     assert!(runtime.desired_host_state(3).unwrap().peers.is_empty());
     fail.set(false); // models isolated loopback SQL becoming available, no WG grant
     let RpcResponse::Revoked(revocation) = runtime
-        .handle(sign(id.clone(), 3), "POST", "/v1/network/revoke", 3)
+        .handle(sign(id.clone(), 3), "POST", "/v0/network/revoke", 3)
         .unwrap()
     else {
         panic!("wrong response")
@@ -617,7 +617,7 @@ fn guarded_runtime_retries_exact_durable_denial_after_local_store_recovers() {
         runtime.handle(
             sign(RevocationId::random().unwrap(), 4),
             "POST",
-            "/v1/network/revoke",
+            "/v0/network/revoke",
             4
         ),
         Err(RuntimeError::Denied)
@@ -750,7 +750,7 @@ fn trusted_authority_recheck_does_not_replay_or_consume_the_original_nonce() {
     )
     .unwrap();
     let original = runtime
-        .handle(signed.clone(), "POST", "/v1/network/authorize", 2)
+        .handle(signed.clone(), "POST", "/v0/network/authorize", 2)
         .unwrap();
     let current = runtime.desired_host_state(500).unwrap().snapshot;
     let (control, _, _) = lifecycle::Control::new();

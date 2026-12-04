@@ -9,7 +9,7 @@ use crate::{
     Result, error::invalid,
 };
 
-pub const SERVICE_NAMESPACE: &str = "tako-native-services-v1";
+pub const SERVICE_NAMESPACE: &str = "tako-native-services-v0";
 pub const MAX_LEASE_SECONDS: u64 = 30;
 pub const RENEW_SECONDS: u64 = 10;
 /// How far ahead of a verifier's clock a signed timestamp may be. Servers on

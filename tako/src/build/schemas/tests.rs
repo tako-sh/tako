@@ -45,7 +45,7 @@ fn local_sources_are_relative_and_remote_lock_is_verified_offline() {
             .app,
         "mail"
     );
-    let lock = json!({"version":1,"schemas":{"https://invalid.invalid/mail.json":{"sha256":"wrong","schema":sample()}}});
+    let lock = json!({"version":0,"schemas":{"https://invalid.invalid/mail.json":{"sha256":"wrong","schema":sample()}}});
     std::fs::write(dir.path().join("tako-schema.lock"), lock.to_string()).unwrap();
     assert!(
         resolve(

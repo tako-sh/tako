@@ -305,7 +305,7 @@ fn websocket_url_uses_ws_schemes_and_query() {
     .unwrap();
     assert_eq!(
         url,
-        "wss://tako.website/api/v1/tunnels/connect?host=a8f3k2zz.tako.website&session=session-token"
+        "wss://tako.website/api/v0/tunnels/connect?host=a8f3k2zz.tako.website&session=session-token"
     );
 }
 
@@ -314,7 +314,7 @@ fn websocket_url_accepts_http_for_tests() {
     let url = tunnel_connect_url("http://127.0.0.1:3000/", "host.test", "s").unwrap();
     assert_eq!(
         url,
-        "ws://127.0.0.1:3000/v1/tunnels/connect?host=host.test&session=s"
+        "ws://127.0.0.1:3000/v0/tunnels/connect?host=host.test&session=s"
     );
 }
 
@@ -323,7 +323,7 @@ fn websocket_url_escapes_query_values() {
     let url = tunnel_connect_url("https://tako.website/api", "app.test", "a&b=c space").unwrap();
     assert_eq!(
         url,
-        "wss://tako.website/api/v1/tunnels/connect?host=app.test&session=a%26b%3Dc+space"
+        "wss://tako.website/api/v0/tunnels/connect?host=app.test&session=a%26b%3Dc+space"
     );
 }
 
