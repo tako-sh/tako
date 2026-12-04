@@ -173,7 +173,7 @@ jobs:
           test -x "$transport_test"
           docker run --rm --privileged -v "$PWD:/workspace:ro" \
             ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db \
-            sh -ec 'apt-get update -qq && apt-get install -y -qq python3 iproute2 wireguard-tools && python3 /workspace/e2e/cli/rootless-ssh.py "$1"' \
+            sh -ec 'apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 iproute2 wireguard-tools wireguard-go openssh-server && python3 /workspace/e2e/cli/rootless-ssh.py "$1"' \
             sh "/workspace/${transport_test#"$PWD/"}"
 
       - name: Run Compose integration tests
