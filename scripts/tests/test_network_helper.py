@@ -325,6 +325,11 @@ class ReconcileTests(unittest.TestCase):
         commands = [args for args, _ in self.runner.calls]
         remove = ('wg', 'set', DEV, 'peer', PEER_KEY, 'remove')
         self.assertIn(remove, commands)
+        self.assertLess(commands.index(remove), commands.index(('nft', '-f', '-')))
+        self.runner.calls.clear()
+        data['peers'][0]['key_expires_at'] += 1
+        self.apply(data)
+        self.assertIn(remove, [args for args, _ in self.runner.calls])
         self.assertLess(commands.index(remove), next(i for i, c in enumerate(commands) if c[:2] == ('wg', 'syncconf')))
 
     def test_kernel_lease_deadline_precedes_established_flow_exceptions(self):

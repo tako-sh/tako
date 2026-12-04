@@ -773,6 +773,14 @@ class Host:
         self.state = proposed
         owned = bool(link)
         try:
+            # Remove old data sessions before extending a firewall lease. An
+            # expired session must never reopen while its replacement is applied.
+            for peer in desired['peers']:
+                old = next((item for item in (previous or {}).get('peers', [])
+                            if item['public_key'] == peer['public_key']), None)
+                if old and (old['key_generation'] != peer['key_generation'] or
+                            old['key_expires_at'] != peer['key_expires_at']):
+                    self.runner.run('wg', 'set', dev, 'peer', peer['public_key'], 'remove')
             self.install_firewall()
             self.write_ssh(ssh_authorizations(self.state))
             if not link:
@@ -784,18 +792,13 @@ class Host:
             lines = ['[Interface]', 'PrivateKey = ' + desired['private_key'],
                      'ListenPort = ' + str(desired['listen_port'])]
             for peer in desired['peers']:
-                old = next((item for item in (previous or {}).get('peers', [])
-                            if item['public_key'] == peer['public_key']), None)
-                if old and old['key_generation'] != peer['key_generation']:
-                    # Installing a new PSK alone leaves the old data session alive.
-                    self.runner.run('wg', 'set', dev, 'peer', peer['public_key'], 'remove')
                 lines.extend(['[Peer]', 'PublicKey = ' + peer['public_key'],
                               'PresharedKey = ' + peer['preshared_key'],
                               'AllowedIPs = ' + peer['address']])
                 if 'endpoint' in peer:
                     lines.extend(['Endpoint = ' + peer['endpoint'], 'PersistentKeepalive = 25'])
             # Ubuntu's wg AppArmor profile permits configuration reads beneath
-            # /etc/wireguard. Keep the temporary key file in our root-only directory.
+            # /etc/wireguard. A root-only FIFO keeps ephemeral keys off disk.
             with private_config_pipe('\n'.join(lines) + '\n') as secret:
                 self.runner.run('wg', 'syncconf', dev, secret)
             for item in addresses:
