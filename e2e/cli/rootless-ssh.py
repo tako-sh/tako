@@ -29,7 +29,12 @@ if not Path("/dev/net/tun").exists():
     os.mknod("/dev/net/tun", stat.S_IFCHR | 0o600, os.makedev(10, 200))
 private = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
 peer = bytes.fromhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
-with tempfile.NamedTemporaryFile() as key, tempfile.NamedTemporaryFile() as psk:
+Path("/etc/wireguard").mkdir(mode=0o700, exist_ok=True)
+with tempfile.TemporaryDirectory(dir="/etc/wireguard", prefix="tako-test-") as key_dir, \
+        tempfile.NamedTemporaryFile(dir=key_dir) as key, \
+        tempfile.NamedTemporaryFile(dir=key_dir) as psk:
+    # Ubuntu confines wg configuration reads to /etc/wireguard. Keep the
+    # disposable fixture keys private inside that permitted directory.
     key.write(base64.b64encode(private))
     key.flush()
     psk.write(base64.b64encode(bytes([91]) * 32))

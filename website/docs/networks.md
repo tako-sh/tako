@@ -15,7 +15,7 @@ Native management HTTPS requires TLS 1.3 with hybrid X25519/ML-KEM-768 key excha
 
 Tako SSH connections require `mlkem768x25519-sha256`. Bootstrap servers must support this exchange before installation; interactive SSH also requires OpenSSH 9.9 or newer on the workstation. SSH host/user keys remain conventional; native SSH additionally requires the post-quantum authenticated outer tunnel.
 
-The server mesh, `tako connect`, and rootless `tako ssh` require an independent 256-bit WireGuard preshared key for each peer pair. Tako distributes it over pinned, authenticated post-quantum HTTPS, renews it every 60 seconds, and stops peer traffic if it expires after 180 seconds. The server enforces that deadline even if its agent stops. Corrosion runs inside these keyed tunnels. Release archives require both RSA and ML-DSA-65 signatures before installation. Public/browser TLS, public development tunnels, first server bootstrap, and third-party connections retain their own trust boundaries.
+The server mesh, `tako connect`, and rootless `tako ssh` require an independent 256-bit WireGuard preshared key for each peer pair. Tako distributes it over pinned, authenticated post-quantum HTTPS, renews it every 60 seconds, checks for restart recovery every 10 seconds, and stops peer traffic if it expires after 180 seconds. The server enforces that deadline even if its agent stops. Corrosion runs inside these keyed tunnels. Release archives require both RSA and ML-DSA-65 signatures before installation. Public/browser TLS, public development tunnels, first server bootstrap, and third-party connections retain their own trust boundaries.
 
 ## Create a network and enroll a server
 

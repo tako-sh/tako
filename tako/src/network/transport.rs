@@ -123,26 +123,25 @@ impl Renewals {
 
     pub fn tick(&mut self) -> Result<()> {
         let now = super::now()?;
-        self.leases.retain(|_, lease| lease.valid(now));
         while let Ok((peer, result)) = self.results.try_recv() {
             self.pending.remove(&peer);
-            self.retry
-                .insert(peer.clone(), Instant::now() + Duration::from_secs(5));
+            self.retry.insert(
+                peer.clone(),
+                Instant::now() + Duration::from_secs(tako_network::transport::RECHECK_SECONDS),
+            );
             match result {
-                Ok(lease) if lease.valid(now) => {
+                Ok(mut lease) if lease.valid(now) => {
+                    lease.preserve_deadline(self.leases.get(&peer));
                     self.leases.insert(peer, lease);
                 }
                 Ok(_) => (),
                 Err(error) => tracing::debug!(%peer, %error, "post-quantum tunnel renewal pending"),
             }
         }
+        self.leases.retain(|_, lease| lease.valid(now));
         let cursor = self.cursor.clone();
         for (id, info) in tako_network::transport::renewal_order(&self.peers, cursor.as_ref()) {
             if self.pending.contains(id)
-                || self
-                    .leases
-                    .get(id)
-                    .is_some_and(|lease| !lease.needs_refresh(now))
                 || self
                     .retry
                     .get(id)
@@ -153,7 +152,7 @@ impl Renewals {
             let job = Job {
                 peer: id.clone(),
                 info: info.clone(),
-                generation: RequestId::random()?,
+                generation: Lease::request_generation(self.leases.get(id), now)?,
             };
             match self.jobs.try_send(job) {
                 Ok(()) => {
@@ -173,6 +172,46 @@ impl Renewals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_lease_is_rechecked_without_rotating_until_refresh_is_due() {
+        let fixture = super::super::tests::fixture();
+        let peers = super::super::client::trusted_servers(&fixture.profile).unwrap();
+        let id = peers.keys().next().unwrap().clone();
+        let now = super::super::now().unwrap();
+        let lease = Lease::issue(RequestId::random().unwrap(), now, None).unwrap();
+        let (jobs, queued) = mpsc::sync_channel(16);
+        let (completed, results) = mpsc::sync_channel(16);
+        let mut renewals = Renewals {
+            jobs,
+            results,
+            peers,
+            pending: BTreeSet::new(),
+            retry: BTreeMap::new(),
+            leases: BTreeMap::from([(id.clone(), lease.clone())]),
+            cursor: None,
+        };
+        renewals.tick().unwrap();
+        let job = queued.try_recv().unwrap();
+        assert_eq!(job.generation, lease.generation);
+        completed.send((id.clone(), Ok(lease.clone()))).unwrap();
+        renewals.tick().unwrap();
+        assert!(
+            queued.try_recv().is_err(),
+            "successful checks must be rate limited"
+        );
+        renewals.retry.clear();
+        renewals.tick().unwrap();
+        let job = queued.try_recv().unwrap();
+        assert_eq!(job.generation, lease.generation);
+        // A restarted responder has no key to reuse, even for the same request
+        // generation. The replacement must reach the data-plane owner.
+        let recovered = Lease::issue(job.generation, now, None).unwrap();
+        completed.send((id.clone(), Ok(recovered.clone()))).unwrap();
+        renewals.tick().unwrap();
+        assert_eq!(renewals.leases[&id].key, recovered.key);
+        assert_ne!(renewals.leases[&id].key, lease.key);
+    }
 
     #[test]
     fn failed_peers_cannot_starve_the_rest_of_a_full_renewal_queue() {

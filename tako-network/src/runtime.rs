@@ -940,9 +940,10 @@ impl<S: RegistryStore> ServerRuntime<S> {
     pub fn install_tunnel_lease(
         &mut self,
         peer: DeviceId,
-        lease: crate::transport::Lease,
+        mut lease: crate::transport::Lease,
         now: u64,
     ) -> RuntimeResult<()> {
+        lease.preserve_deadline(self.tunnel_leases.get(&peer));
         self.advance_clock(now)?;
         let snapshot = self.snapshot()?;
         self.require_server(&snapshot, now)?;
@@ -1233,6 +1234,39 @@ mod tests {
             lease.key
         );
         assert_eq!(retried.expires_at, sealed.expires_at);
+        drop(runtime);
+        let mut runtime = fixture.open();
+        assert!(runtime.desired_host_state(20).unwrap().peers.is_empty());
+        let RpcResponse::WireguardKey(recovered) = fixture
+            .call(
+                &mut runtime,
+                &fixture.admin,
+                RpcRequest::WireguardKey {
+                    generation: generation.clone(),
+                },
+                20,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let recovered = recovered
+            .open(
+                &fixture.admin,
+                &fixture.config.network.id,
+                &fixture.config.server_id,
+                &peer,
+                &generation,
+                20,
+            )
+            .unwrap();
+        assert_ne!(recovered.key, lease.key);
+        assert_eq!(
+            runtime.desired_host_state(20).unwrap().peers[0]
+                .tunnel_lease
+                .key,
+            recovered.key
+        );
         let next = RequestId::random().unwrap();
         let RpcResponse::WireguardKey(rotated) = fixture
             .call(

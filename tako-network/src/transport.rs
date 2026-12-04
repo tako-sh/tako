@@ -19,6 +19,7 @@ use crate::{
 
 pub const LEASE_SECONDS: u64 = 180;
 pub const REFRESH_SECONDS: u64 = 60;
+pub const RECHECK_SECONDS: u64 = 10;
 
 /// Resume after the last queued peer so failures cannot monopolize a bounded
 /// renewal queue. A removed cursor still gives a stable place to resume.
@@ -125,6 +126,25 @@ impl Lease {
         self.expires_at.saturating_sub(now) <= LEASE_SECONDS - REFRESH_SECONDS
             || self.deadline.saturating_duration_since(Instant::now())
                 <= Duration::from_secs(LEASE_SECONDS - REFRESH_SECONDS)
+    }
+
+    /// Rechecking a live generation restores a responder that lost its keys
+    /// on restart, without rotating a healthy session or extending its life.
+    pub fn request_generation(current: Option<&Self>, now: u64) -> Result<RequestId> {
+        match current.filter(|lease| lease.valid(now) && !lease.needs_refresh(now)) {
+            Some(lease) => Ok(lease.generation.clone()),
+            None => RequestId::random(),
+        }
+    }
+
+    pub fn preserve_deadline(&mut self, previous: Option<&Self>) {
+        if let Some(previous) = previous
+            && self.generation == previous.generation
+            && self.expires_at == previous.expires_at
+            && self.key == previous.key
+        {
+            self.deadline = self.deadline.min(previous.deadline);
+        }
     }
 
     pub fn seal(
@@ -350,6 +370,34 @@ mod tests {
                 .open(&keys, &network, &server, &peer, &generation, 100)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn rechecks_reuse_generation_and_cannot_extend_the_monotonic_deadline() {
+        let mut original = Lease::issue(RequestId::random().unwrap(), 100, None).unwrap();
+        original.deadline = Instant::now() + Duration::from_secs(150);
+        assert_eq!(
+            Lease::request_generation(Some(&original), 110).unwrap(),
+            original.generation
+        );
+        assert_ne!(
+            Lease::request_generation(Some(&original), 160).unwrap(),
+            original.generation
+        );
+        let mut checked = Lease::new(
+            original.generation.clone(),
+            original.expires_at,
+            original.key.clone(),
+            90,
+        )
+        .unwrap();
+        assert!(checked.deadline > original.deadline);
+        checked.preserve_deadline(Some(&original));
+        assert_eq!(checked.deadline, original.deadline);
+        let mut recovered = Lease::issue(original.generation.clone(), 110, None).unwrap();
+        recovered.preserve_deadline(Some(&original));
+        assert_ne!(recovered.key, original.key);
+        assert!(recovered.deadline > original.deadline);
     }
 
     #[test]

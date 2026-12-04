@@ -30,9 +30,11 @@ expiry. Client requests require full membership and both device signatures. For 
 server pair, the lower device ID initiates, avoiding competing rotations.
 
 Keys renew after 60 seconds and expire after at most 180 seconds, bounded by
-membership expiry. A missing, zero, expired or revoked key never installs an
-unkeyed peer. A new generation removes the previous WireGuard session before
-installing its replacement. Repeated requests for the same generation do not
+membership expiry. Peers recheck their current generation every 10 seconds so a
+restarted responder can restore its lost key before the next rotation. A missing,
+zero, expired or revoked key never installs an unkeyed peer. A new generation or
+recovered key removes the previous WireGuard session before installing its
+replacement. Repeated requests for the same generation do not
 extend its lifetime. Restart requires a fresh exchange; key material is not
 persisted in host state, recovery files, or WireGuard configuration files.
 

@@ -103,7 +103,14 @@ try:
         assert not reaches(), 'classical-only peer passed the keyed transport'
         set_peer(psk)
         assert reaches(), 'keyed peer could not exchange encrypted data'
+        # A restarted responder can recover a new key for the same request
+        # generation, even when its wall-clock expiry happens to be unchanged.
         peer['preshared_key'] = base64.b64encode(bytes([92]) * 32).decode()
+        assert json.loads(run(helper, ident, 'apply', input=json.dumps(config)))['ok']
+        assert not reaches(), 'recovered key preserved the old WireGuard session'
+        set_peer(peer['preshared_key'])
+        assert reaches(), 'recovered peer could not exchange encrypted data'
+        peer['preshared_key'] = base64.b64encode(bytes([93]) * 32).decode()
         peer['key_generation'] = '78' * 16
         peer['key_expires_at'] = int(time.time()) + 8
         assert json.loads(run(helper, ident, 'apply', input=json.dumps(config)))['ok']

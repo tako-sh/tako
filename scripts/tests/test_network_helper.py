@@ -344,6 +344,19 @@ class ReconcileTests(unittest.TestCase):
         with patch.object(helper.time, 'time', return_value=100):
             self.assertNotIn('fd00:1234:5678::2 timeout', helper.firewall(state))
 
+    def test_recovered_key_removes_session_even_with_same_generation_and_expiry(self):
+        data = desired()
+        self.apply(data)
+        self.runner.calls.clear()
+        data['peers'][0]['preshared_key'] = base64.b64encode(bytes([92]) * 32).decode()
+        self.apply(data)
+        commands = [args for args, _ in self.runner.calls]
+        remove = ('wg', 'set', DEV, 'peer', PEER_KEY, 'remove')
+        self.assertLess(commands.index(remove), commands.index(('nft', '-f', '-')))
+        self.runner.calls.clear()
+        self.apply(data)
+        self.assertNotIn(remove, [args for args, _ in self.runner.calls])
+
     def test_crash_after_recording_rotation_cannot_preserve_the_previous_session(self):
         data = desired()
         self.apply(data)

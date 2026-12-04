@@ -77,12 +77,12 @@ impl Renewals {
     pub fn drain<S: RegistryStore>(&mut self, runtime: &mut ServerRuntime<S>, now: u64) {
         while let Ok((peer, result)) = self.completed.try_recv() {
             self.pending.remove(&peer);
-            self.retry
-                .insert(peer.clone(), Instant::now() + Duration::from_secs(5));
+            self.retry.insert(
+                peer.clone(),
+                Instant::now() + Duration::from_secs(tako_network::transport::RECHECK_SECONDS),
+            );
             match result.and_then(|lease| runtime.install_tunnel_lease(peer.clone(), lease, now)) {
-                Ok(()) => {
-                    self.retry.remove(&peer);
-                }
+                Ok(()) => (),
                 Err(error) => {
                     tracing::warn!(%peer, %error, "post-quantum tunnel key renewal pending")
                 }
@@ -112,9 +112,6 @@ impl Renewals {
             if id <= &self.local
                 || !member.permissions.is_full()
                 || self.pending.contains(id)
-                || leases
-                    .get(id)
-                    .is_some_and(|lease| !lease.needs_refresh(now))
                 || self
                     .retry
                     .get(id)
@@ -125,7 +122,7 @@ impl Renewals {
             let job = Job {
                 peer: id.clone(),
                 info: info.clone(),
-                generation: RequestId::random()?,
+                generation: Lease::request_generation(leases.get(id), now)?,
             };
             match self.jobs.try_send(job) {
                 Ok(()) => {

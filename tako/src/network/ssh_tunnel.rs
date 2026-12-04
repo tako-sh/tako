@@ -412,7 +412,7 @@ async fn forward(
 ) -> Result<()> {
     let mut keys = config.key_source.start()?;
     let deadline = Instant::now() + Duration::from_secs(8);
-    let (preshared, mut generation) = loop {
+    let (mut preshared, mut generation) = loop {
         if let Some(key) = keys.current()? {
             break key;
         }
@@ -498,20 +498,21 @@ async fn forward(
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let (preshared, current_generation) = keys
+        let (current_key, current_generation) = keys
             .current()?
             .ok_or("Post-quantum tunnel key expired; closing the connection")?;
-        if current_generation != generation {
+        if current_generation != generation || current_key != preshared {
             getrandom::fill(&mut random)?;
             tunnel = Tunn::new(
                 StaticSecret::from(*config.private_key),
                 PublicKey::from(config.peer_key),
-                Some(*preshared.as_bytes()),
+                Some(*current_key.as_bytes()),
                 Some(25),
                 u32::from_le_bytes(random[..4].try_into().unwrap()) & 0xffffff,
                 None,
             );
             generation = current_generation;
+            preshared = current_key;
             if let TunnResult::WriteToNetwork(bytes) =
                 tunnel.format_handshake_initiation(&mut packet, false)
             {

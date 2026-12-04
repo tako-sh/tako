@@ -965,7 +965,7 @@ install_native_network() {
     cp "$native_source" "$tmp_extract/native-helper.py"
     native_source="$tmp_extract/native-helper.py"
   else
-    native_expected="1fc15e9e65936626f8f8d43ec9dd4dad404eb99b6ebf286b9218e786d4394d50"
+    native_expected="c0ae86a7bd6894030169e4484932add7df97ebd45c555b6c8bd0e11b2cef6b93"
     native_source="$tmp_extract/scripts/tako-network-helper.py"
     if [ ! -f "$native_source" ] || [ -L "$native_source" ]; then
       native_source="$tmp_extract/native-helper.py"

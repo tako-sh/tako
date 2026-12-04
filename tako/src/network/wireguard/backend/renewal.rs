@@ -1,6 +1,7 @@
 use super::{Configuration, Result, network, socket_path, uapi};
 use network::transport::{Credentials, Renewals};
 use std::{collections::BTreeMap, time::Duration};
+use tako_network::transport::PresharedKey;
 use tako_network::{DeviceId, RequestId};
 use zeroize::Zeroizing;
 
@@ -72,7 +73,7 @@ pub(super) fn run(actual: String, config: Configuration, credentials: Credential
                     renewals
                         .leases()
                         .get(id)
-                        .map(|lease| (*key, lease.generation.clone()))
+                        .map(|lease| (*key, (lease.generation.clone(), lease.key.clone())))
                 })
                 .collect();
             if next != applied {
@@ -104,12 +105,16 @@ fn update(
     config: &Configuration,
     ids: &BTreeMap<[u8; 32], DeviceId>,
     leases: &BTreeMap<DeviceId, tako_network::transport::Lease>,
-    applied: &BTreeMap<[u8; 32], RequestId>,
+    applied: &BTreeMap<[u8; 32], (RequestId, PresharedKey)>,
 ) -> Zeroizing<String> {
     let mut text = Zeroizing::new("set=1\n".to_owned());
     for peer in &config.peers {
         let lease = ids.get(&peer.key).and_then(|id| leases.get(id));
-        if lease.map(|lease| &lease.generation) == applied.get(&peer.key) {
+        if lease.map(|lease| (&lease.generation, &lease.key))
+            == applied
+                .get(&peer.key)
+                .map(|(generation, key)| (generation, key))
+        {
             continue;
         }
         if applied.contains_key(&peer.key) {
@@ -153,13 +158,13 @@ mod tests {
         let id = members.keys().next().unwrap().clone();
         let key = config.peers[0].key;
         let ids = BTreeMap::from([(key, id.clone())]);
-        let old = RequestId::random().unwrap();
-        let applied = BTreeMap::from([(key, old)]);
+        let old =
+            tako_network::transport::Lease::issue(RequestId::random().unwrap(), 1, None).unwrap();
+        let applied = BTreeMap::from([(key, (old.generation.clone(), old.key.clone()))]);
         let removed = update(&config, &ids, &BTreeMap::new(), &applied);
         assert!(removed.contains("remove=true"));
         assert!(!removed.contains("allowed_ip="));
-        let lease =
-            tako_network::transport::Lease::issue(RequestId::random().unwrap(), 1, None).unwrap();
+        let lease = tako_network::transport::Lease::issue(old.generation, 1, None).unwrap();
         let secret = Zeroizing::new(hex::encode(lease.key.as_bytes()));
         let leases = BTreeMap::from([(id, lease)]);
         let replaced = update(&config, &ids, &leases, &applied);

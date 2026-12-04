@@ -6,6 +6,7 @@ import binascii
 import contextlib
 import errno
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -756,6 +757,8 @@ class Host:
         config = {k: v for k, v in desired.items() if k != 'private_key'}
         config['peers'] = [{k: v for k, v in peer.items() if k != 'preshared_key'}
                            for peer in desired['peers']]
+        for saved_peer, peer in zip(config['peers'], desired['peers']):
+            saved_peer['key_fingerprint'] = hashlib.sha256(peer['preshared_key'].encode()).hexdigest()
         for retained in ('dns_settings', 'compose_bridge', 'creation_group'):
             if previous and retained in previous:
                 config[retained] = previous[retained]
@@ -773,11 +776,12 @@ class Host:
         # the process dies after saving state, recovery must never mistake an
         # old kernel session for the recorded generation and reopen its lease.
         if link:
-            for peer in desired['peers']:
+            for peer in config['peers']:
                 old = next((item for item in (previous or {}).get('peers', [])
                             if item['public_key'] == peer['public_key']), None)
                 if old and (old['key_generation'] != peer['key_generation'] or
-                            old['key_expires_at'] != peer['key_expires_at']):
+                            old['key_expires_at'] != peer['key_expires_at'] or
+                            old.get('key_fingerprint') != peer['key_fingerprint']):
                     self.runner.run('wg', 'set', dev, 'peer', peer['public_key'], 'remove')
         self.save(proposed)
         self.state = proposed
