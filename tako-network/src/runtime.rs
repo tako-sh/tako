@@ -340,7 +340,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 .iter()
                 .find(|m| m.device_id == signed.signer)
                 .ok_or(RuntimeError::Denied)?;
-            signed.verify(&member.request.ssh_public_key)?;
+            signed.verify(&member.request)?;
             if !member.wg_verified || !member.permissions.is_full() {
                 return Err(RuntimeError::Denied);
             }
@@ -356,7 +356,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 if claim.request.device_id_for(&self.config.network.id)? != signed.signer {
                     return Err(RuntimeError::Authentication);
                 }
-                signed.verify(&claim.request.ssh_public_key)?;
+                signed.verify(&claim.request)?;
                 None
             }
             RpcRequest::Begin { pending_id } | RpcRequest::Complete { pending_id, .. } => {
@@ -369,13 +369,13 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 {
                     return Err(RuntimeError::Authentication);
                 }
-                signed.verify(&entitlement.grant.request.ssh_public_key)?;
+                signed.verify(&entitlement.grant.request)?;
                 Some(entitlement)
             }
             _ => {
                 let effective = snapshot.effective_members(now)?;
                 let member = effective.get(&signed.signer).ok_or(RuntimeError::Denied)?;
-                signed.verify(&member.request.ssh_public_key)?;
+                signed.verify(&member.request)?;
                 if matches!(
                     signed.request,
                     RpcRequest::Approve(_)

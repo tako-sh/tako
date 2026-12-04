@@ -5,12 +5,14 @@ use sha2::{Digest, Sha256};
 use crate::{
     AppEnv, DeviceId, DeviceKind, EnrollmentRequest, LocalDeviceKeys, MemberKind, NetworkId,
     NetworkPublicProfile, PendingApprovalProfile, Permissions, RegistrySnapshot, RequestId,
-    Revocation, RevocationId, SshPublicKey, WgChallenge, WgProof,
+    Revocation, RevocationId, WgChallenge, WgProof,
 };
 
 pub const RPC_NAMESPACE: &str = "tako-network-rpc-v1";
-pub const MAX_RPC_BYTES: usize = 128 * 1024;
-pub const MAX_SIGNATURE_BYTES: usize = 2048;
+// A maximum-size admission record still needs the outer hybrid signature and
+// RPC framing. Keep the record/storage limits independent of transport overhead.
+pub const MAX_RPC_BYTES: usize = crate::corrosion::MAX_RECORD_BYTES + 16 * 1024;
+pub const MAX_SIGNATURE_BYTES: usize = crate::signature::MAX_SIGNATURE_BYTES;
 /// Largest body a native management listener relays to a client. Snapshot
 /// readers must accept at least this much; the registry projection inside is
 /// bounded by `corrosion::MAX_REGISTRY_BYTES`.
@@ -225,10 +227,7 @@ impl SignedRequest {
             request,
             signature: String::new(),
         };
-        signed.signature = keys
-            .sign(RPC_NAMESPACE, &signed.transcript()?)?
-            .to_pem(ssh_key::LineEnding::LF)
-            .map_err(crate::Error::from)?;
+        signed.signature = keys.sign(RPC_NAMESPACE, &signed.transcript()?)?;
         signed.check_size()?;
         Ok(signed)
     }
@@ -270,20 +269,9 @@ impl SignedRequest {
         Ok(bytes)
     }
 
-    pub(crate) fn verify(&self, key: &SshPublicKey) -> RuntimeResult<()> {
+    pub(crate) fn verify(&self, key: &EnrollmentRequest) -> RuntimeResult<()> {
         self.check_size()?;
-        let signature =
-            ssh_key::SshSig::from_pem(&self.signature).map_err(|_| RuntimeError::Authentication)?;
-        if signature.hash_alg() != ssh_key::HashAlg::Sha256
-            || signature
-                .to_pem(ssh_key::LineEnding::LF)
-                .map_err(|_| RuntimeError::Authentication)?
-                != self.signature
-        {
-            return Err(RuntimeError::Authentication);
-        }
-        key.parsed()?
-            .verify(RPC_NAMESPACE, &self.transcript()?, &signature)
+        key.verify_signature(RPC_NAMESPACE, &self.transcript()?, &self.signature)
             .map_err(|_| RuntimeError::Authentication)
     }
 }
@@ -334,7 +322,9 @@ mod tests {
             RpcRequest::Snapshot,
         )
         .unwrap();
-        let public = keys.ssh_public_key().unwrap();
+        let public = keys
+            .enrollment_request(None, DeviceKind::Laptop, "test".parse().unwrap())
+            .unwrap();
         signed.verify(&public).unwrap();
         let roundtrip = SignedRequest::from_slice(&serde_json::to_vec(&signed).unwrap()).unwrap();
         assert_eq!(signed, roundtrip);
@@ -365,7 +355,7 @@ mod tests {
                 .verify(
                     &LocalDeviceKeys::generate()
                         .unwrap()
-                        .ssh_public_key()
+                        .enrollment_request(None, DeviceKind::Laptop, "other".parse().unwrap())
                         .unwrap()
                 )
                 .is_err()

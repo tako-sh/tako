@@ -116,6 +116,8 @@ impl LocalDeviceKeys {
             || request.expires_at.is_some_and(|expiry| expiry <= now)
             || request.wg_public_key != self.wg_public_key()?
             || request.ssh_public_key != self.ssh_public_key()?
+            || request.signing_public_key != self.signing_public_key()?
+            || request.encryption_public_key != self.encryption_public_key()?
             || challenge.device_id != request.device_id_for(&challenge.network_id)?
             || challenge.request_digest != KeyFingerprint::of_bytes(&request.canonical_bytes()?)
         {

@@ -470,7 +470,7 @@ impl SharedRecord {
         if self.value.is_none() {
             return Err(RuntimeError::Invalid("keys for an unsealed record"));
         }
-        key.ciphertext.validate()?;
+        key.validate()?;
         // Different servers can wrap the same content key concurrently. Select
         // one envelope deterministically; either decrypts to that same key.
         let encoded = serde_json::to_vec(key)?;
@@ -510,7 +510,7 @@ impl SharedRecord {
                     return Err(RuntimeError::Invalid("missing issuer record key"));
                 }
                 for key in self.keys.values() {
-                    key.ciphertext.validate()?;
+                    key.validate()?;
                 }
             }
             (None, Some(plaintext)) => {

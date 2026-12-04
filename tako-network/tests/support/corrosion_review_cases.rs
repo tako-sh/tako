@@ -97,7 +97,9 @@ fn byte_admission_limit_preserves_reads_and_denials_after_convergence() {
         member
     };
     let mut snapshot = base.clone();
-    for _ in 0..136 {
+    // PQ public keys and signatures change each member's size. Exercise a
+    // converged snapshot above the admission budget but below the read budget.
+    while serde_json::to_vec(&snapshot).unwrap().len() < reviewed_adapter::MAX_REGISTRY_BYTES * 3 / 4 {
         snapshot.members.push(new_member());
     }
     mock_http::seed(&snapshot);

@@ -45,7 +45,12 @@ fn identity() -> Identity {
     }
 }
 
-fn verify(signed: &SignedRequest, key: &ssh_key::PublicKey, method: &str, path: &str) -> bool {
+fn verify(
+    signed: &SignedRequest,
+    key: &tako_network::EnrollmentRequest,
+    method: &str,
+    path: &str,
+) -> bool {
     let mut transcript = b"tako-network-native-rpc-v1\0".to_vec();
     transcript.extend_from_slice(signed.network_id.as_bytes());
     transcript.extend_from_slice(signed.server_id.as_bytes());
@@ -59,19 +64,17 @@ fn verify(signed: &SignedRequest, key: &ssh_key::PublicKey, method: &str, path: 
     transcript.extend_from_slice(&Sha256::digest(
         serde_json::to_vec(&signed.request).unwrap(),
     ));
-    key.verify(
-        RPC_NAMESPACE,
-        &transcript,
-        &ssh_key::SshSig::from_pem(&signed.signature).unwrap(),
-    )
-    .is_ok()
+    key.verify_signature(RPC_NAMESPACE, &transcript, &signed.signature)
+        .is_ok()
 }
 
 #[test]
 fn native_request_binds_exact_bytes_scope_method_and_server_without_ssh_auth() {
     let identity = identity();
-    let key =
-        ssh_key::PublicKey::from_openssh(identity.keys.ssh_public_key().unwrap().as_str()).unwrap();
+    let key = identity
+        .keys
+        .enrollment_request(None, DeviceKind::Laptop, "test".parse().unwrap())
+        .unwrap();
     let body = b"{ \"command\":\"status\", \"app\":\"demo/production\" }";
     let command = Command::Status {
         app: "demo/production".into(),

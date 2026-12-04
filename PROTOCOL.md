@@ -4,8 +4,17 @@ This document records the small set of contracts shared by the CLI, server, and 
 
 The protocol version is `0`. Breaking changes are allowed until protocol v1. Change every producer and consumer in the same update. Do not add compatibility shims.
 
-Native enrollment and local device keys use version 2. Requests bind distinct SSH,
-WireGuard, and X25519 secret-encryption keys. Membership and network state
+Native enrollment and local device keys use version 3. Requests bind independent
+Ed25519 SSH, X25519 WireGuard, X-Wing encryption, and ML-DSA-65 signing keys.
+Application signatures require both Ed25519 and ML-DSA-65 over a versioned,
+namespace-bound transcript. Secret-key envelopes use version 2 HPKE X-Wing /
+HKDF-SHA256 / AES-256-GCM, with the existing scope context as authenticated data.
+CI identity exports use `tako-identity-v2-` followed by unpadded base64url of
+Zstandard-compressed JSON. The 48 KiB encoded limit and independent decompression
+bound preserve the complete keys/profile without unbounded expansion.
+Native management requires pinned ML-DSA-65 certificates and TLS 1.3 with
+X25519MLKEM768 and 256-bit traffic ciphers. Classical-only peers fail closed.
+WireGuard and Corrosion have separate policies; see [PQ migration status](POST_QUANTUM.md). Membership and network state
 records replicate between servers through Corrosion; clients pull and publish
 records through signed, pinned HTTPS. Secret records are sealed to each reader;
 records of kinds that are not secret, such as database directory records,

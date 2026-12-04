@@ -733,6 +733,8 @@ mod tests {
                     tako_network::DeviceKind::Laptop,
                     &fixture.keys.ssh_public_key().unwrap(),
                     &fixture.keys.wg_public_key().unwrap(),
+                    &fixture.keys.signing_public_key().unwrap(),
+                    &fixture.keys.encryption_public_key().unwrap(),
                 )
                 .unwrap()
             )

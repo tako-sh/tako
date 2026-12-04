@@ -108,7 +108,7 @@ fn pinned_client(
     timeout: Duration,
 ) -> Result<reqwest::Client, ManagementError> {
     info.validate().map_err(error)?;
-    let certificate = reqwest::Certificate::from_pem(
+    let tls = tako_network::tls::client_config(
         info.https_certificate_pem
             .as_ref()
             .ok_or_else(|| error("Server has no pinned HTTPS certificate"))?
@@ -116,7 +116,7 @@ fn pinned_client(
     )
     .map_err(error)?;
     reqwest::Client::builder()
-        .tls_certs_only([certificate])
+        .use_preconfigured_tls(tls)
         .resolve(
             hostname,
             SocketAddr::new(info.wireguard_endpoint.ip(), info.https_port),

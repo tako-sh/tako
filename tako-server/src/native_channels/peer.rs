@@ -88,15 +88,11 @@ pub(super) fn transcript(dialer: &Hello, acceptor: &Hello, direction: &str) -> i
     .map_err(|_| error("invalid peer transcript"))
 }
 pub(super) fn verify(
-    key: &tako_network::SshPublicKey,
+    key: &tako_network::EnrollmentRequest,
     bytes: &[u8],
     signature: &str,
 ) -> io::Result<()> {
-    let public =
-        ssh_key::PublicKey::from_openssh(key.as_str()).map_err(|_| error("invalid peer key"))?;
-    let sig = ssh_key::SshSig::from_pem(signature).map_err(|_| error("invalid peer proof"))?;
-    public
-        .verify(NAMESPACE, bytes, &sig)
+    key.verify_signature(NAMESPACE, bytes, signature)
         .map_err(|_| error("peer authentication failed"))
 }
 
@@ -146,13 +142,11 @@ pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
         };
         let signature = keys
             .sign(NAMESPACE, &transcript(dialer, acceptor, our_role)?)
-            .map_err(|_| error("cannot sign channel challenge"))?
-            .to_pem(ssh_key::LineEnding::LF)
-            .map_err(|_| error("cannot encode channel proof"))?;
+            .map_err(|_| error("cannot sign channel challenge"))?;
         wire::write(stream, &Proof { signature }).await?;
         let proof: Proof = wire::read(stream, &budget).await?.value;
         verify(
-            &member.request.ssh_public_key,
+            &member.request,
             &transcript(dialer, acceptor, their_role)?,
             &proof.signature,
         )?;
