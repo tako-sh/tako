@@ -75,6 +75,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
+      native_crypto: ${{ steps.filter.outputs.native_crypto }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -109,6 +110,9 @@ jobs:
 
           # Include both paths of a rename so a move out of the source tree still runs CI.
           git diff --name-only --no-renames "$base" "${{ github.sha }}" > changed-files.txt
+          if grep -Eq '^(tako-network/|tako/src/network/|tako/src/release_trust\.rs$|release/)' changed-files.txt; then
+            echo "native_crypto=true" >> "$GITHUB_OUTPUT"
+          fi
           if [ -s changed-files.txt ] && ! grep -Ev '^(website/|README\.md$)' changed-files.txt >/dev/null; then
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
           else
@@ -160,6 +164,17 @@ jobs:
           cargo test -p tako-db --locked
           cargo test -p tako-backup --locked --test recovery
           cargo test --locked --manifest-path vendor/terse-litestream/Cargo.toml
+
+      - name: Test rootless keyed WireGuard against the kernel
+        run: |
+          set -euo pipefail
+          cargo test -p tako-cli --locked --bin tako --no-run --message-format=json > /tmp/tako-test-artifacts.json
+          transport_test=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "tako" and .profile.test) | .executable // empty' /tmp/tako-test-artifacts.json)
+          test -x "$transport_test"
+          docker run --rm --privileged -v "$PWD:/workspace:ro" \
+            ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db \
+            sh -ec 'apt-get update -qq && apt-get install -y -qq python3 iproute2 wireguard-tools && python3 /workspace/e2e/cli/rootless-ssh.py "$1"' \
+            sh "/workspace/${transport_test#"$PWD/"}"
 
       - name: Run Compose integration tests
         run: |
@@ -302,7 +317,7 @@ jobs:
   cli-macos:
     name: CLI Tests (macOS)
     needs: [build-darwin]
-    if: github.event_name == 'push'
+    if: success()
     runs-on: macos-26
     steps:
       - name: Checkout
@@ -531,11 +546,11 @@ jobs:
             target/release/tako-dev-proxy
           if-no-files-found: error
 
-  # macOS builds — master only (for rolling release)
+  # Also validate native transport and crypto changes on macOS pull requests.
   build-darwin:
     name: Build macOS CLI (aarch64)
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.docs_only != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: needs.detect-changes.outputs.docs_only != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.native_crypto == 'true')
     runs-on: macos-26
     steps:
       - name: Checkout
