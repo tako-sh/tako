@@ -61,7 +61,9 @@ pub(crate) async fn gather() -> Result<Vec<NetworkReport>, String> {
 
 async fn network(alias: &crate::config::LocalNetwork) -> super::Result<Vec<ServerReport>> {
     let profile = super::load_profile(alias)?;
-    let keys = LocalDeviceKeys::load(&super::keys_path(&profile.request().request_id)?)?;
+    let keys = std::sync::Arc::new(LocalDeviceKeys::load(&super::keys_path(
+        &profile.request().request_id,
+    )?)?);
     let network = &profile.snapshot().network.id;
     let mut servers = vec![];
     for (id, member) in super::server_members(&profile)? {
@@ -73,12 +75,13 @@ async fn network(alias: &crate::config::LocalNetwork) -> super::Result<Vec<Serve
             member.request.name.to_string(),
             info.wireguard_endpoint,
             member.request.wg_public_key.to_string(),
+            info.clone(),
         ));
     }
     let skip = |reason| {
         servers
             .iter()
-            .map(|(id, name, endpoint, _)| ServerReport {
+            .map(|(id, name, endpoint, _, _)| ServerReport {
                 name: name.clone(),
                 id: id.clone(),
                 endpoint: *endpoint,
@@ -97,16 +100,32 @@ async fn network(alias: &crate::config::LocalNetwork) -> super::Result<Vec<Serve
         return Ok(skip("connected with `tako connect`"));
     }
     let private_key = Zeroizing::new(ssh_tunnel::decode_key(&keys.wireguard_private_key()?)?);
-    let probes = servers.into_iter().map(|(id, name, endpoint, peer)| {
+    let probes = servers.into_iter().map(|(id, name, endpoint, peer, info)| {
         let private_key = &private_key;
+        let keys = keys.clone();
+        let network = network.clone();
         async move {
-            let status = match ssh_tunnel::decode_key(&peer) {
-                Ok(peer) => {
-                    match ssh_tunnel::probe(private_key, peer, endpoint, PROBE_TIMEOUT).await {
-                        Ok(reachability) => ServerStatus::Checked(reachability),
-                        Err(error) => ServerStatus::Error(error.to_string()),
-                    }
-                }
+            let server = id.clone();
+            let checked = async {
+                let server = server.parse()?;
+                let generation = tako_network::RequestId::random()?;
+                let lease = tokio::task::spawn_blocking(move || {
+                    tako_network::transport::exchange(
+                        &keys,
+                        &network,
+                        tako_network::DeviceKind::Laptop,
+                        &server,
+                        &info,
+                        generation,
+                    )
+                })
+                .await??;
+                let peer = ssh_tunnel::decode_key(&peer)?;
+                ssh_tunnel::probe(private_key, peer, &lease.key, endpoint, PROBE_TIMEOUT).await
+            }
+            .await;
+            let status = match checked {
+                Ok(reachability) => ServerStatus::Checked(reachability),
                 Err(error) => ServerStatus::Error(error.to_string()),
             };
             ServerReport {

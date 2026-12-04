@@ -149,6 +149,7 @@ struct Controller {
     known: Rc<RefCell<RegistrySnapshot>>,
     service_store: Rc<RefCell<CorrosionStore>>,
     publisher: Publisher,
+    tunnels: super::transport::Renewals,
     child: OwnedChild,
     token: Zeroizing<String>,
     gossip_hash: [u8; 32],
@@ -229,7 +230,14 @@ impl Controller {
         validate_gossip_leaf(&config, &directory, &known)?;
         let current_time = now()?;
         // Bring up the overlay before binding gossip to its derived WG address.
-        let desired = projection::desired(&config, &keys, &known, current_time, true)?;
+        let desired = projection::desired(
+            &config,
+            &keys,
+            &known,
+            &Default::default(),
+            current_time,
+            true,
+        )?;
         directory.write("desired.json", &desired)?;
         process::apply(&config, &desired)?;
         let repair_mode = !serving(&config, &known, current_time)?;
@@ -314,6 +322,11 @@ impl Controller {
                 return Err(error);
             }
         };
+        let tunnels = super::transport::Renewals::new(
+            LocalDeviceKeys::load(&root.join(&config.files.keys))?,
+            config.network.id.clone(),
+            config.server_id.clone(),
+        )?;
         Ok(Self {
             config,
             data_dir,
@@ -323,6 +336,7 @@ impl Controller {
             known: shared,
             service_store,
             publisher,
+            tunnels,
             child,
             token,
             gossip_hash: gossip_hash(&bundle, &seeds)?,
@@ -347,7 +361,14 @@ impl Controller {
         directory: &Directory,
         keys: &LocalDeviceKeys,
     ) -> Result<()> {
-        let bytes = projection::desired(config, keys, &config.bootstrap, now()?, true)?;
+        let bytes = projection::desired(
+            config,
+            keys,
+            &config.bootstrap,
+            &Default::default(),
+            now()?,
+            true,
+        )?;
         directory.write("desired.json", &bytes)?;
         process::apply(config, &bytes).map(|_| ())
     }
@@ -357,17 +378,33 @@ impl Controller {
     }
     fn isolate(&mut self) -> Result<()> {
         self.withdraw();
-        let bytes =
-            projection::desired(&self.config, &self.keys, &self.known.borrow(), now()?, true)?;
+        let bytes = projection::desired(
+            &self.config,
+            &self.keys,
+            &self.known.borrow(),
+            &Default::default(),
+            now()?,
+            true,
+        )?;
         self.apply(&bytes)
     }
     fn apply(&mut self, bytes: &[u8]) -> Result<()> {
-        if self.applied.hash != Some(Sha256::digest(bytes).into()) {
+        if self.applied.authority_hash != Some(authority_hash(bytes)) {
             self.withdraw();
         }
         self.applied
             .enforce_with_membership(bytes, &self.control, || {
-                self.directory.write("desired.json", bytes)?;
+                // Persist only a zero-peer recovery projection. Ephemeral PSKs
+                // cross the root helper's authenticated socket, never disk.
+                let recovery = projection::desired(
+                    &self.config,
+                    &self.keys,
+                    &self.known.borrow(),
+                    &Default::default(),
+                    now()?,
+                    true,
+                )?;
+                self.directory.write("desired.json", &recovery)?;
                 process::apply(&self.config, bytes)
             })
     }
@@ -381,13 +418,23 @@ impl Controller {
     }
     fn reconcile(&mut self) -> Result<()> {
         let now = now()?;
+        self.tunnels.drain(&mut self.runtime, now);
         // Runtime projection advances its durable clock floor and includes
         // local denial intent even when remote publication failed.
-        let snapshot = self.runtime.desired_host_state(now)?.snapshot;
+        let host = self.runtime.desired_host_state(now)?;
+        let snapshot = host.snapshot;
+        self.tunnels.request(&snapshot, &host.tunnel_leases, now)?;
         if !self.control.matches(&snapshot) {
             self.withdraw();
         }
-        let desired = projection::desired(&self.config, &self.keys, &snapshot, now, false)?;
+        let desired = projection::desired(
+            &self.config,
+            &self.keys,
+            &snapshot,
+            &host.tunnel_leases,
+            now,
+            false,
+        )?;
         self.apply(&desired)?;
         if !serving(&self.config, &snapshot, now)? {
             // Empty desired state has already removed peers and SSH access.
@@ -561,7 +608,8 @@ impl Controller {
         // handle(), consuming another nonce, or creating a management grant.
         let current = (|| -> Result<_> {
             let read_at = now()?;
-            let snapshot = self.runtime.desired_host_state(read_at)?.snapshot;
+            let host = self.runtime.desired_host_state(read_at)?;
+            let snapshot = host.snapshot;
             // Store I/O can outlast a member's remaining lifetime. Evaluate
             // expiry after that read, not against its earlier start timestamp.
             let time = now()?;
@@ -575,7 +623,14 @@ impl Controller {
             if !serving(&self.config, &snapshot, time)? {
                 return Err(RuntimeError::Denied.into());
             }
-            let desired = projection::desired(&self.config, &self.keys, &snapshot, time, false)?;
+            let desired = projection::desired(
+                &self.config,
+                &self.keys,
+                &snapshot,
+                &host.tunnel_leases,
+                time,
+                false,
+            )?;
             if self.applied.hash != Some(Sha256::digest(&desired).into())
                 || !self.control.matches(&snapshot)
                 || self.stop.load(Ordering::Acquire)
@@ -653,6 +708,7 @@ impl Controller {
             return self.response(Err(AgentError::Runtime(RuntimeError::Authentication)));
         }
         let repair = allowed_while_unready(&request.signed.request);
+        let tunnel_key = matches!(&request.signed.request, RpcRequest::WireguardKey { .. });
         let was_ready = self.ready;
         if self.ready {
             self.reconcile_or_isolate();
@@ -690,8 +746,11 @@ impl Controller {
         // scheduled reconciler retries enforcement; another blocking helper
         // attempt here would prevent an administrator from inspecting/repairing
         // a capacity or helper failure. These responses retain ready=false.
-        if was_ready {
+        if was_ready || tunnel_key {
             self.reconcile_or_isolate();
+        }
+        if tunnel_key && !self.ready {
+            return AgentResponse::unavailable(&self.boot);
         }
         self.response(result)
     }
@@ -744,6 +803,7 @@ const DNS_RETRY_MAX: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct ApplyCache {
     hash: Option<[u8; 32]>,
+    authority_hash: Option<[u8; 32]>,
     dns_status: Option<DnsStatus>,
     dns_retry_at: Option<Instant>,
     dns_backoff: Duration,
@@ -765,7 +825,7 @@ impl ApplyCache {
         clock: impl Fn() -> Instant,
         apply: impl FnOnce() -> Result<DnsStatus>,
     ) -> Result<()> {
-        if self.hash != Some(Sha256::digest(bytes).into()) {
+        if self.authority_hash != Some(authority_hash(bytes)) {
             control.withdraw();
         }
         let result = self.enforce_with_clock(bytes, clock, apply);
@@ -801,6 +861,7 @@ impl ApplyCache {
             self.dns_backoff = Duration::ZERO;
         }
         self.hash = None;
+        self.authority_hash = None;
         self.dns_status = None;
         self.dns_retry_at = None;
         let dns = apply()?;
@@ -816,9 +877,37 @@ impl ApplyCache {
             self.dns_retry_at = Some(clock() + self.dns_backoff);
         }
         self.hash = Some(hash);
+        self.authority_hash = Some(authority_hash(bytes));
         self.dns_status = Some(dns);
         Ok(())
     }
+}
+
+/// Rotating a key does not change membership or tear down application streams.
+/// Adding/removing peers and every authorization field still withdraw admission.
+fn authority_hash(bytes: &[u8]) -> [u8; 32] {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Sha256::digest(bytes).into();
+    };
+    if let Some(peers) = value
+        .get_mut("peers")
+        .and_then(|value| value.as_array_mut())
+    {
+        for peer in peers {
+            if let Some(peer) = peer.as_object_mut() {
+                for field in ["preshared_key", "key_generation", "key_expires_at"] {
+                    if let Some(serde_json::Value::String(mut value)) = peer.remove(field) {
+                        use zeroize::Zeroize;
+                        value.zeroize();
+                    }
+                }
+            }
+        }
+    }
+    Sha256::digest(Zeroizing::new(
+        serde_json::to_vec(&value).expect("JSON value serializes"),
+    ))
+    .into()
 }
 
 const RENEWAL_INTERVAL: Duration = Duration::from_secs(3600);
@@ -897,7 +986,10 @@ fn serving(config: &NodeConfig, snapshot: &RegistrySnapshot, now: u64) -> Result
 }
 
 fn allowed_while_unready(request: &RpcRequest) -> bool {
-    matches!(request, RpcRequest::Snapshot | RpcRequest::Revoke { .. })
+    matches!(
+        request,
+        RpcRequest::Snapshot | RpcRequest::Revoke { .. } | RpcRequest::WireguardKey { .. }
+    )
 }
 
 /// The runtime's redb journal and the SQLite journal it replaces, which
@@ -1141,6 +1233,7 @@ mod tests {
             &fixture.config,
             &fixture.keys,
             &fixture.config.bootstrap,
+            &super::super::tests::leases(&fixture.config.bootstrap, 2),
             2,
             false,
         )
@@ -1371,10 +1464,24 @@ mod tests {
         let mut snapshot = fixture.config.bootstrap.clone();
         snapshot.members[0].expires_at = Some(2);
         snapshot.members[1].expires_at = Some(3);
-        let before =
-            projection::desired(&fixture.config, &fixture.keys, &snapshot, 2, false).unwrap();
-        let after =
-            projection::desired(&fixture.config, &fixture.keys, &snapshot, 3, false).unwrap();
+        let before = projection::desired(
+            &fixture.config,
+            &fixture.keys,
+            &snapshot,
+            &super::super::tests::leases(&snapshot, 2),
+            2,
+            false,
+        )
+        .unwrap();
+        let after = projection::desired(
+            &fixture.config,
+            &fixture.keys,
+            &snapshot,
+            &super::super::tests::leases(&snapshot, 3),
+            3,
+            false,
+        )
+        .unwrap();
         assert_eq!(&*before, &*after);
         assert!(serving(&fixture.config, &snapshot, 2).unwrap());
         assert!(!serving(&fixture.config, &snapshot, 3).unwrap());

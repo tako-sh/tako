@@ -155,6 +155,9 @@ pub struct ApproveRequest {
     deny_unknown_fields
 )]
 pub enum RpcRequest {
+    WireguardKey {
+        generation: RequestId,
+    },
     Authorize {
         action: ManagementAction,
     },
@@ -183,6 +186,7 @@ pub enum RpcRequest {
 impl RpcRequest {
     pub fn path(&self) -> &'static str {
         match self {
+            Self::WireguardKey { .. } => "/v1/network/wireguard-key",
             Self::Authorize { .. } => "/v1/network/authorize",
             Self::CreateInvitation(_) => "/v1/network/invitation/create",
             Self::ClaimInvitation(_) => "/v1/network/invitation/claim",
@@ -284,6 +288,7 @@ impl SignedRequest {
     deny_unknown_fields
 )]
 pub enum RpcResponse {
+    WireguardKey(crate::transport::SealedLease),
     Authorized {
         signer: DeviceId,
         permissions: Permissions,

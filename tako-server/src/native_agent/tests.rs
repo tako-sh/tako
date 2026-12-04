@@ -14,6 +14,27 @@ pub(super) struct Fixture {
     pub keys: LocalDeviceKeys,
     pub admin: LocalDeviceKeys,
 }
+
+pub(super) fn leases(
+    snapshot: &RegistrySnapshot,
+    now: u64,
+) -> std::collections::BTreeMap<tako_network::DeviceId, tako_network::transport::Lease> {
+    snapshot
+        .members
+        .iter()
+        .map(|member| {
+            (
+                member.device_id.clone(),
+                tako_network::transport::Lease::issue(
+                    tako_network::RequestId::random().unwrap(),
+                    now,
+                    None,
+                )
+                .unwrap(),
+            )
+        })
+        .collect()
+}
 impl Fixture {
     pub fn new() -> Self {
         let network_id = NetworkId::random().unwrap();
@@ -177,7 +198,15 @@ fn node_config_fullchain_unknown_fields_and_unsafe_paths() {
 fn helper_projection_revokes_peers_and_ssh_on_self_revocation() {
     let fixture = Fixture::new();
     let mut snapshot = fixture.config.bootstrap.clone();
-    let desired = projection::desired(&fixture.config, &fixture.keys, &snapshot, 2, false).unwrap();
+    let desired = projection::desired(
+        &fixture.config,
+        &fixture.keys,
+        &snapshot,
+        &super::tests::leases(&snapshot, 2),
+        2,
+        false,
+    )
+    .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&desired).unwrap();
     assert_eq!(value["ssh_port"], 22);
     assert_eq!(value["peers"].as_array().unwrap().len(), 1);
@@ -186,7 +215,15 @@ fn helper_projection_revokes_peers_and_ssh_on_self_revocation() {
     assert!(value["peers"][0].get("endpoint").is_none());
     assert!(value.get("ssh_authorizations").is_none());
     fixture.revoke(&mut snapshot, &fixture.config.server_id);
-    let bytes = projection::desired(&fixture.config, &fixture.keys, &snapshot, 2, false).unwrap();
+    let bytes = projection::desired(
+        &fixture.config,
+        &fixture.keys,
+        &snapshot,
+        &super::tests::leases(&snapshot, 2),
+        2,
+        false,
+    )
+    .unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["peers"],
         serde_json::json!([])
@@ -219,7 +256,15 @@ fn deploy_clients_are_neither_peers_nor_shell_users() {
         expires_at: None,
         client: Some("ci".parse().unwrap()),
     });
-    let bytes = projection::desired(&fixture.config, &fixture.keys, &snapshot, 2, false).unwrap();
+    let bytes = projection::desired(
+        &fixture.config,
+        &fixture.keys,
+        &snapshot,
+        &super::tests::leases(&snapshot, 2),
+        2,
+        false,
+    )
+    .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let peers = value["peers"].as_array().unwrap();
     assert_eq!(peers.len(), 1, "only the full laptop peers");
@@ -228,7 +273,15 @@ fn deploy_clients_are_neither_peers_nor_shell_users() {
         snapshot.network.initial_admin.to_string()
     );
     assert_eq!(peers[0]["ssh_user"], "tako");
-    let bytes = projection::desired(&fixture.config, &fixture.keys, &snapshot, 2, true).unwrap();
+    let bytes = projection::desired(
+        &fixture.config,
+        &fixture.keys,
+        &snapshot,
+        &super::tests::leases(&snapshot, 2),
+        2,
+        true,
+    )
+    .unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["peers"],
         serde_json::json!([])
@@ -452,7 +505,15 @@ fn isolated_repair_config_uses_only_loopback_and_no_gossip_seeds() {
     // No live gossip issuer remains. Local repair does not depend on recovering
     // positive membership or generating a new issuer to trust.
     assert!(projection::gossip(&fixture.config, &denied, 3).is_err());
-    let desired = projection::desired(&fixture.config, &fixture.keys, &denied, 3, true).unwrap();
+    let desired = projection::desired(
+        &fixture.config,
+        &fixture.keys,
+        &denied,
+        &super::tests::leases(&denied, 3),
+        3,
+        true,
+    )
+    .unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&desired).unwrap()["peers"],
         serde_json::json!([])
@@ -593,8 +654,15 @@ fn helper_projection_pins_custom_local_ssh_port_during_isolation() {
     info.ssh_port = 2200;
     snapshot.members.insert(0, peer);
     for isolate in [false, true] {
-        let bytes =
-            projection::desired(&fixture.config, &fixture.keys, &snapshot, 2, isolate).unwrap();
+        let bytes = projection::desired(
+            &fixture.config,
+            &fixture.keys,
+            &snapshot,
+            &super::tests::leases(&snapshot, 2),
+            2,
+            isolate,
+        )
+        .unwrap();
         let desired: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(desired["ssh_port"], 2222);
         assert_eq!(desired["listen_port"], 443);
@@ -610,7 +678,15 @@ fn helper_projection_pins_custom_local_ssh_port_during_isolation() {
         }
     }
     fixture.revoke(&mut snapshot, &fixture.config.server_id);
-    let bytes = projection::desired(&fixture.config, &fixture.keys, &snapshot, 3, false).unwrap();
+    let bytes = projection::desired(
+        &fixture.config,
+        &fixture.keys,
+        &snapshot,
+        &super::tests::leases(&snapshot, 3),
+        3,
+        false,
+    )
+    .unwrap();
     let desired: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(desired["ssh_port"], 2222);
     assert_eq!(desired["peers"], serde_json::json!([]));

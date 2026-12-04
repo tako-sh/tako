@@ -9,15 +9,13 @@ A project stores each environment's network ID in `[envs.<env>].network` in `tak
 
 Network commands such as `network status`, `network client add`, `network server add`, `connect`, and `ssh` act on the network passed as an argument or with the global `--network` flag. Without one, they use this machine's only network. With several, an interactive terminal asks which one; without a terminal the command fails and lists this machine's aliases. There is no default network. [Server maintenance selectors](/servers/#server-maintenance) name their network by alias, such as `production/edge-a`.
 
-This protocol-v0 update uses version 3 enrollment and device keys, binding independent WireGuard, SSH, X-Wing encryption, and ML-DSA-65 signing keys. Older native identities and profiles require a coordinated upgrade and fresh enrollment; ordinary server upgrade does not migrate them in place. Preserve application data, old network state, and legacy environment keys before rebuilding an existing network. `secret migrate` preserves app secret values and keys, but does not convert old network identities.
-
 ## Cryptography coverage
 
 Native management HTTPS requires TLS 1.3 with hybrid X25519/ML-KEM-768 key exchange, ML-DSA-65 certificates, and 256-bit traffic encryption. Enrollment, management requests, service leases, channel challenges, and native invocation proofs require both Ed25519 and ML-DSA-65 signatures. Network secret envelopes use hybrid X-Wing HPKE; their content remains encrypted with AES-256-GCM.
 
-Tako SSH connections require `mlkem768x25519-sha256`. Bootstrap servers must support this exchange before installation; interactive SSH also requires OpenSSH 9.9 or newer on the workstation. An older peer fails to connect instead of falling back to classical key exchange. SSH host/user authentication still uses conventional SSH keys.
+Tako SSH connections require `mlkem768x25519-sha256`. Bootstrap servers must support this exchange before installation; interactive SSH also requires OpenSSH 9.9 or newer on the workstation. SSH host/user keys remain conventional; native SSH additionally requires the post-quantum authenticated outer tunnel.
 
-This is not system-wide post-quantum protection: WireGuard handshakes, Corrosion TLS, public/browser TLS, third-party connections, and release signatures have separate policies. In particular, private traffic protected only by the existing WireGuard transport is still vulnerable to future quantum decryption. Previously recorded traffic and old ciphertext do not gain protection from an upgrade.
+The server mesh, `tako connect`, and rootless `tako ssh` require an independent 256-bit WireGuard preshared key for each peer pair. Tako distributes it over pinned, authenticated post-quantum HTTPS, renews it every 60 seconds, checks for restart recovery every 10 seconds, and stops peer traffic if it expires after 180 seconds. The server enforces that deadline even if its agent stops. Corrosion runs inside these keyed tunnels. Release archives require both RSA and ML-DSA-65 signatures before installation. Public/browser TLS, public development tunnels, first server bootstrap, and third-party connections retain their own trust boundaries.
 
 ## Create a network and enroll a server
 
@@ -232,7 +230,7 @@ While connected, ordinary applications can resolve server names such as `edge-a`
 
 After connecting, Tako waits a few seconds for a WireGuard handshake with each server and names any server that did not answer, with the UDP endpoint to check. Management keeps working over HTTPS even when that UDP port is blocked.
 
-One network owns `.tako` names on a workstation at a time, so `connect` disconnects any other connected network first. `disconnect` removes Tako's routes, resolver settings, host entries, and SSH aliases while preserving unrelated settings. Without a network argument it disconnects whichever network is connected. Server peers, names, and SSH settings are refreshed by each `connect`; rerun it after membership changes. Finish active `tako ssh` sessions before changing the system connection. If upgrading from the old external WireGuard implementation with a connection still active, disconnect it using the previous Tako version first.
+One network owns `.tako` names on a workstation at a time, so `connect` disconnects any other connected network first. `disconnect` removes Tako's routes, resolver settings, host entries, and SSH aliases while preserving unrelated settings. Without a network argument it disconnects whichever network is connected. Server peers, names, and SSH settings are refreshed by each `connect`; rerun it after membership changes. Finish active `tako ssh` sessions before changing the system connection.
 
 ## Use private service addresses
 

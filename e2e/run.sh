@@ -58,7 +58,7 @@ fi
 current_e2e_build_stamp() {
   local arch inputs_hash
   local -a binary_inputs=(
-    Cargo.lock Cargo.toml .cargo/config.toml e2e/run.sh e2e/docker/builder
+    Cargo.lock Cargo.toml .cargo/config.toml e2e/run.sh e2e/docker/builder release
     tako ':(glob)tako-*/**' vendor
     scripts/install-tako-server.sh presets website/docs sdk/javascript/skills
   )

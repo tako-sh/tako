@@ -147,6 +147,27 @@ impl Fixture {
             now,
         )
     }
+
+    fn establish_tunnel<S: RegistryStore>(&self, runtime: &mut ServerRuntime<S>, now: u64) {
+        self.call(
+            runtime,
+            &self.laptop,
+            RpcRequest::WireguardKey {
+                generation: RequestId::random().unwrap(),
+            },
+            now,
+            now,
+        )
+        .unwrap();
+        assert!(
+            runtime
+                .desired_host_state(now)
+                .unwrap()
+                .peers
+                .iter()
+                .any(|peer| peer.device_id == self.laptop_id)
+        );
+    }
 }
 
 #[test]
@@ -155,6 +176,7 @@ fn observed_revocation_survives_store_rollback_and_reopen() {
         let fixture = Fixture::new(None);
         let before_revocation = fixture.store.0.borrow().clone();
         let mut runtime = fixture.open();
+        fixture.establish_tunnel(&mut runtime, 5);
         fixture
             .call(
                 &mut runtime,
@@ -210,6 +232,7 @@ fn host_projection_enforces_persisted_clock_floor() {
     for restart in [false, true] {
         let fixture = Fixture::new(Some(30));
         let mut runtime = fixture.open();
+        fixture.establish_tunnel(&mut runtime, 10);
         fixture
             .call(&mut runtime, &fixture.admin, RpcRequest::Snapshot, 40, 40)
             .unwrap();
@@ -278,6 +301,7 @@ fn member_replay_quota_reserves_revocation_capacity() {
 fn projection_alone_advances_clock_across_reopen() {
     let fixture = Fixture::new(Some(30));
     let mut runtime = fixture.open();
+    fixture.establish_tunnel(&mut runtime, 10);
     assert!(
         !runtime
             .desired_host_state(40)
@@ -527,6 +551,7 @@ fn candidate_capacity_rejection_does_not_latch_the_runtime() {
             &fixture.dir.path().join("runtime.db"),
         )
         .unwrap();
+        fixture.establish_tunnel(&mut runtime, 9);
         let applicant = LocalDeviceKeys::generate().unwrap();
         let grant = tako_network::api::ApproveRequest {
             pending_id: RequestId::random().unwrap(),

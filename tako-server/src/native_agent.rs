@@ -18,6 +18,8 @@ mod projection;
 mod services;
 #[path = "native_agent/store.rs"]
 mod store;
+#[path = "native_agent/transport.rs"]
+mod transport;
 
 pub use ipc::{recheck_authority, recover_client, recovery_config, relay, run, scope_secrets};
 use serde::{Deserialize, Serialize};

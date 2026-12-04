@@ -86,6 +86,7 @@ fn udp_error(endpoint: SocketAddr, error: std::io::Error) -> Box<dyn std::error:
 async fn open_tunnel(
     private_key: &Zeroizing<[u8; 32]>,
     peer_key: [u8; 32],
+    preshared_key: &tako_network::transport::PresharedKey,
     endpoint: SocketAddr,
     random: [u8; 8],
 ) -> Result<(UdpSocket, Tunn)> {
@@ -99,7 +100,7 @@ async fn open_tunnel(
     let tunnel = Tunn::new(
         StaticSecret::from(**private_key),
         PublicKey::from(peer_key),
-        None,
+        Some(*preshared_key.as_bytes()),
         Some(25),
         u32::from_le_bytes(random[..4].try_into().unwrap()) & 0xffffff,
         None,
@@ -114,12 +115,14 @@ async fn open_tunnel(
 pub(crate) async fn probe(
     private_key: &Zeroizing<[u8; 32]>,
     peer_key: [u8; 32],
+    preshared_key: &tako_network::transport::PresharedKey,
     endpoint: SocketAddr,
     timeout: Duration,
 ) -> Result<Reachability> {
     let mut random = [0u8; 8];
     getrandom::fill(&mut random)?;
-    let (udp, mut tunnel) = open_tunnel(private_key, peer_key, endpoint, random).await?;
+    let (udp, mut tunnel) =
+        open_tunnel(private_key, peer_key, preshared_key, endpoint, random).await?;
     let refused = |error: &std::io::Error| error.kind() == std::io::ErrorKind::ConnectionRefused;
     let mut packet = vec![0; 2048];
     let mut datagram = vec![0; 2048];
@@ -260,6 +263,65 @@ struct TunnelConfig {
     source: Ipv6Addr,
     destination: Ipv6Addr,
     port: u16,
+    key_source: KeySource,
+}
+
+#[cfg_attr(test, derive(Clone))]
+enum KeySource {
+    Network {
+        credentials: super::transport::Credentials,
+        server: DeviceId,
+    },
+    #[cfg(test)]
+    Fixed(tako_network::transport::PresharedKey),
+}
+
+enum KeyManager {
+    Network(super::transport::Renewals, DeviceId),
+    #[cfg(test)]
+    Fixed(
+        tako_network::transport::PresharedKey,
+        tako_network::RequestId,
+    ),
+}
+
+impl KeySource {
+    fn start(self) -> Result<KeyManager> {
+        Ok(match self {
+            Self::Network {
+                credentials,
+                server,
+            } => KeyManager::Network(
+                super::transport::Renewals::new(credentials, Some(&server))?,
+                server,
+            ),
+            #[cfg(test)]
+            Self::Fixed(key) => KeyManager::Fixed(key, tako_network::RequestId::random()?),
+        })
+    }
+}
+
+impl KeyManager {
+    fn current(
+        &mut self,
+    ) -> Result<
+        Option<(
+            tako_network::transport::PresharedKey,
+            tako_network::RequestId,
+        )>,
+    > {
+        match self {
+            Self::Network(renewals, server) => {
+                renewals.tick()?;
+                Ok(renewals
+                    .leases()
+                    .get(server)
+                    .map(|lease| (lease.key.clone(), lease.generation.clone())))
+            }
+            #[cfg(test)]
+            Self::Fixed(key, generation) => Ok(Some((key.clone(), generation.clone()))),
+        }
+    }
 }
 
 pub(crate) fn local_address_assigned(address: Ipv6Addr) -> Result<bool> {
@@ -318,6 +380,10 @@ fn configuration(
         source: network.address(&keys.wg_public_key()?),
         destination: network.address(&member.request.wg_public_key),
         port: info.ssh_port,
+        key_source: KeySource::Network {
+            credentials: super::transport::Credentials::new(profile, keys)?,
+            server: server.clone(),
+        },
     })
 }
 
@@ -344,11 +410,23 @@ async fn forward(
     mut input: impl AsyncRead + Unpin + Send + 'static,
     mut output: impl AsyncWrite + Unpin + Send + 'static,
 ) -> Result<()> {
+    let mut keys = config.key_source.start()?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let (mut preshared, mut generation) = loop {
+        if let Some(key) = keys.current()? {
+            break key;
+        }
+        if Instant::now() >= deadline {
+            return Err("Post-quantum tunnel key exchange did not complete".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     let mut random = [0u8; 8];
     getrandom::fill(&mut random)?;
     let (udp, mut tunnel) = open_tunnel(
         &config.private_key,
         config.peer_key,
+        &preshared,
         config.endpoint,
         random,
     )
@@ -420,6 +498,29 @@ async fn forward(
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let (current_key, current_generation) = keys
+            .current()?
+            .ok_or("Post-quantum tunnel key expired; closing the connection")?;
+        if current_generation != generation || current_key != preshared {
+            getrandom::fill(&mut random)?;
+            tunnel = Tunn::new(
+                StaticSecret::from(*config.private_key),
+                PublicKey::from(config.peer_key),
+                Some(*current_key.as_bytes()),
+                Some(25),
+                u32::from_le_bytes(random[..4].try_into().unwrap()) & 0xffffff,
+                None,
+            );
+            generation = current_generation;
+            preshared = current_key;
+            if let TunnResult::WriteToNetwork(bytes) =
+                tunnel.format_handshake_initiation(&mut packet, false)
+            {
+                udp.send(bytes)
+                    .await
+                    .map_err(|error| udp_error(endpoint, error))?;
+            }
+        }
         let now = StackInstant::from_millis(started.elapsed().as_millis() as i64);
         interface.poll(now, &mut device, &mut sockets);
         let socket = sockets.get_mut::<tcp::Socket>(handle);
@@ -598,6 +699,7 @@ mod tests {
             probe(
                 &client_private,
                 server_public,
+                &tako_network::transport::PresharedKey::from_bytes(&[91; 32]).unwrap(),
                 closed_endpoint,
                 Duration::from_secs(2)
             )
@@ -612,6 +714,7 @@ mod tests {
             probe(
                 &client_private,
                 server_public,
+                &tako_network::transport::PresharedKey::from_bytes(&[91; 32]).unwrap(),
                 silent.local_addr().unwrap(),
                 Duration::from_millis(300)
             )
@@ -627,7 +730,7 @@ mod tests {
             let mut tunnel = Tunn::new(
                 StaticSecret::from(*server_private),
                 PublicKey::from(client_public),
-                None,
+                Some([91; 32]),
                 None,
                 1,
                 None,
@@ -646,6 +749,7 @@ mod tests {
         let result = probe(
             &client_private,
             server_public,
+            &tako_network::transport::PresharedKey::from_bytes(&[91; 32]).unwrap(),
             endpoint,
             Duration::from_secs(5),
         )
@@ -655,12 +759,27 @@ mod tests {
             matches!(result, Reachability::Reachable { .. }),
             "{result:?}"
         );
+        // Correct classical identities cannot complete a keyed handshake with
+        // a different PSK. This is the same failure as a classical-only peer.
+        assert_eq!(
+            probe(
+                &client_private,
+                server_public,
+                &tako_network::transport::PresharedKey::from_bytes(&[92; 32]).unwrap(),
+                endpoint,
+                Duration::from_millis(300)
+            )
+            .await
+            .unwrap(),
+            Reachability::NoReply
+        );
         // The wrong server key is silently dropped, as on a real server.
         let (_, stranger) = key_pair();
         assert_eq!(
             probe(
                 &client_private,
                 stranger,
+                &tako_network::transport::PresharedKey::from_bytes(&[91; 32]).unwrap(),
                 endpoint,
                 Duration::from_millis(300)
             )
@@ -770,6 +889,9 @@ mod tests {
             source: "fd42::2".parse().unwrap(),
             destination: "fd42::1".parse().unwrap(),
             port: 2222,
+            key_source: KeySource::Fixed(
+                tako_network::transport::PresharedKey::from_bytes(&[91; 32]).unwrap(),
+            ),
         };
         assert!(local_address_assigned(config.destination).unwrap());
         assert!(!local_address_assigned(config.source).unwrap());

@@ -1,6 +1,6 @@
 use super::{AgentError, MAX_HELPER_BYTES, Result};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tako_network::{
     DeviceId, LocalDeviceKeys, MemberKind, NodeConfig, RegistrySnapshot,
     node_config::protected::Directory,
@@ -22,6 +22,9 @@ struct Peer {
     device_id: DeviceId,
     name: String,
     public_key: String,
+    preshared_key: Zeroizing<String>,
+    key_generation: tako_network::RequestId,
+    key_expires_at: u64,
     address: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     endpoint: Option<std::net::SocketAddr>,
@@ -37,6 +40,7 @@ pub(super) fn desired(
     config: &NodeConfig,
     keys: &LocalDeviceKeys,
     snapshot: &RegistrySnapshot,
+    leases: &BTreeMap<DeviceId, tako_network::transport::Lease>,
     now: u64,
     isolate: bool,
 ) -> Result<Zeroizing<Vec<u8>>> {
@@ -67,6 +71,9 @@ pub(super) fn desired(
             if id == config.server_id || !member.permissions.is_full() {
                 continue;
             }
+            let Some(lease) = leases.get(&id).filter(|lease| lease.valid(now)) else {
+                continue;
+            };
             // The host service grants only the service account, and only to
             // full clients. Servers manage each other without a shell.
             let ssh = matches!(member.kind, MemberKind::Laptop)
@@ -77,6 +84,9 @@ pub(super) fn desired(
                 device_id: id,
                 name: member.request.name.as_str().to_owned(),
                 public_key: member.request.wg_public_key.to_string(),
+                preshared_key: lease.key.to_base64(),
+                key_generation: lease.generation.clone(),
+                key_expires_at: lease.expires_at,
                 address: member.allowed_ip(),
                 endpoint: match &member.kind {
                     MemberKind::Server(s) => Some(s.wireguard_endpoint),

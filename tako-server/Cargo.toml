@@ -37,6 +37,8 @@ pingora-http = "0.9"
 pingora-cache = "0.9"
 pingora-prometheus = "0.9"
 openssl.workspace = true
+openssl-sys = "0.9"
+foreign-types = "0.3"
 aes-gcm = { version = "0.11", features = ["zeroize"] }
 getrandom = "0.4"
 rusqlite.workspace = true

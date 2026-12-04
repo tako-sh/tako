@@ -3,7 +3,7 @@ import struct
 import unittest
 from unittest.mock import patch
 
-from scripts.tests.test_network_helper import helper, ID
+from scripts.tests.test_network_helper import helper, ID, desired
 
 
 class Connection:
@@ -51,9 +51,13 @@ class NetworkIpcTests(unittest.TestCase):
         for uid in (0, 1001):
             for action in ('apply', 'isolate', 'remove', 'bridge'):
                 with self.subTest(uid=uid, action=action):
-                    result, operation, _ = self.dispatch(f'{ID} {action}\n'.encode(), uid)
+                    payload = json.dumps(desired()).encode() if action == 'apply' else b''
+                    result, operation, _ = self.dispatch(f'{ID} {action}\n'.encode() + payload, uid)
                     self.assertTrue(result['ok'])
-                    operation.assert_called_once_with([ID, action])
+                    if action == 'apply':
+                        operation.assert_called_once_with([ID, action], payload)
+                    else:
+                        operation.assert_called_once_with([ID, action])
 
     def test_bounded_protocol_rejects_injection_extra_requests_and_trailing_bytes(self):
         for frame in (f'{ID} apply'.encode(), f'{ID} shell\n'.encode(),

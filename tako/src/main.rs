@@ -9,6 +9,7 @@ mod management_http;
 mod network;
 mod output;
 mod paths;
+mod release_trust;
 pub mod shell;
 mod telemetry;
 mod ui;

@@ -22,6 +22,7 @@ pub mod services;
 pub mod shared;
 pub mod signature;
 pub mod tls;
+pub mod transport;
 mod types;
 
 pub use bootstrap::{BootstrapRequest, BootstrapResponse, MAX_BOOTSTRAP_BYTES};
