@@ -65,7 +65,10 @@ bounds, persistence, and lifecycle before promoting the migration for production
 
 Protocol v0 permits this breaking change. Enrollment and local key files move to
 version 3, device IDs bind all four public keys, and key envelopes move to version
-2. There is no automatic downgrade or in-place identity conversion. Upgrade all
+2. Exported CI identities use `tako-identity-v2-` with bounded Zstandard-compressed
+JSON so repeated PQ enrollment records and certificate pins fit within a 48 KiB
+secret. They retain the complete validation material; compression is not encryption.
+There is no automatic downgrade or in-place identity conversion. Upgrade all
 producers and consumers together and freshly enroll devices/servers. Preserve old
 state and keys needed for recovery; recover old secrets with the old version and
 republish them into the new network. Preserve backup data keys needed by retained
