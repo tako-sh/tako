@@ -30,6 +30,8 @@ pub(super) struct ServerName {
 
 pub(crate) const HELPER_COMMAND: &str = "__network-tunnel";
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+// Start carries a complete accepted profile plus private keys and tunnel routes.
+const MAX_REQUEST: usize = network::MAX_JSON_BYTES + 1024 * 1024;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Deserialize)]
@@ -112,6 +114,10 @@ impl Reply {
 }
 
 pub(super) fn invoke(operation: Operation) -> Result<Option<String>> {
+    let request = Zeroizing::new(serde_json::to_vec(&operation)?);
+    if request.len() > MAX_REQUEST {
+        return Err("The local network request is too large".into());
+    }
     let executable = std::env::current_exe()?;
     let mut command = if crate::output::is_root() {
         Command::new(executable)
@@ -127,7 +133,6 @@ pub(super) fn invoke(operation: Operation) -> Result<Option<String>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let request = Zeroizing::new(serde_json::to_vec(&operation)?);
     let written = child.stdin.take().unwrap().write_all(&request);
     let output = child.wait_with_output()?;
     if !output.status.success() {
@@ -161,7 +166,7 @@ fn helper() -> Result<Option<String>> {
             std::env::remove_var(key);
         }
     }
-    let bytes = read_bounded(std::io::stdin())?;
+    let bytes = read_bounded(std::io::stdin(), MAX_REQUEST)?;
     let operation: Operation =
         serde_json::from_slice(&bytes).map_err(|_| "Invalid local network request")?;
     validate_interface(operation.interface())?;
@@ -290,7 +295,7 @@ fn active_interface(path: &Path, logical: &str) -> Result<Option<String>> {
         }
         Err(error) => return Err(error),
     };
-    let value = read_bounded(file)?;
+    let value = read_bounded(file, MAX_MESSAGE)?;
     let actual = std::str::from_utf8(&value)?.trim();
     #[cfg(target_os = "linux")]
     let valid = actual == logical;
@@ -358,7 +363,7 @@ fn start(
         Outcome::Parent(result) => {
             result?;
             drop(child);
-            let bytes = read_bounded(&mut parent)?;
+            let bytes = read_bounded(&mut parent, MAX_MESSAGE)?;
             let reply: Reply = serde_json::from_slice(&bytes)
                 .map_err(|_| "The embedded tunnel did not report readiness")?;
             reply.into_result()
@@ -547,13 +552,11 @@ fn require_owner(actual: &str, expected: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_bounded(reader: impl Read) -> Result<Zeroizing<Vec<u8>>> {
+fn read_bounded(reader: impl Read, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(Vec::new());
-    reader
-        .take(MAX_MESSAGE as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_MESSAGE {
-        return Err("The local network message exceeds 4 MiB".into());
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err("The local network message is too large".into());
     }
     Ok(bytes)
 }
