@@ -211,6 +211,7 @@ fn revocation_bans_reused_keys_even_with_new_device_ids_and_fresh_approvals() {
         .unwrap()
         .clone();
     reused_wg.request.ssh_public_key = attacker.ssh_public_key().unwrap();
+    reused_wg.request.signing_public_key = attacker.signing_public_key().unwrap();
     reused_wg.request.device_id = None;
     reused_wg.request.proof = attacker
         .sign(
@@ -269,6 +270,7 @@ fn unverified_copied_key_claim_does_not_quarantine_existing_peer() {
         .clone();
     claim.wg_verified = false;
     claim.request.ssh_public_key = attacker.ssh_public_key().unwrap();
+    claim.request.signing_public_key = attacker.signing_public_key().unwrap();
     claim.request.proof = attacker
         .sign(
             ENROLLMENT_NAMESPACE,
