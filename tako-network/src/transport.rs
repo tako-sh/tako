@@ -20,6 +20,22 @@ use crate::{
 pub const LEASE_SECONDS: u64 = 180;
 pub const REFRESH_SECONDS: u64 = 60;
 
+/// Resume after the last queued peer so failures cannot monopolize a bounded
+/// renewal queue. A removed cursor still gives a stable place to resume.
+pub fn renewal_order<'a, T>(
+    peers: &'a std::collections::BTreeMap<DeviceId, T>,
+    after: Option<&'a DeviceId>,
+) -> impl Iterator<Item = (&'a DeviceId, &'a T)> {
+    peers
+        .iter()
+        .filter(move |(id, _)| after.is_none_or(|last| *id > last))
+        .chain(
+            peers
+                .iter()
+                .filter(move |(id, _)| after.is_some_and(|last| *id <= last)),
+        )
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct PresharedKey(Zeroizing<[u8; 32]>);
 

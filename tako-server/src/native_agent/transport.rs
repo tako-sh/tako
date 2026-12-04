@@ -24,6 +24,7 @@ pub(super) struct Renewals {
     completed: mpsc::Receiver<(DeviceId, RuntimeResult<Lease>)>,
     pending: BTreeSet<DeviceId>,
     retry: BTreeMap<DeviceId, Instant>,
+    cursor: Option<DeviceId>,
 }
 
 impl Renewals {
@@ -69,6 +70,7 @@ impl Renewals {
             completed,
             pending: BTreeSet::new(),
             retry: BTreeMap::new(),
+            cursor: None,
         })
     }
 
@@ -102,19 +104,20 @@ impl Renewals {
         {
             return Ok(());
         }
-        for (id, member) in effective {
+        let cursor = self.cursor.clone();
+        for (id, member) in tako_network::transport::renewal_order(&effective, cursor.as_ref()) {
             let MemberKind::Server(info) = &member.kind else {
                 continue;
             };
-            if id <= self.local
+            if id <= &self.local
                 || !member.permissions.is_full()
-                || self.pending.contains(&id)
+                || self.pending.contains(id)
                 || leases
-                    .get(&id)
+                    .get(id)
                     .is_some_and(|lease| !lease.needs_refresh(now))
                 || self
                     .retry
-                    .get(&id)
+                    .get(id)
                     .is_some_and(|retry| *retry > Instant::now())
             {
                 continue;
@@ -126,7 +129,8 @@ impl Renewals {
             };
             match self.jobs.try_send(job) {
                 Ok(()) => {
-                    self.pending.insert(id);
+                    self.pending.insert(id.clone());
+                    self.cursor = Some(id.clone());
                 }
                 Err(mpsc::TrySendError::Full(_)) => break,
                 Err(mpsc::TrySendError::Disconnected(_)) => {

@@ -61,6 +61,7 @@ pub(super) struct Renewals {
     pending: BTreeSet<DeviceId>,
     retry: BTreeMap<DeviceId, Instant>,
     leases: BTreeMap<DeviceId, Lease>,
+    cursor: Option<DeviceId>,
 }
 
 impl Renewals {
@@ -112,6 +113,7 @@ impl Renewals {
             pending: BTreeSet::new(),
             retry: BTreeMap::new(),
             leases: BTreeMap::new(),
+            cursor: None,
         })
     }
 
@@ -134,7 +136,8 @@ impl Renewals {
                 Err(error) => tracing::debug!(%peer, %error, "post-quantum tunnel renewal pending"),
             }
         }
-        for (id, info) in &self.peers {
+        let cursor = self.cursor.clone();
+        for (id, info) in tako_network::transport::renewal_order(&self.peers, cursor.as_ref()) {
             if self.pending.contains(id)
                 || self
                     .leases
@@ -155,6 +158,7 @@ impl Renewals {
             match self.jobs.try_send(job) {
                 Ok(()) => {
                     self.pending.insert(id.clone());
+                    self.cursor = Some(id.clone());
                 }
                 Err(mpsc::TrySendError::Full(_)) => break,
                 Err(mpsc::TrySendError::Disconnected(_)) => {
@@ -163,5 +167,60 @@ impl Renewals {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_peers_cannot_starve_the_rest_of_a_full_renewal_queue() {
+        let fixture = super::super::tests::fixture();
+        let info = super::super::client::trusted_servers(&fixture.profile)
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+        let peers = (1..=48)
+            .map(|id| (format!("{id:064x}").parse().unwrap(), info.clone()))
+            .collect();
+        let (jobs, queued) = mpsc::sync_channel(16);
+        let (completed, results) = mpsc::sync_channel(16);
+        let mut renewals = Renewals {
+            jobs,
+            results,
+            peers,
+            pending: BTreeSet::new(),
+            retry: BTreeMap::new(),
+            leases: BTreeMap::new(),
+            cursor: None,
+        };
+        let mut visited = BTreeSet::new();
+        for _ in 0..3 {
+            renewals.tick().unwrap();
+            assert_eq!(renewals.pending.len(), 16);
+            for job in queued.try_iter() {
+                assert!(
+                    visited.insert(job.peer.clone()),
+                    "a failed peer jumped the queue"
+                );
+                completed
+                    .send((job.peer, Err(tako_network::api::RuntimeError::Transport)))
+                    .unwrap();
+            }
+            // Make every failed peer immediately eligible again, simulating
+            // slow workers whose requests outlast the retry interval.
+            for (peer, _) in renewals.results.try_iter() {
+                renewals.pending.remove(&peer);
+            }
+        }
+        assert_eq!(visited.len(), 48);
+        renewals.tick().unwrap();
+        assert_eq!(
+            queued.try_iter().count(),
+            16,
+            "renewals wrap to the first peer"
+        );
     }
 }
