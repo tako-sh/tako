@@ -344,6 +344,34 @@ class ReconcileTests(unittest.TestCase):
         with patch.object(helper.time, 'time', return_value=100):
             self.assertNotIn('fd00:1234:5678::2 timeout', helper.firewall(state))
 
+    def test_crash_after_recording_rotation_cannot_preserve_the_previous_session(self):
+        data = desired()
+        self.apply(data)
+        self.runner.calls.clear()
+        data['peers'][0]['key_generation'] = '78' * 16
+        data['peers'][0]['preshared_key'] = base64.b64encode(bytes([92]) * 32).decode()
+
+        class PowerLoss(BaseException):
+            pass
+
+        def crash_after_save(state):
+            self.save(state)
+            raise PowerLoss()
+
+        with patch.object(self.host, 'save', side_effect=crash_after_save):
+            with self.assertRaises(PowerLoss):
+                self.apply(data)
+        commands = [args for args, _ in self.runner.calls]
+        self.assertIn(('wg', 'set', DEV, 'peer', PEER_KEY, 'remove'), commands)
+        self.assertNotIn(('nft', '-f', '-'), commands)
+        self.assertEqual(self.saved['networks'][ID]['peers'][0]['key_generation'], '78' * 16)
+
+        # The next process sees the new generation on disk. Its predecessor
+        # must already have removed the old session before this can extend TTL.
+        self.host = helper.Host(self.runner, copy.deepcopy(self.saved), self.save, self.write_ssh)
+        self.apply(data)
+        self.assertIn('PresharedKey = ' + data['peers'][0]['preshared_key'], self.runner.secret)
+
     def test_large_accepted_state_can_reapply_revoke_and_restore(self):
         configs = {}
         first = None

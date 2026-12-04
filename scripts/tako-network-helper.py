@@ -769,18 +769,20 @@ class Host:
         config['retiring_routes'] = sorted(old_routes - {p['address'] for p in desired['peers']})
         proposed = dict(self.state, networks={**self.state['networks'], ident: config})
         serialize_state(proposed)
-        self.save(proposed)
-        self.state = proposed
-        owned = bool(link)
-        try:
-            # Remove old data sessions before extending a firewall lease. An
-            # expired session must never reopen while its replacement is applied.
+        # Remove old sessions before recording a replacement generation. If
+        # the process dies after saving state, recovery must never mistake an
+        # old kernel session for the recorded generation and reopen its lease.
+        if link:
             for peer in desired['peers']:
                 old = next((item for item in (previous or {}).get('peers', [])
                             if item['public_key'] == peer['public_key']), None)
                 if old and (old['key_generation'] != peer['key_generation'] or
                             old['key_expires_at'] != peer['key_expires_at']):
                     self.runner.run('wg', 'set', dev, 'peer', peer['public_key'], 'remove')
+        self.save(proposed)
+        self.state = proposed
+        owned = bool(link)
+        try:
             self.install_firewall()
             self.write_ssh(ssh_authorizations(self.state))
             if not link:
