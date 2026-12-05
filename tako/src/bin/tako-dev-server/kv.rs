@@ -268,12 +268,7 @@ mod tests {
     #[tokio::test]
     async fn registrations_share_files_and_keep_tokens() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir
-            .path()
-            .join("kv")
-            .join("sessions.redb")
-            .display()
-            .to_string();
+        let file = dir.path().join("kv").join("sessions").display().to_string();
         let bindings = HashMap::from([("auth".to_string(), file.clone())]);
 
         let first = connect("/a/tako.toml", &bindings).await.unwrap();
@@ -326,10 +321,10 @@ mod tests {
     async fn failed_registrations_close_the_files_they_opened() {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name).display().to_string();
-        let (kept, opened) = (path("kept.redb"), path("opened.redb"));
+        let (kept, opened) = (path("kept"), path("opened"));
         // A file's directory cannot be created under a regular file.
         std::fs::write(dir.path().join("plain"), "").unwrap();
-        let broken = path("plain/broken.redb");
+        let broken = path("plain/broken");
         let before = HashMap::from([("a".to_string(), kept.clone())]);
         let first = connect("/d/tako.toml", &before).await.unwrap();
 
@@ -359,7 +354,7 @@ mod tests {
     #[tokio::test]
     async fn config_paths_with_a_hash_reach_their_stores() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("hash.redb").display().to_string();
+        let file = dir.path().join("hash").display().to_string();
         let bindings = HashMap::from([("auth".to_string(), file.clone())]);
         let config = "/c#-tools/tako.toml";
         let connected = connect(config, &bindings).await.unwrap();
@@ -375,7 +370,7 @@ mod tests {
     async fn restores_put_back_the_previous_bindings_and_tokens() {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name).display().to_string();
-        let (old, new) = (path("old.redb"), path("new.redb"));
+        let (old, new) = (path("old"), path("new"));
         let config = "/r/tako.toml";
         let before = connect(config, &HashMap::from([("auth".to_string(), old.clone())]))
             .await
@@ -407,7 +402,7 @@ mod tests {
 
     #[tokio::test]
     async fn relative_paths_are_rejected() {
-        let bindings = HashMap::from([("auth".to_string(), "sessions.redb".to_string())]);
+        let bindings = HashMap::from([("auth".to_string(), "sessions".to_string())]);
         assert!(connect("/c/tako.toml", &bindings).await.is_err());
     }
 }

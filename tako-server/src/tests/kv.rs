@@ -139,7 +139,13 @@ async fn kv_stores_are_created_queried_and_deleted() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
     create(&state, "sessions", DatabaseEngine::Kv).await;
-    assert!(state.databases.kv_path("sessions").is_file());
+    assert!(
+        state
+            .databases
+            .kv_path("sessions")
+            .join("data/main.db")
+            .is_file()
+    );
     assert!(!state.databases.database_path("sessions").exists());
 
     put(&state, "sessions", "challenge:1", r#""abc""#, Some(60_000)).await;

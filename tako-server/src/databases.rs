@@ -2,7 +2,7 @@
 //!
 //! Each database is a file under `<data_dir>/databases/<id>/`, owned by the
 //! server process: a SQLite database served over the libSQL HTTP protocol on
-//! a loopback port, or a KV store (redb) served through the internal socket,
+//! a loopback port, or a Limebase KV store served through the internal socket,
 //! both with the app's binding token. Apps on other servers of the network
 //! reach it through their own server, which forwards requests to this
 //! server's private address.
@@ -198,7 +198,7 @@ impl Databases {
     }
 
     pub(crate) fn kv_path(&self, id: &str) -> PathBuf {
-        self.database_dir(id).join("store.redb")
+        self.database_dir(id).join("store")
     }
 
     /// Opens a stored database's file and serves it. Blocks.

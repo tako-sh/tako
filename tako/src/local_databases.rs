@@ -1,8 +1,8 @@
 //! Local databases and KV stores for `tako dev` and `tako run`.
 //!
 //! Each database a project binds gets a SQLite file under
-//! `.tako/data/databases/<name>.sqlite`, and each KV store a redb file under
-//! `.tako/data/kv/<name>.redb`, served over the same protocols as on servers
+//! `.tako/data/databases/<name>.sqlite`, and each KV store an encrypted Limebase directory under
+//! `.tako/data/kv/<name>`, served over the same protocols as on servers
 //! (KV through the internal socket, like the cache), so app code is identical
 //! in development and production.
 
@@ -144,9 +144,7 @@ pub(crate) fn kv_path(project_dir: &Path, store: &str) -> PathBuf {
 }
 
 fn environment_kv_path(project_dir: &Path, store: &str, environment: &str) -> PathBuf {
-    data_root(project_dir, environment)
-        .join("kv")
-        .join(format!("{store}.redb"))
+    data_root(project_dir, environment).join("kv").join(store)
 }
 
 /// What applying development migrations did.
@@ -664,7 +662,7 @@ route = "empty.test"
         );
         let dir = tempfile::tempdir().unwrap();
         let files = dev_kv_files(dir.path(), &config, "development");
-        assert!(files["auth"].ends_with("/.tako/data/kv/sessions.redb"));
+        assert!(files["auth"].ends_with("/.tako/data/kv/sessions"));
         assert!(development_bindings(&config).is_empty());
     }
 }
