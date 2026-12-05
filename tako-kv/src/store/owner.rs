@@ -8,7 +8,7 @@ use std::sync::{LazyLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use limebase::Database;
+use limebase::Kv;
 use parking_lot::Mutex;
 use tokio::runtime::Runtime;
 
@@ -22,7 +22,7 @@ static RUNTIME: LazyLock<io::Result<Runtime>> = LazyLock::new(|| {
         .build()
 });
 
-type Call = Box<dyn FnOnce(Result<&Database>, &Runtime) + Send>;
+type Call = Box<dyn FnOnce(Result<&Kv>, &Runtime) + Send>;
 
 pub(super) enum Mutation {
     Put {
@@ -66,26 +66,26 @@ fn batch(
         }
     }
     let clock = clock.clone();
-    Box::new(move |db, runtime| {
-        let result = db.and_then(|db| {
+    Box::new(move |kv, runtime| {
+        let result = kv.and_then(|kv| {
             runtime.block_on(async {
-                let mut tx = db.kv_write().await.map_err(storage)?;
                 let now = clock();
+                let mut tx = kv.begin_write_at(timestamp(now)).await.map_err(storage)?;
                 let mut outcomes = Vec::with_capacity(edits.len());
                 for edit in edits {
                     let deleted = match edit {
                         Mutation::Put { key, value, ttl_ms } => {
                             let expires = ttl_ms.map(|ms| timestamp(now.saturating_add(ms)));
-                            tx.put(&key, value, expires).await.map_err(storage)?;
+                            tx.set_item_until(&key, value, expires)
+                                .await
+                                .map_err(storage)?;
                             false
                         }
-                        Mutation::Delete(key) => {
-                            tx.remove(&key, timestamp(now)).await.map_err(storage)?
-                        }
+                        Mutation::Delete(key) => tx.remove_item(&key).await.map_err(storage)?,
                     };
                     outcomes.push(deleted);
                 }
-                tx.commit(timestamp(now)).await.map_err(storage)?;
+                tx.commit().await.map_err(storage)?;
                 Ok(outcomes)
             })
         });
@@ -119,7 +119,7 @@ pub(super) struct Owner {
 
 struct Lease {
     // The database must close before the file lock is released.
-    db: Database,
+    kv: Kv,
     _lock: File,
 }
 
@@ -166,10 +166,10 @@ impl Lease {
             let lock = lock_file(root.join("owner")).map_err(storage)?;
             lock.lock().map_err(storage)?;
             let key = encryption_key(root)?;
-            let db = runtime
-                .block_on(Database::open_native_local(root.join("data"), key))
+            let kv = runtime
+                .block_on(Kv::open(root.join("data"), key))
                 .map_err(storage)?;
-            Ok(Self { db, _lock: lock })
+            Ok(Self { kv, _lock: lock })
         })();
         turn.unlock().map_err(storage)?;
         result
@@ -250,7 +250,7 @@ impl Owner {
                             }
                         }
                     }
-                    job(Ok(&lease.as_ref().expect("opened lease").db), runtime);
+                    job(Ok(&lease.as_ref().expect("opened lease").kv), runtime);
                     last_use = Instant::now();
                 }
             })
@@ -265,13 +265,13 @@ impl Owner {
 
     pub(super) fn run<T: Send + 'static>(
         &self,
-        operation: impl FnOnce(&Database, &Runtime) -> Result<T> + Send + 'static,
+        operation: impl FnOnce(&Kv, &Runtime) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let sender = self.sender.lock().clone().ok_or(StoreError::Closed)?;
         let (reply, receive) = mpsc::sync_channel(1);
         sender
-            .send(Job::Call(Box::new(move |db, runtime| {
-                let _ = reply.send(db.and_then(|db| operation(db, runtime)));
+            .send(Job::Call(Box::new(move |kv, runtime| {
+                let _ = reply.send(kv.and_then(|kv| operation(kv, runtime)));
             })))
             .map_err(|_| StoreError::Closed)?;
         drop(sender);

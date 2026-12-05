@@ -5,7 +5,7 @@ mod owner;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use limebase::{Database, kv::KvRead};
+use limebase::{Kv, kv::KvSnapshot};
 use parking_lot::Mutex;
 
 use crate::export;
@@ -88,13 +88,10 @@ impl Store {
     pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         let key = key.to_owned();
         let clock = self.clock.clone();
-        self.owner.run(move |db, runtime| {
-            runtime.block_on(async {
-                let read = db.kv_read().await.map_err(storage)?;
-                let value = read.get(&key, timestamp(clock())).await.map_err(storage)?;
-                read.finish().await.map_err(storage)?;
-                Ok(value)
-            })
+        self.owner.run(move |kv, runtime| {
+            runtime
+                .block_on(kv.get_item_at(&key, timestamp(clock())))
+                .map_err(storage)
         })
     }
 
@@ -114,10 +111,10 @@ impl Store {
 
     pub fn stats(&self) -> Result<Stats> {
         let clock = self.clock.clone();
-        self.owner.run(move |db, runtime| {
+        self.owner.run(move |kv, runtime| {
             runtime.block_on(async {
-                let read = db.kv_read().await.map_err(storage)?;
-                let stats = read.stats(timestamp(clock())).await.map_err(storage)?;
+                let read = kv.snapshot_at(timestamp(clock())).await.map_err(storage)?;
+                let stats = read.stats().await.map_err(storage)?;
                 read.finish().await.map_err(storage)?;
                 Ok(Stats {
                     bytes: stats.bytes + KEY_OVERHEAD * stats.keys,
@@ -132,11 +129,12 @@ impl Store {
         let path = path.to_owned();
         let clock = self.clock.clone();
         let saved = self.saved.clone();
-        self.owner.run(move |db, runtime| {
+        self.owner.run(move |kv, runtime| {
             runtime.block_on(async {
-                let read = db.kv_read().await.map_err(storage)?;
+                let now = clock();
+                let read = kv.snapshot_at(timestamp(now)).await.map_err(storage)?;
                 let revision = read.revision();
-                let stats = export_snapshot(&read, &path, clock()).await?;
+                let stats = export_snapshot(&read, &path, now).await?;
                 read.finish().await.map_err(storage)?;
                 if track {
                     *saved.lock() = Some(revision);
@@ -160,14 +158,14 @@ impl Store {
             return true;
         };
         self.owner
-            .run(|db, runtime| runtime.block_on(revision(db)))
+            .run(|kv, runtime| runtime.block_on(revision(kv)))
             .ok()
             != Some(saved)
     }
     pub fn clear_changed(&self) {
         let saved = self.saved.clone();
-        let _ = self.owner.run(move |db, runtime| {
-            *saved.lock() = Some(runtime.block_on(revision(db))?);
+        let _ = self.owner.run(move |kv, runtime| {
+            *saved.lock() = Some(runtime.block_on(revision(kv))?);
             Ok(())
         });
     }
@@ -179,16 +177,16 @@ impl Store {
         let previous = previous.map(Path::to_owned);
         let clock = self.clock.clone();
         let saved = self.saved.clone();
-        self.owner.run(move |db, runtime| {
+        self.owner.run(move |kv, runtime| {
             runtime.block_on(async {
                 let now = clock();
-                let read = db.kv_read().await.map_err(storage)?;
+                let read = kv.snapshot_at(timestamp(now)).await.map_err(storage)?;
                 let previous_changed = *saved.lock() != Some(read.revision());
                 if let Some(path) = previous {
                     export_snapshot(&read, &path, now).await?;
                 }
                 read.finish().await.map_err(storage)?;
-                let mut write = db.kv_write().await.map_err(storage)?;
+                let mut write = kv.begin_write_at(timestamp(now)).await.map_err(storage)?;
                 write.clear().await.map_err(storage)?;
                 let mut stats = Stats::default();
                 for entry in input.entries()? {
@@ -200,11 +198,11 @@ impl Store {
                     stats.bytes += weight(&key, json.len());
                     stats.expires += u64::from(expires != 0);
                     write
-                        .put(&key, json, (expires != 0).then(|| timestamp(expires)))
+                        .set_item_until(&key, json, (expires != 0).then(|| timestamp(expires)))
                         .await
                         .map_err(storage)?;
                 }
-                write.commit(timestamp(now)).await.map_err(storage)?;
+                write.commit().await.map_err(storage)?;
                 Ok(Replaced {
                     stats,
                     previous_changed,
@@ -214,16 +212,16 @@ impl Store {
     }
 }
 
-async fn revision(db: &Database) -> Result<u64> {
-    let read = db.kv_read().await.map_err(storage)?;
+async fn revision(kv: &Kv) -> Result<u64> {
+    let read = kv.snapshot().await.map_err(storage)?;
     let revision = read.revision();
     read.finish().await.map_err(storage)?;
     Ok(revision)
 }
 
-async fn export_snapshot(read: &KvRead, path: &Path, now: u64) -> Result<Stats> {
+async fn export_snapshot(read: &KvSnapshot, path: &Path, now: u64) -> Result<Stats> {
     let mut writer = export::Writer::create(path)?;
-    let mut rows = read.entries(timestamp(now)).await.map_err(storage)?;
+    let mut rows = read.entries().await.map_err(storage)?;
     while let Some(row) = rows.next().await.map_err(storage)? {
         writer.insert(&row.key, row.expires_at_ms.unwrap_or(0) as u64, &row.value)?;
     }
