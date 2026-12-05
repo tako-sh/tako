@@ -116,7 +116,7 @@ pub(crate) fn dev_files(
         .collect()
 }
 
-/// Binding name → absolute path of its local KV store file, for the dev
+/// Binding name → absolute path of its local KV store directory, for the dev
 /// daemon.
 pub(crate) fn dev_kv_files(
     project_dir: &Path,
@@ -435,7 +435,7 @@ const LOCAL_KV_SCOPE: &str = "local/development";
 /// The host serving local KV stores, and the connections to them.
 type LocalKv = (Option<tako_kv::KvHost>, HashMap<String, KvConnection>);
 
-/// Opens local KV store files and binds them for the run's app.
+/// Opens local KV stores and binds them for the run's app.
 fn open_kv(
     project_dir: &Path,
     kv: &BTreeMap<String, String>,

@@ -209,6 +209,12 @@ fn failed_registration_can_be_retried() {
     let (dir, host) = host();
     let id = StoreId::parse("retry").unwrap();
     let path = dir.path().join("retry");
+    let previous = path.with_extension("redb");
+    std::fs::write(&previous, b"old store").unwrap();
+    assert!(host.register(id.clone(), path.clone()).is_err());
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(&previous).unwrap(), b"old store");
+    std::fs::remove_file(previous).unwrap();
     std::fs::write(&path, b"wrong type").unwrap();
     assert!(host.register(id.clone(), path.clone()).is_err());
     std::fs::remove_file(&path).unwrap();

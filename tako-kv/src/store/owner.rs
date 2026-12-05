@@ -179,7 +179,7 @@ impl Lease {
 impl Owner {
     pub(super) fn start(root: &Path, clock: Clock) -> Result<Self> {
         let previous = root.with_extension("redb");
-        if !root.try_exists().map_err(storage)? && previous.is_file() {
+        if !root.try_exists().map_err(storage)? && previous.try_exists().map_err(storage)? {
             return Err(storage(format!(
                 "Found a previous KV store at {}. Export it with the previous Tako version, move the file aside, and import the export into Limebase.",
                 previous.display()
@@ -194,9 +194,17 @@ impl Owner {
         let turn = lock_file(root.join("turn")).map_err(storage)?;
         let root = root.to_owned();
         let (sender, receiver) = mpsc::sync_channel::<Job>(256);
+        let (ready, opened) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("tako-kv".into())
             .spawn(move || {
+                // Registration validates each store, but a server restart should
+                // not retain an engine and its page cache for every idle binding.
+                let check = Lease::open(&root, &turn, runtime).map(drop);
+                let ok = check.is_ok();
+                if ready.send(check).is_err() || !ok {
+                    return;
+                }
                 let mut lease: Option<Lease> = None;
                 let mut pending = None;
                 let mut last_use = Instant::now();
@@ -251,7 +259,7 @@ impl Owner {
             sender: Mutex::new(Some(sender)),
             thread: Mutex::new(Some(thread)),
         };
-        owner.run(|_, _| Ok(()))?;
+        opened.recv().map_err(|_| StoreError::Closed)??;
         Ok(owner)
     }
 
