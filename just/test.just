@@ -8,6 +8,11 @@ all: workspace sdk sdk-go cli e2e
 unit: unit-rust unit-js unit-go
 
 unit-rust:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Private state rejects symlink ancestors, including macOS's /var alias.
+    TMPDIR=$(cd "${TMPDIR:-/tmp}" && pwd -P)
+    export TMPDIR
     cargo test --workspace --lib --bins
     cargo test -p tako-cli --test cli_integration
 

@@ -1092,7 +1092,7 @@ impl ServerState {
             DatabaseEngine::Kv => {
                 // Nothing to snapshot until something is written.
                 if let Ok(store) = tako_kv::StoreId::parse(&id) {
-                    self.databases.kv.clear_changed(&store);
+                    self.databases.kv.mark_new(&store);
                 }
             }
         }
@@ -1191,7 +1191,11 @@ impl ServerState {
         // The files go before the record, so a delete that fails here can be
         // run again: it still finds the database, and its snapshots.
         let dir = self.databases.database_dir(id);
-        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir))
+        let kv_path = self.databases.kv_path(id);
+        tokio::task::spawn_blocking(move || match stored.engine {
+            DatabaseEngine::Kv => tako_kv::remove_hosted_directory(&dir, &kv_path),
+            DatabaseEngine::Sqlite => std::fs::remove_dir_all(dir),
+        })
             .await
             .map_err(|e| e.to_string())?
             .or_else(|e| {

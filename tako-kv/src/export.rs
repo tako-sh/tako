@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::store::{Stats, StoreError, storage, weight};
 
@@ -118,7 +118,11 @@ impl Reader {
                 "The export uses format {format}; this Tako reads format {FORMAT_VERSION}."
             )));
         }
-        let keys = meta.get("keys").map_err(storage)?.map_or(0, |v| v.value());
+        let keys = meta
+            .get("keys")
+            .map_err(storage)?
+            .ok_or_else(not_export)?
+            .value();
         let entries = txn.open_table(ENTRIES).map_err(|_| not_export())?;
         Ok(Self {
             _db: db,
@@ -149,7 +153,7 @@ impl Reader {
                 .map_err(|error| invalid(format!("Key '{}': {error}", request.key())))?;
             count += 1;
         }
-        if count != self.entries.len().map_err(storage)? {
+        if count != self.keys {
             return Err(invalid("The export is truncated."));
         }
         Ok(())

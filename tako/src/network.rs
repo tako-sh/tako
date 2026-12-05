@@ -425,12 +425,24 @@ mod persistence {
                 return Err("Private network directory must be owned by the current user and not writable by others".into());
             }
         }
-        let flags = if create {
-            libc::O_RDWR | libc::O_CREAT
+        let file = if create {
+            let flags = libc::O_RDWR | libc::O_NONBLOCK;
+            // Elect one creator before opening the shared lock file. Concurrent
+            // nonexclusive creates can return ENOENT on macOS.
+            match open_at(&dir, &name, flags | libc::O_CREAT | libc::O_EXCL) {
+                Ok(file) => file,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
+                {
+                    open_at(&dir, &name, flags)?
+                }
+                Err(error) => return Err(error),
+            }
         } else {
-            libc::O_RDONLY
+            open_at(&dir, &name, libc::O_RDONLY | libc::O_NONBLOCK)?
         };
-        let file = open_at(&dir, &name, flags | libc::O_NONBLOCK)?;
         check(&file, private)?;
         Ok(file)
     }

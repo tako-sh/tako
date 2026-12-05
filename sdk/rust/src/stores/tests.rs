@@ -281,21 +281,24 @@ fn invalidation_rejects_malformed_denied_oversized_and_stalled_responses() {
             let (mut stream, _) = listener.accept().unwrap();
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
-            let _ = stream.write_all(&reply);
+            stream.write_all(&reply).unwrap();
         });
         let result = StoreHandle {
             name: "messages".into(),
         }
         .invalidate_at(&path, "app", json!({}), Duration::from_secs(2));
-        assert!(match expected {
-            "denied" => matches!(result, Err(StoreError::Rejected(None))),
-            "coded" => matches!(
-                result,
-                Err(StoreError::Rejected(Some(crate::ErrorCode::Unavailable)))
-            ),
-            "large" => matches!(result, Err(StoreError::TooLarge)),
-            _ => matches!(result, Err(StoreError::Protocol)),
-        });
+        assert!(
+            match expected {
+                "denied" => matches!(result, Err(StoreError::Rejected(None))),
+                "coded" => matches!(
+                    result,
+                    Err(StoreError::Rejected(Some(crate::ErrorCode::Unavailable)))
+                ),
+                "large" => matches!(result, Err(StoreError::TooLarge)),
+                _ => matches!(result, Err(StoreError::Protocol)),
+            },
+            "{expected}: {result:?}"
+        );
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
     }

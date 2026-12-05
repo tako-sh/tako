@@ -113,13 +113,20 @@ pub(crate) fn extension(stored: &StoredDatabase) -> &'static str {
 }
 
 /// Whether the database may differ from its last snapshot.
-pub(crate) fn has_changes(state: &ServerState, stored: &StoredDatabase) -> bool {
+async fn has_changes(state: &ServerState, stored: &StoredDatabase) -> bool {
     match stored.engine {
         DatabaseEngine::Sqlite => {
             DatabaseId::parse(&stored.name).is_ok_and(|id| state.databases.host.has_changes(&id))
         }
-        DatabaseEngine::Kv => tako_kv::StoreId::parse(&stored.name)
-            .is_ok_and(|id| state.databases.kv.has_changes(&id)),
+        DatabaseEngine::Kv => {
+            let Ok(id) = tako_kv::StoreId::parse(&stored.name) else {
+                return false;
+            };
+            let kv = state.databases.kv.clone();
+            tokio::task::spawn_blocking(move || kv.has_changes(&id))
+                .await
+                .unwrap_or(true)
+        }
     }
 }
 
@@ -530,14 +537,13 @@ pub(crate) fn spawn_scheduler(state: Arc<ServerState>) -> tokio::task::JoinHandl
         let mut jobs = SnapshotJobs::new(SCHEDULER_CONCURRENCY);
         loop {
             interval.tick().await;
-            schedule(&state, &mut jobs).await;
+            schedule(&state, &mut jobs);
         }
     })
 }
 
-/// One scheduler tick: a snapshot job for each changed KV store with
-/// backups. Returns without waiting for the snapshots.
-pub(crate) async fn schedule(state: &Arc<ServerState>, jobs: &mut SnapshotJobs) {
+/// Queues checks for KV stores with backups. A slow store cannot block the tick.
+pub(crate) fn schedule(state: &Arc<ServerState>, jobs: &mut SnapshotJobs) {
     jobs.reap();
     if state.is_draining() {
         return;
@@ -552,10 +558,7 @@ pub(crate) async fn schedule(state: &Arc<ServerState>, jobs: &mut SnapshotJobs) 
         }
     };
     for stored in databases {
-        if stored.engine == DatabaseEngine::Kv
-            && stored.secrets.backup.is_some()
-            && has_changes(state, &stored)
-        {
+        if stored.engine == DatabaseEngine::Kv && stored.secrets.backup.is_some() {
             jobs.start(state, stored.name);
         }
     }
@@ -604,7 +607,10 @@ impl SnapshotJobs {
             let Ok(stored) = state.hosted_database(&pending.name) else {
                 return;
             };
-            if stored.secrets.backup.is_none() || !due(&state, &stored).await {
+            if stored.engine != DatabaseEngine::Kv
+                || stored.secrets.backup.is_none()
+                || !due(&state, &stored).await
+            {
                 return;
             }
             if let Err(error) = take(&state, &stored, SnapshotReason::Scheduled, true).await {
@@ -638,9 +644,6 @@ impl Drop for Pending {
 }
 
 async fn due(state: &ServerState, stored: &StoredDatabase) -> bool {
-    if !has_changes(state, stored) {
-        return false;
-    }
     let loaded = state
         .databases
         .backups
@@ -648,6 +651,9 @@ async fn due(state: &ServerState, stored: &StoredDatabase) -> bool {
         .get(&stored.name)
         .is_some_and(|current| current.loaded);
     if !loaded {
+        if !has_changes(state, stored).await {
+            return false;
+        }
         // Learn when the last snapshot was taken, so a restart does not
         // snapshot again right away.
         let latest = list(stored).await.ok().and_then(|mut all| {
@@ -700,7 +706,7 @@ pub(crate) async fn take(
             stored.name
         ));
     };
-    if only_if_changed && !has_changes(state, stored) {
+    if only_if_changed && !has_changes(state, stored).await {
         return Ok(None);
     }
     let started = now_unix_secs();
@@ -1301,10 +1307,9 @@ async fn restore_from(
 
 /// Replaces a KV store's keys with a verified `replacement`, for a caller
 /// that holds the store's lock. The replacement is applied in one
-/// transaction while the store keeps serving, so readers see the old
-/// contents or the new ones. The exact contents it replaces are exported to
-/// `previous.redb` first, and uploaded as a snapshot when backups are
-/// configured and they changed since the last one.
+/// transaction while other requests wait. The server first exports the old
+/// contents to `previous.redb` and uploads them as a snapshot when backups
+/// are configured and they changed since the last one.
 pub(crate) async fn replace_locked(
     state: &ServerState,
     stored: &StoredDatabase,

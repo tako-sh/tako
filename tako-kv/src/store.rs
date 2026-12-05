@@ -1,6 +1,7 @@
 //! Storage for one Tako KV binding. Limebase owns the encrypted native database.
 //! Portable logical exports retain their independent redb container.
 mod owner;
+pub use owner::remove_hosted_directory;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,7 +24,7 @@ pub fn system_clock() -> Clock {
     })
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("{0}")]
     Storage(String),
@@ -162,12 +163,9 @@ impl Store {
             .ok()
             != Some(saved)
     }
-    pub fn clear_changed(&self) {
-        let saved = self.saved.clone();
-        let _ = self.owner.run(move |kv, runtime| {
-            *saved.lock() = Some(runtime.block_on(revision(kv))?);
-            Ok(())
-        });
+    pub fn mark_new(&self) {
+        // A write may already have landed after this store was registered.
+        *self.saved.lock() = Some(0);
     }
 
     pub fn replace_from(&self, path: &Path, previous: Option<&Path>) -> Result<Replaced> {

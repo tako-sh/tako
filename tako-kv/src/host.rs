@@ -468,11 +468,10 @@ impl KvHost {
         }
     }
 
-    /// Records that a store matches its last snapshot, as a new, empty one
-    /// does.
-    pub fn clear_changed(&self, id: &StoreId) {
+    /// A newly created store needs its first backup once a write commits.
+    pub fn mark_new(&self, id: &StoreId) {
         if let Some(store) = self.store(id) {
-            store.clear_changed();
+            store.mark_new();
         }
     }
 

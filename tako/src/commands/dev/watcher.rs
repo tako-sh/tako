@@ -55,6 +55,7 @@ impl ConfigWatcher {
         // during a reload cannot trigger another reload.
         let debouncer = Arc::new(Mutex::new(new_debouncer(Duration::from_millis(150), tx)?));
 
+        let mut config_contents = std::fs::read(&self.config_path).ok();
         watch_path(&debouncer, &self.config_path, RecursiveMode::NonRecursive)?;
 
         // Watch the directory because secret drafts are replaced atomically.
@@ -114,6 +115,11 @@ impl ConfigWatcher {
                     Ok(DebouncedEventBatch::Events(events)) => {
                         for event in events {
                             if event.path == config_path {
+                                let contents = std::fs::read(&config_path).ok();
+                                if contents == config_contents {
+                                    continue;
+                                }
+                                config_contents = contents;
                                 for path in local_schema_paths(&project_dir, &config_path) {
                                     if let Some(parent) = path.parent() {
                                         let _ = watch_path(

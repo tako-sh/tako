@@ -250,6 +250,11 @@ fn refresh_helper_binds_download_to_verified_hash_before_installing() {
             settings.to_str().unwrap(),
         )
         .replace("/usr/local/bin/tako-server", binary.to_str().unwrap());
+    let path = std::env::join_paths(
+        std::iter::once(root.to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
     let digest = openssl::sha::sha256(&payload);
     let sha = digest
         .iter()
@@ -264,7 +269,7 @@ fn refresh_helper_binds_download_to_verified_hash_before_installing() {
                 "tako-server-linux-x86_64-glibc.tar.zst",
                 &hash,
             ])
-            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("PATH", &path)
             .env("TAKO_HOME", "/untrusted")
             .env("TAKO_SERVER_URL", "https://untrusted.invalid/archive")
             .output()

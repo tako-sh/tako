@@ -239,6 +239,8 @@ mod tests {
                     Err(e) => panic!("TLS server accept failed: {e}"),
                 }
             };
+            // BSD sockets can inherit the listener's nonblocking mode.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();

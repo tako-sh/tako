@@ -5,7 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-limebase = { git = "https://github.com/lilienblum/limebase", rev = "56786eeb1bfa11f898fefb82133a5d348a6222f7", default-features = false }
+limebase = { git = "https://github.com/lilienblum/limebase", tag = "v0.2.1", default-features = false }
 getrandom = "0.4"
 hex = "0.4"
 parking_lot = "0.13"

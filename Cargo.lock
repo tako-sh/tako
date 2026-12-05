@@ -3736,8 +3736,8 @@ dependencies = [
 
 [[package]]
 name = "limebase"
-version = "0.2.0"
-source = "git+https://github.com/lilienblum/limebase?rev=56786eeb1bfa11f898fefb82133a5d348a6222f7#56786eeb1bfa11f898fefb82133a5d348a6222f7"
+version = "0.2.1"
+source = "git+https://github.com/lilienblum/limebase?tag=v0.2.1#af595d2cc978d81dc035ea7f32ee9791257c5a07"
 dependencies = [
  "anyhow",
  "async-trait",

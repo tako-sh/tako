@@ -650,6 +650,46 @@ async fn kv_stores_reopen_with_their_data_after_a_restart() {
 }
 
 #[tokio::test]
+async fn kv_snapshot_scheduler_stays_responsive_during_an_ownership_handoff() {
+    use crate::databases::snapshots::{SnapshotJobs, schedule};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let temp = TempDir::new().unwrap();
+    let state = state(&temp);
+    ok(
+        &state,
+        Command::CreateDatabase {
+            name: "idle".into(),
+            engine: DatabaseEngine::Kv,
+            generation: GENERATION.into(),
+            backup_key_base64: BASE64.encode([7u8; 32]),
+            backup: Some(backup("kv-handoff")),
+        },
+    )
+    .await;
+
+    // Simulate another process holding the turn lock. The timeout lets the
+    // test finish with a failure if the scheduler stalls the runtime thread.
+    let turn = std::fs::File::open(state.databases.kv_path("idle").join("turn")).unwrap();
+    turn.lock().unwrap();
+    let (release, waiter) = mpsc::channel();
+    let lock_holder = std::thread::spawn(move || {
+        let responsive = waiter.recv_timeout(Duration::from_secs(5)).is_ok();
+        drop(turn);
+        responsive
+    });
+    let mut jobs = SnapshotJobs::new(1);
+    schedule(&state, &mut jobs);
+    tokio::task::yield_now().await;
+    let _ = release.send(());
+    assert!(
+        lock_holder.join().unwrap(),
+        "snapshot check blocked the runtime"
+    );
+}
+
+#[tokio::test]
 async fn kv_stores_snapshot_again_when_their_backup_destination_moves() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);

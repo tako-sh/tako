@@ -242,7 +242,7 @@ async fn run_async(
             let (_, home) = ctx.resource(&name, DatabaseEngine::Kv)?;
             db::confirm(
                 &format!("Replace every key of {name} with {}?", file.display()),
-                "Apps keep using the current keys until the import replaces them all at once. A snapshot of the current contents is taken first when backups are configured.",
+                "App requests wait while the import replaces every key. The server saves the current contents first.",
                 yes,
             )?;
             if output::is_dry_run() {

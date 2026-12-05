@@ -152,6 +152,36 @@ fn imports_reject_other_files_without_changes() {
 }
 
 #[test]
+fn incomplete_export_does_not_replace_live_keys() {
+    let f = fixture();
+    f.put("kept", "1", None).unwrap();
+    let path = f.dir.path().join("incomplete.redb");
+    f.store.export_to(&path).unwrap();
+    {
+        let db = redb::Database::open(&path).unwrap();
+        let tx = db.begin_write().unwrap();
+        tx.open_table(redb::TableDefinition::<&str, (u64, &[u8])>::new("entries"))
+            .unwrap()
+            .remove("kept")
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    assert!(matches!(
+        f.store.replace_from(&path, None),
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(f.get("kept").as_deref(), Some("1"));
+}
+
+#[test]
+fn first_write_before_creation_finishes_still_needs_a_snapshot() {
+    let f = fixture();
+    f.put("first", "1", None).unwrap();
+    f.store.mark_new();
+    assert!(f.store.has_changes());
+}
+
+#[test]
 fn snapshots_track_changes_and_replaces_keep_what_they_replace() {
     let f = fixture();
     // A store counts as changed when it opens, so a restart snapshots it.

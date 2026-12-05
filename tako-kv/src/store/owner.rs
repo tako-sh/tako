@@ -2,7 +2,7 @@
 //! hold the turn lock while waiting for the current owner to close Limebase.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, mpsc};
 use std::thread;
@@ -22,7 +22,8 @@ static RUNTIME: LazyLock<io::Result<Runtime>> = LazyLock::new(|| {
         .build()
 });
 
-type Call = Box<dyn FnOnce(Result<&Kv>, &Runtime) + Send>;
+// Return false when the handle must be reopened before serving the next job.
+type Call = Box<dyn FnOnce(Result<&Kv>, &Runtime) -> bool + Send>;
 
 pub(super) enum Mutation {
     Put {
@@ -94,11 +95,13 @@ fn batch(
                 for (reply, deleted) in replies.into_iter().zip(outcomes) {
                     let _ = reply.send(Ok(deleted));
                 }
+                true
             }
             Err(e) => {
                 for reply in replies {
-                    let _ = reply.send(Err(storage(&e)));
+                    let _ = reply.send(Err(e.clone()));
                 }
+                false
             }
         }
     })
@@ -123,7 +126,37 @@ struct Lease {
     _lock: File,
 }
 
-fn lock_file(path: PathBuf) -> io::Result<File> {
+// A registered host can outlive the store directory during a server handoff.
+// Keep its binding tied to the turn file it originally opened.
+struct Turn {
+    file: File,
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl Turn {
+    fn open(root: &Path) -> io::Result<Self> {
+        let path = root.join("turn");
+        let file = lock_file(&path)?;
+        let meta = file.metadata()?;
+        Ok(Self {
+            file,
+            path,
+            identity: (meta.dev(), meta.ino()),
+        })
+    }
+
+    fn check(&self) -> Result<()> {
+        match fs::metadata(&self.path) {
+            Ok(meta) if (meta.dev(), meta.ino()) == self.identity => Ok(()),
+            Ok(_) => Err(StoreError::Closed),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(StoreError::Closed),
+            Err(e) => Err(storage(e)),
+        }
+    }
+}
+
+fn lock_file(path: impl AsRef<Path>) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -131,6 +164,25 @@ fn lock_file(path: PathBuf) -> io::Result<File> {
         .truncate(false)
         .mode(0o600)
         .open(path)
+}
+
+/// Remove a hosted KV directory, including backups alongside its engine.
+/// Other registered processes yield their leases before removal starts.
+pub fn remove_hosted_directory(directory: &Path, store: &Path) -> io::Result<()> {
+    match store.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return fs::remove_dir_all(directory),
+        // A failed create, interrupted delete, or legacy store may have no engine.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return fs::remove_dir_all(directory),
+        Err(e) => return Err(e),
+    }
+    let turn = Turn::open(store)?;
+    turn.file.lock()?;
+    turn.check().map_err(io::Error::other)?;
+    let owner = lock_file(store.join("owner"))?;
+    owner.lock()?;
+    turn.check().map_err(io::Error::other)?;
+    fs::remove_dir_all(directory)
 }
 
 fn encryption_key(root: &Path) -> Result<[u8; 32]> {
@@ -160,18 +212,20 @@ fn encryption_key(root: &Path) -> Result<[u8; 32]> {
 }
 
 impl Lease {
-    fn open(root: &Path, turn: &File, runtime: &Runtime) -> Result<Self> {
-        turn.lock().map_err(storage)?;
+    fn open(root: &Path, turn: &Turn, runtime: &Runtime) -> Result<Self> {
+        turn.file.lock().map_err(storage)?;
         let result = (|| {
+            turn.check()?;
             let lock = lock_file(root.join("owner")).map_err(storage)?;
             lock.lock().map_err(storage)?;
+            turn.check()?;
             let key = encryption_key(root)?;
             let kv = runtime
                 .block_on(Kv::open(root.join("data"), key))
                 .map_err(storage)?;
             Ok(Self { kv, _lock: lock })
         })();
-        turn.unlock().map_err(storage)?;
+        turn.file.unlock().map_err(storage)?;
         result
     }
 }
@@ -191,7 +245,7 @@ impl Owner {
             .create(root)
             .map_err(storage)?;
         let runtime = RUNTIME.as_ref().map_err(storage)?;
-        let turn = lock_file(root.join("turn")).map_err(storage)?;
+        let turn = Turn::open(root).map_err(storage)?;
         let root = root.to_owned();
         let (sender, receiver) = mpsc::sync_channel::<Job>(256);
         let (ready, opened) = mpsc::sync_channel(1);
@@ -219,7 +273,7 @@ impl Owner {
                                 // Yield promptly to another process. Otherwise keep the engine
                                 // warm for a short idle period before returning its memory.
                                 if last_use.elapsed() >= Duration::from_secs(10)
-                                    || contested(&turn).unwrap_or(true)
+                                    || contested(&turn.file).unwrap_or(true)
                                 {
                                     lease = None;
                                 }
@@ -232,7 +286,7 @@ impl Owner {
                     };
                     let job = batch(job, &receiver, &mut pending, &clock);
                     if lease.is_some() {
-                        match contested(&turn) {
+                        match contested(&turn.file) {
                             Ok(true) => lease = None,
                             Ok(false) => {}
                             Err(e) => {
@@ -250,7 +304,14 @@ impl Owner {
                             }
                         }
                     }
-                    job(Ok(&lease.as_ref().expect("opened lease").kv), runtime);
+                    // A failed durable flush leaves Limebase's handle unavailable
+                    // until it is reopened. Never retry the uncertain write.
+                    let kv = turn
+                        .check()
+                        .map(|()| &lease.as_ref().expect("opened lease").kv);
+                    if !job(kv, runtime) {
+                        lease = None;
+                    }
                     last_use = Instant::now();
                 }
             })
@@ -271,7 +332,10 @@ impl Owner {
         let (reply, receive) = mpsc::sync_channel(1);
         sender
             .send(Job::Call(Box::new(move |kv, runtime| {
-                let _ = reply.send(kv.and_then(|kv| operation(kv, runtime)));
+                let result = kv.and_then(|kv| operation(kv, runtime));
+                let keep_lease = result.is_ok();
+                let _ = reply.send(result);
+                keep_lease
             })))
             .map_err(|_| StoreError::Closed)?;
         drop(sender);
@@ -299,5 +363,67 @@ impl Owner {
 impl Drop for Owner {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Store, system_clock};
+
+    #[test]
+    fn operation_failure_releases_the_engine_before_the_next_call() {
+        let root = tempfile::tempdir().unwrap();
+        let owner = Owner::start(root.path(), system_clock()).unwrap();
+        owner
+            .run(|_, _| Err::<(), _>(storage("uncertain flush")))
+            .unwrap_err();
+
+        // A warm handle could still serve the next call without its key. A
+        // fresh open must validate it, even with another request queued.
+        let key = root.path().join("key");
+        let moved = root.path().join("saved-key");
+        fs::rename(&key, &moved).unwrap();
+        assert!(owner.run(|_, _| Ok(())).is_err());
+        fs::rename(moved, key).unwrap();
+        owner.run(|_, _| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn deletion_waits_for_calls_and_fences_the_retired_registration() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions");
+        let path = dir.join("store");
+        let old = Store::open(&path, system_clock()).unwrap();
+        old.put("key", b"1".to_vec(), None).unwrap();
+        let turn = lock_file(path.join("turn")).unwrap();
+        thread::scope(|threads| {
+            let (started, running) = mpsc::channel();
+            let (finish, pending) = mpsc::channel();
+            let call = threads.spawn(|| {
+                old.owner.run(move |_, _| {
+                    started.send(()).unwrap();
+                    pending.recv().unwrap();
+                    Ok(())
+                })
+            });
+            running.recv().unwrap();
+            let deletion = threads.spawn(|| remove_hosted_directory(&dir, &path));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !contested(&turn).unwrap() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(path.exists());
+            finish.send(()).unwrap();
+            call.join().unwrap().unwrap();
+            deletion.join().unwrap().unwrap();
+        });
+        let new = Store::open(&path, system_clock()).unwrap();
+        new.put("key", b"2".to_vec(), None).unwrap();
+
+        assert!(matches!(old.get("key"), Err(StoreError::Closed)));
+        assert!(matches!(old.delete("key"), Err(StoreError::Closed)));
+        assert_eq!(new.get("key").unwrap().as_deref(), Some(&b"2"[..]));
     }
 }

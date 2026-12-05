@@ -1390,7 +1390,7 @@ pub(crate) async fn restore(
                 "Apps' requests to the database pause while it is replaced. Writes after that point are replaced; the current contents are backed up first and named with a restore point, so the restore can be undone."
             }
             DatabaseEngine::Kv => {
-                "Apps keep using the current keys until the restore replaces them all at once. Writes since the snapshot are lost; a snapshot of the current contents is taken first when possible."
+                "App requests wait while the restore replaces every key. Writes since the snapshot are lost. The server saves the current contents first."
             }
         },
         yes,
