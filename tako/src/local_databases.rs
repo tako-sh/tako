@@ -1,8 +1,8 @@
 //! Local databases and KV stores for `tako dev` and `tako run`.
 //!
 //! Each database a project binds gets a SQLite file under
-//! `.tako/data/databases/<name>.sqlite`, and each KV store a redb file under
-//! `.tako/data/kv/<name>.redb`, served over the same protocols as on servers
+//! `.tako/data/databases/<name>.sqlite`, and each KV store an encrypted Limebase directory under
+//! `.tako/data/kv/<name>`, served over the same protocols as on servers
 //! (KV through the internal socket, like the cache), so app code is identical
 //! in development and production.
 
@@ -116,7 +116,7 @@ pub(crate) fn dev_files(
         .collect()
 }
 
-/// Binding name → absolute path of its local KV store file, for the dev
+/// Binding name → absolute path of its local KV store directory, for the dev
 /// daemon.
 pub(crate) fn dev_kv_files(
     project_dir: &Path,
@@ -144,9 +144,7 @@ pub(crate) fn kv_path(project_dir: &Path, store: &str) -> PathBuf {
 }
 
 fn environment_kv_path(project_dir: &Path, store: &str, environment: &str) -> PathBuf {
-    data_root(project_dir, environment)
-        .join("kv")
-        .join(format!("{store}.redb"))
+    data_root(project_dir, environment).join("kv").join(store)
 }
 
 /// What applying development migrations did.
@@ -437,7 +435,7 @@ const LOCAL_KV_SCOPE: &str = "local/development";
 /// The host serving local KV stores, and the connections to them.
 type LocalKv = (Option<tako_kv::KvHost>, HashMap<String, KvConnection>);
 
-/// Opens local KV store files and binds them for the run's app.
+/// Opens local KV stores and binds them for the run's app.
 fn open_kv(
     project_dir: &Path,
     kv: &BTreeMap<String, String>,
@@ -664,7 +662,7 @@ route = "empty.test"
         );
         let dir = tempfile::tempdir().unwrap();
         let files = dev_kv_files(dir.path(), &config, "development");
-        assert!(files["auth"].ends_with("/.tako/data/kv/sessions.redb"));
+        assert!(files["auth"].ends_with("/.tako/data/kv/sessions"));
         assert!(development_bindings(&config).is_empty());
     }
 }

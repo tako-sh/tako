@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+limebase = { git = "https://github.com/lilienblum/limebase", rev = "56786eeb1bfa11f898fefb82133a5d348a6222f7", default-features = false }
 getrandom = "0.4"
 hex = "0.4"
 parking_lot = "0.13"
@@ -16,8 +17,8 @@ tako-core = { path = "../tako-core" }
 tako-socket = { path = "../tako-socket" }
 thiserror.workspace = true
 tokio.workspace = true
+tempfile = "=3.27.0"
 tracing.workspace = true
 
 [dev-dependencies]
-tempfile = "=3.27.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

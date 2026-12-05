@@ -116,7 +116,7 @@ store names share the network's namespace with databases. Every write is on
 disk before it is acknowledged, and stores are backed up like databases
 (`[envs.<env>].backup.storage` or `[kv.<name>].backup`;
 `tako kv backup|backups|restore|export|import`). `tako dev` and `tako run`
-serve bindings from `.tako/data/kv/<store>.redb` through their internal
+serve bindings from `.tako/data/kv/<store>/` through their internal
 sockets. Container releases cannot bind KV stores yet.
 
 ## Presence
