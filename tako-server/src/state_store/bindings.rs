@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
-use super::{StateStore, StateStoreError};
+use super::{SqliteStateStore, StateStoreError};
 
-impl StateStore {
+impl SqliteStateStore {
     pub fn get_storages(
         &self,
         app: &str,

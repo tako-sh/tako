@@ -15,7 +15,7 @@ fn upload_request() -> (Request<Full<Bytes>>, SignedRequest) {
         scope: Some("demo/production".parse().unwrap()),
         sha256: hex::encode(Sha256::digest(&descriptor)),
     });
-    let request = Request::post("/v1/management/release-artifact")
+    let request = Request::post("/v0/management/release-artifact")
         .header(
             AUTH_HEADER,
             STANDARD.encode(serde_json::to_vec(&signed).unwrap()),
@@ -204,7 +204,7 @@ async fn logs_authenticate_without_queueing_and_return_no_bytes_when_revoked() {
         scope: Some("demo/production".parse().unwrap()),
         sha256: hex::encode(Sha256::digest(&descriptor)),
     });
-    let request = Request::post("/v1/management/logs")
+    let request = Request::post("/v0/management/logs")
         .header(
             AUTH_HEADER,
             STANDARD.encode(serde_json::to_vec(&signed).unwrap()),
@@ -245,7 +245,7 @@ async fn scoped_caller_cannot_set_prelock_drain_gate() {
     let response = tokio::time::timeout(
         Duration::from_secs(2),
         handle_using(
-            request("/v1/management/rpc", &signed, body),
+            request("/v0/management/rpc", &signed, body),
             state.clone(),
             move |_| async move { Ok(response) },
         ),

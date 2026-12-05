@@ -116,7 +116,7 @@ async fn assert_slow_response_isolated(bulk: bool, abort_session: bool) {
     };
     use std::io::{Read, Write};
     use tokio_tungstenite::tungstenite::protocol::Role;
-    let ca = tako::dev::LocalCA::generate().unwrap();
+    let ca = tako_cli::dev::LocalCA::generate().unwrap();
     let cert = ca.generate_leaf_cert("app.test").unwrap();
     let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     acceptor
@@ -305,7 +305,7 @@ fn websocket_url_uses_ws_schemes_and_query() {
     .unwrap();
     assert_eq!(
         url,
-        "wss://tako.website/api/v1/tunnels/connect?host=a8f3k2zz.tako.website&session=session-token"
+        "wss://tako.website/api/v0/tunnels/connect?host=a8f3k2zz.tako.website&session=session-token"
     );
 }
 
@@ -314,7 +314,7 @@ fn websocket_url_accepts_http_for_tests() {
     let url = tunnel_connect_url("http://127.0.0.1:3000/", "host.test", "s").unwrap();
     assert_eq!(
         url,
-        "ws://127.0.0.1:3000/v1/tunnels/connect?host=host.test&session=s"
+        "ws://127.0.0.1:3000/v0/tunnels/connect?host=host.test&session=s"
     );
 }
 
@@ -323,7 +323,7 @@ fn websocket_url_escapes_query_values() {
     let url = tunnel_connect_url("https://tako.website/api", "app.test", "a&b=c space").unwrap();
     assert_eq!(
         url,
-        "wss://tako.website/api/v1/tunnels/connect?host=app.test&session=a%26b%3Dc+space"
+        "wss://tako.website/api/v0/tunnels/connect?host=app.test&session=a%26b%3Dc+space"
     );
 }
 
@@ -422,7 +422,7 @@ async fn local_proxy_client_rejects_untrusted_certificate() {
     use openssl::ssl::{SslAcceptor, SslMethod};
     use openssl::x509::X509;
 
-    let ca = tako::dev::LocalCA::generate().expect("generate test CA");
+    let ca = tako_cli::dev::LocalCA::generate().expect("generate test CA");
     let cert = ca
         .generate_leaf_cert("app.test")
         .expect("generate test certificate");
@@ -462,7 +462,7 @@ async fn local_proxy_client_accepts_certificate_from_explicitly_trusted_ca() {
     use openssl::x509::X509;
     use std::io::{Read, Write};
 
-    let ca = tako::dev::LocalCA::generate().expect("generate test CA");
+    let ca = tako_cli::dev::LocalCA::generate().expect("generate test CA");
     let cert = ca
         .generate_leaf_cert("app.test")
         .expect("generate test certificate");
@@ -517,7 +517,7 @@ async fn tunneled_channel_and_presence_websockets_use_the_trusted_proxy() {
         x509::X509,
     };
     use std::io::{Read, Write};
-    let ca = tako::dev::LocalCA::generate().unwrap();
+    let ca = tako_cli::dev::LocalCA::generate().unwrap();
     let cert = ca.generate_leaf_cert("app.test").unwrap();
     let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     acceptor

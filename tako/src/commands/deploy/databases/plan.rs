@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use sha2::{Digest, Sha256};
-use tako_core::DatabaseEngine;
 
-use crate::commands::db::target::{PlannedBinding, inventory_home};
+use crate::commands::db::target::{Home, PlannedBinding, inventory_home, resolve_home};
 use crate::config::{ServerInventory, TakoToml};
 use crate::network::databases::DatabaseRecord;
 
@@ -91,13 +90,13 @@ pub(in crate::commands::deploy) struct ServicePlan {
 #[derive(Default)]
 pub(in crate::commands::deploy) struct Plan {
     pub sql: HashMap<String, PlannedBinding>,
-    /// KV store bindings share database grants and backup configuration.
+    /// KV store bindings. They are backed up and granted like databases,
+    /// have no migrations, and deploys never create them.
     pub kv: HashMap<String, PlannedBinding>,
     pub replay: ServicePlan,
     pub workflows: ServicePlan,
     /// One creation per database, even if several bindings point at it.
-    pub create: BTreeMap<String, PlannedBinding>,
-    pub reservations: BTreeMap<String, String>,
+    pub create: BTreeMap<String, Home>,
 }
 
 impl Plan {
@@ -139,31 +138,19 @@ pub(in crate::commands::deploy) fn plan(
 ) -> Result<Plan, String> {
     let mut plan = Plan::default();
     let environment = &config.envs[env];
-    let members = crate::commands::helpers::resolve_network_servers(
-        servers,
-        network,
-        &environment.servers,
-        env,
-    )?;
+    let members = crate::commands::helpers::resolve_network_servers(servers, network, &[], env)?;
     let sql_names_database = |name: &str| environment.databases.values().any(|db| db == name);
 
-    let first = members.first().ok_or("No storage target selected")?;
-    let coordinator = inventory_home(servers, first)?;
+    // Where a database named in this plan lives: its record's server, or a
+    // new database on the network's only server for a full client.
     let mut resolve = |name: &str,
-                       engine: DatabaseEngine,
                        usage: Option<(Service, bool)>|
      -> Result<PlannedBinding, String> {
-        let mut planned = PlannedBinding::new(name, coordinator.clone(), engine);
-        if let Some(record) = records.iter().find(|r| r.name == name) {
-            if record.engine != engine {
-                if engine == DatabaseEngine::Kv {
-                    return Err(format!(
-                        "'{name}' is a SQL database. Bind it under [envs.{env}].db instead of kv."
-                    ));
-                }
+        let home = if let Some(record) = records.iter().find(|r| r.name == name) {
+            if record.engine != tako_core::DatabaseEngine::Sqlite {
                 return Err(match usage {
                     Some((service, _)) => format!(
-                        "'{name}' is a KV store, so it cannot hold {}. Select a SQL database with [envs.{env}.{}].db.",
+                        "'{name}' is a KV store, so it cannot hold {}. Select a SQLite database with [envs.{env}.{}].db.",
                         service.noun(),
                         service.table()
                     ),
@@ -192,17 +179,51 @@ pub(in crate::commands::deploy) fn plan(
                 }
                 _ => {}
             }
-            planned.generation = Some(record.generation.clone());
-        } else if administrator {
-            plan.create
-                .entry(name.to_owned())
-                .or_insert_with(|| planned.clone());
+            let home = resolve_home(servers, network, &record.server, env)
+                .map_err(|error| format!("The server of database '{name}': {error}"))?;
+            if home.device_id != record.server {
+                return Err(format!(
+                    "Database '{name}' has no valid server device ID in the network directory."
+                ));
+            }
+            home
+        } else if let [key] = members.as_slice()
+            && administrator
+        {
+            let home = inventory_home(servers, key)?;
+            plan.create.insert(name.to_owned(), home.clone());
+            home
         } else {
+            let hint = match usage {
+                Some((service, true)) => format!(
+                    " Then set `db = \"{name}\"` under `[envs.{env}.{}]`.",
+                    service.table()
+                ),
+                _ => String::new(),
+            };
+            let mut commands = Vec::new();
+            for key in &members {
+                let home = inventory_home(servers, key)?;
+                // Names can be ambiguous; device IDs never are.
+                let selector = if resolve_home(servers, network, &home.name, env).is_ok() {
+                    home.name
+                } else {
+                    home.device_id
+                };
+                commands.push(format!(
+                    "`tako db create {name} --server {selector} --network {network}`"
+                ));
+            }
             return Err(format!(
-                "Resource '{name}' has not been provisioned. Deploy environment '{env}' with full access to create its replicas and grant this binding."
+                "Database '{name}' is not recorded in this network. With full access, choose its home and run {}.{hint} Then deploy with full access to provision its binding.",
+                commands.join(" or ")
             ));
-        }
-        Ok(planned)
+        };
+        Ok(PlannedBinding::new(
+            name,
+            home,
+            tako_core::DatabaseEngine::Sqlite,
+        ))
     };
 
     // The services' choices are checked before anything is resolved, so a
@@ -239,17 +260,32 @@ pub(in crate::commands::deploy) fn plan(
     }
 
     for (binding, name) in &environment.databases {
-        if environment.kv.values().any(|store| store == name) {
+        plan.sql.insert(binding.clone(), resolve(name, None)?);
+    }
+    // KV stores must exist: `tako kv create` places them, since a deploy
+    // cannot choose where shared state should live.
+    for (binding, name) in &environment.kv {
+        let record = records.iter().find(|r| &r.name == name).ok_or_else(|| {
+            format!(
+                "KV store '{name}', bound as '{binding}' in {env}, does not exist in this network. Create it with `tako kv create {name}`, or run `tako kv list` to see the network's KV stores."
+            )
+        })?;
+        if record.engine != tako_core::DatabaseEngine::Kv {
             return Err(format!(
-                "'{name}' is bound as both a SQL database and a KV store in {env}. Use separate resource names."
+                "'{name}', bound as '{binding}' under kv in {env}, is a SQLite database. Bind it under db instead."
             ));
         }
-        plan.sql
-            .insert(binding.clone(), resolve(name, DatabaseEngine::Turso, None)?);
-    }
-    for (binding, name) in &environment.kv {
-        plan.kv
-            .insert(binding.clone(), resolve(name, DatabaseEngine::Kv, None)?);
+        let home = resolve_home(servers, network, &record.server, env)
+            .map_err(|error| format!("The server of KV store '{name}': {error}"))?;
+        if home.device_id != record.server {
+            return Err(format!(
+                "KV store '{name}' has no valid server device ID in the network directory."
+            ));
+        }
+        plan.kv.insert(
+            binding.clone(),
+            PlannedBinding::new(name, home, tako_core::DatabaseEngine::Kv),
+        );
     }
     for (service, name, implicit) in services {
         let planned = if implicit && !administrator {
@@ -265,11 +301,7 @@ pub(in crate::commands::deploy) fn plan(
             }
         } else {
             ServicePlan {
-                binding: Some(resolve(
-                    &name,
-                    DatabaseEngine::Turso,
-                    Some((service, implicit)),
-                )?),
+                binding: Some(resolve(&name, Some((service, implicit)))?),
                 implicit,
                 unprovisioned: false,
             }
@@ -319,11 +351,10 @@ mod tests {
     fn record(name: &str, owner: Option<&str>) -> DatabaseRecord {
         DatabaseRecord {
             name: name.into(),
-            founders: ["a".repeat(64)].into(),
             server: "a".repeat(64),
             generation: "c".repeat(32),
             created_at_unix_secs: 1,
-            engine: tako_core::DatabaseEngine::Turso,
+            engine: tako_core::DatabaseEngine::Sqlite,
             channel_owner: owner.map(str::to_owned),
             workflows_owner: None,
         }
@@ -384,14 +415,16 @@ mod tests {
         }
         let mut moved = existing.clone();
         moved[0].server = "e".repeat(64);
-        let planned = placement(&moved).unwrap();
-        let replay = planned.replay.binding.unwrap();
-        assert_eq!(replay.home.name, "west");
-        assert_eq!(replay.generation.as_ref(), Some(&moved[0].generation));
+        assert!(
+            placement(&moved)
+                .err()
+                .unwrap()
+                .contains("not a trusted server")
+        );
     }
 
     #[test]
-    fn only_selected_targets_host_new_resources() {
+    fn one_deploy_target_in_a_larger_network_does_not_choose_placement() {
         let project = project("");
         let missing = plan(
             &project,
@@ -404,9 +437,15 @@ mod tests {
             true,
             false,
         )
+        .err()
         .unwrap();
         let name = implicit_name(Service::Channels, APP);
-        assert_eq!(missing.create[&name].home.name, "west");
+        for server in ["east", "west"] {
+            assert!(missing.contains(&format!(
+                "tako db create {name} --server {server} --network {NETWORK}"
+            )));
+        }
+        assert!(missing.contains("[envs.production.channels]"));
         let mut admin_created = record(&name, None);
         admin_created.server = "b".repeat(64);
         let configured = super::tests::project(&format!("[envs.production.channels]\ndb='{name}'"));
@@ -423,7 +462,7 @@ mod tests {
         )
         .unwrap();
         assert!(placement.create.is_empty());
-        assert_eq!(placement.replay.binding.unwrap().home.name, "west");
+        assert_eq!(placement.replay.binding.unwrap().home.name, "east");
     }
 
     #[test]
@@ -453,10 +492,9 @@ mod tests {
             &[record(&name, None)],
         )
         .unwrap();
-        assert!(explicit.replay.binding.unwrap().peer_key.is_none());
+        assert!(explicit.replay.binding.unwrap().binding.peer_key.is_none());
         for settings in [
             "db={main='orders'}",
-            "kv={auth='sessions'}",
             "[envs.production.channels]\ndb='orders'",
         ] {
             assert!(
@@ -468,7 +506,7 @@ mod tests {
         }
     }
     #[test]
-    fn kv_stores_are_created_once_with_their_own_engine_and_never_hold_replay() {
+    fn kv_stores_are_planned_only_when_they_exist_and_never_hold_replay() {
         let kv = |name: &str| DatabaseRecord {
             engine: tako_core::DatabaseEngine::Kv,
             ..record(name, None)
@@ -488,25 +526,24 @@ mod tests {
         };
         // A KV binding names an existing store and is planned apart from SQL.
         let planned = place("kv={auth='sessions'}", &[kv("sessions")]).unwrap();
-        assert_eq!(planned.kv["auth"].engine, tako_core::DatabaseEngine::Kv);
+        assert_eq!(
+            planned.kv["auth"].binding.engine,
+            tako_core::DatabaseEngine::Kv
+        );
         assert!(planned.sql.is_empty() && planned.create.is_empty());
-        let first = place("kv={auth='sessions', shared='sessions'}", &[]).unwrap();
-        assert_eq!(first.create.len(), 1);
-        assert_eq!(first.kv.len(), 2);
-        assert_eq!(first.create["sessions"].engine, DatabaseEngine::Kv);
-        assert_eq!(first.create["sessions"].home.name, "west");
+        // Deploys never create KV stores, even on a one-server network.
         assert!(
-            place("db={main='sessions'}\nkv={auth='sessions'}", &[])
+            place("kv={auth='sessions'}", &[])
                 .err()
                 .unwrap()
-                .contains("both")
+                .contains("tako kv create sessions")
         );
         // Each kind of binding names a record of its own kind.
         assert!(
             place("kv={auth='main'}", &[record("main", None)])
                 .err()
                 .unwrap()
-                .contains("is a SQL database")
+                .contains("is a SQLite database")
         );
         assert!(
             place("db={main='sessions'}", &[kv("sessions")])
@@ -514,7 +551,7 @@ mod tests {
                 .unwrap()
                 .contains("is a KV store")
         );
-        // Channel replay needs a SQL database.
+        // Channel replay needs a SQLite database.
         assert!(
             place("channels.db='sessions'", &[kv("sessions")])
                 .err()
@@ -574,11 +611,10 @@ mod tests {
             .unwrap()
             .contains("created for workflow runs")
         );
-        // The selected target coordinates both generated and explicitly named groups.
-        assert_eq!(
-            place("", 2, &[], true).unwrap().create[&name].home.name,
-            "west"
-        );
+        // Several servers: the user creates the database and names it.
+        let missing = place("", 2, &[], true).err().unwrap();
+        assert!(missing.contains(&format!("tako db create {name} --server")));
+        assert!(missing.contains("[envs.production.workflows]"));
         let mut runs = record("runs", None);
         runs.server = "b".repeat(64);
         let named = place(
@@ -588,7 +624,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(named.workflows.binding.unwrap().home.name, "west");
+        assert_eq!(named.workflows.binding.unwrap().home.name, "east");
         // Channels and workflows may share a named database.
         let shared = place(
             "[envs.production.channels]\ndb='runs'\n[envs.production.workflows]\ndb='runs'",

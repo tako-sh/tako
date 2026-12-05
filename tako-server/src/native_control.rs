@@ -1,17 +1,26 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, UNIX_EPOCH};
 
 use pingora_core::Result;
 use pingora_http::ResponseHeader;
 use pingora_proxy::Session;
+#[cfg(target_os = "linux")]
 use tako_network::{MemberKind, NodeConfig, ServerIdentity};
+#[cfg(target_os = "linux")]
 use tokio::sync::Semaphore;
 
-use crate::tls::{CertInfo, CertManager};
+#[cfg(target_os = "linux")]
+use crate::tls::CertInfo;
+use crate::tls::CertManager;
 
 pub struct NativeControl {
+    #[cfg(target_os = "linux")]
     data_dir: PathBuf,
     hostname: String,
+    #[cfg(target_os = "linux")]
     requests: Semaphore,
 }
 
@@ -25,9 +34,22 @@ impl NativeControl {
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
-        if !cfg!(target_os = "linux") {
-            return Err("Native server networking requires Linux".into());
+        #[cfg(target_os = "linux")]
+        {
+            Self::load_configured(data_dir, certificates).map(Some)
         }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = certificates;
+            Err("Native server networking requires Linux".into())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn load_configured(
+        data_dir: &Path,
+        certificates: &CertManager,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let config = NodeConfig::load(data_dir)?;
         let identity = ServerIdentity::renew(config.network_dir(data_dir))?;
         let id = identity.request().device_id_for(&config.network.id)?;
@@ -57,11 +79,11 @@ impl NativeControl {
             // This issuer is local to the network; ACME must not replace it.
             is_self_signed: true,
         });
-        Ok(Some(Self {
+        Ok(Self {
             data_dir: data_dir.into(),
             hostname,
             requests: Semaphore::new(32),
-        }))
+        })
     }
 
     pub fn matches_host(&self, host: &str) -> bool {
@@ -84,12 +106,14 @@ impl NativeControl {
     pub async fn handle(&self, session: &mut Session) -> Result<bool> {
         if !session
             .digest()
-            .is_some_and(|digest| digest.ssl_digest.is_some())
+            .and_then(|digest| digest.ssl_digest.as_ref())
+            .and_then(|tls| tls.extension.get::<crate::tls::native::NativeTls>())
+            .is_some_and(|tls| tls.0.eq_ignore_ascii_case(&self.hostname))
         {
             return reply(session, 403, b"{\"error\":\"TLS required\"}").await;
         }
         let path = session.req_header().uri.path().to_string();
-        if path.starts_with("/v1/management/") {
+        if path.starts_with("/v0/management/") {
             let Ok(_permit) = self.requests.try_acquire() else {
                 return reply(session, 503, b"{\"error\":\"Network agent busy\"}").await;
             };
@@ -216,7 +240,7 @@ mod bridge {
         let idle_timeout = crate::native_management::BODY_TIMEOUT;
         // Give the receiver time to report its own timeout before the relay closes the body.
         let (body_timeout, read_timeout) =
-            if request.uri().path() == "/v1/management/release-artifact" {
+            if request.uri().path() == "/v0/management/release-artifact" {
                 let size = request
                     .headers()
                     .get("x-tako-artifact-size")
@@ -290,7 +314,7 @@ mod bridge {
         async fn early_rejection_does_not_wait_for_unread_upload() {
             tokio::time::timeout(Duration::from_secs(2), async {
                 let (mut client, stream) = tokio::io::duplex(8192);
-                client.write_all(b"POST /v1/management/release-artifact HTTP/1.1\r\nHost: node.tako.internal\r\nContent-Length: 999999\r\n\r\n").await.unwrap();
+                client.write_all(b"POST /v0/management/release-artifact HTTP/1.1\r\nHost: node.tako.internal\r\nContent-Length: 999999\r\n\r\n").await.unwrap();
                 let mut session = Session::new_h1(Box::new(stream));
                 session.read_request().await.unwrap();
                 forward(&mut session, |request| async move {
@@ -310,11 +334,11 @@ mod bridge {
         async fn chunked_request_reaches_eof_and_preserves_descriptor_headers() {
             tokio::time::timeout(Duration::from_secs(2), async {
                 let (mut client, stream) = tokio::io::duplex(8192);
-                client.write_all(b"POST /v1/management/rpc HTTP/1.1\r\nHost: node.tako.internal\r\nTransfer-Encoding: chunked\r\nX-Tako-Network-Authorization: signed\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n").await.unwrap();
+                client.write_all(b"POST /v0/management/rpc HTTP/1.1\r\nHost: node.tako.internal\r\nTransfer-Encoding: chunked\r\nX-Tako-Network-Authorization: signed\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n").await.unwrap();
                 let mut session = Session::new_h1(Box::new(stream));
                 session.read_request().await.unwrap();
                 forward(&mut session, |request| async move {
-                    assert_eq!(request.uri().path(), "/v1/management/rpc");
+                    assert_eq!(request.uri().path(), "/v0/management/rpc");
                     assert_eq!(request.headers()["x-tako-network-authorization"], "signed");
                     let body = request.into_body().collect().await.unwrap().to_bytes();
                     assert_eq!(&body[..], b"abcde");
@@ -335,7 +359,7 @@ mod bridge {
             let (mut client, stream) = tokio::io::duplex(64 * 1024);
             let sender = async {
                 let headers = format!(
-                    "POST /v1/management/release-artifact HTTP/1.1\r\nHost: node.tako.internal\r\nContent-Length: {size}\r\nX-Tako-Artifact-Size: {size}\r\n\r\n"
+                    "POST /v0/management/release-artifact HTTP/1.1\r\nHost: node.tako.internal\r\nContent-Length: {size}\r\nX-Tako-Artifact-Size: {size}\r\n\r\n"
                 );
                 client.write_all(headers.as_bytes()).await.unwrap();
                 let chunk = vec![0u8; MIB];
@@ -367,18 +391,20 @@ mod bridge {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_rpc_path(path: &str) -> bool {
     matches!(
         path,
-        "/v1/network/approve"
-            | "/v1/network/begin"
-            | "/v1/network/complete"
-            | "/v1/network/snapshot"
-            | "/v1/network/invitation/create"
-            | "/v1/network/invitation/claim"
-            | "/v1/network/records/pull"
-            | "/v1/network/records/publish"
-            | "/v1/network/revoke"
+        "/v0/network/approve"
+            | "/v0/network/begin"
+            | "/v0/network/complete"
+            | "/v0/network/snapshot"
+            | "/v0/network/wireguard-key"
+            | "/v0/network/invitation/create"
+            | "/v0/network/invitation/claim"
+            | "/v0/network/records/pull"
+            | "/v0/network/records/publish"
+            | "/v0/network/revoke"
     )
 }
 
@@ -397,6 +423,7 @@ async fn reply(session: &mut Session, status: u16, body: &[u8]) -> Result<bool> 
     Ok(true)
 }
 
+#[cfg(target_os = "linux")]
 async fn reply_with_readiness(session: &mut Session, body: &[u8], ready: bool) -> Result<bool> {
     let mut header = ResponseHeader::build(200, None)?;
     header.insert_header("content-type", "application/json")?;
@@ -416,13 +443,16 @@ async fn reply_with_readiness(session: &mut Session, body: &[u8], ready: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn control_hostname_is_exact_and_rpc_paths_are_reserved() {
         let control = NativeControl {
+            #[cfg(target_os = "linux")]
             data_dir: PathBuf::new(),
             hostname: "node-abc.123.tako.internal".into(),
+            #[cfg(target_os = "linux")]
             requests: Semaphore::new(1),
         };
         assert!(control.matches_host("NODE-ABC.123.TAKO.INTERNAL:443"));
@@ -433,8 +463,8 @@ mod tests {
         ] {
             assert!(!control.matches_host(host));
         }
-        assert!(is_rpc_path("/v1/network/approve"));
-        for path in ["/rpc", "/v1/network/snapshot/", "/v1/network/../snapshot"] {
+        assert!(is_rpc_path("/v0/network/approve"));
+        for path in ["/rpc", "/v0/network/snapshot/", "/v0/network/../snapshot"] {
             assert!(!is_rpc_path(path));
         }
     }
@@ -444,7 +474,7 @@ mod tests {
     async fn forwarded_https_headers_cannot_expose_control_over_plain_http() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (mut client, stream) = tokio::io::duplex(8192);
-            client.write_all(b"POST /v1/network/snapshot HTTP/1.1\r\nHost: node-abc.123.tako.internal\r\nX-Forwarded-Proto: https\r\nForwarded: proto=https\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
+            client.write_all(b"POST /v0/network/snapshot HTTP/1.1\r\nHost: node-abc.123.tako.internal\r\nX-Forwarded-Proto: https\r\nForwarded: proto=https\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
             let mut session = Session::new_h1(Box::new(stream));
             session.read_request().await.unwrap();
             let control = NativeControl {

@@ -1,5 +1,3 @@
-> Historical implementation notes. The network agent now replicates server state through the Raft catalog. See [the current protocol](../../PROTOCOL.md#hosted-databases).
-
 > Secret value retention and host administrator recovery are superseded by [Current secrets and administrator recovery](current-secrets-admin-recovery.md). The sections below record the original implementation.
 
 # Network shared state implementation plan
@@ -159,9 +157,8 @@ complete. Commit and push each coherent milestone to the same branch.
 ## Implementation decisions confirmed
 
 - Network names are immutable in this version; all devices read the descriptor's name.
-- Enrollment and device key files move to version 2 to bind a separate encryption key.
-  Older native identities require fresh enrollment, with existing app data and
-  environment keys preserved. There is no rolling or in-place identity migration.
+- Enrollment and device key files use version 0 and bind independent signing,
+  transport, and encryption keys. Update every producer and consumer together.
 - Invitation lifetime defaults to one hour and is capped at 24 hours.
 - Shared history is bounded at 10,000 records / 8 MiB, including grants and tombstones;
   automatic compaction remains outside this version.

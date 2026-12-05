@@ -81,14 +81,14 @@ impl Manifest {
             comment: COMMENT.into(),
             definitions: BTreeMap::new(),
             tako: Interface {
-                version: 1,
+                version: 0,
                 app,
                 primitives: Vec::new(),
             },
         }
     }
     pub fn validate(&self) -> io::Result<()> {
-        if self.dialect != DIALECT || self.tako.version != 1 {
+        if self.dialect != DIALECT || self.tako.version != 0 {
             return Err(invalid(
                 "unsupported Tako schema version or JSON Schema dialect",
             ));

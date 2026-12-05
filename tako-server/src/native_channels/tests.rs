@@ -7,15 +7,25 @@ use super::{
 };
 use crate::channels::ChannelTarget;
 use crate::channels::test_replay::{TestReplay, target_at};
-use std::net::IpAddr;
+use std::{
+    collections::BTreeMap,
+    net::IpAddr,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use tako_channels::{
     ChannelEvent, ChannelEventId, ChannelMessage, ChannelPublication, ChannelPublishPayload,
     ChannelStore,
 };
 use tako_network::{
-    AppEnv, DeviceKind, LocalDeviceKeys, Member, MemberKind, NetworkId, Permissions, ServerInfo,
+    AppEnv, DeviceId, DeviceKind, LocalDeviceKeys, Member, MemberKind, NetworkId, Permissions,
+    ServerInfo,
 };
-use tokio::{io::AsyncWriteExt, sync::oneshot};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{oneshot, watch},
+    task::JoinSet,
+};
 
 mod ephemeral;
 
@@ -51,6 +61,7 @@ fn member(network: &NetworkId, keys: &LocalDeviceKeys) -> Member {
             ssh_port: 22,
             https_port: 443,
             https_certificate_pem: None,
+            corrosion_ca_certificate_pem: None,
             https_spki_sha256: None,
         }),
         request,
@@ -171,8 +182,6 @@ async fn captured_signature_cannot_answer_fresh_connection_challenge() {
                     &peer::transcript(&hello, &remote, "acceptor").unwrap(),
                 )
                 .unwrap()
-                .to_pem(ssh_key::LineEnding::LF)
-                .unwrap()
             };
             wire::write(&mut attacker, &serde_json::json!({"signature":signature}))
                 .await
@@ -198,12 +207,8 @@ fn signatures_bind_both_identities_challenges_network_and_direction() {
         challenge: [2; 32],
     };
     let bytes = peer::transcript(&hello, &other, "dialer").unwrap();
-    let signature = a
-        .sign(peer::NAMESPACE, &bytes)
-        .unwrap()
-        .to_pem(ssh_key::LineEnding::LF)
-        .unwrap();
-    let key = a.ssh_public_key().unwrap();
+    let signature = a.sign(peer::NAMESPACE, &bytes).unwrap();
+    let key = ma.request;
     peer::verify(&key, &bytes, &signature).unwrap();
     let mut changed = hello.clone();
     changed.challenge[0] ^= 1;
@@ -564,13 +569,13 @@ async fn unknown_remote_app_never_creates_database_state() {
             .unwrap();
     }
     assert_eq!(broker.apps.len(), 1);
-    assert_eq!(
-        replay
-            .sql()
-            .integers::<1>("SELECT COUNT(*) FROM tako_replay_apps", &[])
-            .unwrap(),
-        [1]
-    );
+    let apps: i64 = replay
+        .sql()
+        .query_row("SELECT COUNT(*) FROM tako_replay_apps", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(apps, 1);
 }
 #[tokio::test]
 async fn queue_overflow_commits_successfully_and_fences_live_subscribers() {

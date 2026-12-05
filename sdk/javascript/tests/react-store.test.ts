@@ -228,12 +228,12 @@ test("useStore retains valid cached data quietly and uses the latest recovery ca
     { initialProps: { room: "first", label: "original" } },
   );
   await act(async () => {
-    backend.reads[0]!.resolve("cached", { maxAgeMs: 10_000, version: "1" });
+    backend.reads[0]!.resolve("cached", { maxAgeMs: 10_000, version: "0" });
     backend.streams[0]!.send("tako.store.ready");
   });
   await waitFor(() => expect(backend.reads).toHaveLength(2));
   await act(async () => {
-    backend.reads[1]!.resolve("cached", { maxAgeMs: 10_000, version: "1" });
+    backend.reads[1]!.resolve("cached", { maxAgeMs: 10_000, version: "0" });
   });
   expect(result.current.isStale).toBe(false);
   rerender({ room: "first", label: "latest" });
@@ -253,7 +253,7 @@ test("useStore retains valid cached data quietly and uses the latest recovery ca
   expect(backend.streams).toHaveLength(2);
   await act(async () => {
     backend.streams[0]!.send("tako.store.ready");
-    backend.reads[2]!.resolve("new data", { maxAgeMs: 10_000, version: "1" });
+    backend.reads[2]!.resolve("new data", { maxAgeMs: 10_000, version: "0" });
   });
   expect(result.current.data).toBe("new data");
   expect(callbacks).toEqual(["latest:reconnecting"]);
@@ -269,7 +269,7 @@ test("useStore exposes an unavailable snapshot after its offline lease expires",
     }),
   );
   await act(async () => {
-    backend.reads[0]!.resolve("cached", { maxAgeMs: 100, version: "1" });
+    backend.reads[0]!.resolve("cached", { maxAgeMs: 100, version: "0" });
     backend.streams[0]!.close();
   });
   expect(result.current.data).toBe("cached");

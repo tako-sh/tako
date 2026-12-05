@@ -6,8 +6,10 @@ import io
 import json
 import os
 import struct
+import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -30,6 +32,8 @@ def desired():
             'private_key': KEY, 'peers': [
                 {'device_id': '34' * 32, 'name': 'laptop', 'public_key': PEER_KEY,
                  'address': 'fd00:1234:5678::2/128', 'kind': 'laptop',
+                 'preshared_key': base64.b64encode(bytes([91]) * 32).decode(),
+                 'key_generation': '56' * 16, 'key_expires_at': int(time.time()) + 180,
                  'endpoint': '8.8.8.8:51820', 'ssh_user': 'tako', 'ssh_public_key': SSH_KEY}]}
 
 
@@ -47,9 +51,9 @@ class ValidationTests(unittest.TestCase):
             ('address', '2001:4860::1/128'), ('address', 'fd00::1%eth0/128'),
             ('address', 'fd00::/48'), ('private_key', 'x\nPostUp = reboot'),
             ('private_key', base64.b64encode(bytes(32)).decode()),
-            ('listen_port', 80), ('listen_port', 1023), ('listen_port', True), ('listen_port', 0), ('listen_port', 65536),
+            ('listen_port', 80), ('listen_port', 1023), ('listen_port', True), ('listen_port', 0), ('listen_port', 65536), ('listen_port', 8787),
             ('ssh_port', True), ('ssh_port', 0), ('ssh_port', 65536), ('ssh_port', 80),
-            ('ssh_port', 9845), ('ssh_port', 9848), ('ssh_port', 9849),
+            ('ssh_port', 9845), ('ssh_port', 9848),
             ('listen_port', '51820\n'), ('PostUp', 'reboot'), ('routes', ['::/0']),
             ('peers', {}), ('peers', [desired()['peers'][0]] * 257),
         ]
@@ -63,6 +67,9 @@ class ValidationTests(unittest.TestCase):
     def test_unsafe_peer_input(self):
         for field, value in [
             ('address', 'fd01::2/128'), ('address', 'fd00:1234:5678::1/128'),
+            ('preshared_key', base64.b64encode(bytes(32)).decode()),
+            ('key_generation', 'bad'), ('key_expires_at', 0),
+            ('key_expires_at', int(time.time()) + 301),
             ('public_key', KEY + '\n'), ('device_id', '12' * 32), ('kind', 'admin'),
             ('name', 'hello\nworld'), ('ssh_user', 'root'),
             ('ssh_public_key', SSH_KEY + ' comment'), ('ssh_public_key', 'ssh-ed25519 AAAA'),
@@ -84,7 +91,7 @@ class ValidationTests(unittest.TestCase):
         data['peers'] *= 2
         with self.assertRaises(helper.Rejected):
             helper.validate(data, ID)
-        for field in ('ssh_user', 'ssh_public_key'):
+        for field in ('ssh_user', 'ssh_public_key', 'preshared_key', 'key_generation', 'key_expires_at'):
             data = desired()
             del data['peers'][0][field]
             with self.assertRaises(helper.Rejected):
@@ -180,7 +187,7 @@ class DiagnosticTests(unittest.TestCase):
         connection = Mock()
         diagnostic = io.StringIO()
         with patch.object(helper, 'peer_uid', return_value=0), \
-                patch.object(helper, 'receive', return_value=f'{ID} apply\n'.encode()), \
+                patch.object(helper, 'receive', return_value=f'{ID} apply\n'.encode() + json.dumps(desired()).encode()), \
                 patch.object(helper, 'operation', side_effect=ValueError('private-secret')), \
                 contextlib.redirect_stderr(diagnostic):
             helper.handle_connection(connection, 1000)
@@ -239,6 +246,7 @@ class FakeRunner:
         if args[:2] == ('wg', 'syncconf'):
             path = Path(args[3])
             assert path.stat().st_mode & 0o777 == 0o600
+            assert stat.S_ISFIFO(path.stat().st_mode)
             self.secret = path.read_text()
         if args[:3] == ('ip', 'link', 'add'):
             self.links = [{'ifname': args[4], 'group': args[args.index('group') + 1],
@@ -300,11 +308,82 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(list(Path(self.tmp.name).iterdir()), [])
         self.assertNotIn(KEY, json.dumps([args for args, _ in self.runner.calls]))
         self.assertNotIn('private_key', json.dumps(self.saved))
+        self.assertNotIn('preshared_key', json.dumps(self.saved))
+        self.assertIn('PresharedKey = ' + desired()['peers'][0]['preshared_key'], self.runner.secret)
         self.host.remove(ID)
         self.host.remove(ID)
         self.assertEqual(self.runner.links, [])
         self.assertEqual(self.ssh, '')
         self.assertEqual(self.saved['networks'], {})
+
+    def test_rotation_removes_the_previous_wireguard_session(self):
+        data = desired()
+        self.apply(data)
+        self.runner.calls.clear()
+        data['peers'][0]['key_generation'] = '78' * 16
+        self.apply(data)
+        commands = [args for args, _ in self.runner.calls]
+        remove = ('wg', 'set', DEV, 'peer', PEER_KEY, 'remove')
+        self.assertIn(remove, commands)
+        self.assertLess(commands.index(remove), commands.index(('nft', '-f', '-')))
+        self.runner.calls.clear()
+        data['peers'][0]['key_expires_at'] += 1
+        self.apply(data)
+        self.assertIn(remove, [args for args, _ in self.runner.calls])
+        self.assertLess(commands.index(remove), next(i for i, c in enumerate(commands) if c[:2] == ('wg', 'syncconf')))
+
+    def test_kernel_lease_deadline_precedes_established_flow_exceptions(self):
+        data = desired()
+        data['peers'][0]['key_expires_at'] = 100
+        state = {'owner': 'test', 'networks': {ID: data}}
+        with patch.object(helper.time, 'time', return_value=90):
+            policy = helper.firewall(state)
+        self.assertIn('fd00:1234:5678::2 timeout 10000ms', policy)
+        self.assertLess(policy.index('ip6 saddr != @live_'), policy.index('meta l4proto tcp ct state established'))
+        self.assertIn('ip6 daddr != @live_', policy)
+        with patch.object(helper.time, 'time', return_value=100):
+            self.assertNotIn('fd00:1234:5678::2 timeout', helper.firewall(state))
+
+    def test_recovered_key_removes_session_even_with_same_generation_and_expiry(self):
+        data = desired()
+        self.apply(data)
+        self.runner.calls.clear()
+        data['peers'][0]['preshared_key'] = base64.b64encode(bytes([92]) * 32).decode()
+        self.apply(data)
+        commands = [args for args, _ in self.runner.calls]
+        remove = ('wg', 'set', DEV, 'peer', PEER_KEY, 'remove')
+        self.assertLess(commands.index(remove), commands.index(('nft', '-f', '-')))
+        self.runner.calls.clear()
+        self.apply(data)
+        self.assertNotIn(remove, [args for args, _ in self.runner.calls])
+
+    def test_crash_after_recording_rotation_cannot_preserve_the_previous_session(self):
+        data = desired()
+        self.apply(data)
+        self.runner.calls.clear()
+        data['peers'][0]['key_generation'] = '78' * 16
+        data['peers'][0]['preshared_key'] = base64.b64encode(bytes([92]) * 32).decode()
+
+        class PowerLoss(BaseException):
+            pass
+
+        def crash_after_save(state):
+            self.save(state)
+            raise PowerLoss()
+
+        with patch.object(self.host, 'save', side_effect=crash_after_save):
+            with self.assertRaises(PowerLoss):
+                self.apply(data)
+        commands = [args for args, _ in self.runner.calls]
+        self.assertIn(('wg', 'set', DEV, 'peer', PEER_KEY, 'remove'), commands)
+        self.assertNotIn(('nft', '-f', '-'), commands)
+        self.assertEqual(self.saved['networks'][ID]['peers'][0]['key_generation'], '78' * 16)
+
+        # The next process sees the new generation on disk. Its predecessor
+        # must already have removed the old session before this can extend TTL.
+        self.host = helper.Host(self.runner, copy.deepcopy(self.saved), self.save, self.write_ssh)
+        self.apply(data)
+        self.assertIn('PresharedKey = ' + data['peers'][0]['preshared_key'], self.runner.secret)
 
     def test_large_accepted_state_can_reapply_revoke_and_restore(self):
         configs = {}
@@ -475,19 +554,23 @@ class ReconcileTests(unittest.TestCase):
         self.assertNotIn('[Peer]', self.runner.secret)
         self.assertNotIn('tcp dport 22 accept', self.runner.policy)
 
-    def test_policy_separates_membership_ssh_and_catalog(self):
+    def test_policy_separates_membership_ssh_and_server_gossip(self):
         data = desired()
         data['peers'][0].pop('ssh_user')
         data['peers'][0].pop('ssh_public_key')
         self.apply(data)
         self.assertEqual(self.ssh, '')
         self.assertNotIn('tcp dport 22 accept', self.runner.policy)
-        ports = 'tcp dport { 9847, 9848, 9849, 9850, 9851 }'
-        self.assertNotIn(f'{ports} accept', self.runner.policy)
+        self.assertNotIn('udp dport 8787 accept', self.runner.policy)
+        self.assertNotIn('tcp dport { 9847, 9848, 9850 } accept', self.runner.policy)
         data['peers'][0]['kind'] = 'server'
         self.apply(data)
-        self.assertIn(f'{ports} accept', self.runner.policy)
-        self.assertIn(f'{ports} drop', self.runner.policy)
+        self.assertIn('udp dport 8787 accept', self.runner.policy)
+        # Channel peers (9850), forwarded database requests (9847), and
+        # relayed KV store connections (9848).
+        self.assertIn('tcp dport { 9847, 9848, 9850 } accept', self.runner.policy)
+        self.assertIn('udp dport 8787 drop', self.runner.policy)
+        self.assertIn('tcp dport { 9847, 9848, 9850 } drop', self.runner.policy)
         self.assertIn(f'iifname "{DEV}" drop', self.runner.policy)
         with patch.object(helper, 'forwarding_options', return_value=helper.LOOPBACK_FORWARDING):
             self.apply()

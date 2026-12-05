@@ -5,8 +5,9 @@
 //! methods.
 
 use crate::{ChannelStore, ChannelStoreConfig};
+use std::path::PathBuf;
 use std::sync::Arc;
-use tako_db::testing::{TestServer, TestSql};
+use tako_db::testing::TestServer;
 
 /// The app a test's stores belong to unless it names another.
 pub(crate) const APP: &str = "app";
@@ -14,7 +15,7 @@ pub(crate) const APP: &str = "app";
 pub(crate) struct TestDb {
     url: String,
     token: String,
-    sql: TestSql,
+    path: PathBuf,
     _server: TestServer,
 }
 
@@ -25,8 +26,7 @@ impl TestDb {
         Self {
             url: server.url.clone(),
             token: database.token,
-            // Keep the native owner open across requests, as on a hosted leader.
-            sql: TestSql::open(&database.path),
+            path: database.path,
             _server: server,
         }
     }
@@ -80,8 +80,8 @@ impl TestDb {
     }
 
     /// Direct access to the database file, as an operator's tools have.
-    pub(crate) fn sql(&self) -> &TestSql {
-        &self.sql
+    pub(crate) fn sql(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(&self.path).unwrap()
     }
 
     pub(crate) fn execute(&self, sql: &str) {
@@ -89,7 +89,7 @@ impl TestDb {
     }
 
     pub(crate) fn query_i64(&self, sql: &str) -> i64 {
-        self.sql().integers::<1>(sql, &[]).unwrap()[0]
+        self.sql().query_row(sql, [], |row| row.get(0)).unwrap()
     }
 
     /// Moves every stored message time and stream activity `ms` into the

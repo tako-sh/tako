@@ -19,7 +19,7 @@ use crate::release::{
 };
 use crate::routing::RouteTable;
 use crate::socket::{AppState, Response};
-use crate::state_store::{StateStore, StateStoreError, load_or_create_device_key};
+use crate::state_store::{SqliteStateStore, StateStoreError, load_or_create_device_key};
 use crate::tls::{AcmeClient, CertManager, ChallengeTokens};
 use parking_lot::RwLock as SyncRwLock;
 use std::collections::HashMap;
@@ -126,13 +126,20 @@ pub struct ServerState {
     pub(crate) deploy_locks: AsyncRwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     prepared_deploy_ssl: AsyncRwLock<HashMap<PreparedDeployKey, PreparedDeploySsl>>,
     pub(crate) cold_start: Arc<crate::scaling::ColdStartManager>,
-    pub(crate) state_store: Arc<StateStore>,
+    pub(crate) state_store: Arc<SqliteStateStore>,
     pub(crate) server_mode: AsyncRwLock<UpgradeMode>,
     pub(crate) drain_requested: Arc<AtomicBool>,
     pub(crate) drain_activity: parking_lot::Mutex<Option<crate::state_store::DrainLease>>,
     /// A standby's shared lease on the standby lock, held for as long as
     /// this process may run app instances; release cleanup skips while any
     /// standby holds one.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            dead_code,
+            reason = "the standby lease is held until drop outside Linux"
+        )
+    )]
     pub(crate) standby_lock: parking_lot::Mutex<Option<crate::state_store::DrainLease>>,
     pub(crate) drain_observer_started: AtomicBool,
     pub(crate) proxy_requests: Arc<crate::request_drain::RequestDrain>,

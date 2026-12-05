@@ -12,7 +12,7 @@ mod shared;
 
 use journal::{
     CONSUMED_NONCES, IDENTITY, INVITATIONS, OBSERVED_RECORDS, PENDING_ENTITLEMENTS,
-    REGISTRY_FAILURE, REVOCATION_NONCES, SHARED_PUBLICATIONS, write,
+    REGISTRY_FAILURE, REVOCATION_NONCES, SHARED_OBSERVED, SHARED_PUBLICATIONS, write,
 };
 pub use journal::{JournalSummary, verify_journal};
 
@@ -22,7 +22,7 @@ use crate::{
     Permissions, RegistrySnapshot, RequestId, Revocation, RevocationId, ServerInfo, SshPublicKey,
     SshUser, WgChallenge, WgPublicKey,
     api::{ApproveRequest, RpcRequest, RpcResponse, RuntimeError, RuntimeResult, SignedRequest},
-    catalog::{
+    corrosion::{
         MAX_RECORD_BYTES, MAX_REGISTRY_BYTES, MAX_REGISTRY_ROWS, RegistryStore, bound_projection,
         bounded_json_size,
     },
@@ -109,6 +109,7 @@ pub struct ServerRuntime<S: RegistryStore> {
     config: RuntimeConfig,
     db: Database,
     challenges: BTreeMap<RequestId, ChallengeState>,
+    tunnel_leases: BTreeMap<DeviceId, crate::transport::Lease>,
     _lock: File,
 }
 
@@ -118,6 +119,7 @@ pub struct HostDesiredState {
     pub peers: Vec<HostPeer>,
     pub ssh_authorizations: Vec<SshAuthorization>,
     pub snapshot: RegistrySnapshot,
+    pub tunnel_leases: BTreeMap<DeviceId, crate::transport::Lease>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +129,7 @@ pub struct HostPeer {
     pub allowed_ip: String,
     pub endpoint: Option<std::net::SocketAddr>,
     pub permissions: Permissions,
+    pub tunnel_lease: crate::transport::Lease,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,7 +144,10 @@ impl<S: RegistryStore> ServerRuntime<S> {
     /// Keep this runtime on a blocking worker; its process lock lasts until drop.
     ///
     /// `state_path` names the journal by its stem: the runtime keeps a redb
-    /// journal at `<stem>.redb` and locks `<stem>.runtime-lock`.
+    /// journal at `<stem>.redb`, locks `<stem>.runtime-lock`, and imports a
+    /// legacy SQLite `<stem>.db` once when no `<stem>.redb` exists yet,
+    /// keeping it as `<stem>.db.migrated`. With both present, `<stem>.redb`
+    /// is used and the old file is left alone.
     pub fn open(
         store: S,
         keys: LocalDeviceKeys,
@@ -172,6 +178,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
             config,
             db,
             challenges: BTreeMap::new(),
+            tunnel_leases: BTreeMap::new(),
             _lock: lock,
         };
         runtime.snapshot()?;
@@ -337,7 +344,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 .iter()
                 .find(|m| m.device_id == signed.signer)
                 .ok_or(RuntimeError::Denied)?;
-            signed.verify(&member.request.ssh_public_key)?;
+            signed.verify(&member.request)?;
             if !member.wg_verified || !member.permissions.is_full() {
                 return Err(RuntimeError::Denied);
             }
@@ -353,7 +360,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 if claim.request.device_id_for(&self.config.network.id)? != signed.signer {
                     return Err(RuntimeError::Authentication);
                 }
-                signed.verify(&claim.request.ssh_public_key)?;
+                signed.verify(&claim.request)?;
                 None
             }
             RpcRequest::Begin { pending_id } | RpcRequest::Complete { pending_id, .. } => {
@@ -366,18 +373,19 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 {
                     return Err(RuntimeError::Authentication);
                 }
-                signed.verify(&entitlement.grant.request.ssh_public_key)?;
+                signed.verify(&entitlement.grant.request)?;
                 Some(entitlement)
             }
             _ => {
                 let effective = snapshot.effective_members(now)?;
                 let member = effective.get(&signed.signer).ok_or(RuntimeError::Denied)?;
-                signed.verify(&member.request.ssh_public_key)?;
+                signed.verify(&member.request)?;
                 if matches!(
                     signed.request,
                     RpcRequest::Approve(_)
                         | RpcRequest::CreateInvitation(_)
                         | RpcRequest::Revoke { .. }
+                        | RpcRequest::WireguardKey { .. }
                 ) && !member.permissions.is_full()
                 {
                     return Err(RuntimeError::Denied);
@@ -389,6 +397,46 @@ impl<S: RegistryStore> ServerRuntime<S> {
         self.challenges
             .retain(|_, challenge| challenge.expires_at > now);
         match signed.request {
+            RpcRequest::WireguardKey { generation } => {
+                self.prune_tunnel_leases(&snapshot, now)?;
+                let members = snapshot.effective_members(now)?;
+                let member = members.get(&signed.signer).ok_or(RuntimeError::Denied)?;
+                // A single initiator per server pair prevents simultaneous
+                // rotations from installing different keys at the two ends.
+                if signed.signer == self.config.server_id
+                    || (matches!(member.kind, MemberKind::Server(_))
+                        && signed.signer >= self.config.server_id)
+                {
+                    return Err(RuntimeError::Denied);
+                }
+                let existing = self
+                    .tunnel_leases
+                    .get(&signed.signer)
+                    .filter(|lease| lease.generation == generation && lease.valid(now));
+                let lease = match existing {
+                    Some(lease) => lease.clone(),
+                    None => {
+                        if self.tunnel_leases.len() >= 256
+                            && !self.tunnel_leases.contains_key(&signed.signer)
+                        {
+                            return Err(RuntimeError::Capacity("tunnel leases"));
+                        }
+                        let local = members
+                            .get(&self.config.server_id)
+                            .ok_or(RuntimeError::Denied)?;
+                        let expiry = member.expires_at.into_iter().chain(local.expires_at).min();
+                        crate::transport::Lease::issue(generation, now, expiry)?
+                    }
+                };
+                let sealed = lease.seal(
+                    &self.config.network.id,
+                    &self.config.server_id,
+                    &signed.signer,
+                    &member.request.encryption_public_key,
+                )?;
+                self.tunnel_leases.insert(signed.signer, lease);
+                Ok(RpcResponse::WireguardKey(sealed))
+            }
             RpcRequest::Authorize { action } => {
                 action.validate()?;
                 let permissions = snapshot.permissions(&signed.signer, now)?.clone();
@@ -790,7 +838,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
         self.check_grant(&entitlement, &updated, now)?;
         let profile = self
             .active_profile(&entitlement, &updated, now)?
-            .ok_or(RuntimeError::Catalog("admission absent after write"))?;
+            .ok_or(RuntimeError::Corrosion("admission absent after write"))?;
         Ok(RpcResponse::Active(profile))
     }
 
@@ -826,6 +874,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
     pub fn desired_host_state(&mut self, now: u64) -> RuntimeResult<HostDesiredState> {
         self.advance_clock(now)?;
         let snapshot = self.snapshot()?;
+        self.prune_tunnel_leases(&snapshot, now)?;
         let serving = self.require_server(&snapshot, now).is_ok();
         let mut peers = Vec::new();
         let mut ssh_authorizations = Vec::new();
@@ -837,6 +886,9 @@ impl<S: RegistryStore> ServerRuntime<S> {
             if !member.permissions.is_full() {
                 continue;
             }
+            let Some(tunnel_lease) = self.tunnel_leases.get(&id) else {
+                continue;
+            };
             if matches!(member.kind, MemberKind::Laptop)
                 && let Some(user) = member.permissions.ssh_user()
             {
@@ -855,6 +907,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
                     MemberKind::Server(server) => Some(server.wireguard_endpoint),
                 },
                 permissions: member.permissions.clone(),
+                tunnel_lease: tunnel_lease.clone(),
             });
         }
         Ok(HostDesiredState {
@@ -863,7 +916,52 @@ impl<S: RegistryStore> ServerRuntime<S> {
             peers,
             ssh_authorizations,
             snapshot,
+            tunnel_leases: self.tunnel_leases.clone(),
         })
+    }
+
+    fn prune_tunnel_leases(&mut self, snapshot: &RegistrySnapshot, now: u64) -> RuntimeResult<()> {
+        let members = snapshot.effective_members(now)?;
+        if self.require_server(snapshot, now).is_err() {
+            self.tunnel_leases.clear();
+        } else {
+            self.tunnel_leases.retain(|id, lease| {
+                lease.valid(now)
+                    && members
+                        .get(id)
+                        .is_some_and(|member| member.permissions.is_full())
+            });
+        }
+        Ok(())
+    }
+
+    /// Install a response obtained through the pinned PQ channel to a server.
+    /// The caller must authenticate the response and bind its generation first.
+    pub fn install_tunnel_lease(
+        &mut self,
+        peer: DeviceId,
+        mut lease: crate::transport::Lease,
+        now: u64,
+    ) -> RuntimeResult<()> {
+        lease.preserve_deadline(self.tunnel_leases.get(&peer));
+        self.advance_clock(now)?;
+        let snapshot = self.snapshot()?;
+        self.require_server(&snapshot, now)?;
+        self.prune_tunnel_leases(&snapshot, now)?;
+        let members = snapshot.effective_members(now)?;
+        let member = members.get(&peer).ok_or(RuntimeError::Denied)?;
+        if !lease.valid(now)
+            || !member.permissions.is_full()
+            || !matches!(member.kind, MemberKind::Server(_))
+            || self.config.server_id >= peer
+        {
+            return Err(RuntimeError::Denied);
+        }
+        if self.tunnel_leases.len() >= 256 && !self.tunnel_leases.contains_key(&peer) {
+            return Err(RuntimeError::Capacity("tunnel leases"));
+        }
+        self.tunnel_leases.insert(peer, lease);
+        Ok(())
     }
 
     /// Call only after successful enforcement of this exact snapshot. This does
@@ -1084,6 +1182,156 @@ mod tests {
     }
 
     #[test]
+    fn tunnel_keys_are_ephemeral_bound_rotated_and_removed_on_expiry_or_revocation() {
+        let fixture = Fixture::new();
+        let mut runtime = fixture.open();
+        let peer = fixture.config.network.initial_admin.clone();
+        assert!(runtime.desired_host_state(10).unwrap().peers.is_empty());
+        let generation = RequestId::random().unwrap();
+        let request = RpcRequest::WireguardKey {
+            generation: generation.clone(),
+        };
+        let RpcResponse::WireguardKey(sealed) = fixture
+            .call(&mut runtime, &fixture.admin, request.clone(), 10)
+            .unwrap()
+        else {
+            panic!()
+        };
+        let lease = sealed
+            .open(
+                &fixture.admin,
+                &fixture.config.network.id,
+                &fixture.config.server_id,
+                &peer,
+                &generation,
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.desired_host_state(10).unwrap().peers[0]
+                .tunnel_lease
+                .key,
+            lease.key
+        );
+        let RpcResponse::WireguardKey(retried) = fixture
+            .call(&mut runtime, &fixture.admin, request, 11)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            retried
+                .open(
+                    &fixture.admin,
+                    &fixture.config.network.id,
+                    &fixture.config.server_id,
+                    &peer,
+                    &generation,
+                    11
+                )
+                .unwrap()
+                .key,
+            lease.key
+        );
+        assert_eq!(retried.expires_at, sealed.expires_at);
+        drop(runtime);
+        let mut runtime = fixture.open();
+        assert!(runtime.desired_host_state(20).unwrap().peers.is_empty());
+        let RpcResponse::WireguardKey(recovered) = fixture
+            .call(
+                &mut runtime,
+                &fixture.admin,
+                RpcRequest::WireguardKey {
+                    generation: generation.clone(),
+                },
+                20,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let recovered = recovered
+            .open(
+                &fixture.admin,
+                &fixture.config.network.id,
+                &fixture.config.server_id,
+                &peer,
+                &generation,
+                20,
+            )
+            .unwrap();
+        assert_ne!(recovered.key, lease.key);
+        assert_eq!(
+            runtime.desired_host_state(20).unwrap().peers[0]
+                .tunnel_lease
+                .key,
+            recovered.key
+        );
+        let next = RequestId::random().unwrap();
+        let RpcResponse::WireguardKey(rotated) = fixture
+            .call(
+                &mut runtime,
+                &fixture.admin,
+                RpcRequest::WireguardKey {
+                    generation: next.clone(),
+                },
+                70,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_ne!(
+            rotated
+                .open(
+                    &fixture.admin,
+                    &fixture.config.network.id,
+                    &fixture.config.server_id,
+                    &peer,
+                    &next,
+                    70
+                )
+                .unwrap()
+                .key,
+            lease.key
+        );
+        assert!(
+            runtime
+                .desired_host_state(rotated.expires_at)
+                .unwrap()
+                .peers
+                .is_empty()
+        );
+        drop(runtime);
+        let mut runtime = fixture.open();
+        assert!(runtime.desired_host_state(250).unwrap().peers.is_empty());
+        fixture
+            .call(
+                &mut runtime,
+                &fixture.admin,
+                RpcRequest::WireguardKey {
+                    generation: RequestId::random().unwrap(),
+                },
+                251,
+            )
+            .unwrap();
+        fixture.deny(&peer, 252);
+        assert!(runtime.desired_host_state(252).unwrap().peers.is_empty());
+        assert!(
+            fixture
+                .call(
+                    &mut runtime,
+                    &fixture.admin,
+                    RpcRequest::WireguardKey {
+                        generation: RequestId::random().unwrap()
+                    },
+                    253
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
     fn management_authorization_binds_action_and_rejects_replay_and_revocation() {
         use crate::api::ManagementAction;
         let fixture = Fixture::new();
@@ -1180,6 +1428,7 @@ mod tests {
                             ssh_port: 22,
                             https_port: 443,
                             https_certificate_pem: Some(certificate()),
+                            corrosion_ca_certificate_pem: None,
                             https_spki_sha256: None,
                         }),
                         permissions: admin(),
@@ -1598,6 +1847,17 @@ mod tests {
             panic!("expected revocation");
         };
         assert!(fixture.call(&mut runtime, &keys, command, 13).is_err());
+        assert!(runtime.desired_host_state(13).unwrap().peers.is_empty());
+        fixture
+            .call(
+                &mut runtime,
+                &other,
+                RpcRequest::WireguardKey {
+                    generation: RequestId::random().unwrap(),
+                },
+                13,
+            )
+            .unwrap();
         let desired = runtime.desired_host_state(13).unwrap();
         // Only the surviving full laptop remains a peer with a shell.
         assert_eq!(
@@ -1687,9 +1947,9 @@ mod tests {
         let mut runtime = fixture.open();
         let signed = fixture.signed(&fixture.admin, RpcRequest::Snapshot, 10);
         for (method, path, now) in [
-            ("GET", "/v1/network/snapshot", 10),
-            ("POST", "/v1/network/approve", 10),
-            ("POST", "/v1/network/snapshot", 131),
+            ("GET", "/v0/network/snapshot", 10),
+            ("POST", "/v0/network/approve", 10),
+            ("POST", "/v0/network/snapshot", 131),
         ] {
             assert!(matches!(
                 runtime.handle(signed.clone(), method, path, now),
@@ -1697,7 +1957,7 @@ mod tests {
             ));
         }
         runtime
-            .handle(signed, "POST", "/v1/network/snapshot", 10)
+            .handle(signed, "POST", "/v0/network/snapshot", 10)
             .unwrap();
         fixture
             .call(&mut runtime, &fixture.admin, RpcRequest::Snapshot, 11)

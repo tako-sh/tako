@@ -8,8 +8,8 @@ use tako_images::{ImageCrop, ImageFit, OutputFormat, TransformOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 
-const CACHE_VERSION: &str = "tako-image-transform-v1";
-const CACHE_DIR_NAME: &str = "tako-image-cache-v2";
+const CACHE_VERSION: &str = "tako-image-transform-v0";
+const CACHE_DIR_NAME: &str = "tako-image-cache-v0";
 const GIB: u64 = 1024 * 1024 * 1024;
 const TRANSFORM_CACHE_MIN_BYTES: u64 = GIB;
 const TRANSFORM_CACHE_FALLBACK_BYTES: u64 = 2 * GIB;
@@ -899,7 +899,7 @@ mod tests {
         );
         assert_eq!(
             root.file_name().unwrap().to_str().unwrap(),
-            format!("tako-image-cache-v2-{}", unsafe { libc::geteuid() })
+            format!("tako-image-cache-v0-{}", unsafe { libc::geteuid() })
         );
     }
 

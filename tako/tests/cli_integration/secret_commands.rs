@@ -293,7 +293,7 @@ fn test_secret_key_import_reads_bundle_from_stdin() {
     let raw_key = [7u8; 32];
     let key_b64 = BASE64.encode(raw_key);
     let payload = serde_json::to_vec(&serde_json::json!({
-        "version": 1,
+        "version": 0,
         "id": key_id,
         "key": key_b64,
     }))
@@ -358,7 +358,7 @@ fn test_secret_key_import_accepts_env_for_exported_key() {
     let raw_key = [7u8; 32];
     let key_b64 = BASE64.encode(raw_key);
     let payload = serde_json::to_vec(&serde_json::json!({
-        "version": 1,
+        "version": 0,
         "id": key_id,
         "key": key_b64,
     }))
@@ -438,7 +438,7 @@ fn test_secret_key_import_passphrase_initializes_environment_key() {
         .expect("production key id");
     let expected_key = pbkdf2::pbkdf2_hmac_array::<sha2::Sha256, 32>(
         b"correct horse battery staple",
-        format!("tako-secrets-v1:{key_id}").as_bytes(),
+        format!("tako-secrets-v0:{key_id}").as_bytes(),
         600_000,
     );
 

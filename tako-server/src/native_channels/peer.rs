@@ -3,18 +3,20 @@ use serde::{Deserialize, Serialize};
 use ssh_key::rand_core::{OsRng, RngCore};
 use std::{collections::BTreeMap, io, net::IpAddr};
 use tako_channels::ChannelPublication;
-use tako_network::{
-    AppEnv, DeviceId, LocalDeviceKeys, Member, MemberKind, NetworkId, NodeConfig, RegistrySnapshot,
-};
+use tako_network::{AppEnv, DeviceId, LocalDeviceKeys, Member, MemberKind, NetworkId};
+#[cfg(target_os = "linux")]
+use tako_network::{NodeConfig, RegistrySnapshot};
+#[cfg(target_os = "linux")]
+use tokio::net::TcpStream;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
     sync::oneshot,
 };
 
-pub(super) const NAMESPACE: &str = "tako-channel-peer-v1";
+pub(super) const NAMESPACE: &str = "tako-channel-peer-v0";
 pub(super) type Roster = BTreeMap<DeviceId, Member>;
 
+#[cfg(target_os = "linux")]
 pub(super) fn roster(
     config: &NodeConfig,
     snapshot: Option<&RegistrySnapshot>,
@@ -86,15 +88,11 @@ pub(super) fn transcript(dialer: &Hello, acceptor: &Hello, direction: &str) -> i
     .map_err(|_| error("invalid peer transcript"))
 }
 pub(super) fn verify(
-    key: &tako_network::SshPublicKey,
+    key: &tako_network::EnrollmentRequest,
     bytes: &[u8],
     signature: &str,
 ) -> io::Result<()> {
-    let public =
-        ssh_key::PublicKey::from_openssh(key.as_str()).map_err(|_| error("invalid peer key"))?;
-    let sig = ssh_key::SshSig::from_pem(signature).map_err(|_| error("invalid peer proof"))?;
-    public
-        .verify(NAMESPACE, bytes, &sig)
+    key.verify_signature(NAMESPACE, bytes, signature)
         .map_err(|_| error("peer authentication failed"))
 }
 
@@ -144,13 +142,11 @@ pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
         };
         let signature = keys
             .sign(NAMESPACE, &transcript(dialer, acceptor, our_role)?)
-            .map_err(|_| error("cannot sign channel challenge"))?
-            .to_pem(ssh_key::LineEnding::LF)
-            .map_err(|_| error("cannot encode channel proof"))?;
+            .map_err(|_| error("cannot sign channel challenge"))?;
         wire::write(stream, &Proof { signature }).await?;
         let proof: Proof = wire::read(stream, &budget).await?.value;
         verify(
-            &member.request.ssh_public_key,
+            &member.request,
             &transcript(dialer, acceptor, their_role)?,
             &proof.signature,
         )?;
@@ -171,6 +167,7 @@ impl SessionEnd {
         }
     }
 }
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve(
     stream: TcpStream,

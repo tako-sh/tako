@@ -74,7 +74,8 @@ jobs:
     name: Detect changes
     runs-on: ubuntu-latest
     outputs:
-      website_only: ${{ steps.filter.outputs.website_only }}
+      docs_only: ${{ steps.filter.outputs.docs_only }}
+      native_crypto: ${{ steps.filter.outputs.native_crypto }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -87,7 +88,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "website_only=false" >> "$GITHUB_OUTPUT"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -98,26 +99,30 @@ jobs:
           fi
 
           if [ -z "$base" ] || [[ "$base" =~ ^0+$ ]]; then
-            echo "website_only=false" >> "$GITHUB_OUTPUT"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-            echo "website_only=false" >> "$GITHUB_OUTPUT"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          git diff --name-only "$base" "${{ github.sha }}" > changed-files.txt
-          if [ -s changed-files.txt ] && ! grep -Ev '^(website/|$)' changed-files.txt >/dev/null; then
-            echo "website_only=true" >> "$GITHUB_OUTPUT"
+          # Include both paths of a rename so a move out of the source tree still runs CI.
+          git diff --name-only --no-renames "$base" "${{ github.sha }}" > changed-files.txt
+          if grep -Eq '^(tako-network/|tako/src/network/|tako/src/release_trust\.rs$|release/)' changed-files.txt; then
+            echo "native_crypto=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -s changed-files.txt ] && ! grep -Ev '^(website/|README\.md$)' changed-files.txt >/dev/null; then
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
           else
-            echo "website_only=false" >> "$GITHUB_OUTPUT"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
           fi
 
   rust:
     name: Rust
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.website_only != 'true'
+    if: needs.detect-changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -139,8 +144,17 @@ jobs:
           python3 scripts/build-server-installer.py --check
           python3 -m unittest discover -s scripts/tests -v
 
-      - name: Test catalog and data-group failover
-        run: cargo test -p tako-raft --locked --test failover
+      - name: Test live Corrosion replication
+        run: |
+          set -euo pipefail
+          corrosion_test_dir=$(mktemp -d)
+          trap 'rm -rf "$corrosion_test_dir"' EXIT
+          curl --fail --show-error --location --retry 5 \
+            https://github.com/superfly/corrosion/releases/download/v1.0.0/corrosion-x86_64-unknown-linux-gnu.tar.gz \
+            --output "$corrosion_test_dir/corrosion.tar.gz"
+          echo "3504d7d1b4b53737457fc40f2353a400cf4df0c1217ec318924d7ee310876194  $corrosion_test_dir/corrosion.tar.gz" | sha256sum --check
+          tar -xzf "$corrosion_test_dir/corrosion.tar.gz" -C "$corrosion_test_dir"
+          CORROSION_BIN="$corrosion_test_dir/corrosion" python3 e2e/network/corrosion-state.py
 
       - name: Run workspace tests
         run: |
@@ -150,6 +164,17 @@ jobs:
           cargo test -p tako-db --locked
           cargo test -p tako-backup --locked --test recovery
           cargo test --locked --manifest-path vendor/terse-litestream/Cargo.toml
+
+      - name: Test rootless keyed WireGuard against the kernel
+        run: |
+          set -euo pipefail
+          cargo test -p tako-cli --locked --bin tako --no-run --message-format=json > /tmp/tako-test-artifacts.json
+          transport_test=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "tako" and .profile.test) | .executable // empty' /tmp/tako-test-artifacts.json)
+          test -x "$transport_test"
+          docker run --rm --privileged -v "$PWD:/workspace:ro" \
+            ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db \
+            sh -ec 'apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 iproute2 wireguard-tools wireguard-go openssh-server && python3 /workspace/e2e/cli/rootless-ssh.py "$1"' \
+            sh "/workspace/${transport_test#"$PWD/"}"
 
       - name: Run Compose integration tests
         run: |
@@ -176,7 +201,7 @@ jobs:
   go:
     name: Go SDK
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.website_only != 'true'
+    if: needs.detect-changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -215,7 +240,7 @@ jobs:
   bun:
     name: Bun
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.website_only != 'true'
+    if: needs.detect-changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -292,7 +317,7 @@ jobs:
   cli-macos:
     name: CLI Tests (macOS)
     needs: [build-darwin]
-    if: github.event_name == 'push'
+    if: success()
     runs-on: macos-26
     steps:
       - name: Checkout
@@ -422,7 +447,7 @@ jobs:
   build-x86_64-glibc:
     name: Build x86_64 (glibc)
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.website_only != 'true'
+    if: needs.detect-changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     # Build inside Debian 11 container for glibc 2.31 compat (supports Debian 11+, Ubuntu 22.04+, RHEL 9+, Amazon Linux 2023)
     container: rust:1.98-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9
@@ -473,7 +498,7 @@ jobs:
   build-aarch64-glibc:
     name: Build aarch64 (glibc)
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.website_only != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: needs.detect-changes.outputs.docs_only != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     # 24.04-arm is the only GitHub-hosted ARM runner available
     runs-on: ubuntu-26.04-arm
     # Build inside Debian 11 container for glibc 2.31 compat (same as x86_64)
@@ -521,11 +546,11 @@ jobs:
             target/release/tako-dev-proxy
           if-no-files-found: error
 
-  # macOS builds — master only (for rolling release)
+  # Also validate native transport and crypto changes on macOS pull requests.
   build-darwin:
     name: Build macOS CLI (aarch64)
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.website_only != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: needs.detect-changes.outputs.docs_only != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.native_crypto == 'true')
     runs-on: macos-26
     steps:
       - name: Checkout
@@ -538,6 +563,9 @@ jobs:
 
       - name: Install image codec build tools
         run: sh scripts/install-image-build-deps.sh
+
+      - name: Verify release signatures
+        run: python3 -I scripts/tests/test_release_verifier.py
 
       - name: Build
         env:

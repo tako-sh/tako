@@ -151,7 +151,7 @@ impl StoreDefinition {
             verify: None,
             load: Arc::new(move |input| Box::pin(load(input))),
             offline: None,
-            offline_version: "1".into(),
+            offline_version: "0".into(),
             keepalive_interval_ms: 25_000,
             max_connection_lifetime_ms: 7_200_000,
         }

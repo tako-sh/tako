@@ -1,8 +1,8 @@
 //! Local databases and KV stores for `tako dev` and `tako run`.
 //!
-//! Each database a project binds gets a Turso database under
-//! `.tako/data/databases/<name>.db`, and each KV store a redb file under
-//! `.tako/data/kv/<name>.redb`, served over the same protocols as on servers
+//! Each database a project binds gets a SQLite file under
+//! `.tako/data/databases/<name>.sqlite`, and each KV store an encrypted Limebase directory under
+//! `.tako/data/kv/<name>`, served over the same protocols as on servers
 //! (KV through the internal socket, like the cache), so app code is identical
 //! in development and production.
 
@@ -19,7 +19,7 @@ use crate::config::TakoToml;
 /// `[envs.development].db` when set, and otherwise every binding of
 /// every environment, so a project works locally without extra config.
 pub(crate) fn development_bindings(config: &TakoToml) -> BTreeMap<String, String> {
-    development_bindings_of(config, DatabaseEngine::Turso)
+    development_bindings_of(config, DatabaseEngine::Sqlite)
 }
 
 /// Binding name → KV store name for `tako dev` and `tako run`, chosen like
@@ -56,7 +56,7 @@ pub(crate) fn environment_bindings(
     config: &TakoToml,
     environment: &str,
 ) -> BTreeMap<String, String> {
-    environment_bindings_of(config, environment, DatabaseEngine::Turso)
+    environment_bindings_of(config, environment, DatabaseEngine::Sqlite)
 }
 
 fn environment_bindings_of(
@@ -116,7 +116,7 @@ pub(crate) fn dev_files(
         .collect()
 }
 
-/// Binding name → absolute path of its local KV store file, for the dev
+/// Binding name → absolute path of its local KV store directory, for the dev
 /// daemon.
 pub(crate) fn dev_kv_files(
     project_dir: &Path,
@@ -144,9 +144,7 @@ pub(crate) fn kv_path(project_dir: &Path, store: &str) -> PathBuf {
 }
 
 fn environment_kv_path(project_dir: &Path, store: &str, environment: &str) -> PathBuf {
-    data_root(project_dir, environment)
-        .join("kv")
-        .join(format!("{store}.redb"))
+    data_root(project_dir, environment).join("kv").join(store)
 }
 
 /// What applying development migrations did.
@@ -242,7 +240,7 @@ pub(crate) fn database_path(project_dir: &Path, database: &str) -> PathBuf {
 fn environment_database_path(project_dir: &Path, database: &str, environment: &str) -> PathBuf {
     data_root(project_dir, environment)
         .join("databases")
-        .join(format!("{database}.db"))
+        .join(format!("{database}.sqlite"))
 }
 
 /// A stable local ID for a database file.
@@ -384,6 +382,9 @@ impl LocalDatabases {
             let id = match registered.get(&path) {
                 Some(id) => DatabaseId::clone(id),
                 None => {
+                    if !path.exists() {
+                        DatabaseHost::create_file(&path)?;
+                    }
                     let id = local_id(&path);
                     host.register(id.clone(), path.clone())?;
                     registered.insert(path.clone(), id.clone());
@@ -392,7 +393,7 @@ impl LocalDatabases {
             };
             let token = tako_db::generate_token();
             host_bindings.push(Binding {
-                tokens: tako_core::BindingTokenHashes::new(&token),
+                token_hash: tako_db::hash_token(&token),
                 database: id,
                 home: Home::Local,
             });
@@ -400,7 +401,6 @@ impl LocalDatabases {
                 binding.clone(),
                 DatabaseConnection {
                     url: url.clone(),
-                    replica_auth_token: Some(tako_core::replica_token(&token)),
                     auth_token: token,
                 },
             );
@@ -435,7 +435,7 @@ const LOCAL_KV_SCOPE: &str = "local/development";
 /// The host serving local KV stores, and the connections to them.
 type LocalKv = (Option<tako_kv::KvHost>, HashMap<String, KvConnection>);
 
-/// Opens local KV store files and binds them for the run's app.
+/// Opens local KV stores and binds them for the run's app.
 fn open_kv(
     project_dir: &Path,
     kv: &BTreeMap<String, String>,
@@ -464,7 +464,7 @@ fn open_kv(
         };
         let token = tako_kv::generate_token();
         bindings.push(tako_kv::Binding {
-            tokens: tako_core::BindingTokenHashes::new(&token),
+            token_hash: tako_kv::hash_token(&token),
             store: id,
             home: tako_kv::Home::Local,
         });
@@ -523,8 +523,8 @@ db = { main = "shop-staging", events = "events" }
         );
     }
 
-    #[tokio::test]
-    async fn custom_environment_migrates_isolated_files_without_fallback_bindings() {
+    #[test]
+    fn custom_environment_migrates_isolated_files_without_fallback_bindings() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().canonicalize().unwrap();
         let cfg = config(
@@ -546,33 +546,24 @@ route = "empty.test"
         )
         .unwrap();
         migrate_environment(&project, &cfg, "development").unwrap();
-        let dev_file = PathBuf::from(&dev_files(&project, &cfg, "development")["main"]);
-        let host = DatabaseHost::new(HostConfig::default());
-        let dev = local_id(&dev_file);
-        host.register(dev.clone(), dev_file.clone()).unwrap();
-        host.admin_query(&dev, "INSERT INTO items VALUES ('keep')".into(), 1)
-            .await
+        let dev_file = &dev_files(&project, &cfg, "development")["main"];
+        let dev = rusqlite::Connection::open(dev_file).unwrap();
+        dev.execute("INSERT INTO items VALUES ('keep')", [])
             .unwrap();
         migrate_environment(&project, &cfg, "test-e2e").unwrap();
         let test_files = dev_files(&project, &cfg, "test-e2e");
         assert_eq!(test_files.len(), 1);
-        let test_file = PathBuf::from(&test_files["main"]);
-        assert_ne!(test_file, dev_file);
-        let test = local_id(&test_file);
-        host.register(test.clone(), test_file).unwrap();
+        assert_ne!(&test_files["main"], dev_file);
+        let test = rusqlite::Connection::open(&test_files["main"]).unwrap();
         assert_eq!(
-            host.admin_query(&test, "SELECT count(*) FROM items".into(), 1)
-                .await
-                .unwrap()
-                .rows,
-            [[tako_db::Value::Integer(0)]]
+            test.query_row("SELECT count(*) FROM items", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
         );
         assert_eq!(
-            host.admin_query(&dev, "SELECT value FROM items".into(), 1)
-                .await
-                .unwrap()
-                .rows,
-            [[tako_db::Value::Text("keep".into())]]
+            dev.query_row("SELECT value FROM items", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "keep"
         );
         assert!(dev_files(&project, &cfg, "empty").is_empty());
     }
@@ -671,7 +662,7 @@ route = "empty.test"
         );
         let dir = tempfile::tempdir().unwrap();
         let files = dev_kv_files(dir.path(), &config, "development");
-        assert!(files["auth"].ends_with("/.tako/data/kv/sessions.redb"));
+        assert!(files["auth"].ends_with("/.tako/data/kv/sessions"));
         assert!(development_bindings(&config).is_empty());
     }
 }

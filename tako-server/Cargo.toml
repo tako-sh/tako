@@ -9,7 +9,6 @@ name = "tako-server"
 path = "src/main.rs"
 
 [dependencies]
-tako-raft = {path="../tako-raft"}
 tako-db = { path = "../tako-db" }
 tako-network = { path = "../tako-network" }
 zeroize = "1"
@@ -25,7 +24,7 @@ tako-spawn = { path = "../tako-spawn" }
 tako-workflows = { path = "../tako-workflows" }
 clap = { version = "4.6", features = ["derive", "env"] }
 # Pingora 0.9 creates zero-capacity buffers, which Tokio 1.54 rejects on every connection.
-tokio = { version = "=1.53.1", features = ["full", "signal"] }
+tokio = { version = "=1.53.3", features = ["full", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
@@ -38,9 +37,11 @@ pingora-http = "0.9"
 pingora-cache = "0.9"
 pingora-prometheus = "0.9"
 openssl.workspace = true
+openssl-sys = "0.9"
+foreign-types = "0.3"
 aes-gcm = { version = "0.11", features = ["zeroize"] }
 getrandom = "0.4"
-redb = "5"
+rusqlite.workspace = true
 tako-storage = { path = "../tako-storage" }
 object_store = { version = "=0.14.2", default-features = false, features = ["fs", "aws"] }
 futures-util = "0.3"
@@ -71,13 +72,14 @@ mimalloc = "0.1"
 percent-encoding = "2"
 prometheus = "0.14"
 hostname = "0.4"
-hmac = "0.13"
 sha2 = { version = "0.11", features = ["zeroize"] }
 hex = "0.4"
 time = "0.3"
 ssh-key = { version = "0.6", features = ["ed25519", "getrandom"] }
 ipnet = "2.12"
 socket2 = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 hickory-proto = "0.26.1"
 
 [dev-dependencies]
@@ -87,3 +89,6 @@ toml.workspace = true
 h2 = "0.4"
 filetime = "=0.2.30"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
+
+[target.'cfg(not(target_os = "linux"))'.dev-dependencies]
+hickory-proto = "0.26.1"

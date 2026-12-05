@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use tako_core::{ErrorCode, KvRequest, Response};
 
 use crate::peer::{PeerPool, PeerRequest};
-use crate::store::{Clock, Replaced, Stats, Store, StoreConfig, StoreError, system_clock};
+use crate::store::{Clock, Replaced, Stats, Store, StoreError, system_clock};
 
 /// A store's identifier: its name, unique within a network.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -68,12 +68,6 @@ pub fn generate_token() -> String {
 
 #[derive(Clone)]
 pub struct HostConfig {
-    /// redb page cache per store, while [`Self::total_cache_bytes`] has room.
-    pub cache_bytes: usize,
-    /// redb page cache shared by every store of the host, however many it
-    /// opens. A store opened once it is used up gets none of its own and
-    /// reads its pages through the operating system's file cache.
-    pub total_cache_bytes: usize,
     /// How long forwarding waits to reach another server.
     pub connect_timeout: Duration,
     /// How long a forwarded request waits for its reply.
@@ -84,20 +78,9 @@ pub struct HostConfig {
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
-            cache_bytes: 16 * 1024 * 1024,
-            total_cache_bytes: 256 * 1024 * 1024,
             connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(30),
             clock: system_clock(),
-        }
-    }
-}
-
-impl HostConfig {
-    fn store_config(&self, cache_bytes: usize) -> StoreConfig {
-        StoreConfig {
-            cache_bytes,
-            clock: self.clock.clone(),
         }
     }
 }
@@ -134,7 +117,7 @@ impl std::fmt::Debug for Home {
 /// A binding of one app environment on this server.
 #[derive(Clone, Debug)]
 pub struct Binding {
-    pub tokens: tako_core::BindingTokenHashes,
+    pub token_hash: TokenHash,
     pub store: StoreId,
     pub home: Home,
 }
@@ -205,8 +188,7 @@ impl From<StoreError> for KvError {
 struct Inner {
     config: HostConfig,
     stores: RwLock<HashMap<StoreId, Arc<Store>>>,
-    /// Page cache held by each open store, from the shared budget.
-    caches: Mutex<HashMap<StoreId, usize>>,
+    lifecycle: Mutex<()>,
     bindings: RwLock<HashMap<String, Vec<Binding>>>,
     by_token: RwLock<HashMap<TokenHash, (String, Binding)>>,
     remote_grants: RwLock<HashMap<String, Grant>>,
@@ -247,7 +229,7 @@ impl KvHost {
             inner: Arc::new(Inner {
                 config,
                 stores: RwLock::default(),
-                caches: Mutex::default(),
+                lifecycle: Mutex::default(),
                 bindings: RwLock::default(),
                 by_token: RwLock::default(),
                 remote_grants: RwLock::default(),
@@ -260,62 +242,15 @@ impl KvHost {
         &self.inner.config
     }
 
-    /// Opens a store file, creating it if needed, and serves it. Blocks.
+    /// Opens a store directory, creating it if needed, and serves it. Blocks.
     pub fn register(&self, id: StoreId, path: PathBuf) -> Result<(), HostError> {
-        self.register_inner(id, path, None)
-    }
-    pub fn register_replicated(
-        &self,
-        id: StoreId,
-        path: PathBuf,
-        resource: tako_raft::Resource,
-    ) -> Result<(), HostError> {
-        self.register_inner(id, path, Some(resource))
-    }
-    fn register_inner(
-        &self,
-        id: StoreId,
-        path: PathBuf,
-        resource: Option<tako_raft::Resource>,
-    ) -> Result<(), HostError> {
+        let _guard = self.inner.lifecycle.lock();
         if self.is_registered(&id) {
             return Err(HostError::AlreadyRegistered(id));
         }
-        let cache = {
-            let mut caches = self.inner.caches.lock();
-            if caches.contains_key(&id) {
-                return Err(HostError::AlreadyRegistered(id));
-            }
-            let used: usize = caches.values().sum();
-            let config = &self.inner.config;
-            let cache = config
-                .cache_bytes
-                .min(config.total_cache_bytes.saturating_sub(used));
-            caches.insert(id.clone(), cache);
-            cache
-        };
-        let config = self.inner.config.store_config(cache);
-        let opened = match resource {
-            Some(resource) => Store::open_replicated(&path, config, resource),
-            None => Store::open(&path, config),
-        };
-        let mut stores = self.inner.stores.write();
-        match opened {
-            Ok(store) if !stores.contains_key(&id) => {
-                stores.insert(id, Arc::new(store));
-                Ok(())
-            }
-            Ok(_) => Err(HostError::AlreadyRegistered(id)),
-            Err(error) => {
-                self.inner.caches.lock().remove(&id);
-                Err(error.into())
-            }
-        }
-    }
-
-    /// Page cache the host's open stores hold together.
-    pub fn cache_bytes(&self) -> usize {
-        self.inner.caches.lock().values().sum()
+        let store = Store::open(&path, self.inner.config.clock.clone())?;
+        self.inner.stores.write().insert(id, Arc::new(store));
+        Ok(())
     }
 
     pub fn is_registered(&self, id: &StoreId) -> bool {
@@ -339,6 +274,7 @@ impl KvHost {
     /// Stops serving a store and closes its file once queued writes finish.
     /// Calls to it get errors until it is registered again. Blocks.
     pub fn unregister(&self, id: &StoreId) -> Result<(), HostError> {
+        let _guard = self.inner.lifecycle.lock();
         let store = self
             .inner
             .stores
@@ -346,48 +282,31 @@ impl KvHost {
             .remove(id)
             .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
         store.close();
-        self.inner.caches.lock().remove(id);
         Ok(())
     }
 
     /// Stops serving every store, as when a reloaded process takes over.
     /// Blocks.
     pub fn close_all(&self) {
+        let _guard = self.inner.lifecycle.lock();
         let stores: Vec<Arc<Store>> = self.inner.stores.write().drain().map(|(_, s)| s).collect();
         for store in stores {
             store.close();
         }
-        self.inner.caches.lock().clear();
     }
 
     /// Replaces the bindings of one app environment on this server.
     pub fn set_bindings(&self, scope: &str, bindings: Vec<Binding>) {
-        self.set_bindings_with_replicas(scope, bindings, &BTreeSet::new());
-    }
-
-    pub fn set_bindings_with_replicas(
-        &self,
-        scope: &str,
-        bindings: Vec<Binding>,
-        replicas: &BTreeSet<TokenHash>,
-    ) {
         let mut all = self.inner.bindings.write();
         let mut by_token = self.inner.by_token.write();
         if let Some(previous) = all.remove(scope) {
             for binding in previous {
-                by_token.remove(&binding.tokens.primary);
-                by_token.remove(&binding.tokens.replica);
+                by_token.remove(&binding.token_hash);
             }
         }
         if !bindings.is_empty() {
             for binding in &bindings {
-                for hash in [binding.tokens.primary, binding.tokens.replica] {
-                    let mut route = binding.clone();
-                    if replicas.contains(&hash) {
-                        route.home = Home::Local;
-                    }
-                    by_token.insert(hash, (scope.to_owned(), route));
-                }
+                by_token.insert(binding.token_hash, (scope.to_owned(), binding.clone()));
             }
             all.insert(scope.to_owned(), bindings);
         }
@@ -416,12 +335,6 @@ impl KvHost {
     /// address, but only that server knows the key.
     pub(crate) fn granted(&self, scope: &str, store: &StoreId, key: &str) -> bool {
         let presented = hash_token(key);
-        if let Some(allowed) = self
-            .store(store)
-            .and_then(|s| s.replica_grant(scope, &presented))
-        {
-            return allowed;
-        }
         self.inner
             .remote_grants
             .read()
@@ -441,34 +354,18 @@ impl KvHost {
         request: KvRequest,
     ) -> Result<serde_json::Value, KvError> {
         request.validate().map_err(KvError::invalid)?;
-        let hash = hash_token(token);
         let (scope, binding) = self
             .inner
             .by_token
             .read()
-            .get(&hash)
+            .get(&hash_token(token))
             .cloned()
             .ok_or_else(|| KvError::unavailable(REBOUND))?;
         // A token is only good for the app environment it was issued to.
         if environment_scope(&scope) != app {
             return Err(KvError::unavailable(REBOUND));
         }
-        let replica = hash == binding.tokens.replica;
-        if replica && request.writes() {
-            return Err(KvError::invalid("the local replica is read-only"));
-        }
-        if replica
-            && binding.home == Home::Local
-            && let KvRequest::Get { key } = &request
-            && let Some(store) = self.store(&binding.store)
-            && store.is_replicated()
-        {
-            return Ok(reply(store.get_local(key)?));
-        }
         match binding.home {
-            Home::Remote { .. } if replica => {
-                Err(KvError::unavailable("this server has no ready KV replica"))
-            }
             Home::Local => self.serve(&binding.store, request),
             Home::Remote { upstream, key } => self.inner.peers.request(
                 upstream,
@@ -517,10 +414,20 @@ impl KvHost {
         }
     }
 
-    /// The size of a store's file.
+    /// Bytes occupied by the engine files, including the native log.
     pub fn size_bytes(&self, id: &StoreId) -> Option<u64> {
         let path = self.path(id)?;
-        std::fs::metadata(path).ok().map(|meta| meta.len())
+        std::fs::read_dir(path.join("data"))
+            .ok()?
+            .try_fold(0u64, |total, entry| {
+                let entry = entry.ok()?;
+                match entry.metadata() {
+                    Ok(meta) if meta.is_file() => Some(total.saturating_add(meta.len())),
+                    Ok(_) => Some(total),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(total),
+                    Err(_) => None,
+                }
+            })
     }
 
     /// Key counts and charged size of a store.
@@ -583,7 +490,7 @@ impl KvHost {
         Ok(store.replace_from(path, previous)?)
     }
 
-    /// Creates an empty store file at `path`, closed again before this
+    /// Creates an empty Limebase store at `path`, closed again before this
     /// returns.
     pub fn create_file(path: &Path) -> Result<(), HostError> {
         Ok(crate::store::create_file(path)?)

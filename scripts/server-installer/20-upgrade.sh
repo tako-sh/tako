@@ -67,7 +67,6 @@ if [ -r /usr/local/libexec/tako/vpn-provider ]; then
 fi
 export TAKO_USER TAKO_HOME TAKO_SOCKET TAKO_VPN
 
-installer_url="https://tako.sh/install-server.sh"
 temporary_dir="$(mktemp -d)"
 installer="$temporary_dir/install-server.sh"
 archive="$temporary_dir/$archive_name"
@@ -83,7 +82,6 @@ download() {
     exit 1
   fi
 }
-download "$installer_url" "$installer"
 download "https://github.com/tako-sh/tako/releases/download/latest/$archive_name" "$archive"
 if command -v sha256sum >/dev/null 2>&1; then
   actual_sha="$(sha256sum "$archive" | awk '{print $1}')"
@@ -93,6 +91,8 @@ fi
 expected_sha="$(printf '%s' "$expected_sha" | tr 'A-F' 'a-f')"
 [ "$actual_sha" = "$expected_sha" ] || { echo "error: release SHA-256 mismatch" >&2; exit 1; }
 printf '%s\n' "$expected_sha" > "$archive.sha256"
+zstd -d "$archive" --stdout | tar -xOf - scripts/install-tako-server.sh > "$installer"
+
 
 install -m 0755 /usr/local/bin/tako-server /usr/local/bin/tako-server.prev
 if ! TAKO_SERVER_URL="file://$archive" TAKO_ALLOW_INSECURE_DOWNLOAD_BASE=1 TAKO_RESTART_SERVICE=0 sh "$installer" </dev/null; then

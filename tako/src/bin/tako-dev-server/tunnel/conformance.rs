@@ -223,7 +223,7 @@ async fn wait_connected(client: &reqwest::Client, base: &str, host: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let info: serde_json::Value = client
-                .get(format!("{base}/v1/tunnels/{host}"))
+                .get(format!("{base}/v0/tunnels/{host}"))
                 .send()
                 .await
                 .unwrap()
@@ -280,7 +280,7 @@ async fn http_fixture() -> (
         x509::X509,
     };
     use std::io::{Read, Write};
-    let ca = tako::dev::LocalCA::generate().unwrap();
+    let ca = tako_cli::dev::LocalCA::generate().unwrap();
     let cert = ca.generate_leaf_cert("app.test").unwrap();
     let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     acceptor

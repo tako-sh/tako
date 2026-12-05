@@ -15,50 +15,36 @@ fn drain_survives_reopen_and_upgrade_mode_changes() {
     store.set_server_mode(UpgradeMode::Upgrading).unwrap();
     store.set_server_mode(UpgradeMode::Normal).unwrap();
     drop(store);
-    let store = StateStore::new(temp.path().join("state.redb"), TEST_KEY);
+    let store = SqliteStateStore::new(temp.path().join("state.sqlite"), TEST_KEY);
     store.init().unwrap();
     assert!(store.drain_requested().unwrap());
     store.set_drain_requested(false).unwrap();
     drop(store);
-    let store = StateStore::new(temp.path().join("state.redb"), TEST_KEY);
+    let store = SqliteStateStore::new(temp.path().join("state.sqlite"), TEST_KEY);
     store.init().unwrap();
     assert!(!store.drain_requested().unwrap());
 }
 
 #[test]
-fn overlapping_server_processes_share_upgrade_state() {
-    const PATH_VAR: &str = "TAKO_TEST_UPGRADE_STATE_PATH";
-    if let Some(path) = std::env::var_os(PATH_VAR) {
-        let store = StateStore::new(path.into(), TEST_KEY);
-        store.init().unwrap();
-        assert_eq!(store.upgrade_lock_owner().unwrap().as_deref(), Some("old"));
-        assert!(!store.try_acquire_upgrade_lock("new").unwrap());
-        assert_eq!(store.load_apps().unwrap()[0].config.version, "v1");
-        store.set_drain_requested(true).unwrap();
-        return;
-    }
-    let (_dir, store) = temp_store();
+fn repeated_initialization_preserves_existing_apps_and_upgrade_mode() {
+    let (_temp, store) = temp_store();
     store.init().unwrap();
-    store.upsert_app(&sample_config(), &[]).unwrap();
-    assert!(store.try_acquire_upgrade_lock("old").unwrap());
-    assert!(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "state_store::tests::overlapping_server_processes_share_upgrade_state"
-            ])
-            .env(PATH_VAR, store.path())
-            .status()
-            .unwrap()
-            .success()
-    );
+    store
+        .upsert_app(&sample_config(), &["demo.test".into()])
+        .unwrap();
+    store.set_server_mode(UpgradeMode::Upgrading).unwrap();
+    store.init().unwrap();
+    assert!(!store.drain_requested().unwrap());
+    assert_eq!(store.load_apps().unwrap().len(), 1);
+    assert_eq!(store.server_mode().unwrap(), UpgradeMode::Upgrading);
+    store.set_drain_requested(true).unwrap();
+    store.init().unwrap();
     assert!(store.drain_requested().unwrap());
-    assert!(store.release_upgrade_lock("old").unwrap());
 }
 
-fn temp_store() -> (TempDir, StateStore) {
+fn temp_store() -> (TempDir, SqliteStateStore) {
     let temp = TempDir::new().unwrap();
-    let store = StateStore::new(temp.path().join("state.redb"), TEST_KEY);
+    let store = SqliteStateStore::new(temp.path().join("state.sqlite"), TEST_KEY);
     (temp, store)
 }
 
@@ -93,16 +79,27 @@ fn init_creates_schema() {
     let (_temp, store) = temp_store();
     store.init().unwrap();
 
+    let user_version = store.raw_query_i64("PRAGMA user_version;", ());
+    assert_eq!(user_version as i32, STATE_SCHEMA_VERSION);
+
+    let columns = store.raw_query_strings("PRAGMA table_info(apps);", 1);
     assert_eq!(
-        store.read(|r| get::<i32>(r, ("format", "", ""))).unwrap(),
-        Some(STATE_FORMAT)
+        columns,
+        vec![
+            "name".to_string(),
+            "environment".to_string(),
+            "version".to_string(),
+            "min_instances".to_string(),
+            "max_instances".to_string(),
+            "source_ip".to_string(),
+        ]
     );
 }
 
 #[test]
-fn init_rejects_newer_unknown_schema() {
+fn init_rejects_unknown_schema() {
     let (_temp, store) = temp_store();
-    store.write(|r| put(r, ("format", "", ""), &999)).unwrap();
+    store.raw_execute_batch("PRAGMA user_version = 999;");
 
     let err = store.init().unwrap_err();
     match err {
@@ -177,7 +174,7 @@ fn server_mode_round_trip_persists() {
     assert_eq!(store.server_mode().unwrap(), UpgradeMode::Upgrading);
 
     // Verify persistence across new connection/process.
-    let reopened = StateStore::new(store.path().to_path_buf(), TEST_KEY);
+    let reopened = SqliteStateStore::new(store.path().to_path_buf(), TEST_KEY);
     reopened.init().unwrap();
     assert_eq!(reopened.server_mode().unwrap(), UpgradeMode::Upgrading);
 
@@ -217,11 +214,12 @@ fn upgrade_lock_force_acquires_stale_lock() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64
-        - StateStore::UPGRADE_LOCK_STALE_SECS
+        - SqliteStateStore::UPGRADE_LOCK_STALE_SECS
         - 1;
-    store
-        .write(|r| put(r, ("upgrade_lock", "", ""), &("controller-a", stale_time)))
-        .unwrap();
+    store.raw_execute(
+        "UPDATE upgrade_lock SET acquired_at_unix_secs = ?1 WHERE id = 1;",
+        (stale_time,),
+    );
 
     // A different owner can now force-acquire the stale lock.
     assert!(store.try_acquire_upgrade_lock("controller-b").unwrap());
@@ -273,6 +271,15 @@ fn set_and_get_secrets_round_trip() {
 }
 
 #[test]
+fn initial_schema_has_no_retired_tables() {
+    let (_temp, store) = temp_store();
+    store.init().unwrap();
+    assert_eq!(store.raw_query_i64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('app_backups', 'app_runtime_credentials', 'database_replicas');", ()), 0);
+    assert_eq!(store.raw_query_i64("PRAGMA user_version;", ()), 0);
+}
+
+#[test]
 fn get_secrets_returns_empty_when_not_set() {
     let (_temp, store) = temp_store();
     store.init().unwrap();
@@ -318,10 +325,11 @@ fn secrets_are_encrypted_at_rest() {
     let secrets = HashMap::from([("API_KEY".to_string(), "supersecret".to_string())]);
     store.set_secrets("my-app", &secrets).unwrap();
 
-    let raw = store
-        .read(|r| bytes(r, ("app_secrets", "my-app", "")))
-        .unwrap()
-        .unwrap();
+    // Read raw blob from SQLite — should not contain plaintext
+    let raw = store.raw_query_blob(
+        "SELECT encrypted_data FROM app_secrets WHERE app = ?1;",
+        ("my-app",),
+    );
     let raw_str = String::from_utf8_lossy(&raw);
     assert!(!raw_str.contains("supersecret"));
     assert!(!raw_str.contains("API_KEY"));
@@ -330,16 +338,42 @@ fn secrets_are_encrypted_at_rest() {
 #[test]
 fn secrets_encrypted_with_wrong_key_cannot_be_read() {
     let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("state.redb");
+    let db_path = temp.path().join("state.sqlite");
 
-    let store1 = StateStore::new(db_path.clone(), [0x11; 32]);
+    let store1 = SqliteStateStore::new(db_path.clone(), [0x11; 32]);
     store1.init().unwrap();
     let secrets = HashMap::from([("KEY".to_string(), "value".to_string())]);
     store1.set_secrets("my-app", &secrets).unwrap();
 
-    let store2 = StateStore::new(db_path, [0x22; 32]);
+    let store2 = SqliteStateStore::new(db_path, [0x22; 32]);
     store2.init().unwrap();
     assert!(store2.get_secrets("my-app").is_err());
+}
+
+#[test]
+fn incompatible_schema_is_rejected_without_modifying_its_data() {
+    for version in [-1, 1, i32::MAX] {
+        let (_temp, store) = temp_store();
+        store.raw_execute_batch(&format!("CREATE TABLE sentinel (value TEXT); INSERT INTO sentinel VALUES ('keep'); PRAGMA user_version = {version};"));
+        assert!(
+            matches!(store.init(), Err(StateStoreError::UnsupportedSchemaVersion { found }) if found == version)
+        );
+        assert_eq!(
+            store.raw_query_i64("PRAGMA user_version;", ()),
+            i64::from(version)
+        );
+        assert_eq!(
+            store.raw_query_strings("SELECT value FROM sentinel;", 0),
+            ["keep"]
+        );
+        assert_eq!(
+            store.raw_query_i64(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table';",
+                ()
+            ),
+            1
+        );
+    }
 }
 
 #[test]
@@ -373,11 +407,10 @@ fn drain_deadline_is_shared_by_reopened_store() {
     let (dir, store) = temp_store();
     store.init().unwrap();
     store.set_drain_requested(true).unwrap();
-    store.init().unwrap();
     assert!(store.drain_requested().unwrap());
     assert_eq!(store.drain_deadline_unix_ms().unwrap(), 0);
     store.request_drain_until(1_800_000_123_456).unwrap();
-    let other = StateStore::new(dir.path().join("state.redb"), TEST_KEY);
+    let other = SqliteStateStore::new(dir.path().join("state.sqlite"), TEST_KEY);
     other.init().unwrap();
     assert!(other.drain_requested().unwrap());
     assert_eq!(other.drain_deadline_unix_ms().unwrap(), 1_800_000_123_456);
@@ -391,9 +424,9 @@ fn drain_activity_requires_every_independent_holder_to_release() {
     let (dir, store) = temp_store();
     store.init().unwrap();
     let first = store.try_drain_activity(false).unwrap().unwrap();
-    let path = dir.path().join("state.redb");
+    let path = dir.path().join("state.sqlite");
     let second = std::thread::spawn(move || {
-        let store = StateStore::new(path, TEST_KEY);
+        let store = SqliteStateStore::new(path, TEST_KEY);
         store.try_drain_activity(false).unwrap().unwrap()
     })
     .join()

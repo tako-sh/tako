@@ -352,6 +352,7 @@ impl crate::ServerState {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn rollback_app(&self, app_name: &str, version: &str) -> Response {
         self.rollback_app_as(app_name, version, super::Caller::Full)
             .await
@@ -458,19 +459,6 @@ impl crate::ServerState {
                     .unwrap_or_default()
             });
 
-        let databases = match self.state_store.release_databases(app_name, version) {
-            Ok(bindings) => bindings.map(|bindings| {
-                bindings
-                    .into_iter()
-                    .map(|(alias, binding)| (alias, binding.binding))
-                    .collect()
-            }),
-            Err(error) => {
-                return Response::error(format!(
-                    "Failed to read release database bindings: {error}"
-                ));
-            }
-        };
         let target_path = target_path.to_string_lossy();
         if needs_preparation {
             let secrets = match self.state_store.get_secrets(app_name) {
@@ -493,7 +481,7 @@ impl crate::ServerState {
                 source_ip,
                 secrets: None,
                 storages: None,
-                databases,
+                databases: None,
                 ssl,
                 force: false,
             })

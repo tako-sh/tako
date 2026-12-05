@@ -23,6 +23,7 @@ pub(crate) mod server_access;
 pub(crate) mod ssh_session;
 pub(crate) mod ssh_tunnel;
 pub(crate) mod state;
+pub(crate) mod transport;
 pub(crate) mod wireguard;
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -79,6 +80,7 @@ impl Profile {
             .device_id_for(&profile.snapshot.network.id)?;
         if profile.request.wg_public_key != keys.wg_public_key()?
             || profile.request.ssh_public_key != keys.ssh_public_key()?
+            || profile.request.signing_public_key != keys.signing_public_key()?
             || profile.request.encryption_public_key != keys.encryption_public_key()?
             || !profile
                 .snapshot
@@ -116,6 +118,7 @@ impl Profile {
                 if request.kind != DeviceKind::Laptop
                     || request.wg_public_key != keys.wg_public_key()?
                     || request.ssh_public_key != keys.ssh_public_key()?
+                    || request.signing_public_key != keys.signing_public_key()?
                     || request.encryption_public_key != keys.encryption_public_key()?
                     || request.device_id_for(&snapshot.network.id)?
                         != snapshot.network.initial_admin

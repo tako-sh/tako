@@ -612,6 +612,8 @@ pub fn ssh(server: &str, value: Option<&str>, remote_command: &[String]) -> Resu
             "-o",
             "StrictHostKeyChecking=yes",
             "-o",
+            "KexAlgorithms=mlkem768x25519-sha256",
+            "-o",
             "GlobalKnownHostsFile=/dev/null",
             "-o",
             "UpdateHostKeys=no",

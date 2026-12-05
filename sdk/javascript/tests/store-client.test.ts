@@ -262,11 +262,11 @@ describe("Store quiet recovery", () => {
       onRecovery: (reason) => recoveries.push(reason),
     });
     watch(store);
-    backend.reads[0]!.resolve("initial", { maxAgeMs: 10_000, version: "1" });
+    backend.reads[0]!.resolve("initial", { maxAgeMs: 10_000, version: "0" });
     await until(() => store.getSnapshot().data === "initial");
     backend.streams[0]!.send("tako.store.ready", "expired");
     await until(() => backend.reads.length === 2);
-    backend.reads[1]!.resolve("cached", { maxAgeMs: 10_000, version: "1" });
+    backend.reads[1]!.resolve("cached", { maxAgeMs: 10_000, version: "0" });
     await until(() => !store.getSnapshot().isStale);
     backend.streamStatus = 410;
     backend.streams[0]!.close();
@@ -284,7 +284,7 @@ describe("Store quiet recovery", () => {
     backend.streams[1]!.send("tako.store.ready");
     await until(() => backend.reads.length === 3);
     expect(store.getSnapshot().isStale).toBe(true);
-    backend.reads[2]!.resolve("canonical", { maxAgeMs: 10_000, version: "1" });
+    backend.reads[2]!.resolve("canonical", { maxAgeMs: 10_000, version: "0" });
     await until(() => !store.getSnapshot().isStale);
     expect(store.getSnapshot()).toEqual({
       data: "canonical",
@@ -298,7 +298,7 @@ describe("Store quiet recovery", () => {
     const backend = new Backend();
     const store = new Store("messages", { baseUrl: "https://app.test", fetch: backend.fetch });
     watch(store);
-    backend.reads[0]!.resolve("cached", { maxAgeMs: 10_000, version: "1" });
+    backend.reads[0]!.resolve("cached", { maxAgeMs: 10_000, version: "0" });
     await until(() => store.getSnapshot().data === "cached");
     const pending = store.refresh();
     backend.reads[1]!.response(503);
@@ -315,7 +315,7 @@ describe("Store quiet recovery", () => {
     const backend = new Backend();
     const store = new Store("messages", { baseUrl: "https://app.test", fetch: backend.fetch });
     watch(store);
-    backend.reads[0]!.resolve("cached", { maxAgeMs: 10_000, version: "1" });
+    backend.reads[0]!.resolve("cached", { maxAgeMs: 10_000, version: "0" });
     await until(() => store.getSnapshot().data === "cached");
     const pending = store.refresh();
     backend.reads[1]!.response(200, { unexpected: true });
@@ -331,7 +331,7 @@ describe("Store quiet recovery", () => {
     const backend = new Backend();
     const store = new Store("messages", { baseUrl: "https://app.test", fetch: backend.fetch });
     watch(store);
-    backend.reads[0]!.resolve("cached", { maxAgeMs: 100, version: "1" });
+    backend.reads[0]!.resolve("cached", { maxAgeMs: 100, version: "0" });
     await until(() => store.getSnapshot().data === "cached");
     backend.streams[0]!.close();
     await until(() => store.getSnapshot().status === "offline");
@@ -347,7 +347,7 @@ describe("Store quiet recovery", () => {
     watch(store);
     backend.streams[0]!.close();
     await until(() => store.getSnapshot().error !== null);
-    backend.reads[0]!.resolve("last read", { maxAgeMs: 30, version: "1" });
+    backend.reads[0]!.resolve("last read", { maxAgeMs: 30, version: "0" });
     await until(() => store.getSnapshot().data === "last read");
     expect(store.getSnapshot().error).toBeNull();
     await new Promise((resolve) => setTimeout(resolve, 40));
@@ -391,7 +391,7 @@ describe("Store quiet recovery", () => {
     resolveCache({
       key: JSON.stringify(["https://app.test", "messages", {}, "alice", "1"]),
       scope: "alice",
-      version: "1",
+      version: "0",
       savedAt: Date.now(),
       expiresAt: Date.now() + 10_000,
       data: "old offline data",
@@ -419,7 +419,7 @@ describe("Store quiet recovery", () => {
       watch(store);
       await until(() => store.getSnapshot().status === "error");
       expect(backend.reads[0]!.init?.signal?.aborted).toBe(true);
-      backend.reads[0]!.resolve("late authorized response", { maxAgeMs: 10_000, version: "1" });
+      backend.reads[0]!.resolve("late authorized response", { maxAgeMs: 10_000, version: "0" });
       await new Promise((resolve) => setTimeout(resolve, 5));
       expect(store.getSnapshot().data).toBeUndefined();
       expect(store.getSnapshot().error?.message).toContain(String(status));
@@ -439,7 +439,7 @@ describe("Store offline reads", () => {
       cache,
     });
     watch(noScope);
-    backend.reads[0]!.resolve("value", { maxAgeMs: 10_000, version: "1" });
+    backend.reads[0]!.resolve("value", { maxAgeMs: 10_000, version: "0" });
     await until(() => noScope.getSnapshot().data === "value");
     expect(cache.entries.size).toBe(0);
     const noPolicy = new Store("private", {
@@ -513,7 +513,7 @@ describe("Store offline reads", () => {
     };
     const first = new Store("messages", options);
     watch(first);
-    backend.reads[0]!.resolve("short lived", { maxAgeMs: 100, version: "1" });
+    backend.reads[0]!.resolve("short lived", { maxAgeMs: 100, version: "0" });
     await until(() => cache.entries.size === 1);
     first.close();
     const offline = new Store("messages", options);
@@ -536,7 +536,7 @@ describe("Store offline reads", () => {
       fetch: backend.fetch,
     });
     watch(store);
-    backend.reads[0]!.resolve("private", { maxAgeMs: 10_000, version: "1" });
+    backend.reads[0]!.resolve("private", { maxAgeMs: 10_000, version: "0" });
     await until(() => cache.entries.size === 1);
     const refreshing = store.refresh();
     await until(() => backend.reads.length === 2);
@@ -581,7 +581,7 @@ describe("Store offline reads", () => {
       fetch: backend.fetch,
     });
     watch(store);
-    backend.reads[0]!.resolve("private", { maxAgeMs: 10_000, version: "1" });
+    backend.reads[0]!.resolve("private", { maxAgeMs: 10_000, version: "0" });
     await until(() => writing);
     const clearing = clearStoreCache("alice");
     expect(store.getSnapshot().data).toBeUndefined();
@@ -603,7 +603,7 @@ describe("Store offline reads", () => {
     const reading = store.refresh();
     await clearStoreCache("standalone");
     expect(backend.reads[0]!.init?.signal?.aborted).toBe(true);
-    backend.reads[0]!.resolve("too late", { maxAgeMs: 10_000, version: "1" });
+    backend.reads[0]!.resolve("too late", { maxAgeMs: 10_000, version: "0" });
     await reading;
     expect(cache.entries.size).toBe(0);
     expect(store.getSnapshot().data).toBeUndefined();
@@ -619,7 +619,7 @@ describe("Store offline reads", () => {
       fetch: backend.fetch,
     });
     const reading = store.refresh();
-    backend.reads[0]!.resolve("private", { maxAgeMs: 10_000, version: "1" });
+    backend.reads[0]!.resolve("private", { maxAgeMs: 10_000, version: "0" });
     await reading;
     expect(cache.entries.size).toBe(1);
     await clearStoreCache("completed");
@@ -634,7 +634,7 @@ describe("Store offline reads", () => {
       const backend = new Backend();
       const store = new Store("messages", { baseUrl: "https://app.test", fetch: backend.fetch });
       const unsubscribe = store.subscribe(() => {});
-      backend.reads[0]!.resolve("temporary", { maxAgeMs: 20, version: "1" });
+      backend.reads[0]!.resolve("temporary", { maxAgeMs: 20, version: "0" });
       await until(() => store.getSnapshot().data === "temporary");
       unsubscribe();
       expect(store.getSnapshot().isStale).toBe(true);
@@ -650,11 +650,11 @@ describe("Store offline reads", () => {
     const backend = new Backend();
     const store = new Store("messages", { baseUrl: "https://app.test", fetch: backend.fetch });
     watch(store);
-    backend.reads[0]!.resolve("private", { maxAgeMs: 10, version: "1" });
+    backend.reads[0]!.resolve("private", { maxAgeMs: 10, version: "0" });
     await until(() => store.getSnapshot().data === "private");
     backend.streams[0]!.send("tako.store.ready");
     await until(() => backend.reads.length === 2);
-    backend.reads[1]!.resolve("private", { maxAgeMs: 10, version: "1" });
+    backend.reads[1]!.resolve("private", { maxAgeMs: 10, version: "0" });
     await until(() => store.getSnapshot().isStale === false);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(store.getSnapshot().data).toBe("private");
@@ -683,7 +683,7 @@ describe("Store offline reads", () => {
         fetch: backend.fetch,
       });
       const reading = store.refresh();
-      backend.reads[0]!.resolve("private", { maxAgeMs: 10_000, version: "1" });
+      backend.reads[0]!.resolve("private", { maxAgeMs: 10_000, version: "0" });
       await reading;
       expect(store.getSnapshot().data).toBe("private");
       // No active subscribers/requests remain in this tab when another tab logs out.
@@ -710,7 +710,7 @@ describe("Store offline reads", () => {
       };
       const seed = new Store("messages", options);
       const reading = seed.refresh();
-      backend.reads[0]!.resolve("seed", { maxAgeMs: 10_000, version: "1" });
+      backend.reads[0]!.resolve("seed", { maxAgeMs: 10_000, version: "0" });
       await reading;
       const [key, entry] = [...cache.entries][0]!;
       if (kind === "expired") entry.expiresAt = Date.now() - 1;
@@ -772,7 +772,7 @@ describe("Store offline reads", () => {
       fetch: backend.fetch,
     });
     watch(store);
-    backend.reads[0]!.resolve("online", { maxAgeMs: 10_000, version: "1" });
+    backend.reads[0]!.resolve("online", { maxAgeMs: 10_000, version: "0" });
     await until(() => store.getSnapshot().data === "online");
     expect(store.getSnapshot().status).toBe("ready");
     expect(store.getSnapshot().error).toBeNull();
@@ -830,9 +830,9 @@ describe("default IndexedDB Store cache", () => {
       const options = { baseUrl: "https://idb.test", cacheScope: "idb-user", fetch: backend.fetch };
       const store = new Store("messages", options);
       const reading = store.refresh();
-      backend.reads[0]!.resolve({ text: "persisted" }, { maxAgeMs: 10_000, version: "1" });
+      backend.reads[0]!.resolve({ text: "persisted" }, { maxAgeMs: 10_000, version: "0" });
       await reading;
-      const key = JSON.stringify(["https://idb.test", "messages", {}, "idb-user", "1"]);
+      const key = JSON.stringify(["https://idb.test", "messages", {}, "idb-user", "0"]);
       expect((await defaultStoreCache.read(key))?.data).toEqual({ text: "persisted" });
       const offline = new Store("messages", options);
       const offlineRead = offline.refresh();
@@ -852,7 +852,7 @@ describe("default IndexedDB Store cache", () => {
       const entry = (key: string, i: number, data: unknown = "small"): StoreCacheEntry => ({
         key,
         scope: "bounded",
-        version: "1",
+        version: "0",
         savedAt: now - 100 + i,
         expiresAt: now + 60_000,
         data,
@@ -876,7 +876,7 @@ describe("default IndexedDB Store cache", () => {
   test("a scoped clear preserves another user's records", async () => {
     await withIndexedDB(async () => {
       const entry = {
-        version: "1",
+        version: "0",
         savedAt: Date.now(),
         expiresAt: Date.now() + 10_000,
         data: "private",
@@ -900,7 +900,7 @@ describe("Store independent recovery failures", () => {
       const backend = new Backend();
       const store = new Store("messages", { baseUrl: "https://app.test", fetch: backend.fetch });
       watch(store);
-      backend.reads[0]!.resolve("initial", { maxAgeMs: 10000, version: "1" });
+      backend.reads[0]!.resolve("initial", { maxAgeMs: 10000, version: "0" });
       await until(() => store.getSnapshot().data === "initial");
       backend.streams[0]!.close();
       await until(() => store.getSnapshot().status === "offline");
@@ -908,7 +908,7 @@ describe("Store independent recovery failures", () => {
       backend.reads[1]!.response(status, { invalid: true });
       await failed;
       const successful = store.refresh();
-      backend.reads[2]!.resolve("renewed", { maxAgeMs: 10000, version: "1" });
+      backend.reads[2]!.resolve("renewed", { maxAgeMs: 10000, version: "0" });
       await successful;
       expect(store.getSnapshot()).toMatchObject({ data: "renewed", error: null, isStale: true });
       now += 10001;
@@ -921,7 +921,7 @@ describe("Store independent recovery failures", () => {
     const backend = new Backend();
     const store = new Store("messages", { baseUrl: "https://app.test", fetch: backend.fetch });
     watch(store);
-    backend.reads[0]!.resolve("initial", { maxAgeMs: 10000, version: "1" });
+    backend.reads[0]!.resolve("initial", { maxAgeMs: 10000, version: "0" });
     await until(() => store.getSnapshot().data === "initial");
     backend.streams[0]!.raw("invalid JSON");
     await until(() => store.getSnapshot().error !== null);
@@ -932,7 +932,7 @@ describe("Store independent recovery failures", () => {
     await failed;
     expect(store.getSnapshot().error).toBe(malformed);
     const successful = store.refresh();
-    backend.reads[2]!.resolve("renewed", { maxAgeMs: 10000, version: "1" });
+    backend.reads[2]!.resolve("renewed", { maxAgeMs: 10000, version: "0" });
     await successful;
     expect(store.getSnapshot()).toMatchObject({ data: "renewed", error: malformed, isStale: true });
     backend.streams[0]!.close();
@@ -947,7 +947,7 @@ describe("Store independent recovery failures", () => {
     expect(store.getSnapshot().error).toBe(malformed);
     const restored = store.refresh();
     await until(() => backend.reads.length === 5);
-    backend.reads[4]!.resolve("canonical", { maxAgeMs: 10000, version: "1" });
+    backend.reads[4]!.resolve("canonical", { maxAgeMs: 10000, version: "0" });
     await restored;
     expect(store.getSnapshot()).toEqual({
       data: "canonical",
@@ -966,7 +966,7 @@ describe("Store independent recovery failures", () => {
       const backend = new Backend();
       const store = new Store("messages", { baseUrl: "https://app.test", fetch: backend.fetch });
       watch(store);
-      backend.reads[0]!.resolve("cached", { maxAgeMs: 10000, version: "1" });
+      backend.reads[0]!.resolve("cached", { maxAgeMs: 10000, version: "0" });
       await until(() => store.getSnapshot().data === "cached");
       const pending = store.refresh();
       const transportError = new TypeError("connection terminated");
@@ -1022,7 +1022,7 @@ test("ready during an in-flight read keeps malformed update errors until the que
   const backend = new Backend();
   const store = new Store("messages", { baseUrl: "https://app.test", fetch: backend.fetch });
   watch(store);
-  backend.reads[0]!.resolve("initial", { maxAgeMs: 10000, version: "1" });
+  backend.reads[0]!.resolve("initial", { maxAgeMs: 10000, version: "0" });
   await until(() => store.getSnapshot().data === "initial");
   backend.streams[0]!.raw("invalid JSON");
   await until(() => store.getSnapshot().error !== null);
@@ -1030,14 +1030,14 @@ test("ready during an in-flight read keeps malformed update errors until the que
   const pending = store.refresh();
   backend.streams[0]!.send("tako.store.ready");
   await new Promise((resolve) => setTimeout(resolve, 5));
-  backend.reads[1]!.resolve("before ready", { maxAgeMs: 10000, version: "1" });
+  backend.reads[1]!.resolve("before ready", { maxAgeMs: 10000, version: "0" });
   await until(() => backend.reads.length === 3);
   expect(store.getSnapshot()).toMatchObject({
     data: "before ready",
     error: malformed,
     isStale: true,
   });
-  backend.reads[2]!.resolve("canonical", { maxAgeMs: 10000, version: "1" });
+  backend.reads[2]!.resolve("canonical", { maxAgeMs: 10000, version: "0" });
   await pending;
   expect(store.getSnapshot()).toEqual({
     data: "canonical",
@@ -1061,7 +1061,7 @@ test("a Store recovery observer's late rejection is diagnosed after reconnect wi
       }),
   });
   watch(store);
-  backend.reads[0]!.resolve("cached", { maxAgeMs: 10000, version: "1" });
+  backend.reads[0]!.resolve("cached", { maxAgeMs: 10000, version: "0" });
   await until(() => store.getSnapshot().data === "cached");
   backend.streams[0]!.close();
   await new Promise((resolve) => setTimeout(resolve, 1400));
@@ -1073,7 +1073,7 @@ test("a Store recovery observer's late rejection is diagnosed after reconnect wi
   expect(store.getSnapshot()).toMatchObject({ data: "cached", error: null, isStale: true });
   backend.streams[1]!.send("tako.store.ready");
   await until(() => backend.reads.length === 2);
-  backend.reads[1]!.resolve("canonical", { maxAgeMs: 10000, version: "1" });
+  backend.reads[1]!.resolve("canonical", { maxAgeMs: 10000, version: "0" });
   await until(() => !store.getSnapshot().isStale);
   expect(store.getSnapshot().error).toBeNull();
 });

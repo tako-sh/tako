@@ -5,10 +5,6 @@ edition.workspace = true
 publish = false
 repository = "https://github.com/tako-sh/tako"
 
-[lib]
-name = "tako"
-path = "src/lib.rs"
-
 [[bin]]
 name = "tako"
 path = "src/main.rs"
@@ -31,7 +27,6 @@ tako-images = { path = "../tako-images" }
 tako-runtime = { path = "../tako-runtime" }
 tako-socket = { path = "../tako-socket" }
 tako-storage = { path = "../tako-storage" }
-tako-backup = { path = "../tako-backup" }
 tako-spawn = { path = "../tako-spawn" }
 tako-workflows = { path = "../tako-workflows" }
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -40,7 +35,7 @@ rmcp = { version = "3.7", default-features = false, features = ["server", "trans
 toml_edit = "0.25"
 jsonc-parser = { version = "0.34", features = ["serde", "cst"] }
 # Pingora 0.9 creates zero-capacity buffers, which Tokio 1.54 rejects on every connection.
-tokio = { version = "=1.53.1", features = ["full"] }
+tokio = { version = "=1.53.3", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
 ctrlc.workspace = true
@@ -61,8 +56,7 @@ bytes = "1"
 unicode-width = "0.2"
 
 # File watching
-notify = "8.2"
-notify-debouncer-mini = "0.7"
+notify-debouncer-mini = "0.8"
 
 # HTTP proxy/server
 openssl.workspace = true
@@ -111,7 +105,7 @@ zeroize = "1"
 
 # Dev daemon registrations
 redb = "5"
-turso_parser = "=0.9.0-pre.6"
+rusqlite.workspace = true
 # Hosts local databases for `tako dev` and `tako run`
 tako-db = { path = "../tako-db" }
 tako-kv = { path = "../tako-kv" }
@@ -130,7 +124,7 @@ daemonize = "0.5"
 
 
 [dev-dependencies]
-tokio = { version = "=1.53.1", features = ["test-util"] }
+tokio = { version = "=1.53.3", features = ["test-util"] }
 # Dev channel tests serve each test's replay database from its own host.
 tako-db = { path = "../tako-db", features = ["testing"] }
 # The tako.toml JSON Schema is generated and checked only by tests.

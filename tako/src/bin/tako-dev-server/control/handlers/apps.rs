@@ -878,7 +878,7 @@ pub(super) fn build_worker_env(
         tako_core::instance_env::TAKO_INTERNAL_SOCKET_ENV.into(),
         internal_socket.to_string_lossy().to_string(),
     );
-    if let Ok(shared) = tako::paths::shared_data_dir() {
+    if let Ok(shared) = tako_cli::paths::shared_data_dir() {
         env.insert("TAKO_SHARED_DATA_DIR".into(), shared.display().to_string());
     }
     if let Some(app_root) = app_root {

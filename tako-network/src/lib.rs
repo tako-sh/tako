@@ -6,8 +6,8 @@
 
 pub mod api;
 mod bootstrap;
-pub mod catalog;
 mod challenge;
+pub mod corrosion;
 mod enrollment;
 mod error;
 pub mod invitation;
@@ -20,6 +20,9 @@ pub mod sealed;
 mod server_identity;
 pub mod services;
 pub mod shared;
+pub mod signature;
+pub mod tls;
+pub mod transport;
 mod types;
 
 pub use bootstrap::{BootstrapRequest, BootstrapResponse, MAX_BOOTSTRAP_BYTES};

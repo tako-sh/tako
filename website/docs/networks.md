@@ -9,9 +9,13 @@ A project stores each environment's network ID in `[envs.<env>].network` in `tak
 
 Network commands such as `network status`, `network client add`, `network server add`, `connect`, and `ssh` act on the network passed as an argument or with the global `--network` flag. Without one, they use this machine's only network. With several, an interactive terminal asks which one; without a terminal the command fails and lists this machine's aliases. There is no default network. [Server maintenance selectors](/servers/#server-maintenance) name their network by alias, such as `production/edge-a`.
 
-Management uses signed requests over pinned HTTPS. Deploy, status, logs, releases, and scaling do not require a workstation WireGuard interface, TUN device, or SSH agent. Server installation still needs root or sudo SSH access to the server. Tako networking is the supported enrollment path; see [re-enrollment](/servers/#choose-the-vpn-provider) for older installations.
+## Cryptography coverage
 
-This protocol-v0 update changes the enrollment format to bind a separate secret-encryption key. Older native identities and profiles require a coordinated upgrade and fresh enrollment; ordinary server upgrade does not migrate them in place. Preserve application data, old network state, and legacy environment keys before rebuilding an existing network. `secret migrate` preserves app secret values and keys, but does not convert old network identities.
+Native management HTTPS requires TLS 1.3 with hybrid X25519/ML-KEM-768 key exchange, ML-DSA-65 certificates, and 256-bit traffic encryption. Enrollment, management requests, service leases, channel challenges, and native invocation proofs require both Ed25519 and ML-DSA-65 signatures. Network secret envelopes use hybrid X-Wing HPKE; their content remains encrypted with AES-256-GCM.
+
+Tako SSH connections require `mlkem768x25519-sha256`. Bootstrap servers must support this exchange before installation; interactive SSH also requires OpenSSH 9.9 or newer on the workstation. SSH host/user keys remain conventional; native SSH additionally requires the post-quantum authenticated outer tunnel.
+
+The server mesh, `tako connect`, and rootless `tako ssh` require an independent 256-bit WireGuard preshared key for each peer pair. Tako distributes it over pinned, authenticated post-quantum HTTPS, renews it every 60 seconds, checks for restart recovery every 10 seconds, and stops peer traffic if it expires after 180 seconds. The server enforces that deadline even if its agent stops. Corrosion runs inside these keyed tunnels. Release archives require both RSA and ML-DSA-65 signatures before installation. Public/browser TLS, public development tunnels, first server bootstrap, and third-party connections retain their own trust boundaries.
 
 ## Create a network and enroll a server
 
@@ -27,8 +31,6 @@ tako network status production --json
 Replace the example IP with the server's reachable IP. Native servers require Linux with glibc on a supported architecture. Installation generates the server's keys on that server and records its endpoint and HTTPS certificate pins in network membership. It does not copy the administrator's private keys to the server or add a legacy `[[servers]]` entry.
 
 Allow the configured HTTPS TCP port (default `443`) for management and the configured WireGuard UDP port (default `51820`) for private network traffic. The advertised endpoint must be reachable by peers. There is no hosted relay or automatic NAT traversal service; HTTPS management reachability alone does not establish WireGuard connectivity.
-
-The first server starts the network catalog. Other servers join it automatically. With two voters, both must be online for catalog changes. With three voters, any two can commit. A restarting server reports `Starting` while it confirms membership and catches up each assigned database and KV store. Once those replicas have applied a quorum-confirmed position, it restores apps, starts workflow polling and reports `Ready`. A server without a binding does not copy its data.
 
 Stopping the native network agent withdraws its WireGuard peers and SSH grants. On startup the agent reapplies current membership before restoring access. If a previous failed enrollment reports `foreign interface`, inspect the existing WireGuard interface before retrying. Rebooting clears a transient interface left by an earlier installation.
 
@@ -127,9 +129,7 @@ The clone brings `tako.toml`, so `tako deploy --env production` uses the network
 
 A client has one of two access levels. A **full** client, the default, can do everything in the network: decrypt shared app secrets, provider credentials, storage credentials, and database keys, deploy any app, invite and revoke clients, add servers, open the `tako` shell, and join the private network with `tako connect`. A **deploy** client, created with one or more `--deploy app/env` scopes, can only release code to those environments: deploy, run the release command, roll back, and read status and releases. It cannot read or change secrets or credentials, read logs, scale, stop, delete, or manage databases, backups, and workflows. It manages over pinned HTTPS and never becomes a WireGuard peer, so `tako connect` and `tako ssh` refuse it. Treat a network as the trust boundary: put people or environments you do not fully trust on a separate network. Network access does not replace application authentication.
 
-Clients contact servers only. Servers commit membership and encrypted values to their network Raft catalog. Clients communicate with servers over pinned HTTPS. A join and membership changes refresh the local cache. `network sync` pulls the network state without publishing worktree drafts. `deploy` and `secret sync` also publish that worktree's changes for the selected environment. No background client connection is required.
-
-On restart a server reports **Starting** until its membership and assigned SQL and KV replicas are current. It then accepts app traffic and starts workflows. Three voting servers can continue committing network changes after one goes offline. With two voters, both must be reachable.
+Clients contact servers only. Servers replicate membership and encrypted values with Corrosion; clients do not run Corrosion or connect to each other. A join and membership changes refresh the local cache. `network sync` pulls the network state without publishing worktree drafts. `deploy` and `secret sync` also publish that worktree's changes for the selected environment. No background client connection is required.
 
 For a machine that keeps no state between runs, such as a CI runner, create a client identity instead of an invitation:
 
@@ -230,7 +230,7 @@ While connected, ordinary applications can resolve server names such as `edge-a`
 
 After connecting, Tako waits a few seconds for a WireGuard handshake with each server and names any server that did not answer, with the UDP endpoint to check. Management keeps working over HTTPS even when that UDP port is blocked.
 
-One network owns `.tako` names on a workstation at a time, so `connect` disconnects any other connected network first. `disconnect` removes Tako's routes, resolver settings, host entries, and SSH aliases while preserving unrelated settings. Without a network argument it disconnects whichever network is connected. Server peers, names, and SSH settings are refreshed by each `connect`; rerun it after membership changes. Finish active `tako ssh` sessions before changing the system connection. If upgrading from the old external WireGuard implementation with a connection still active, disconnect it using the previous Tako version first.
+One network owns `.tako` names on a workstation at a time, so `connect` disconnects any other connected network first. `disconnect` removes Tako's routes, resolver settings, host entries, and SSH aliases while preserving unrelated settings. Without a network argument it disconnects whichever network is connected. Server peers, names, and SSH settings are refreshed by each `connect`; rerun it after membership changes. Finish active `tako ssh` sessions before changing the system connection.
 
 ## Use private service addresses
 
@@ -251,9 +251,9 @@ Public application DNS, certificates, and ingress routes remain separate. A nati
 
 ## Understand replay and maintenance limits
 
-A full-access deploy prepares the channel replay and workflow databases on the environment’s selected servers. Each database has an elected leader. With three voting replicas the group can lose one server and continue committing after an election. With two voters it needs both. Native presence uses expiring in-memory leases, and ephemeral messages reach only live subscribers.
+With hosted SQLite, all servers running an app read and write its durable channel history at one database home. Brokers send notifications over the network; a lost notification does not create another copy of the database. Native presence uses expiring in-memory leases, and ephemeral messages reach only live subscribers. Selecting the same database for two apps does not share channel names, rooms or membership between them.
 
-Choose a shared database name with `[envs.<env>.channels].db` or `[envs.<env>.workflows].db`. Apps sharing a database keep separate rooms and workflow runs. See [Channels](/channels/#deploy-replay-storage), [Workflow storage](/workflows/#storage-and-multiple-servers), and [Compose volumes](/docker-compose/).
+Automatic creation requires exactly one trusted **server in the network**, regardless of the app's `servers` setting. On larger networks deploy reuses an existing placement; for a missing replay database, choose a home with `tako db create <name> --server <server>` and set `[envs.<env>.channels].db`. A database on another server is available through the private network while its home is reachable; it does not fail over to a replica. See [Channels](/channels/#deploy-replay-storage) for cutover and recovery. [Workflow storage](/workflows/#storage-and-multiple-servers) follows the same rules with `[envs.<env>.workflows].db`; [Compose volumes](/docker-compose/) remain separate.
 
 ```bash
 tako network server drain edge-a --network production --timeout 120 --json

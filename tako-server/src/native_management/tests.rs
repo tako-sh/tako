@@ -112,14 +112,14 @@ async fn exact_body_action_and_audience_are_required_before_dispatch() {
     })
     .unwrap();
     let response = handle_using(
-        request("/v1/management/rpc", &signed, altered),
+        request("/v0/management/rpc", &signed, altered),
         state.clone(),
         |_| async { panic!("mismatched body reached agent") },
     )
     .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let response = handle_using(
-        request("/v1/management/logs", &signed, body.clone()),
+        request("/v0/management/logs", &signed, body.clone()),
         state.clone(),
         |_| async { panic!("wrong action reached agent") },
     )
@@ -130,7 +130,7 @@ async fn exact_body_action_and_audience_are_required_before_dispatch() {
         *signer = signed.server_id.clone();
     }
     let response = handle_using(
-        request("/v1/management/rpc", &signed, body),
+        request("/v0/management/rpc", &signed, body),
         state,
         |_| async { Ok(wrong) },
     )
@@ -149,7 +149,7 @@ async fn server_admin_still_requires_exact_application_scope() {
         let signed = rpc(&body, scope);
         let response = authorized(&signed, Permissions::Full);
         let response = handle_using(
-            request("/v1/management/rpc", &signed, body.clone()),
+            request("/v0/management/rpc", &signed, body.clone()),
             state.clone(),
             |_| async { Ok(response) },
         )
@@ -164,14 +164,14 @@ async fn unready_agent_denies_even_probes_and_queries_are_not_authentication() {
     let body = serde_json::to_vec(&Command::ServerInfo).unwrap();
     let signed = rpc(&body, None);
     let response = handle_using(
-        request("/v1/management/rpc", &signed, body.clone()),
+        request("/v0/management/rpc", &signed, body.clone()),
         state.clone(),
         |_| async { Err(StatusCode::SERVICE_UNAVAILABLE) },
     )
     .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let response = handle_using(
-        request("/v1/management/rpc?token=secret", &signed, body),
+        request("/v0/management/rpc?token=secret", &signed, body),
         state,
         |_| async { panic!("query reached agent") },
     )
@@ -184,7 +184,7 @@ async fn duplicate_authorization_and_body_quota_are_rejected() {
     let (_dir, state) = state();
     let body = serde_json::to_vec(&Command::ServerInfo).unwrap();
     let signed = rpc(&body, None);
-    let mut req = request("/v1/management/rpc", &signed, body);
+    let mut req = request("/v0/management/rpc", &signed, body);
     let value = req.headers()[AUTH_HEADER].clone();
     req.headers_mut().append(AUTH_HEADER, value);
     assert_eq!(
@@ -240,7 +240,7 @@ async fn duplex_http_transport_dispatches_authenticated_probe() {
             .unwrap();
     });
     let headers = format!(
-        "POST /v1/management/rpc HTTP/1.1\r\nHost: reserved-native.invalid\r\n{AUTH_HEADER}: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /v0/management/rpc HTTP/1.1\r\nHost: reserved-native.invalid\r\n{AUTH_HEADER}: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         STANDARD.encode(serde_json::to_vec(&signed).unwrap()),
         body.len()
     );
@@ -270,7 +270,7 @@ async fn log_descriptor_matches_scope_and_reads_existing_format() {
     });
     // Logs can contain secrets, so they need full access.
     let response = authorized(&signed, Permissions::Full);
-    let req = Request::post("/v1/management/logs")
+    let req = Request::post("/v0/management/logs")
         .header(
             AUTH_HEADER,
             STANDARD.encode(serde_json::to_vec(&signed).unwrap()),
@@ -327,7 +327,7 @@ async fn upload_verifies_digest_and_confines_extraction() {
             sha256: hex::encode(Sha256::digest(&descriptor)),
         });
         let response = authorized(&signed, scoped());
-        let req = Request::post("/v1/management/release-artifact")
+        let req = Request::post("/v0/management/release-artifact")
             .header(
                 AUTH_HEADER,
                 STANDARD.encode(serde_json::to_vec(&signed).unwrap()),
@@ -400,10 +400,8 @@ fn deploy_clients_make_first_deploys_and_failed_state_reads_deny() {
     // CI alone can run an app: a deploy client may make the first deploy.
     assert_eq!(check(), Ok(()));
     // A failed state read never authorizes.
-    state
-        .state_store
-        .reject_reads
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let conn = rusqlite::Connection::open(state.state_store.path()).unwrap();
+    conn.execute_batch("DROP TABLE app_databases").unwrap();
     assert_eq!(
         check().unwrap_err(),
         "Cannot read provisioned management state"
@@ -473,7 +471,7 @@ async fn disconnected_stream_removes_partial_upload_without_extraction() {
     });
     let response = authorized(&signed, scoped());
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    let req = Request::post("/v1/management/release-artifact")
+    let req = Request::post("/v0/management/release-artifact")
         .header(
             AUTH_HEADER,
             STANDARD.encode(serde_json::to_vec(&signed).unwrap()),
@@ -517,7 +515,7 @@ async fn prepare_upload_rpc_cannot_follow_an_existing_shared_log_redirect() {
     let signed = rpc(&body, Some("demo/production"));
     let response = authorized(&signed, scoped());
     let response = handle_using(
-        request("/v1/management/rpc", &signed, body),
+        request("/v0/management/rpc", &signed, body),
         state,
         |_| async { Ok(response) },
     )
@@ -538,7 +536,7 @@ async fn read_only_request_is_authorized_and_answered_while_dispatch_lock_is_hel
     let response = tokio::time::timeout(
         Duration::from_secs(2),
         handle_using(
-            request("/v1/management/rpc", &signed, body),
+            request("/v0/management/rpc", &signed, body),
             state.clone(),
             move |_| async move { Ok(response) },
         ),
@@ -567,7 +565,7 @@ async fn queued_request_checks_authority_only_after_dispatch_lock() {
     let callback_checked = checked.clone();
     let lock = state.management_lock.lock().await;
     let pending = tokio::spawn(handle_using(
-        request("/v1/management/rpc", &signed, body),
+        request("/v0/management/rpc", &signed, body),
         state.clone(),
         move |_| async move {
             callback_checked.store(true, std::sync::atomic::Ordering::Release);
@@ -607,7 +605,7 @@ async fn received_upload_cannot_publish_after_authority_is_withdrawn() {
     });
     let response = authorized(&signed, scoped());
     let expected = signed.clone();
-    let req = Request::post("/v1/management/release-artifact")
+    let req = Request::post("/v0/management/release-artifact")
         .header(
             AUTH_HEADER,
             STANDARD.encode(serde_json::to_vec(&signed).unwrap()),

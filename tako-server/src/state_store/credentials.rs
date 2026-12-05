@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use super::StateStoreError;
-use crate::state_store::StateStore;
+use crate::state_store::SqliteStateStore;
 
-impl StateStore {
+impl SqliteStateStore {
     #[cfg(test)]
     pub fn set_secrets(
         &self,

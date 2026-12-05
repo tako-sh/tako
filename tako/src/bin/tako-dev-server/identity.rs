@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, rand_core::OsRng};
 
-const TUNNEL_AUTH_NAMESPACE: &str = "tako-tunnel-v1";
+const TUNNEL_AUTH_NAMESPACE: &str = "tako-tunnel-v0";
 const IDENTITY_FILE: &str = "signing_key";
 const DISABLE_KEYCHAIN_ENV: &str = "TAKO_IDENTITY_DISABLE_KEYCHAIN";
 

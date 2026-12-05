@@ -1,8 +1,8 @@
 ---
-title: "The Open Source Cloudinary Alternative for Signed Image Resizing on a VPS"
+title: "The Open Source Cloudinary Alternative for Public Image Resizing on a VPS"
 seoTitle: "Open Source Cloudinary Alternative for VPS Images"
 date: "2026-05-13T04:39"
-description: "Compare Cloudinary-style image transforms with Tako's self-hosted signed URLs, WebP/AVIF output, and app-owned cache policy."
+description: "Compare Cloudinary-style image transforms with Tako's self-hosted public image URLs, WebP/AVIF output, and source allowlists."
 image: 0e292c22eac5
 ---
 
@@ -12,7 +12,7 @@ Upload an original, ask for the shape you need, and the image pipeline takes car
 
 That is the right shape. The question is where it should live.
 
-For a lot of apps, a full hosted media platform is the right answer. If media is its own product surface, use the thing built for that. Tako is not trying to become that. Tako's image service is smaller on purpose: signed image resizing, safe source fetching, WebP/AVIF output, and cache policy inside the same self-hosted platform that already runs your app on a VPS.
+For a lot of apps, a full hosted media platform is the right answer. If media is its own product surface, use the thing built for that. Tako is not trying to become that. Tako's image service is smaller on purpose: public image resizing, safe source fetching, WebP/AVIF output, and cache policy inside the same self-hosted platform that already runs your app on a VPS.
 
 ## The Difference Is Ownership
 
@@ -20,25 +20,21 @@ Cloudinary and ImageKit are media platforms. You integrate your app with their d
 
 Tako starts from a different assumption: the image is part of the app.
 
-Your server code calls `createImageUrl()` from `tako.sh/server`, gets back a path under your own app, and sends that to the browser:
+Your app calls `imageUrl()` from `tako.sh`, gets back a path under its own route, and sends that to the browser:
 
 ```ts
-import { createImageUrl } from "tako.sh/server";
+import { imageUrl } from "tako.sh";
 
-const avatar = createImageUrl(`/avatars/${user.id}.jpg`, {
-  width: 256,
-  height: 256,
-  crop: "smart",
-});
+const avatar = imageUrl(`/avatars/${user.id}.jpg`, { width: 640 });
 ```
 
-The returned URL is not a third-party domain and not a free-form query string. It is a signed path under Tako's reserved image endpoint:
+The URL uses Tako's reserved public optimizer endpoint:
 
 ```txt
-/_tako/image/v1/<payload>.<signature>
+/_tako/image?src=%2Favatars%2Fuser-123.jpg&w=640
 ```
 
-The app server receives an app-scoped image secret through Tako's runtime bootstrap. The browser never sees it. When the browser requests the path, `tako-server` verifies the signature before it fetches or decodes the source image. If someone changes the source path, width, height, crop mode, output format, expiration, quality, or cache setting, the signature stops matching.
+The URL carries no signature or image secret. The proxy checks the source and transformation against the app's allowlists before fetching or decoding the image. Every source used here must be suitable for public access. Private objects use direct signed download URLs; private image transformations are not supported.
 
 Hosted media platforms make image delivery an external platform contract. Tako makes it an app-owned contract enforced by the proxy that already handles routing, TLS, channels, static assets, and deploys. The broader routing model is documented in [How Tako Works](/docs/how-tako-works/), and the deploy surface is in [Deployment](/docs/deployment/).
 
@@ -46,49 +42,32 @@ Hosted media platforms make image delivery an external platform contract. Tako m
 | -------------------- | ----------------------------------------------- | ---------------------------------------------- |
 | Where transforms run | Hosted media platform                           | Your `tako-server`                             |
 | URL host             | Media service domain or configured media host   | Your app route                                 |
-| Signing secret       | Media platform integration secret               | App-scoped Tako image secret                   |
-| Storage model        | Platform-managed or configured origin storage   | App-owned local paths or signed remote sources |
+| Source control       | Media platform integration policy               | App-configured source and transform allowlists |
+| Storage model        | Platform-managed or configured origin storage   | Public local paths or allowed remote sources |
 | Best fit             | Full media pipeline and global delivery product | App-owned images on self-hosted apps           |
 
 None of that makes one side universally better. It just changes the tradeoff. If images are one infrastructure need inside a self-hosted app, Tako keeps the moving parts close to the app that knows the policy.
 
-## Signed Resizing Without Query-String Soup
+## Bound The Transformation Surface
 
-The easiest way to make image resizing dangerous is to let the browser invent transformations.
+The proxy limits which sources and output variants a public URL can request. Configure those limits in `tako.toml`:
 
-An open-ended URL like "source plus arbitrary width plus arbitrary format plus arbitrary crop" looks convenient until someone discovers they can ask your server to generate thousands of variants, fetch internal URLs, or force expensive work on huge source files. Hosted platforms have their own controls for this. Tako's answer is narrower: the SDK only signs the options Tako supports, and the proxy rejects anything outside that contract.
-
-The default call is private and conservative:
-
-```ts
-const photo = createImageUrl("/uploads/p_123.jpg");
+```toml
+[images]
+local_patterns = ["/avatars/**", "/assets/**"]
+remote_patterns = ["https://cdn.example.com/images/**"]
+sizes = [320, 640, 960, 1200, 1920]
+qualities = [75]
+formats = ["webp", "avif"]
 ```
 
-That produces a private WebP URL with maximum width `1200`, quality `75`, a 7-day expiration, and browser-only private caching. For public marketing assets, you say so explicitly:
+Remote sources are denied unless allowed by `remote_patterns`. Local sources default to `["/**"]`. Defaults allow the five widths above, quality `75`, and WebP. Each configured array replaces its default. The JavaScript helpers accept those five widths; requesting another quality or format requires the app to allow it.
 
 ```ts
-const hero = createImageUrl("/assets/home-hero.jpg", {
-  width: 1200,
-  quality: 80,
-  public: true,
-});
+const hero = imageUrl("/assets/home-hero.jpg", { width: 1200 });
 ```
 
-Public image URLs are stable, have no expiration, and use long immutable public cache headers. Private image URLs expire and use private browser cache headers. That difference is not buried in CDN config. It is a choice in the app code that minted the URL.
-
-The transform surface is intentionally small:
-
-| Need                     | Tako option                                   | Result                                 |
-| ------------------------ | --------------------------------------------- | -------------------------------------- |
-| Default responsive image | omitted or `{ width: 1200 }`                  | WebP, no upscaling, private by default |
-| Square avatar            | `{ width: 256, height: 256, crop: "smart" }`  | Cover resize with attention crop       |
-| Product image box        | `{ width: 640, height: 640, fit: "contain" }` | Fit inside the box without cropping    |
-| Smaller AVIF variant     | `{ format: "avif" }`                          | AVIF when the tradeoff is worth it     |
-| Public evergreen asset   | `{ public: true }`                            | Immutable public cache policy          |
-
-The limits are part of the product. Widths and heights come from a fixed set. Quality is `1..100`. Output is WebP by default or AVIF when requested for still images. Source images are JPEG, PNG, GIF, WebP, or AVIF by file signature, and animated GIF/WebP sources keep animation for optimized resize and crop URLs. Animated AVIF requests fall back to WebP so motion is preserved. Transform work uses libvips, strips metadata, respects EXIF orientation, and never upscales.
-
-That is less flexible than a general media platform. It is also much harder to misuse.
+For responsive images, `imageSrcSet()` returns `src`, `srcSet`, and `sizes`. Source and transform limits apply to every generated variant. See [Images](/docs/images/) for configuration, storage integration, and cache behavior.
 
 ```d2
 direction: right
@@ -100,30 +79,30 @@ app: "Your app server" {
 browser: Browser {
   style.fill: "#9BC4B6"
 }
-proxy: "tako-server\n/_tako/image/v1" {
+proxy: "tako-server\n/_tako/image" {
   style.fill: "#E88783"
 }
 source: "App image source\npublic/ or backend" {
   style.fill: "#FFF9F4"
   style.stroke: "#2F2A44"
 }
-vips: "libvips\nWebP / AVIF" {
+codecs: "Image codecs\nWebP / AVIF" {
   style.fill: "#9BC4B6"
 }
 
-app -> browser: "return signed image path"
+app -> browser: "return public image URL"
 browser -> proxy: "GET image path"
-proxy -> proxy: "verify signature and expiration"
+proxy -> proxy: "check source and transform allowlists"
 proxy -> source: "fetch original safely"
-source -> vips: "decode and transform"
-vips -> browser: "optimized bytes + cache headers"
+source -> codecs: "decode and transform"
+codecs -> browser: "optimized bytes + cache headers"
 ```
 
 ## The Security Boundary Is The App Boundary
 
 The quiet feature in Tako Images is not AVIF. It is where the security decision happens.
 
-Your app decides which image source should be visible, which size is allowed, whether the result is private, and how long the browser may cache it. Tako signs that decision. The proxy verifies it before any source bytes are fetched.
+Your app configures which public sources and output variants the optimizer may serve. The proxy enforces those limits before fetching source bytes. A public optimizer URL does not grant access to private images.
 
 Remote sources are allowed, but not casually. Tako rejects unsupported schemes, userinfo, fragments, recursive image optimizer URLs, private and local hosts, private and local IPs, and private or local DNS results. Redirects are not followed for remote image fetches. Source byte limits and decoded image limits protect the transform path. Failed optimizer responses use `Cache-Control: private, no-store`.
 
@@ -137,12 +116,11 @@ The same pattern shows up elsewhere in Tako. Secrets are delivered through the r
 | ------------------------------------------------------------------------------------------------------------------ | ---------------------- |
 | Digital asset management, upload workflows, video, rich transformation catalogs, and global managed media delivery | Cloudinary or ImageKit |
 | A simple hosted image CDN for a team that does not want to operate media transforms                                | Cloudinary or ImageKit |
-| Signed thumbnails, private user images, avatars, product photos, and local app assets on a self-hosted VPS app     | Tako                   |
-| App-owned cache policy where private is the default and public is explicit                                         | Tako                   |
+| Public thumbnails, avatars, product photos, and local app assets on a self-hosted VPS app     | Tako                   |
 | One deploy surface for app code, routing, TLS, secrets, workflows, channels, static files, and image resizing      | Tako                   |
 
-Tako is the open-source Cloudinary alternative only in the slice that many app developers need first: signed image resizing on the server they already own. It is trying to make the common case boring enough that you do not need to bolt on another service just to crop an avatar.
+Tako is the open-source Cloudinary alternative only in the slice that many app developers need first: public image resizing on the server they already own. It is trying to make the common case boring enough that you do not need to bolt on another service just to crop an avatar.
 
 That is the broader Tako bet. A deployment platform should not stop at "your process is running." Real apps need HTTPS, routes, secrets, logs, workflows, channels, and images. You can assemble those from separate services, and sometimes you should. But when the primitive belongs to the app, Tako tries to keep it inside the same app-shaped boundary.
 
-Read the full image behavior in [How Tako Works](/docs/how-tako-works/), deploy it through the normal [`tako deploy`](/docs/cli/) flow, or browse the implementation in the [Tako repo](https://github.com/tako-sh/tako). The nice part is that there is no second platform to introduce. If your app runs on Tako, signed image resizing is already in the box.
+Read the full image behavior in [How Tako Works](/docs/how-tako-works/), deploy it through the normal [`tako deploy`](/docs/cli/) flow, or browse the implementation in the [Tako repo](https://github.com/tako-sh/tako). The nice part is that there is no second platform to introduce. If your app runs on Tako, public image resizing is already in the box.

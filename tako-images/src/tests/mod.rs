@@ -44,7 +44,7 @@ fn private_options() -> ImageUrlOptions {
 fn signs_path_based_image_urls() {
     let path = sign_image_path(SECRET, &private_options()).expect("sign path");
 
-    assert!(path.starts_with("/_tako/image/v1/"));
+    assert!(path.starts_with("/_tako/image/v0/"));
     assert!(!path.contains('?'));
     assert_eq!(
         payload_value(&path),
@@ -339,7 +339,7 @@ fn rejects_invalid_private_browser_cache_max_age() {
 #[test]
 fn rejects_recursive_local_sources() {
     let mut options = private_options();
-    options.source = "/_tako/image/v1/payload.sig".to_string();
+    options.source = "/_tako/image/v0/payload.sig".to_string();
 
     let err = sign_image_path(SECRET, &options).unwrap_err();
 
@@ -560,7 +560,7 @@ fn public_image_requests_reject_unbounded_variants() {
 
 fn payload_value(path: &str) -> Value {
     let token = path
-        .strip_prefix("/_tako/image/v1/")
+        .strip_prefix("/_tako/image/v0/")
         .expect("image URL prefix");
     assert!(!token.contains('/'));
     let (payload, signature) = token.split_once('.').expect("payload and signature");
@@ -574,17 +574,17 @@ fn payload_value(path: &str) -> Value {
 
 fn tamper_payload(path: &str, mutate: impl FnOnce(&mut Value)) -> String {
     let token = path
-        .strip_prefix("/_tako/image/v1/")
+        .strip_prefix("/_tako/image/v0/")
         .expect("image URL prefix");
     let (_, signature) = token.split_once('.').expect("payload and signature");
     let mut decoded = payload_value(path);
     mutate(&mut decoded);
     let encoded = BASE64_URL_SAFE_NO_PAD.encode(serde_json::to_vec(&decoded).expect("json"));
-    format!("/_tako/image/v1/{encoded}.{signature}")
+    format!("/_tako/image/v0/{encoded}.{signature}")
 }
 
 fn signed_payload(payload: Value) -> String {
     let encoded = BASE64_URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("json"));
     let signature = signature(SECRET, &encoded).expect("sign payload");
-    format!("/_tako/image/v1/{encoded}.{signature}")
+    format!("/_tako/image/v0/{encoded}.{signature}")
 }

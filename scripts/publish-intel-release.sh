@@ -11,4 +11,6 @@ fi
 
 gh release upload latest --clobber \
   signed-dist/tako-darwin-x86_64.tar.gz \
-  signed-dist/tako-darwin-x86_64.tar.gz.sha256
+  signed-dist/tako-darwin-x86_64.tar.gz.sha256 \
+  signed-dist/tako-darwin-x86_64.tar.gz.sha256.sig \
+  signed-dist/tako-darwin-x86_64.tar.gz.sha256.ml-dsa-65.sig

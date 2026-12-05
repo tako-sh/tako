@@ -211,14 +211,13 @@ fn revocation_bans_reused_keys_even_with_new_device_ids_and_fresh_approvals() {
         .unwrap()
         .clone();
     reused_wg.request.ssh_public_key = attacker.ssh_public_key().unwrap();
+    reused_wg.request.signing_public_key = attacker.signing_public_key().unwrap();
     reused_wg.request.device_id = None;
     reused_wg.request.proof = attacker
         .sign(
             ENROLLMENT_NAMESPACE,
             &reused_wg.request.canonical_bytes().unwrap(),
         )
-        .unwrap()
-        .to_pem(ssh_key::LineEnding::LF)
         .unwrap();
     reused_wg.device_id = reused_wg
         .request
@@ -238,8 +237,6 @@ fn revocation_bans_reused_keys_even_with_new_device_ids_and_fresh_approvals() {
             ENROLLMENT_NAMESPACE,
             &reused_ssh.request.canonical_bytes().unwrap(),
         )
-        .unwrap()
-        .to_pem(ssh_key::LineEnding::LF)
         .unwrap();
     reused_ssh.device_id = reused_ssh
         .request
@@ -273,13 +270,12 @@ fn unverified_copied_key_claim_does_not_quarantine_existing_peer() {
         .clone();
     claim.wg_verified = false;
     claim.request.ssh_public_key = attacker.ssh_public_key().unwrap();
+    claim.request.signing_public_key = attacker.signing_public_key().unwrap();
     claim.request.proof = attacker
         .sign(
             ENROLLMENT_NAMESPACE,
             &claim.request.canonical_bytes().unwrap(),
         )
-        .unwrap()
-        .to_pem(ssh_key::LineEnding::LF)
         .unwrap();
     claim.device_id = claim.request.device_id_for(&snapshot.network.id).unwrap();
     let attacker_id = claim.device_id.clone();
@@ -489,6 +485,7 @@ fn endpoint_validation_rejects_loopback_broadcast_mapped_loopback_and_zero_ports
             ssh_port: 22,
             https_port: 443,
             https_certificate_pem: None,
+            corrosion_ca_certificate_pem: None,
             https_spki_sha256: None,
         };
         assert!(server.validate().is_err(), "{endpoint}");
@@ -761,7 +758,10 @@ fn transport_certificate_fields_reject_malformed_oversize_bundled_and_extra_data
     ];
     for pem in invalid {
         let mut changed = server.clone();
-        changed.https_certificate_pem = Some(pem);
+        changed.https_certificate_pem = Some(pem.clone());
+        assert!(changed.validate().is_err());
+        let mut changed = server.clone();
+        changed.corrosion_ca_certificate_pem = Some(pem);
         assert!(changed.validate().is_err());
     }
     let mut crlf = server;

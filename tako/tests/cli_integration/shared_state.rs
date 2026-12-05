@@ -9,7 +9,7 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tako_network::api::{RpcResponse, RuntimeResult, SignedRequest};
-use tako_network::catalog::RegistryStore;
+use tako_network::corrosion::RegistryStore;
 use tako_network::runtime::{RuntimeConfig, RuntimeLimits, ServerRuntime};
 use tako_network::shared::{SharedRecord, SharedSnapshot, SharedStore};
 use tako_network::*;
@@ -150,30 +150,21 @@ impl ApiServer {
             MemberKind::Laptop,
             None,
         );
-        let server = LocalDeviceKeys::generate().unwrap();
-        let server_request = server
-            .enrollment_request(
-                Some(network.clone()),
-                DeviceKind::Server,
-                "edge".parse().unwrap(),
-            )
-            .unwrap();
+        let identity = ServerIdentity::prepare(
+            directory.path().join("server-identity"),
+            network.clone(),
+            "edge".parse().unwrap(),
+            std::net::SocketAddr::new(ip, 51820),
+            owner.ssh_public_key().unwrap(),
+            22,
+            listener.local_addr().unwrap().port(),
+        )
+        .unwrap();
+        let server = LocalDeviceKeys::load(identity.keys_path()).unwrap();
+        let server_request = identity.request().clone();
         let server_id = server_request.device_id_for(&network).unwrap();
-        let hostname = format!(
-            "node-{}.{}.tako.internal",
-            &server_id.to_string()[..32],
-            network
-        );
-        let certified = rcgen::generate_simple_self_signed(vec![hostname]).unwrap();
-        let certificate = certified.cert.pem();
-        let info = ServerInfo {
-            wireguard_endpoint: std::net::SocketAddr::new(ip, 51820),
-            ssh_host_key: server.ssh_public_key().unwrap(),
-            ssh_port: 22,
-            https_port: listener.local_addr().unwrap().port(),
-            https_certificate_pem: Some(certificate.clone()),
-            https_spki_sha256: None,
-        };
+        let info = identity.server_info().clone();
+        let tls_paths = identity.tls_paths().clone();
         admit(
             &mut snapshot,
             &server,
@@ -218,21 +209,16 @@ impl ApiServer {
             let stop = stop.clone();
             let store = store.clone();
             let drop_publication = drop_publication.clone();
-            let db = directory.path().join("runtime.redb");
+            let db = directory.path().join("runtime.db");
             std::thread::spawn(move || {
-                use openssl::ssl::{SslAcceptor, SslMethod};
-                let mut tls = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
-                tls.set_private_key(
-                    &openssl::pkey::PKey::private_key_from_pem(
-                        certified.signing_key.serialize_pem().as_bytes(),
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
-                tls.set_certificate(
-                    &openssl::x509::X509::from_pem(certificate.as_bytes()).unwrap(),
-                )
-                .unwrap();
+                use openssl::ssl::{SslAcceptor, SslFiletype, SslMethod};
+                let mut tls =
+                    SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+                tls.set_private_key_file(&tls_paths.private_key, SslFiletype::PEM)
+                    .unwrap();
+                tls.set_certificate_chain_file(&tls_paths.fullchain)
+                    .unwrap();
+                tls.check_private_key().unwrap();
                 let tls = tls.build();
                 let mut runtime = ServerRuntime::open(
                     store,
@@ -285,7 +271,7 @@ impl ApiServer {
                     assert!(length <= tako_network::api::MAX_RPC_BYTES);
                     let mut bytes = vec![0; length];
                     stream.read_exact(&mut bytes).unwrap();
-                    let (status, body) = if headers.starts_with("POST /v1/management/rpc ") {
+                    let (status, body) = if headers.starts_with("POST /v0/management/rpc ") {
                         let command: tako_core::Command = serde_json::from_slice(&bytes).unwrap();
                         let app = tako_core::deployment_app_id("demo", "production");
                         assert!(
@@ -478,7 +464,7 @@ fn cached_network_secrets_do_not_block_legacy_key_recovery() {
         let key = fs::read_to_string(&key_path).unwrap();
         let bundle = URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(&serde_json::json!({
-                "version": 1, "id": key_id, "key": key.trim(),
+                "version": 0, "id": key_id, "key": key.trim(),
             }))
             .unwrap(),
         );
@@ -696,7 +682,8 @@ fn client_identities_work_from_the_environment_or_join_without_touching_the_home
     };
     let created = add("github-ci", &["--deploy", "demo/production"]);
     let identity = created["identity"].as_str().unwrap().to_owned();
-    assert!(identity.starts_with("tako-identity-v1-"));
+    assert!(identity.starts_with("tako-identity-v0-"));
+    assert!(identity.len() <= 48 * 1024);
     assert!(created.get("invitation").is_none());
 
     // From the environment: the client acts with no state in its home.

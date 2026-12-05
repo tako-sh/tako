@@ -73,7 +73,7 @@ impl Identity {
 
     pub(super) fn url(&self, endpoint: &str) -> String {
         format!(
-            "https://{}:{}/v1/management/{endpoint}",
+            "https://{}:{}/v0/management/{endpoint}",
             self.hostname(),
             self.info.https_port
         )
@@ -108,7 +108,7 @@ fn pinned_client(
     timeout: Duration,
 ) -> Result<reqwest::Client, ManagementError> {
     info.validate().map_err(error)?;
-    let certificate = reqwest::Certificate::from_pem(
+    let tls = tako_network::tls::client_config(
         info.https_certificate_pem
             .as_ref()
             .ok_or_else(|| error("Server has no pinned HTTPS certificate"))?
@@ -116,7 +116,7 @@ fn pinned_client(
     )
     .map_err(error)?;
     reqwest::Client::builder()
-        .tls_certs_only([certificate])
+        .use_preconfigured_tls(tls)
         .resolve(
             hostname,
             SocketAddr::new(info.wireguard_endpoint.ip(), info.https_port),
@@ -152,16 +152,12 @@ pub(super) fn rpc_action(
         | Command::FinalizeRelease { app, .. }
         | Command::RunRelease { app, .. }
         | Command::Deploy { app, .. }
-        | Command::CoordinateStorage {
-            request: tako_core::StorageOperation::DeploymentLeader { app, .. },
-        }
         | Command::SnapshotDatabase { app: Some(app), .. }
         | Command::MigrateDatabase { app: Some(app), .. }
         | Command::Scale { app, .. }
         | Command::Stop { app, .. }
         | Command::Start { app, .. }
         | Command::Delete { app }
-        | Command::ListResources { app: Some(app) }
         | Command::Status { app }
         | Command::ListReleases { app }
         | Command::Rollback { app, .. }
@@ -181,7 +177,6 @@ pub(super) fn rpc_action(
         }
         Command::Hello { .. }
         | Command::ServerInfo
-        | Command::ListResources { app: None }
         | Command::List
         | Command::Routes
         | Command::DrainServer { .. }
@@ -189,7 +184,8 @@ pub(super) fn rpc_action(
         | Command::EnterUpgrading { .. }
         | Command::ExitUpgrading { .. }
         | Command::InjectChallengeToken { .. }
-        | Command::CoordinateStorage { .. }
+        | Command::CreateDatabase { .. }
+        | Command::DeleteDatabase { .. }
         | Command::DatabaseStatus { .. }
         | Command::ConfigureDatabaseBackup { .. }
         | Command::GrantDatabases { .. }

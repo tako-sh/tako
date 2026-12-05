@@ -1,6 +1,6 @@
 //! Tako-hosted key-value stores: JSON values by key, with an optional TTL.
 //!
-//! A store is one redb file owned by the server that hosts it, and every
+//! A store is an encrypted Limebase database owned by the server that hosts it, and every
 //! app environment that binds it sees the same keys. Apps call through
 //! their server's internal socket with a binding token; a store on another
 //! server of the network is reached through that server's peer port, where

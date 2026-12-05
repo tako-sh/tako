@@ -53,6 +53,12 @@ fn signed_request_binds_network_kind_keys_and_name() {
         .encryption_public_key()
         .unwrap();
     assert!(changed.verify().is_err());
+    let mut changed = original.clone();
+    changed.signing_public_key = LocalDeviceKeys::generate()
+        .unwrap()
+        .signing_public_key()
+        .unwrap();
+    assert!(changed.verify().is_err());
     let mut changed = original;
     changed.wg_public_key = LocalDeviceKeys::generate()
         .unwrap()
@@ -132,13 +138,13 @@ fn copied_wg_public_key_with_valid_ssh_proof_does_not_prove_possession() {
             request.kind,
             &request.ssh_public_key,
             &request.wg_public_key,
+            &request.signing_public_key,
+            &request.encryption_public_key,
         )
         .unwrap(),
     );
     request.proof = attacker
         .sign(ENROLLMENT_NAMESPACE, &request.canonical_bytes().unwrap())
-        .unwrap()
-        .to_pem(ssh_key::LineEnding::LF)
         .unwrap();
     request.verify().unwrap();
     let (challenge, pending) =
@@ -217,6 +223,18 @@ fn key_storage_is_private_exclusive_and_roundtrips_without_public_secret_leak() 
         keys.wg_public_key().unwrap(),
         restored.wg_public_key().unwrap()
     );
+    assert_eq!(
+        keys.encryption_public_key().unwrap(),
+        restored.encryption_public_key().unwrap()
+    );
+    assert_eq!(
+        keys.signing_public_key().unwrap(),
+        restored.signing_public_key().unwrap()
+    );
+    let signature = restored.sign("persistence", b"message").unwrap();
+    request(&keys)
+        .verify_signature("persistence", b"message", &signature)
+        .unwrap();
     assert!(
         LocalDeviceKeys::generate()
             .unwrap()
@@ -295,7 +313,7 @@ fn concurrent_key_creation_has_one_winner_and_never_clobbers_it() {
 
 #[test]
 #[ignore = "requires the OpenSSH ssh-keygen executable"]
-fn enrollment_proof_is_verifiable_by_openssh() {
+fn classical_component_of_hybrid_enrollment_proof_is_verifiable_by_openssh() {
     use std::{
         io::Write,
         process::{Command, Stdio},
@@ -306,7 +324,14 @@ fn enrollment_proof_is_verifiable_by_openssh() {
     let allowed = dir.path().join("allowed_signers");
     let signature = dir.path().join("request.sig");
     std::fs::write(&allowed, format!("device {}\n", request.ssh_public_key)).unwrap();
-    std::fs::write(&signature, &request.proof).unwrap();
+    let proof: serde_json::Value = serde_json::from_str(&request.proof).unwrap();
+    std::fs::write(&signature, proof["ed25519"].as_str().unwrap()).unwrap();
+    let message = request.canonical_bytes().unwrap();
+    let mut transcript = b"tako-hybrid-signature-v0\0".to_vec();
+    transcript.extend_from_slice(&(ENROLLMENT_NAMESPACE.len() as u64).to_be_bytes());
+    transcript.extend_from_slice(ENROLLMENT_NAMESPACE.as_bytes());
+    transcript.extend_from_slice(&(message.len() as u64).to_be_bytes());
+    transcript.extend_from_slice(&message);
     let mut command = Command::new("ssh-keygen")
         .args([
             "-Y",
@@ -329,7 +354,7 @@ fn enrollment_proof_is_verifiable_by_openssh() {
         .stdin
         .take()
         .unwrap()
-        .write_all(&request.canonical_bytes().unwrap())
+        .write_all(&transcript)
         .unwrap();
     let result = command.wait_with_output().unwrap();
     assert!(

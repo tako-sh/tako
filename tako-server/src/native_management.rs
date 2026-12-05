@@ -46,7 +46,7 @@ where
         state,
         move |bytes| async move {
             agent_authority(
-                crate::native_agent::relay(&data_dir, "POST", "/v1/network/authorize", &bytes)
+                crate::native_agent::relay(&data_dir, "POST", "/v0/network/authorize", &bytes)
                     .await,
             )
         },
@@ -120,7 +120,7 @@ where
     let path = parts.uri.path();
     if !matches!(
         path,
-        "/v1/management/rpc" | "/v1/management/release-artifact" | "/v1/management/logs"
+        "/v0/management/rpc" | "/v0/management/release-artifact" | "/v0/management/logs"
     ) {
         return error(StatusCode::NOT_FOUND, "Unknown management endpoint");
     }
@@ -135,7 +135,7 @@ where
         return error(StatusCode::UNAUTHORIZED, "Invalid management authorization");
     }
     let operation = match (path, action) {
-        ("/v1/management/rpc", ManagementAction::Rpc { .. }) => {
+        ("/v0/management/rpc", ManagementAction::Rpc { .. }) => {
             let bytes = match read_body(body, MAX_RPC_BODY).await {
                 Ok(bytes) => bytes,
                 Err(status) => return error(status, "Invalid management body"),
@@ -149,7 +149,7 @@ where
             };
             Operation::Rpc(command)
         }
-        ("/v1/management/release-artifact", ManagementAction::ReleaseArtifact { .. }) => {
+        ("/v0/management/release-artifact", ManagementAction::ReleaseArtifact { .. }) => {
             let metadata = match upload::Metadata::parse(&parts.headers) {
                 Ok(metadata) => metadata,
                 Err(message) => return error(StatusCode::BAD_REQUEST, message),
@@ -159,7 +159,7 @@ where
             }
             Operation::Upload(metadata, body)
         }
-        ("/v1/management/logs", ManagementAction::Logs { .. }) => {
+        ("/v0/management/logs", ManagementAction::Logs { .. }) => {
             let metadata = match Logs::parse(&parts.headers) {
                 Ok(metadata) => metadata,
                 Err(()) => return error(StatusCode::BAD_REQUEST, "Invalid log metadata"),

@@ -373,7 +373,7 @@ fn image_error_body(status: u16) -> &'static str {
 
 fn image_etag(bytes: &[u8], content_type: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"tako-image-response-v1");
+    hasher.update(b"tako-image-response-v0");
     hasher.update(b"\n");
     hasher.update(content_type.as_bytes());
     hasher.update(b"\n");

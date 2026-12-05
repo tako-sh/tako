@@ -29,9 +29,8 @@ async fn download_and_install_inner(
     download_archive(url, &archive_path).await?;
 
     let sha_url = format!("{url}.sha256");
-    let expected = fetch_sha256(&sha_url)
-        .await
-        .map_err(|e| format!("SHA256 checksum unavailable for {sha_url}: {e}"))?;
+    let filename = url.rsplit('/').next().ok_or("invalid release URL")?;
+    let expected = crate::release_trust::verified_checksum(&sha_url, filename).await?;
     verify_sha256(&archive_path, &expected)?;
 
     let extract_dir = tmp_dir.join("extract");
@@ -101,19 +100,6 @@ async fn download_archive(url: &str, dest: &Path) -> Result<(), Box<dyn std::err
 
     tracing::debug!("Downloaded {} bytes to {}", downloaded, dest.display());
     Ok(())
-}
-
-async fn fetch_sha256(url: &str) -> Result<String, String> {
-    let client = reqwest::Client::new();
-    let resp =
-        crate::github::apply_auth_for_url(client.get(url).header("User-Agent", "tako-cli"), url)
-            .send()
-            .await
-            .map_err(|e| format!("{e}"))?
-            .error_for_status()
-            .map_err(|e| format!("{e}"))?;
-    let text = resp.text().await.map_err(|e| format!("{e}"))?;
-    Ok(text.split_whitespace().next().unwrap_or("").to_string())
 }
 
 fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {

@@ -14,7 +14,7 @@ import type { TakoStatus } from "../src/types";
 const status: TakoStatus = {
   status: "healthy",
   app: "stores",
-  version: "1",
+  version: "0",
   instance_id: "1",
   pid: 1,
   uptime_seconds: 0,
@@ -126,7 +126,7 @@ test("internal loader requires the bootstrap token and forwards only trusted par
   expect(response.headers.get("x-tako-internal-token")).toBe("store-test-token");
   expect(await response.json()).toEqual({
     data: { params: { chatId: "private" }, subject: "verified-user" },
-    offline: { maxAgeMs: 60_000, version: "1" },
+    offline: { maxAgeMs: 60_000, version: "0" },
   });
   expect(calls).toBe(1);
 });

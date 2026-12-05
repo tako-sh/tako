@@ -4,9 +4,8 @@
 
 use tako_db::client::Statement;
 
-/// Recorded in `tako_workflow_meta`. Raise it with a migration whenever a
-/// table changes; a server refuses a store written by a newer schema.
-pub(super) const VERSION: i64 = 1;
+/// The single current schema recorded in `tako_workflow_meta`.
+pub(super) const VERSION: i64 = 0;
 
 const TABLES: &[&str] = &[
     // `schema_version`, and the counter that orders schedule registrations
@@ -14,7 +13,7 @@ const TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS tako_workflow_meta (
         name TEXT PRIMARY KEY,
         value INTEGER NOT NULL
-    ) STRICT",
+    ) STRICT, WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS tako_workflow_runs (
         app TEXT NOT NULL,
         id TEXT NOT NULL,
@@ -68,7 +67,7 @@ const TABLES: &[&str] = &[
         app TEXT PRIMARY KEY,
         build TEXT NOT NULL,
         revision INTEGER NOT NULL
-    ) STRICT",
+    ) STRICT, WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS tako_workflow_event_waiters (
         app TEXT NOT NULL,
         run_id TEXT NOT NULL,

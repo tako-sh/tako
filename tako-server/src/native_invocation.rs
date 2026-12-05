@@ -6,12 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tako_core::network::NetworkInvocation;
-use tako_network::{
-    AppEnv, DeviceId, DeviceKind, LocalDeviceKeys, NetworkId, SshPublicKey,
-    services::CLOCK_SKEW_SECONDS,
-};
+use tako_network::{AppEnv, DeviceId, EnrollmentRequest, NetworkId, services::CLOCK_SKEW_SECONDS};
+#[cfg(any(target_os = "linux", test))]
+use tako_network::{DeviceKind, LocalDeviceKeys};
 
-const NAMESPACE: &str = "tako-network-invocation-v1";
+const NAMESPACE: &str = "tako-network-invocation-v0";
 const LIFETIME: u64 = 30;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -28,6 +27,7 @@ pub(crate) struct SignedInvocation {
     pub signature: String,
 }
 impl SignedInvocation {
+    #[cfg(any(target_os = "linux", test))]
     pub fn sign(
         keys: &LocalDeviceKeys,
         network: NetworkId,
@@ -54,8 +54,6 @@ impl SignedInvocation {
         call.validate(now)?;
         call.signature = keys
             .sign(NAMESPACE, &call.transcript()?)
-            .map_err(io::Error::other)?
-            .to_pem(ssh_key::LineEnding::LF)
             .map_err(io::Error::other)?;
         Ok(call)
     }
@@ -76,7 +74,7 @@ impl SignedInvocation {
     fn validate(&self, now: u64) -> io::Result<()> {
         if self.issued_at > now.saturating_add(CLOCK_SKEW_SECONDS)
             || now > self.issued_at.saturating_add(LIFETIME)
-            || self.signature.len() > 2048
+            || self.signature.len() > tako_network::signature::MAX_SIGNATURE_BYTES
             || self.nonce.len() != 32
             || !self
                 .nonce
@@ -90,11 +88,9 @@ impl SignedInvocation {
         }
         Ok(())
     }
-    pub fn verify(&self, key: &SshPublicKey, now: u64) -> io::Result<()> {
+    pub fn verify(&self, key: &EnrollmentRequest, now: u64) -> io::Result<()> {
         self.validate(now)?;
-        let key = ssh_key::PublicKey::from_openssh(key.as_str()).map_err(io::Error::other)?;
-        let signature = ssh_key::SshSig::from_pem(&self.signature).map_err(io::Error::other)?;
-        key.verify(NAMESPACE, &self.transcript()?, &signature)
+        key.verify_signature(NAMESPACE, &self.transcript()?, &self.signature)
             .map_err(io::Error::other)
     }
 }

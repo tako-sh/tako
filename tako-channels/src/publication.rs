@@ -196,11 +196,12 @@ mod tests {
         assert!(store.read_after("chat", None, 10).unwrap().is_empty());
         assert_eq!(
             db.sql()
-                .integers::<1>(
+                .query_row(
                     "SELECT window_ms FROM tako_replay_streams WHERE channel = ?1",
-                    &[a.stream.key()]
+                    [a.stream.key()],
+                    |row| row.get::<_, i64>(0)
                 )
-                .unwrap()[0],
+                .unwrap(),
             1000
         );
     }

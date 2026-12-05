@@ -135,7 +135,7 @@ pub(super) fn cleanup(logical: &str) -> Result<()> {
         Err(error) if super::is_not_found(error.as_ref()) => return Ok(()),
         Err(error) => return Err(error),
     };
-    let bytes = super::read_bounded(file)?;
+    let bytes = super::read_bounded(file, super::MAX_MESSAGE)?;
     let network = std::str::from_utf8(&bytes)?;
     let id: tako_network::NetworkId = network.parse()?;
     if super::super::interface_name(&id) != logical {

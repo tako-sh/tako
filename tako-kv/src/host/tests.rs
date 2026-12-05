@@ -22,12 +22,12 @@ fn put(key: &str, json: &str) -> KvRequest {
 fn apps_reach_their_own_bindings_only() {
     let (dir, host) = host();
     let sessions = StoreId::parse("sessions").unwrap();
-    host.register(sessions.clone(), dir.path().join("sessions.redb"))
+    host.register(sessions.clone(), dir.path().join("sessions"))
         .unwrap();
     host.set_bindings(
         "shop/production",
         vec![Binding {
-            tokens: tako_core::BindingTokenHashes::new("token"),
+            token_hash: hash_token("token"),
             store: sessions.clone(),
             home: Home::Local,
         }],
@@ -36,7 +36,7 @@ fn apps_reach_their_own_bindings_only() {
     host.set_bindings(
         "shop/production#release",
         vec![Binding {
-            tokens: tako_core::BindingTokenHashes::new("release-token"),
+            token_hash: hash_token("release-token"),
             store: sessions.clone(),
             home: Home::Local,
         }],
@@ -65,21 +65,9 @@ fn apps_reach_their_own_bindings_only() {
         .call("shop/production", "token", get(&"k".repeat(1025)))
         .unwrap_err();
     assert_eq!(error.code, Some(ErrorCode::InvalidRequest));
-    let replica = tako_core::replica_token("token");
-    assert_eq!(
-        host.call("shop/production", &replica, get("k")).unwrap(),
-        host.call("shop/production", "token", get("k")).unwrap()
-    );
-    for op in [put("k", "2"), KvRequest::Delete { key: "k".into() }] {
-        assert_eq!(
-            host.call("shop/production", &replica, op).unwrap_err().code,
-            Some(ErrorCode::InvalidRequest)
-        );
-    }
     // Revoking the binding ends access.
     host.set_bindings("shop/production", Vec::new());
     assert!(host.call("shop/production", "token", get("k")).is_err());
-    assert!(host.call("shop/production", &replica, get("k")).is_err());
     assert_eq!(
         host.admin(&sessions, get("k")).unwrap(),
         serde_json::json!(r#"{"a":1}"#)
@@ -87,12 +75,41 @@ fn apps_reach_their_own_bindings_only() {
 }
 
 #[test]
+fn overlapping_hosts_observe_commits_deletes_and_restores() {
+    let (dir, old) = host();
+    let next = KvHost::new(HostConfig::default());
+    let id = StoreId::parse("sessions").unwrap();
+    let path = dir.path().join("sessions");
+    old.register(id.clone(), path.clone()).unwrap();
+    next.register(id.clone(), path).unwrap();
+    let key = "session:a/b%2F../日本語";
+    old.admin(&id, put(key, "null")).unwrap();
+    assert_eq!(
+        next.admin(&id, get(key)).unwrap(),
+        serde_json::json!("null")
+    );
+
+    let snapshot = dir.path().join("snapshot.redb");
+    next.export(&id, &snapshot).unwrap();
+    next.admin(&id, KvRequest::Delete { key: key.into() })
+        .unwrap();
+    assert_eq!(old.admin(&id, get(key)).unwrap(), serde_json::Value::Null);
+    old.import(&id, &snapshot, None).unwrap();
+    assert_eq!(
+        next.admin(&id, get(key)).unwrap(),
+        serde_json::json!("null")
+    );
+    old.close_all();
+    next.admin(&id, put(key, "42")).unwrap();
+    assert_eq!(next.admin(&id, get(key)).unwrap(), serde_json::json!("42"));
+}
+
+#[test]
 fn closed_stores_are_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let host = KvHost::new(HostConfig::default());
     let id = StoreId::parse("small").unwrap();
-    host.register(id.clone(), dir.path().join("small.redb"))
-        .unwrap();
+    host.register(id.clone(), dir.path().join("small")).unwrap();
     host.admin(&id, put("k", "1")).unwrap();
     host.close_all();
     let error = host.admin(&id, get("k")).unwrap_err();
@@ -103,7 +120,7 @@ fn closed_stores_are_unavailable() {
 async fn other_servers_forward_with_their_grant() {
     let (dir, home) = host();
     let id = StoreId::parse("sessions").unwrap();
-    home.register(id.clone(), dir.path().join("sessions.redb"))
+    home.register(id.clone(), dir.path().join("sessions"))
         .unwrap();
     home.set_remote_grants("shop/production", BTreeSet::from([id.clone()]), "grant-key");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -117,7 +134,7 @@ async fn other_servers_forward_with_their_grant() {
     let edge = KvHost::new(HostConfig::default());
     let bind = |key: &str| {
         vec![Binding {
-            tokens: tako_core::BindingTokenHashes::new("edge-token"),
+            token_hash: hash_token("edge-token"),
             store: id.clone(),
             home: Home::Remote {
                 upstream,
@@ -126,14 +143,6 @@ async fn other_servers_forward_with_their_grant() {
         }]
     };
     edge.set_bindings("shop/production#release", bind("grant-key"));
-    let replica = tako_core::replica_token("edge-token");
-    assert_eq!(
-        edge.call("shop/production", &replica, get("k"))
-            .unwrap_err()
-            .code,
-        Some(ErrorCode::Unavailable)
-    );
-
     let call = {
         let edge = edge.clone();
         move |request: KvRequest| {
@@ -182,7 +191,7 @@ async fn other_servers_forward_with_their_grant() {
     edge.set_bindings(
         "shop/production",
         vec![Binding {
-            tokens: tako_core::BindingTokenHashes::new("edge-token"),
+            token_hash: hash_token("edge-token"),
             store: id.clone(),
             home: Home::Remote {
                 upstream: gone,
@@ -196,56 +205,50 @@ async fn other_servers_forward_with_their_grant() {
 }
 
 #[test]
-fn stores_share_one_page_cache_budget() {
-    const MIB: usize = 1024 * 1024;
-    let dir = tempfile::tempdir().unwrap();
-    let host = KvHost::new(HostConfig {
-        cache_bytes: 4 * MIB,
-        total_cache_bytes: 10 * MIB,
-        ..HostConfig::default()
-    });
-    let open = |name: &str| {
-        let id = StoreId::parse(name).unwrap();
-        host.register(id.clone(), dir.path().join(format!("{name}.redb")))
-            .unwrap();
-        id
-    };
-    let first = open("first");
-    open("second");
-    assert_eq!(host.cache_bytes(), 8 * MIB);
-    // The third gets what is left, and stores past the budget get none.
-    open("third");
-    assert_eq!(host.cache_bytes(), 10 * MIB);
-    let fourth = open("fourth");
-    assert_eq!(host.cache_bytes(), 10 * MIB);
-    // A store without a cache of its own still serves.
-    host.set_bindings(
-        "shop/production",
-        vec![Binding {
-            tokens: tako_core::BindingTokenHashes::new("token"),
-            store: fourth,
-            home: Home::Local,
-        }],
-    );
-    host.call("shop/production", "token", put("k", r#""v""#))
+fn failed_registration_can_be_retried() {
+    let (dir, host) = host();
+    let id = StoreId::parse("retry").unwrap();
+    let path = dir.path().join("retry");
+    let previous = path.with_extension("redb");
+    std::fs::write(&previous, b"old store").unwrap();
+    assert!(host.register(id.clone(), path.clone()).is_err());
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(&previous).unwrap(), b"old store");
+    std::fs::remove_file(previous).unwrap();
+    std::fs::write(&path, b"wrong type").unwrap();
+    assert!(host.register(id.clone(), path.clone()).is_err());
+    std::fs::remove_file(&path).unwrap();
+    host.register(id.clone(), path).unwrap();
+    assert!(host.size_bytes(&id).unwrap() > 0);
+}
+
+#[test]
+fn second_process_commits_and_exits_while_first_host_is_open() {
+    const CHILD_PATH: &str = "TAKO_TEST_KV_LIMEBASE_HANDOFF";
+    let id = StoreId::parse("sessions").unwrap();
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        let host = KvHost::new(HostConfig::default());
+        host.register(id.clone(), path.into()).unwrap();
+        assert_eq!(host.admin(&id, get("k")).unwrap(), serde_json::json!("1"));
+        host.admin(&id, put("k", "2")).unwrap();
+        // Simulate an exit without running destructors after the acknowledgment.
+        std::process::exit(0);
+    }
+    let (dir, host) = host();
+    let path = dir.path().join("sessions");
+    host.register(id.clone(), path.clone()).unwrap();
+    host.admin(&id, put("k", "1")).unwrap();
+    host.snapshot(&id, &dir.path().join("snapshot.redb"))
         .unwrap();
-    assert_eq!(
-        host.call("shop/production", "token", get("k")).unwrap(),
-        serde_json::json!(r#""v""#)
-    );
-    // Closing a store returns its share.
-    host.unregister(&first).unwrap();
-    assert_eq!(host.cache_bytes(), 6 * MIB);
-    open("fifth");
-    assert_eq!(host.cache_bytes(), 10 * MIB);
-    // A store that fails to open holds nothing.
-    std::fs::write(dir.path().join("plain"), "").unwrap();
-    let broken = StoreId::parse("broken").unwrap();
-    assert!(
-        host.register(broken, dir.path().join("plain/broken.redb"))
-            .is_err()
-    );
-    assert_eq!(host.cache_bytes(), 10 * MIB);
-    host.close_all();
-    assert_eq!(host.cache_bytes(), 0);
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "host::tests::second_process_commits_and_exits_while_first_host_is_open",
+        ])
+        .env(CHILD_PATH, path)
+        .status()
+        .unwrap();
+    assert!(result.success());
+    assert!(host.has_changes(&id));
+    assert_eq!(host.admin(&id, get("k")).unwrap(), serde_json::json!("2"));
 }

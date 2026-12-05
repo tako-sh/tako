@@ -59,7 +59,7 @@ tako: Tako {
   direction: down
 
   server: tako-server
-  runs: workflows.db
+  runs: workflows.sqlite
   sub: Worker subprocess
 
   server -> runs: persist

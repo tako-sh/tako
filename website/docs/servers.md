@@ -35,7 +35,7 @@ tako network server add ubuntu@203.0.113.10 --network production --name edge
 tako network status production --json
 ```
 
-Replace the example IP with your server's reachable address. Bootstrap installs the native network components over administrator SSH, generates server keys on the host, enrolls its membership, and starts the service. Without an explicit SSH user, Tako uses `root`. With no host in an interactive terminal, Tako prompts for `admin@host`.
+Replace the example IP with your server's reachable address. Bootstrap requires an SSH server supporting `mlkem768x25519-sha256` (OpenSSH 9.9+). It installs the native network components over administrator SSH, generates server keys on the host, enrolls its membership, and starts the service. Without an explicit SSH user, Tako uses `root`. With no host in an interactive terminal, Tako prompts for `admin@host`.
 
 `--network` selects the network by this machine's alias or its stable ID. If omitted, Tako uses this machine's only network, or asks in an interactive terminal when there are several. Create or join a network first; without a terminal and with several networks, pass `--network`. `--ssh-key` selects the bootstrap key. The bootstrap SSH host and the key's absolute path are saved locally for subsequent reload, upgrade, and remove commands on this workstation. These SSH settings are scoped to the server and local network identity and are not exported with network membership. Use `--port` for a custom SSH port and `--http-port` / `--https-port` for public listeners (defaults `80` / `443`). `--wireguard-endpoint` overrides the advertised IP and UDP port (default: the host's IP on UDP `51820`); it does not change the saved SSH host.
 
@@ -45,7 +45,7 @@ Allow the configured HTTPS port for management and the WireGuard UDP endpoint fo
 
 Tako manages its own WireGuard network. Provider selection and Tailscale/NetBird integrations have been removed. The `--vpn`, `--no-test`, `--install`, and server `--description` flags are no longer available.
 
-To replace an old installation, preserve its app data and keys, create a Tako network, and re-enroll each server with the command above. Set each environment's network ID in `tako.toml` or let its next deploy record it. File-based inventories and their old `[[servers]]` entries are no longer read. To preserve placement in each project, set the environment’s `servers` list to the corresponding enrolled server names. Older native identities also need fresh enrollment; see [Native networks](/networks/) for the version-2 identity boundary.
+Set each environment's network ID in `tako.toml` or let its next deploy record it. To select placement in each project, set the environment’s `servers` list to the enrolled server names.
 
 ### Install directly on the server
 
@@ -92,7 +92,7 @@ route = "app.example.com"
 servers = ["edge"]
 ```
 
-The network itself is set in `[envs.<env>].network` in `tako.toml`, explicitly or by the environment's first deploy. See [Deployment](/deployment/#configure-an-environment). A full-access deploy provisions channel and workflow databases on the selected app targets. To choose their names, set `[envs.<env>.channels].db` and `[envs.<env>.workflows].db`; see [Channels](/channels/#deploy-replay-storage) and [Workflows](/workflows/#storage-and-multiple-servers).
+The network itself is set in `[envs.<env>].network` in `tako.toml`, explicitly or by the environment's first deploy. See [Deployment](/deployment/#configure-an-environment). On a network with one trusted server, deploy creates the databases that channels and workflows need. On a larger network, create them with `tako db create <name> --server <server>` and name them in `[envs.<env>.channels].db` and `[envs.<env>.workflows].db`; see [Channels](/channels/#deploy-replay-storage) and [Workflows](/workflows/#storage-and-multiple-servers).
 
 ## Verify access
 

@@ -95,6 +95,9 @@ pub enum KvCommands {
         /// Snapshot ID from `tako kv backups`
         #[arg(long)]
         snapshot: Option<String>,
+        /// Recover onto another server, which becomes the store's server
+        #[arg(long)]
+        server: Option<String>,
         /// Skip confirmation prompt
         #[arg(short = 'y', long = "yes")]
         yes: bool,
@@ -124,6 +127,10 @@ pub enum KvCommands {
     Delete {
         /// Store name
         name: String,
+        /// Delete only the copy left on this server after
+        /// `restore --server` moved the store elsewhere
+        #[arg(long)]
+        server: Option<String>,
         /// Skip the confirmation
         #[arg(long, short)]
         yes: bool,
@@ -216,11 +223,23 @@ async fn run_async(
             name,
             latest: _,
             snapshot,
+            server,
             yes,
-        } => db::restore(&ctx, &name, snapshot, None, yes, DatabaseEngine::Kv).await,
+        } => {
+            db::restore(
+                &ctx,
+                &name,
+                snapshot,
+                None,
+                server.as_deref(),
+                yes,
+                DatabaseEngine::Kv,
+            )
+            .await
+        }
         KvCommands::Import { name, file, yes } => {
             ctx.require_admin()?;
-            let (_, home) = ctx.resource(&name, DatabaseEngine::Kv).await?;
+            let (_, home) = ctx.resource(&name, DatabaseEngine::Kv)?;
             db::confirm(
                 &format!("Replace every key of {name} with {}?", file.display()),
                 "Apps keep using the current keys until the import replaces them all at once. A snapshot of the current contents is taken first when backups are configured.",
@@ -236,7 +255,7 @@ async fn run_async(
         }
         KvCommands::Export { name, file } => {
             ctx.require_admin()?;
-            let (_, home) = ctx.resource(&name, DatabaseEngine::Kv).await?;
+            let (_, home) = ctx.resource(&name, DatabaseEngine::Kv)?;
             if output::is_dry_run() {
                 return db::dry_run(
                     &format!("Export {name} to {}", file.display()),
@@ -245,7 +264,12 @@ async fn run_async(
             }
             db::transfer::export(&home, &name, &file, DatabaseEngine::Kv).await
         }
-        KvCommands::Delete { name, yes } => db::delete(&ctx, &name, yes, DatabaseEngine::Kv).await,
+        KvCommands::Delete { name, server, yes } => match server {
+            Some(server) => {
+                db::delete_old_copy(&ctx, &name, &server, yes, DatabaseEngine::Kv).await
+            }
+            None => db::delete(&ctx, &name, yes, DatabaseEngine::Kv).await,
+        },
     }
 }
 
@@ -255,7 +279,7 @@ async fn query(
     request: KvRequest,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     ctx.require_admin()?;
-    let (_, home) = ctx.resource(name, DatabaseEngine::Kv).await?;
+    let (_, home) = ctx.resource(name, DatabaseEngine::Kv)?;
     send(
         &home,
         Command::QueryKv {

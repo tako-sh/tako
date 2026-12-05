@@ -95,7 +95,7 @@ export function defineStore(name: string, input: unknown): unknown {
     config.offline &&
     Object.freeze({
       maxAgeMs: config.offline.maxAgeMs,
-      version: config.offline.version ?? "1",
+      version: config.offline.version ?? "0",
     });
   if (
     offline &&

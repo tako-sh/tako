@@ -41,10 +41,10 @@ Use `{ shared: true }` on every operation that addresses a shared key. For examp
 
 ```ts
 // Catalog worker
-await tako.cache.put("catalog:v1:42", product, { ttl: 60_000, shared: true });
+await tako.cache.put("catalog:42", product, { ttl: 60_000, shared: true });
 // API app on the same server, in the same environment
-const cached = await tako.cache.get<Product>("catalog:v1:42", { shared: true });
-await tako.cache.delete("catalog:v1:42", { shared: true });
+const cached = await tako.cache.get<Product>("catalog:42", { shared: true });
+await tako.cache.delete("catalog:42", { shared: true });
 ```
 
 Without `shared: true`, the same key is private to the app. There is no fallback between the two stores. Any app in that server/environment can read, overwrite, or delete a shared entry. The shared store has its own 64 MiB budget across those apps and survives individual app restores. Locally, projects share only when using the same Tako home and environment.

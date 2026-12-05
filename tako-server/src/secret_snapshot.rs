@@ -115,6 +115,8 @@ impl Resolved {
                         (stored.access_key_id.value, stored.secret_access_key.value),
                     );
                 }
+                // Legacy app data archive keys, which nothing uses any more.
+                RecordKind::BackupKey | RecordKind::BackupActive => {}
                 RecordKind::Database | RecordKind::DatabaseKey => {}
             }
         }
@@ -262,9 +264,27 @@ async fn read(
     if let Some(snapshot) = test_file::read(data_dir, scope)? {
         return Ok(snapshot);
     }
+    read_native(data_dir, scope, published).await
+}
+
+#[cfg(target_os = "linux")]
+async fn read_native(
+    data_dir: &Path,
+    scope: &tako_network::AppEnv,
+    published: &[PublishedVersion],
+) -> Result<ScopeSecrets, String> {
     crate::native_agent::scope_secrets(data_dir, scope.clone(), published.to_vec())
         .await
         .map_err(|error| format!("Could not read this app environment's secrets: {error}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn read_native(
+    _: &Path,
+    _: &tako_network::AppEnv,
+    _: &[PublishedVersion],
+) -> Result<ScopeSecrets, String> {
+    Err("Reading an app environment's secrets requires a Linux server.".to_string())
 }
 
 /// Debug builds only: tests that run without a network agent put an app

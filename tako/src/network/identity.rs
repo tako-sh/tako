@@ -9,9 +9,11 @@ use super::{Profile, Result};
 use crate::config::LocalNetwork;
 
 pub(crate) const ENV: &str = "TAKO_CLIENT_IDENTITY";
-const PREFIX: &str = "tako-identity-v1-";
+const PREFIX: &str = "tako-identity-v0-";
 /// GitHub limits a secret to 48 KiB.
 const MAX_BYTES: usize = 48 * 1024;
+// Bound expansion independently of the compressed environment-variable limit.
+const MAX_JSON_BYTES: usize = super::MAX_JSON_BYTES + 64 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,10 +36,21 @@ pub(crate) fn encode(alias: &LocalNetwork) -> Result<Zeroizing<String>> {
     let keys = Zeroizing::new(std::fs::read_to_string(super::keys_path(
         &profile.request().request_id,
     )?)?);
-    let json = Zeroizing::new(serde_json::to_vec(&Contents { profile, keys })?);
+    encode_contents(&Contents { profile, keys })
+}
+
+fn encode_contents(contents: &Contents) -> Result<Zeroizing<String>> {
+    let json = Zeroizing::new(serde_json::to_vec(contents)?);
+    if json.len() > MAX_JSON_BYTES {
+        return Err("Client identity is too large".into());
+    }
+    // A profile repeats enrollment records and server pins. Compression preserves
+    // all validation material while keeping PQ identities usable as CI secrets.
+    // This is an encoding, not encryption: the entire identity remains secret.
+    let compressed = Zeroizing::new(zstd::bulk::compress(&json, 3)?);
     let identity = Zeroizing::new(format!(
         "{PREFIX}{}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&*json)
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&*compressed)
     ));
     if identity.len() > MAX_BYTES {
         return Err(format!(
@@ -61,17 +74,21 @@ pub(crate) fn network_of(value: &str) -> Result<tako_network::NetworkDescriptor>
 }
 
 fn decode(value: &str) -> Result<Contents> {
+    if value.len() > MAX_BYTES {
+        return Err("Client identity is too large".into());
+    }
     let encoded = value
         .trim()
         .strip_prefix(PREFIX)
-        .ok_or("Not a Tako client identity, or one from a newer Tako version")?;
-    if encoded.len() > MAX_BYTES * 2 {
-        return Err("Client identity is too large".into());
-    }
-    let json = Zeroizing::new(
+        .ok_or("Unsupported Tako client identity format")?;
+    let compressed = Zeroizing::new(
         base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(encoded)
             .map_err(|_| "Client identity is malformed")?,
+    );
+    let json = Zeroizing::new(
+        zstd::bulk::decompress(&compressed, MAX_JSON_BYTES)
+            .map_err(|_| "Client identity is malformed or expands beyond its limit")?,
     );
     Ok(serde_json::from_slice(&json).map_err(|_| "Client identity is malformed")?)
 }
@@ -277,6 +294,129 @@ impl Drop for SuspendedKeys {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ci_identity_round_trip_fits_with_three_members_and_pq_certificates() {
+        use tako_network::{DeviceKind, LocalDeviceKeys, MemberKind, ServerIdentity};
+
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = crate::network::tests::fixture();
+        let Profile::Active { mut profile } = fixture.profile else {
+            unreachable!()
+        };
+        // Use the actual server certificate/key sizes, not the small classical
+        // certificate used by the generic CLI fixture.
+        profile
+            .snapshot
+            .members
+            .retain(|member| matches!(member.kind, MemberKind::Laptop));
+        let server = ServerIdentity::prepare(
+            directory.path().join("server"),
+            profile.snapshot.network.id.clone(),
+            "server".parse().unwrap(),
+            "192.0.2.1:51820".parse().unwrap(),
+            fixture.keys.ssh_public_key().unwrap(),
+            22,
+            443,
+        )
+        .unwrap();
+        let owner = profile.snapshot.network.initial_admin.clone();
+        crate::network::tests::add_member(
+            &mut profile.snapshot,
+            server.keys(),
+            server.request().clone(),
+            MemberKind::Server(server.server_info().clone()),
+            Some(owner.clone()),
+        );
+        profile.trusted_servers = std::collections::BTreeMap::from([(
+            server.request().device_id.as_ref().unwrap().clone(),
+            server.server_info().clone(),
+        )]);
+        let keys = LocalDeviceKeys::generate().unwrap();
+        let request = keys
+            .enrollment_request(
+                Some(profile.snapshot.network.id.clone()),
+                DeviceKind::Laptop,
+                "ci".parse().unwrap(),
+            )
+            .unwrap();
+        crate::network::tests::add_member(
+            &mut profile.snapshot,
+            &keys,
+            request.clone(),
+            MemberKind::Laptop,
+            Some(owner),
+        );
+        profile.request = request;
+        let key_path = directory.path().join("ci.keys");
+        keys.save_new(&key_path).unwrap();
+        let contents = Contents {
+            profile: Profile::Active { profile },
+            keys: Zeroizing::new(std::fs::read_to_string(key_path).unwrap()),
+        };
+        contents.profile.validate(&keys).unwrap();
+        let json = Zeroizing::new(serde_json::to_vec(&contents).unwrap());
+        assert!(
+            json.len().div_ceil(3) * 4 > MAX_BYTES,
+            "old uncompressed encoding must exceed the secret limit"
+        );
+        let encoded = encode_contents(&contents).unwrap();
+        assert!(encoded.len() <= MAX_BYTES);
+        let decoded = decode(&encoded).unwrap();
+        assert_eq!(*decoded.keys, *contents.keys);
+        assert_eq!(
+            serde_json::to_value(&decoded.profile).unwrap(),
+            serde_json::to_value(&contents.profile).unwrap()
+        );
+        let imported_path = directory.path().join("imported.keys");
+        crate::network::write_bytes(&imported_path, decoded.keys.as_bytes(), false).unwrap();
+        let imported_keys = LocalDeviceKeys::load(&imported_path).unwrap();
+        decoded.profile.validate(&imported_keys).unwrap();
+        decoded
+            .profile
+            .validate_for_storage(&imported_keys)
+            .unwrap();
+
+        // The stored private PQ signing key must match, even when every other
+        // private key and the signed public profile are unchanged.
+        let other_path = directory.path().join("other.keys");
+        LocalDeviceKeys::generate()
+            .unwrap()
+            .save_new(&other_path)
+            .unwrap();
+        let other: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(other_path).unwrap()).unwrap();
+        let mut changed: serde_json::Value = serde_json::from_str(&decoded.keys).unwrap();
+        changed["signing_private_key"] = other["signing_private_key"].clone();
+        crate::network::write_bytes(&imported_path, &serde_json::to_vec(&changed).unwrap(), true)
+            .unwrap();
+        let mismatched = LocalDeviceKeys::load(&imported_path).unwrap();
+        assert!(decoded.profile.validate_for_storage(&mismatched).is_err());
+        assert!(decoded.profile.validate(&mismatched).is_err());
+    }
+
+    #[test]
+    fn identity_decoding_bounds_input_and_expansion_and_rejects_broken_frames() {
+        assert!(decode(&"x".repeat(MAX_BYTES + 1)).is_err());
+        assert!(decode("tako-identity-v0-e30").is_err());
+        for bytes in [
+            b"not zstd".to_vec(),
+            zstd::bulk::compress(b"{}", 3).unwrap(),
+        ] {
+            let value = format!(
+                "{PREFIX}{}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes)
+            );
+            assert!(decode(&value).is_err());
+        }
+        let oversized = zstd::bulk::compress(&vec![b' '; MAX_JSON_BYTES + 1], 3).unwrap();
+        let value = format!(
+            "{PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&oversized)
+        );
+        assert!(value.len() < MAX_BYTES);
+        assert!(decode(&value).is_err());
+    }
+
     // Re-runs this test in a child whose initial environment holds a fake
     // identity, as a `tako` process started with one would.
     #[cfg(target_os = "linux")]
@@ -353,11 +493,16 @@ mod tests {
 
     #[test]
     fn identities_and_invitations_are_told_apart_by_prefix() {
-        assert!(is_identity("  tako-identity-v1-abc"));
+        assert!(is_identity("  tako-identity-v0-abc"));
         assert!(!is_identity("tako-invite-abc"));
-        let error = store("tako-identity-v9-abc", None).unwrap_err().to_string();
-        assert!(error.contains("newer Tako version"), "{error}");
-        let error = store("tako-identity-v1-!!!", None).unwrap_err().to_string();
+        let error = store("tako-identity-unsupported-abc", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Unsupported Tako client identity format"),
+            "{error}"
+        );
+        let error = store("tako-identity-v0-!!!", None).unwrap_err().to_string();
         assert!(error.contains("malformed"), "{error}");
     }
 }

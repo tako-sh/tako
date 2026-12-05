@@ -128,7 +128,7 @@ func TestStoreLoadPassesTrustedContextAndOfflinePolicy(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if len(body.Data) != 1 || body.Data[0]["id"] != "message-1" || body.Offline.MaxAgeMs != 60_000 || body.Offline.Version != "1" {
+	if len(body.Data) != 1 || body.Data[0]["id"] != "message-1" || body.Offline.MaxAgeMs != 60_000 || body.Offline.Version != "0" {
 		t.Fatalf("unexpected data/offline policy: %#v", body)
 	}
 }

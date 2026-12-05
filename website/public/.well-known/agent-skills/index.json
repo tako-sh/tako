@@ -6,28 +6,28 @@
       "type": "framework",
       "description": "Build, run, deploy, and debug Tako applications. Use for projects with tako.toml, tako.sh imports, the Tako Go or Rust SDK, or tasks involving Tako local HTTPS, deployments, logs, routing, typed HTTP contracts, secrets, storage, hosted databases, KV stores, channels, presence, stores, and workflows.",
       "url": "https://tako.sh/.well-known/agent-skills/tako/SKILL.md",
-      "sha256": "036ca272700e22cce9b3c3be81d433d5464887b4c23ad47b3d1297b5829efcff"
+      "sha256": "26c03a741712d1ff3ba04f831dcbe9be5e922a9daf708063d07ac23b970433c8"
     },
     {
       "name": "tako-sdk-go",
       "type": "framework",
       "description": "tako.sh Go SDK: ListenAndServe for http.Handler, Listener for custom servers, typed secrets via tako generate, authenticated presence and live Stores with cached offline reads.",
       "url": "https://tako.sh/.well-known/agent-skills/tako-sdk-go/SKILL.md",
-      "sha256": "29849f0b4f5d30e1385debf825a252919294ba4218b241c93b689f4d9363074a"
+      "sha256": "8cf925a5ddab33c8bb1dcfe373bc51617171afa1a50e157fe139a8d6dc267157"
     },
     {
       "name": "tako-sdk-js",
       "type": "framework",
       "description": "tako.sh SDK: fetch handler interface, tako runtime object, generated tako.d.ts type augmentation, defineChannel/definePresence/defineStore/defineWorkflow, replay recovery, live data and offline reads, Vite and Next.js adapters.",
       "url": "https://tako.sh/.well-known/agent-skills/tako-sdk-js/SKILL.md",
-      "sha256": "922bc8fb19e9b4610676d6a7e66797ea46178a2380092430a06cb81bbec0b7d6"
+      "sha256": "aa83526b219a1df8ba657b94254b9486ff8190a7ed11af3f3d8ed75cf3f14015"
     },
     {
       "name": "tako-sdk-rust",
       "type": "framework",
       "description": "tako.sh Rust SDK: bootstrap secrets, listener binding, and Axum serving with Tako internal status handling, authenticated presence, and live Stores with cached offline reads.",
       "url": "https://tako.sh/.well-known/agent-skills/tako-sdk-rust/SKILL.md",
-      "sha256": "fe52dc4e87ffe520516741bf766f1a48fe22fc47b465d1b3087456adec6cb9f9"
+      "sha256": "f730a4f651f40266227740beab88ccd1f8761de30e17c28a6d4ac8fc5964475c"
     }
   ]
 }

@@ -67,4 +67,4 @@ module added. To reproduce it, create a detached worktree at that revision, copy
 `tunnel_benchmark.rs`, add its `#[cfg(test)]` module declaration to `tunnel.rs`,
 make the test helper `tunnel_state_with_app` visible with `pub(super)`, and remove
 the `bytes` field from the harness's `ResponseCredit` message. No baseline
-transport implementation changes are needed. The candidate uses protocol v2.
+transport implementation changes are needed. The candidate uses the byte-window transport.

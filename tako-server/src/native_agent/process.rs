@@ -1,14 +1,20 @@
 //! Own only children returned by our Command::spawn. Never discover/kill PIDs.
 use super::{AgentError, MAX_HELPER_BYTES, Result};
-
+use sha2::{Digest, Sha256};
 use std::{
-    io::Read,
+    fs::OpenOptions,
+    io::{Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 use tako_network::NodeConfig;
 
+const CORROSION: &str = "/usr/local/libexec/tako/corrosion";
 const HELPER: &str = "/usr/local/libexec/tako/tako-network-helper";
 const POLL: Duration = Duration::from_millis(25);
 pub(super) struct OwnedChild {
@@ -16,6 +22,77 @@ pub(super) struct OwnedChild {
 }
 
 impl OwnedChild {
+    pub(super) fn corrosion(config: &NodeConfig, data_dir: &std::path::Path) -> Result<Self> {
+        // Installer controls the executable and all its ancestors. Never execute
+        // a user-writable substitute, even if its bytes have the expected digest.
+        for directory in [
+            "/usr",
+            "/usr/local",
+            "/usr/local/libexec",
+            "/usr/local/libexec/tako",
+        ] {
+            let meta = std::fs::symlink_metadata(directory)?;
+            if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+                return Err(AgentError::Invalid("unsafe Corrosion installation"));
+            }
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(CORROSION)?;
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != 0
+            || meta.mode() & 0o022 != 0
+            || meta.len() > tako_network::node_config::MAX_CORROSION_BINARY_BYTES
+        {
+            return Err(AgentError::Invalid("unsafe Corrosion executable"));
+        }
+        let mut digest = Sha256::new();
+        let mut chunk = [0u8; 65536];
+        loop {
+            let n = file.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&chunk[..n]);
+        }
+        if hex::encode(digest.finalize()) != config.corrosion_binary_sha256 {
+            return Err(AgentError::Invalid(
+                "Corrosion executable checksum mismatch",
+            ));
+        }
+        // Execute the exact verified inode even during an installer rename.
+        let executable = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let mut command = Command::new(executable);
+        kill_with_agent(&mut command);
+        let child = command
+            .arg("--config")
+            .arg(config.network_dir(data_dir).join("corrosion.toml"))
+            .arg("agent")
+            // Corrosion permits environment config overrides. Clear them all.
+            .env_clear()
+            .env("RUST_LOG", "warn")
+            .current_dir(config.network_dir(data_dir))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(Self { child: Some(child) })
+    }
+    pub(super) fn running(&mut self) -> Result<bool> {
+        let Some(child) = &mut self.child else {
+            return Ok(false);
+        };
+        if child.try_wait()?.is_some() {
+            self.child = None;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+    /// Forced kill is an error even after successful reaping. Callers may retry
+    /// only after inspecting `running`; they must retain/report the timeout.
     pub(super) fn stop(&mut self) -> Result<()> {
         self.stop_with_deadlines(Duration::from_secs(15), Duration::from_secs(5))
     }
@@ -107,7 +184,12 @@ pub(super) fn apply(config: &NodeConfig, desired: &[u8]) -> Result<DnsStatus> {
         .arg("apply")
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
-    let bytes = bounded_output(command, Duration::from_secs(45), MAX_HELPER_BYTES)?;
+    let bytes = bounded_output_with_input(
+        command,
+        Duration::from_secs(45),
+        MAX_HELPER_BYTES,
+        Some(desired),
+    )?;
     let dns = validate_helper_response(config, desired, &bytes)?;
     dns.report();
     Ok(dns)
@@ -181,11 +263,25 @@ pub(super) fn validate_helper_response(
 
 /// Pipes are nonblocking and drained with one byte cap; no unbounded output
 /// reader threads or `wait_with_output`. A timeout kills/reaps only our client.
-fn bounded_output(mut command: Command, timeout: Duration, limit: usize) -> Result<Vec<u8>> {
+#[cfg(test)]
+fn bounded_output(command: Command, timeout: Duration, limit: usize) -> Result<Vec<u8>> {
+    bounded_output_with_input(command, timeout, limit, None)
+}
+
+fn bounded_output_with_input(
+    mut command: Command,
+    timeout: Duration,
+    limit: usize,
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     use std::os::fd::AsRawFd;
     kill_with_agent(&mut command);
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
@@ -194,6 +290,16 @@ fn bounded_output(mut command: Command, timeout: Duration, limit: usize) -> Resu
         .take()
         .ok_or(AgentError::Invalid("missing child stdout"))?;
     let mut owned = OwnedChild { child: Some(child) };
+    let mut writer = owned.child.as_mut().unwrap().stdin.take();
+    if let Some(writer) = &writer {
+        let flags = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) }
+                < 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
     let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
     if flags < 0
         || unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
@@ -203,7 +309,24 @@ fn bounded_output(mut command: Command, timeout: Duration, limit: usize) -> Resu
     let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
     let mut eof = false;
+    let mut remaining = input.unwrap_or_default();
     loop {
+        if let Some(pipe) = &mut writer {
+            match pipe.write(remaining) {
+                Ok(size) => {
+                    remaining = &remaining[size..];
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error.into()),
+            }
+            if remaining.is_empty() {
+                writer = None;
+            }
+        }
         let mut chunk = [0u8; 4096];
         match pipe.read(&mut chunk) {
             Ok(0) => eof = true,
@@ -244,6 +367,7 @@ mod tests {
             &fixture.config,
             &fixture.keys,
             &fixture.config.bootstrap,
+            &super::super::tests::leases(&fixture.config.bootstrap, 2),
             2,
             false,
         )

@@ -33,7 +33,7 @@ export default defineStore("messages", {
     });
     return rows.map((row) => ({ id: row.id, text: row.text }));
   },
-  offline: { maxAgeMs: 60 * 60 * 1000, version: "1" },
+  offline: { maxAgeMs: 60 * 60 * 1000, version: "0" },
 });
 ```
 
@@ -61,7 +61,7 @@ messages := tako.RegisterStore("messages", tako.StoreDefinition{
         if err := json.Unmarshal(input.Params, &params); err != nil { return nil, err }
         return listMessages(ctx, params.ChatID, input.Subject)
     },
-    Offline: &tako.StoreOfflineConfig{MaxAgeMs: 3_600_000, Version: "1"},
+    Offline: &tako.StoreOfflineConfig{MaxAgeMs: 3_600_000, Version: "0"},
 })
 
 // After the database transaction commits:
@@ -123,7 +123,7 @@ export function Messages({
     params: { chatId },
     authorization: token,
     cacheScope: userId,
-    cacheVersion: "1",
+    cacheVersion: "0",
   });
 
   if (!data && status === "loading") return <p>Loading messages…</p>;
@@ -251,7 +251,7 @@ The same React and browser APIs work with JavaScript, Go, and Rust backends.
 
 `tako dev` discovers and watches JavaScript store definitions under `<app_root>/stores/`, restarts the app when they change, and refreshes generated metadata. Store reads and subscriptions enforce the same params validation and authorization as production. Channel and presence subscriptions are authorized the same way.
 
-The dev daemon keeps notifications in the project's dev replay database, `.tako/data/tako/channels.db`. In production, invalidations use the environment's [channel replay database](/channels/#deploy-replay-storage), a hosted Turso SQL database. Every server running the app reads the same bounded history from its home. Two apps selecting one database still have separate invalidations. This database stores notifications, not loader results or application records. After a cutover, restore, or missed notification, the client reconnects and reloads the authorized snapshot from your loader.
+The dev daemon keeps notifications in the project's dev replay database, `.tako/data/tako/channels.sqlite`. In production, invalidations use the environment's [channel replay database](/channels/#deploy-replay-storage), a hosted SQLite database. Every server running the app reads the same bounded history from its home. Two apps selecting one database still have separate invalidations. This database stores notifications, not loader results or application records. After a cutover, restore, or missed notification, the client reconnects and reloads the authorized snapshot from your loader.
 
 Use [Channels](/channels/) for application events, [Presence](/presence/) for current membership, and Stores for live data reads with optional offline caching.
 

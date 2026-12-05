@@ -9,7 +9,7 @@ Images are sneaky infrastructure.
 
 Your app starts with a few uploads in `public/`, object storage, or a CDN bucket. Then someone wants avatars cropped square, gallery photos capped at a sensible width, optional AVIF for image-heavy pages, private message attachments, and cache headers that do not accidentally make a user's photo reusable in the wrong place. Suddenly "show this image" has become a second platform.
 
-Tako now ships that image service in the app boundary you already own. Keep originals wherever your app keeps images; server-side TypeScript can call `createImageUrl()` from `tako.sh/server`, hand the signed path to the browser, and let `tako-server` verify, resize, encode, and cache the response under `/_tako/image/v1/...`. Storage stays yours. Transformation and policy move into Tako. No separate optimizer service. No query-string soup.
+Tako now ships that image service in the app boundary you already own. Keep originals wherever your app keeps images; server-side TypeScript can call `createImageUrl()` from `tako.sh/server`, hand the signed path to the browser, and let `tako-server` verify, resize, encode, and cache the response under `/_tako/image/v0/...`. Storage stays yours. Transformation and policy move into Tako. No separate optimizer service. No query-string soup.
 
 ## One helper signs the contract
 
@@ -24,7 +24,7 @@ const photo = createImageUrl("/photos/p_123.jpg");
 That signs a private WebP URL with maximum width `1200`, quality `75`, a 7-day expiration, and 7-day browser-only caching. The return value is a path on your own app:
 
 ```txt
-/_tako/image/v1/<payload>.<signature>
+/_tako/image/v0/<payload>.<signature>
 ```
 
 The browser never sees the signing secret. Your server code receives the app-scoped image secret through Tako's fd 3 bootstrap envelope, the SDK signs a compact payload, and the proxy verifies the signature before it fetches or decodes any image bytes. If someone tampers with width, source, quality, expiration, format, or cache policy, the signature stops matching.
@@ -113,7 +113,7 @@ app: "TypeScript server code" {
 browser: Browser {
   style.fill: "#9BC4B6"
 }
-proxy: "Tako proxy\n/_tako/image/v1" {
+proxy: "Tako proxy\n/_tako/image/v0" {
   style.fill: "#E88783"
 }
 source: "public/ or app backend" {

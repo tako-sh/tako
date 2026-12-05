@@ -193,6 +193,14 @@ impl std::fmt::Debug for SniCertResolver {
 
 #[async_trait]
 impl TlsAccept for SniCertResolver {
+    async fn handshake_complete_callback(
+        &self,
+        ssl: &SslRef,
+    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        super::native::authenticated(ssl)
+            .map(|value| Arc::new(value) as Arc<dyn std::any::Any + Send + Sync>)
+    }
+
     async fn certificate_callback(&self, ssl: &mut SslRef) {
         // Get the SNI hostname from the TLS handshake
         let sni_hostname = match ssl.servername(openssl::ssl::NameType::HOST_NAME) {

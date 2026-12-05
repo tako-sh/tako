@@ -135,7 +135,7 @@ export function storeIdentity(name: string, options: StoreOptions): string {
     normalizedParams(options.params),
     normalizedHeaders(options),
     options.cacheScope,
-    options.cacheVersion ?? "1",
+    options.cacheVersion ?? "0",
     options.enabled !== false,
   ]);
 }
@@ -214,7 +214,7 @@ export class Store<T = unknown> {
           name,
           this.params,
           options.cacheScope,
-          options.cacheVersion ?? "1",
+          options.cacheVersion ?? "0",
         ])
       : undefined;
   }
@@ -465,7 +465,7 @@ export class Store<T = unknown> {
       });
       this.scheduleExpiry();
       if (this.cacheKey) {
-        if (policy && policy.version === (this.options.cacheVersion ?? "1")) {
+        if (policy && policy.version === (this.options.cacheVersion ?? "0")) {
           const entry: StoreCacheEntry = {
             key: this.cacheKey,
             scope: this.options.cacheScope!,
@@ -531,7 +531,7 @@ export class Store<T = unknown> {
       if (
         entry.key !== this.cacheKey ||
         entry.scope !== this.options.cacheScope ||
-        entry.version !== (this.options.cacheVersion ?? "1") ||
+        entry.version !== (this.options.cacheVersion ?? "0") ||
         !Number.isFinite(entry.savedAt) ||
         !Number.isFinite(entry.expiresAt) ||
         entry.savedAt > Date.now() ||

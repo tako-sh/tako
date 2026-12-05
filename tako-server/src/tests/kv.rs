@@ -43,16 +43,17 @@ async fn error(state: &ServerState, command: Command) -> String {
 }
 
 async fn create(state: &ServerState, name: &str, engine: DatabaseEngine) {
-    state
-        .create_test_database(
-            name.into(),
+    ok(
+        state,
+        Command::CreateDatabase {
+            name: name.into(),
             engine,
-            GENERATION.into(),
-            BASE64.encode([7u8; 32]),
-            None,
-        )
-        .await
-        .unwrap();
+            generation: GENERATION.into(),
+            backup_key_base64: BASE64.encode([7u8; 32]),
+            backup: None,
+        },
+    )
+    .await;
 }
 
 async fn query(state: &ServerState, name: &str, request: KvRequest) -> Response {
@@ -83,15 +84,10 @@ async fn put(state: &ServerState, name: &str, key: &str, json: &str, ttl_ms: Opt
     }
 }
 
-fn binding(state: &ServerState, name: &str, engine: DatabaseEngine) -> DatabaseBinding {
+fn binding(name: &str, engine: DatabaseEngine) -> DatabaseBinding {
     DatabaseBinding {
         name: name.into(),
-        generation: state
-            .state_store
-            .get_database(name)
-            .unwrap()
-            .unwrap()
-            .generation,
+        server: String::new(),
         peer_key: None,
         engine,
     }
@@ -143,7 +139,13 @@ async fn kv_stores_are_created_queried_and_deleted() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
     create(&state, "sessions", DatabaseEngine::Kv).await;
-    assert!(state.databases.kv_path("sessions").is_file());
+    assert!(
+        state
+            .databases
+            .kv_path("sessions")
+            .join("data/main.db")
+            .is_file()
+    );
     assert!(!state.databases.database_path("sessions").exists());
 
     put(&state, "sessions", "challenge:1", r#""abc""#, Some(60_000)).await;
@@ -188,7 +190,7 @@ async fn kv_stores_are_created_queried_and_deleted() {
     assert!(info["size_bytes"].as_u64().unwrap() > 0);
     assert!(info["backup"].is_null());
 
-    // KV bindings reject SQL requests.
+    // SQL and migrations are SQLite's.
     assert!(
         error(
             &state,
@@ -200,31 +202,37 @@ async fn kv_stores_are_created_queried_and_deleted() {
         .await
         .contains("is a KV store")
     );
-    create(&state, "main", DatabaseEngine::Turso).await;
+    create(&state, "main", DatabaseEngine::Sqlite).await;
     assert!(
         query(&state, "main", KvRequest::Get { key: "k".into() })
             .await
             .error_message()
             .unwrap()
-            .contains("SQL database")
+            .contains("SQLite database")
     );
     // Names are unique across engines.
-    let duplicate = state
-        .create_test_database(
-            "main".into(),
-            DatabaseEngine::Kv,
-            GENERATION.into(),
-            BASE64.encode([7u8; 32]),
-            None,
-        )
-        .await
-        .unwrap_err();
+    let duplicate = error(
+        &state,
+        Command::CreateDatabase {
+            name: "main".into(),
+            engine: DatabaseEngine::Kv,
+            generation: GENERATION.into(),
+            backup_key_base64: BASE64.encode([7u8; 32]),
+            backup: None,
+        },
+    )
+    .await;
     assert!(duplicate.contains("already exists"));
 
-    state
-        .purge_database_replica("sessions", None)
-        .await
-        .unwrap();
+    ok(
+        &state,
+        Command::DeleteDatabase {
+            name: "sessions".into(),
+            generation: None,
+            keep_snapshots: false,
+        },
+    )
+    .await;
     assert!(!state.databases.database_dir("sessions").exists());
     assert!(
         !state
@@ -260,16 +268,17 @@ fn backup(bucket: &str) -> tako_core::StorageBinding {
 async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
-    state
-        .create_test_database(
-            "sessions".into(),
-            DatabaseEngine::Kv,
-            GENERATION.into(),
-            BASE64.encode([7u8; 32]),
-            Some(backup("kv-snapshots")),
-        )
-        .await
-        .unwrap();
+    ok(
+        &state,
+        Command::CreateDatabase {
+            name: "sessions".into(),
+            engine: DatabaseEngine::Kv,
+            generation: GENERATION.into(),
+            backup_key_base64: BASE64.encode([7u8; 32]),
+            backup: Some(backup("kv-snapshots")),
+        },
+    )
+    .await;
     let release = |reason| Command::SnapshotDatabase {
         name: "sessions".into(),
         reason,
@@ -442,17 +451,23 @@ async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
     assert!(matches!(import(file).await, Response::Ok { .. }));
     assert_eq!(get(&state, "sessions", "kept").await, json!(r#""first""#));
 
-    // Purging the replica preserves its uploaded snapshots.
-    state
-        .purge_database_replica("sessions", None)
-        .await
-        .unwrap();
+    // Deleting the store deletes its snapshots too.
+    ok(
+        &state,
+        Command::DeleteDatabase {
+            name: "sessions".into(),
+            generation: None,
+            keep_snapshots: false,
+        },
+    )
+    .await;
     let left: Vec<_> = {
         use futures_util::TryStreamExt;
         store.list(None).try_collect().await.unwrap()
     };
     assert!(
-        left.iter()
+        !left
+            .iter()
             .any(|meta| meta.location.as_ref().ends_with(".redb.zst.enc")),
         "{left:?}"
     );
@@ -463,21 +478,15 @@ async fn bindings_split_by_engine_and_serve_apps_through_their_tokens() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
     create(&state, "sessions", DatabaseEngine::Kv).await;
-    create(&state, "main", DatabaseEngine::Turso).await;
+    create(&state, "main", DatabaseEngine::Sqlite).await;
     let config = AppConfig::default();
     let bindings = state
         .databases
         .prepare_bindings(
             &HashMap::new(),
             HashMap::from([
-                (
-                    "auth".to_owned(),
-                    binding(&state, "sessions", DatabaseEngine::Kv),
-                ),
-                (
-                    "main".to_owned(),
-                    binding(&state, "main", DatabaseEngine::Turso),
-                ),
+                ("auth".to_owned(), binding("sessions", DatabaseEngine::Kv)),
+                ("main".to_owned(), binding("main", DatabaseEngine::Sqlite)),
             ]),
             &config,
         )
@@ -487,10 +496,7 @@ async fn bindings_split_by_engine_and_serve_apps_through_their_tokens() {
         .databases
         .prepare_bindings(
             &HashMap::new(),
-            HashMap::from([(
-                "auth".to_owned(),
-                binding(&state, "main", DatabaseEngine::Kv),
-            )]),
+            HashMap::from([("auth".to_owned(), binding("main", DatabaseEngine::Kv))]),
             &config,
         )
         .unwrap_err();
@@ -499,9 +505,9 @@ async fn bindings_split_by_engine_and_serve_apps_through_their_tokens() {
         "{wrong}"
     );
 
-    let sql = state.databases.connections(&bindings);
+    let sqlite = state.databases.connections(&bindings);
     let stores = crate::databases::kv_connections(&bindings);
-    assert_eq!(sql.keys().collect::<Vec<_>>(), vec!["main"]);
+    assert_eq!(sqlite.keys().collect::<Vec<_>>(), vec!["main"]);
     assert_eq!(stores.keys().collect::<Vec<_>>(), vec!["auth"]);
     let token = bindings["auth"].token.clone();
     assert_eq!(stores["auth"].token, token);
@@ -529,7 +535,7 @@ async fn bindings_split_by_engine_and_serve_apps_through_their_tokens() {
         json!(r#""v""#)
     );
     // The token is the environment's: another app cannot use it, and the
-    // SQL binding's token is not a KV credential.
+    // SQLite binding's token is not a KV credential.
     assert!(
         call(
             &state,
@@ -540,12 +546,12 @@ async fn bindings_split_by_engine_and_serve_apps_through_their_tokens() {
         .await
         .is_err()
     );
-    let sql_token = bindings["main"].token.clone();
+    let sqlite_token = bindings["main"].token.clone();
     assert!(
         call(
             &state,
             "web/production",
-            &sql_token,
+            &sqlite_token,
             KvRequest::Get { key: "k".into() }
         )
         .await
@@ -574,19 +580,17 @@ async fn grants_reach_the_kv_peer_listener() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
     create(&state, "sessions", DatabaseEngine::Kv).await;
-    create(&state, "main", DatabaseEngine::Turso).await;
+    create(&state, "main", DatabaseEngine::Sqlite).await;
     let granted = ok(
         &state,
-        Command::CoordinateStorage {
-            request: tako_core::StorageOperation::SetGrant {
-                generation: GENERATION.into(),
-                scope: "web/production".into(),
-                enabled: true,
-            },
+        Command::GrantDatabases {
+            app: "web/production".into(),
+            databases: vec!["sessions".into(), "main".into()],
+            keep_existing: false,
         },
     )
     .await;
-    let key = granted["key"].as_str().unwrap().to_owned();
+    let key = granted["peer_key"].as_str().unwrap().to_owned();
     let address = listen_peers(&state).await;
     let request = |store: &str, grant: &str| {
         json!({
@@ -604,17 +608,23 @@ async fn grants_reach_the_kv_peer_listener() {
         refused.contains("refused this app") && refused.contains(r#""code":"unavailable""#),
         "{refused}"
     );
-    // A grant for sessions cannot authorize access to another generation.
+    // The grant also names the SQLite database, which no KV store serves.
     let unserved = forward(address, request("main", &key)).await;
     assert!(
-        unserved.contains("refused this app") && unserved.contains(r#""code":"unavailable""#),
+        unserved.contains("not serving the KV store")
+            && unserved.contains(r#""code":"unavailable""#),
         "{unserved}"
     );
     // Deleting the store revokes it from the grant.
-    state
-        .purge_database_replica("sessions", None)
-        .await
-        .unwrap();
+    ok(
+        &state,
+        Command::DeleteDatabase {
+            name: "sessions".into(),
+            generation: None,
+            keep_snapshots: false,
+        },
+    )
+    .await;
     let revoked = forward(address, request("sessions", &key)).await;
     assert!(
         revoked.contains("refused this app") && revoked.contains(r#""code":"unavailable""#),
@@ -633,13 +643,7 @@ async fn kv_stores_reopen_with_their_data_after_a_restart() {
         state.stop_databases().await;
     }
     let state = state(&temp);
-    let proxy =
-        crate::native_proxy::NativeProxy::loopback_storage(temp.path(), "test-founder".into());
-    state
-        .start_databases(Some(("test-founder".into(), proxy)))
-        .await
-        .unwrap();
-    state.wait_for_test_leader(GENERATION).await.unwrap();
+    state.open_databases(None).await.unwrap();
     assert_eq!(get(&state, "sessions", "kept").await, json!("1"));
     let status = ok(&state, Command::DatabaseStatus { name: None }).await;
     assert_eq!(status["databases"][0]["engine"], "kv");
@@ -649,16 +653,17 @@ async fn kv_stores_reopen_with_their_data_after_a_restart() {
 async fn kv_stores_snapshot_again_when_their_backup_destination_moves() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
-    state
-        .create_test_database(
-            "moving".into(),
-            DatabaseEngine::Kv,
-            GENERATION.into(),
-            BASE64.encode([7u8; 32]),
-            Some(backup("kv-moving-old")),
-        )
-        .await
-        .unwrap();
+    ok(
+        &state,
+        Command::CreateDatabase {
+            name: "moving".into(),
+            engine: DatabaseEngine::Kv,
+            generation: GENERATION.into(),
+            backup_key_base64: BASE64.encode([7u8; 32]),
+            backup: Some(backup("kv-moving-old")),
+        },
+    )
+    .await;
     put(&state, "moving", "k", "1", None).await;
     let release = || Command::SnapshotDatabase {
         name: "moving".into(),
@@ -724,7 +729,7 @@ i=0; while [ ! -f done ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i+1)); done"#;
                     secrets_digest: None,
                     databases: HashMap::from([(
                         "auth".to_owned(),
-                        binding(&state, "sessions", DatabaseEngine::Kv),
+                        binding("sessions", DatabaseEngine::Kv),
                     )]),
                     force: false,
                 })

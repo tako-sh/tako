@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@tursodatabase/serverless": "^1.4.1",
+    "@libsql/client": "^0.18.0",
     "tako.sh": "*"
   }
 }

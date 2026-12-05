@@ -14,7 +14,7 @@ use openssl::{
     ec::{EcGroup, EcKey},
     hash::MessageDigest,
     nid::Nid,
-    pkey::{PKey, Private},
+    pkey::{KeyType, PKey, Private},
     stack::Stack,
     x509::{
         X509, X509Builder, X509NameBuilder, X509PurposeId, X509StoreContext,
@@ -71,6 +71,7 @@ pub struct ServerIdentity {
     keys_path: PathBuf,
     prepared: Prepared,
     tls: ServerTlsPaths,
+    gossip: ServerTlsPaths,
 }
 
 impl fmt::Debug for ServerIdentity {
@@ -102,6 +103,7 @@ impl Config {
             https_port: self.https_port,
             https_certificate_pem: None,
             https_spki_sha256: None,
+            corrosion_ca_certificate_pem: None,
         }
     }
 }
@@ -119,7 +121,7 @@ impl Prepared {
     fn parse(bytes: &[u8]) -> Result<Self> {
         let prepared: Self = serde_json::from_slice(bytes)
             .map_err(|_| invalid("server identity", "invalid prepared metadata"))?;
-        if prepared.version != 1 {
+        if prepared.version != 0 {
             return Err(invalid("server identity", "unsupported prepared version"));
         }
         Ok(prepared)
@@ -165,7 +167,7 @@ impl ServerIdentity {
         if let Some(bytes) = dir.read_optional(RENEWAL_JOURNAL)? {
             let renewal: Renewal = serde_json::from_slice(&bytes)
                 .map_err(|_| invalid("leaf renewal", "invalid journal"))?;
-            if renewal.version != 1 || renewal.prepared_digest != digest {
+            if renewal.version != 0 || renewal.prepared_digest != digest {
                 return Err(invalid(
                     "leaf renewal",
                     "journal does not bind prepared identity",
@@ -175,7 +177,10 @@ impl ServerIdentity {
                 identity.validate_at(&dir, now, LeafValidation::Renewal, Some(&renewal))?;
             dir.check_path(&directory)?;
             dir.discard_stage()?;
-            renewal.https.apply(&dir, &identity.tls, &materials.ca)?;
+            renewal.https.apply(&dir, &identity.tls, &materials[0].ca)?;
+            renewal
+                .gossip
+                .apply(&dir, &identity.gossip, &materials[1].ca)?;
             dir.remove_journal()?;
         }
         let materials = identity.validate_at(&dir, now, LeafValidation::Renewal, None)?;
@@ -183,13 +188,19 @@ impl ServerIdentity {
         dir.discard_stage()?;
         let names = certificate_names(&identity.prepared.config, identity.request())?;
         let renewal = Renewal {
-            version: 1,
+            version: 0,
             prepared_digest: digest,
-            https: LeafUpdate::plan(&materials, &names, now)?,
+            https: LeafUpdate::plan(&materials[0], &names, false, now)?,
+            gossip: LeafUpdate::plan(&materials[1], &names, true, now)?,
         };
-        if renewal.https.previous_pem != renewal.https.replacement_pem {
+        if renewal.https.previous_pem != renewal.https.replacement_pem
+            || renewal.gossip.previous_pem != renewal.gossip.replacement_pem
+        {
             dir.publish_journal(&serde_json::to_vec(&renewal)?)?;
-            renewal.https.apply(&dir, &identity.tls, &materials.ca)?;
+            renewal.https.apply(&dir, &identity.tls, &materials[0].ca)?;
+            renewal
+                .gossip
+                .apply(&dir, &identity.gossip, &materials[1].ca)?;
             dir.remove_journal()?;
         }
         identity.validate_at(&dir, clock()?, LeafValidation::Current, None)?;
@@ -221,6 +232,7 @@ impl ServerIdentity {
             keys_path,
             prepared,
             tls: ServerTlsPaths::new(directory, "https"),
+            gossip: ServerTlsPaths::new(directory, "gossip"),
         })
     }
 
@@ -289,20 +301,24 @@ impl ServerIdentity {
         )?;
         let names = certificate_names(&config, &request)?;
         let tls = ServerTlsPaths::new(&directory, "https");
-        let https_ca = generate_tls(&dir, &tls, &names)?;
+        let gossip = ServerTlsPaths::new(&directory, "gossip");
+        let https_ca = generate_tls(&dir, &tls, &names, false)?;
+        let gossip_ca = generate_tls(&dir, &gossip, &names, true)?;
         let mut server_info = config.server_info();
         server_info.https_certificate_pem = Some(https_ca);
+        server_info.corrosion_ca_certificate_pem = Some(gossip_ca);
         server_info.https_spki_sha256 = server_info.https_spki_fingerprint()?;
         let identity = Self {
             keys,
             keys_path,
             prepared: Prepared {
-                version: 1,
+                version: 0,
                 config,
                 request,
                 server_info,
             },
             tls,
+            gossip,
         };
         identity.validate(&dir)?;
         let metadata = serde_json::to_vec(&identity.prepared)?;
@@ -325,12 +341,16 @@ impl ServerIdentity {
         &self.prepared.request
     }
 
-    /// The pinned HTTPS issuer and public key fingerprint.
+    /// HTTPS certificate/SPKI and Corrosion certificate pin the independent
+    /// per-server CA issuers. These fields never contain private keys or leaves.
     pub fn server_info(&self) -> &ServerInfo {
         &self.prepared.server_info
     }
     pub fn tls_paths(&self) -> &ServerTlsPaths {
         &self.tls
+    }
+    pub fn gossip_paths(&self) -> &ServerTlsPaths {
+        &self.gossip
     }
 
     /// The caller must authenticate the bootstrap channel before answering.
@@ -349,7 +369,7 @@ impl ServerIdentity {
         now: i64,
         policy: LeafValidation,
         renewal: Option<&Renewal>,
-    ) -> Result<TlsMaterial> {
+    ) -> Result<[TlsMaterial; 2]> {
         let config = &self.prepared.config;
         let request = self.request();
         request.verify()?;
@@ -359,6 +379,8 @@ impl ServerIdentity {
             || request.expires_at.is_some()
             || request.wg_public_key != self.keys.wg_public_key()?
             || request.ssh_public_key != self.keys.ssh_public_key()?
+            || request.signing_public_key != self.keys.signing_public_key()?
+            || request.encryption_public_key != self.keys.encryption_public_key()?
         {
             return Err(invalid(
                 "server identity",
@@ -371,11 +393,22 @@ impl ServerIdentity {
             dir,
             &self.tls,
             &names,
+            false,
             now,
             policy,
             renewal.map(|r| &r.https),
         )?;
+        let gossip = validate_tls(
+            dir,
+            &self.gossip,
+            &names,
+            true,
+            now,
+            policy,
+            renewal.map(|r| &r.gossip),
+        )?;
         expected.https_certificate_pem = Some(pem_string(https.ca.to_pem()?)?);
+        expected.corrosion_ca_certificate_pem = Some(pem_string(gossip.ca.to_pem()?)?);
         expected.https_spki_sha256 = expected.https_spki_fingerprint()?;
         expected.validate()?;
         if expected != self.prepared.server_info {
@@ -384,12 +417,19 @@ impl ServerIdentity {
                 "public pins or endpoint mismatch",
             ));
         }
-        Ok(https)
+        if expected.https_certificate_pem == expected.corrosion_ca_certificate_pem {
+            return Err(invalid(
+                "server identity",
+                "HTTPS and gossip issuers must be independent",
+            ));
+        }
+        Ok([https, gossip])
     }
 }
 
 struct CertificateNames {
     hostname: String,
+    gossip: String,
     ips: [std::net::IpAddr; 2],
 }
 
@@ -397,6 +437,7 @@ fn certificate_names(config: &Config, request: &EnrollmentRequest) -> Result<Cer
     let id = request.device_id_for(&config.network_id)?.to_string();
     Ok(CertificateNames {
         hostname: format!("node-{}.{}.tako.internal", &id[..32], config.network_id),
+        gossip: format!("{}.corrosion.tako.internal", config.network_id),
         ips: [
             config.wireguard_endpoint.ip().to_canonical(),
             config.network_id.address(&request.wg_public_key).into(),
@@ -407,6 +448,27 @@ fn certificate_names(config: &Config, request: &EnrollmentRequest) -> Result<Cer
 fn new_key() -> Result<PKey<Private>> {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
     Ok(PKey::from_ec_key(EcKey::generate(&group)?)?)
+}
+
+fn https_key() -> Result<PKey<Private>> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    openssl::rand::rand_bytes(seed.as_mut())?;
+    Ok(PKey::private_key_from_seed(
+        None,
+        KeyType::ML_DSA_65,
+        None,
+        seed.as_ref(),
+    )?)
+}
+
+fn signature_digest(gossip: bool) -> MessageDigest {
+    // Corrosion's separate TLS implementation still uses ECDSA. Native HTTPS
+    // uses pure ML-DSA; passing SHA-256 here would select the wrong algorithm.
+    if gossip {
+        MessageDigest::sha256()
+    } else {
+        MessageDigest::null()
+    }
 }
 
 fn certificate(key: &PKey<Private>, common_name: &str, days: u32) -> Result<X509Builder> {
@@ -433,10 +495,19 @@ fn generate_tls(
     dir: &secure::Directory,
     paths: &ServerTlsPaths,
     names: &CertificateNames,
+    gossip: bool,
 ) -> Result<String> {
-    let ca_key = new_key()?;
-    let leaf_key = new_key()?;
-    let mut ca = certificate(&ca_key, "Tako HTTPS CA", 3650)?;
+    let ca_key = if gossip { new_key()? } else { https_key()? };
+    let leaf_key = if gossip { new_key()? } else { https_key()? };
+    let mut ca = certificate(
+        &ca_key,
+        if gossip {
+            "Tako gossip CA"
+        } else {
+            "Tako HTTPS CA"
+        },
+        3650,
+    )?;
     ca.append_extension(BasicConstraints::new().critical().ca().pathlen(0).build()?)?;
     ca.append_extension(
         KeyUsage::new()
@@ -447,7 +518,7 @@ fn generate_tls(
     )?;
     let ski = SubjectKeyIdentifier::new().build(&ca.x509v3_context(None, None))?;
     ca.append_extension(ski)?;
-    ca.sign(&ca_key, MessageDigest::sha256())?;
+    ca.sign(&ca_key, signature_digest(gossip))?;
     let ca = ca.build();
     let now = current_time()?;
     let leaf = issue_leaf(
@@ -455,6 +526,7 @@ fn generate_tls(
         &ca_key,
         &leaf_key,
         names,
+        gossip,
         now,
         (now + LEAF_LIFETIME).min(timestamp(ca.not_after())?),
     )?;
@@ -475,10 +547,15 @@ fn issue_leaf(
     ca_key: &PKey<Private>,
     leaf_key: &PKey<Private>,
     names: &CertificateNames,
+    gossip: bool,
     now: i64,
     expires_at: i64,
 ) -> Result<X509> {
-    let mut leaf = certificate(leaf_key, "Tako HTTPS", 365)?;
+    let mut leaf = certificate(
+        leaf_key,
+        if gossip { "Tako gossip" } else { "Tako HTTPS" },
+        365,
+    )?;
     let start = Asn1Time::from_unix(now)?;
     let end = Asn1Time::from_unix(expires_at)?;
     leaf.set_not_before(&start)?;
@@ -488,9 +565,15 @@ fn issue_leaf(
     leaf.append_extension(KeyUsage::new().critical().digital_signature().build()?)?;
     let mut eku = ExtendedKeyUsage::new();
     eku.server_auth();
+    if gossip {
+        eku.client_auth();
+    }
     leaf.append_extension(eku.build()?)?;
     let mut san = SubjectAlternativeName::new();
     san.dns(&names.hostname);
+    if gossip {
+        san.dns(&names.gossip);
+    }
     for ip in names.ips {
         san.ip(&ip.to_string());
     }
@@ -502,7 +585,7 @@ fn issue_leaf(
     leaf.append_extension(aki)?;
     let ski = SubjectKeyIdentifier::new().build(&leaf.x509v3_context(Some(ca), None))?;
     leaf.append_extension(ski)?;
-    leaf.sign(ca_key, MessageDigest::sha256())?;
+    leaf.sign(ca_key, signature_digest(gossip))?;
     Ok(leaf.build())
 }
 
@@ -543,6 +626,7 @@ fn validate_tls(
     dir: &secure::Directory,
     paths: &ServerTlsPaths,
     names: &CertificateNames,
+    gossip: bool,
     now: i64,
     policy: LeafValidation,
     update: Option<&LeafUpdate>,
@@ -562,6 +646,12 @@ fn validate_tls(
     }
     let ca_key = PKey::private_key_from_pem(&dir.read_path(&paths.ca_private_key)?)?;
     let leaf_key = PKey::private_key_from_pem(&dir.read_path(&paths.private_key)?)?;
+    if !gossip && (!ca_key.is_a(KeyType::ML_DSA_65) || !leaf_key.is_a(KeyType::ML_DSA_65)) {
+        return Err(invalid(
+            "server TLS",
+            "native HTTPS requires ML-DSA-65 keys",
+        ));
+    }
     if !ca.public_key()?.public_eq(&ca_key)
         || ca_key.public_eq(&leaf_key)
         || !ca.verify(&ca_key)?
@@ -569,7 +659,7 @@ fn validate_tls(
     {
         return Err(invalid("server TLS", "certificate/key or issuer mismatch"));
     }
-    let validate = |pem: &[u8]| validate_leaf(&ca, &leaf_key, pem, names, now, policy);
+    let validate = |pem: &[u8]| validate_leaf(&ca, &leaf_key, pem, names, gossip, now, policy);
     let leaf = if let Some(update) = update {
         validate(update.previous_pem.as_bytes())?;
         let replacement = validate(update.replacement_pem.as_bytes())?;
@@ -616,6 +706,7 @@ fn validate_leaf(
     key: &PKey<Private>,
     bytes: &[u8],
     names: &CertificateNames,
+    gossip: bool,
     now: i64,
     policy: LeafValidation,
 ) -> Result<X509> {
@@ -626,7 +717,7 @@ fn validate_leaf(
             "leaf encoding or private key mismatch",
         ));
     }
-    validate_leaf_roles(&leaf)?;
+    validate_leaf_roles(&leaf, gossip)?;
     let start = timestamp(leaf.not_before())?;
     let end = timestamp(leaf.not_after())?;
     if start > now || end <= start || (policy == LeafValidation::Current && end <= now) {
@@ -636,7 +727,11 @@ fn validate_leaf(
         .subject_alt_names()
         .ok_or_else(|| invalid("server TLS", "missing SANs"))?;
     let dns: Vec<_> = sans.iter().filter_map(|san| san.dnsname()).collect();
-    let expected_dns = [names.hostname.as_str()];
+    let expected_dns = if gossip {
+        vec![names.hostname.as_str(), names.gossip.as_str()]
+    } else {
+        vec![names.hostname.as_str()]
+    };
     let ips: Vec<_> = sans.iter().filter_map(|san| san.ipaddress()).collect();
     let expected_ips: Vec<Vec<u8>> = names
         .ips
@@ -667,7 +762,8 @@ fn validate_leaf(
         X509PurposeId::SSL_CLIENT,
         &names.hostname,
         verify_at,
-    )? {
+    )? != gossip
+    {
         return Err(invalid(
             "server TLS",
             "chain, validity, name or purpose mismatch",
@@ -676,12 +772,15 @@ fn validate_leaf(
     Ok(leaf)
 }
 
-fn validate_leaf_roles(leaf: &X509) -> Result<()> {
+fn validate_leaf_roles(leaf: &X509, gossip: bool) -> Result<()> {
     // OpenSSL purpose checks allow absent EKU (unrestricted use). Require the
     // explicit managed-leaf extensions as well. Inspect only OpenSSL's own DER
     // output, then leave signature/chain validation to OpenSSL below.
     let mut eku = ExtendedKeyUsage::new();
     eku.server_auth();
+    if gossip {
+        eku.client_auth();
+    }
     let expected_eku = eku.build()?.to_der()?;
     let expected_constraints = BasicConstraints::new().critical().build()?.to_der()?;
     let der = leaf.to_der()?;
@@ -784,6 +883,7 @@ struct Renewal {
     version: u32,
     prepared_digest: KeyFingerprint,
     https: LeafUpdate,
+    gossip: LeafUpdate,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -794,7 +894,12 @@ struct LeafUpdate {
 }
 
 impl LeafUpdate {
-    fn plan(material: &TlsMaterial, names: &CertificateNames, now: i64) -> Result<Self> {
+    fn plan(
+        material: &TlsMaterial,
+        names: &CertificateNames,
+        gossip: bool,
+        now: i64,
+    ) -> Result<Self> {
         let previous_pem = pem_string(material.leaf.to_pem()?)?;
         let expires = timestamp(material.leaf.not_after())?;
         let new_expiry = (now + LEAF_LIFETIME).min(timestamp(material.ca.not_after())?);
@@ -804,6 +909,7 @@ impl LeafUpdate {
                 &material.ca_key,
                 &material.leaf_key,
                 names,
+                gossip,
                 now,
                 new_expiry,
             )?;
@@ -813,6 +919,7 @@ impl LeafUpdate {
                 &material.leaf_key,
                 &pem,
                 names,
+                gossip,
                 now,
                 LeafValidation::Current,
             )?;

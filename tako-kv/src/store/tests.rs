@@ -9,17 +9,14 @@ struct Fixture {
     now: Arc<AtomicU64>,
 }
 
-fn config(now: &Arc<AtomicU64>) -> StoreConfig {
+fn config(now: &Arc<AtomicU64>) -> Clock {
     let now = now.clone();
-    StoreConfig {
-        cache_bytes: 1024 * 1024,
-        clock: Arc::new(move || now.load(Ordering::SeqCst)),
-    }
+    Arc::new(move || now.load(Ordering::SeqCst))
 }
 
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("store.redb");
+    let path = dir.path().join("store");
     let now = Arc::new(AtomicU64::new(1_000_000));
     let store = Arc::new(Store::open(&path, config(&now)).unwrap());
     Fixture {
@@ -65,7 +62,7 @@ fn values_round_trip_and_are_replaced_and_deleted() {
 }
 
 #[test]
-fn keys_expire_on_time_and_are_swept_without_reads() {
+fn expired_keys_are_excluded_from_reads_and_stats() {
     let f = fixture();
     f.put("challenge", r#""abc""#, Some(1_000)).unwrap();
     f.put("kept", "1", None).unwrap();
@@ -79,19 +76,13 @@ fn keys_expire_on_time_and_are_swept_without_reads() {
     f.put("session", "2", None).unwrap();
     f.advance(20);
     assert_eq!(f.get("session").as_deref(), Some("2"));
-    // The periodic sweep removes expired keys nobody reads.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while f.store.stats().unwrap().keys != 2 {
-        assert!(Instant::now() < deadline, "expired keys were not swept");
-        std::thread::sleep(Duration::from_millis(50));
-    }
     let stats = f.store.stats().unwrap();
     assert_eq!(stats.expires, 0);
     assert_eq!(stats.bytes, weight("kept", 1) + weight("session", 1));
 }
 
 #[test]
-fn concurrent_writers_share_commits_and_lose_nothing() {
+fn concurrent_writers_lose_nothing() {
     let f = fixture();
     std::thread::scope(|scope| {
         for writer in 0..16 {
@@ -158,34 +149,6 @@ fn imports_reject_other_files_without_changes() {
         Err(StoreError::Invalid(_))
     ));
     assert_eq!(f.get("kept").as_deref(), Some("1"));
-}
-
-#[test]
-fn replaced_generations_are_freed_in_the_background() {
-    let f = fixture();
-    for i in 0..3_000 {
-        f.put(&format!("k{i}"), "1", Some(1_000_000)).unwrap();
-    }
-    let export = f.dir.path().join("empty.redb");
-    fixture().store.export_to(&export).unwrap();
-    f.store.replace_from(&export, None).unwrap();
-    assert_eq!(f.store.stats().unwrap(), Stats::default());
-    let db = f.store.db().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let txn = db.begin_read().unwrap();
-        let (generation, trash) = read_generations(&txn.open_table(META).unwrap()).unwrap();
-        if trash.is_none() {
-            assert_eq!(generation, 1);
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the old generation was not freed"
-        );
-        drop(txn);
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 #[test]
