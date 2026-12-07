@@ -96,19 +96,24 @@ test("init offers agent setup by default and installs it after acceptance", asyn
     timeout: 30_000,
   });
   try {
-    for (const prompt of ["Application name", "Choose a runtime:", "App root"]) {
-      await term.waitForText(prompt);
-      term.press("\r");
-    }
+    // Prompt headings can render before raw mode is enabled. Wait for the
+    // input value or select key hint before sending Enter.
+    await term.waitForText("› agent-app");
+    term.press("\r");
+    await term.waitForText("enter select");
+    term.press("\r");
+    await term.waitForText("› src");
+    term.press("\r");
     await term.waitFor(
       (screen) =>
-        screen.includes("Choose a build preset:") || screen.includes("◆ Production route"),
+        (screen.includes("◆ Choose a build preset:") && screen.includes("enter select")) ||
+        screen.includes("› agent-app.example.com"),
       { timeout: 15_000 },
     );
-    if (term.screenText().includes("Choose a build preset:")) {
+    if (term.screenText().includes("◆ Choose a build preset:")) {
       term.press("\r");
     }
-    await term.waitForText("◆ Production route");
+    await term.waitForText("› agent-app.example.com");
     term.press("\r");
     await term.waitForText("Looks good?");
     term.press("\r");
