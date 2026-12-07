@@ -1,6 +1,6 @@
 # Tako maintainer notes
 
-- Tako-owned protocol, serialization, and storage-schema versions stay at `0`. Update producers, consumers, fixtures, and docs together; do not introduce independent version counters or compatibility shims. External standards and dependency versions keep their required values. See [PROTOCOL.md](PROTOCOL.md).
+- Experimental Tako APIs and Tako-owned protocol, serialization, and storage-schema versions stay at `0`. Start stable HTTP APIs at `v1`. For experimental contracts, update producers, consumers, fixtures, and docs together without compatibility shims or independent version counters. External standards and dependency versions keep their required values. See [PROTOCOL.md](PROTOCOL.md).
 - Skills in `sdk/javascript/skills/` are user-facing. Edit them there and run `bun website/scripts/sync-agent-skills.ts` to regenerate `skills/`, `.agents/skills/`, and `website/public/.well-known/agent-skills/`. Keep maintainer guidance out of these skills.
 - Maintain website documentation with [commands/sync-docs.md](commands/sync-docs.md). For skills, MCP, and agent discovery changes, follow [commands/sync-agents.md](commands/sync-agents.md). The CLI embeds skills and `website/docs/` at build time.
 - Before changing CLI output, read [.agents/internal/cli-output.md](.agents/internal/cli-output.md).
