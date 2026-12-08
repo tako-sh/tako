@@ -178,15 +178,23 @@ test.skipIf(!cargo || !Bun.which("sh"))(
       writeFileSync(join(renamedCrate, "tako.toml"), 'name = "renamed"\n');
       writeFileSync(
         join(renamedCrate, "src/lib.rs"),
-        `type AppResult<T> = std::io::Result<Vec<T>>;\n\n#[runtime::handler("alias")]\npub async fn r#match(input: String) -> AppResult<String> {\n    Ok(vec![input])\n}\n`,
+        `type HandlerResult = std::io::Result<Vec<String>>;\ntype AppResult<T> = std::io::Result<T>;\n\n#[runtime::handler("alias")]\npub async fn r#match(input: String) -> HandlerResult {\n    Ok(vec![input])\n}\n\n#[runtime::handler("alias2")]\npub async fn generic(input: String) -> AppResult<String> {\n    Ok(input)\n}\n`,
       );
       writeFileSync(
         join(renamedCrate, "src/bin/entry.rs"),
         `use axum::{Router, routing::get};\n\ntype AppResult<T> = std::io::Result<T>;\n\n#[runtime::axum::main]\nasync fn main() -> AppResult<Router> {\n    let _ = renamed::match_handler();\n    Ok(Router::new().route("/", get(|| async { "renamed" })))\n}\n`,
       );
       writeFileSync(
+        join(renamedCrate, "src/bin/non_generic_entry.rs"),
+        `use axum::{Router, routing::get};\n\ntype AppRouter = Router;\ntype AppResult = std::io::Result<AppRouter>;\n\n#[runtime::axum::main]\nasync fn main() -> AppResult {\n    Ok(Router::new().route("/", get(|| async { "non-generic" })))\n}\n`,
+      );
+      writeFileSync(
+        join(renamedCrate, "src/bin/router_alias.rs"),
+        `use axum::Router;\n\ntype AppRouter = Router;\n\n#[runtime::axum::main]\nasync fn main() -> AppRouter {\n    Router::new()\n}\n`,
+      );
+      writeFileSync(
         join(renamedCrate, "examples/tako_schema.rs"),
-        `fn main() {\n    let registry = runtime::handler::Registry::new([renamed::match_handler()]).unwrap();\n    runtime::schema::Application::new("renamed")\n        .handlers(&registry)\n        .print()\n        .unwrap();\n}\n`,
+        `fn main() {\n    let registry = runtime::handler::Registry::new([renamed::match_handler(), renamed::generic_handler()]).unwrap();\n    runtime::schema::Application::new("renamed")\n        .handlers(&registry)\n        .print()\n        .unwrap();\n}\n`,
       );
       must(
         command(renamedCrate, [cargo!, "build", "--quiet", "--bins"], env),
