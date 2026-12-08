@@ -50,7 +50,8 @@ use project::{
     infer_preset_name_from_ref, inject_dev_allowed_hosts, inject_dev_data_dir, inject_dev_secrets,
     preferred_public_url, readiness_failure_hint_for_dev_command, resolve_dev_preset_ref,
     resolve_dev_run_command, resolve_dev_worker_command, resolve_effective_dev_build_adapter,
-    try_list_registered_app_names,
+    resolve_explicit_dev_main, try_list_registered_app_names,
+    uses_explicit_command_without_runtime_preset,
 };
 #[cfg(test)]
 use project::{

@@ -20,7 +20,7 @@ An address is `app.primitive`. Omit the namespace to select the current app: `wo
 
 Calls inherit the caller's deployment environment. `mail.send-email` from `web/staging` targets `mail/staging`. Addresses cannot select another environment, an arbitrary URL, or a public host. The server resolves current network placements and wakes an idle recipient when needed. Without native network membership, calls reach apps on the same server only.
 
-Run both applications under the same `tako dev` daemon for local calls. App names must identify a single registered app; ambiguous development variants are rejected.
+Run both applications under the same `tako dev` daemon for local calls. App names must identify a single registered app; ambiguous development variants are rejected. Start a Rust recipient with an explicit command such as `tako dev -- cargo run` (or set `dev = ["cargo", "run"]`); Tako still supplies the runtime contract and readiness pipes.
 
 Any app in the same network and environment can invoke a declared recipient primitive. Type exports select what a consumer knows about; they are not an access-control list. Channel subscription authorization still applies to subscribers. Network publication uses the recipient's channel definition and lifecycle, rather than browser authorization callbacks. Channel params are validated against that definition and select the stream, exactly as `channel(params).publish(...)` does in the recipient: a network publish reaches only subscribers bound to the same params.
 
@@ -31,11 +31,16 @@ Private network membership alone does not grant invocation access to laptops or 
 | Capability                                    | JavaScript / TypeScript | Go HTTP SDK (`tako.sh`) | Rust SDK (`tako`)       |
 | --------------------------------------------- | ----------------------- | ----------------------- | ----------------------- |
 | Call a handler, workflow, or channel          | Yes                     | Yes                     | Yes                     |
-| Receive network calls for declared primitives | Yes                     | No                      | No                      |
+| Receive network calls for declared primitives | Yes                     | No                      | Yes (direct handlers)   |
 | Generate native types from imported schemas   | Yes                     | Yes                     | Yes                     |
 | Export a language-neutral schema              | Automatic               | Go DTO exporter         | Serde/schemars exporter |
 
-The recipient currently needs the JavaScript SDK's managed HTTP runtime and internal dispatcher. Go channel registration and the separate Go workflow worker SDK retain their existing local APIs; they do not install this dispatcher. Rust supports blocking calls and async calls with its `tokio` feature. Plain HTTP containers without the Tako runtime cannot use these SDK calls.
+JavaScript recipients use the SDK's managed HTTP runtime. Rust recipients use
+the Axum adapter with `#[tako::handler]` declarations and a shared registration
+list. Go channel registration and the separate Go workflow worker SDK retain
+their existing local APIs; they do not install this dispatcher. Rust supports
+blocking calls and async calls with its `tokio` feature. Plain HTTP containers
+without the Tako runtime cannot use these SDK calls.
 
 ## Define the recipient
 
@@ -76,18 +81,69 @@ Create one default-exported function per file under `<app_root>/network-handlers
 // users/src/network-handlers/lookup.ts
 import { defineNetworkHandler } from "tako.sh";
 
-export default defineNetworkHandler(async (input: { id: string }) => {
-  return { id: input.id, displayName: "Ada" };
+export default defineNetworkHandler(async (input: { userId: string }) => {
+  return { displayName: "Ada" };
 });
 ```
 
+```rust
+// users/src/handlers.rs
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct LookupInput {
+    #[serde(rename = "userId")]
+    pub user_id: String,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct LookupOutput {
+    #[serde(rename = "displayName")]
+    pub display_name: String,
+}
+
+#[derive(Debug)]
+pub struct LookupError;
+
+#[tako::handler("lookup")]
+pub async fn lookup(input: LookupInput) -> Result<LookupOutput, LookupError> {
+    Ok(LookupOutput { display_name: format!("user:{}", input.user_id) })
+}
+```
+
 This handler is available as `users.lookup`. A plain default-exported function also works. Handlers may call other network handlers, publish channels, or start workflows. Return JSON data; no return value becomes `null`. Validate incoming data in your handler when it needs runtime validation: TypeScript contracts are compile-time checks.
+
+For Rust, the macro keeps `lookup` callable and generates `lookup_handler()` for
+one explicit registry shared by the binary and the schema exporter. Define it
+in `src/lib.rs`:
+
+```rust src/lib.rs
+mod handlers;
+
+pub fn handlers() -> Result<tako::handler::Registry, tako::handler::RegistryError> {
+    tako::handler::Registry::new([handlers::lookup_handler()])
+}
+```
+
+```rust src/main.rs
+#[tako::axum::main]
+async fn main() -> Result<axum::Router, std::io::Error> {
+    let registry = std::sync::Arc::new(users::handlers().map_err(std::io::Error::other)?);
+    Ok(tako::axum::router_with_handlers(app, registry))
+}
+```
+
+The declaration must be an async function with one owned, deserializable input
+returning `Result<Output, Error>`. Duplicate names are rejected before serving.
+Rust dispatches only `call`; workflows and channels remain JavaScript recipients
+for now. Serde attributes define wire fields, and input and successful output
+schemas use their separate serialization directions.
 
 <CodeGroup>
 
 ```ts JavaScript
 import { call } from "tako.sh";
-const user = await call("users.lookup", { id: "user-123" });
+const user = await call("users.lookup", { userId: "user-123" });
 ```
 
 ```go Go
@@ -98,7 +154,7 @@ import (
 )
 
 func lookup(ctx context.Context, id string) (json.RawMessage, error) {
-    return tako.Call(ctx, "users.lookup", map[string]string{"id": id})
+    return tako.Call(ctx, "users.lookup", map[string]string{"userId": id})
 }
 ```
 
@@ -107,7 +163,7 @@ use serde_json::{Value, json};
 use tako::network::Client;
 
 async fn lookup(id: &str) -> std::io::Result<Value> {
-    Client::from_env()?.call("users.lookup", json!({"id": id})).await
+    Client::from_env()?.call("users.lookup", json!({"userId": id})).await
 }
 ```
 
@@ -200,7 +256,13 @@ Go callers decode raw handler/workflow results with `json.Unmarshal` into the ge
 
 ### Export native DTOs
 
-Native exporters describe the JSON wire contract explicitly. They do not register recipient handlers; recipient dispatch currently remains JavaScript-only. For Go, create `tako-schema/main.go`; `tako gen` runs `go run ./tako-schema`. For Rust, create `examples/tako_schema.rs`; generation runs `cargo run --quiet --example tako_schema --features tako/schema`. These commands run your local source, while imported schema files are only parsed as data.
+Native exporters describe the JSON wire contract explicitly. Go exports DTOs
+without adding recipient dispatch. Rust can export the same registry it
+dispatches, or use the manual form. For Go, create `tako-schema/main.go`;
+`tako gen` runs `go run ./tako-schema`. For Rust, create
+`examples/tako_schema.rs`; generation runs
+`cargo run --quiet --example tako_schema --features tako/schema`. These commands
+run your local source, while imported schema files are only parsed as data.
 
 <CodeGroup>
 

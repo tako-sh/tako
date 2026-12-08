@@ -22,7 +22,17 @@ const TAKO_BIN =
   process.env["TAKO_BIN"] ??
   resolve(import.meta.dirname, "..", "..", "..", "target", "debug", "tako");
 const FIXTURES_DIR = resolve(import.meta.dirname, "..", "..", "fixtures", "javascript");
+const RUST_FIXTURE_DIR = resolve(
+  import.meta.dirname,
+  "..",
+  "..",
+  "fixtures",
+  "rust",
+  "users",
+  "app",
+);
 const SDK_DIR = resolve(import.meta.dirname, "..", "..", "..", "sdk", "javascript");
+const RUST_SDK_DIR = resolve(import.meta.dirname, "..", "..", "..", "sdk", "rust");
 const CLI_MODULES = resolve(import.meta.dirname, "..", "node_modules");
 
 function safeRead(path: string): string {
@@ -194,7 +204,74 @@ async function waitForAppPid(lf: string, timeoutMs = 30_000): Promise<number> {
   throw new Error(`App pid never appeared.\nLog:\n${safeRead(lf)}`);
 }
 
+async function waitForDevUrl(lf: string, timeoutMs = 180_000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const m = safeRead(lf).match(/^(?:\s*\S+\s+)?(https:\/\/\S+\.test\/)/m);
+    if (m) return m[1]!;
+    await Bun.sleep(300);
+  }
+  throw new Error(`Dev URL never appeared.\nLog:\n${safeRead(lf)}`);
+}
+
 describe.skipIf(SKIP)("tako dev fixtures", () => {
+  test("runs a Rust Axum app with an explicit cargo command", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "tako-dev-e2e-rust-"));
+    // An ancestor Bun workspace must not make the Cargo app generate
+    // JavaScript files or remove its exported schema.
+    const pd = join(tempDir, "packages", "users");
+    mkdirSync(join(tempDir, "packages"), { recursive: true });
+    writeFileSync(join(tempDir, "bun.lock"), "");
+    cpSync(RUST_FIXTURE_DIR, pd, { recursive: true });
+    const manifestPath = join(pd, "Cargo.toml");
+    writeFileSync(
+      manifestPath,
+      readFileSync(manifestPath, "utf8").replace(
+        'path = "../../../../../sdk/rust"',
+        `path = ${JSON.stringify(RUST_SDK_DIR)}`,
+      ),
+    );
+    const appName = `rust-e2e-${process.pid}`;
+    writeFileSync(join(pd, "tako.toml"), `name = "${appName}"\n`);
+    const schemaSentinel = join(pd, "tako-schema.json");
+    writeFileSync(schemaSentinel, '{"sentinel":true}\n');
+    const lf = join(tempDir, "dev.log");
+    const env = {
+      ...process.env,
+      TERM: "dumb",
+      NO_COLOR: "1",
+      CARGO_TARGET_DIR: join(tempDir, "target"),
+    };
+    try {
+      const proc = Bun.spawn(
+        [
+          "sh",
+          "-c",
+          `exec "${TAKO_BIN}" dev --ci --background -- cargo run --bin users > "${lf}" 2>&1`,
+        ],
+        { cwd: pd, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+      );
+      expect(await proc.exited).toBe(0);
+      const devUrl = await waitForDevUrl(lf);
+      await waitForHttpOk(devUrl, lf, 180_000);
+      const response = await fetch(devUrl, {
+        // @ts-ignore - Bun extension: skip TLS verification for the self-signed dev CA.
+        tls: { rejectUnauthorized: false },
+      });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("users");
+      expect(readFileSync(schemaSentinel, "utf8")).toBe('{"sentinel":true}\n');
+    } finally {
+      Bun.spawnSync([TAKO_BIN, "dev", "stop", appName], {
+        cwd: pd,
+        env,
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }, 240_000);
+
   test("custom environments coexist and restart/stop independently", async () => {
     const { tempDir, pd } = prepareFixture("bun");
     const appName = `dev-env-${"a".repeat(47)}`;

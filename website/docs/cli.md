@@ -99,6 +99,7 @@ See [Coding agents](/agents/) for manual client configuration and tool behavior.
 ```bash
 tako dev
 tako dev vite dev
+tako dev -- cargo run
 tako dev --variant preview
 tako dev --var preview
 tako dev --tunnel
@@ -129,7 +130,7 @@ tako dev npm run dev
 tako dev -- vite dev
 ```
 
-Use `--` when the child command conflicts with a Tako subcommand such as `stop` or `list`, or when the child command starts with a flag.
+Use `--` when the child command conflicts with a Tako subcommand such as `stop` or `list`, or when the child command starts with a flag. An explicit command also runs a runtime without a Tako preset, such as a Rust app (`tako dev -- cargo run`), while Tako still supplies the runtime environment and readiness pipes.
 
 Interactive controls:
 

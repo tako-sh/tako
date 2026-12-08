@@ -19,6 +19,7 @@ members = [
   "tako-images",
   "tako-db",
   "sdk/rust",
+  "sdk/rust/macros",
 ]
 
 [workspace.package]

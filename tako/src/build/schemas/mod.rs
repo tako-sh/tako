@@ -8,7 +8,7 @@ mod types;
 mod typescript;
 
 pub use model::{COMMENT, Manifest, Primitive};
-pub use native::{generate_native, native_root};
+pub use native::{generate_native, is_rust_native_project, native_root};
 pub use resolve::{Resolved, resolve};
 use std::{fs, io, path::Path};
 

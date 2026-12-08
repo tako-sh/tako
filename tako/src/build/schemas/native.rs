@@ -14,6 +14,20 @@ pub fn native_root(project: &Path, config: &TakoToml) -> PathBuf {
         .map_or_else(|| project.to_path_buf(), |cwd| project.join(cwd))
 }
 
+/// A Cargo project without a JavaScript package in its native root. Ancestor
+/// workspace manifests must not make a Rust app look like a JavaScript app.
+pub fn is_rust_native_project(project: &Path, config: &TakoToml) -> bool {
+    let root = native_root(project, config);
+    config
+        .runtime
+        .as_deref()
+        .is_none_or(|runtime| runtime.trim().is_empty())
+        && root.join("Cargo.toml").is_file()
+        && (config.container.is_some()
+            || config.build.cwd.is_some()
+            || !root.join("package.json").is_file())
+}
+
 /// Native projects opt into exporting their API by providing the conventional
 /// schema entry point. Import generation never needs the producer's toolchain.
 pub fn generate_native(

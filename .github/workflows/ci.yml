@@ -190,10 +190,20 @@ jobs:
           cargo test --manifest-path vendor/pingora-core/Cargo.toml --locked --no-default-features --features openssl --lib protocols::
           cargo test --manifest-path vendor/pingora-core/Cargo.toml --locked --no-default-features --features openssl --lib listeners::
 
-      - name: Test and check Rust SDK package
+      - name: Test and check Rust SDK packages
         run: |
+          set -euo pipefail
+          cargo test -p tako-macros --locked
           cargo test -p tako --all-features --locked
-          cargo publish -p tako --dry-run --locked
+          cargo publish -p tako-macros --dry-run --locked
+          # Verify tako packages and compiles even when tako-macros is not on
+          # crates.io yet. The release job publishes the macro first.
+          cargo publish -p tako --dry-run --locked \
+            --config 'patch.crates-io.tako-macros.path="sdk/rust/macros"'
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' sdk/rust/Cargo.toml | head -n1)"
+          if curl -fsS -A 'tako-ci (https://github.com/tako-sh/tako)' "https://crates.io/api/v1/crates/tako-macros/$version" > /dev/null; then
+            cargo publish -p tako --dry-run --locked
+          fi
 
       - name: Run perf smoke tests
         run: cargo test -p tako-server --locked perf_smoke_

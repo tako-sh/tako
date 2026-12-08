@@ -1,11 +1,12 @@
 ---
 name: tako-sdk-rust
 description: >-
-  tako.sh Rust SDK: bootstrap secrets, listener binding, and Axum serving with
-  Tako internal status handling, authenticated presence, and live Stores with cached offline reads.
+  tako.sh Rust SDK: bootstrap secrets, listener binding, Axum entry serving and
+  direct network handlers with Tako internal status handling, authenticated
+  presence, and live Stores with cached offline reads.
 type: framework
 library: tako.sh
-library_version: "0.2.1"
+library_version: "0.2.2"
 sources:
   - tako-sh/tako:sdk/rust
 ---
@@ -23,18 +24,23 @@ bind from `PORT` or implement `/status`; the SDK owns the runtime contract.
 [dependencies]
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
-tako = { version = "0.2.1", features = ["axum"] }
+tako = { version = "0.2.2", features = ["axum"] }
 ```
 
 ```rust
 use axum::{routing::get, Router};
 
-#[tokio::main]
-async fn main() -> std::io::Result<()> {
-    let app = Router::new().route("/", get(|| async { "Hello from Tako" }));
-    tako::axum::serve(app).await
+#[tako::axum::main]
+async fn main() -> Router {
+    Router::new().route("/", get(|| async { "Hello from Tako" }))
 }
 ```
+
+`#[tako::axum::main]` starts Tokio, awaits the function, and passes the router
+to `tako::axum::serve`. It also accepts `Result<Router, E>` so startup can use
+`?`; an error exits unsuccessfully before the SDK binds or reports readiness.
+Keep `tako::axum::serve(app).await` when the application owns the runtime, and
+use the `router*` or listener helpers for a custom server loop.
 
 The `serve*` helpers handle SIGTERM and SIGINT by stopping new connections,
 finishing in-flight requests, and returning for application cleanup. Tako
@@ -48,6 +54,81 @@ when a framework owns its server loop. These helpers report readiness but do not
 
 Secrets are available through `tako::secret("NAME")` or
 `tako::bootstrap()?.secret("NAME")`.
+
+## Direct network handlers
+
+Declare a handler with the public primitive name as a literal. The function
+keeps its normal Rust name and stays callable in tests; renaming it does not
+change the address. Put it in `src/handlers.rs`:
+
+```rust
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct LookupInput {
+    #[serde(rename = "userId")]
+    user_id: String,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+struct LookupOutput {
+    #[serde(rename = "displayName")]
+    display_name: String,
+}
+
+#[derive(Debug)]
+struct LookupError;
+
+#[tako::handler("lookup")]
+async fn lookup(input: LookupInput) -> Result<LookupOutput, LookupError> {
+    Ok(LookupOutput { display_name: format!("user:{}", input.user_id) })
+}
+```
+
+The macro generates `lookup_handler()` returning a typed descriptor. Put one
+explicit registration list in `src/lib.rs` so the binary and schema example can
+both use it; duplicate names fail before serving.
+
+```rust src/lib.rs
+mod handlers;
+
+pub fn handlers() -> Result<tako::handler::Registry, tako::handler::RegistryError> {
+    tako::handler::Registry::new([handlers::lookup_handler()])
+}
+```
+
+```rust src/main.rs
+#[tako::axum::main]
+async fn main() -> Result<axum::Router, std::io::Error> {
+    let registry = std::sync::Arc::new(users::handlers().map_err(std::io::Error::other)?);
+    Ok(tako::axum::router_with_handlers(app, registry))
+}
+```
+
+```rust
+// examples/tako_schema.rs
+fn main() {
+    tako::schema::Application::new("users")
+        .handlers(&users::handlers().unwrap())
+        .print()
+        .unwrap();
+}
+```
+
+The signature must be an async function taking one owned deserializable input
+and returning `Result<Output, Error>`. Derive `schemars::JsonSchema` on both
+DTOs for `tako gen`. Serde defines the wire fields and the input and output
+keep separate deserialization/serialization contracts. The same registry
+dispatches authenticated `POST /network` calls to the internal app host:
+`call` executes once with 1 MiB request/response bounds, malformed input
+returns `400 invalid_request`, unknown handlers return `404`, and application
+errors return a private `500`. A public app-owned `/network` route is
+unaffected. Wrapping with `router_with_handlers` or `serve_with_handlers`
+composes with the presence and Stores adapters. Rust has no default preset or
+`runtime` value, so start it with an explicit command: `tako dev -- cargo run`,
+or set `dev = ["cargo", "run"]` in `tako.toml`. Tako supplies `HOST`, `PORT`,
+bootstrap, and readiness pipes. See
+[Network Primitives](https://tako.sh/docs/network-primitives).
 
 ## Databases
 
@@ -255,7 +336,7 @@ unlike Presence, Store auth is enforced during local development too.
 
 Use `tako::network::Client::from_env()?` inside a managed process. `enqueue_blocking(address, payload, EnqueueOptions)` returns `EnqueueResult { id, deduplicated }`; `publish_blocking(address, params, message_type, data)` returns the JSON publication acknowledgement; `params` select the recipient channel's stream and must be flat string, number, or boolean values. With the `tokio` feature on Unix, async `enqueue` and `publish` take the same arguments. Payloads and params implement `serde::Serialize`; calls return `std::io::Result` and use bounded Unix-socket frames and timeouts.
 
-Addresses such as `mail.send-email` target a JavaScript-owned primitive in the caller's environment and private network. Bare names select the current app. `EnqueueOptions` has optional `run_at_ms`, `max_attempts` (total attempts), and `id`. Omitted attempts inherit the recipient's policy. Delivery is attempted once; use a stable enqueue ID for retries. Rust does not implement workflow authoring, general channel registration, or recipient network dispatch. Verify calls against a managed JavaScript recipient and inspect its workflow logs or channel subscription. See [Network Primitives](https://tako.sh/docs/network-primitives).
+Addresses such as `mail.send-email` target a JavaScript-owned primitive in the caller's environment and private network. Bare names select the current app. `EnqueueOptions` has optional `run_at_ms`, `max_attempts` (total attempts), and `id`. Omitted attempts inherit the recipient's policy. Delivery is attempted once; use a stable enqueue ID for retries. Rust does not implement workflow authoring, general channel registration, or recipient dispatch for workflows and channels; direct handlers use `#[tako::handler]` (see above). Verify calls against a managed JavaScript recipient and inspect its workflow logs or channel subscription. See [Network Primitives](https://tako.sh/docs/network-primitives).
 
 A rejected call is an `io::Error` whose `tako::ErrorCode::of(&error)` names the server's reason: `RunIdConflict`, `InvalidRequest`, `ChannelUnknown`, `ChannelParamsInvalid`, `ChannelClosed`, `Unavailable`, or `None` when the server gave none. Branch on it, never on the message. A rejected Store invalidation is `StoreError::Rejected(Option<ErrorCode>)`.
 
@@ -263,6 +344,6 @@ A rejected call is an `io::Error` whose `tako::ErrorCode::of(&error)` names the 
 
 List producer schema paths or HTTP(S) URLs in root-level `schemas` and run `tako gen`. A project with `Cargo.toml` gets `tako_imports.rs` in `build.cwd` or root. Include it from `src/lib.rs` or `src/main.rs` using `#[path = "../tako_imports.rs"] mod tako_imports;` and add `serde` with derive plus `serde_json`. Generated names include app, primitive, kind, and field (`UsersLookupHandlerInput`, `UsersLookupHandlerResult`); constants include `USERS_LOOKUP_HANDLER_ADDRESS`. DTOs implement Serde. Pass them to existing calls and deserialize returned `Value` with `serde_json::from_value`. Optional fields use `tako::network::Optional::{Missing,Value}`; nullable fields use `Option<T>`, preserving all three states when combined. Recursive objects, scalar enums, explicit unions, and fixed tuples are supported; unsupported structures fail generation.
 
-To export native DTOs, add `schemars = "1.2"`, derive `schemars::JsonSchema` alongside Serde, and create `examples/tako_schema.rs`. Use `tako::schema::Application::new("app-name").handler::<Input,Result>("lookup").print()?`; `.workflow::<Payload,Result>()` and `.channel::<Params,Messages>()` describe other kinds. Messages maps names to payload DTO fields. `tako gen` runs the example with `--features tako/schema` and writes `tako-schema.json` beside `tako.toml`; input and output schemas respect their separate Serde contracts. No exporter means an empty interface. Use string DTOs or matching serialization/schema annotations for large integers; unconstrained 64-bit numeric wire values are rejected. Exporting metadata does not register a native recipient dispatcher.
+To export native DTOs, add `schemars = "1.2"`, derive `schemars::JsonSchema` alongside Serde, and create `examples/tako_schema.rs`. Use `tako::schema::Application::new("app-name").handlers(&registry).print()?` for `#[tako::handler]` descriptors, or `.handler::<Input,Result>("lookup")` for the manual form; `.workflow::<Payload,Result>()` and `.channel::<Params,Messages>()` describe other kinds. Messages maps names to payload DTO fields. `tako gen` runs the example with `--features tako/schema` and writes `tako-schema.json` beside `tako.toml`; input and output schemas respect their separate Serde contracts. No exporter means an empty interface. Use string DTOs or matching serialization/schema annotations for large integers; unconstrained 64-bit numeric wire values are rejected. Exporting metadata does not start Tokio, bind a port, or read credentials; the same registry dispatches runtime calls when passed to the Axum adapter.
 
-Commit `tako-schema.lock` for URL imports; it embeds hashed schemas for offline generation. Use `tako gen --update-schemas` to refresh URLs explicitly. Local files are reread relative to `tako.toml`. Generate before native builds, run `cargo test`, and verify a real call to a JavaScript recipient.
+Commit `tako-schema.lock` for URL imports; it embeds hashed schemas for offline generation. Use `tako gen --update-schemas` to refresh URLs explicitly. Local files are reread relative to `tako.toml`. Generate before native builds, run `cargo test`, and verify a real call to a JavaScript or Rust recipient.
