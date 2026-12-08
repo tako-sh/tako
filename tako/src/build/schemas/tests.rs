@@ -92,3 +92,35 @@ fn recursive_aliases_need_a_nominal_boundary() {
             .contains("pub type MailSchemaNode = MailSchemaObject")
     );
 }
+
+#[test]
+fn tako_dependency_key_honors_a_cargo_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"users\"\n\n[dependencies]\nruntime = { package = \"tako\", path = \"../sdk/rust\" }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::build::schemas::native::tako_dependency_key(dir.path()),
+        "runtime"
+    );
+}
+
+#[test]
+fn tako_dependency_key_defaults_to_the_package_name() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"users\"\n\n[dependencies]\ntako = \"0.2\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::build::schemas::native::tako_dependency_key(dir.path()),
+        "tako"
+    );
+    assert_eq!(
+        crate::build::schemas::native::tako_dependency_key(&dir.path().join("missing")),
+        "tako"
+    );
+}

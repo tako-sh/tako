@@ -4,13 +4,15 @@ Runtime helpers for Rust apps deployed with Tako.
 
 ## Axum
 
-Enable the `axum` feature and return your router from `#[tako::axum::main]`:
+Enable the `axum` and `schema` features and return your router from `#[tako::axum::main]`:
 
 ```toml
 [dependencies]
 axum = "0.8"
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
-tako = { version = "0.2.2", features = ["axum"] }
+tako = { version = "0.2.2", features = ["axum", "schema"] }
 ```
 
 ```rust

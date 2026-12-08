@@ -11,19 +11,12 @@ use ::axum::http::header::{CONTENT_TYPE, HeaderValue};
 use ::axum::http::{Method, Request, StatusCode};
 use ::axum::middleware::Next;
 use ::axum::response::{IntoResponse, Response};
-use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::sync::Arc;
 
 const NETWORK_PATH: &str = "/network";
 const LIMIT: usize = 1024 * 1024;
-
-#[derive(Serialize)]
-struct Success<'a> {
-    status: &'static str,
-    data: &'a Value,
-}
 
 /// A writer that fails before allocating a response larger than the protocol
 /// bound. The success envelope is serialized directly into it.
@@ -191,14 +184,9 @@ async fn handle_network(
     match handler.invoke(input).await {
         Ok(data) => {
             let mut body = LimitedWriter::new(LIMIT);
-            if serde_json::to_writer(
-                &mut body,
-                &Success {
-                    status: "ok",
-                    data: &data,
-                },
-            )
-            .is_err()
+            if body.write_all(br#"{"status":"ok","data":"#).is_err()
+                || data.write_to(&mut body).is_err()
+                || body.write_all(b"}").is_err()
             {
                 return response(
                     StatusCode::INTERNAL_SERVER_ERROR,

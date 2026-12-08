@@ -344,8 +344,12 @@ pub(super) fn resolve_dev_build_adapter(
 
     // A Cargo project owns its runtime even inside a Bun workspace. Otherwise
     // an ancestor `bun.lock` would make `tako dev` generate JavaScript files
-    // and delete the Rust app's schema.
-    if crate::build::schemas::is_rust_native_project(project_dir, cfg) {
+    // and delete the Rust app's schema. A local JavaScript manifest still wins
+    // for mixed projects such as a Node app with a native addon.
+    let native_root = crate::build::schemas::native_root(project_dir, cfg);
+    if !native_root.join("package.json").is_file()
+        && crate::build::schemas::is_rust_native_project(project_dir, cfg)
+    {
         return Ok(BuildAdapter::Unknown);
     }
 

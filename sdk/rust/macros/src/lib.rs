@@ -222,7 +222,7 @@ fn handler_impl(name: LitStr, function: ItemFn) -> syn::Result<proc_macro2::Toke
             "`#[tako::handler]` expects `-> Result<Output, Error>`",
         ));
     };
-    let output_type = result_output(return_type).ok_or_else(|| {
+    result_output(return_type).ok_or_else(|| {
         syn::Error::new_spanned(
             return_type,
             "`#[tako::handler]` expects `-> Result<Output, Error>`",
@@ -257,10 +257,15 @@ fn handler_impl(name: LitStr, function: ItemFn) -> syn::Result<proc_macro2::Toke
                                 );
                             }
                         };
-                        #tako::handler::serialize(__tako_output)
+                        ::std::result::Result::Ok(
+                            #tako::handler::HandlerOutput::new(__tako_output),
+                        )
                     })
                 },
-                #tako::handler::schema_types::<#input_type, #output_type>(),
+                #tako::handler::schema_types::<
+                    #input_type,
+                    <#return_type as #tako::handler::ResultOutput>::Output,
+                >(),
             )
         }
     })

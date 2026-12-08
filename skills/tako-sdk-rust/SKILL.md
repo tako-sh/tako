@@ -23,8 +23,10 @@ bind from `PORT` or implement `/status`; the SDK owns the runtime contract.
 ```toml
 [dependencies]
 axum = "0.8"
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
-tako = { version = "0.2.2", features = ["axum"] }
+tako = { version = "0.2.2", features = ["axum", "schema"] }
 ```
 
 ```rust

@@ -21,6 +21,26 @@ fn rust_project_ignores_an_ancestor_bun_workspace() {
 }
 
 #[test]
+fn a_local_javascript_manifest_wins_over_a_mixed_cargo_project() {
+    let temp = TempDir::new().unwrap();
+    std::fs::write(
+        temp.path().join("Cargo.toml"),
+        "[package]\nname = \"users\"\n",
+    )
+    .unwrap();
+    std::fs::write(temp.path().join("package.json"), r#"{"name":"users"}"#).unwrap();
+    let cfg = TakoToml {
+        container: Some("Dockerfile".to_string()),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        resolve_dev_build_adapter(temp.path(), &cfg).unwrap(),
+        BuildAdapter::Node
+    );
+}
+
+#[test]
 fn explicit_dev_command_resolves_a_configured_entrypoint() {
     let temp = TempDir::new().unwrap();
     let cfg = TakoToml {

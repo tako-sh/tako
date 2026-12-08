@@ -3,15 +3,17 @@ title: Rust and Axum
 description: "Serve an Axum application with Tako's Rust SDK, configure bootstrap and authenticated status handling, and package it for container deployment."
 ---
 
-The Rust SDK crate is `tako`. Its `axum` feature integrates the router with Tako's listener, readiness signal, and authenticated internal status endpoint.
+The Rust SDK crate is `tako`. Its `axum` feature integrates the router with Tako's listener, readiness signal, and authenticated internal status endpoint. The guide also enables `schema` so the network-handler exporter compiles under `cargo test`.
 
 ## Connect the router
 
 ```toml Cargo.toml
 [dependencies]
 axum = "0.8"
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
-tako = { version = "0.2.2", features = ["axum"] }
+tako = { version = "0.2.2", features = ["axum", "schema"] }
 ```
 
 ```rust src/main.rs

@@ -8,11 +8,50 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::{collections::HashSet, fmt, future::Future, pin::Pin};
+use std::{collections::HashSet, fmt, future::Future, io::Write, pin::Pin};
+
+/// The typed `Ok` type of a handler's declared return type.
+///
+/// This lets the macro derive the exported schema from the actual success type,
+/// including through a type alias such as `std::io::Result<T>`.
+#[doc(hidden)]
+pub trait ResultOutput {
+    type Output;
+}
+
+impl<T, E> ResultOutput for Result<T, E> {
+    type Output = T;
+}
+
+type OutputWriter = Box<dyn FnOnce(&mut dyn Write) -> Result<(), HandlerError> + Send>;
+
+/// A handler result that serializes directly into the response writer.
+pub struct HandlerOutput {
+    write: OutputWriter,
+}
+
+impl HandlerOutput {
+    /// Wrap a successful handler value for bounded response serialization.
+    pub fn new<T>(value: T) -> Self
+    where
+        T: Serialize + Send + 'static,
+    {
+        Self {
+            write: Box::new(move |writer| {
+                serde_json::to_writer(writer, &value).map_err(|_| HandlerError::Application)
+            }),
+        }
+    }
+
+    /// Serialize the successful value into a writer.
+    pub fn write_to(self, writer: &mut dyn Write) -> Result<(), HandlerError> {
+        (self.write)(writer)
+    }
+}
 
 /// A handler's response to one invocation.
 pub type HandlerFuture =
-    Pin<Box<dyn Future<Output = Result<Value, HandlerError>> + Send + 'static>>;
+    Pin<Box<dyn Future<Output = Result<HandlerOutput, HandlerError>> + Send + 'static>>;
 
 /// The generated runtime adapter for a handler function.
 pub type HandlerFn = fn(Value) -> HandlerFuture;
@@ -63,11 +102,6 @@ impl Handler {
 /// Deserialize one handler input.
 pub fn deserialize<T: DeserializeOwned>(input: Value) -> Result<T, HandlerError> {
     serde_json::from_value(input).map_err(|_| HandlerError::InvalidInput)
-}
-
-/// Serialize one handler output.
-pub fn serialize<T: Serialize>(output: T) -> Result<Value, HandlerError> {
-    serde_json::to_value(output).map_err(|_| HandlerError::Application)
 }
 
 /// The schema adapters generated alongside a handler.
@@ -202,7 +236,7 @@ mod tests {
     use serde_json::json;
 
     fn echo(input: Value) -> HandlerFuture {
-        Box::pin(async move { Ok(input) })
+        Box::pin(async move { Ok(HandlerOutput::new(input)) })
     }
 
     fn descriptor(name: &'static str) -> Handler {
@@ -230,8 +264,11 @@ mod tests {
     async fn descriptors_round_trip_json() {
         let handler = descriptor("lookup");
         assert_eq!(handler.name(), "lookup");
+        let output = handler.invoke(json!({"id": "u1"})).await.unwrap();
+        let mut body = Vec::new();
+        output.write_to(&mut body).unwrap();
         assert_eq!(
-            handler.invoke(json!({"id": "u1"})).await.unwrap(),
+            serde_json::from_slice::<Value>(&body).unwrap(),
             json!({"id": "u1"})
         );
         assert_eq!(

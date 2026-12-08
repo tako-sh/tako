@@ -14,6 +14,33 @@ pub fn native_root(project: &Path, config: &TakoToml) -> PathBuf {
         .map_or_else(|| project.to_path_buf(), |cwd| project.join(cwd))
 }
 
+/// The key this Cargo project uses for the `tako` dependency.
+///
+/// `tako gen` enables `schema` on that dependency, so it must use the local
+/// dependency name when the crate is renamed.
+pub(super) fn tako_dependency_key(root: &Path) -> String {
+    let Ok(contents) = std::fs::read_to_string(root.join("Cargo.toml")) else {
+        return "tako".to_string();
+    };
+    let Ok(manifest) = toml::from_str::<toml::Value>(&contents) else {
+        return "tako".to_string();
+    };
+    for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        let Some(dependencies) = manifest.get(table).and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for (key, dependency) in dependencies {
+            if dependency.get("package").and_then(toml::Value::as_str) == Some("tako") {
+                return key.clone();
+            }
+            if key == "tako" && dependency.get("package").is_none() {
+                return key.clone();
+            }
+        }
+    }
+    "tako".to_string()
+}
+
 /// A Cargo project without a JavaScript package in its native root. Ancestor
 /// workspace manifests must not make a Rust app look like a JavaScript app.
 pub fn is_rust_native_project(project: &Path, config: &TakoToml) -> bool {
@@ -83,14 +110,9 @@ pub fn generate_native(
     let schema = if exporter.is_file() {
         let mut command = if rust {
             let mut c = Command::new("cargo");
-            c.args([
-                "run",
-                "--quiet",
-                "--example",
-                "tako_schema",
-                "--features",
-                "tako/schema",
-            ]);
+            c.args(["run", "--quiet", "--example", "tako_schema"]);
+            c.arg("--features")
+                .arg(format!("{}/schema", tako_dependency_key(&root)));
             c
         } else {
             let mut c = Command::new("go");

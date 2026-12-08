@@ -170,21 +170,40 @@ test.skipIf(!cargo || !Bun.which("sh"))(
       // identifier all resolve in the generated expansions.
       const renamedCrate = join(root, "renamed-dependency");
       mkdirSync(join(renamedCrate, "src/bin"), { recursive: true });
+      mkdirSync(join(renamedCrate, "examples"), { recursive: true });
       writeFileSync(
         join(renamedCrate, "Cargo.toml"),
         `[package]\nname = "renamed"\nversion = "0.0.0"\nedition = "2024"\n\n[workspace]\n\n[dependencies]\naxum = "0.8"\ntokio = { version = "1", features = ["full"] }\nruntime = { package = "tako", path = ${JSON.stringify(join(repo, "sdk/rust"))}, features = ["axum"] }\n`,
       );
+      writeFileSync(join(renamedCrate, "tako.toml"), 'name = "renamed"\n');
       writeFileSync(
         join(renamedCrate, "src/lib.rs"),
-        `#[runtime::handler("alias")]\npub async fn r#match(input: String) -> std::io::Result<String> {\n    Ok(input)\n}\n`,
+        `type Result<T> = std::io::Result<Vec<T>>;\n\n#[runtime::handler("alias")]\npub async fn r#match(input: String) -> Result<String> {\n    Ok(vec![input])\n}\n`,
       );
       writeFileSync(
         join(renamedCrate, "src/bin/entry.rs"),
         `use axum::{Router, routing::get};\n\n#[runtime::axum::main]\nasync fn main() -> Router {\n    let _ = renamed::match_handler();\n    Router::new().route("/", get(|| async { "renamed" }))\n}\n`,
       );
+      writeFileSync(
+        join(renamedCrate, "examples/tako_schema.rs"),
+        `fn main() {\n    let registry = runtime::handler::Registry::new([renamed::match_handler()]).unwrap();\n    runtime::schema::Application::new("renamed")\n        .handlers(&registry)\n        .print()\n        .unwrap();\n}\n`,
+      );
       must(
         command(renamedCrate, [cargo!, "build", "--quiet", "--bins"], env),
         "renamed tako dependency and Result alias",
+      );
+      must(
+        command(renamedCrate, [binary, "--ci", "gen"], env),
+        "renamed tako gen",
+      );
+      const renamedSchema = JSON.parse(
+        readFileSync(join(renamedCrate, "tako-schema.json"), "utf8"),
+      );
+      expect(renamedSchema["x-tako"]["app"]).toBe("renamed");
+      expect(renamedSchema["x-tako"]["primitives"][0]["name"]).toBe("alias");
+      expect(renamedSchema["x-tako"]["primitives"][0]["result"]["type"]).toBe("array");
+      expect(renamedSchema["x-tako"]["primitives"][0]["result"]["items"]["type"]).toBe(
+        "string",
       );
 
       const failure = command(entry, [cargo!, "run", "--quiet", "--bin", "fails"], {
