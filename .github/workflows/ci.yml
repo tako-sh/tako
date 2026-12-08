@@ -305,7 +305,8 @@ jobs:
       - name: Build network test fixture
         run: |
           rustup toolchain install stable --profile minimal
-          cargo +stable build -p tako-network --locked --example cli-fixture
+          rustup default stable
+          cargo build -p tako-network --locked --example cli-fixture
 
       - name: Add E2E bin to PATH
         run: echo "${{ github.workspace }}/.e2e-bin" >> "$GITHUB_PATH"
@@ -359,7 +360,8 @@ jobs:
       - name: Build network test fixture
         run: |
           rustup toolchain install stable --profile minimal
-          cargo +stable build -p tako-network --locked --example cli-fixture
+          rustup default stable
+          cargo build -p tako-network --locked --example cli-fixture
 
       - name: Add E2E bin to PATH
         run: echo "${{ github.workspace }}/.e2e-bin" >> "$GITHUB_PATH"
