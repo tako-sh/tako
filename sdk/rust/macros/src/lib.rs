@@ -127,23 +127,23 @@ fn parse_router_return(ty: &Type) -> syn::Result<RouterReturn> {
     let Some(segment) = path.path.segments.last() else {
         return Err(invalid_router_return(ty));
     };
-    if is_router_name(&segment.ident) {
+    if segment.ident == "Router" {
         return Ok(RouterReturn::Router);
     }
     if !is_result_name(&segment.ident) {
         return Err(invalid_router_return(ty));
     }
-    match &segment.arguments {
-        PathArguments::None => Ok(RouterReturn::Result),
-        PathArguments::AngleBracketed(arguments)
-            if arguments
-                .args
-                .iter()
-                .any(|argument| matches!(argument, GenericArgument::Type(ty) if is_router(ty))) =>
-        {
-            Ok(RouterReturn::Result)
-        }
-        _ => Err(invalid_router_return(ty)),
+    let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+        return Err(invalid_router_return(ty));
+    };
+    if arguments
+        .args
+        .iter()
+        .any(|argument| matches!(argument, GenericArgument::Type(ty) if is_router(ty)))
+    {
+        Ok(RouterReturn::Result)
+    } else {
+        Err(invalid_router_return(ty))
     }
 }
 
@@ -159,12 +159,8 @@ fn is_router(ty: &Type) -> bool {
                 .path
                 .segments
                 .last()
-                .is_some_and(|segment| is_router_name(&segment.ident))
+                .is_some_and(|segment| segment.ident == "Router")
     )
-}
-
-fn is_router_name(ident: &syn::Ident) -> bool {
-    ident == "Router" || ident.to_string().ends_with("Router")
 }
 
 fn invalid_router_return(ty: &Type) -> syn::Error {
@@ -285,7 +281,17 @@ fn result_output(ty: &Type) -> Option<()> {
         return None;
     };
     let segment = path.path.segments.last()?;
-    is_result_name(&segment.ident).then_some(())
+    if !is_result_name(&segment.ident) {
+        return None;
+    }
+    let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+        return None;
+    };
+    arguments
+        .args
+        .iter()
+        .any(|argument| matches!(argument, GenericArgument::Type(_)))
+        .then_some(())
 }
 
 fn valid_primitive_name(name: &str) -> bool {

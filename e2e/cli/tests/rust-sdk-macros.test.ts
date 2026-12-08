@@ -182,7 +182,7 @@ test.skipIf(!cargo || !Bun.which("sh"))(
       );
       writeFileSync(
         join(renamedCrate, "src/bin/entry.rs"),
-        `use axum::{Router, routing::get};\n\ntype AppRouter = Router;\ntype AppResult<T> = std::io::Result<T>;\n\n#[runtime::axum::main]\nasync fn main() -> AppResult<AppRouter> {\n    let _ = renamed::match_handler();\n    Ok(Router::new().route("/", get(|| async { "renamed" })))\n}\n`,
+        `use axum::{Router, routing::get};\n\ntype AppResult<T> = std::io::Result<T>;\n\n#[runtime::axum::main]\nasync fn main() -> AppResult<Router> {\n    let _ = renamed::match_handler();\n    Ok(Router::new().route("/", get(|| async { "renamed" })))\n}\n`,
       );
       writeFileSync(
         join(renamedCrate, "examples/tako_schema.rs"),

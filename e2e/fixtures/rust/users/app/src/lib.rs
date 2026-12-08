@@ -47,6 +47,7 @@ pub fn public_router() -> Router {
     Router::new()
         .route("/", get(|| async { "users" }))
         .route("/calls", get(|| async { CALLS.load(Ordering::SeqCst).to_string() }))
+        .route("/reload-marker", get(|| async { std::env::var("RELOAD_MARKER").unwrap_or_default() }))
         .route("/network", get(|| async { "public network route" }))
 }
 

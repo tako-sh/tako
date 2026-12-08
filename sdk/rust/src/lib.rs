@@ -235,6 +235,7 @@ pub fn internal_token() -> Option<&'static str> {
     bootstrap().ok().and_then(Bootstrap::token)
 }
 
+#[cfg_attr(not(feature = "axum"), allow(dead_code))]
 pub(crate) fn token_matches(expected: Option<&str>, provided: Option<&str>) -> bool {
     let (Some(expected), Some(provided)) = (expected, provided) else {
         return false;

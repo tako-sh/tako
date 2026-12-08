@@ -250,6 +250,7 @@ describe.skipIf(SKIP)("tako dev fixtures", () => {
       NO_COLOR: "1",
       CARGO_TARGET_DIR: join(tempDir, "target"),
     };
+    let dev: ReturnType<typeof Bun.spawn> | undefined;
     try {
       // Compile before the dev proxy starts waiting, so a cold Cargo build is
       // not mistaken for a failed app.
@@ -263,15 +264,14 @@ describe.skipIf(SKIP)("tako dev fixtures", () => {
       });
       expect(build.exitCode, `${build.stdout.toString()}\n${build.stderr.toString()}`).toBe(0);
 
-      const proc = Bun.spawn(
+      dev = Bun.spawn(
         [
           "sh",
           "-c",
-          `exec "${TAKO_BIN}" dev --ci --background -- cargo run --bin users > "${lf}" 2>&1`,
+          `exec "${TAKO_BIN}" dev --ci -- cargo run --bin users > "${lf}" 2>&1`,
         ],
         { cwd: pd, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" },
       );
-      expect(await proc.exited).toBe(0);
       const devUrl = await waitForDevUrl(lf);
       await waitForHttpOk(devUrl, lf, 180_000);
       const response = await fetch(devUrl, {
@@ -288,9 +288,27 @@ describe.skipIf(SKIP)("tako dev fixtures", () => {
         join(pd, "tako.toml"),
         `name = "${appName}"\n[vars.development]\nRELOAD_MARKER = "1"\n`,
       );
-      await Bun.sleep(1_500);
+      const markerUrl = new URL("/reload-marker", devUrl);
+      let marker = "";
+      const deadline = Date.now() + 30_000;
+      while (Date.now() < deadline) {
+        const markerResponse = await fetch(markerUrl, {
+          // @ts-ignore - Bun extension: skip TLS verification for the self-signed dev CA.
+          tls: { rejectUnauthorized: false },
+        });
+        if (markerResponse.status === 200) {
+          marker = await markerResponse.text();
+          if (marker === "1") break;
+        }
+        await Bun.sleep(100);
+      }
+      expect(marker).toBe("1");
       expect(readFileSync(schemaSentinel, "utf8")).toBe(schemaContent);
     } finally {
+      if (dev) {
+        dev.kill("SIGKILL");
+        await dev.exited;
+      }
       Bun.spawnSync([TAKO_BIN, "dev", "stop", appName], {
         cwd: pd,
         env,
