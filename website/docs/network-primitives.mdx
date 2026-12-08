@@ -129,6 +129,7 @@ pub fn handlers() -> Result<tako::handler::Registry, tako::handler::RegistryErro
 #[tako::axum::main]
 async fn main() -> Result<axum::Router, std::io::Error> {
     let registry = std::sync::Arc::new(users::handlers().map_err(std::io::Error::other)?);
+    let app = axum::Router::new().route("/", axum::routing::get(|| async { "users" }));
     Ok(tako::axum::router_with_handlers(app, registry))
 }
 ```

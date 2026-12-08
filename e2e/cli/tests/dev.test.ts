@@ -207,7 +207,7 @@ async function waitForAppPid(lf: string, timeoutMs = 30_000): Promise<number> {
 async function waitForDevUrl(lf: string, timeoutMs = 180_000): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const m = safeRead(lf).match(/^(?:\s*\S+\s+)?(https:\/\/\S+\.test\/)/m);
+    const m = safeRead(lf).match(/^(?:\s*\S+\s+)?(https:\/\/\S+\.test(?::\d+)?\/)/m);
     if (m) return m[1]!;
     await Bun.sleep(300);
   }
@@ -280,6 +280,15 @@ describe.skipIf(SKIP)("tako dev fixtures", () => {
       });
       expect(response.status).toBe(200);
       expect(await response.text()).toBe("users");
+      expect(readFileSync(schemaSentinel, "utf8")).toBe(schemaContent);
+
+      // A config reload must keep the same Rust runtime decision; otherwise
+      // JavaScript cleanup removes the generated schema while the app is live.
+      writeFileSync(
+        join(pd, "tako.toml"),
+        `name = "${appName}"\n[vars.development]\nRELOAD_MARKER = "1"\n`,
+      );
+      await Bun.sleep(1_500);
       expect(readFileSync(schemaSentinel, "utf8")).toBe(schemaContent);
     } finally {
       Bun.spawnSync([TAKO_BIN, "dev", "stop", appName], {

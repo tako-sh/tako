@@ -108,6 +108,27 @@ fn tako_dependency_key_honors_a_cargo_rename() {
 }
 
 #[test]
+fn tako_dependency_key_resolves_a_renamed_workspace_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\n\n[workspace.dependencies]\nruntime = { package = \"tako\", path = \"../sdk/rust\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"app\"\n\n[dependencies]\nruntime.workspace = true\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::build::schemas::native::tako_dependency_key(&app),
+        "runtime"
+    );
+}
+
+#[test]
 fn tako_dependency_key_defaults_to_the_package_name() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -123,4 +144,28 @@ fn tako_dependency_key_defaults_to_the_package_name() {
         crate::build::schemas::native::tako_dependency_key(&dir.path().join("missing")),
         "tako"
     );
+}
+
+#[test]
+fn rust_native_project_requires_no_local_javascript_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"users\"\n",
+    )
+    .unwrap();
+    let config = crate::config::TakoToml {
+        container: Some("Dockerfile".to_string()),
+        ..Default::default()
+    };
+    std::fs::write(dir.path().join("package.json"), r#"{"name":"users"}"#).unwrap();
+    assert!(!crate::build::schemas::is_rust_native_project(
+        dir.path(),
+        &config
+    ));
+    std::fs::remove_file(dir.path().join("package.json")).unwrap();
+    assert!(crate::build::schemas::is_rust_native_project(
+        dir.path(),
+        &config
+    ));
 }

@@ -19,30 +19,86 @@ pub fn native_root(project: &Path, config: &TakoToml) -> PathBuf {
 /// `tako gen` enables `schema` on that dependency, so it must use the local
 /// dependency name when the crate is renamed.
 pub(super) fn tako_dependency_key(root: &Path) -> String {
-    let Ok(contents) = std::fs::read_to_string(root.join("Cargo.toml")) else {
+    let Some(manifest) = read_manifest(&root.join("Cargo.toml")) else {
         return "tako".to_string();
     };
-    let Ok(manifest) = toml::from_str::<toml::Value>(&contents) else {
+    if let Some(key) = direct_tako_dependency(&manifest) {
+        return key;
+    }
+    let workspace_keys = workspace_dependency_keys(&manifest);
+    if workspace_keys.is_empty() {
         return "tako".to_string();
-    };
+    }
+    for directory in root.ancestors() {
+        let Some(ancestor) = read_manifest(&directory.join("Cargo.toml")) else {
+            continue;
+        };
+        if let Some(key) = workspace_tako_dependency(&ancestor, &workspace_keys) {
+            return key;
+        }
+        if ancestor.get("workspace").is_some() {
+            break;
+        }
+    }
+    "tako".to_string()
+}
+
+fn read_manifest(path: &Path) -> Option<toml::Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|contents| toml::from_str(&contents).ok())
+}
+
+fn direct_tako_dependency(manifest: &toml::Value) -> Option<String> {
     for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
         let Some(dependencies) = manifest.get(table).and_then(toml::Value::as_table) else {
             continue;
         };
         for (key, dependency) in dependencies {
             if dependency.get("package").and_then(toml::Value::as_str) == Some("tako") {
-                return key.clone();
+                return Some(key.clone());
             }
             if key == "tako" && dependency.get("package").is_none() {
-                return key.clone();
+                return Some(key.clone());
             }
         }
     }
-    "tako".to_string()
+    None
 }
 
-/// A Cargo project without a JavaScript package in its native root. Ancestor
-/// workspace manifests must not make a Rust app look like a JavaScript app.
+fn workspace_dependency_keys(manifest: &toml::Value) -> Vec<String> {
+    let mut keys = Vec::new();
+    for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        let Some(dependencies) = manifest.get(table).and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for (key, dependency) in dependencies {
+            if dependency.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                keys.push(key.clone());
+            }
+        }
+    }
+    keys
+}
+
+fn workspace_tako_dependency(manifest: &toml::Value, keys: &[String]) -> Option<String> {
+    let dependencies = manifest.get("workspace")?.get("dependencies")?.as_table()?;
+    for key in keys {
+        let Some(dependency) = dependencies.get(key) else {
+            continue;
+        };
+        if dependency.get("package").and_then(toml::Value::as_str) == Some("tako")
+            || (key == "tako" && dependency.get("package").is_none())
+        {
+            return Some(key.clone());
+        }
+    }
+    None
+}
+
+/// A Cargo project without a local JavaScript package. Ancestor workspace
+/// manifests must not make a Rust app look like a JavaScript app, while a
+/// local `package.json` keeps mixed projects on the JavaScript runtime.
 pub fn is_rust_native_project(project: &Path, config: &TakoToml) -> bool {
     let root = native_root(project, config);
     config
@@ -50,9 +106,7 @@ pub fn is_rust_native_project(project: &Path, config: &TakoToml) -> bool {
         .as_deref()
         .is_none_or(|runtime| runtime.trim().is_empty())
         && root.join("Cargo.toml").is_file()
-        && (config.container.is_some()
-            || config.build.cwd.is_some()
-            || !root.join("package.json").is_file())
+        && !root.join("package.json").is_file()
 }
 
 /// Native projects opt into exporting their API by providing the conventional

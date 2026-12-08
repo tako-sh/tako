@@ -83,7 +83,8 @@ use axum::Router;
 #[tako::axum::main]
 async fn main() -> Result<Router, std::io::Error> {
     let registry = Arc::new(users::handlers().map_err(std::io::Error::other)?);
-    Ok(tako::axum::router_with_handlers(users_router(), registry))
+    let app = Router::new().route("/", axum::routing::get(|| async { "users" }));
+    Ok(tako::axum::router_with_handlers(app, registry))
 }
 ```
 

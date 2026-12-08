@@ -178,11 +178,11 @@ test.skipIf(!cargo || !Bun.which("sh"))(
       writeFileSync(join(renamedCrate, "tako.toml"), 'name = "renamed"\n');
       writeFileSync(
         join(renamedCrate, "src/lib.rs"),
-        `type Result<T> = std::io::Result<Vec<T>>;\n\n#[runtime::handler("alias")]\npub async fn r#match(input: String) -> Result<String> {\n    Ok(vec![input])\n}\n`,
+        `type AppResult<T> = std::io::Result<Vec<T>>;\n\n#[runtime::handler("alias")]\npub async fn r#match(input: String) -> AppResult<String> {\n    Ok(vec![input])\n}\n`,
       );
       writeFileSync(
         join(renamedCrate, "src/bin/entry.rs"),
-        `use axum::{Router, routing::get};\n\n#[runtime::axum::main]\nasync fn main() -> Router {\n    let _ = renamed::match_handler();\n    Router::new().route("/", get(|| async { "renamed" }))\n}\n`,
+        `use axum::{Router, routing::get};\n\ntype AppRouter = Router;\ntype AppResult<T> = std::io::Result<T>;\n\n#[runtime::axum::main]\nasync fn main() -> AppResult<AppRouter> {\n    let _ = renamed::match_handler();\n    Ok(Router::new().route("/", get(|| async { "renamed" })))\n}\n`,
       );
       writeFileSync(
         join(renamedCrate, "examples/tako_schema.rs"),

@@ -27,7 +27,7 @@ mod stores_http;
 #[cfg(all(test, unix))]
 mod wire_fixtures;
 pub use error::{ErrorCode, KvRejected, Rejected};
-pub use handler::{Handler, HandlerError, Registry, RegistryError};
+pub use handler::{Handler, HandlerError, HandlerOutput, Registry, RegistryError};
 pub use kv::Kv;
 pub use presence::{
     PresenceAuth, PresenceDefinition, PresenceGrant, PresenceMember, PresenceRegistry,
@@ -233,6 +233,22 @@ pub fn kv(name: &str) -> Option<Kv> {
 
 pub fn internal_token() -> Option<&'static str> {
     bootstrap().ok().and_then(Bootstrap::token)
+}
+
+pub(crate) fn token_matches(expected: Option<&str>, provided: Option<&str>) -> bool {
+    let (Some(expected), Some(provided)) = (expected, provided) else {
+        return false;
+    };
+    if expected.len() != provided.len() {
+        return false;
+    }
+    expected
+        .bytes()
+        .zip(provided.bytes())
+        .fold(0, |difference, (expected, provided)| {
+            difference | (expected ^ provided)
+        })
+        == 0
 }
 
 pub fn std_listener() -> io::Result<TcpListener> {
@@ -572,7 +588,7 @@ pub mod axum {
                 .headers()
                 .get(crate::INTERNAL_TOKEN_HEADER)
                 .and_then(|value| value.to_str().ok());
-            return if crate::internal_token().is_some_and(|token| Some(token) == request_token) {
+            return if crate::token_matches(crate::internal_token(), request_token) {
                 status_response()
             } else {
                 (StatusCode::FORBIDDEN, r#"{"error":"Forbidden"}"#).into_response()
@@ -634,6 +650,15 @@ mod tests {
         }
         assert_eq!(compose_sdk_hint(), None);
         assert_eq!(secret("API_KEY"), None);
+    }
+
+    #[test]
+    fn internal_tokens_compare_without_prefix_shortcuts() {
+        assert!(token_matches(Some("secret"), Some("secret")));
+        assert!(!token_matches(Some("secret"), Some("secreu")));
+        assert!(!token_matches(Some("secret"), Some("secret-longer")));
+        assert!(!token_matches(Some("secret"), None));
+        assert!(!token_matches(None, Some("secret")));
     }
 
     fn env_lock() -> &'static Mutex<()> {

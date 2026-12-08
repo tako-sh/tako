@@ -124,7 +124,7 @@ async fn handle_network(
         .headers()
         .get(crate::INTERNAL_TOKEN_HEADER)
         .and_then(|value| value.to_str().ok());
-    if !token.is_some_and(|token| Some(token) == provided) {
+    if !crate::token_matches(token, provided) {
         return response(StatusCode::FORBIDDEN, json!({"error": "Forbidden"}), None);
     }
     if request.method() != Method::POST {

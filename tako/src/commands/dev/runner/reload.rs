@@ -63,12 +63,20 @@ pub(super) fn spawn_config_reload_loop(
                 let _ = ctx.log_tx.send(ScopedLog::error("tako", error)).await;
                 continue;
             }
-            let adapter = cfg
-                .runtime
-                .as_deref()
-                .map(str::trim)
-                .and_then(crate::build::BuildAdapter::from_id)
-                .unwrap_or_else(|| crate::build::detect_build_adapter(&ctx.project_dir));
+            let adapter =
+                match super::super::project::resolve_dev_build_adapter(&ctx.project_dir, &cfg) {
+                    Ok(adapter) => adapter,
+                    Err(message) => {
+                        let _ = ctx
+                            .log_tx
+                            .send(ScopedLog::error(
+                                "tako",
+                                format!("Failed to resolve runtime: {message}"),
+                            ))
+                            .await;
+                        continue;
+                    }
+                };
             // The daemon keeps serving the same file; the app sees the new
             // schema without a restart.
             if change == watcher::WatchChange::Migrations {

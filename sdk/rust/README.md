@@ -113,8 +113,8 @@ fn main() {
 }
 ```
 
-`tako gen` runs that example with `tako/schema`; derive `schemars::JsonSchema`
-on both DTOs. Serde attributes define the wire field names, and the input and
+`tako gen` runs that example with the `schema` feature enabled on the `tako`
+dependency; derive `schemars::JsonSchema` on both DTOs. Serde attributes define the wire field names, and the input and
 successful output keep separate deserialization and serialization contracts.
 The manual `Application::handler::<I, O>()` exporter remains available.
 
