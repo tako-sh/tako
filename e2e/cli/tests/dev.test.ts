@@ -243,6 +243,18 @@ describe.skipIf(SKIP)("tako dev fixtures", () => {
       CARGO_TARGET_DIR: join(tempDir, "target"),
     };
     try {
+      // Compile before the dev proxy starts waiting, so a cold Cargo build is
+      // not mistaken for a failed app.
+      const cargo = Bun.which("cargo");
+      if (!cargo) throw new Error("cargo is not installed");
+      const build = Bun.spawnSync([cargo, "build", "--quiet", "--bin", "users"], {
+        cwd: pd,
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(build.exitCode, `${build.stdout.toString()}\n${build.stderr.toString()}`).toBe(0);
+
       const proc = Bun.spawn(
         [
           "sh",
@@ -270,7 +282,7 @@ describe.skipIf(SKIP)("tako dev fixtures", () => {
       });
       rmSync(tempDir, { recursive: true, force: true });
     }
-  }, 240_000);
+  }, 600_000);
 
   test("custom environments coexist and restart/stop independently", async () => {
     const { tempDir, pd } = prepareFixture("bun");
