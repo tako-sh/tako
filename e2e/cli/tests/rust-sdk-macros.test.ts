@@ -115,6 +115,27 @@ test.skipIf(!cargo || !Bun.which("sh"))(
         type: "string",
       });
 
+      // A Rust consumer without an exporter still generates DTOs inside a
+      // Bun workspace.
+      writeFileSync(join(root, "bun.lock"), "");
+      const rustConsumer = join(root, "rust-consumer");
+      mkdirSync(join(rustConsumer, "src"), { recursive: true });
+      writeFileSync(
+        join(rustConsumer, "Cargo.toml"),
+        `[package]\nname = "rust-consumer"\nversion = "0.0.0"\nedition = "2024"\n\n[workspace]\n\n[dependencies]\ntako = { path = ${JSON.stringify(join(repo, "sdk/rust"))} }\n`,
+      );
+      writeFileSync(
+        join(rustConsumer, "tako.toml"),
+        'name = "rust-consumer"\nschemas = ["../users/tako-schema.json"]\n',
+      );
+      must(
+        command(rustConsumer, [binary, "--ci", "gen"], env),
+        "Rust consumer tako gen",
+      );
+      const rustImports = readFileSync(join(rustConsumer, "tako_imports.rs"), "utf8");
+      expect(rustImports).toContain("USERS_LOOKUP_HANDLER_ADDRESS");
+      expect(rustImports).toContain("UsersLookupHandlerInput");
+
       // Schema export works from a consumer that enables only `tako/schema`:
       // no Tokio, Axum, port binding, or live credentials.
       const schemaOnly = join(root, "schema-only");

@@ -41,6 +41,33 @@ fn a_local_javascript_manifest_wins_over_a_mixed_cargo_project() {
 }
 
 #[test]
+fn a_rust_exporter_keeps_rust_startup_for_a_mixed_project() {
+    let temp = TempDir::new().unwrap();
+    std::fs::create_dir_all(temp.path().join("examples")).unwrap();
+    std::fs::write(
+        temp.path().join("Cargo.toml"),
+        "[package]\nname = \"users\"\n",
+    )
+    .unwrap();
+    std::fs::write(temp.path().join("package.json"), r#"{"name":"users"}"#).unwrap();
+    std::fs::write(
+        temp.path().join("examples/tako_schema.rs"),
+        "fn main() {}\n",
+    )
+    .unwrap();
+    let cfg = TakoToml::default();
+    let command = vec!["cargo".to_string(), "run".to_string()];
+
+    assert_eq!(
+        resolve_dev_build_adapter(temp.path(), &cfg).unwrap(),
+        BuildAdapter::Unknown
+    );
+    assert!(
+        uses_explicit_command_without_runtime_preset(temp.path(), &cfg, Some(&command)).unwrap()
+    );
+}
+
+#[test]
 fn explicit_dev_command_resolves_a_configured_entrypoint() {
     let temp = TempDir::new().unwrap();
     let cfg = TakoToml {

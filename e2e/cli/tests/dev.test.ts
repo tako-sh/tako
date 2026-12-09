@@ -233,6 +233,7 @@ describe.skipIf(SKIP)("tako dev fixtures", () => {
     );
     const appName = `rust-e2e-${process.pid}`;
     writeFileSync(join(pd, "tako.toml"), `name = "${appName}"\n`);
+    writeFileSync(join(pd, "package.json"), '{"name":"users"}\n');
     // This looks like a schema Tako generated for this app, so JavaScript
     // cleanup would replace it unless Rust project detection wins.
     const schemaSentinel = join(pd, "tako-schema.json");

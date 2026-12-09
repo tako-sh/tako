@@ -208,3 +208,26 @@ fn tako_dependency_key_reads_target_specific_dependencies() {
         "runtime"
     );
 }
+
+#[test]
+fn tako_dependency_key_follows_an_explicit_workspace_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    let workspace = dir.path().join("cargo-workspace");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"../app\"]\n\n[workspace.dependencies]\nruntime = { package = \"tako\", path = \"../sdk/rust\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nworkspace = \"../cargo-workspace\"\n\n[dependencies]\nruntime.workspace = true\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::build::schemas::native::tako_dependency_key(&app),
+        "runtime"
+    );
+}

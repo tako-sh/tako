@@ -29,6 +29,29 @@ pub(super) fn tako_dependency_key(root: &Path) -> String {
     if workspace_keys.is_empty() {
         return "tako".to_string();
     }
+    if let Some(workspace) = manifest
+        .get("package")
+        .and_then(|package| package.get("workspace"))
+        .and_then(toml::Value::as_str)
+    {
+        let workspace = Path::new(workspace);
+        let workspace = if workspace.is_absolute() {
+            workspace.to_path_buf()
+        } else {
+            root.join(workspace)
+        };
+        let manifest = if workspace.is_file() {
+            workspace
+        } else {
+            workspace.join("Cargo.toml")
+        };
+        if let Some(workspace) = read_manifest(&manifest)
+            && let Some(key) = workspace_tako_dependency(&workspace, &workspace_keys)
+        {
+            return key;
+        }
+        return "tako".to_string();
+    }
     for directory in root.ancestors() {
         let Some(ancestor) = read_manifest(&directory.join("Cargo.toml")) else {
             continue;

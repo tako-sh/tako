@@ -346,7 +346,9 @@ pub(super) fn resolve_dev_build_adapter(
     // an ancestor `bun.lock` would make `tako dev` generate JavaScript files
     // and delete the Rust app's schema. A local JavaScript manifest still wins
     // for mixed projects such as a Node app with a native addon.
-    if crate::build::schemas::is_rust_native_project(project_dir, cfg) {
+    if crate::build::schemas::has_rust_schema_exporter(project_dir, cfg)
+        || crate::build::schemas::is_rust_native_project(project_dir, cfg)
+    {
         return Ok(BuildAdapter::Unknown);
     }
 
