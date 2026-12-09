@@ -141,7 +141,11 @@ fn simultaneous_claims_bind_one_workstation_and_one_issuer() {
         });
         claims.map(|c| c.join().unwrap())
     });
-    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "unexpected claim outcomes: {results:?}"
+    );
     let winner = results.iter().position(|r| r.is_ok()).unwrap();
     let resume = &resumes[winner];
     f.exchange(
