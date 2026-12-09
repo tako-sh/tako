@@ -1,6 +1,7 @@
 use super::*;
 use crate::isolation::fixture::TestDataDir as TempDir;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn native_deploy_keeps_previous_release_on_failed_commit_and_restart() {
     if !python3_ok() || !python3_can_bind_loopback_tcp() {
@@ -376,6 +377,7 @@ fn deploy_rejects_duplicate_routes() {
     assert!(error.contains("duplicate route 'app.localhost'"));
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn native_deploy_must_stop_previous_compose_even_without_http_instances() {
     let temp = TempDir::new().unwrap();
@@ -551,6 +553,7 @@ async fn deploy_uses_prepared_ssl_credentials_when_start_payload_omits_token() {
     assert_eq!(resolved, prepared_ssl);
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn failed_deploy_does_not_persist_ssl_credentials() {
     let temp_dir = TempDir::new().unwrap();
@@ -604,8 +607,7 @@ async fn failed_deploy_does_not_persist_ssl_credentials() {
     let Response::Error { message, .. } = response else {
         panic!("expected invalid release to be rejected");
     };
-    // CodeQL[rust/cleartext-logging]: this isolated deploy fixture supplies no app secrets; assertions print test responses.
-    assert!(message.contains("Deploy failed"), "got: {message}");
+    assert!(message.contains("Deploy failed"));
     assert_eq!(state.state_store.get_ssl(app_id).unwrap(), None);
 }
 
@@ -843,14 +845,11 @@ async fn list_releases_reports_the_sdk_recorded_in_each_manifest() {
             .join(version);
         std::fs::create_dir_all(&release).unwrap();
         std::fs::write(release.join("release.tar.zst"), b"original").unwrap();
-        write_release_manifest(&release, "bun", "index.ts", &[], None, 300);
+        let mut manifest = serde_json::json!({});
         if let Some(sdk) = sdk {
-            let path = release.join("app.json");
-            let mut manifest: Value =
-                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             manifest["sdk"] = sdk;
-            std::fs::write(&path, manifest.to_string()).unwrap();
         }
+        std::fs::write(release.join("app.json"), manifest.to_string()).unwrap();
     }
 
     let Response::Ok { data } = state
@@ -897,7 +896,16 @@ async fn deploy_clients_cannot_add_a_route_overlapping_another_app_environment()
     let app_id = "shop/staging";
     let release = crate::release::app_release_root(temp.path(), app_id, "v1");
     std::fs::create_dir_all(&release).unwrap();
-    write_release_manifest(&release, "node", "index.js", &["true"], None, 300);
+    std::fs::write(
+        release.join("app.json"),
+        serde_json::json!({
+            "protocol_version": tako_core::PROTOCOL_VERSION,
+            "release_kind": "container",
+            "idle_timeout": 300,
+        })
+        .to_string(),
+    )
+    .unwrap();
     retain_test_release(&release);
     let config = AppConfig {
         name: "shop".into(),

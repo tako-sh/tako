@@ -4,7 +4,7 @@ import (
 	"os"
 )
 
-// Config holds runtime configuration parsed from CLI args and env vars.
+// Config holds runtime configuration parsed from environment variables and the bootstrap envelope.
 type Config struct {
 	// AppName is the Tako app identity from TAKO_APP_NAME.
 	AppName string
@@ -21,33 +21,20 @@ type Config struct {
 	InternalToken string
 }
 
-// ParseConfig reads configuration from os.Args, environment variables,
+// ParseConfig reads configuration from environment variables
 // and the given bootstrap envelope (may be nil in dev mode).
 func ParseConfig(bootstrap *Bootstrap) Config {
-	return ParseConfigFrom(os.Args[1:], os.Getenv, bootstrap)
+	return ParseConfigFrom(os.Getenv, bootstrap)
 }
 
-// ParseConfigFrom reads configuration from the given args, env lookup, and bootstrap envelope.
-func ParseConfigFrom(args []string, getenv func(string) string, bootstrap *Bootstrap) Config {
+// ParseConfigFrom reads configuration from the given env lookup and bootstrap envelope.
+func ParseConfigFrom(getenv func(string) string, bootstrap *Bootstrap) Config {
 	cfg := Config{
 		Host: "0.0.0.0",
 		Port: "3000",
 	}
 
-	// Parse CLI args: --instance <id>
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--instance":
-			if i+1 < len(args) {
-				i++
-				cfg.InstanceID = args[i]
-			}
-		}
-	}
-
-	if instance := getenv("TAKO_INSTANCE_ID"); instance != "" {
-		cfg.InstanceID = instance
-	}
+	cfg.InstanceID = getenv("TAKO_INSTANCE_ID")
 	cfg.Version = getenv("TAKO_BUILD")
 	cfg.AppName = getenv("TAKO_APP_NAME")
 	if host := getenv("HOST"); host != "" {

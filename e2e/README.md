@@ -78,7 +78,7 @@ cargo test -p tako-cli --bin tako-dev-server tests::compose -- --ignored
 
 When running these tests inside a container, its temporary project paths and loopback must be shared with its Docker engine. These tests use unique projects and remove their own test volumes afterward.
 
-For `on_demand_integration` and `rolling_update_integration`, an installed disposable Linux host can set `TAKO_E2E_DISPOSABLE_HOST=1` and `TAKO_TEST_SERVER_WRAPPER=/workspace/e2e/docker/server/test-wrapper.sh`. Run the test executables as root with `--test-threads=1`, with Bun installed in a path accessible to app users. The wrapper installs the test binary with production capabilities, points the real isolation helper at each temporary data directory, and starts the service as `tako`. The fixture uploader reproduces the ownership of an SSH upload. The wrapper refuses to run outside a root Docker test container.
+For `on_demand_integration` and `rolling_update_integration`, an installed disposable Linux host can set `TAKO_E2E_DISPOSABLE_HOST=1` and `TAKO_TEST_SERVER_WRAPPER=/workspace/e2e/docker/server/test-wrapper.sh`. Run the test executables as root with `--test-threads=1`, with Bun on the test runner's PATH to compile the executable fixtures. The wrapper installs the test binary with production capabilities, points the real isolation helper at each temporary data directory, and starts the service as `tako`. The fixture uploader reproduces the ownership of an SSH upload. The wrapper refuses to run outside a root Docker test container.
 
 On disposable GitHub Actions runners, `e2e/prepare-ci-host.sh` loads the host's WireGuard module and verifies interface creation and IPv6 addressing in a temporary network namespace. It also permits DAC reads in the host's `unix-chkpwd` AppArmor profile. That host profile attaches to AlmaLinux's PAM helper inside privileged containers, where the mode-000 shadow file needs this permission. The fixture check verifies sudo before and after the correction; production PAM policy, shadow permissions, and server capabilities are unchanged.
 
@@ -105,7 +105,7 @@ cargo test --locked -p tako-cli --bin tako native_bun_archive_loads_all_roles_wi
 The Rust test builds a native archive with the CLI builder and validates its
 three executable roles with the server's manifest reader.
 
-Cargo registry and Git caches use the Docker volumes `tako-e2e-cargo-registry` and `tako-e2e-cargo-git`. Build outputs use `target/e2e-linux-glibc`; runnable binaries are copied to `.e2e-bin` (override with `E2E_BIN_DIR`).
+Cargo registry and Git caches use the Docker volumes `tako-e2e-cargo-registry` and `tako-e2e-cargo-git`. The builder writes Cargo output under `.e2e-bin/build-target` and copies runnable binaries to `.e2e-bin/glibc`. Set `E2E_BIN_DIR` to move both.
 
 Set `E2E_USE_PREBUILT=1` to reuse existing binaries and all three test images without rebuilding them. Build these artifacts from the checkout under test first; this option deliberately skips freshness checks and fails if an artifact is missing. It is useful for repeated fixture runs or CI-provided artifacts.
 

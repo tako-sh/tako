@@ -283,7 +283,12 @@ impl ServerState {
             }
             crate::app_command::ReleaseKind::Native => {
                 let native = manifest.native().map_err(StateStoreError::InvalidData)?;
-                let workers = native.workers_for_server(self.runtime.server_name.as_deref());
+                let server_name = self
+                    .runtime
+                    .network_member_name
+                    .as_deref()
+                    .or(self.runtime.server_name.as_deref());
+                let workers = native.workers_for_server(server_name);
                 if workers.is_empty() {
                     return Ok(None);
                 }

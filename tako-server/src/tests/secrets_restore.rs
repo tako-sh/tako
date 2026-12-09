@@ -48,6 +48,7 @@ async fn get_secrets_hash_returns_hash_of_app_secrets() {
     assert_eq!(with_secrets_hash, tako_core::compute_secrets_hash(&secrets));
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn deploy_without_secrets_keeps_existing() {
     let temp = TempDir::new().unwrap();
@@ -193,6 +194,7 @@ async fn failed_deploy_does_not_persist_credentials_for_unregistered_app() {
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn restore_from_state_store_rehydrates_apps_routes_and_secrets() {
     let temp = TempDir::new().unwrap();
@@ -304,6 +306,7 @@ async fn restore_from_state_store_rehydrates_apps_routes_and_secrets() {
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn restore_does_not_start_an_app_whose_secrets_cannot_be_read() {
     let temp = TempDir::new().unwrap();
@@ -434,6 +437,7 @@ async fn restore_reports_an_interrupted_compose_deployment_it_cannot_remove() {
     assert_eq!(data["apps"][0]["state"], "error");
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn restore_uses_the_packaged_executable_for_http_instances() {
     let temp = TempDir::new().unwrap();
@@ -546,6 +550,7 @@ async fn restore_uses_the_packaged_executable_for_http_instances() {
     assert_eq!(data["apps"], serde_json::json!([]));
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn restore_from_state_store_restarts_internal_socket_for_apps_with_workflows() {
     let temp = TempDir::new().unwrap();
@@ -636,6 +641,7 @@ async fn restore_from_state_store_restarts_internal_socket_for_apps_with_workflo
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn restored_apps_serve_while_their_workflow_database_is_unreachable() {
     let temp = TempDir::new().unwrap();

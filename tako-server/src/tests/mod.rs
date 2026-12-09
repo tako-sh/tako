@@ -46,6 +46,7 @@ fn retain_test_release(release: &Path) {
     std::fs::copy(release.join("app.json"), root.join("app.json")).unwrap();
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) fn write_release_manifest(
     release_dir: &Path,
     runtime: &str,
@@ -65,6 +66,7 @@ pub(crate) fn write_release_manifest(
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn write_release_manifest_with_app_dir(
     release_dir: &Path,
     _runtime: &str,
@@ -125,16 +127,19 @@ fn write_release_manifest_with_app_dir(
     std::fs::write(release_dir.join("app.json"), manifest.to_string()).unwrap();
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn write_js_workflow_scaffold(release_dir: &Path) {
     write_js_workflow_scaffold_at(release_dir, "");
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn write_js_workflow_scaffold_at(release_dir: &Path, app_dir: &str) {
     let app_path = release_dir.join(app_dir);
     std::fs::create_dir_all(&app_path).unwrap();
     std::fs::copy("/bin/sleep", app_path.join("fixture-worker")).unwrap();
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) fn mutate_release_manifest(release_dir: &Path, mutate: impl FnOnce(&mut Value)) {
     let manifest = release_dir.join("app.json");
     let mut value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
@@ -213,7 +218,16 @@ fn server_json_log_format_includes_release_identity_fields() {
 
 fn write_test_release_archive(archive_path: &Path) {
     let release = TempDir::new().unwrap();
-    write_release_manifest(release.path(), "native", "", &["/bin/true"], None, 300);
+    std::fs::write(
+        release.path().join("app.json"),
+        serde_json::json!({
+            "protocol_version": tako_core::PROTOCOL_VERSION,
+            "release_kind": "container",
+            "idle_timeout": 300,
+        })
+        .to_string(),
+    )
+    .unwrap();
     let file = std::fs::File::create(archive_path).unwrap();
     let encoder = zstd::stream::write::Encoder::new(file, 3).unwrap();
     let mut archive = tar::Builder::new(encoder);
@@ -228,6 +242,7 @@ fn signal_parent_env_lock() -> &'static Mutex<()> {
 
 // Install flow tests are covered by e2e tests (e2e/fixtures/javascript/*).
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn python3_ok() -> bool {
     StdCommand::new("python3")
         .arg("--version")
@@ -238,6 +253,7 @@ fn python3_ok() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn python3_can_bind_loopback_tcp() -> bool {
     let Some(port) = pick_free_port() else {
         return false;

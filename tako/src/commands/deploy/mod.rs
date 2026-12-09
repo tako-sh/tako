@@ -50,6 +50,14 @@ use task_tree::{
 pub(crate) use config::{project_needs_channel_replay, project_needs_workflows};
 pub(crate) use manifest::resolve_deploy_main;
 
+// Server placement uses inventory keys, while workflow overrides are keyed by member name.
+fn workflow_server_name<'a>(servers: &'a ServerInventory, key: &'a str) -> &'a str {
+    servers
+        .get(key)
+        .and_then(|server| server.native.as_ref())
+        .map_or(key, |target| target.server_name.as_str())
+}
+
 /// A deploy-only client cannot create a service's generated database.
 fn unprovisioned_service(service: databases::Service) -> String {
     format!(
@@ -365,8 +373,14 @@ async fn run_async(
     let deployment_app_name = tako_core::deployment_app_id(&app_name, &env);
     let needs_replay =
         config::needs_channel_replay(&project_dir, &tako_config, preflight_runtime_adapter);
-    let needs_workflows =
-        config::needs_workflows(&project_dir, &tako_config, preflight_runtime_adapter);
+    let needs_workflows = config::needs_workflows(
+        &project_dir,
+        &tako_config,
+        preflight_runtime_adapter,
+        server_names
+            .iter()
+            .map(|name| workflow_server_name(&servers, name)),
+    );
     let environment = &tako_config.envs[&env];
     if (!environment.databases.is_empty() || !environment.kv.is_empty()) && is_container_release {
         return Err("Database and KV store bindings are available to native releases only; container and Compose releases cannot use them yet.".into());
@@ -534,6 +548,15 @@ async fn run_async(
         force,
         deploy_task_tree.clone(),
     ));
+    let build_server_targets = server_targets
+        .iter()
+        .map(|(key, target)| {
+            (
+                workflow_server_name(&servers, key).to_owned(),
+                target.clone(),
+            )
+        })
+        .collect();
     let build = prepare_build_phase(
         project_dir.clone(),
         source_root.clone(),
@@ -543,7 +566,7 @@ async fn run_async(
         tako_config.clone(),
         preflight_preset_ref.clone(),
         preflight_runtime_adapter,
-        server_targets.clone(),
+        build_server_targets,
         build_groups.clone(),
         deploy_task_tree.clone(),
         description.map(str::to_owned),

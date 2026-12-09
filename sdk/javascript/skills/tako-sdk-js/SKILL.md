@@ -892,25 +892,24 @@ Run-addressed signals are first-value-wins per event name (a step name holds one
 
 ### tako.toml configuration
 
-Production starts one scale-to-zero process per JavaScript worker group, selected by `worker: "name"`. Each process receives runtime concurrency (currently 500) and exits after 300 seconds idle. Worker counts, concurrency, and per-server overrides in `tako.toml` are parsed but not yet applied by production supervision.
+Native Bun releases supervise each worker group selected by `worker: "name"`. The default concurrency is 10 runs per process. With `workers = 0`, a worker starts on demand and exits after 300 seconds idle. A positive count sets how many worker processes to start.
 
 ```toml
-[workflows]                # parsed desired base settings
-workers = 1                # not applied by production supervision yet
+[workflows]
+workers = 0
 concurrency = 10
 
-[workflows.email]          # parsed desired group override
+[workflows.email]
 workers = 2
 
-[servers.lax.workflows]    # parsed desired server override
+[servers.lax.workflows]
 concurrency = 20
 
 [servers.lax.workflows.email]
 workers = 4
 ```
 
-- The current production lane starts when runnable work appears and exits after 300 seconds idle.
-- The precedence model is parsed and tested, but it is not connected to production worker supervision.
+Settings apply in order from app defaults to app group, server defaults, and server group. To use a different packaged executable, set `run` to the app-relative executable path followed by literal arguments. Container releases support one managed worker command. Compose uses its own worker services.
 
 ## Common Mistakes
 

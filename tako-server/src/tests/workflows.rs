@@ -17,6 +17,7 @@ pub(super) fn serve_workflows(state: &ServerState) -> tako_db::testing::TestServ
     server
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn sync_app_workflows_restarts_existing_entry_and_stops_removed_workflows() {
     let temp = TempDir::new().unwrap();
@@ -111,6 +112,7 @@ async fn sync_app_workflows_restarts_existing_entry_and_stops_removed_workflows(
     panic!("deploying a release without workflows/ should retire the old workflow runtime");
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn sync_app_workflows_respects_manifest_app_dir_for_workspace_layouts() {
     let temp = TempDir::new().unwrap();
@@ -155,6 +157,7 @@ async fn sync_app_workflows_respects_manifest_app_dir_for_workspace_layouts() {
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn sync_app_workflows_injects_release_env_and_app_data_dir_into_worker() {
     let temp = TempDir::new().unwrap();
@@ -233,19 +236,25 @@ async fn sync_app_workflows_injects_release_env_and_app_data_dir_into_worker() {
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
-async fn sync_app_workflows_registers_go_worker_binary_from_manifest() {
+async fn sync_app_workflows_selects_the_worker_for_the_network_member_name() {
     let temp = TempDir::new().unwrap();
     let app_id = "go-app/production";
     let cert_manager = Arc::new(CertManager::new(CertManagerConfig {
         cert_dir: temp.path().join("certs"),
         ..Default::default()
     }));
-    let state = ServerState::new(
+    let state = ServerState::new_with_runtime(
         temp.path().to_path_buf(),
         cert_manager,
         None,
         empty_challenge_tokens(),
+        ServerRuntimeConfig {
+            server_name: Some("machine-hostname".into()),
+            network_member_name: Some("production-worker".into()),
+            ..ServerRuntimeConfig::for_defaults(temp.path().into())
+        },
     )
     .unwrap();
     let _workflow_db = serve_workflows(&state);
@@ -260,14 +269,23 @@ async fn sync_app_workflows_registers_go_worker_binary_from_manifest() {
     std::fs::create_dir_all(&release).unwrap();
     write_js_workflow_scaffold(&release);
     write_release_manifest(&release, "go", "", &["/bin/true"], None, 300);
+    mutate_release_manifest(&release, |manifest| {
+        let workers = manifest["native"]["workers"].take();
+        manifest["native"]
+            .as_object_mut()
+            .unwrap()
+            .remove("workers");
+        manifest["native"]["server_workers"]["production-worker"] = workers;
+    });
     state.sync_app_workflows(app_id, &release).await;
 
     assert!(
         state.workflows.has(app_id),
-        "A packaged worker should register a worker supervisor"
+        "The enrolled name should select the packaged worker"
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn deploys_of_workflow_releases_refuse_an_environment_without_a_workflow_database() {
     let temp = TempDir::new().unwrap();
@@ -321,6 +339,7 @@ async fn deploys_of_workflow_releases_refuse_an_environment_without_a_workflow_d
     assert!(prepare(false).await.unwrap().is_none());
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restored_release_outranks_the_failed_candidates_schedules() {
     let temp = TempDir::new().unwrap();
@@ -405,6 +424,7 @@ async fn a_restored_release_outranks_the_failed_candidates_schedules() {
     assert!(waiting.fresh_revision);
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn a_workflows_directory_without_definitions_runs_no_workflows() {
     let temp = TempDir::new().unwrap();

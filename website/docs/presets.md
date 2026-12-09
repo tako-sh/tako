@@ -5,7 +5,7 @@ description: "Learn how Tako presets provide framework-specific defaults for ent
 
 Presets are framework manifests. They provide default runtime entrypoints, static asset roots, and development commands so most projects do not need to spell those out in `tako.toml`.
 
-Presets are metadata only. They do not store routes, servers, secrets, storage credentials, SSL policy, build commands, install commands, or production start commands. Runtime plugins own install commands, launch arguments, package-manager behavior, runtime downloads, and base defaults.
+Presets describe framework defaults. Configure deployment settings such as routes, servers, build commands, and release hooks in `tako.toml`. Runtime plugins provide development commands, package-manager behavior, and base defaults.
 
 ## Resolution
 

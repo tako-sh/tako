@@ -4,8 +4,7 @@
  * Each runtime-specific entrypoint calls `createEntrypoint` which handles
  * the runtime-agnostic boot flow.
  *
- * CLI args (appended by tako-server):
- *   <main> --instance <id>
+ * File-backed entrypoints take the app module path as their first argument.
  */
 
 import { isAbsolute, resolve } from "node:path";
@@ -23,32 +22,6 @@ import type { FetchFunction, ReadyableFetchHandler, TakoStatus } from "../types"
 /** Exported for tests and for runtime entrypoints that want the default impl. */
 export const signalReadyPortOnFd = writeViaInheritedFd;
 
-interface ParsedArgs {
-  main: string;
-  instance: string;
-}
-
-function parseArgs(argv: string[]): ParsedArgs {
-  const args = argv.slice(2);
-  let main = "";
-  let instance = "unknown";
-
-  for (let i = 0; i < args.length; i++) {
-    switch (args[i]) {
-      case "--instance":
-        instance = args[++i] ?? "unknown";
-        break;
-      default:
-        if (!main && !args[i]?.startsWith("--")) {
-          main = args[i] ?? "";
-        }
-        break;
-    }
-  }
-
-  return { main, instance };
-}
-
 function statusAppName(): string {
   const [appName = ""] = (process.env["TAKO_APP_NAME"] || "app").split("/");
   return appName || "app";
@@ -64,8 +37,8 @@ export interface EntrypointOptions {
 export function createEntrypoint(options: EntrypointOptions = {}) {
   const signalReadyPort = (port: number): void => writeViaInheritedFd(4, port);
 
-  const parsed = parseArgs(process.argv);
-  const appLabel = options.app ? "compiled app" : parsed.main;
+  const main = process.argv[2] ?? "";
+  const appLabel = options.app ? "compiled app" : main;
   const port = parseInt(process.env["PORT"] || "3000", 10);
   const host = process.env["HOST"] || "127.0.0.1";
 
@@ -77,7 +50,7 @@ export function createEntrypoint(options: EntrypointOptions = {}) {
       status: currentStatus,
       app: statusAppName(),
       version: process.env["TAKO_BUILD"] || "unknown",
-      instance_id: process.env["TAKO_INSTANCE_ID"] ?? parsed.instance,
+      instance_id: process.env["TAKO_INSTANCE_ID"] ?? "unknown",
       pid: process.pid,
       uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
     };
@@ -92,8 +65,8 @@ export function createEntrypoint(options: EntrypointOptions = {}) {
       handleRequest: (request: Request) => Promise<Response>,
     ) => number | void | Promise<number | void>,
   ): Promise<void> {
-    if (!options.app && !parsed.main) {
-      console.error("Usage: <runtime> entrypoint <main> [--instance <id>]");
+    if (!options.app && !main) {
+      console.error("Usage: <runtime> entrypoint <main>");
       process.exit(1);
     }
 
@@ -113,11 +86,11 @@ export function createEntrypoint(options: EntrypointOptions = {}) {
     let userFetch: FetchFunction;
     let userReady: (() => void | Promise<void>) | null = null;
     try {
-      // `parsed.main` is a filesystem path from the spawner's launch args,
+      // `main` is a filesystem path supplied by a file-backed entrypoint,
       // relative to the app cwd. Convert to a file:// URL so dynamic
       // `import()` resolves it against the app — not the SDK module URL,
       // which lives under `node_modules/tako.sh/dist/`.
-      const mainPath = isAbsolute(parsed.main) ? parsed.main : resolve(process.cwd(), parsed.main);
+      const mainPath = isAbsolute(main) ? main : resolve(process.cwd(), main);
       const mainUrl = pathToFileURL(mainPath).href;
       const module = options.app
         ? await options.app()

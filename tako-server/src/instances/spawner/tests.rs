@@ -4,8 +4,8 @@ use super::readiness::{
     format_startup_exit_error, format_startup_timeout_error, truncate_chars, wait_for_ready,
 };
 use super::spawn_command::{
-    app_child_parent_death_signal, build_container_env, build_instance_args, build_instance_env,
-    create_bootstrap_pipe, spawn_child_process,
+    app_child_parent_death_signal, build_container_env, build_instance_env, create_bootstrap_pipe,
+    spawn_child_process,
 };
 use super::*;
 use crate::instances::INTERNAL_TOKEN_HEADER;
@@ -46,15 +46,9 @@ async fn service_spawner_executes_app_in_its_cgroup() {
         }),
         ..Default::default()
     };
-    let (child, readiness, bootstrap) = spawn_child_process(
-        &config,
-        &HashMap::new(),
-        &[],
-        policy,
-        "test",
-        &HashMap::new(),
-    )
-    .expect("service spawner should finish after child isolation succeeds");
+    let (child, readiness, bootstrap) =
+        spawn_child_process(&config, &HashMap::new(), policy, "test", &HashMap::new())
+            .expect("service spawner should finish after child isolation succeeds");
     drop(readiness);
     drop(bootstrap);
     let output = child.wait_with_output().await.unwrap();
@@ -191,7 +185,6 @@ fn spawn_child_process_returns_permission_denied_when_app_user_switch_fails() {
     let result = spawn_child_process(
         &config,
         &HashMap::new(),
-        &[],
         tako_spawn::ProcessIsolation {
             user: Some(tako_spawn::UserIds {
                 uid: 0,
@@ -235,7 +228,6 @@ async fn spawn_child_process_does_not_inherit_server_env() {
     let (child, readiness_fd, bootstrap) = spawn_child_process(
         &config,
         &HashMap::new(),
-        &[],
         tako_spawn::ProcessIsolation {
             resource_limits: tako_spawn::ResourceLimits {
                 open_files: None,
@@ -497,26 +489,6 @@ async fn bootstrap_pipe_is_created_even_with_empty_secrets() {
 }
 
 #[test]
-fn build_instance_args_has_instance_only() {
-    let (instance_tx, _instance_rx) = mpsc::channel(4);
-    let app = App::new(
-        AppConfig {
-            name: "test-app".to_string(),
-            version: "v42".to_string(),
-            ..Default::default()
-        },
-        instance_tx,
-        noop_log_handle(),
-    );
-    let instance = app.allocate_instance();
-
-    let args = build_instance_args(&instance);
-    assert!(args.contains(&"--instance".to_string()));
-    assert!(args.contains(&instance.id));
-    assert_eq!(args.len(), 2);
-}
-
-#[test]
 fn build_container_env_uses_container_network_contract() {
     let config = AppConfig {
         name: "my-app".to_string(),
@@ -554,6 +526,8 @@ fn build_instance_env_sets_port_zero_and_host_loopback() {
 
     let env = build_instance_env(&app.config.read().clone(), &instance, None);
     assert_eq!(env.get("PORT").map(String::as_str), Some("0"));
+    assert_eq!(env["TAKO_INSTANCE_ID"], instance.id);
+    assert_eq!(env["TAKO_RELEASE_ROLE"], "http");
     assert_eq!(env.get("HOST").map(String::as_str), Some("127.0.0.1"));
 }
 
@@ -687,26 +661,6 @@ async fn publish_identity_from_instance_env_matches_the_proxy_registry_key() {
         publish(serde_json::json!({"rom": "a"})),
         Err(crate::channels::ChannelError::ParamsInvalid(_))
     ));
-}
-
-#[test]
-fn build_instance_args_never_includes_socket_flag() {
-    let (instance_tx, _instance_rx) = mpsc::channel(4);
-    let app = App::new(
-        AppConfig {
-            name: "test-app".to_string(),
-            version: "v42".to_string(),
-            ..Default::default()
-        },
-        instance_tx,
-        noop_log_handle(),
-    );
-    let instance = app.allocate_instance();
-
-    let args = build_instance_args(&instance);
-    assert!(!args.contains(&"--socket".to_string()));
-    assert!(args.contains(&"--instance".to_string()));
-    assert_eq!(args.len(), 2);
 }
 
 #[cfg(unix)]

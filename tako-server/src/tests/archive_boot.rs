@@ -27,6 +27,7 @@ fn extract_zstd_archive_unpacks_files() {
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn release_preparation_rpc_fits_on_a_default_worker_stack() {
     let temp = crate::isolation::fixture::TestDataDir::new().unwrap();
@@ -420,6 +421,7 @@ async fn interrupted_release_deletion_restores_from_the_unchanged_archive() {
     assert!(Path::new(&restored.path).join("app.json").is_file());
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn standby_recovery_and_compaction_preserve_the_primarys_releases() {
     let temp = crate::isolation::fixture::TestDataDir::new().unwrap();
@@ -562,7 +564,12 @@ async fn directory_only_releases_are_not_history_or_rollback_targets() {
     let app = "my-app/production";
     let release = crate::release::app_release_root(temp.path(), app, "old");
     std::fs::create_dir_all(&release).unwrap();
-    write_release_manifest(&release, "node", "index.js", &[], None, 300);
+    std::fs::write(
+        release.join("app.json"),
+        serde_json::json!({"protocol_version": tako_core::PROTOCOL_VERSION, "idle_timeout": 300})
+            .to_string(),
+    )
+    .unwrap();
     state.app_manager.register_app(AppConfig {
         name: "my-app".into(),
         environment: "production".into(),
@@ -950,6 +957,7 @@ async fn corrupt_archived_rollback_preserves_current_release_and_original_archiv
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn archived_rollback_invalid_executable_keeps_current_release_and_history() {
     let temp = crate::isolation::fixture::TestDataDir::new().unwrap();

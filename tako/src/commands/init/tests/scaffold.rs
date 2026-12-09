@@ -383,7 +383,24 @@ fn init_template_writes_runtime_local_preset_reference() {
 }
 
 #[test]
-fn init_template_pins_runtime_version_when_provided() {
+fn init_template_pins_node_version_when_provided() {
+    let rendered = generate_template(&TemplateParams {
+        app_name: "demo-app",
+        app_root: Some("src"),
+        main: None,
+        production_route: "demo-app.example.com",
+        runtime: Some("node"),
+        runtime_version: Some("1.2.3"),
+        package_manager: None,
+        preset_ref: None,
+        assets: &[],
+        excludes: &[],
+    });
+    assert!(rendered.contains("runtime = \"node@1.2.3\""));
+}
+
+#[test]
+fn init_template_does_not_pin_the_detected_bun_version() {
     let rendered = generate_template(&TemplateParams {
         app_name: "demo-app",
         app_root: Some("src"),
@@ -391,23 +408,6 @@ fn init_template_pins_runtime_version_when_provided() {
         production_route: "demo-app.example.com",
         runtime: Some("bun"),
         runtime_version: Some("1.2.3"),
-        package_manager: None,
-        preset_ref: None,
-        assets: &[],
-        excludes: &[],
-    });
-    assert!(rendered.contains("runtime = \"bun@1.2.3\""));
-}
-
-#[test]
-fn init_template_omits_runtime_pin_when_absent() {
-    let rendered = generate_template(&TemplateParams {
-        app_name: "demo-app",
-        app_root: Some("src"),
-        main: None,
-        production_route: "demo-app.example.com",
-        runtime: Some("bun"),
-        runtime_version: None,
         package_manager: None,
         preset_ref: None,
         assets: &[],

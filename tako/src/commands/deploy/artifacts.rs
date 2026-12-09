@@ -2,7 +2,7 @@ mod local_build;
 mod native;
 mod packaging;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use crate::build::{BuildAdapter, BuildExecutor, BuildPreset, PresetGroup};
@@ -305,7 +305,7 @@ pub(super) async fn prepare_build_phase(
         &eff_app_dir,
     )?;
     let source_hash = executor
-        .compute_source_hash(&source_root)
+        .compute_native_source_hash(&source_root)
         .map_err(|error| error.to_string())?;
     let package_manager_version = if runtime_adapter == BuildAdapter::Bun {
         Some(native::package_manager_identity(
@@ -325,7 +325,7 @@ pub(super) async fn prepare_build_phase(
                 .is_some_and(|server| server.workflows.is_some())
         })
         .map(|(name, target)| (name.as_str(), target.label()))
-        .collect::<BTreeMap<_, _>>();
+        .collect::<BTreeSet<_>>();
     let secret_names = if runtime_adapter == BuildAdapter::Bun {
         crate::build::secret_names(&project_dir, Some(&tako_config), Some(&env))
             .map_err(|error| error.to_string())?
@@ -333,7 +333,7 @@ pub(super) async fn prepare_build_phase(
         Vec::new()
     };
     let mut identity = serde_json::to_value(&(
-        "native executable contract 1",
+        "native executable release",
         source_hash,
         &compiler,
         &manifest_main,

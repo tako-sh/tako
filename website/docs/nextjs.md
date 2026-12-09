@@ -51,4 +51,4 @@ tako dev --background --json
 
 Request the returned HTTPS URL. Test a server-rendered route, a client navigation, a static asset, and an image. Preserve the project's selected bundler settings; the repository example uses `next build --webpack` and `tako dev next dev --webpack`.
 
-Before deploying, run the build script and confirm `.next/tako-entry.mjs` exists. Deploy the image through [Container releases](/docker/) and check the same routes on the public hostname. Source example: [examples/javascript/nextjs](https://github.com/tako-sh/tako/tree/master/examples/javascript/nextjs). Upstream: [Next.js adapterPath](https://nextjs.org/docs/app/api-reference/config/next-config-js/adapterPath).
+Before deploying, run the build script and confirm `.next/tako-entry.mjs` exists. Deploy the image through [Container releases](/docker/) and check the same routes on the public hostname. Local development example: [examples/javascript/nextjs](https://github.com/tako-sh/tako/tree/master/examples/javascript/nextjs). Upstream: [Next.js adapterPath](https://nextjs.org/docs/app/api-reference/config/next-config-js/adapterPath).

@@ -96,7 +96,7 @@ tako network server list
 
 Tako resolves `main` from `tako.toml`, then the runtime manifest field such as `package.json` `main`, then the preset. If none resolve, deploy and dev fail with guidance.
 
-For JS frameworks, make sure your preset matches the build output. TanStack Start expects `dist/server/tako-entry.mjs`; The Next.js Dockerfile should build and serve `.next/tako-entry.mjs` through the Node.js SDK entrypoint. Those files are emitted by the corresponding Tako adapters/plugins.
+For JS frameworks, make sure your preset matches the build output. TanStack Start expects `dist/server/tako-entry.mjs`. The Next.js Dockerfile should build and serve `.next/tako-entry.mjs` through the Node.js SDK entrypoint. Those files are emitted by the corresponding Tako adapters/plugins.
 
 ## Container Release Does Not Start
 

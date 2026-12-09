@@ -115,12 +115,7 @@ async fn run_command(
         let descriptor = bootstrap.as_ref().map(AsRawFd::as_raw_fd);
         cmd.pre_exec(move || {
             if let Some(fd) = descriptor {
-                if fd != 3 {
-                    if libc::dup2(fd, 3) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    libc::close(fd);
-                }
+                tako_spawn::inherit_fd(fd, 3)?;
             }
             if let Some(isolation) = &isolation {
                 tako_spawn::install_process_isolation(isolation)?;

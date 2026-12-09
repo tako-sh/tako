@@ -8,10 +8,11 @@ use crate::config::TakoToml;
 /// `workflows/` directory with source files, a Go `cmd/worker`, a container
 /// `[workflows].run` command, or a Compose group with SDK services (whose
 /// HTTP services may enqueue for external workers).
-pub(in crate::commands::deploy) fn needs_workflows(
+pub(in crate::commands::deploy) fn needs_workflows<'a>(
     project_dir: &Path,
     tako_config: &TakoToml,
     adapter: BuildAdapter,
+    server_names: impl IntoIterator<Item = &'a str>,
 ) -> bool {
     if let Some(compose) = &tako_config.compose {
         return compose.has_sdk_services();
@@ -25,10 +26,9 @@ pub(in crate::commands::deploy) fn needs_workflows(
     if tako_config.container.is_some() || tako_config.image.is_some() {
         return false;
     }
-    if tako_config
-        .servers
-        .per_server
-        .values()
+    if server_names
+        .into_iter()
+        .filter_map(|name| tako_config.servers.per_server.get(name))
         .any(|server| server.workflows.as_ref().is_some_and(has_command))
     {
         return true;
@@ -54,7 +54,12 @@ pub(in crate::commands::deploy) fn needs_workflows(
 pub(crate) fn project_needs_workflows(project_dir: &Path, tako_config: &TakoToml) -> bool {
     let adapter =
         super::resolve_build_adapter(project_dir, tako_config).unwrap_or(BuildAdapter::Unknown);
-    needs_workflows(project_dir, tako_config, adapter)
+    needs_workflows(
+        project_dir,
+        tako_config,
+        adapter,
+        tako_config.servers.per_server.keys().map(String::as_str),
+    )
 }
 
 /// Whether the project's code uses channels, presence or stores, which keep

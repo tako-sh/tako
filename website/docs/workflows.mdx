@@ -450,11 +450,11 @@ Workflow and step lifecycle logs appear in the normal Tako log stream. Use `ctx.
 
 ## Scale To Zero
 
-When a workflow runtime starts, Tako launches one worker to register schedules, even with an empty queue. The worker exits after its idle window. Enqueue, cron, a signal, a due retry or sleep, and reclaimed work can wake workers again.
+When a scale-to-zero workflow runtime starts, Tako launches a worker to register schedules, even with an empty queue. The worker exits after its idle window. Enqueue, cron, a signal, a due retry or sleep, and reclaimed work can wake workers again.
 
-Production starts one scale-to-zero lane per JavaScript worker group; Go and container workers use a single lane. Workflows with `worker: "email"` run in a process that only claims that group. The config parser also accepts worker counts, concurrency, and per-server overrides; those values are not applied yet.
+Native releases use a separate worker pool per group, with optional per-server overrides. In Bun, workflows with `worker: "email"` are claimed by that group. Container releases support one managed worker lane. See the [workflow configuration reference](/tako-toml/#workflows) for executable commands and worker settings.
 
-JavaScript and Go workers honor the runtime-provided lane concurrency (currently 500). Go workers stop claiming on cancellation and wait for active handlers to finish, continuing their lease heartbeats while draining. Concurrency is a worker setting; `defineWorkflow` does not expose per-workflow concurrency or handler timeouts.
+JavaScript and Go workers honor the runtime-provided concurrency. The default is 10 per native worker and 500 per managed container worker. Go workers stop claiming on cancellation and wait for active handlers to finish, continuing their lease heartbeats while draining. Concurrency is a worker setting. `defineWorkflow` has no per-workflow concurrency or handler timeout option.
 
 Docker Compose groups are the exception: their workers are always-on Compose services that Tako never spawns or scales to zero. See [Compose workflows](/docker-compose/#channels-and-workflows).
 

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::build::{BuildAdapter, PresetDefinition};
+use crate::build::{BuildAdapter, PresetDefinition, js::NATIVE_BUN_VERSION};
 use crate::config::{DEFAULT_JS_APP_ROOT, TAKO_TOML_SCHEMA_DIRECTIVE};
 
 pub(super) fn parse_csv_list(value: &str) -> Vec<String> {
@@ -192,10 +192,11 @@ app_root = "{}"
             .to_string()
     };
     let runtime_line = match (runtime, runtime_version) {
+        (Some("bun"), _) => r#"runtime = "bun""#.to_string(),
         (Some(runtime), Some(version)) => format!("runtime = \"{}@{}\"", runtime, version),
         (Some(runtime), None) => format!("runtime = \"{}\"", runtime),
         (None, Some(version)) => format!("# runtime = \"bun@{}\"", version),
-        (None, None) => "# runtime = \"bun@1.4.4\"".to_string(),
+        (None, None) => format!("# runtime = \"bun@{NATIVE_BUN_VERSION}\""),
     };
     let package_manager_line = if let Some(pm) = package_manager {
         format!("package_manager = \"{}\"", pm)
@@ -247,7 +248,7 @@ name = "{app_name}"
 {app_root_block}
 {main_line}
 
-# Build and development adapter. Native JavaScript uses Bun.
+# Build and development adapter. Native JavaScript builds require Bun {NATIVE_BUN_VERSION}.
 # For Node production, set container = "Dockerfile" or configure Compose.
 {runtime_line}
 {package_manager_line}

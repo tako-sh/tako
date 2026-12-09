@@ -42,6 +42,7 @@ pub struct ServerRuntimeConfig {
     pub(crate) standby: bool,
     pub(crate) metrics_port: Option<u16>,
     pub(crate) server_name: Option<String>,
+    pub(crate) network_member_name: Option<String>,
     pub(crate) server_identity: Option<String>,
 }
 
@@ -60,6 +61,7 @@ impl ServerRuntimeConfig {
             standby: false,
             metrics_port: Some(9898),
             server_name: None,
+            network_member_name: None,
             server_identity: None,
         }
     }

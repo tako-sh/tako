@@ -69,7 +69,7 @@ await startBunRelease({
         os.write(write_in, bootstrap)
         os.close(write_in)
         return child, read_ready
-    child, ready = spawn("http", args=("--instance", "proof-instance"))
+    child, ready = spawn("http", {"TAKO_INSTANCE_ID": "proof-instance"})
     try:
         assert select.select([ready], [], [], 15)[0], "readiness timeout"
         port = int(os.read(ready, 32))

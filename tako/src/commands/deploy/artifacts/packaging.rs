@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use tako_core::native_release::{NativeRelease, NativeTarget};
@@ -33,7 +33,7 @@ pub(super) async fn build_target_artifacts(
     config: &TakoToml,
     env: &str,
     target_groups: &[ArtifactBuildGroup],
-    server_workflow_targets: &BTreeMap<&str, String>,
+    server_workflow_targets: &BTreeSet<(&str, String)>,
     secret_names: &[String],
     stages: &[BuildStage],
     excludes: &[String],
@@ -120,7 +120,7 @@ pub(super) async fn build_target_artifacts(
                 run_local_build(&workspace, source_root, project_dir, stages, &envs)?;
                 let worker_overrides = server_workflow_targets
                     .iter()
-                    .filter_map(|(&name, worker_target)| (worker_target == label).then_some(name))
+                    .filter_map(|(name, worker_target)| (worker_target == label).then_some(*name))
                     .collect::<Vec<_>>();
                 let native = release_roles(
                     &workspace,
@@ -184,8 +184,15 @@ fn stage_native_release(
     let app = workspace.join(&manifest.app_dir);
     let destination = staging.join(&manifest.app_dir);
     std::fs::create_dir_all(&destination).map_err(|error| error.to_string())?;
+    let matcher = crate::build::compile_patterns(&destination, excludes, "exclude")
+        .map_err(|error| error.to_string())?;
+    let should_exclude = |path: &Path| {
+        matcher
+            .as_ref()
+            .is_some_and(|matcher| matcher.matched_path_or_any_parents(path, false).is_ignore())
+    };
     if !includes.is_empty() {
-        crate::build::copy_build_files(&app, &destination, includes, excludes)
+        crate::build::copy_build_files(&app, &destination, includes, should_exclude)
             .map_err(|error| error.to_string())?;
     }
     for asset in std::iter::once("public").chain(
@@ -214,11 +221,16 @@ fn stage_native_release(
             ));
         }
         let target = destination.join(asset);
-        crate::build::copy_build_files(&source, &target, &[], &[])
+        crate::build::copy_build_files(&source, &target, &[], should_exclude)
             .map_err(|error| error.to_string())?;
         if asset != "public" {
-            crate::build::copy_build_files(&source, &destination.join("public"), &[], &[])
-                .map_err(|error| error.to_string())?;
+            crate::build::copy_build_files(
+                &source,
+                &destination.join("public"),
+                &[],
+                should_exclude,
+            )
+            .map_err(|error| error.to_string())?;
         }
     }
 

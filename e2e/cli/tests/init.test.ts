@@ -47,7 +47,7 @@ describe("tako init --ci", () => {
     expect(toml.match(/^#:schema /gm)).toHaveLength(1);
   });
 
-  test("detects bun runtime from bun.lock", async () => {
+  test("detects Bun from bun.lock without pinning the local version", async () => {
     await writeFile(join(tempDir, "package.json"), JSON.stringify({ name: "bun-app" }));
     await writeFile(join(tempDir, "bun.lock"), "");
 
@@ -59,7 +59,7 @@ describe("tako init --ci", () => {
 
     expect(exitCode).toBe(0);
     const toml = await readFile(join(tempDir, "tako.toml"), "utf-8");
-    expect(toml).toMatch(/^runtime = "bun@\d+\.\d+\.\d+"$/m);
+    expect(toml).toMatch(/^runtime = "bun"$/m);
   });
 
   test("leaves an existing tako.toml that does not parse untouched", async () => {

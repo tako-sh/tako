@@ -69,6 +69,9 @@ fn can_bind_localhost() -> bool {
 }
 
 fn bun_available() -> bool {
+    if tako_core::native_release::NativeTarget::host().is_none() {
+        return false;
+    }
     Command::new("bun")
         .arg("--version")
         .output()

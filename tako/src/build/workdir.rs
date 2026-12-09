@@ -114,7 +114,7 @@ pub fn cleanup_workdir(workdir: &Path) {
     let _ = std::fs::remove_dir_all(workdir);
 }
 
-fn should_force_exclude(relative_path: &Path) -> bool {
+pub(super) fn should_force_exclude(relative_path: &Path) -> bool {
     for component in relative_path.components() {
         if let Component::Normal(name) = component {
             match name.to_str() {

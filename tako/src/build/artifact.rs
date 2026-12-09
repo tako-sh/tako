@@ -4,7 +4,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use super::BuildError;
 
-fn compile_patterns(
+pub(crate) fn compile_patterns(
     source_root: &Path,
     patterns: &[String],
     kind: &str,
@@ -76,9 +76,13 @@ pub fn copy_build_files(
     source: &Path,
     destination: &Path,
     include_patterns: &[String],
-    exclude_patterns: &[String],
+    should_exclude: impl Fn(&Path) -> bool,
 ) -> Result<(), BuildError> {
-    for (file, relative) in workdir_files(source, include_patterns, exclude_patterns)? {
+    for (file, relative) in workdir_files(source, include_patterns, &[])? {
+        let target = destination.join(&relative);
+        if should_exclude(&target) {
+            continue;
+        }
         if relative.components().any(|component| {
             matches!(
                 component.as_os_str().to_str(),
@@ -95,7 +99,6 @@ pub fn copy_build_files(
         }) {
             continue;
         }
-        let target = destination.join(relative);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }

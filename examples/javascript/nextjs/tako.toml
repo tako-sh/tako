@@ -1,5 +1,5 @@
 name = "nextjs-example"
-# Use the Next.js guide for a production Node.js image.
+# This example is configured for local development. Use the Next.js guide to deploy a Node.js image.
 # https://tako.sh/docs/nextjs/
 runtime = "node"
 package_manager = "bun"

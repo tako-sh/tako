@@ -6,7 +6,6 @@ use super::packaging::{
 use super::*;
 use crate::build::{BuildExecutor, BuildPreset};
 use crate::commands::deploy::format::format_build_stages_summary_for_output;
-use crate::commands::deploy::manifest::DeployArchiveManifest;
 use tempfile::TempDir;
 
 #[test]
@@ -798,14 +797,20 @@ fn native_go_archive_uses_a_real_executable_for_each_target() {
     std::fs::create_dir(root.join("migrations")).unwrap();
     std::fs::write(root.join("migrations/init.sql"), "SELECT 1;").unwrap();
     std::fs::write(root.join(".env"), "secret=must-not-ship").unwrap();
+    std::fs::create_dir_all(root.join("dist/client")).unwrap();
+    std::fs::write(root.join("dist/client/app.js"), "").unwrap();
+    std::fs::write(root.join("dist/client/app.js.map"), "").unwrap();
+    std::fs::write(root.join("dist/client/original-only.txt"), "").unwrap();
     let config = TakoToml::parse(
         r#"
 start = ["bin/app", "argument with spaces", ""]
 release = "bin/app hook"
+assets = ["dist/client"]
 
 [build]
 run = "mkdir -p bin && go build -o bin/app . && cp bin/app bin/mail-worker-$GOARCH"
 include = ["migrations/**"]
+exclude = ["**/*.map", "/public/original-only.txt"]
 
 [servers.host-0.workflows.mail]
 run = ["bin/mail-worker-amd64", "mail", "literal argument"]
@@ -879,6 +884,17 @@ workers = 1
         assert!(!unpacked.path().join(other_helper).exists());
         native.validate(unpacked.path()).unwrap();
         assert!(unpacked.path().join("migrations/init.sql").is_file());
+        for asset_root in ["dist/client", "public"] {
+            assert!(unpacked.path().join(asset_root).join("app.js").is_file());
+            assert!(!unpacked.path().join(asset_root).join("app.js.map").exists());
+        }
+        assert!(
+            unpacked
+                .path()
+                .join("dist/client/original-only.txt")
+                .is_file()
+        );
+        assert!(!unpacked.path().join("public/original-only.txt").exists());
         assert!(!unpacked.path().join("main.go").exists());
         assert!(!unpacked.path().join("go.mod").exists());
         assert!(!unpacked.path().join(".env").exists());
@@ -905,6 +921,8 @@ workers = 1
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[ignore = "requires Bun 1.4.4, the built JavaScript SDK, and its dependencies"]
 fn native_bun_archive_loads_all_roles_with_server_code() {
+    use crate::commands::deploy::manifest::DeployArchiveManifest;
+
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let sdk = repo.join("sdk/javascript");
     assert!(sdk.join("dist/entrypoints/bun-release.mjs").is_file());

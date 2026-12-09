@@ -1,6 +1,7 @@
 use super::*;
 use crate::isolation::fixture::TestDataDir as TempDir;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn operator_stop_survives_scale_deploy_and_server_restart() {
     let temp = TempDir::new().unwrap();
@@ -93,6 +94,7 @@ async fn operator_stop_survives_scale_deploy_and_server_restart() {
     ));
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn failed_start_of_an_idle_app_keeps_cold_starts_enabled() {
     let temp = TempDir::new().unwrap();
@@ -186,6 +188,7 @@ async fn deleting_a_compose_child_preserves_the_group_and_files() {
     assert_eq!(state.state_store.load_apps().unwrap().len(), 1);
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn scale_command_persists_zero_instances_across_restore() {
     let temp = TempDir::new().unwrap();
@@ -276,6 +279,7 @@ async fn scale_command_persists_zero_instances_across_restore() {
     assert_eq!(restored.state(), AppState::Idle);
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn deploy_preserves_scaled_instance_count() {
     let temp = TempDir::new().unwrap();
@@ -368,6 +372,7 @@ async fn deploy_preserves_scaled_instance_count() {
     assert_eq!(app.config.read().min_instances, 2);
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn rollback_extracts_a_removed_release_from_its_archive() {
     let temp = TempDir::new().unwrap();
@@ -438,6 +443,7 @@ async fn rollback_extracts_a_removed_release_from_its_archive() {
     state.app_manager.stop_app(app_id).await.unwrap();
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn delete_command_removes_persisted_state_for_next_boot() {
     let temp = TempDir::new().unwrap();
@@ -508,6 +514,7 @@ async fn delete_command_removes_persisted_state_for_next_boot() {
     assert!(state_b.app_manager.get_app("my-app/production").is_none());
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn deploy_on_demand_validates_startup_and_fails_for_unhealthy_build() {
     let temp = TempDir::new().unwrap();
@@ -565,6 +572,7 @@ async fn deploy_on_demand_validates_startup_and_fails_for_unhealthy_build() {
 // command. The fake bun script exits immediately because the spawner's
 // binary resolution doesn't find the fake bun via the manifest's PATH.
 // The deploy lifecycle is fully covered by e2e tests (e2e/fixtures/).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 #[ignore = "needs rewrite for plugin architecture"]
 async fn deploy_on_demand_keeps_one_warm_instance_after_successful_deploy() {

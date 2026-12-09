@@ -69,6 +69,28 @@ fn test_compute_source_hash_respects_gitignore_and_forced_exclusions() {
     assert_ne!(hash2, hash3);
 }
 
+#[cfg(unix)]
+#[test]
+fn native_source_hash_tracks_changes_to_prebuilt_executables() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("target")).unwrap();
+    let executable = root.join("target/app");
+    fs::write(&executable, "version 1").unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let executor = BuildExecutor::new(root);
+    let first = executor.compute_native_source_hash(root).unwrap();
+    fs::write(&executable, "version 2").unwrap();
+    let second = executor.compute_native_source_hash(root).unwrap();
+    assert_ne!(first, second);
+
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_ne!(second, executor.compute_native_source_hash(root).unwrap());
+}
+
 #[test]
 fn test_generate_version_falls_back_when_git_commit_missing() {
     let temp = TempDir::new().unwrap();

@@ -92,7 +92,6 @@ impl Spawner {
         let (child, readiness_fd, bootstrap) = spawn_child_process(
             config,
             &env,
-            &[],
             #[cfg(unix)]
             isolation,
             instance.internal_token(),

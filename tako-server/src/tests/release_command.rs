@@ -298,6 +298,7 @@ async fn run_release_force_attempts_protocol_mismatch() {
     assert!(release_dir.join("forced").exists());
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn native_hook_uses_packaged_arguments_and_validates_every_role_even_with_force() {
     let temp = TempDir::new().unwrap();
@@ -333,7 +334,7 @@ async fn native_hook_uses_packaged_arguments_and_validates_every_role_even_with_
     };
     let response = state.handle_command(request(None)).await;
     let Response::Ok { data } = response else {
-        panic!("packaged hook failed: {response:?}");
+        panic!("packaged hook failed");
     };
     assert_eq!(data["stdout_tail"], "a b; $literal\n");
 

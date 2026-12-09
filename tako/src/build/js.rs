@@ -12,6 +12,8 @@ pub(crate) use typegen_path::{
 mod network;
 mod typegen_path;
 
+pub(crate) const NATIVE_BUN_VERSION: &str = "1.4.4";
+
 const TAKO_DTS_HEADER: &str = r#"/* prettier-ignore-start */
 /* eslint-disable */
 /* oxlint-disable */

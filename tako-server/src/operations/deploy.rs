@@ -420,7 +420,7 @@ impl crate::ServerState {
 /// Signed local-storage URLs must outlive a deploy, but every deploy brings a
 /// fresh key. Keep the key a local binding already has while it serves the
 /// same path; a new path starts with the new key.
-fn keep_local_signing_keys(
+pub(super) fn keep_local_signing_keys(
     storages: &mut HashMap<String, tako_core::StorageBinding>,
     previous: &HashMap<String, tako_core::StorageBinding>,
 ) {
@@ -474,5 +474,67 @@ mod signing_key_tests {
         assert_eq!(key("files"), "old", "issued URLs keep verifying");
         assert_eq!(key("moved"), "new");
         assert_eq!(key("added"), "new");
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[tokio::test]
+    async fn native_hook_uses_the_signing_key_the_next_release_will_keep() {
+        let temp = crate::isolation::fixture::TestDataDir::new().unwrap();
+        let state = crate::ServerState::new(
+            temp.path().to_path_buf(),
+            std::sync::Arc::new(crate::tls::CertManager::new(
+                crate::tls::CertManagerConfig {
+                    cert_dir: temp.path().join("certs"),
+                    ..Default::default()
+                },
+            )),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let app_id = "hook/production";
+        let version = "v2";
+        state
+            .state_store
+            .commit_deployment(
+                &AppConfig {
+                    name: "hook".into(),
+                    environment: "production".into(),
+                    version: "v1".into(),
+                    storages: HashMap::from([("files".into(), local("storage/files", "previous"))]),
+                    ..Default::default()
+                },
+                &[],
+                None,
+                None,
+            )
+            .unwrap();
+        let path = crate::release::app_release_root(temp.path(), app_id, version);
+        crate::tests::write_release_manifest(&path, "native", "", &["/bin/true"], None, 300);
+        std::fs::copy("/bin/sh", path.join("hook")).unwrap();
+        crate::tests::mutate_release_manifest(&path, |manifest| {
+            manifest["native"]["hook"] = serde_json::json!({
+                "executable": "hook",
+                "args": ["-c", r#"case "$(cat <&3)" in *'"signing_key":"previous"'*) exit 0;; *) exit 1;; esac"#],
+            });
+        });
+
+        let result = state
+            .run_release(super::super::releases::ReleaseRun {
+                app_name: app_id,
+                version,
+                path: path.to_str().unwrap(),
+                command_line: None,
+                vars: HashMap::new(),
+                secrets: HashMap::new(),
+                databases: HashMap::new(),
+                storages: Some(HashMap::from([(
+                    "files".into(),
+                    local("storage/files", "new"),
+                )])),
+                force: false,
+            })
+            .await;
+        assert!(matches!(result, Response::Ok { .. }));
     }
 }

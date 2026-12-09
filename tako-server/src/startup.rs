@@ -170,6 +170,14 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|h| h.into_string().ok())
                 .filter(|h| !h.is_empty())
         }),
+        network_member_name: native_config.as_ref().and_then(|config| {
+            config
+                .bootstrap
+                .members
+                .iter()
+                .find(|member| member.device_id == config.server_id)
+                .map(|member| member.request.name.to_string())
+        }),
         server_identity,
     };
 

@@ -131,7 +131,7 @@ fn releases_need_a_workflow_database_only_when_they_run_workflows() {
     let temp = TempDir::new().unwrap();
     let config = multi_server_js_config();
     let needs = |dir: &std::path::Path, config: &TakoToml, adapter| {
-        config::needs_workflows(dir, config, adapter)
+        config::needs_workflows(dir, config, adapter, [])
     };
     assert!(!needs(temp.path(), &config, BuildAdapter::Bun));
     // Type declarations are not workflow sources.
@@ -167,6 +167,44 @@ fn releases_need_a_workflow_database_only_when_they_run_workflows() {
     )
     .unwrap();
     assert!(needs(container.path(), &worker, BuildAdapter::Unknown));
+}
+
+#[test]
+fn per_server_worker_uses_member_name_for_selected_deployment() {
+    let project = TempDir::new().unwrap();
+    let config = TakoToml::parse("[servers.iad.workflows.jobs]\nrun = ['bin/jobs']\n").unwrap();
+    let mut servers = ServerInventory::default();
+    for (name, device_id) in [("iad", "a".repeat(64)), ("sfo", "b".repeat(64))] {
+        servers.servers.insert(
+            format!("fleet/{name}"),
+            ServerEntry {
+                native: Some(crate::management_http::NativeTarget {
+                    network: crate::config::LocalNetwork {
+                        alias: "fleet".into(),
+                        name: "fleet".into(),
+                        id: "a".repeat(32),
+                        device: "c".repeat(64),
+                    },
+                    server_id: device_id.parse().unwrap(),
+                    server_name: name.parse().unwrap(),
+                }),
+                ..Default::default()
+            },
+        );
+    }
+
+    let needs_workflows = |server_keys: &[&str]| {
+        config::needs_workflows(
+            project.path(),
+            &config,
+            BuildAdapter::Unknown,
+            server_keys
+                .iter()
+                .map(|key| workflow_server_name(&servers, key)),
+        )
+    };
+    assert!(!needs_workflows(&["fleet/sfo"]));
+    assert!(needs_workflows(&["fleet/sfo", "fleet/iad"]));
 }
 
 fn write_workflow(temp: &TempDir, name: &str, source: &str) {

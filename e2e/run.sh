@@ -6,7 +6,11 @@ REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 COMPOSE_FILE="$REPO_ROOT/e2e/docker/compose.yml"
 PROJECT_NAME="${E2E_PROJECT_NAME:-tako-e2e}"
 E2E_BIN_DIR="${E2E_BIN_DIR:-$REPO_ROOT/.e2e-bin}"
+if [[ "$E2E_BIN_DIR" != /* ]]; then
+  E2E_BIN_DIR="$REPO_ROOT/$E2E_BIN_DIR"
+fi
 E2E_BIN_STAMP_FILE="$E2E_BIN_DIR/.build-stamp"
+E2E_CARGO_TARGET_DIR="$E2E_BIN_DIR/build-target"
 GLIBC_BUILDER_IMAGE="tako-e2e-builder-glibc"
 # CI or constrained local engines can reuse already-built test artifacts.
 E2E_USE_PREBUILT="${E2E_USE_PREBUILT:-0}"
@@ -110,21 +114,22 @@ EXPECTED_E2E_BIN_STAMP=$(current_e2e_build_stamp)
 # Build Linux binaries when missing or stale for the current checkout.
 if [[ "$E2E_USE_PREBUILT" != 1 ]] && { [[ ! -f "$E2E_BIN_DIR/glibc/tako" ]] || [[ ! -f "$E2E_BIN_STAMP_FILE" ]] || [[ "$(cat "$E2E_BIN_STAMP_FILE" 2>/dev/null)" != "$EXPECTED_E2E_BIN_STAMP" ]]; }; then
   echo "Building fresh E2E binaries at $E2E_BIN_DIR..."
-  mkdir -p "$E2E_BIN_DIR/glibc"
+  mkdir -p "$E2E_BIN_DIR/glibc" "$E2E_CARGO_TARGET_DIR"
 
   docker build \
     --build-arg HTTP_PROXY --build-arg HTTPS_PROXY --build-arg NO_PROXY \
-    "${BUILD_TRUST[@]}" \
+    ${BUILD_TRUST[@]+"${BUILD_TRUST[@]}"} \
     --file e2e/docker/builder/glibc.Dockerfile \
     --tag "$GLIBC_BUILDER_IMAGE" \
     .
   docker run --rm \
-    "${RUN_TRUST[@]}" \
+    ${RUN_TRUST[@]+"${RUN_TRUST[@]}"} \
     --env HTTP_PROXY --env HTTPS_PROXY --env NO_PROXY \
     --env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
-    --env CARGO_TARGET_DIR=/workspace/target/e2e-linux-glibc \
+    --env CARGO_TARGET_DIR=/e2e-target \
     --env TAKO_BUILD_SHA="$(git rev-parse HEAD 2>/dev/null || true)" \
     --volume "$REPO_ROOT:/workspace" \
+    --volume "$E2E_CARGO_TARGET_DIR:/e2e-target" \
     --volume tako-e2e-cargo-git:/usr/local/cargo/git \
     --volume tako-e2e-cargo-registry:/usr/local/cargo/registry \
     --workdir /workspace \
@@ -132,9 +137,9 @@ if [[ "$E2E_USE_PREBUILT" != 1 ]] && { [[ ! -f "$E2E_BIN_DIR/glibc/tako" ]] || [
     cargo build -p tako-server -p tako-cli \
       --bin tako --bin tako-dev-server --bin tako-server \
       --locked --release
-  cp target/e2e-linux-glibc/release/tako \
-     target/e2e-linux-glibc/release/tako-dev-server \
-     target/e2e-linux-glibc/release/tako-server \
+  cp "$E2E_CARGO_TARGET_DIR/release/tako" \
+     "$E2E_CARGO_TARGET_DIR/release/tako-dev-server" \
+     "$E2E_CARGO_TARGET_DIR/release/tako-server" \
      "$E2E_BIN_DIR/glibc/"
 
   chmod +x "$E2E_BIN_DIR/glibc/"* 2>/dev/null || true

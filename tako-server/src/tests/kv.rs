@@ -725,6 +725,7 @@ async fn kv_stores_snapshot_again_when_their_backup_destination_moves() {
     assert!(moved["snapshot"].is_object(), "{moved}");
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn release_commands_reach_their_kv_stores_through_the_internal_socket() {
     let temp = TempDir::new().unwrap();

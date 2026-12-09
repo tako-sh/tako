@@ -112,6 +112,7 @@ fn group_buffer_size() -> usize {
     if size > 0 { size as usize } else { 16 * 1024 }
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn chown_path(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
         io::Error::new(

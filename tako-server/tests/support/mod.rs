@@ -36,6 +36,9 @@ fn apply_coverage_env(cmd: &mut Command) {
 }
 
 pub fn bun_ok() -> bool {
+    if tako_core::native_release::NativeTarget::host().is_none() {
+        return false;
+    }
     Command::new("bun")
         .arg("--version")
         .stdout(Stdio::null())

@@ -1593,7 +1593,7 @@ for entry in "${SERVERS[@]}"; do
     run_database_checks "$server" "$ROUTE_HOST"
   fi
   run_cli_post_deploy_checks "$server" "$APP_NAME" "$ROUTE_HOST" "$CURRENT_VERSION"
-  if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/node" ]]; then
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
     run_archive_rollback_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION"
   fi
   if [[ "$FIXTURE_REL" == "examples/compose/bun-redis" ]]; then

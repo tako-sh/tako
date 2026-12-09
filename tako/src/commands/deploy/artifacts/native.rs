@@ -4,12 +4,12 @@ use std::process::{Command, Stdio};
 
 use tako_core::native_release::{NativeCommand, NativeRelease, NativeTarget, NativeWorker};
 
-use crate::build::{BuildAdapter, js};
+use crate::build::BuildAdapter;
+use crate::build::js::{self, NATIVE_BUN_VERSION};
 use crate::config::TakoToml;
 
 use super::super::manifest::normalize_main_path;
 
-pub(super) const BUN_VERSION: &str = "1.4.4";
 const BUN_FLAGS: &[&str] = &[
     "--compile",
     "--no-compile-autoload-dotenv",
@@ -34,22 +34,22 @@ pub(super) fn compiler_identity(
     match runtime {
         BuildAdapter::Bun => {
             if let Some(pinned) = pinned
-                && pinned != BUN_VERSION
+                && pinned != NATIVE_BUN_VERSION
             {
                 return Err(format!(
-                    "Native compilation requires Bun {BUN_VERSION}. Set runtime = \"bun@{BUN_VERSION}\", or deploy with Docker to use Bun {pinned}."
+                    "Native compilation requires Bun {NATIVE_BUN_VERSION}. Set runtime = \"bun@{NATIVE_BUN_VERSION}\", or deploy with Docker to use Bun {pinned}."
                 ));
             }
             let mut cmd = Command::new("bun");
             cmd.arg("--version").current_dir(workspace);
-            let output = run(&mut cmd, &format!("Check builder Bun {BUN_VERSION}"))?;
-            if output.trim() != BUN_VERSION {
+            let output = run(&mut cmd, &format!("Check builder Bun {NATIVE_BUN_VERSION}"))?;
+            if output.trim() != NATIVE_BUN_VERSION {
                 return Err(format!(
-                    "Native compilation requires Bun {BUN_VERSION} on the builder, found {}. Install Bun {BUN_VERSION} or deploy with Docker.",
+                    "Native compilation requires Bun {NATIVE_BUN_VERSION} on the builder, found {}. Install Bun {NATIVE_BUN_VERSION} or deploy with Docker.",
                     output.trim()
                 ));
             }
-            Ok(format!("Bun {BUN_VERSION} {}", BUN_FLAGS.join(" ")))
+            Ok(format!("Bun {NATIVE_BUN_VERSION} {}", BUN_FLAGS.join(" ")))
         }
         BuildAdapter::Go => {
             let mut cmd = Command::new("go");
@@ -433,7 +433,7 @@ pub(super) fn release_roles(
     let release = NativeRelease {
         target,
         http,
-        bun_version: uses_bun.then(|| BUN_VERSION.into()),
+        bun_version: uses_bun.then(|| NATIVE_BUN_VERSION.into()),
         workers,
         server_workers,
         hook,

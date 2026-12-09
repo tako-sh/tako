@@ -233,12 +233,20 @@ impl crate::ServerState {
                 Err(error) => return Response::error(format!("Release command failed: {error}")),
             };
         }
-        let storages = match storages {
-            Some(storages) => storages,
-            None => match self.state_store.get_storages(app_name) {
+        let storages = if native_command.is_some() {
+            let applied = match self.state_store.get_storages(app_name) {
                 Ok(storages) => storages,
                 Err(error) => return Response::error(format!("Failed to read storages: {error}")),
-            },
+            };
+            match storages {
+                Some(mut requested) => {
+                    super::deploy::keep_local_signing_keys(&mut requested, &applied);
+                    requested
+                }
+                None => applied,
+            }
+        } else {
+            HashMap::new()
         };
         let bindings = tako_core::bootstrap::Bindings {
             secrets: &secrets,

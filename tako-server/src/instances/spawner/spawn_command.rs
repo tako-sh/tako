@@ -5,7 +5,7 @@ use crate::container_runtime::{
 };
 use std::collections::HashMap;
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 #[cfg(unix)]
 use tako_spawn::ProcessIsolation;
@@ -40,12 +40,6 @@ pub(super) fn build_instance_env(
         .or_insert_with(|| "production".to_string());
 
     env
-}
-
-/// Build the extra CLI args for the entrypoint (internal protocol, not env vars).
-#[cfg(test)]
-pub(super) fn build_instance_args(instance: &Instance) -> Vec<String> {
-    vec!["--instance".to_string(), instance.id.clone()]
 }
 
 pub(super) fn build_container_env(
@@ -114,18 +108,13 @@ pub(super) fn create_bootstrap_pipe(
 
 #[cfg(unix)]
 fn create_fd_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0i32; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    let (read, write) = std::io::pipe()?;
+    Ok((read.into(), write.into()))
 }
 
 fn build_child_command(
     config: &AppConfig,
     env: &HashMap<String, String>,
-    extra_args: &[String],
     #[cfg(unix)] isolation: ProcessIsolation,
     secrets_fd: Option<RawFd>,
     readiness_fd: Option<RawFd>,
@@ -133,7 +122,7 @@ fn build_child_command(
     // Resolve the binary using the app's env PATH (not the server's PATH).
     let binary = resolve_binary_from_env(&config.command[0], env);
     let mut child_cmd = Command::new(&binary);
-    child_cmd.args(&config.command[1..]).args(extra_args);
+    child_cmd.args(&config.command[1..]);
 
     child_cmd.current_dir(&config.path).env_clear();
     for key in ["PATH", "HOME"] {
@@ -152,22 +141,12 @@ fn build_child_command(
     unsafe {
         child_cmd.pre_exec(move || {
             if let Some(fd) = secrets_fd {
-                if fd != 3 {
-                    if libc::dup2(fd, 3) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    libc::close(fd);
-                }
+                tako_spawn::inherit_fd(fd, 3)?;
             } else {
                 libc::close(3);
             }
             if let Some(fd) = readiness_fd {
-                if fd != 4 {
-                    if libc::dup2(fd, 4) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    libc::close(fd);
-                }
+                tako_spawn::inherit_fd(fd, 4)?;
             } else {
                 libc::close(4);
             }
@@ -182,7 +161,6 @@ fn build_child_command(
 pub(super) fn spawn_child_process(
     config: &AppConfig,
     env: &HashMap<String, String>,
-    extra_args: &[String],
     #[cfg(unix)] isolation: ProcessIsolation,
     token: &str,
     secrets: &HashMap<String, String>,
@@ -220,7 +198,6 @@ pub(super) fn spawn_child_process(
     let mut child_cmd = build_child_command(
         config,
         env,
-        extra_args,
         #[cfg(unix)]
         isolation,
         raw_fd,

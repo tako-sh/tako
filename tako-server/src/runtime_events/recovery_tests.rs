@@ -519,6 +519,7 @@ async fn operator_and_request_driven_starts_are_not_held_by_a_stale_backoff() {
     state.app_manager.stop_app(&on_demand.name()).await.unwrap();
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn successful_deploy_resets_the_backoff() {
     let dir = crate::isolation::fixture::TestDataDir::new().unwrap();

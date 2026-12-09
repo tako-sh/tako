@@ -93,6 +93,7 @@ async fn standby_scale_still_caps_before_app_limit() {
     assert_eq!(app.config.read().max_instances, 4);
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn deploy_rejects_persisted_instances_above_app_limit() {
     let temp = TempDir::new().unwrap();
@@ -179,6 +180,7 @@ async fn deploy_rejects_persisted_instances_above_app_limit() {
     assert_eq!(app.config.read().version, "v1");
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn restore_clamps_instances_above_app_limit() {
     let temp = TempDir::new().unwrap();
