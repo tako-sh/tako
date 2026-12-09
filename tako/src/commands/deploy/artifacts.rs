@@ -446,28 +446,6 @@ pub(super) fn resolve_configured_workflow_run(
     }
 }
 
-#[cfg(test)]
-pub(super) fn build_artifact_include_patterns(config: &TakoToml) -> Vec<String> {
-    // Stage `include` patterns are additive — they specify build outputs to
-    // keep alongside the app's own files, not an exclusive filter.  The workdir
-    // is already gitignore-filtered, so we include everything.
-    if !config.build_stages.is_empty() {
-        return vec!["**/*".to_string()];
-    }
-    if !config.build.include.is_empty() {
-        return config.build.include.clone();
-    }
-    vec!["**/*".to_string()]
-}
-
-#[cfg(test)]
-pub(super) fn should_report_artifact_include_patterns(include_patterns: &[String]) -> bool {
-    if include_patterns.is_empty() {
-        return false;
-    }
-    !(include_patterns.len() == 1 && include_patterns[0] == "**/*")
-}
-
 pub(super) fn build_artifact_exclude_patterns(
     _preset: &BuildPreset,
     config: &TakoToml,

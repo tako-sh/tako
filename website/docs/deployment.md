@@ -87,7 +87,7 @@ Build precedence:
 
 The builder copies the project and its workspace into a temporary directory under `.tako/`. For Bun it installs from the project lockfile, including build dependencies, generates SDK types, runs the selected build, and compiles its server entry. For Go it builds a Linux executable with CGO disabled by default. A custom build can provide an executable with `start = ["bin/app", "--serve"]`. Build commands receive the selected Linux target in `TAKO_BUILD_TARGET`.
 
-A native archive contains `app.json`, the executable files for its configured roles, and declared runtime files. Use `assets = ["dist/client"]` to serve files from `public/` and keep them available at their original path. Use `[build] include = ["migrations/**"]` for files the executable opens by path. Ship regular files with their executable permissions. The archive excludes `.git/`, `.tako/`, `.env*`, and `node_modules/`.
+A native archive contains `app.json`, the executable files for its configured roles, and declared runtime files. Use `assets = ["dist/client"]` to serve files from `public/` and keep them available at their original path. Set `include = ["migrations/**"]` in `[build]` for private files the executable opens by path. This also works with `[[build_stages]]`. Ship regular files with their executable permissions. The archive excludes `.git/`, `.tako/`, `.env*`, and `node_modules/`.
 
 Native network servers accept compressed artifacts up to 512 MiB. The upload deadline is five minutes plus six seconds per MiB, rounded up. A 102 MiB upload has 15 minutes and 12 seconds to finish. An upload that stops sending data for 30 seconds times out.
 

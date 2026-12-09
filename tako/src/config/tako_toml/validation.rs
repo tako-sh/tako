@@ -162,7 +162,7 @@ impl TakoToml {
         for exclude in &self.build.exclude {
             validate_build_glob(exclude, "build.exclude")?;
         }
-        // Mutual exclusion: [build] and [[build_stages]] cannot both be set
+        // Build stages own commands and exclusions; [build].include also applies to staged output.
         let has_build_run = self
             .build
             .run
@@ -174,11 +174,9 @@ impl TakoToml {
                     .to_string(),
             ));
         }
-        if !self.build_stages.is_empty()
-            && (!self.build.include.is_empty() || !self.build.exclude.is_empty())
-        {
+        if !self.build_stages.is_empty() && !self.build.exclude.is_empty() {
             return Err(ConfigError::Validation(
-                "Cannot use [build] include/exclude with [[build_stages]]; use per-stage exclude instead."
+                "Cannot use [build].exclude with [[build_stages]]. Set exclude on the relevant stages."
                     .to_string(),
             ));
         }

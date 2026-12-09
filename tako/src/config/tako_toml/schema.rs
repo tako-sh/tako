@@ -131,7 +131,7 @@ pub struct BuildConfig {
     /// Working directory for build commands, relative to the project root.
     pub cwd: Option<String>,
 
-    /// Additional file globs to include in the deploy artifact.
+    /// Project-relative file globs to include in the native archive after the build.
     #[serde(default)]
     pub include: Vec<String>,
 

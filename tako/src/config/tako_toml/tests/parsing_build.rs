@@ -353,6 +353,19 @@ run = "bun run other"
 }
 
 #[test]
+fn test_build_stages_require_per_stage_excludes() {
+    let toml = r#"
+[build]
+exclude = ["private/**"]
+
+[[build_stages]]
+run = "bun run build"
+"#;
+    let err = TakoToml::parse(toml).unwrap_err();
+    assert!(err.to_string().contains("Cannot use [build].exclude"));
+}
+
+#[test]
 fn test_parse_runtime() {
     let toml = r#"
 runtime = "node"

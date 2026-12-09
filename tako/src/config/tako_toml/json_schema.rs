@@ -155,11 +155,11 @@ pub(super) fn generate() -> Value {
             "type": "string",
             "description": "One-shot release hook run on the leader before activation. Native releases use a packaged executable or a Bun hook module, followed by arguments. Can be overridden per environment.",
         },
-        "build": merge(build, json!({ "description": "Simple build. Cannot be combined with `[[build_stages]]` when `run`, `include`, or `exclude` is set." })),
+        "build": merge(build, json!({ "description": "Simple build and native artifact settings. Use `include` with either build mode. When using `[[build_stages]]`, set `run` and `exclude` on the individual stages." })),
         "build_stages": {
             "type": "array",
             "items": build_stage,
-            "description": "Multi-stage build, run in order. Mutually exclusive with `[build].run`.",
+            "description": "Multi-stage build, run in order. Use `[build].include` to add private runtime files to the native archive.",
         },
         "workflows": { "$ref": "#/$defs/Workflows" },
         "images": merge(images, json!({ "description": "Public image optimizer allowlists. Each array replaces its default and must be non-empty." })),

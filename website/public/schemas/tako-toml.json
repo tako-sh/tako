@@ -30,7 +30,7 @@
         },
         "include": {
           "default": [],
-          "description": "Additional file globs to include in the deploy artifact.",
+          "description": "Project-relative file globs to include in the native archive after the build.",
           "items": {
             "type": "string"
           },
@@ -516,10 +516,10 @@
     },
     "build": {
       "$ref": "#/$defs/BuildConfig",
-      "description": "Simple build. Cannot be combined with `[[build_stages]]` when `run`, `include`, or `exclude` is set."
+      "description": "Simple build and native artifact settings. Use `include` with either build mode. When using `[[build_stages]]`, set `run` and `exclude` on the individual stages."
     },
     "build_stages": {
-      "description": "Multi-stage build, run in order. Mutually exclusive with `[build].run`.",
+      "description": "Multi-stage build, run in order. Use `[build].include` to add private runtime files to the native archive.",
       "items": {
         "$ref": "#/$defs/BuildStage"
       },

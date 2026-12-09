@@ -40,48 +40,6 @@ fn build_asset_roots_combines_and_deduplicates_preset_and_project_values() {
 }
 
 #[test]
-fn build_artifact_include_patterns_uses_project_values_when_set() {
-    let config = TakoToml {
-        build: crate::config::BuildConfig {
-            include: vec!["custom/**".to_string()],
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let includes = build_artifact_include_patterns(&config);
-    assert_eq!(includes, vec!["custom/**".to_string()]);
-}
-
-#[test]
-fn build_artifact_include_patterns_defaults_to_all_when_unset() {
-    let includes = build_artifact_include_patterns(&TakoToml::default());
-    assert_eq!(includes, vec!["**/*".to_string()]);
-}
-
-#[test]
-fn build_artifact_include_patterns_stages_include_everything() {
-    let mut config = TakoToml::default();
-    config.build_stages = vec![
-        crate::config::BuildStage {
-            name: Some("rust".to_string()),
-            cwd: Some("rust-service".to_string()),
-            install: None,
-            run: "cargo build --release".to_string(),
-            exclude: Vec::new(),
-        },
-        crate::config::BuildStage {
-            name: Some("frontend".to_string()),
-            cwd: Some("apps/web".to_string()),
-            install: None,
-            run: "bun run build".to_string(),
-            exclude: vec!["**/*.map".to_string()],
-        },
-    ];
-    let includes = build_artifact_include_patterns(&config);
-    assert_eq!(includes, vec!["**/*".to_string()]);
-}
-
-#[test]
 fn build_artifact_exclude_patterns_collects_from_stages() {
     let mut config = TakoToml::default();
     config.build_stages = vec![
@@ -105,24 +63,6 @@ fn build_artifact_exclude_patterns_collects_from_stages() {
         excludes,
         vec!["apps/web/**/*.map".to_string(), "tmp/**".to_string()]
     );
-}
-
-#[test]
-fn should_report_artifact_include_patterns_hides_default_wildcard() {
-    assert!(!should_report_artifact_include_patterns(&[
-        "**/*".to_string()
-    ]));
-}
-
-#[test]
-fn should_report_artifact_include_patterns_shows_custom_patterns() {
-    assert!(should_report_artifact_include_patterns(&[
-        "dist/**".to_string()
-    ]));
-    assert!(should_report_artifact_include_patterns(&[
-        "dist/**".to_string(),
-        ".output/**".to_string()
-    ]));
 }
 
 #[test]
@@ -809,8 +749,15 @@ release = "bin/app hook"
 assets = ["dist/client"]
 
 [build]
-run = "mkdir -p bin && go build -o bin/app . && cp bin/app bin/mail-worker-$GOARCH"
 include = ["migrations/**"]
+
+[[build_stages]]
+cwd = "migrations"
+run = "printf 'SELECT 2;' > generated.sql && touch scratch.txt"
+exclude = ["scratch.txt"]
+
+[[build_stages]]
+run = "mkdir -p bin && go build -o bin/app . && cp bin/app bin/mail-worker-$GOARCH"
 exclude = ["**/*.map", "public/original-only.txt"]
 
 [workflows.mail]
@@ -897,6 +844,12 @@ workers = 1
         assert!(!unpacked.path().join(other_helper).exists());
         native.validate(unpacked.path()).unwrap();
         assert!(unpacked.path().join("migrations/init.sql").is_file());
+        assert_eq!(
+            std::fs::read_to_string(unpacked.path().join("migrations/generated.sql")).unwrap(),
+            "SELECT 2;"
+        );
+        assert!(!unpacked.path().join("migrations/scratch.txt").exists());
+        assert!(!unpacked.path().join("public/generated.sql").exists());
         for asset_root in ["dist/client", "public"] {
             assert!(unpacked.path().join(asset_root).join("app.js").is_file());
             assert!(!unpacked.path().join(asset_root).join("app.js.map").exists());
