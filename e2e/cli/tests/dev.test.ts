@@ -60,6 +60,21 @@ function prepareFixture(name: string) {
     join(CLI_MODULES, "@libsql", "client"),
     join(pd, "node_modules", "@libsql", "client"),
   );
+  if (name === "bun") {
+    const seeded = Bun.spawnSync(
+      [TAKO_BIN, "--ci", "secret", "set", "FIXTURE_BINDING", "--env", "development"],
+      {
+        cwd: pd,
+        stdin: Buffer.from("available-at-import"),
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    if (seeded.exitCode !== 0) {
+      rmSync(tempDir, { recursive: true, force: true });
+      throw new Error(`Could not seed the Bun fixture's development secret:\n${seeded.stderr}`);
+    }
+  }
   const lf = join(tempDir, "dev.log");
   return { tempDir, pd, lf };
 }
