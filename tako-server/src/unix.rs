@@ -1,6 +1,8 @@
 use std::ffi::CString;
 use std::io;
+#[cfg(not(target_os = "linux"))]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(not(target_os = "linux"))]
 use std::path::Path;
 
 pub(crate) fn is_root() -> bool {

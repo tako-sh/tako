@@ -315,16 +315,18 @@ pub(super) async fn prepare_build_phase(
     } else {
         None
     };
+    // A target needs the default worker table only if it serves a host without overrides.
     let server_workflow_targets = server_targets
         .iter()
-        .filter(|(name, _)| {
-            tako_config
+        .map(|(name, target)| {
+            let override_name = tako_config
                 .servers
                 .per_server
                 .get(name)
-                .is_some_and(|server| server.workflows.is_some())
+                .filter(|server| server.workflows.is_some())
+                .map(|_| name.as_str());
+            (target.label(), override_name)
         })
-        .map(|(name, target)| (name.as_str(), target.label()))
         .collect::<BTreeSet<_>>();
     let secret_names = if runtime_adapter == BuildAdapter::Bun {
         crate::build::secret_names(&project_dir, Some(&tako_config), Some(&env))

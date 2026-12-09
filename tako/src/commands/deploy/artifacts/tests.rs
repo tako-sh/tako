@@ -775,8 +775,9 @@ ssl="cloudflare"
 }
 
 #[test]
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(unix)]
 fn native_go_archive_uses_a_real_executable_for_each_target() {
+    use crate::commands::deploy::manifest::DeployArchiveManifest;
     use tako_core::native_release::NativeTarget;
 
     if !std::process::Command::new("go")
@@ -810,7 +811,10 @@ assets = ["dist/client"]
 [build]
 run = "mkdir -p bin && go build -o bin/app . && cp bin/app bin/mail-worker-$GOARCH"
 include = ["migrations/**"]
-exclude = ["**/*.map", "/public/original-only.txt"]
+exclude = ["**/*.map", "public/original-only.txt"]
+
+[workflows.mail]
+run = ["bin/unbuilt-default-worker"]
 
 [servers.host-0.workflows.mail]
 run = ["bin/mail-worker-amd64", "mail", "literal argument"]
@@ -839,16 +843,16 @@ workers = 1
             )
         })
         .collect::<Vec<_>>();
-    let groups = super::super::task_tree::build_artifact_target_groups(&servers, false);
-    let result = tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(prepare_build_phase(
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let build = |servers: Vec<(String, crate::config::ServerTarget)>| {
+        let groups = super::super::task_tree::build_artifact_target_groups(&servers, false);
+        runtime.block_on(prepare_build_phase(
             root.into(),
             root.into(),
             root.into(),
             "test-app".into(),
             "production".into(),
-            config,
+            config.clone(),
             "go".into(),
             BuildAdapter::Go,
             servers,
@@ -856,7 +860,13 @@ workers = 1
             None,
             None,
         ))
-        .unwrap();
+    };
+    let result = build(servers.clone()).unwrap();
+
+    let mut servers_with_default = servers.clone();
+    servers_with_default.push(("host-without-override".into(), servers[0].1.clone()));
+    let error = build(servers_with_default).err().unwrap();
+    assert!(error.contains("unbuilt-default-worker"), "{error}");
 
     for (index, (target, _)) in targets.into_iter().enumerate() {
         let unpacked = TempDir::new().unwrap();
@@ -865,8 +875,10 @@ workers = 1
             unpacked.path(),
         )
         .unwrap();
-        let manifest = server_manifest::load_release_manifest(unpacked.path()).unwrap();
-        let native = manifest.native().unwrap();
+        let manifest: DeployArchiveManifest =
+            serde_json::from_slice(&std::fs::read(unpacked.path().join("app.json")).unwrap())
+                .unwrap();
+        let native = manifest.native.unwrap();
         assert_eq!(native.target, target);
         assert_eq!(native.http.args, ["argument with spaces", ""]);
         assert_eq!(native.hook.as_ref().unwrap().args, ["hook"]);
@@ -881,6 +893,7 @@ workers = 1
         assert_eq!(mail.command.executable, helper);
         assert_eq!(mail.command.args, ["mail", "literal argument"]);
         assert!(native.workers_for_server(Some(&other_host)).is_empty());
+        assert!(native.workers.is_empty());
         assert!(!unpacked.path().join(other_helper).exists());
         native.validate(unpacked.path()).unwrap();
         assert!(unpacked.path().join("migrations/init.sql").is_file());
@@ -898,21 +911,25 @@ workers = 1
         assert!(!unpacked.path().join("main.go").exists());
         assert!(!unpacked.path().join("go.mod").exists());
         assert!(!unpacked.path().join(".env").exists());
-        if NativeTarget::host() == Some(target) {
-            manifest.validate_native(unpacked.path()).unwrap();
-            assert!(
-                std::process::Command::new(unpacked.path().join("bin/app"))
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        } else {
-            assert!(
-                manifest
-                    .validate_native(unpacked.path())
-                    .unwrap_err()
-                    .contains("incompatible")
-            );
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let manifest = server_manifest::load_release_manifest(unpacked.path()).unwrap();
+            if NativeTarget::host() == Some(target) {
+                manifest.validate_native(unpacked.path()).unwrap();
+                assert!(
+                    std::process::Command::new(unpacked.path().join("bin/app"))
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            } else {
+                assert!(
+                    manifest
+                        .validate_native(unpacked.path())
+                        .unwrap_err()
+                        .contains("incompatible")
+                );
+            }
         }
     }
 }

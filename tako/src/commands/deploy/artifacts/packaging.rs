@@ -33,7 +33,7 @@ pub(super) async fn build_target_artifacts(
     config: &TakoToml,
     env: &str,
     target_groups: &[ArtifactBuildGroup],
-    server_workflow_targets: &BTreeSet<(&str, String)>,
+    server_workflow_targets: &BTreeSet<(String, Option<&str>)>,
     secret_names: &[String],
     stages: &[BuildStage],
     excludes: &[String],
@@ -118,9 +118,9 @@ pub(super) async fn build_target_artifacts(
                     envs.push(("GOFLAGS", go_flags.as_str()));
                 }
                 run_local_build(&workspace, source_root, project_dir, stages, &envs)?;
-                let worker_overrides = server_workflow_targets
+                let worker_configurations = server_workflow_targets
                     .iter()
-                    .filter_map(|(name, worker_target)| (worker_target == label).then_some(*name))
+                    .filter_map(|(worker_target, name)| (worker_target == label).then_some(*name))
                     .collect::<Vec<_>>();
                 let native = release_roles(
                     &workspace,
@@ -131,7 +131,7 @@ pub(super) async fn build_target_artifacts(
                     runtime,
                     main,
                     target,
-                    &worker_overrides,
+                    &worker_configurations,
                 )?;
                 manifest.native = Some(native);
                 if let Some(tree) = &task_tree {
