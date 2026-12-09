@@ -216,6 +216,26 @@ case "$action" in
         systemctl disable --now tako-network-agent.service
       fi
     fi
+    # An isolated link still owns its UDP port after the agent stops. Remove
+    # only networks recorded by the root helper, even if node data is missing.
+    if [ -e /var/lib/tako-network-helper/state.json ]; then
+      /usr/bin/python3 -I - <<'RESET_NETWORKS'
+import importlib.util
+import json
+import sys
+
+spec = importlib.util.spec_from_file_location('network', '/usr/local/libexec/tako/tako-network-helper.py')
+network = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(network)
+try:
+    with network.directory(network.STATE) as fd:
+        owned = json.loads(network.read_file(fd, 'state.json'))['networks']
+    for ident in owned:
+        network.operation([ident, 'remove'])
+except Exception:
+    sys.exit('error: unable to remove Tako-owned host networking; correct the host state and retry reset')
+RESET_NETWORKS
+    fi
     if [ "$action" = implode ]; then
       rm -f /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service /etc/systemd/system/tako-network-agent.service
       rm -f /etc/systemd/system/tako-pairing.service /etc/systemd/system/tako-pairing-complete.path /etc/systemd/system/tako-pairing-complete.service

@@ -27,7 +27,7 @@ setcap() { printf 'setcap %s\\n' "$*"; }
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual('setcap ' in result.stdout, provider != 'native')
 
-    def maintenance(self, action, provider='native', standby=False, fail_agent=False):
+    def maintenance(self, action, provider='native', standby=False, fail_agent=False, reset_state=None):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -42,7 +42,21 @@ setcap() { printf 'setcap %s\\n' "$*"; }
         if standby:
             (root / 'etc/systemd/system/tako-server-standby.service').write_text('standby\n')
         script = MAINTENANCE
-        for prefix in ('/usr/local/', '/etc/', '/opt/', '/run/'):
+        if reset_state is not None:
+            state = root / 'var/lib/tako-network-helper'
+            state.mkdir(parents=True)
+            (state / 'state.json').write_text(reset_state)
+            (root / 'usr/local/libexec/tako/tako-network-helper.py').write_text(f'''
+from contextlib import nullcontext
+from pathlib import Path
+STATE = Path({str(state)!r})
+def directory(path): return nullcontext(path)
+def read_file(path, name): return (path / name).read_text()
+def operation(args):
+    print('withdraw', *args)
+    if args[0] == 'foreign': raise ValueError()
+''')
+        for prefix in ('/usr/local/', '/etc/', '/opt/', '/run/', '/var/lib/'):
             script = script.replace(prefix, str(root) + prefix)
         result = subprocess.run(['sh', '-s', '--', action], input='''
 systemctl() { printf 'systemctl %s\\n' "$*"; [ "$FAIL_AGENT:$*" != '1:try-restart tako-network-agent' ]; }
@@ -108,6 +122,18 @@ rm() { printf 'rm %s\\n' "$*"; command rm "$@"; }
         self.assertTrue((root / 'etc/systemd/system/tako-network-agent.service').exists())
         self.assertTrue((root / 'usr/local/bin/tako-server.prev').exists())
         self.assertTrue((root / 'usr/local/libexec/tako/install-settings').exists())
+
+    def test_reset_removes_owned_link_even_without_a_node_config(self):
+        root, result = self.maintenance('reset', reset_state='{"networks":{"owned":{}}}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('withdraw owned remove', result.stdout)
+        self.assertFalse((root / 'opt/tako').exists())
+
+    def test_reset_stops_before_deleting_data_when_link_ownership_check_fails(self):
+        root, result = self.maintenance('reset', reset_state='{"networks":{"foreign":{}}}')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('retry reset', result.stderr)
+        self.assertTrue((root / 'opt/tako').is_dir())
 
     def test_reset_is_allowed_to_the_service_account(self):
         sudoers = SOURCE.split('cat > /etc/sudoers.d/tako <<EOF\n', 1)[1].split('\nEOF\n', 1)[0]
