@@ -247,7 +247,7 @@ test("bun-server entrypoint bootstraps from fd 3 before creating the entrypoint"
     "utf8",
   );
 
-  const bootstrapCall = source.indexOf("initBootstrapFromFd(readBootstrapData);");
+  const bootstrapCall = source.indexOf("initBootstrapFromFd(() =>");
   const createCall = source.indexOf("createEntrypoint(", source.indexOf("const { run"));
 
   expect(bootstrapCall).toBeGreaterThanOrEqual(0);

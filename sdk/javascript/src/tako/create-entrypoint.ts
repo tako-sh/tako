@@ -55,6 +55,7 @@ function statusAppName(): string {
 
 export interface EntrypointOptions {
   app?: () => Promise<{ default?: unknown }>;
+  containerHttp?: boolean;
   modules?: ChannelBootstrapOptions["modules"];
 }
 
@@ -94,7 +95,7 @@ export function createEntrypoint(options: EntrypointOptions = {}) {
       process.exit(1);
     }
 
-    initServerRuntime();
+    initServerRuntime(options.containerHttp);
 
     let channels: ChannelRegistry;
     let stores: StoreRegistry;
