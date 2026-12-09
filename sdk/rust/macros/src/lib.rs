@@ -6,10 +6,7 @@
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use quote::quote;
-use syn::{
-    FnArg, GenericArgument, ItemFn, LitStr, PathArguments, ReturnType, Type, Visibility,
-    parse_macro_input, parse_quote,
-};
+use syn::{FnArg, ItemFn, LitStr, ReturnType, Type, Visibility, parse_macro_input, parse_quote};
 
 /// The path to `tako` in the downstream crate, honoring a renamed dependency.
 fn tako_path() -> proc_macro2::TokenStream {
@@ -66,15 +63,16 @@ fn axum_main_impl(input: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         ));
     }
 
-    let startup = match &input.sig.output {
-        ReturnType::Type(_, ty) => parse_router_return(ty)?,
+    match &input.sig.output {
+        ReturnType::Type(_, ty) if matches!(ty.as_ref(), Type::Path(_)) => {}
+        ReturnType::Type(_, ty) => return Err(invalid_router_return(ty)),
         ReturnType::Default => {
             return Err(syn::Error::new_spanned(
                 &input.sig,
                 "`#[tako::axum::main]` expects `-> axum::Router` or `-> Result<axum::Router, E>`",
             ));
         }
-    };
+    }
 
     let tako = tako_path();
     let mut inner = input;
@@ -83,20 +81,17 @@ fn axum_main_impl(input: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
     inner.vis = Visibility::Inherited;
     inner.attrs.push(parse_quote!(#[allow(dead_code)]));
 
-    let await_router = match startup {
-        RouterReturn::Router => quote! {
-            let __tako_router = __tako_axum_main().await;
-        },
-        RouterReturn::Result => quote! {
-            let __tako_router = match __tako_axum_main().await {
-                Ok(__tako_router) => __tako_router,
-                Err(_) => {
-                    return ::std::result::Result::Err(::std::io::Error::other(
-                        "application startup failed",
-                    ));
-                }
-            };
-        },
+    let await_router = quote! {
+        let __tako_router = match #tako::axum::IntoRouter::into_router(
+            __tako_axum_main().await,
+        ) {
+            ::std::result::Result::Ok(__tako_router) => __tako_router,
+            ::std::result::Result::Err(_) => {
+                return ::std::result::Result::Err(::std::io::Error::other(
+                    "application startup failed",
+                ));
+            }
+        };
     };
 
     Ok(quote! {
@@ -113,58 +108,6 @@ fn axum_main_impl(input: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
             }
         }
     })
-}
-
-enum RouterReturn {
-    Router,
-    Result,
-}
-
-fn parse_router_return(ty: &Type) -> syn::Result<RouterReturn> {
-    let Type::Path(path) = ty else {
-        return Err(invalid_router_return(ty));
-    };
-    let Some(segment) = path.path.segments.last() else {
-        return Err(invalid_router_return(ty));
-    };
-    if is_router_name(&segment.ident) {
-        return Ok(RouterReturn::Router);
-    }
-    if !is_result_name(&segment.ident) {
-        return Err(invalid_router_return(ty));
-    }
-    match &segment.arguments {
-        PathArguments::AngleBracketed(arguments)
-            if arguments
-                .args
-                .iter()
-                .any(|argument| matches!(argument, GenericArgument::Type(ty) if is_router(ty))) =>
-        {
-            Ok(RouterReturn::Result)
-        }
-        PathArguments::None if segment.ident != "Result" => Ok(RouterReturn::Result),
-        _ => Err(invalid_router_return(ty)),
-    }
-}
-
-fn is_result_name(ident: &syn::Ident) -> bool {
-    ident == "Result" || ident.to_string().ends_with("Result")
-}
-
-fn is_router_name(ident: &syn::Ident) -> bool {
-    ident == "Router" || ident.to_string().ends_with("Router")
-}
-
-fn is_router(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Path(path)
-            if path
-                .path
-                .segments
-                .last()
-                .is_some_and(|segment| is_router_name(&segment.ident))
-    )
 }
 
 fn invalid_router_return(ty: &Type) -> syn::Error {
@@ -225,18 +168,12 @@ fn handler_impl(name: LitStr, function: ItemFn) -> syn::Result<proc_macro2::Toke
         ));
     };
     let input_type = &parameter.ty;
-    let ReturnType::Type(_, return_type) = &function.sig.output else {
+    if matches!(function.sig.output, ReturnType::Default) {
         return Err(syn::Error::new_spanned(
             &function.sig,
             "`#[tako::handler]` expects `-> Result<Output, Error>`",
         ));
-    };
-    result_output(return_type).ok_or_else(|| {
-        syn::Error::new_spanned(
-            return_type,
-            "`#[tako::handler]` expects `-> Result<Output, Error>`",
-        )
-    })?;
+    }
 
     let function_name = function.sig.ident.clone();
     let function_name_text = function_name.to_string();
@@ -271,35 +208,10 @@ fn handler_impl(name: LitStr, function: ItemFn) -> syn::Result<proc_macro2::Toke
                         )
                     })
                 },
-                #tako::handler::schema_types::<
-                    #input_type,
-                    <#return_type as #tako::handler::ResultOutput>::Output,
-                >(),
+                #tako::handler::schema_for_handler(#function_name),
             )
         }
     })
-}
-
-fn result_output(ty: &Type) -> Option<()> {
-    let Type::Path(path) = ty else {
-        return None;
-    };
-    let segment = path.path.segments.last()?;
-    if !is_result_name(&segment.ident) {
-        return None;
-    }
-    match &segment.arguments {
-        PathArguments::AngleBracketed(arguments)
-            if arguments
-                .args
-                .iter()
-                .any(|argument| matches!(argument, GenericArgument::Type(_))) =>
-        {
-            Some(())
-        }
-        PathArguments::None if segment.ident != "Result" => Some(()),
-        _ => None,
-    }
 }
 
 fn valid_primitive_name(name: &str) -> bool {

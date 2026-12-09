@@ -173,12 +173,19 @@ test.skipIf(!cargo || !Bun.which("sh"))(
       mkdirSync(join(renamedCrate, "examples"), { recursive: true });
       writeFileSync(
         join(renamedCrate, "Cargo.toml"),
-        `[package]\nname = "renamed"\nversion = "0.0.0"\nedition = "2024"\n\n[workspace]\n\n[dependencies]\naxum = "0.8"\ntokio = { version = "1", features = ["full"] }\nruntime = { package = "tako", path = ${JSON.stringify(join(repo, "sdk/rust"))}, features = ["axum"] }\n`,
+        `[package]\nname = "renamed"\nversion = "0.0.0"\nedition = "2024"\n\n[workspace]\n\n[dependencies]\naxum = "0.8"\ntokio = { version = "1", features = ["full"] }\n\n[target.'cfg(unix)'.dependencies]\nruntime = { package = "tako", path = ${JSON.stringify(join(repo, "sdk/rust"))}, features = ["axum"] }\n`,
       );
-      writeFileSync(join(renamedCrate, "tako.toml"), 'name = "renamed"\n');
+      writeFileSync(
+        join(renamedCrate, "tako.toml"),
+        'name = "renamed"\ncontainer = "Dockerfile"\n',
+      );
+      writeFileSync(
+        join(renamedCrate, "package.json"),
+        '{"name":"renamed"}\n',
+      );
       writeFileSync(
         join(renamedCrate, "src/lib.rs"),
-        `type HandlerResult = std::io::Result<Vec<String>>;\ntype AppResult<T> = std::io::Result<T>;\n\n#[runtime::handler("alias")]\npub async fn r#match(input: String) -> HandlerResult {\n    Ok(vec![input])\n}\n\n#[runtime::handler("alias2")]\npub async fn generic(input: String) -> AppResult<String> {\n    Ok(input)\n}\n`,
+        `type HandlerResult = std::io::Result<Vec<String>>;\ntype AppResult<T> = std::io::Result<T>;\n\n#[runtime::handler("alias")]\npub async fn r#match(input: String) -> HandlerResult {\n    Ok(vec![input])\n}\n\n#[runtime::handler("alias2")]\npub async fn generic(input: String) -> AppResult<String> {\n    Ok(input)\n}\n\n#[runtime::handler("alias3")]\npub async fn opaque(input: String) -> Result<String, impl std::error::Error> {\n    Ok::<_, std::io::Error>(input)\n}\n\npub mod aliases {\n    type Result = std::io::Result<String>;\n\n    #[runtime::handler("alias4")]\n    pub async fn aliased(input: String) -> Result {\n        Ok(input)\n    }\n}\n`,
       );
       writeFileSync(
         join(renamedCrate, "src/bin/entry.rs"),
@@ -193,8 +200,12 @@ test.skipIf(!cargo || !Bun.which("sh"))(
         `use axum::Router;\n\ntype AppRouter = Router;\n\n#[runtime::axum::main]\nasync fn main() -> AppRouter {\n    Router::new()\n}\n`,
       );
       writeFileSync(
+        join(renamedCrate, "src/bin/renamed_import.rs"),
+        `use axum::Router as App;\n\n#[runtime::axum::main]\nasync fn main() -> App {\n    App::new()\n}\n`,
+      );
+      writeFileSync(
         join(renamedCrate, "examples/tako_schema.rs"),
-        `fn main() {\n    let registry = runtime::handler::Registry::new([renamed::match_handler(), renamed::generic_handler()]).unwrap();\n    runtime::schema::Application::new("renamed")\n        .handlers(&registry)\n        .print()\n        .unwrap();\n}\n`,
+        `fn main() {\n    let registry = runtime::handler::Registry::new([renamed::match_handler(), renamed::generic_handler(), renamed::opaque_handler(), renamed::aliases::aliased_handler()]).unwrap();\n    runtime::schema::Application::new("renamed")\n        .handlers(&registry)\n        .print()\n        .unwrap();\n}\n`,
       );
       must(
         command(renamedCrate, [cargo!, "build", "--quiet", "--bins"], env),

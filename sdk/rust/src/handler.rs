@@ -10,19 +10,6 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{collections::HashSet, fmt, future::Future, io::Write, pin::Pin};
 
-/// The typed `Ok` type of a handler's declared return type.
-///
-/// This lets the macro derive the exported schema from the actual success type,
-/// including through a type alias such as `std::io::Result<T>`.
-#[doc(hidden)]
-pub trait ResultOutput {
-    type Output;
-}
-
-impl<T, E> ResultOutput for Result<T, E> {
-    type Output = T;
-}
-
 type OutputWriter = Box<dyn FnOnce(&mut dyn Write) -> Result<(), HandlerError> + Send>;
 
 /// A handler result that serializes directly into the response writer.
@@ -149,6 +136,31 @@ where
 /// not constrained.
 #[cfg(not(feature = "schema"))]
 pub fn schema_types<I, O>() -> SchemaTypes {
+    SchemaTypes
+}
+
+/// Infer a handler's input and success types from the function itself.
+///
+/// This keeps the schema adapter independent of how the return type is written,
+/// including aliases and opaque error types.
+#[cfg(feature = "schema")]
+pub fn schema_for_handler<I, F, Fut, O, E>(_: F) -> SchemaTypes
+where
+    I: schemars::JsonSchema,
+    O: schemars::JsonSchema,
+    F: FnOnce(I) -> Fut,
+    Fut: Future<Output = Result<O, E>>,
+{
+    schema_types::<I, O>()
+}
+
+/// Infer a handler's input and success types from the function itself.
+#[cfg(not(feature = "schema"))]
+pub fn schema_for_handler<I, F, Fut, O, E>(_: F) -> SchemaTypes
+where
+    F: FnOnce(I) -> Fut,
+    Fut: Future<Output = Result<O, E>>,
+{
     SchemaTypes
 }
 

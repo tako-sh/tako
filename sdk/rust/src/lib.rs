@@ -434,6 +434,29 @@ pub mod axum {
             .block_on(future)
     }
 
+    /// The failure marker used by the entry-point normalization adapter.
+    #[doc(hidden)]
+    #[derive(Debug)]
+    pub struct StartupFailed;
+
+    /// Normalize an entry point's return type into a router or a startup error.
+    #[doc(hidden)]
+    pub trait IntoRouter {
+        fn into_router(self) -> Result<Router, StartupFailed>;
+    }
+
+    impl IntoRouter for Router {
+        fn into_router(self) -> Result<Router, StartupFailed> {
+            Ok(self)
+        }
+    }
+
+    impl<E> IntoRouter for Result<Router, E> {
+        fn into_router(self) -> Result<Router, StartupFailed> {
+            self.map_err(|_| StartupFailed)
+        }
+    }
+
     pub fn router<S>(router: Router<S>) -> Router<S>
     where
         S: Clone + Send + Sync + 'static,

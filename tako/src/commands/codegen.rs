@@ -14,7 +14,7 @@ pub fn run(
     for warning in tako_config.ignored_reserved_var_warnings() {
         output::warning(&format!("Validation: {}", warning));
     }
-    if build::schemas::is_rust_native_project(&ctx.project_dir, &tako_config) {
+    if build::schemas::has_rust_schema_exporter(&ctx.project_dir, &tako_config) {
         let changed =
             build::schemas::generate_native(&ctx.project_dir, &tako_config, true, update_schemas)?;
         output::success(if changed {

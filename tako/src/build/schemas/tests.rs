@@ -169,3 +169,42 @@ fn rust_native_project_requires_no_local_javascript_manifest() {
         &config
     ));
 }
+
+#[test]
+fn explicit_rust_exporter_wins_over_a_local_javascript_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("examples")).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"users\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("package.json"), r#"{"name":"users"}"#).unwrap();
+    let config = crate::config::TakoToml {
+        container: Some("Dockerfile".to_string()),
+        ..Default::default()
+    };
+    assert!(!crate::build::schemas::has_rust_schema_exporter(
+        dir.path(),
+        &config
+    ));
+    std::fs::write(dir.path().join("examples/tako_schema.rs"), "fn main() {}\n").unwrap();
+    assert!(crate::build::schemas::has_rust_schema_exporter(
+        dir.path(),
+        &config
+    ));
+}
+
+#[test]
+fn tako_dependency_key_reads_target_specific_dependencies() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"users\"\n\n[target.'cfg(unix)'.dependencies]\nruntime = { package = \"tako\", path = \"../sdk/rust\" }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::build::schemas::native::tako_dependency_key(dir.path()),
+        "runtime"
+    );
+}

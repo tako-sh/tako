@@ -49,11 +49,27 @@ fn read_manifest(path: &Path) -> Option<toml::Value> {
         .and_then(|contents| toml::from_str(&contents).ok())
 }
 
-fn direct_tako_dependency(manifest: &toml::Value) -> Option<String> {
+fn dependency_tables(manifest: &toml::Value) -> Vec<&toml::Table> {
+    let mut tables = Vec::new();
     for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        let Some(dependencies) = manifest.get(table).and_then(toml::Value::as_table) else {
-            continue;
-        };
+        if let Some(dependencies) = manifest.get(table).and_then(toml::Value::as_table) {
+            tables.push(dependencies);
+        }
+    }
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for target in targets.values().filter_map(toml::Value::as_table) {
+            for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(dependencies) = target.get(table).and_then(toml::Value::as_table) {
+                    tables.push(dependencies);
+                }
+            }
+        }
+    }
+    tables
+}
+
+fn direct_tako_dependency(manifest: &toml::Value) -> Option<String> {
+    for dependencies in dependency_tables(manifest) {
         for (key, dependency) in dependencies {
             if dependency.get("package").and_then(toml::Value::as_str) == Some("tako") {
                 return Some(key.clone());
@@ -68,10 +84,7 @@ fn direct_tako_dependency(manifest: &toml::Value) -> Option<String> {
 
 fn workspace_dependency_keys(manifest: &toml::Value) -> Vec<String> {
     let mut keys = Vec::new();
-    for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        let Some(dependencies) = manifest.get(table).and_then(toml::Value::as_table) else {
-            continue;
-        };
+    for dependencies in dependency_tables(manifest) {
         for (key, dependency) in dependencies {
             if dependency.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
                 keys.push(key.clone());
@@ -94,6 +107,20 @@ fn workspace_tako_dependency(manifest: &toml::Value, keys: &[String]) -> Option<
         }
     }
     None
+}
+
+/// A Cargo project that ships the explicit Rust schema exporter.
+///
+/// The exporter, not runtime detection, selects schema generation so mixed
+/// projects keep exporting their Rust contract.
+pub fn has_rust_schema_exporter(project: &Path, config: &TakoToml) -> bool {
+    let root = native_root(project, config);
+    config
+        .runtime
+        .as_deref()
+        .is_none_or(|runtime| runtime.trim().is_empty())
+        && root.join("Cargo.toml").is_file()
+        && root.join("examples/tako_schema.rs").is_file()
 }
 
 /// A Cargo project without a local JavaScript package. Ancestor workspace
