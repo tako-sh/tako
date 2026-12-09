@@ -273,10 +273,12 @@ mod tests {
         );
         let compose = write(json!({
             "protocol_version": 0, "release_kind": "compose", "idle_timeout": 300,
-            "compose": {"file":"compose.yaml","service":"web","port":8080}
+            "compose": {"file":"compose.yaml","services":{"web":{"http":true}}}
         }))
         .unwrap();
         assert_eq!(compose.release_kind, ReleaseKind::Compose);
-        compose.compose.unwrap().validate().unwrap();
+        let compose = compose.compose.unwrap();
+        compose.validate().unwrap();
+        assert!(compose.services["web"].is_http());
     }
 }

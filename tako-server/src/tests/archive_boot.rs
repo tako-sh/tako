@@ -439,14 +439,14 @@ async fn standby_recovery_and_compaction_preserve_the_primarys_releases() {
     for version in ["v1", "v2"] {
         let release = root.join("releases").join(version);
         std::fs::create_dir_all(&release).unwrap();
-        write_release_manifest(&release, "", "", &["./app"], None, 300);
+        write_release_manifest(&release, "native", "", &["/bin/true"], None, 300);
         retain_test_release(&release);
     }
     assert!(primary.finalize_release(app, "v1").await.is_ok());
     // Recreate the second release after v1's initial compaction.
     let release = root.join("releases/v2");
     std::fs::create_dir_all(&release).unwrap();
-    write_release_manifest(&release, "", "", &["./app"], None, 300);
+    write_release_manifest(&release, "native", "", &["/bin/true"], None, 300);
     std::fs::write(root.join("archives/v2/pending"), []).unwrap();
     let config = AppConfig {
         name: "my-app".into(),
