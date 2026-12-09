@@ -18,6 +18,14 @@ const BUN_FLAGS: &[&str] = &[
 const BUN_EXECUTABLE: &str = "bin/app";
 const DEFAULT_WORKER: &str = "default";
 
+pub(super) fn go_build_flags() -> String {
+    // The build tree excludes .git. Release identity comes from the manifest.
+    format!(
+        "{} -buildvcs=false",
+        std::env::var("GOFLAGS").unwrap_or_default()
+    )
+}
+
 pub(super) fn compiler_identity(
     runtime: BuildAdapter,
     pinned: Option<&str>,
@@ -47,6 +55,7 @@ pub(super) fn compiler_identity(
             let mut cmd = Command::new("go");
             cmd.arg("version").current_dir(workspace);
             run(&mut cmd, "Check builder Go")
+                .map(|version| format!("{} {}", version.trim(), go_build_flags().trim()))
         }
         _ => Ok("packaged native executable".into()),
     }

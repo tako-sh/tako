@@ -110,6 +110,10 @@ pub(super) async fn build_target_artifacts(
                 };
                 let mut envs = vec![("TAKO_BUILD_TARGET", label.as_str())];
                 envs.extend_from_slice(go_env);
+                let go_flags = super::native::go_build_flags();
+                if runtime == BuildAdapter::Go {
+                    envs.push(("GOFLAGS", go_flags.as_str()));
+                }
                 run_local_build(&workspace, source_root, project_dir, stages, &envs)?;
                 let native = release_roles(
                     &workspace,
