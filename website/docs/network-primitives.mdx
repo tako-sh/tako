@@ -36,8 +36,8 @@ Private network membership alone does not grant invocation access to laptops or 
 | Export a language-neutral schema              | Automatic               | Go DTO exporter         | Serde/schemars exporter |
 
 JavaScript recipients use the SDK's managed HTTP runtime. Rust recipients use
-the Axum adapter with `#[tako::handler]` declarations and a shared registration
-list. Go channel registration and the separate Go workflow worker SDK retain
+a shared registry of `#[tako::handler]` declarations with the Axum adapter or
+`tako::internal_http::dispatch` in a custom server. Go channel registration and the separate Go workflow worker SDK retain
 their existing local APIs; they do not install this dispatcher. Rust supports
 blocking calls and async calls with its `tokio` feature. Plain HTTP containers
 without the Tako runtime cannot use these SDK calls.

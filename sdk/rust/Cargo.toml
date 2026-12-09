@@ -16,6 +16,10 @@ schema = ["dep:schemars"]
 
 [dependencies]
 axum = { version = "0.8", optional = true }
+bytes = "1"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
 libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -23,6 +27,12 @@ schemars = { version = "1.2", optional = true }
 tako-macros = { version = "=0.2.2", path = "macros" }
 tokio = { workspace = true, optional = true }
 
+[[example]]
+name = "hyper"
+required-features = ["tokio"]
+
 [dev-dependencies]
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "tokio", "server-graceful"] }
 tokio.workspace = true
 tower = { version = "0.5", features = ["util"] }

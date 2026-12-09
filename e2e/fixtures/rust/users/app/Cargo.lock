@@ -560,6 +560,10 @@ name = "tako"
 version = "0.2.2"
 dependencies = [
  "axum",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
  "libc",
  "schemars",
  "serde",

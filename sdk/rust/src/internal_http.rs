@@ -1,21 +1,45 @@
-//! Axum adapter for typed private network handlers.
-//!
-//! Tako sends `POST /network` to the internal host. `/_tako/network` is the
-//! server-to-server transport and never reaches an application.
+//! Serve Tako's internal HTTP endpoints from an application-owned server.
 
 use crate::handler::{HandlerError, Registry};
-use ::axum::Json;
-use ::axum::body::{Body, to_bytes};
-use ::axum::extract::State;
-use ::axum::http::header::{CONTENT_TYPE, HeaderValue};
-use ::axum::http::{Method, Request, StatusCode};
-use ::axum::middleware::Next;
-use ::axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue};
+use http::{Method, Request, Response, StatusCode};
+use http_body::Body;
+use http_body_util::{BodyExt, Full, Limited};
 use serde_json::{Value, json};
 use std::io::{self, Write};
-use std::sync::Arc;
 
-const NETWORK_PATH: &str = "/network";
+type ResponseBody = Full<Bytes>;
+
+/// The outcome of offering a request to Tako before application routing.
+pub enum Dispatch<B> {
+    /// Send this response to the caller.
+    Handled(Response<Full<Bytes>>),
+    /// Continue routing the original request, including its body and extensions.
+    PassThrough(Request<B>),
+}
+
+/// Handle internal `/status` probes and, with a handler registry, `/network`
+/// calls. Only the single-label internal host in the Host header is eligible.
+/// All other requests pass through without polling the body.
+pub async fn dispatch<B: Body>(request: Request<B>, registry: Option<&Registry>) -> Dispatch<B> {
+    let host = request
+        .headers()
+        .get(HOST)
+        .and_then(|host| host.to_str().ok());
+    if !host.is_some_and(crate::is_internal_host) {
+        return Dispatch::PassThrough(request);
+    }
+    let response = match (request.uri().path(), registry) {
+        ("/status", _) => handle_status(&request, crate::internal_token()),
+        ("/network", Some(registry)) => {
+            handle_network(request, registry, crate::internal_token()).await
+        }
+        _ => return Dispatch::PassThrough(request),
+    };
+    Dispatch::Handled(response)
+}
+
 const LIMIT: usize = 1024 * 1024;
 
 /// A writer that fails before allocating a response larger than the protocol
@@ -55,53 +79,64 @@ impl Write for LimitedWriter {
     }
 }
 
-fn is_network_request(request: &Request<Body>) -> bool {
-    request.uri().path() == NETWORK_PATH
-        && request
-            .headers()
-            .get("host")
-            .and_then(|host| host.to_str().ok())
-            .is_some_and(crate::is_internal_host)
+fn authenticated<B>(request: &Request<B>, token: Option<&str>) -> bool {
+    let provided = request
+        .headers()
+        .get(crate::INTERNAL_TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok());
+    crate::token_matches(token, provided)
 }
 
-pub(crate) async fn network_middleware(
-    State(registry): State<Arc<Registry>>,
-    request: Request<Body>,
-    next: Next,
-) -> Response {
-    if !is_network_request(&request) {
-        return next.run(request).await;
-    }
-    handle_network(request, &registry, crate::internal_token()).await
-}
-
-fn response(status: StatusCode, body: Value, token: Option<&str>) -> Response {
-    let mut response = (status, Json(body)).into_response();
-    response
-        .headers_mut()
-        .insert("cache-control", "no-store".parse().unwrap());
-    if let Some(token) = token.and_then(|token| token.parse().ok()) {
-        response
-            .headers_mut()
-            .insert(crate::INTERNAL_TOKEN_HEADER, token);
-    }
-    response
-}
-
-fn response_bytes(status: StatusCode, bytes: Vec<u8>, token: Option<&str>) -> Response {
-    let mut response = Response::new(Body::from(bytes));
+fn http_response(
+    status: StatusCode,
+    content_type: &'static str,
+    bytes: impl Into<Bytes>,
+    token: Option<&str>,
+) -> Response<ResponseBody> {
+    let mut response = Response::new(Full::new(bytes.into()));
     *response.status_mut() = status;
     response
         .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    response
-        .headers_mut()
-        .insert("cache-control", "no-store".parse().unwrap());
-    if let Some(token) = token.and_then(|token| token.parse().ok()) {
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Some(token) = token.and_then(|token| HeaderValue::from_str(token).ok()) {
         response
             .headers_mut()
             .insert(crate::INTERNAL_TOKEN_HEADER, token);
     }
+    response
+}
+
+fn handle_status<B>(request: &Request<B>, token: Option<&str>) -> Response<ResponseBody> {
+    if authenticated(request, token) {
+        http_response(
+            StatusCode::OK,
+            "application/json",
+            crate::status_body().to_string(),
+            token,
+        )
+    } else {
+        http_response(
+            StatusCode::FORBIDDEN,
+            "text/plain; charset=utf-8",
+            r#"{"error":"Forbidden"}"#,
+            None,
+        )
+    }
+}
+
+fn response(status: StatusCode, body: Value, token: Option<&str>) -> Response<ResponseBody> {
+    response_bytes(status, body.to_string(), token)
+}
+
+fn response_bytes(
+    status: StatusCode,
+    bytes: impl Into<Bytes>,
+    token: Option<&str>,
+) -> Response<ResponseBody> {
+    let mut response = http_response(status, "application/json", bytes, token);
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -115,16 +150,12 @@ fn reject(message: &'static str, code: Option<&'static str>) -> Value {
     Value::Object(body)
 }
 
-async fn handle_network(
-    request: Request<Body>,
+async fn handle_network<B: Body>(
+    request: Request<B>,
     registry: &Registry,
     token: Option<&str>,
-) -> Response {
-    let provided = request
-        .headers()
-        .get(crate::INTERNAL_TOKEN_HEADER)
-        .and_then(|value| value.to_str().ok());
-    if !crate::token_matches(token, provided) {
+) -> Response<ResponseBody> {
+    if !authenticated(&request, token) {
         return response(StatusCode::FORBIDDEN, json!({"error": "Forbidden"}), None);
     }
     if request.method() != Method::POST {
@@ -134,8 +165,12 @@ async fn handle_network(
             token,
         );
     }
-    let body = match to_bytes(request.into_body(), LIMIT).await {
-        Ok(body) => body,
+    let limited = Limited::new(
+        request.into_body().map_err(|_| "network body read failed"),
+        LIMIT,
+    );
+    let body = match limited.collect().await {
+        Ok(body) => body.to_bytes(),
         Err(_) => {
             return response(
                 StatusCode::PAYLOAD_TOO_LARGE,
