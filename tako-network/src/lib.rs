@@ -13,6 +13,7 @@ mod error;
 pub mod invitation;
 mod keys;
 pub mod node_config;
+pub mod pairing;
 mod profile;
 mod registry;
 pub mod runtime;
@@ -33,7 +34,7 @@ pub use keys::LocalDeviceKeys;
 pub use node_config::{NodeConfig, NodeFiles};
 pub use profile::{NetworkPublicProfile, PendingApprovalProfile};
 pub use registry::*;
-pub use server_identity::{ServerIdentity, ServerTlsPaths};
+pub use server_identity::{ServerIdentity, ServerTlsPaths, pairing_certificate};
 pub use types::*;
 
 #[cfg(test)]

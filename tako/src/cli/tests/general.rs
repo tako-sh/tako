@@ -6,8 +6,8 @@ fn global_ssh_passphrase_parses_for_one_liners() {
         "tako",
         "network",
         "server",
-        "add",
-        "example.com",
+        "reload",
+        "production/edge",
         "--ssh-passphrase",
         "testpass",
     ])

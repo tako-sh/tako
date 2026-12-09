@@ -398,6 +398,7 @@ fn is_rpc_path(path: &str) -> bool {
         "/v0/network/approve"
             | "/v0/network/begin"
             | "/v0/network/complete"
+            | "/v0/network/pairing/attest"
             | "/v0/network/snapshot"
             | "/v0/network/wireguard-key"
             | "/v0/network/invitation/create"
@@ -464,6 +465,11 @@ mod tests {
             assert!(!control.matches_host(host));
         }
         assert!(is_rpc_path("/v0/network/approve"));
+        let request = tako_network::api::RpcRequest::AttestPairing {
+            device: "ab".repeat(32).parse().unwrap(),
+            binding: tako_network::KeyFingerprint::of_bytes(b"host challenge"),
+        };
+        assert!(is_rpc_path(request.path()));
         for path in ["/rpc", "/v0/network/snapshot/", "/v0/network/../snapshot"] {
             assert!(!is_rpc_path(path));
         }

@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::ssh_key::{self, SshSig};
-use russh::keys::{Algorithm, Error as KeyError, HashAlg, PrivateKey, PublicKey, load_secret_key};
+use russh::keys::{Error as KeyError, HashAlg, PrivateKey, PublicKey, load_secret_key};
 
 use super::ManagementError;
 
@@ -33,7 +33,7 @@ impl ManagementSigner {
 
         if private_keys.is_empty() && agent_keys.is_empty() {
             return Err(ManagementError::Message(
-                "No SSH keys available for remote management auth".to_string(),
+                "No usable SSH management key found. Configure an authorized Ed25519 key file or load it into ssh-agent".to_string(),
             ));
         }
 
@@ -61,7 +61,7 @@ impl ManagementSigner {
 
         if signed.is_empty() {
             return Err(ManagementError::Message(
-                "No SSH keys could sign remote management request".to_string(),
+                "No SSH key could sign the management request. Unlock an authorized Ed25519 key file or agent key".to_string(),
             ));
         }
 
@@ -73,9 +73,10 @@ fn load_private_keys() -> Vec<PrivateKey> {
     let Some(keys_dir) = dirs::home_dir().map(|home| home.join(".ssh")) else {
         return Vec::new();
     };
-    ["id_ed25519", "id_rsa", "id_ecdsa"]
+    crate::ssh::DEFAULT_KEY_NAMES
         .iter()
         .filter_map(|name| load_private_key(&keys_dir.join(name)).ok())
+        .filter(|key| crate::ssh::supports_file_key(&key.algorithm()))
         .collect()
 }
 
@@ -110,6 +111,7 @@ async fn load_agent_keys() -> Vec<PublicKey> {
     identities
         .into_iter()
         .map(|identity| identity.public_key().into_owned())
+        .filter(|key| crate::ssh::supports_agent_key(&key.algorithm()))
         .collect()
 }
 
@@ -148,13 +150,8 @@ async fn sign_with_agent(
     let mut agent = AgentClient::connect_env()
         .await
         .map_err(|error| ManagementError::Message(error.to_string()))?;
-    let hash_alg = if matches!(public_key.algorithm(), Algorithm::Rsa { .. }) {
-        Some(HashAlg::Sha512)
-    } else {
-        None
-    };
     let signature = agent
-        .sign_request_signature(public_key, hash_alg, &signed_data)
+        .sign_request_signature(public_key, None, &signed_data)
         .await
         .map_err(|error| ManagementError::Message(error.to_string()))?;
     let signature = SshSig::new(
@@ -223,7 +220,7 @@ l4QMs5cmnWfrM0GQ==\n\
 
         let key = load_private_key(&key_path).expect("load encrypted key");
 
-        assert_eq!(key.algorithm(), Algorithm::Ed25519);
+        assert_eq!(key.algorithm(), ssh_key::Algorithm::Ed25519);
     }
 }
 
@@ -246,7 +243,7 @@ mod tests {
     use super::*;
 
     fn test_key() -> PrivateKey {
-        PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("test key")
+        PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).expect("test key")
     }
 
     #[test]

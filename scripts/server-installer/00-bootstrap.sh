@@ -4,7 +4,7 @@ set -eu
 # Tako installer (POSIX sh)
 #
 # Usage:
-#   sudo sh -c "$(curl -fsSL https://tako.sh/install-server.sh)"
+#   curl -fsSL https://tako.sh/install-server.sh | sudo sh
 #
 # What it does:
 # - downloads and installs `tako-server`
@@ -25,7 +25,10 @@ set -eu
 #   TAKO_MANAGEMENT_HOST    assigned native network IP to bind remote management on (optional)
 #                           if unset, installer reads applied native network state
 #   TAKO_SSH_PUBKEY         public key line to authorize for TAKO_USER (optional)
-#                           if unset, installer prompts in interactive terminals
+#   TAKO_PAIRING_ENDPOINT   reachable pairing host:port (default: local route address and HTTPS port)
+#   TAKO_WIREGUARD_ENDPOINT advertised peer IP:UDP port (default: local route address on 51820)
+#   TAKO_ADVERTISED_HTTPS_PORT  external HTTPS port when using port forwarding
+#   TAKO_PAIRING_TOKEN_FILE new root-only token file in a trusted directory for unattended installs
 #
 #   TAKO_SERVER_URL         override archive URL (.tar.zst or .tar.gz; optional)
 #   TAKO_DOWNLOAD_BASE_URL  override release download base URL (optional)
@@ -37,8 +40,7 @@ set -eu
 #   TAKO_RELEASE_TAG        default: latest
 #   GH_TOKEN/GITHUB_TOKEN   optional GitHub token for release downloads
 #   TAKO_SERVER_NAME        server identity for metrics labels (optional)
-#                           service-start mode prompts in interactive terminals
-#                           defaults to machine hostname when non-interactive
+#                           defaults to the machine hostname
 #   TAKO_RESTART_SERVICE    default: 1 (set 0/false to install or refresh without starting the service)
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -64,7 +66,6 @@ TAKO_REPO_OWNER="${TAKO_REPO_OWNER:-tako-sh}"
 TAKO_REPO_NAME="${TAKO_REPO_NAME:-tako}"
 TAKO_RELEASE_TAG="${TAKO_RELEASE_TAG:-latest}"
 TAKO_RESTART_SERVICE="${TAKO_RESTART_SERVICE:-1}"
-TAKO_MANAGEMENT_REQUIRED_MESSAGE="Remote management requires an enrolled Tako network."
 TAKO_MANAGEMENT_ARGS=""
 TAKO_NETWORK_UNIT_ARGS=""
 TAKO_PUBLIC_PORT_ARGS=""

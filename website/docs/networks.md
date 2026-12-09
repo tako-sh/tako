@@ -13,22 +13,28 @@ Network commands such as `network status`, `network client add`, `network server
 
 Native management HTTPS requires TLS 1.3 with hybrid X25519/ML-KEM-768 key exchange, ML-DSA-65 certificates, and 256-bit traffic encryption. Enrollment, management requests, service leases, channel challenges, and native invocation proofs require both Ed25519 and ML-DSA-65 signatures. Network secret envelopes use hybrid X-Wing HPKE; their content remains encrypted with AES-256-GCM.
 
-Tako SSH connections require `mlkem768x25519-sha256`. Bootstrap servers must support this exchange before installation; interactive SSH also requires OpenSSH 9.9 or newer on the workstation. SSH host/user keys remain conventional; native SSH additionally requires the post-quantum authenticated outer tunnel.
+Tako SSH connections require `mlkem768x25519-sha256`. SSH maintenance needs a server supporting this exchange. Interactive SSH also requires OpenSSH 9.9 or newer on the workstation. SSH host/user keys remain conventional; native SSH additionally requires the post-quantum authenticated outer tunnel.
 
 The server mesh, `tako connect`, and rootless `tako ssh` require an independent 256-bit WireGuard preshared key for each peer pair. Tako distributes it over pinned, authenticated post-quantum HTTPS, renews it every 60 seconds, checks for restart recovery every 10 seconds, and stops peer traffic if it expires after 180 seconds. The server enforces that deadline even if its agent stops. Corrosion runs inside these keyed tunnels. Release archives require both RSA and ML-DSA-65 signatures before installation. Public/browser TLS, public development tunnels, first server bootstrap, and third-party connections retain their own trust boundaries.
 
 ## Create a network and enroll a server
 
-Run these commands on your machine:
+Install on the Linux host and copy the one-time pairing token.
+
+```bash
+curl -fsSL https://tako.sh/install-server.sh | sudo sh
+```
+
+On your workstation, paste it at the server-add prompt.
 
 ```bash
 tako network create production
 tako network list --json
-tako network server add admin@203.0.113.10 --network production --name edge-a --wireguard-endpoint 203.0.113.10:51820
+tako network server add --network production --name edge-a
 tako network status production --json
 ```
 
-Replace the example IP with the server's reachable IP. Native servers require Linux with glibc on a supported architecture. Installation generates the server's keys on that server and records its endpoint and HTTPS certificate pins in network membership. It does not copy the administrator's private keys to the server or add a legacy `[[servers]]` entry.
+The installer’s token includes its host address and certificate pin. The client verifies the pin before sending the token. Native servers require Linux with glibc on a supported architecture. Installation generates the server's keys on that server and records its endpoint and HTTPS certificate pins in network membership. It does not copy the administrator's private keys to the server or add a legacy `[[servers]]` entry.
 
 Allow the configured HTTPS TCP port (default `443`) for management and the configured WireGuard UDP port (default `51820`) for private network traffic. The advertised endpoint must be reachable by peers. There is no hosted relay or automatic NAT traversal service; HTTPS management reachability alone does not establish WireGuard connectivity.
 

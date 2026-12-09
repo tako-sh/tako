@@ -74,7 +74,7 @@ pub(crate) fn resolve_servers_in(
 
     if servers.is_empty() {
         return Err(format!(
-            "No servers have been added. Run 'tako network server add <host>' first, \
+            "No servers have been added. Run 'tako network server add' first, \
              then add it under [envs.{}].servers in tako.toml.",
             env
         ));
@@ -371,6 +371,7 @@ pub(crate) fn native_server_entries(
                         server_id,
                         server_name: member.request.name.clone(),
                     }),
+                    enrolled_ssh_host_key: Some(info.ssh_host_key),
                     host: access
                         .host
                         .unwrap_or_else(|| info.wireguard_endpoint.ip().to_string()),
@@ -403,6 +404,10 @@ mod tests {
             unreachable!()
         };
         assert_eq!(entries[0].1.host, info.wireguard_endpoint.ip().to_string());
+        assert_eq!(
+            entries[0].1.enrolled_ssh_host_key.as_ref(),
+            Some(&info.ssh_host_key)
+        );
 
         let relative = std::path::Path::new("keys/custom-bootstrap-key");
         crate::network::server_access::save(

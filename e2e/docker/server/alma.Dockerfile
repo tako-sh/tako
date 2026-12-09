@@ -1,6 +1,6 @@
 FROM docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679 AS docker
 
-FROM almalinux:10@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375
+FROM almalinux:10@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375 AS installed
 
 RUN --mount=type=secret,id=proxy_ca,mode=0444 \
   if [ -s /run/secrets/proxy_ca ]; then \
@@ -49,6 +49,7 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
     && tar -cf - -C /tmp tako-server scripts/tako-network-helper.py | zstd -o /tmp/tako-server.tar.zst \
     && sha256sum /tmp/tako-server.tar.zst | awk '{print $1}' > /tmp/tako-server.tar.zst.sha256 \
     && TAKO_SERVER_URL="file:///tmp/tako-server.tar.zst" TAKO_RESTART_SERVICE=0 TAKO_SERVER_NAME=e2e sh /tmp/install-tako-server.sh \
+    && rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub \
     && rm -f /tmp/install-tako-server.sh /tmp/tako-server /tmp/tako-server.tar.zst /tmp/tako-server.tar.zst.sha256 /tmp/scripts/tako-network-helper.py
 
 COPY e2e/docker/server/entrypoint.sh /usr/local/bin/tako-e2e-entrypoint.sh

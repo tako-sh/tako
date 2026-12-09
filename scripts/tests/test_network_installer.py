@@ -10,8 +10,115 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = (ROOT / 'scripts/install-tako-server.sh').read_text()
-NATIVE = SOURCE[SOURCE.index('install_native_network() {'):SOURCE.index('install_sqlite_runtime() {')]
+HOST_KEY = SOURCE[SOURCE.index('ensure_pairing_host_key() ('):SOURCE.index('install_systemd_pairing_units() {')]
+NATIVE = HOST_KEY + SOURCE[SOURCE.index('install_native_network() {'):SOURCE.index('install_sqlite_runtime() {')]
 IS_ENABLED = SOURCE[SOURCE.index('is_enabled() {'):SOURCE.index('vpn_functions() {')]
+
+
+@unittest.skipUnless(shutil.which('ssh-keygen'), 'ssh-keygen is unavailable')
+class PairingHostKeyTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.key = Path(temporary.name) / 'host'
+        self.public = self.key.with_suffix('.pub')
+
+    def ensure_key(self):
+        return subprocess.run(['sh', '-eu', '-c', HOST_KEY + '\numask 077; ensure_pairing_host_key "$1"',
+                               'test', str(self.key)], text=True, capture_output=True, timeout=5)
+
+    def test_new_and_recovered_public_keys_allow_the_service_to_read_them(self):
+        result = self.ensure_key()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        private = self.key.read_bytes()
+        public = self.public.read_bytes()
+        self.assertEqual(self.key.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.public.stat().st_mode & 0o777, 0o644)
+        self.public.unlink()
+        result = self.ensure_key()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.public.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(self.public.read_bytes().split()[:2], public.split()[:2])
+        self.assertEqual(self.key.read_bytes(), private)
+
+    def test_retry_repairs_an_existing_private_mode_public_key(self):
+        self.assertEqual(self.ensure_key().returncode, 0)
+        private = self.key.read_bytes()
+        public = self.public.read_bytes()
+        self.public.chmod(0o600)
+        with self.public.open('rb') as previous:
+            self.assertEqual(self.ensure_key().returncode, 0)
+            previous_stat = os.fstat(previous.fileno())
+            self.assertNotEqual(self.public.stat().st_ino, previous_stat.st_ino)
+            self.assertEqual(previous_stat.st_mode & 0o777, 0o600)
+        self.assertEqual(self.public.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(self.public.read_bytes().split()[:2], public.split()[:2])
+        self.assertEqual(self.key.read_bytes(), private)
+        valid = b' '.join(public.split()[:2] + [b'administrator comment']) + b'\n'
+        self.public.write_bytes(valid)
+        self.assertEqual(self.ensure_key().returncode, 0)
+        self.assertEqual(self.public.read_bytes(), valid)
+
+    def test_unsafe_public_key_is_rejected_without_touching_its_target(self):
+        self.assertEqual(self.ensure_key().returncode, 0)
+        private = self.key.read_bytes()
+        self.public.unlink()
+        self.public.symlink_to(self.key)
+        self.assertNotEqual(self.ensure_key().returncode, 0)
+        self.assertEqual(self.key.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.key.read_bytes(), private)
+        self.assertTrue(self.public.is_symlink())
+
+    def test_stale_public_key_is_repaired_to_match_the_current_private_key(self):
+        self.assertEqual(self.ensure_key().returncode, 0)
+        private = self.key.read_bytes()
+        public = self.public.read_bytes().split()[:2]
+        other = self.key.with_name('other')
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(other)], check=True)
+        self.public.write_bytes(other.with_suffix('.pub').read_bytes())
+        self.assertEqual(self.ensure_key().returncode, 0)
+        self.assertEqual(self.public.read_bytes().split()[:2], public)
+        self.assertEqual(self.key.read_bytes(), private)
+
+    def test_failed_key_derivation_allows_retry_after_private_key_repair(self):
+        self.assertEqual(self.ensure_key().returncode, 0)
+        private = self.key.read_bytes()
+        self.public.unlink()
+        self.key.write_bytes(b'incomplete key')
+        self.assertNotEqual(self.ensure_key().returncode, 0)
+        self.assertFalse(self.public.exists())
+        self.key.write_bytes(private)
+        self.assertEqual(self.ensure_key().returncode, 0)
+        self.assertTrue(self.public.read_bytes().startswith(b'ssh-ed25519 '))
+
+    def test_existing_public_key_is_preserved_when_its_private_key_is_missing(self):
+        self.public.write_bytes(b'preserve this identity')
+        self.assertNotEqual(self.ensure_key().returncode, 0)
+        self.assertEqual(self.public.read_bytes(), b'preserve this identity')
+        self.assertFalse(self.key.exists())
+
+
+class ImageHostKeyTests(unittest.TestCase):
+    def test_offline_package_keys_are_scrubbed_on_failure_and_retry(self):
+        block = SOURCE[SOURCE.index('image_generated_keys=""'):SOURCE.index('validate_ssh_pubkey() {')]
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            admin = directory / 'ssh_host_rsa_key'
+            admin.write_text('existing administrator key')
+            package_key = directory / 'ssh_host_ed25519_key'
+            script = IS_ENABLED + block.replace('/etc/ssh', str(directory))
+            # Package setup has finished and archive staging is active when the native
+            # installer installs openssh-server. Exercise both cleanup registrations.
+            script += SOURCE[SOURCE.index('tmp_payload="$(mktemp)"'):SOURCE.index('echo "Downloading tako-server:')]
+            script += '\nprintf pkg > "$1"; printf public > "$1.pub"\n'
+            for ending, status in [('exit 1', 1), ('kill -TERM $$', 1), ('exit 0', 0)]:
+                result = subprocess.run(['sh', '-eu', '-c', script + ending, 'test', str(package_key)],
+                    env={**os.environ, 'SERVICE_MANAGER': 'none', 'TAKO_RESTART_SERVICE': '0'},
+                    capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(admin.read_text(), 'existing administrator key')
+                self.assertFalse(package_key.exists())
+                self.assertFalse(package_key.with_suffix('.pub').exists())
 
 
 class NativeInstallerTests(unittest.TestCase):

@@ -4,6 +4,7 @@ use std::path::Path;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
+use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
@@ -37,10 +38,7 @@ impl LocalDeviceKeys {
             encryption: XWing::gen_keypair().0,
             signing: PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
                 .map_err(|_| invalid("signing key", "ML-DSA key generation failed"))?,
-            ssh: ssh_key::PrivateKey::random(
-                &mut ssh_key::rand_core::OsRng,
-                ssh_key::Algorithm::Ed25519,
-            )?,
+            ssh: ssh_key::PrivateKey::random(&mut UnwrapErr(SysRng), ssh_key::Algorithm::Ed25519)?,
         })
     }
 

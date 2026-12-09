@@ -21,7 +21,7 @@ Same VPS instinct. Different control surface.
 | ------------------ | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | Primary interface  | Web dashboard, plus CLI                                                          | CLI-first, config in `tako.toml`                                                                 |
 | Runtime model      | Docker containers on Docker Swarm                                                | Native Bun, Node, and Go processes by default; Podman containers when `container = "Dockerfile"` |
-| Deploy input       | `captain-definition`, tar upload, Dockerfile/image, CI action, or dashboard flow | `tako deploy` ships native executables or Linux images over signed private HTTP      |
+| Deploy input       | `captain-definition`, tar upload, Dockerfile/image, CI action, or dashboard flow | `tako deploy` ships native executables or Linux images over signed private HTTP                  |
 | Proxy/TLS          | nginx plus Let's Encrypt integration                                             | Pingora proxy with Let's Encrypt or Cloudflare SSL modes                                         |
 | Secrets/config     | App environment variables in CapRover app config                                 | Encrypted project secrets, injected through SDK bootstrap data                                   |
 | Local dev          | Bring your own local workflow                                                    | Built-in [`tako dev`](/docs/development/) with HTTPS, local DNS, logs, and SDK runtime           |

@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parent
 PARTS = (
     "00-bootstrap.sh",
     "10-management.sh",
+    "15-pairing.sh",
     "20-upgrade.sh",
     "30-access.sh",
     "40-network.sh",

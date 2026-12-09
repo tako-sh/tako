@@ -45,15 +45,15 @@ There is no background client connection to maintain. Offline edits work locally
 
 ## Bring a new machine onto the network
 
-On your machine, a fresh setup starts with a named network and an enrolled server:
+On the server, run the [Linux installer](/docs/servers/) and copy the one-time pairing token. On your workstation:
 
 ```bash
 tako network create production
-tako network server add admin@203.0.113.10 --network production --name edge-a --wireguard-endpoint 203.0.113.10:51820
+tako network server add --network production --name edge-a
 tako network list --json
 ```
 
-Replace the example address with your server's reachable IP. Installation still uses administrator SSH access. Subsequent deployment management uses pinned HTTPS, so a laptop or sandbox does not need a local VPN interface to deploy. Servers still need their private WireGuard connectivity; the [network setup guide](/docs/networks/) covers ports and host requirements.
+Paste the token at the prompt. Subsequent deployment management uses pinned HTTPS, so a laptop or sandbox does not need a local VPN interface to deploy. Servers still need their private WireGuard connectivity; the [network setup guide](/docs/networks/) covers ports and host requirements.
 
 The network name is shared across enrolled machines. Its stable ID goes into the project's environment configuration, copied from `network list --json`. For an app named `shop`, the relevant excerpt is:
 

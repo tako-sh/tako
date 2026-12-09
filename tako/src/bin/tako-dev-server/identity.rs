@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, rand_core::OsRng};
+use ssh_key::{
+    Algorithm, HashAlg, LineEnding, PrivateKey, getrandom::SysRng, rand_core::UnwrapErr,
+};
 
 const TUNNEL_AUTH_NAMESPACE: &str = "tako-tunnel-v0";
 const IDENTITY_FILE: &str = "signing_key";
@@ -72,8 +74,7 @@ fn tunnel_auth_message(nonce: &str, app: &str, host: &str, public_key: &str) -> 
 }
 
 fn generate_identity() -> Result<PrivateKey, String> {
-    let mut rng = OsRng;
-    PrivateKey::random(&mut rng, Algorithm::Ed25519)
+    PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)
         .map_err(|error| format!("create Tako Identity: {error}"))
 }
 

@@ -61,23 +61,10 @@ HOME_DIR="$TMP_ROOT/home"
 TAKO_HOME="$TMP_ROOT/tako-home"
 JS_WORKSPACE_DIR="$TMP_ROOT/js-workspace"
 PROJECT_DIR="$JS_WORKSPACE_DIR/$FIXTURE_REL"
-mkdir -p "$HOME_DIR/.ssh" "$TAKO_HOME" "$JS_WORKSPACE_DIR"
-
-cp /opt/e2e/keys/id_ed25519 "$HOME_DIR/.ssh/id_ed25519"
-cp /opt/e2e/keys/id_ed25519.pub "$HOME_DIR/.ssh/id_ed25519.pub"
-cat > "$HOME_DIR/.ssh/config" <<'CFG'
-Host server-ubuntu server-alma
-  User tako
-  IdentityFile ~/.ssh/id_ed25519
-  IdentitiesOnly yes
-  StrictHostKeyChecking no
-  UserKnownHostsFile /dev/null
-CFG
-chmod 700 "$HOME_DIR/.ssh"
-chmod 600 "$HOME_DIR/.ssh/id_ed25519"
-chmod 644 "$HOME_DIR/.ssh/id_ed25519.pub"
-chmod 600 "$HOME_DIR/.ssh/config"
-SSH_KEY="$HOME_DIR/.ssh/id_ed25519"
+mkdir -p "$HOME_DIR" "$TAKO_HOME" "$JS_WORKSPACE_DIR"
+# Harness diagnostics and host recovery have a fixture key outside the
+# workstation home. Pairing runs without SSH files, known hosts, or an agent.
+SSH_KEY=/opt/e2e/keys/id_ed25519
 SSH_OPTS=(
   -o StrictHostKeyChecking=no
   -o UserKnownHostsFile=/dev/null
@@ -158,7 +145,7 @@ wait_tako_management_http() {
     if timeout 10 env HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" \
         "$TAKO_BIN" --ci --json status >"$status_file" 2>"$error_file" &&
       jq -e --arg host "$host" \
-        'any(.servers[]?; .host == $host and .service_status == "active" and .error == null)' \
+        'any(.servers[]?; (.name == $host or (.name | endswith("/" + $host))) and .service_status == "active" and .error == null)' \
         "$status_file" >/dev/null; then
       return 0
     fi
@@ -1401,10 +1388,19 @@ start_tako_server() {
 
 enroll_tako_server() {
   local host=$1
-  local server_config='{"server_name":"e2e","trusted_proxy":{"trusted_cidrs":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"]}}'
-  ssh_exec "$host" "printf '%s\n' '$server_config' > /opt/tako/config.json && chmod 0644 /opt/tako/config.json"
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" TAKO_SERVER_URL=file:///opt/e2e-tako-server.tar.zst \
-    "$TAKO_BIN" --ci network server add "e2e-admin@$host" --network e2e --name "$host" --ssh-key "$SSH_KEY" --http-port 8080 --https-port 8443
+  local token_file="/var/lib/e2e-pair/$host/token"
+  local deadline=$((SECONDS + 420))
+  until [[ -s "$token_file" ]]; do
+    if (( SECONDS >= deadline )); then
+      echo "Installer did not issue a pairing token on $host" >&2
+      return 1
+    fi
+    sleep 1
+  done
+  [[ "$(stat -c %a "$token_file")" == 600 && ! -e "$HOME_DIR/.ssh" ]]
+  env -u SSH_AUTH_SOCK HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" \
+    "$TAKO_BIN" --ci network server add --token-stdin --network e2e --name "$host" < "$token_file"
+  env -u SSH_AUTH_SOCK HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci network sync e2e
   wait_tako_socket "$host"
   wait_tako_management_http "$host"
 }
@@ -1460,10 +1456,6 @@ run_admin_recovery_checks() {
 ssh_wait server-ubuntu
 ssh_wait server-alma
 
-# Trust only these disposable container host keys before SSH enrollment.
-ssh-keyscan -H server-ubuntu >> "$HOME_DIR/.ssh/known_hosts" 2>/dev/null
-ssh-keyscan -H server-alma >> "$HOME_DIR/.ssh/known_hosts" 2>/dev/null
-
 # Exercise real native enrollment, Corrosion replication, and pinned HTTPS.
 HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci network create e2e
 NETWORK_ID=$(HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --json network list | jq -r '.networks[0].id')
@@ -1472,6 +1464,10 @@ enroll_tako_server server-ubuntu
 ACTIVE_SERVERS+=("server-ubuntu:gnu")
 enroll_tako_server server-alma
 ACTIVE_SERVERS+=("server-alma:gnu")
+
+# Perform remote maintenance using only the paired workstation's signed HTTPS access.
+HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci network server drain server-ubuntu --network e2e --timeout 60
+HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci network server resume server-ubuntu --network e2e
 
 # Stage a workspace copy for the fixture. JS fixtures need a monorepo-style
 # workspace; Go fixtures just need the SDK source for the replace directive.

@@ -164,14 +164,14 @@ That means a Dockerfile-shaped app still gets the usual Tako deploy behavior:
 
 Container releases are deliberately small in v0. The shape is easy to remember:
 
-| Rule                         | Why it exists                                                                   |
-| ---------------------------- | ------------------------------------------------------------------------------- |
-| `container` path is relative | The container file must stay inside the app directory                           |
-| Dockerfile owns production   | Use `build.include` for files needed outside the image |
-| Container listens on `3000`  | Tako maps an internal loopback port to container port `3000`                    |
-| Use the Tako SDK             | Health checks, secrets, storages, and internal status depend on the SDK         |
-| Secrets are not env vars     | They arrive inside `TAKO_BOOTSTRAP_DATA`, then the SDK exposes them safely      |
-| `TAKO_DATA_DIR` is not set   | Persistent app data is not mounted into HTTP containers in v0                   |
+| Rule                         | Why it exists                                                              |
+| ---------------------------- | -------------------------------------------------------------------------- |
+| `container` path is relative | The container file must stay inside the app directory                      |
+| Dockerfile owns production   | Use `build.include` for files needed outside the image                     |
+| Container listens on `3000`  | Tako maps an internal loopback port to container port `3000`               |
+| Use the Tako SDK             | Health checks, secrets, storages, and internal status depend on the SDK    |
+| Secrets are not env vars     | They arrive inside `TAKO_BOOTSTRAP_DATA`, then the SDK exposes them safely |
+| `TAKO_DATA_DIR` is not set   | Persistent app data is not mounted into HTTP containers in v0              |
 
 That secrets point is easy to miss. Do this:
 

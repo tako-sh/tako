@@ -1,13 +1,9 @@
 use crate::output;
-use std::path::Path;
 
 mod connection;
-mod ports;
 pub(super) use connection::detect_server_target;
 #[cfg(test)]
 use connection::{parse_detected_arch, parse_detected_libc};
-pub use ports::ServerPublicPorts;
-pub(super) use ports::public_ports_from_cli;
 
 pub async fn prompt_to_add_server(
     reason: &str,
@@ -21,50 +17,27 @@ pub async fn prompt_to_add_server(
         output::operation_cancelled();
         return Ok(None);
     }
-    add(None, network, None, 22, None, None, None)
-        .await
-        .map(Some)
+    add(network, None, false, false).await.map(Some)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn add(
-    host: Option<&str>,
     network: Option<&str>,
-    name: Option<&str>,
-    port: u16,
-    key: Option<&Path>,
-    ports: Option<ServerPublicPorts>,
-    endpoint: Option<std::net::SocketAddr>,
+    name: Option<tako_network::DeviceName>,
+    token_stdin: bool,
+    resume: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let alias = crate::network::resolve_network(network)?;
-    let host = match host {
-        Some(host) => host.to_string(),
-        None if output::is_interactive() => {
-            let history = crate::config::CliHistoryToml::load().unwrap_or_default();
-            output::TextField::new("Admin SSH target (admin@host)")
-                .with_placeholder("ubuntu@203.0.113.10")
-                .suggestions(&history.servers.hosts)
-                .prompt()?
+    if output::is_dry_run() {
+        let name = name.as_ref().map(|name| name.as_str()).unwrap_or("server");
+        output::dry_run_skip(&format!("Pair {name} with network {}", alias.alias));
+        if output::is_json() {
+            output::json_result(
+                serde_json::json!({"dry_run": true, "network": alias.alias, "server": name}),
+            )?;
         }
-        None => {
-            return Err(
-                "Server host is required. Run `tako network server add admin@host --network <network>`."
-                    .into(),
-            );
-        }
-    };
-    let parsed = super::parse_add_host(&host);
-    super::native::add(
-        &parsed.host,
-        parsed.admin_user.as_deref().unwrap_or("root"),
-        &alias.id,
-        name,
-        port,
-        key,
-        ports.unwrap_or_default().into(),
-        endpoint,
-    )
-    .await
+        return Ok(());
+    }
+    super::native::add(&alias, name, token_stdin, resume).await
 }
 
 #[cfg(test)]

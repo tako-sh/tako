@@ -177,7 +177,15 @@ except (OSError, ValueError, network.Rejected):
 EOF
   chown root:root /usr/local/libexec/tako/network-authorized-keys
   chmod 0755 /usr/local/libexec/tako/network-authorized-keys
-  python3 -I - <<'SSH_POLICY_PY'
+  if is_enabled "$TAKO_RESTART_SERVICE"; then
+    ensure_pairing_host_key /etc/ssh/ssh_host_ed25519_key
+  fi
+  validation_key=""
+  if [ "$SERVICE_MANAGER" = none ] && [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
+    validation_key="$tmp_extract/sshd-validation"
+    ssh-keygen -q -t ed25519 -N '' -f "$validation_key"
+  fi
+  TAKO_SSH_VALIDATION_KEY="$validation_key" python3 -I - <<'SSH_POLICY_PY'
 import glob
 import os
 from pathlib import Path
@@ -287,7 +295,10 @@ def replace(path, text, mode):
 try:
     replace(policy_path, policy, policy_mode)
     replace(config_path, updated, config_mode)
-    result = subprocess.run(['/usr/sbin/sshd', '-t'], capture_output=True)
+    command = ['/usr/sbin/sshd', '-t']
+    if validation_key := os.environ.get('TAKO_SSH_VALIDATION_KEY'):
+        command.extend(['-h', validation_key])
+    result = subprocess.run(command, capture_output=True)
     if result.returncode:
         raise RuntimeError('sshd validation failed')
 except Exception:

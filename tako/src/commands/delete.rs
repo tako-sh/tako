@@ -181,9 +181,7 @@ async fn discover_remote_deployments(
     servers: &ServerInventory,
 ) -> Result<Vec<RemoteDeployment>, Box<dyn std::error::Error>> {
     if servers.is_empty() {
-        return Err(
-            "No servers have been added. Run 'tako network server add <host>' first.".into(),
-        );
+        return Err("No servers have been added. Run 'tako network server add' first.".into());
     }
 
     let mut names: Vec<String> = servers.names().into_iter().map(str::to_string).collect();
@@ -653,7 +651,7 @@ fn format_delete_confirm_hint(app_name: &str, server_name: &str) -> String {
 
 fn format_server_not_found_error(server_name: &str) -> String {
     format!(
-        "Server '{}' not found in enrolled network membership. Run 'tako network server add --name {} <host>'.",
+        "Server '{}' not found in enrolled network membership. Run 'tako network server add --name {}'.",
         server_name, server_name
     )
 }

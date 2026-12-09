@@ -189,12 +189,12 @@ fn format_preflight_management_error(
     let message = error.to_string();
     if looks_like_management_auth_error(&message) {
         return format!(
-            "Management auth failed for {host}. Run `tako network server add {host}` again to enroll this machine, then try again."
+            "Management auth failed for {host}. Check this workstation’s membership with `tako network status`."
         );
     }
     if looks_like_management_connection_error(&message) {
         return format!(
-            "tako-server is not reachable at {host}:{}. Run `tako network server add <admin-user>@{host}` to install it, or start the service, then try again.",
+            "tako-server is not reachable at {host}:{}. Check the server service and its advertised endpoint, then try again.",
             management_http::MANAGEMENT_PORT
         );
     }
@@ -229,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn preflight_connection_error_points_to_install_or_start() {
+    fn preflight_connection_error_points_to_service_and_endpoint() {
         let error = management_http::ManagementError::Message(
             "error trying to connect: tcp connect error: Connection refused".to_string(),
         );
@@ -238,19 +238,19 @@ mod tests {
 
         assert_eq!(
             message,
-            "tako-server is not reachable at prod.example.com:9844. Run `tako network server add <admin-user>@prod.example.com` to install it, or start the service, then try again."
+            "tako-server is not reachable at prod.example.com:9844. Check the server service and its advertised endpoint, then try again."
         );
     }
 
     #[test]
-    fn preflight_auth_error_points_to_reenrollment() {
+    fn preflight_auth_error_points_to_network_status() {
         let error = management_http::ManagementError::Message("management auth failed".to_string());
 
         let message = format_preflight_management_error("prod.example.com", &error);
 
         assert_eq!(
             message,
-            "Management auth failed for prod.example.com. Run `tako network server add prod.example.com` again to enroll this machine, then try again."
+            "Management auth failed for prod.example.com. Check this workstation’s membership with `tako network status`."
         );
     }
 

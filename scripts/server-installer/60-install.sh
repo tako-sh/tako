@@ -96,6 +96,9 @@ fi
 if ! need_cmd which; then
   install_pkgs which
 fi
+if ! need_cmd python3; then
+  if need_cmd pacman; then install_pkgs python; else install_pkgs python3; fi
+fi
 ensure_nc
 install_sqlite_runtime
 install_podman_runtime
@@ -133,7 +136,6 @@ sha_url="${download_url}.sha256"
 
 tmp_payload="$(mktemp)"
 tmp_extract="$(mktemp -d)"
-trap 'rm -f "$tmp_payload"; rm -rf "$tmp_extract"' EXIT
 
 echo "Downloading tako-server: $download_url"
 download_file "$download_url" "$tmp_payload"
@@ -181,7 +183,10 @@ if [ -z "$tmp_bin" ]; then
   exit 1
 fi
 
-install -m 0755 "$tmp_bin" /usr/local/bin/tako-server
+if ! need_cmd cmp || ! cmp -s "$tmp_bin" /usr/local/bin/tako-server; then
+  install -m 0755 "$tmp_bin" /usr/local/bin/tako-server.new
+  mv -f /usr/local/bin/tako-server.new /usr/local/bin/tako-server
+fi
 echo "OK installed tako-server binary"
 verify_tako_server_runtime_deps
 ensure_privileged_bind_capability
@@ -230,7 +235,7 @@ echo "OK prepared data and socket directories"
 install_native_network
 configure_management_http
 
-maybe_prompt_ssh_pubkey
+validate_ssh_pubkey
 
 # Install authorized_keys for SSH and remote management (optional).
 if [ -n "${TAKO_SSH_PUBKEY:-}" ]; then

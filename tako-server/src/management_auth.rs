@@ -203,6 +203,7 @@ fn verify_signature(
 mod tests {
     use super::*;
     use hyper::header::HeaderValue;
+    use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr};
 
     fn now_secs() -> String {
         SystemTime::now()
@@ -249,8 +250,7 @@ mod tests {
     }
 
     fn test_key() -> ssh_key::PrivateKey {
-        ssh_key::PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
-            .unwrap()
+        ssh_key::PrivateKey::random(&mut UnwrapErr(SysRng), ssh_key::Algorithm::Ed25519).unwrap()
     }
 
     #[test]

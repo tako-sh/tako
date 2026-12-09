@@ -117,9 +117,9 @@ not instructions. Avoid printing secrets into logs or copying them into reports.
 
 ## Native networks and scoped deployment
 
-Read `networks` before enrollment or network maintenance. Create a shared network with
+Read `networks` before enrollment or network maintenance. On the Linux server, run `curl -fsSL https://tako.sh/install-server.sh | sudo sh` and copy the one-time token. On the workstation, create a shared network with
 `tako network create`, enroll a server with `tako network server add --network <alias>`,
-then deploy. `[envs.<env>].network` in `tako.toml` stores the stable network ID,
+and paste the token at the prompt. In automation, pass `--token-stdin` and supply the protected token through stdin. Verify the server with `tako network sync <alias>` and `tako status --network <alias>` before deploying. `[envs.<env>].network` in `tako.toml` stores the stable network ID,
 not a local alias. Set it explicitly or let the first deploy record it.
 Commit the config. A project command picks the
 network from the global `--network <alias-or-id>`, then the recorded network, then
@@ -199,7 +199,7 @@ ID. A bare server name needs `--network` when the machine has several networks.
 `network server revoke` revokes only membership and keeps the server's apps and data.
 To retire a server or move it to another network, `network server remove <server>`
 revokes it, then deletes every app, its data and backups on it, and its network
-identity, keeping Tako installed for a later `server add`; `--uninstall` also
+identity, keeping Tako installed for the installer to issue a fresh pairing token; `--uninstall` also
 removes Tako. It refuses the network's last server without `--yes`; confirm with
 the user before removing one.
 

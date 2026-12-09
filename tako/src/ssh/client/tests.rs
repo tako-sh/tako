@@ -164,6 +164,25 @@ async fn spawn_key_auth_server_with_kex(
 }
 
 #[tokio::test]
+async fn maintenance_verifies_enrolled_host_even_with_an_ssh_address_override() {
+    use russh::keys::{Algorithm, PrivateKey};
+    let key = || PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let expected = key();
+    let unrelated = key();
+    let directory = tempfile::tempdir().unwrap();
+    let mut handler = SshHandler {
+        host: "maintenance.example".into(),
+        port: 2222,
+        known_hosts_path: directory.path().join("absent-known-hosts"),
+        enrolled_host_key: Some(expected.public_key().to_openssh().unwrap().parse().unwrap()),
+    };
+    let correct = expected.public_key().clone().into();
+    assert!(handler.check_server_key(&correct).await.unwrap());
+    let wrong = unrelated.public_key().clone().into();
+    assert!(handler.check_server_key(&wrong).await.is_err());
+}
+
+#[tokio::test]
 #[cfg(unix)]
 async fn ssh_requires_hybrid_kex_and_rejects_classical_only_servers() {
     use russh::keys::{Algorithm, PrivateKey};
@@ -360,27 +379,6 @@ fn run_as_root_uses_direct_sudo() {
 }
 
 #[test]
-fn run_with_root_or_sudo_uses_sh_c() {
-    let cmd = SshClient::run_with_root_or_sudo("cat /etc/foo && echo ok");
-    // sh -c wrapping for complex shell constructs
-    assert!(cmd.contains("sudo sh -c 'cat /etc/foo && echo ok'"));
-}
-
-#[test]
-fn run_with_root_or_sudo_preserves_github_token_env_when_allowed() {
-    let cmd = SshClient::run_with_root_or_sudo("echo ok");
-    assert!(cmd.contains("--preserve-env=GH_TOKEN,GITHUB_TOKEN"));
-    assert!(cmd.contains("sudo sh -c 'echo ok'"));
-}
-
-#[test]
-fn run_with_root_or_sudo_escapes_inner_single_quotes() {
-    let cmd = SshClient::run_with_root_or_sudo("printf '%s' 'TOKEN=abc' > /etc/creds");
-    // Inner single quotes must be escaped for the outer sh -c wrapper
-    assert!(cmd.contains("sudo sh -c 'printf '\\''%s'\\'' '\\''TOKEN=abc'\\'' > /etc/creds'"));
-}
-
-#[test]
 fn run_as_root_when_already_root() {
     let cmd = SshClient::run_as_root("systemctl restart foo");
     // When running as root (id -u == 0), execute directly without sudo
@@ -468,11 +466,12 @@ fn install_server_script_installs_and_verifies_runtime_dependencies() {
 }
 
 #[test]
-fn install_server_script_starts_service_by_default() {
+fn install_server_script_starts_pairing_on_a_fresh_live_host() {
     let script = super::tako::INSTALL_SERVER_SCRIPT;
 
     assert!(script.contains("TAKO_RESTART_SERVICE=\"${TAKO_RESTART_SERVICE:-1}\""));
-    assert!(script.contains("Starting tako-server service"));
+    assert!(script.contains("systemctl restart tako-pairing.service"));
+    assert!(script.contains("issue_pairing_token"));
     assert!(script.contains("systemctl enable tako-server"));
     assert!(script.contains("TAKO_RESTART_SERVICE    default: 1"));
 }
@@ -482,17 +481,7 @@ fn install_server_script_supports_explicit_stopped_bootstrap_install() {
     let script = super::tako::INSTALL_SERVER_SCRIPT;
 
     assert!(script.contains("OK installed tako-server service (not started)"));
-    assert!(script.contains(
-        "Run `tako network server add <host>` from your workstation to start and verify it."
-    ));
-}
-
-#[test]
-fn install_server_env_can_run_bootstrap_without_starting_service() {
-    let env = super::tako::install_server_env("ssh-ed25519 AAAA", None);
-
-    assert!(env.contains("TAKO_RESTART_SERVICE='0'"));
-    assert!(!env.contains("TAKO_VPN"));
+    assert!(script.contains("Run this installer on each deployed machine to pair it."));
 }
 
 #[test]
@@ -704,7 +693,13 @@ async fn explicit_key_path_is_used_exclusively() {
             .expect("chmod key file");
     };
 
-    let accepted_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key");
+    let accepted_key = PrivateKey::random(
+        &mut rand::rng(),
+        Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP256,
+        },
+    )
+    .expect("ECDSA key");
     let rejected_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key");
 
     let key_dir = TempDir::new().expect("temp key dir");
@@ -749,7 +744,7 @@ async fn explicit_key_path_is_used_exclusively() {
 
     // A rejected explicit key fails even when the default key would be accepted.
     let default_keys_dir = TempDir::new().expect("temp keys dir");
-    write_key(&default_keys_dir.path().join("id_ed25519"), &accepted_key);
+    write_key(&default_keys_dir.path().join("id_ecdsa"), &accepted_key);
     let mut ssh = SshClient::new(config_with_key(&default_keys_dir, &rejected_path));
     let err = tokio::time::timeout(Duration::from_secs(10), ssh.connect())
         .await
@@ -765,6 +760,27 @@ async fn explicit_key_path_is_used_exclusively() {
         .expect("connect timed out")
         .expect_err("missing explicit key must fail");
     assert!(matches!(err, SshError::KeyLoad { .. }), "got: {err}");
+
+    // An RSA key at a custom path is recognized even without an RSA signer.
+    let rsa_path = key_dir.path().join("old-maintenance-key");
+    assert!(
+        std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "rsa", "-b", "2048", "-N", "", "-f"])
+            .arg(&rsa_path)
+            .status()
+            .expect("ssh-keygen")
+            .success()
+    );
+    let mut ssh = SshClient::new(config_with_key(&default_keys_dir, &rsa_path));
+    let err = tokio::time::timeout(Duration::from_secs(10), ssh.connect())
+        .await
+        .expect("connect timed out")
+        .expect_err("RSA key must be rejected");
+    assert!(
+        err.to_string()
+            .contains("Use an authorized Ed25519 or ECDSA key"),
+        "{err}"
+    );
 
     // Cleanup.
     server_task.abort();

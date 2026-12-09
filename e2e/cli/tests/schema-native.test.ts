@@ -106,11 +106,11 @@ func TestRoundtrip(t *testing.T) {
  }
  assert!(serde_json::from_str::<imports::MailLookupHandlerInput>("{}").is_err());
  for spelling in ["1.0", "1e0"] {
-  let raw = ${JSON.stringify(sample)}.replace("\\\"code\\\":1", &format!("\\\"code\\\":{spelling}"));
+  let raw = ${JSON.stringify(sample)}.replace("\\"code\\":1", &format!("\\"code\\":{spelling}"));
   let value: imports::MailLookupHandlerInput = serde_json::from_str(&raw).unwrap();
   assert_eq!(serde_json::to_value(value).unwrap()["code"], 1);
  }
- let invalid = ${JSON.stringify(sample)}.replace("\\\"code\\\":1", "\\\"code\\\":1.5");
+ let invalid = ${JSON.stringify(sample)}.replace("\\"code\\":1", "\\"code\\":1.5");
  assert!(serde_json::from_str::<imports::MailLookupHandlerInput>(&invalid).is_err());
  let go: imports::NativeGoQueryHandlerInput = serde_json::from_str(r#"{"id":"18446744073709551615","note":null}"#).unwrap();
  assert_eq!(serde_json::to_value(go).unwrap()["id"], "18446744073709551615");

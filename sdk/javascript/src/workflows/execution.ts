@@ -103,6 +103,6 @@ export async function withWorkflowExecution<T>(
   } finally {
     // Promise.all can reject with a deferral while sibling calls are still
     // saving checkpoints. Finish those writes before releasing the lease.
-    while (execution.pending.size) await Promise.allSettled([...execution.pending]);
+    while (execution.pending.size) await Promise.allSettled(execution.pending);
   }
 }
