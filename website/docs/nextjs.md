@@ -30,7 +30,18 @@ servers = ["prod"]
 
 Keep a `build` script that runs `next build`. `withTako()` configures standalone output, the Tako adapter, local development origins, and Tako's `next/image` loader. Deploy Next.js in a Node.js image. Build the app in the Dockerfile and use `CMD ["node", "node_modules/tako.sh/dist/entrypoints/node-server.mjs", ".next/tako-entry.mjs"]` so the image uses the Tako adapter.
 
-The adapter stages the Next build and assets for Tako. Existing application routes, React components, and Server Actions stay in Next.js. Use `tako.secrets` only in server-side code; see [Secrets](/secrets/). The image loader uses the default Tako widths; see [Images](/images/).
+The adapter writes the Tako entrypoint. In the Dockerfile, copy the compiled static assets and public directory after Next builds the standalone server. For an app built from its own directory with the default `.next` output, use this build step.
+
+```dockerfile
+RUN npm run build \
+  && mkdir -p .next/standalone/.next/static \
+  && cp -R .next/static/. .next/standalone/.next/static/ \
+  && if [ -d public ]; then \
+       mkdir -p .next/standalone/public && cp -R public/. .next/standalone/public/; \
+     fi
+```
+
+Existing application routes, React components, and Server Actions stay in Next.js. Use `tako.secrets` only in server-side code. The image loader uses the default Tako widths. [Secrets](/secrets/) · [Images](/images/)
 
 ## Develop and verify
 
