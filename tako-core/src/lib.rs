@@ -13,6 +13,7 @@ mod database_backup;
 mod error_code;
 mod error_codes;
 pub mod instance_env;
+pub mod native_release;
 pub mod network;
 mod protocol;
 pub mod storage;
