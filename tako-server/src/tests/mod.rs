@@ -28,6 +28,24 @@ fn empty_challenge_tokens() -> ChallengeTokens {
     Arc::new(parking_lot::RwLock::new(HashMap::new()))
 }
 
+fn retain_test_release(release: &Path) {
+    let root = release
+        .parent()
+        .unwrap()
+        .with_file_name("archives")
+        .join(release.file_name().unwrap());
+    std::fs::create_dir_all(&root).unwrap();
+    let encoder = zstd::stream::write::Encoder::new(
+        std::fs::File::create(root.join("release.tar.zst")).unwrap(),
+        3,
+    )
+    .unwrap();
+    let mut archive = tar::Builder::new(encoder);
+    archive.append_dir_all(".", release).unwrap();
+    archive.into_inner().unwrap().finish().unwrap();
+    std::fs::copy(release.join("app.json"), root.join("app.json")).unwrap();
+}
+
 pub(crate) fn write_release_manifest(
     release_dir: &Path,
     runtime: &str,
@@ -80,7 +98,10 @@ fn write_release_manifest_with_app_dir(
         "/bin/false"
     };
     let executable = app.join("fixture-http");
-    std::fs::copy(program, &executable).unwrap();
+    let source = program
+        .strip_prefix("./")
+        .map_or_else(|| std::path::PathBuf::from(program), |path| app.join(path));
+    std::fs::copy(source, &executable).unwrap();
     let mut manifest = serde_json::json!({
         "protocol_version": tako_core::PROTOCOL_VERSION,
         "release_kind": "native",
@@ -191,19 +212,13 @@ fn server_json_log_format_includes_release_identity_fields() {
 }
 
 fn write_test_release_archive(archive_path: &Path) {
+    let release = TempDir::new().unwrap();
+    write_release_manifest(release.path(), "native", "", &["/bin/true"], None, 300);
     let file = std::fs::File::create(archive_path).unwrap();
     let encoder = zstd::stream::write::Encoder::new(file, 3).unwrap();
     let mut archive = tar::Builder::new(encoder);
-    let manifest = br#"{"protocol_version":0,"runtime":"bun","main":"src/index.ts","idle_timeout":300,"app_dir":""}"#;
-    let mut header = tar::Header::new_gnu();
-    header.set_size(manifest.len() as u64);
-    header.set_mode(0o644);
-    header.set_cksum();
-    archive
-        .append_data(&mut header, "app.json", &mut Cursor::new(manifest))
-        .unwrap();
-    let encoder = archive.into_inner().unwrap();
-    encoder.finish().unwrap();
+    archive.append_dir_all(".", release.path()).unwrap();
+    archive.into_inner().unwrap().finish().unwrap();
 }
 
 fn signal_parent_env_lock() -> &'static Mutex<()> {
@@ -248,8 +263,11 @@ fn pick_free_port() -> Option<u16> {
 
 mod archive_boot;
 mod compose_scaling;
+mod compose_sdk;
+mod databases;
 mod delete_upgrade;
 mod deploy;
+mod kv;
 mod lifecycle;
 mod release_command;
 mod scale_limits;

@@ -11,7 +11,7 @@ pub(super) use ports::public_ports_from_cli;
 
 pub async fn prompt_to_add_server(
     reason: &str,
-    config_path: Option<&Path>,
+    network: Option<&str>,
 ) -> Result<Option<()>, Box<dyn std::error::Error>> {
     if !output::is_interactive() {
         return Ok(None);
@@ -21,7 +21,7 @@ pub async fn prompt_to_add_server(
         output::operation_cancelled();
         return Ok(None);
     }
-    add(None, None, None, 22, None, None, None, config_path)
+    add(None, network, None, 22, None, None, None)
         .await
         .map(Some)
 }
@@ -35,9 +35,8 @@ pub(super) async fn add(
     key: Option<&Path>,
     ports: Option<ServerPublicPorts>,
     endpoint: Option<std::net::SocketAddr>,
-    config_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let alias = crate::network::resolve_network(network, config_path)?;
+    let alias = crate::network::resolve_network(network)?;
     let host = match host {
         Some(host) => host.to_string(),
         None if output::is_interactive() => {
@@ -58,7 +57,7 @@ pub(super) async fn add(
     super::native::add(
         &parsed.host,
         parsed.admin_user.as_deref().unwrap_or("root"),
-        &alias.name,
+        &alias.id,
         name,
         port,
         key,

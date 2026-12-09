@@ -222,17 +222,21 @@ fn refresh_helper_binds_download_to_verified_hash_before_installing() {
     let binary = root.join("tako-server");
     std::fs::write(&binary, "old binary").unwrap();
     let archive = root.join("payload");
-    std::fs::write(&archive, "verified archive").unwrap();
     let installer = root.join("installer");
     let installed = root.join("installed");
     std::fs::write(&installer, format!("#!/bin/sh\nset -eu\nprintf '%s\\n' \"$TAKO_USER\" \"$TAKO_HOME\" \"$TAKO_SOCKET\" \"$TAKO_RESTART_SERVICE\" \"$TAKO_VPN\" > '{}'\ncp \"${{TAKO_SERVER_URL#file://}}\" '{}'\n", installed.display(), binary.display())).unwrap();
+    let mut package = tar::Builder::new(Vec::new());
+    package
+        .append_path_with_name(&installer, "scripts/install-tako-server.sh")
+        .unwrap();
+    let payload = zstd::stream::encode_all(package.into_inner().unwrap().as_slice(), 1).unwrap();
+    std::fs::write(&archive, &payload).unwrap();
     let urls = root.join("urls");
     executable(
         &root.join("curl"),
         &format!(
-            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$2\" >> '{}'\ncase \"$2\" in\n https://tako.sh/install-server.sh) cp '{}' \"$4\" ;;\n https://github.com/tako-sh/tako/releases/download/latest/tako-server-linux-x86_64-glibc.tar.zst) cp '{}' \"$4\" ;;\n *) exit 91 ;;\nesac\n",
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$2\" >> '{}'\ncase \"$2\" in\n https://tako.sh/install-server.sh) exit 92 ;;\n https://github.com/tako-sh/tako/releases/download/latest/tako-server-linux-x86_64-glibc.tar.zst) cp '{}' \"$4\" ;;\n *) exit 91 ;;\nesac\n",
             urls.display(),
-            installer.display(),
             archive.display()
         ),
     );
@@ -246,7 +250,12 @@ fn refresh_helper_binds_download_to_verified_hash_before_installing() {
             settings.to_str().unwrap(),
         )
         .replace("/usr/local/bin/tako-server", binary.to_str().unwrap());
-    let digest = openssl::sha::sha256(b"verified archive");
+    let path = std::env::join_paths(
+        std::iter::once(root.to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let digest = openssl::sha::sha256(&payload);
     let sha = digest
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -260,7 +269,7 @@ fn refresh_helper_binds_download_to_verified_hash_before_installing() {
                 "tako-server-linux-x86_64-glibc.tar.zst",
                 &hash,
             ])
-            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("PATH", &path)
             .env("TAKO_HOME", "/untrusted")
             .env("TAKO_SERVER_URL", "https://untrusted.invalid/archive")
             .output()
@@ -273,7 +282,12 @@ fn refresh_helper_binds_download_to_verified_hash_before_installing() {
         );
         assert_eq!(installed.exists(), succeeds);
     }
-    assert_eq!(std::fs::read_to_string(binary).unwrap(), "verified archive");
+    assert_eq!(std::fs::read(binary).unwrap(), payload);
+    assert!(
+        !std::fs::read_to_string(urls)
+            .unwrap()
+            .contains("tako.sh/install-server.sh")
+    );
     assert_eq!(
         std::fs::read_to_string(root.join("tako-server.prev")).unwrap(),
         "old binary"

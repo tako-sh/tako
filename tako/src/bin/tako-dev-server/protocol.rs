@@ -58,6 +58,14 @@ pub enum Request {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RegisterAppRequest {
+    pub app_namespace: String,
+    /// Source config file; config_path is the environment-scoped registration key.
+    pub config_file: String,
+    pub environment: String,
+    #[serde(default)]
+    pub compose_default_host: Option<String>,
+    #[serde(default)]
+    pub compose_base_host: Option<String>,
     #[serde(default)]
     pub compose: Option<tako_core::compose::ComposeConfig>,
     pub config_path: String,
@@ -75,6 +83,12 @@ pub struct RegisterAppRequest {
     pub images: Box<tako_images::ImagesConfig>,
     #[serde(default)]
     pub storages: std::collections::HashMap<String, tako_core::StorageBinding>,
+    /// Database bindings: binding name → local SQLite file the daemon serves.
+    #[serde(default)]
+    pub databases: std::collections::HashMap<String, String>,
+    /// KV store bindings: binding name → local store file the daemon serves.
+    #[serde(default)]
+    pub kv: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub client_pid: Option<u32>,
     #[serde(default)]
@@ -254,6 +268,8 @@ pub enum TunnelCloseReason {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RegisteredAppInfo {
+    pub config_file: String,
+    pub environment: String,
     pub config_path: String,
     pub project_dir: String,
     pub app_name: String,
@@ -287,6 +303,7 @@ pub struct AppInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DevInfo {
+    pub protocol_version: u32,
     /// Where the daemon proxy is currently listening.
     pub listen: String,
     pub port: u16,
@@ -369,6 +386,7 @@ mod tests {
 
         let resp = Response::Info {
             info: DevInfo {
+                protocol_version: tako_core::PROTOCOL_VERSION,
                 listen: "127.0.0.1:8443".to_string(),
                 port: 8443,
                 advertised_ip: "127.0.0.1".to_string(),
@@ -386,7 +404,12 @@ mod tests {
     #[test]
     fn serde_roundtrip_register_app() {
         let req = Request::RegisterApp(Box::new(RegisterAppRequest {
+            app_namespace: "my-app".into(),
+            config_file: "/home/user/proj/tako.toml".into(),
+            environment: "development".into(),
             compose: None,
+            compose_default_host: None,
+            compose_base_host: None,
             config_path: "/home/user/proj/tako.toml".to_string(),
             project_dir: "/home/user/proj".to_string(),
             app_name: "my-app".to_string(),
@@ -411,6 +434,8 @@ mod tests {
                 "node_modules/tako.sh/dist/entrypoints/bun-worker.mjs".to_string(),
             ]),
             workflow_retention_ms: None,
+            databases: Default::default(),
+            kv: Default::default(),
         }));
         let json = serde_json::to_string(&req).unwrap();
         assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), req);
@@ -482,6 +507,8 @@ mod tests {
 
         let resp = Response::RegisteredApps {
             apps: vec![RegisteredAppInfo {
+                config_file: "/proj/tako.toml".into(),
+                environment: "development".into(),
                 config_path: "/proj/tako.toml".to_string(),
                 project_dir: "/proj".to_string(),
                 app_name: "app".to_string(),

@@ -1,8 +1,9 @@
 //! Own only children returned by our Command::spawn. Never discover/kill PIDs.
 use super::{AgentError, MAX_HELPER_BYTES, Result};
+use sha2::{Digest, Sha256};
 use std::{
     fs::OpenOptions,
-    io::Read,
+    io::{Read, Write},
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
@@ -48,7 +49,7 @@ impl OwnedChild {
         {
             return Err(AgentError::Invalid("unsafe Corrosion executable"));
         }
-        let mut digest = openssl::sha::Sha256::new();
+        let mut digest = Sha256::new();
         let mut chunk = [0u8; 65536];
         loop {
             let n = file.read(&mut chunk)?;
@@ -57,7 +58,7 @@ impl OwnedChild {
             }
             digest.update(&chunk[..n]);
         }
-        if hex::encode(digest.finish()) != config.corrosion_binary_sha256 {
+        if hex::encode(digest.finalize()) != config.corrosion_binary_sha256 {
             return Err(AgentError::Invalid(
                 "Corrosion executable checksum mismatch",
             ));
@@ -183,7 +184,12 @@ pub(super) fn apply(config: &NodeConfig, desired: &[u8]) -> Result<DnsStatus> {
         .arg("apply")
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
-    let bytes = bounded_output(command, Duration::from_secs(45), MAX_HELPER_BYTES)?;
+    let bytes = bounded_output_with_input(
+        command,
+        Duration::from_secs(45),
+        MAX_HELPER_BYTES,
+        Some(desired),
+    )?;
     let dns = validate_helper_response(config, desired, &bytes)?;
     dns.report();
     Ok(dns)
@@ -257,11 +263,25 @@ pub(super) fn validate_helper_response(
 
 /// Pipes are nonblocking and drained with one byte cap; no unbounded output
 /// reader threads or `wait_with_output`. A timeout kills/reaps only our client.
-fn bounded_output(mut command: Command, timeout: Duration, limit: usize) -> Result<Vec<u8>> {
+#[cfg(test)]
+fn bounded_output(command: Command, timeout: Duration, limit: usize) -> Result<Vec<u8>> {
+    bounded_output_with_input(command, timeout, limit, None)
+}
+
+fn bounded_output_with_input(
+    mut command: Command,
+    timeout: Duration,
+    limit: usize,
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     use std::os::fd::AsRawFd;
     kill_with_agent(&mut command);
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
@@ -270,6 +290,16 @@ fn bounded_output(mut command: Command, timeout: Duration, limit: usize) -> Resu
         .take()
         .ok_or(AgentError::Invalid("missing child stdout"))?;
     let mut owned = OwnedChild { child: Some(child) };
+    let mut writer = owned.child.as_mut().unwrap().stdin.take();
+    if let Some(writer) = &writer {
+        let flags = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) }
+                < 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
     let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
     if flags < 0
         || unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
@@ -279,7 +309,24 @@ fn bounded_output(mut command: Command, timeout: Duration, limit: usize) -> Resu
     let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
     let mut eof = false;
+    let mut remaining = input.unwrap_or_default();
     loop {
+        if let Some(pipe) = &mut writer {
+            match pipe.write(remaining) {
+                Ok(size) => {
+                    remaining = &remaining[size..];
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error.into()),
+            }
+            if remaining.is_empty() {
+                writer = None;
+            }
+        }
         let mut chunk = [0u8; 4096];
         match pipe.read(&mut chunk) {
             Ok(0) => eof = true,
@@ -320,6 +367,7 @@ mod tests {
             &fixture.config,
             &fixture.keys,
             &fixture.config.bootstrap,
+            &super::super::tests::leases(&fixture.config.bootstrap, 2),
             2,
             false,
         )

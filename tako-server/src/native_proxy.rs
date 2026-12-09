@@ -1,4 +1,6 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(target_os = "linux")]
+use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +24,10 @@ pub(crate) struct NativeProxy {
     export_owner: Option<String>,
     export_replaced: AtomicBool,
     invocations: parking_lot::Mutex<crate::native_invocation::ReplayGuard>,
+    /// Server addresses that database routes were last resolved against.
+    database_peers: parking_lot::Mutex<Option<Vec<(String, IpAddr)>>>,
     pub(crate) address: Ipv6Addr,
+    #[cfg(target_os = "linux")]
     pub(crate) gateway: Ipv4Addr,
 }
 
@@ -42,18 +47,22 @@ impl NativeProxy {
             })
             .ok_or("native service identity is absent")?;
         let gateway = ComposeGateway::for_network(&config.network.id);
+        #[cfg(target_os = "linux")]
+        let gateway_address = gateway.address();
         let service = Arc::new(Self {
             directory: RwLock::new(ServiceDirectory::new(
                 config.network.id.clone(),
                 config.server_id.clone(),
-                Some(gateway.clone()),
+                Some(gateway),
             )),
             path: config.network_dir(&state.runtime_config().data_dir),
             export_owner: (!state.runtime_config().standby).then(|| nanoid::nanoid!(32)),
             export_replaced: AtomicBool::new(false),
             invocations: Default::default(),
+            database_peers: Default::default(),
             address: config.network.id.address(&member.request.wg_public_key),
-            gateway: gateway.address(),
+            #[cfg(target_os = "linux")]
+            gateway: gateway_address,
         });
         let directory = Directory::open(&service.path, true)?;
         {
@@ -80,13 +89,12 @@ impl NativeProxy {
                         Ok(scope) => scope,
                         Err(_) => return tako_core::Response::error("invalid caller app"),
                     };
-                    let (placement, network) = {
-                        let directory = router.directory.read();
-                        (
-                            directory.placements(&scope, now()).into_iter().next(),
-                            directory.network().to_string(),
-                        )
-                    };
+                    let placement = router
+                        .directory
+                        .read()
+                        .placements(&scope, now())
+                        .into_iter()
+                        .next();
                     let Some(placement) = placement else {
                         return tako_core::Response::coded_error(
                             tako_core::ErrorCode::Unavailable,
@@ -112,7 +120,10 @@ impl NativeProxy {
                         };
                         tako_workflows::network::invoke_http(
                             &format!("http://[{}]/_tako/network", placement.address),
-                            &format!("{app}.{environment}.{network}.tako.internal"),
+                            &format!(
+                                "{app}.{environment}.{}",
+                                tako_network::services::PRIVATE_DOMAIN
+                            ),
                             None,
                             &invocation,
                         )
@@ -175,11 +186,30 @@ impl NativeProxy {
         match serde_json::from_slice::<Option<ServiceSnapshot>>(&projection)
             .map_err(|error| error.to_string())?
         {
-            Some(snapshot) => self.directory.write().replace_snapshot(&snapshot, now),
+            Some(snapshot) => {
+                self.directory.write().replace_snapshot(&snapshot, now)?;
+                self.refresh_database_routes(state, now);
+                Ok(())
+            }
             None => {
                 self.clear();
                 Ok(())
             }
+        }
+    }
+
+    /// Database bindings resolve other servers' addresses from this directory,
+    /// which starts empty and fills after startup has applied them. Re-resolve
+    /// them whenever the servers' addresses change, so a restarted server
+    /// reaches databases on other servers without waiting for a deploy. A
+    /// projection outage keeps the last resolved routes.
+    fn refresh_database_routes(&self, state: &ServerState, now: u64) {
+        let peers = self.directory.read().server_addresses(now);
+        let mut seen = self.database_peers.lock();
+        if seen.as_ref() != Some(&peers) {
+            *seen = Some(peers);
+            drop(seen);
+            state.refresh_database_routes();
         }
     }
 
@@ -204,6 +234,16 @@ impl NativeProxy {
             .invocation_key(call, &target, peer, now);
         key.is_some_and(|key| call.verify(&key, now).is_ok())
             && self.invocations.lock().accept(call)
+    }
+
+    /// The private address of another server, for database forwarding.
+    pub(crate) fn server_address(&self, server: &str) -> Option<IpAddr> {
+        self.directory.read().server_address_by_id(server, now())
+    }
+
+    /// Whether a peer address belongs to an effective server.
+    pub(crate) fn is_server_address(&self, peer: IpAddr) -> bool {
+        self.directory.read().is_server_address(peer, now())
     }
 
     pub(crate) fn route(
@@ -288,8 +328,10 @@ pub(crate) fn reserved_host(authority: &str) -> bool {
         .unwrap_or(authority)
         .trim()
         .trim_end_matches('.');
-    host.eq_ignore_ascii_case("tako.internal")
-        || host.to_ascii_lowercase().ends_with(".tako.internal")
+    !matches!(
+        tako_network::services::classify_host(host),
+        tako_network::services::ServiceHost::Public
+    )
 }
 
 fn now() -> u64 {
@@ -315,7 +357,9 @@ mod tests {
             export_owner: export_owner.map(str::to_string),
             export_replaced: AtomicBool::new(false),
             invocations: Default::default(),
+            database_peers: Default::default(),
             address: Ipv6Addr::LOCALHOST,
+            #[cfg(target_os = "linux")]
             gateway: Ipv4Addr::LOCALHOST,
         }
     }
@@ -383,10 +427,13 @@ mod tests {
     #[test]
     fn reserved_namespace_cannot_fall_through_to_public_wildcards() {
         for host in [
+            "tako",
             "tako.internal",
-            "app.prod.net.tako.internal",
-            "APP.PROD.NET.TAKO.INTERNAL.:80",
-            "node.tako.internal:bad",
+            "node-abc.net.tako.internal",
+            "app.prod.tako",
+            "APP.PROD.TAKO.:80",
+            "edge-a.tako",
+            "app.prod.tako:bad",
         ] {
             assert!(reserved_host(host), "{host}");
         }
@@ -394,6 +441,8 @@ mod tests {
             "example.com",
             "tako.internal.attacker.test",
             "not-tako.internal",
+            "app.tako.test",
+            "nottako",
         ] {
             assert!(!reserved_host(host));
         }

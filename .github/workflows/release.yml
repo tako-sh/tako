@@ -140,6 +140,7 @@ jobs:
       - name: Package, sign, and publish
         env:
           TAKO_SERVER_RELEASE_SIGNING_KEY_PEM: ${{ secrets.TAKO_SERVER_RELEASE_SIGNING_KEY_PEM }}
+          TAKO_RELEASE_MLDSA65_SIGNING_KEY_PEM: ${{ secrets.TAKO_RELEASE_MLDSA65_SIGNING_KEY_PEM }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
@@ -154,7 +155,7 @@ jobs:
             local out="dist/${name}"
             tmpdir="$(mktemp -d)"
             cp "$src" "$tmpdir/tako-server"
-            tar -cf - -C "$tmpdir" tako-server -C "$GITHUB_WORKSPACE" scripts/tako-network-helper.py | zstd -19 -o "$out"
+            tar -cf - -C "$tmpdir" tako-server -C "$GITHUB_WORKSPACE" scripts/tako-network-helper.py scripts/install-tako-server.sh | zstd -19 -o "$out"
             (cd dist && sha256sum "$name") > "${out}.sha256"
             rm -rf "$tmpdir"
           }
@@ -187,16 +188,8 @@ jobs:
 
           ls -la dist/
 
-          # Sign server checksums
-          if [ -z "${TAKO_SERVER_RELEASE_SIGNING_KEY_PEM}" ]; then
-            echo "::error::Missing secret TAKO_SERVER_RELEASE_SIGNING_KEY_PEM"
-            exit 1
-          fi
           find dist -maxdepth 1 -name 'tako-server-linux-*.tar.zst.sha256' -print | sort | xargs cat > dist/tako-server-sha256s.txt
-          key_file="$(mktemp)"
-          trap 'rm -f "$key_file"' EXIT
-          printf '%s\n' "${TAKO_SERVER_RELEASE_SIGNING_KEY_PEM}" > "$key_file"
-          openssl dgst -sha256 -sign "$key_file" -out dist/tako-server-sha256s.txt.sig dist/tako-server-sha256s.txt
+          python3 -I scripts/sign-release.py dist
 
           assets=(dist/*)
           for f in "${assets[@]}"; do test -f "$f"; done
@@ -265,7 +258,7 @@ jobs:
 
       - name: Setup Node
         if: steps.changes.outputs.skip != 'true'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: lts/*
           registry-url: https://registry.npmjs.org

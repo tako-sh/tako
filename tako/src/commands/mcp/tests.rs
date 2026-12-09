@@ -112,7 +112,7 @@ fn bundled_docs_and_skills_are_discoverable_and_searchable() {
     ] {
         assert!(docs::content(&format!("docs/{topic}")).is_some(), "{topic}");
     }
-    for topic in ["secrets", "presence", "stores"] {
+    for topic in ["secrets", "presence", "stores", "kv"] {
         let source = docs::content(&format!("docs/{topic}")).unwrap();
         for variant in ["```ts JavaScript", "```go Go", "```rust Rust"] {
             assert!(source.contains(variant), "{topic}: {variant}");
@@ -242,6 +242,32 @@ async fn subprocess_receives_secret_stdin_without_command_interpolation() {
 }
 
 #[test]
+fn dev_tools_expose_environment_selection() {
+    let catalog = catalog::catalog();
+    for (tool, command) in [
+        ("tako_dev", vec!["dev"]),
+        ("tako_dev_stop", vec!["dev", "stop"]),
+        ("tako_dev_list", vec!["dev", "list"]),
+    ] {
+        let arguments = serde_json::json!({"env": "test-e2e"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let actual = catalog[tool].arguments(&arguments).unwrap();
+        assert!(actual.starts_with(&command.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
+        assert!(
+            actual.iter().any(|arg| arg == "--env=test-e2e"),
+            "{actual:?}"
+        );
+    }
+    assert!(
+        local_logs::tool().input_schema["properties"]
+            .get("env")
+            .is_some()
+    );
+}
+
+#[test]
 fn dev_start_is_finite_and_dry_run_is_exposed_only_where_supported() {
     let catalog = catalog::catalog();
     assert_eq!(
@@ -251,9 +277,11 @@ fn dev_start_is_finite_and_dry_run_is_exposed_only_where_supported() {
     for tool in [
         "tako_deploy",
         "tako_scale",
-        "tako_secrets_sync",
-        "tako_network_server_uninstall",
-        "tako_workflows_retry",
+        "tako_secret_sync",
+        "tako_secret_clear",
+        "tako_network_server_remove",
+        "tako_network_server_revoke",
+        "tako_workflow_retry",
     ] {
         assert!(
             catalog[tool].tool.input_schema["properties"]
@@ -263,10 +291,10 @@ fn dev_start_is_finite_and_dry_run_is_exposed_only_where_supported() {
         );
     }
     for tool in [
-        "tako_secrets_set",
+        "tako_secret_set",
         "tako_network_server_upgrade",
         "tako_network_server_reload",
-        "tako_releases_rollback",
+        "tako_release_rollback",
     ] {
         assert!(
             catalog[tool].tool.input_schema["properties"]
@@ -317,28 +345,58 @@ async fn cancelling_subprocess_prevents_later_child_side_effects() {
 fn workflow_tools_follow_cli_definitions_with_read_and_write_annotations() {
     let catalog = catalog::catalog();
     let annotations = |name: &str| catalog[name].tool.annotations.clone().unwrap();
-    for name in ["tako_workflows_list", "tako_workflows_show"] {
+    for name in ["tako_workflow_list", "tako_workflow_show"] {
         assert_eq!(annotations(name).read_only_hint, Some(true), "{name}");
         assert_eq!(annotations(name).destructive_hint, Some(false), "{name}");
     }
     assert_eq!(
-        annotations("tako_workflows_retry").read_only_hint,
+        annotations("tako_workflow_retry").read_only_hint,
         Some(false)
     );
     assert_eq!(
-        annotations("tako_workflows_retry").destructive_hint,
+        annotations("tako_workflow_retry").destructive_hint,
         Some(false)
     );
     assert_eq!(
-        annotations("tako_workflows_cancel").read_only_hint,
+        annotations("tako_workflow_cancel").read_only_hint,
         Some(false)
     );
     assert_eq!(
-        annotations("tako_workflows_cancel").destructive_hint,
+        annotations("tako_workflow_cancel").destructive_hint,
         Some(true)
     );
+    assert_eq!(
+        annotations("tako_network_rename").read_only_hint,
+        Some(false)
+    );
+    assert_eq!(
+        annotations("tako_network_rename").destructive_hint,
+        Some(false)
+    );
+    // The global --network flag is a `network` input, except where a command
+    // takes the network positionally.
+    let deploy = &catalog["tako_deploy"];
+    assert_eq!(
+        deploy
+            .arguments(
+                &serde_json::json!({"network": "acme"})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            )
+            .unwrap(),
+        ["deploy", "--network=acme"]
+    );
+    let connect = &catalog["tako_connect"].tool.input_schema["properties"];
+    assert!(connect.get("network").is_some() && connect.get("network_flag").is_none());
+    let clear = &catalog["tako_secret_clear"];
+    assert_eq!(
+        annotations("tako_secret_clear").destructive_hint,
+        Some(true)
+    );
+    assert_eq!(clear.tool.input_schema["required"], json!(["env"]));
 
-    let list = &catalog["tako_workflows_list"];
+    let list = &catalog["tako_workflow_list"];
     assert_eq!(
         list.tool.input_schema["properties"]["status"]["enum"],
         json!(["pending", "running", "succeeded", "cancelled", "dead"])
@@ -355,7 +413,7 @@ fn workflow_tools_follow_cli_definitions_with_read_and_write_annotations() {
         )
         .unwrap(),
         [
-            "workflows",
+            "workflow",
             "list",
             "--env=staging",
             "--status=dead",
@@ -371,13 +429,13 @@ fn workflow_tools_follow_cli_definitions_with_read_and_write_annotations() {
             .is_err()
     );
     assert_eq!(
-        catalog["tako_workflows_cancel"]
+        catalog["tako_workflow_cancel"]
             .arguments(json!({"run_id":"run_1","yes":true}).as_object().unwrap())
             .unwrap(),
-        ["workflows", "cancel", "--yes", "--", "run_1"]
+        ["workflow", "cancel", "--yes", "--", "run_1"]
     );
     assert!(
-        catalog["tako_workflows_retry"]
+        catalog["tako_workflow_retry"]
             .arguments(&Default::default())
             .is_err()
     );

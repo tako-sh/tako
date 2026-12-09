@@ -68,7 +68,7 @@ Generation also writes `tako-schema.json` beside `tako.toml`. It describes the a
 name = "web"
 schemas = [
   "../mail/tako-schema.json",
-  "https://schemas.example.com/users/v1/tako-schema.json",
+  "https://schemas.example.com/users/v0/tako-schema.json",
 ]
 ```
 

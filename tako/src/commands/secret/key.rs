@@ -87,7 +87,7 @@ struct ExportedKeyBundle {
 
 pub(super) fn encode_key_bundle(key_id: &str, key: &crate::crypto::EncryptionKey) -> String {
     let bundle = ExportedKeyBundle {
-        version: 1,
+        version: 0,
         id: key_id.to_string(),
         key: key.to_base64(),
     };
@@ -104,7 +104,7 @@ pub(super) fn decode_key_bundle(
         .map_err(|e| format!("Invalid key payload: {e}"))?;
     let bundle: ExportedKeyBundle =
         serde_json::from_slice(&json).map_err(|e| format!("Invalid key payload: {e}"))?;
-    if bundle.version != 1 {
+    if bundle.version != 0 {
         return Err(format!("Unsupported key version: {}", bundle.version).into());
     }
     crate::crypto::KeyStore::for_key_id(&bundle.id)?;
@@ -247,12 +247,6 @@ fn validate_imported_key_for_env(
                 .map_err(|_| format!("{source} does not decrypt {env} secrets."))?;
         }
     }
-    if let Some(encrypted_backup_keys) = secrets.get_backup_keys(env) {
-        for encrypted_key in encrypted_backup_keys {
-            crate::crypto::decrypt(&encrypted_key.value, key)
-                .map_err(|_| format!("{source} does not decrypt {env} backup keys."))?;
-        }
-    }
     if let Some(encrypted_credentials) = secrets.get_env_credentials(env) {
         for encrypted_value in encrypted_credentials.values() {
             crate::crypto::decrypt(&encrypted_value.value, key)
@@ -274,7 +268,7 @@ pub(super) fn validate_passphrase_key_for_env(
 
 pub(super) fn missing_secret_key_message(env: &str) -> String {
     format!(
-        "Unable to decrypt {env} secrets. Run `tako secrets key import` to import an exported key or passphrase."
+        "Unable to decrypt {env} secrets. Run `tako secret key import` to import an exported key or passphrase."
     )
 }
 
@@ -421,9 +415,6 @@ pub fn ensure_secret_key_available(
     usage_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let has_encrypted_values = secrets.get_env(env).is_some_and(|map| !map.is_empty())
-        || secrets
-            .get_backup_keys(env)
-            .is_some_and(|keys| !keys.is_empty())
         || secrets
             .get_storage_credentials_env(env)
             .is_some_and(|map| !map.is_empty())

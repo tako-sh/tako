@@ -1,6 +1,8 @@
+#[cfg(any(target_os = "linux", test))]
 mod dns;
 mod export;
 
+#[cfg(target_os = "linux")]
 pub use dns::{DnsView, host_nameservers, serve_dns};
 pub use export::LocalServices;
 
@@ -32,6 +34,7 @@ impl ComposeGateway {
         .expect("derived gateway")
     }
 
+    #[cfg(target_os = "linux")]
     pub fn address(&self) -> Ipv4Addr {
         self.address
     }
@@ -65,6 +68,7 @@ pub struct Placement {
     deadline: Instant,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Placement {
     pub fn ttl(&self, now: u64) -> u32 {
         self.expires_at
@@ -98,7 +102,9 @@ pub struct ServiceSnapshot {
 struct View {
     address: Ipv6Addr,
     peers: BTreeSet<IpAddr>,
-    servers: BTreeMap<DeviceId, (IpAddr, tako_network::SshPublicKey)>,
+    servers: BTreeMap<DeviceId, (IpAddr, tako_network::EnrollmentRequest)>,
+    #[cfg(any(target_os = "linux", test))]
+    server_names: BTreeMap<String, Ipv6Addr>,
     placements: BTreeMap<AppEnv, Vec<Placement>>,
     observed_at: u64,
     valid_until: u64,
@@ -130,10 +136,6 @@ impl ServiceDirectory {
             envelope: None,
             clock_floor: 0,
         }
-    }
-
-    pub fn network(&self) -> &NetworkId {
-        &self.network
     }
 
     pub fn clear(&mut self) {
@@ -186,28 +188,40 @@ impl ServiceDirectory {
         let effective = registry.effective_members(now).map_err(|e| e.to_string())?;
         let local = effective
             .get(&self.local_server)
-            .filter(|m| matches!(m.kind, MemberKind::Server(_)) && m.permissions.server_admin)
+            .filter(|m| matches!(m.kind, MemberKind::Server(_)) && m.permissions.is_full())
             .ok_or("local server is not admitted")?;
         let address = self.network.address(&local.request.wg_public_key);
         let mut peers = BTreeSet::new();
         let mut servers = BTreeMap::new();
+        #[cfg(any(target_os = "linux", test))]
+        let mut server_names = BTreeMap::new();
+        #[cfg(any(target_os = "linux", test))]
+        let mut ambiguous = BTreeSet::new();
         let mut valid_until = now.saturating_add(MAX_LEASE_SECONDS);
         for member in effective.values() {
             if matches!(member.kind, MemberKind::Server(_))
-                && member.permissions.server_admin
+                && member.permissions.is_full()
                 && member.wg_verified
             {
                 servers.insert(
                     member.device_id.clone(),
                     (
                         IpAddr::V6(self.network.address(&member.request.wg_public_key)),
-                        member.request.ssh_public_key.clone(),
+                        member.request.clone(),
                     ),
                 );
             }
-            peers.insert(IpAddr::V6(
-                self.network.address(&member.request.wg_public_key),
-            ));
+            let member_address = self.network.address(&member.request.wg_public_key);
+            peers.insert(IpAddr::V6(member_address));
+            // Older registries may contain duplicate names; never guess between them.
+            #[cfg(any(target_os = "linux", test))]
+            if let (MemberKind::Server(_), Some(label)) = (
+                &member.kind,
+                tako_network::services::server_label(member.request.name.as_str()),
+            ) && server_names.insert(label.clone(), member_address).is_some()
+            {
+                ambiguous.insert(label);
+            }
             if let Some(expiry) = member.expires_at {
                 valid_until = valid_until.min(expiry);
             }
@@ -266,10 +280,14 @@ impl ServiceDirectory {
         for placements in placements.values_mut() {
             placements.sort_by_key(|p| p.address);
         }
+        #[cfg(any(target_os = "linux", test))]
+        server_names.retain(|label, _| !ambiguous.contains(label));
         self.view = Some(View {
             address,
             peers,
             servers,
+            #[cfg(any(target_os = "linux", test))]
+            server_names,
             placements,
             observed_at: now,
             valid_until,
@@ -308,7 +326,7 @@ impl ServiceDirectory {
         target: &AppEnv,
         peer: IpAddr,
         now: u64,
-    ) -> Option<tako_network::SshPublicKey> {
+    ) -> Option<tako_network::EnrollmentRequest> {
         if call.network != self.network
             || call.destination != self.local_server
             || &call.target != target
@@ -325,6 +343,37 @@ impl ServiceDirectory {
         Some(key.clone())
     }
 
+    /// Every effective server's private address, by device ID.
+    pub(crate) fn server_addresses(&self, now: u64) -> Vec<(String, IpAddr)> {
+        self.current(now).map_or_else(Vec::new, |view| {
+            view.servers
+                .iter()
+                .map(|(id, (address, _))| (id.to_string(), *address))
+                .collect()
+        })
+    }
+
+    /// The private address of an effective server of the network, by device ID.
+    pub(crate) fn server_address_by_id(&self, server: &str, now: u64) -> Option<IpAddr> {
+        let view = self.current(now)?;
+        view.servers
+            .iter()
+            .find(|(id, _)| id.to_string() == server)
+            .map(|(_, (address, _))| *address)
+    }
+
+    /// Whether `peer` is the private address of an effective server.
+    pub(crate) fn is_server_address(&self, peer: IpAddr, now: u64) -> bool {
+        self.current(now)
+            .is_some_and(|view| view.servers.values().any(|(address, _)| *address == peer))
+    }
+
+    /// Current WireGuard address of the uniquely named server.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn server_address(&self, label: &str, now: u64) -> Option<Ipv6Addr> {
+        self.current(now)?.server_names.get(label).copied()
+    }
+
     pub fn admits(&self, destination: IpAddr, peer: IpAddr, now: u64) -> bool {
         let Some(view) = self.current(now) else {
             return false;
@@ -336,6 +385,7 @@ impl ServiceDirectory {
                 .is_some_and(|g| g.admits(destination, peer))
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn admits_dns(&self, destination: IpAddr, peer: IpAddr, now: u64) -> bool {
         self.gateway
             .as_ref()
@@ -352,9 +402,9 @@ impl ServiceDirectory {
     ) -> PrivateRoute {
         let destination = destination.to_canonical();
         let peer = peer.to_canonical();
-        let app = match classify_host(authority, &self.network) {
+        let app = match classify_host(authority) {
             ServiceHost::Public => return PrivateRoute::Public,
-            ServiceHost::Reserved => return PrivateRoute::Forbidden,
+            ServiceHost::Reserved | ServiceHost::Server(_) => return PrivateRoute::Forbidden,
             ServiceHost::App(app) => app,
         };
         if !self.admits(destination, peer, now) {

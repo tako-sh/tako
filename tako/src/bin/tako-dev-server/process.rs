@@ -42,7 +42,18 @@ pub(crate) async fn monitor_handoff_pid(
     pid: u32,
 ) {
     let sysinfo_pid = sysinfo::Pid::from_u32(pid);
-    let mut sys = sysinfo::System::new();
+    let mut sys = match sysinfo::System::new() {
+        Ok(sys) => sys,
+        Err(error) => {
+            tracing::warn!(
+                config_path = %config_path,
+                pid = pid,
+                error = %error,
+                "cannot monitor handoff'd process"
+            );
+            return;
+        }
+    };
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
 
@@ -377,10 +388,9 @@ pub(crate) fn create_readiness_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 #[cfg(unix)]
 fn create_bootstrap_pipe(
     token: &str,
-    secrets: &std::collections::HashMap<String, String>,
-    storages: &std::collections::HashMap<String, tako_core::StorageBinding>,
+    bindings: tako_core::bootstrap::Bindings<'_>,
 ) -> std::io::Result<(OwnedFd, std::thread::JoinHandle<std::io::Result<()>>)> {
-    let bytes = tako_core::bootstrap::envelope_bytes(token, secrets, storages);
+    let bytes = tako_core::bootstrap::envelope_bytes(token, bindings);
     tako_spawn::create_payload_pipe(bytes)
 }
 
@@ -411,6 +421,39 @@ async fn activate_after_readiness(
     #[cfg(unix)] readiness_fd: Option<OwnedFd>,
     #[cfg(not(unix))] _readiness_fd: Option<()>,
 ) -> Result<(), String> {
+    if let Some(runtime) = &app.compose {
+        let containers = runtime.containers().await?;
+        let mut ports = std::collections::HashMap::new();
+        for (service, settings) in runtime.config.routed_services(runtime.local_environment()) {
+            let port = containers
+                .iter()
+                .find(|c| c.service == service && c.healthy())
+                .and_then(|c| c.port)
+                .ok_or_else(|| format!("Compose service '{service}' has no ready upstream"))?;
+            for route in settings.routes() {
+                ports.insert(route, port);
+            }
+        }
+        let mut s = state.lock().unwrap();
+        let port = ports.values().next().copied().unwrap_or(0);
+        let hosts: Vec<_> = ports.keys().cloned().collect();
+        let old_hosts = if let Some(app) = s.apps.get_mut(config_path) {
+            app.upstream_port = port;
+            std::mem::replace(&mut app.hosts, hosts.clone())
+        } else {
+            Vec::new()
+        };
+        if let Some(mdns) = &mut s.mdns {
+            for host in old_hosts {
+                mdns.unpublish(crate::route_pattern::split_route_pattern(&host).0);
+            }
+            for host in &hosts {
+                mdns.publish(crate::route_pattern::split_route_pattern(host).0);
+            }
+        }
+        s.routes.activate_compose(route_id, ports);
+        return Ok(());
+    }
     #[cfg(unix)]
     if let Some(fd) = readiness_fd {
         let readiness = wait_for_readiness(fd);
@@ -499,8 +542,15 @@ async fn spawn_app(
     #[cfg(unix)]
     let write_raw: Option<std::os::fd::RawFd> = readiness_pipe.as_ref().map(|(_, w)| w.as_raw_fd());
     #[cfg(unix)]
-    let (bootstrap_read, bootstrap_writer) =
-        create_bootstrap_pipe(&app.bootstrap_token, &app.secrets, &app.storages)?;
+    let (bootstrap_read, bootstrap_writer) = create_bootstrap_pipe(
+        &app.bootstrap_token,
+        tako_core::bootstrap::Bindings {
+            secrets: &app.secrets,
+            storages: &app.storages,
+            databases: &app.databases,
+            kv: &app.kv,
+        },
+    )?;
     #[cfg(unix)]
     let bootstrap_raw: std::os::fd::RawFd = bootstrap_read.as_raw_fd();
 
@@ -558,9 +608,16 @@ async fn spawn_app(
     #[cfg(unix)]
     {
         drop(bootstrap_read);
-        bootstrap_writer
-            .join()
-            .map_err(|_| std::io::Error::other("bootstrap writer thread panicked"))??;
+        // An app may read its bootstrap only when first needed (the Rust SDK
+        // reads it on first use), after it is ready; the spawn does not wait
+        // for the whole payload to be taken.
+        std::thread::spawn(move || match bootstrap_writer.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "app stopped before reading its bootstrap");
+            }
+            Err(_) => tracing::warn!("bootstrap writer thread panicked"),
+        });
     }
 
     // Keep the read end; dropping the write end (OwnedFd) closes it in the parent
@@ -734,8 +791,8 @@ pub(crate) async fn stale_app_cleanup_loop(state: Arc<Mutex<State>>) {
             removed.extend(
                 s.apps
                     .iter()
-                    .filter(|(key, app)| {
-                        app.compose.is_some() && !std::path::Path::new(key).exists()
+                    .filter(|(_, app)| {
+                        app.compose.is_some() && !std::path::Path::new(&app.config_file).exists()
                     })
                     .map(|(key, _)| key.clone()),
             );
@@ -751,15 +808,32 @@ pub(crate) async fn stale_app_cleanup_loop(state: Arc<Mutex<State>>) {
                 tracing::warn!(%error, "failed to stop stale Compose app; will retry");
                 continue;
             }
-            let mut s = state.lock().unwrap();
-            s.events.forget_app(&config_path);
-            if let Some(app) = s.apps.remove(&config_path) {
-                if let Some(pid) = app.pid {
-                    kill_app_process(pid);
-                }
-                state::remove_pid_file(&app.project_dir, &config_path);
+            let (app_name, workflows) = {
+                let mut s = state.lock().unwrap();
+                s.events.forget_app(&config_path);
+                let app_name = s.apps.remove(&config_path).map(|app| {
+                    if let Some(pid) = app.pid {
+                        kill_app_process(pid);
+                    }
+                    state::remove_pid_file(&app.project_dir, &config_path);
+                    app.name
+                });
+                s.routes.remove_app(&format!("reg:{config_path}"));
+                (app_name.unwrap_or_default(), s.workflows.clone())
+            };
+            // As an unregistration does: the app's workers and its workflow
+            // database go with it.
+            if let Some(workflows) = workflows
+                && !app_name.is_empty()
+            {
+                workflows.stop(&app_name, Duration::from_secs(1)).await;
+                workflows.stop_pinned_socket(&app_name).await;
             }
-            s.routes.remove_app(&format!("reg:{config_path}"));
+            crate::databases::release(&config_path).await;
+            crate::kv::release(&config_path).await;
+            let channels = state.lock().unwrap().channels.clone();
+            crate::dev_channels::release(channels.as_ref(), &config_path).await;
+            crate::dev_workflows::release(&config_path, &app_name).await;
         }
     }
 }

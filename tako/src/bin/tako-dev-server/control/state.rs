@@ -18,6 +18,8 @@ pub(crate) struct State {
     pub(crate) local_dns_enabled: bool,
     pub(crate) local_dns_port: u16,
 
+    /// Public CA of the running loopback proxy, used only for tunnel forwarding.
+    pub(crate) proxy_ca_pem: Option<String>,
     pub(crate) listen_port: u16,
     pub(crate) listen_addr: String,
     pub(crate) advertised_ip: String,
@@ -46,6 +48,11 @@ pub(crate) struct State {
     /// exists while there's real work, and every wake re-spawns it
     /// (picking up whatever code the user just edited, no watcher needed).
     pub(crate) workflows: Option<Arc<tako_workflows::WorkflowManager>>,
+
+    /// The channel stores the proxy and internal socket share. `Some` once
+    /// `main` constructs them; each registration hands its app a replay
+    /// database.
+    pub(crate) channels: Option<crate::dev_channels::DevChannelStore>,
 }
 
 impl State {
@@ -67,6 +74,7 @@ impl State {
             routes,
             local_dns_enabled,
             local_dns_port,
+            proxy_ca_pem: None,
             listen_port,
             listen_addr,
             advertised_ip,
@@ -81,6 +89,7 @@ impl State {
             tunnel_lifecycles: std::collections::HashMap::new(),
             internal_socket: None,
             workflows: None,
+            channels: None,
         }
     }
 

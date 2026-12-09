@@ -38,6 +38,22 @@ tako dev
 
 On macOS, doctor checks the dev proxy, boot helper, loopback alias, launchd load state, local DNS, and TCP reachability on the loopback HTTP/HTTPS ports.
 
+## `tako ssh` Cannot Reach a Server
+
+`tako ssh` needs the server's WireGuard UDP endpoint, not public TCP port 22. Run:
+
+```bash
+tako doctor
+```
+
+The network section reports each server's handshake:
+
+- **no reply**: UDP to the endpoint isn't getting through. Allow inbound UDP on the WireGuard port (default `51820`) in the server firewall and the provider's security group, and check that your current network allows outbound UDP. If those are open, the server may not have applied this device's membership yet; it drops handshakes from unknown devices without answering.
+- **refused**: nothing is listening on that UDP port, or a firewall is rejecting it. Check that `tako-server` is running and that the advertised endpoint is the server's current public address.
+- **reachable** but `tako ssh` still fails: the server's private SSH listener did not answer. Check `tako-server` on that host.
+
+There is no relay for servers behind NAT or networks that block UDP. Use the provider console or root SSH to recover access.
+
 ## `.test` Hostnames Do Not Resolve
 
 Tako manages DNS for `.test` and `.tako.test` only. External development routes are routed by the proxy but must resolve to your machine through your own DNS or tunnel setup.
@@ -65,14 +81,14 @@ Deploy performs validation before build work starts. Check for:
 - Missing or invalid server `arch`/`libc` metadata. Check that the enrolled host uses a supported Linux architecture and glibc.
 - Expired app secrets, S3 credentials, or provider credentials.
 - Missing `ssl.cloudflare` for wildcard Let's Encrypt routes or Cloudflare SSL.
-- Missing `postgres_url` for shared multi-server workflows. Native channel, presence, and store delivery do not require it; see [workflow storage](/workflows/).
+- No workflow database on a multi-server network. Create one with `tako db create` and set `[envs.<env>.workflows].db`; see [workflow storage](/workflows/#storage-and-multiple-servers).
 - Local storage used in a multi-server deploy environment.
 
 Use:
 
 ```bash
-tako credentials list
-tako secrets list
+tako credential list
+tako secret list
 tako network server list
 ```
 
@@ -109,14 +125,14 @@ web  healthy 0/0  production  abc123
 
 Read the app's output with `tako logs --env production --days 1`. `tako status --json` reports the same fields under `recovery`. The server keeps retrying on its own; a fixed deploy or `tako scale` starts new instances at once without waiting for the backoff. The `Restarts` row clears once the app has stayed healthy, or idle, for about a minute.
 
-A deploy or release command that arrives while the server is repairing the app can fail with `Automatic recovery of <app> is in progress; retry in a moment.` Retry the command: recovery pauses for about a minute after turning a command away, so the retry gets through as soon as the current repair step ends. `tako secrets sync` publishes network state without restarting the app and does not take this app lock.
+A deploy or release command that arrives while the server is repairing the app can fail with `Automatic recovery of <app> is in progress; retry in a moment.` Retry the command: recovery pauses for about a minute after turning a command away, so the retry gets through as soon as the current repair step ends. `tako secret sync` publishes network state without restarting the app and does not take this app lock.
 
 ## TLS Or Certificate Problems
 
 Let's Encrypt exact routes use HTTP-01 by default, so public port 80 must reach the server's HTTP listener. If you use wildcard routes, or if exact routes should use DNS-01, set:
 
 ```bash
-tako credentials set ssl.cloudflare --env production
+tako credential set ssl.cloudflare --env production
 ```
 
 For `ssl = "cloudflare"`, use a Cloudflare token with Origin CA certificate edit permission. Cloudflare Origin CA certificates are intended for Cloudflare-proxied traffic; direct browser connections to the origin will not trust them.
@@ -145,17 +161,17 @@ Remote fetch failures are command failures, not empty log results.
 Logs show each attempt's output. To see where a run stopped, read its stored state:
 
 ```bash
-tako workflows list --env production --status dead
-tako workflows show <run-id> --env production
+tako workflow list --env production --status dead
+tako workflow show <run-id> --env production
 ```
 
-`show` lists the saved steps and the stored error. The run failed after its last saved step. Fix the cause, then `tako workflows retry <run-id> --env production` resumes it with a fresh retry budget. A `pending` run with no due time is waiting for a signal; check its waits. A `running` run whose worker was lost is reclaimed 60 seconds after its last heartbeat.
+`show` lists the saved steps and the stored error. The run failed after its last saved step. Fix the cause, then `tako workflow retry <run-id> --env production` resumes it with a fresh retry budget. A `pending` run with no due time is waiting for a signal; check its waits. A `running` run whose worker was lost is reclaimed 60 seconds after its last heartbeat.
 
-These commands work against deployed environments only. When servers keep separate workflow state, a server that cannot be reached is reported as a warning and its runs are missing from the list. See [Inspect and repair runs](/workflows/#inspect-and-repair-runs).
+These commands work against deployed environments only. Every server of the environment shares the same runs; a server that cannot be reached is reported as a warning and the next one is asked. See [Inspect and repair runs](/workflows/#inspect-and-repair-runs).
 
 ## Backups Fail
 
-Backups require a private S3-compatible storage resource and current storage credentials:
+Hosted database and KV store backups require a private S3-compatible storage resource and current storage credentials:
 
 ```toml
 [envs.production]
@@ -165,32 +181,51 @@ backup = { storage = "private_backups" }
 Set or rotate credentials with:
 
 ```bash
-tako storages credentials private_backups --env production
-tako backups status --env production
-tako backups now --env production
+tako storage credentials private_backups --env production
+tako deploy --env production
 ```
 
 Backup storage must not use `public_base_url`, and `local` cannot be used as a backup target.
 
+For a hosted database, check `backup.last_error` and `backup.replicated_at_unix_secs` in `tako db status <name> --json`. Its backups use the storage named in `[db.<name>].backup`, or else the environment's `backup.storage`; deploy as an administrator after changing it or its credentials so the database's server receives them. Then capture a full snapshot with `tako db backup <name>`. While storage fails, the server keeps the captures on its disk and retries at most 15 minutes apart. A restore needs free space for about three times what it downloads on the server, beyond what other restores and transfers in progress there hold.
+
+## Database Requests Fail
+
+`tako.db.<binding>` is `undefined` (or `GetDB` reports false) when the environment does not bind that name: check `[envs.<env>].db` and deploy. A `401` means the token is not valid on this server, usually from a connection copied from another environment or session. A `503` means the database is being restored, imported, or removed; retry. For a database on another server, a `503` saying the database's server has not granted this app access means the binding has no grant key yet: deploy the environment as an administrator. A `403` from the database's server means it holds no grant for the environment, for example after the database was deleted and recreated: deploy as an administrator again. A `502` means this server could not reach the database's server over the private network: check `tako network status --json`. A deploy that fails migrating a database names the migration and SQLite's error; fix it in a new migration file (or restore the edited file, when it says an applied migration changed) and deploy again. A deploy that says the network has no database with a bound name needs `tako db create <name>`, or a binding to one of the names `tako db list` shows. See [Databases](/databases/#limits-and-security).
+
+## KV Store Requests Fail
+
+`tako.kv.<binding>` is `undefined` (or `GetKV` reports false, or `tako::kv` returns `None`) when the environment does not bind that name: check `[envs.<env>].kv` and deploy. `tako.kv requires a Tako runtime with an internal socket` (Go and Rust: `KV stores require the Tako runtime`) means the process has no internal socket: run it under `tako dev`, `tako run`, or a native deploy; container and Compose releases cannot use KV stores yet.
+
+Rejections carry a reason (`TakoError.reason` in JavaScript, `errors.Is` in Go, `ErrorCode::of` in Rust):
+
+- `invalid_request`: an empty key, a key over 1 KiB, a value over 256 KiB of JSON, or a TTL of zero. Retrying cannot succeed.
+- `unavailable` with `This app's KV binding changed or was removed`: a deploy changed or revoked the binding, or the token belongs to another app environment. Processes of the new release use the new binding; old ones stop once they drain.
+- `unavailable` with `has not granted this app access`, or `The KV store's server refused this app`: the store's server holds no grant for the environment, for example after the store was deleted and recreated. Deploy the environment again from a full client.
+- `unavailable` with `not reachable`: this server could not reach the store's server over the private network. Check `tako network status --json`.
+- `unavailable` with `not serving the KV store right now`: the store's server is restarting or opening the store. Retry.
+
+A deploy that says the network has no KV store with a bound name needs `tako kv create <name>`, or a binding to one of the names `tako kv list` shows; one that says the name is a SQLite database needs the binding moved to `databases`. `tako kv import` refuses a file that is not a `tako kv export` file, and changes nothing. A write that fails with `KV storage error` and no reason usually means the store's server is out of disk space: free space there, or delete keys and give the rest a TTL. See [KV stores](/kv/#limits-and-security).
+
 ## Secret Or Credential Key Problems
 
-For shared network values, check `tako network status --json`, device permissions, and `tako network sync` first. A newly enrolled administrator can decrypt published values; a scoped client can decrypt app secrets only for its granted app/environments. Unpublished drafts remain on the original worktree.
+For values in the network state, check `tako network status --json`, device permissions, and `tako network sync` first. A newly enrolled full client can decrypt the network state; a deploy client cannot decrypt any of it. Unpublished drafts remain on the original worktree.
 
 For a legacy tracked secret file or local encrypted draft with a missing environment key, recover the original key:
 
 ```bash
-tako secrets key import --env production
+tako secret key import --env production
 ```
 
-Use `--passphrase --env production` if the original key came from a passphrase. Import validates existing ciphertext before installing the key and does not need to decrypt the shared cache first. Keep the legacy file or local drafts while recovering; generating a replacement key does not decrypt them. Once the original key is available, migrate a tracked file with `tako secrets migrate`, then publish with `tako secrets sync --env production`.
+Use `--passphrase --env production` if the original key came from a passphrase. Import validates existing ciphertext before installing the key and does not need to decrypt the shared cache first. Keep the legacy file or local drafts while recovering; generating a replacement key does not decrypt them. Once the original key is available, migrate a tracked file with `tako secret migrate`, then publish with `tako secret sync --env production`.
 
-If Tako reports that local drafts are bound to another app or network, confirm the selected `--config` file and its environment's network ID. Files in the same directory share `.tako/` state. Use a separate worktree or directory for a different target while preserving the original drafts. See [alternate configurations](/secrets/#use-an-alternate-configuration).
+If Tako reports unpublished secrets for another network or app, this checkout has drafts for the environment's previous network or for another app. Confirm the selected `--config` file and its `[envs.<env>].network`. Publish the drafts with `tako secret sync --env <env> --network <old>`, or remove them; published drafts follow the environment on their own. Files in the same directory share `.tako/` state. See [Move an environment to another network](/secrets/#move-an-environment-to-another-network) and [alternate configurations](/secrets/#use-an-alternate-configuration).
 
 On macOS, iCloud Keychain storage requires the signed `Tako.app` CLI. If Keychain entitlement is unavailable, reinstall Tako with the official installer.
 
 ## Server Commands Fail
 
-Normal app operations use signed, pinned HTTPS with an enrolled device identity. SSH is used for setup, repair, reload, upgrade, and uninstall flows.
+Normal app operations use signed, pinned HTTPS with an enrolled device identity. SSH is used for setup, repair, reload, upgrade, and remove flows.
 
 If a server is unreachable:
 
@@ -202,4 +237,6 @@ Use `tako network server add admin@host --network <network>` to install and enro
 
 Check network membership (`tako network status <network> --json`), HTTPS reachability, device permissions, and SSH recovery access before choosing a repair action. Reload requires a reachable host and is not a diagnostic probe; follow [Servers](/servers/) for maintenance.
 
-If a network or server name is ambiguous, inspect `tako network list --json` and `tako network server list --json`. Select the network by its stable ID or copy the full maintenance selector shown for the server. Do not rename or revoke a device merely to resolve a local name collision.
+If a command says this machine has several networks, pass `--network` with one of the aliases it lists, or run it in a terminal to choose. Inspect `tako network list --json` for aliases and IDs and `tako network server list --json` for full `<alias>/<server>` maintenance selectors. Two networks with the same shared name get different aliases; change one with `tako network rename <alias> <new-alias>`, which affects only this machine. Do not revoke a device to resolve a name collision.
+
+If a command says an environment uses a network this machine hasn't joined, check `[envs.<env>].network` in the selected TOML config. Join it with `tako network join`, or pass `--network` to use another network for that run. The config accepts only a stable 32-character lowercase hexadecimal network ID, not a local alias.

@@ -1,4 +1,4 @@
-# Tunnel protocol v2 measurements — 2026-10-29
+# Tunnel byte-window measurements — 2026-10-29
 
 The byte window fixes sensitivity to tiny response fragments and gives a fixed
 payload budget. It is **not a general latency improvement**: faster producers
@@ -19,7 +19,7 @@ need their own measurements before adoption.
 ## Method
 
 Baseline: `tako-sh/tako@4ed58f24`, with the benchmark harness added and no transport
-changes. Candidate: the accompanying v2 implementation. Both used Rust 1.99,
+changes. Candidate: the accompanying byte-window implementation. Both used Rust 1.99,
 the unoptimized test profile, and the same managed Linux host. The public
 WebSocket is plain TCP inside the fixture; the local app serves HTTPS.
 
@@ -76,5 +76,5 @@ window further without workload-specific evidence.
 - Website check is blocked by the existing `website/scripts/verify.ts:206`
   TypeScript TS7022 error; rendered verification has no built `dist/index.html`.
 
-Deploy the relay and matching dev server together: the subprotocol is now
-`tako-tunnel-v2`; older clients receive HTTP 426. Deployment was not performed.
+The relay and dev server share the `tako-tunnel-v0` subprotocol and change
+together. Deployment was not performed as part of these measurements.

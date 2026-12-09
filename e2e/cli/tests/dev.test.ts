@@ -3,7 +3,17 @@
  * Skipped unless TAKO_DEV_E2E=1 is set.
  */
 import { describe, test, expect } from "bun:test";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, cpSync, symlinkSync } from "fs";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  cpSync,
+  symlinkSync,
+  writeFileSync,
+  renameSync,
+} from "fs";
 import { join, resolve } from "path";
 import { tmpdir } from "os";
 
@@ -13,6 +23,7 @@ const TAKO_BIN =
   resolve(import.meta.dirname, "..", "..", "..", "target", "debug", "tako");
 const FIXTURES_DIR = resolve(import.meta.dirname, "..", "..", "fixtures", "javascript");
 const SDK_DIR = resolve(import.meta.dirname, "..", "..", "..", "sdk", "javascript");
+const CLI_MODULES = resolve(import.meta.dirname, "..", "node_modules");
 
 function safeRead(path: string): string {
   try {
@@ -33,19 +44,12 @@ function prepareFixture(name: string) {
   const sdkLink = join(pd, "node_modules", "tako.sh");
   rmSync(sdkLink, { recursive: true, force: true });
   symlinkSync(SDK_DIR, sdkLink);
-  // An install also links the SDK's bin entries. A release build of `tako`
-  // runs the type generators through them, and dev refuses to start when
-  // generation fails.
-  const bin = join(pd, "node_modules", ".bin");
-  mkdirSync(bin, { recursive: true });
-  for (const [name, script] of [
-    ["tako-sh-gen-channel-types", "gen-channel-types.mjs"],
-    ["tako-sh-gen-network-types", "gen-network-types.mjs"],
-    ["tako-sh-gen-store-types", "gen-store-types.mjs"],
-  ] as const) {
-    symlinkSync(join("..", "tako.sh", "dist", script), join(bin, name));
-  }
-
+  // Fixtures reach their database bindings through @libsql/client.
+  mkdirSync(join(pd, "node_modules", "@libsql"), { recursive: true });
+  symlinkSync(
+    join(CLI_MODULES, "@libsql", "client"),
+    join(pd, "node_modules", "@libsql", "client"),
+  );
   const lf = join(tempDir, "dev.log");
   return { tempDir, pd, lf };
 }
@@ -191,6 +195,122 @@ async function waitForAppPid(lf: string, timeoutMs = 30_000): Promise<number> {
 }
 
 describe.skipIf(SKIP)("tako dev fixtures", () => {
+  test("custom environments coexist and restart/stop independently", async () => {
+    const { tempDir, pd } = prepareFixture("bun");
+    const appName = `dev-env-${"a".repeat(47)}`;
+    // Exercise explicit config selection without a default tako.toml.
+    renameSync(join(pd, "tako.toml"), join(pd, "app.toml"));
+    writeFileSync(
+      join(pd, "app.toml"),
+      `
+name = "${appName}"
+runtime = "bun"
+[vars.development]
+GREETING = "development"
+[vars.test-e2e]
+GREETING = "test"
+[envs.development]
+db = { main = "same-name" }
+[envs.test-e2e]
+# An external-only route keeps the generated local default enabled.
+route = "test-e2e.example.com"
+db = { main = "same-name" }
+`,
+    );
+    mkdirSync(join(pd, "migrations"), { recursive: true });
+    writeFileSync(join(pd, "migrations/001_items.sql"), "CREATE TABLE items (value TEXT);");
+    writeFileSync(
+      join(pd, "index.ts"),
+      `
+import { tako } from "tako.sh";
+import { createClient } from "@libsql/client";
+export default async function fetch(request: Request) {
+  const db = createClient(tako.db.main);
+  try {
+    if (request.method === "POST") await db.execute("INSERT INTO items VALUES ('item')");
+    const result = await db.execute("SELECT count(*) AS count FROM items");
+    return Response.json({ env: tako.env, greeting: process.env.GREETING,
+      secret: tako.secrets.TEST_VALUE, envSecret: tako.secrets.ENV,
+      dataDir: process.env.TAKO_DATA_DIR,
+      count: Number(result.rows[0].count), pid: process.pid });
+  } finally { db.close(); }
+}
+`,
+    );
+    async function cli(args: string[], stdin?: string) {
+      const proc = Bun.spawn([TAKO_BIN, "-c", "app.toml", ...args, "--json"], {
+        cwd: pd,
+        env: { ...process.env, NO_COLOR: "1" },
+        stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(code, `${stdout}\n${stderr}`).toBe(0);
+      return JSON.parse(stdout);
+    }
+    async function snapshot(url: string, method = "GET") {
+      const response = await fetch(url, {
+        method,
+        // @ts-ignore - Bun extension: local dev CA.
+        tls: { rejectUnauthorized: false },
+      });
+      expect(response.status).toBe(200);
+      return response.json();
+    }
+    try {
+      await cli(["secret", "set", "TEST_VALUE", "--env", "development"], "dev-secret");
+      await cli(["secret", "set", "TEST_VALUE", "--env", "test-e2e"], "test-secret");
+      await cli(["secret", "set", "ENV", "--env", "test-e2e"], "production");
+      await cli(["secret", "set", "TAKO_DATA_DIR", "--env", "test-e2e"], "not-the-runtime-dir");
+      const dev = await cli(["dev", "--background"]);
+      const test = await cli(["dev", "--env", "test-e2e", "--background"]);
+      expect(test.url).not.toBe(dev.url);
+      expect(new URL(test.url).hostname.endsWith(".test")).toBe(true);
+      const normal = await snapshot(dev.url, "POST");
+      const isolated = await snapshot(test.url);
+      expect(normal).toMatchObject({
+        env: "development",
+        greeting: "development",
+        secret: "dev-secret",
+        count: 1,
+      });
+      expect(isolated).toMatchObject({
+        env: "test-e2e",
+        greeting: "test",
+        secret: "test-secret",
+        envSecret: "production",
+        count: 0,
+      });
+      expect(isolated.dataDir).not.toBe(normal.dataDir);
+      expect(isolated.dataDir).toEndWith("/.tako/data/envs/test-e2e/app");
+      const listed = await cli(["dev", "list", "--env", "test-e2e"]);
+      expect(listed.apps.filter((app: { name: string }) => app.name === test.app)).toHaveLength(1);
+      expect(listed.apps.every((app: { env: string }) => app.env === "test-e2e")).toBe(true);
+      await snapshot(test.url, "POST");
+      await cli(["dev", "--env", "test-e2e", "--restart", "--background"]);
+      expect(await snapshot(dev.url)).toMatchObject({ pid: normal.pid, count: 1 });
+      expect(await snapshot(test.url)).toMatchObject({ count: 1, env: "test-e2e" });
+      expect((await snapshot(test.url)).pid).not.toBe(isolated.pid);
+      await cli(["dev", "stop", "--env", "test-e2e"]);
+      expect(await snapshot(dev.url)).toMatchObject({ pid: normal.pid, count: 1 });
+      expect(
+        (await cli(["dev", "list", "--env", "test-e2e"])).apps.some(
+          (app: { name: string }) => app.name === test.app,
+        ),
+      ).toBe(false);
+    } finally {
+      for (const env of ["test-e2e", "development"]) {
+        await cli(["dev", "stop", "--env", env]).catch(() => {});
+      }
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
   for (const runtime of ["bun", "node"]) {
     test(`${runtime}: starts and serves HTTP`, async () => {
       const { tempDir, pd, lf } = prepareFixture(runtime);
@@ -304,6 +424,89 @@ describe.skipIf(SKIP)("tako dev fixtures", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   }, 120_000);
+
+  test("channels-workflows: a signal sent before the run waits is kept for the wait", async () => {
+    const { tempDir, pd, lf } = prepareFixture("channels-workflows");
+    const proc = startDev(pd, lf);
+    try {
+      const devUrl = await waitForApp(lf);
+      await waitForHttpOk(devUrl, lf);
+      const runId = `approval-${Date.now()}`;
+
+      const enqueued = await postJsonWhenReady(
+        devUrl,
+        "/approval",
+        { id: runId, settleMs: 5_000 },
+        lf,
+      );
+      expect(await enqueued.json()).toMatchObject({ ok: true, runId });
+      // The run is still sleeping: the signal must be buffered, not dropped.
+      const early = await postJson(devUrl, "/signal", {
+        runId,
+        event: "decision",
+        payload: { approved: true },
+      });
+      expect(await early.json()).toMatchObject({ ok: true, status: "buffered" });
+      const duplicate = await postJson(devUrl, "/signal", {
+        runId,
+        event: "decision",
+        payload: { approved: false },
+      });
+      expect(await duplicate.json()).toMatchObject({ status: "duplicate" });
+
+      let outcome: { status: string; result?: unknown } = { status: "timeout" };
+      const deadline = Date.now() + 60_000;
+      while (outcome.status === "timeout" && Date.now() < deadline) {
+        outcome = await (await postJson(devUrl, "/approval/result", { id: runId })).json();
+      }
+      expect(outcome, safeRead(lf)).toMatchObject({
+        status: "succeeded",
+        result: { approved: true },
+      });
+
+      const late = await postJson(devUrl, "/signal", { runId, event: "decision", payload: {} });
+      expect(await late.json()).toMatchObject({ status: "finished" });
+    } finally {
+      try {
+        process.kill(proc.pid, "SIGKILL");
+      } catch {}
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  test("channels-workflows: Store writes persist in the dev database binding", async () => {
+    const { tempDir, pd, lf } = prepareFixture("channels-workflows");
+    const proc = startDev(pd, lf);
+    try {
+      const devUrl = await waitForApp(lf);
+      await waitForHttpOk(devUrl, lf);
+      const message = `stored-${Date.now()}`;
+      const headers = { authorization: "Bearer e2e", "content-type": "application/json" };
+      const write = await fetch(appUrl(devUrl, "/store/messages"), {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ chatId: "chat-a", message }),
+        // @ts-ignore - Bun extension: skip TLS verification for the self-signed dev CA.
+        tls: { rejectUnauthorized: false },
+      });
+      expect(write.status).toBe(200);
+      const params = encodeURIComponent(JSON.stringify({ chat: { id: "chat-a" } }));
+      const read = await fetch(appUrl(devUrl, `/_tako/stores/messages?params=${params}`), {
+        headers,
+        // @ts-ignore - Bun extension: skip TLS verification for the self-signed dev CA.
+        tls: { rejectUnauthorized: false },
+      });
+      expect(read.status).toBe(200);
+      const body = (await read.json()) as { data: { messages: { message: string }[] } };
+      expect(body.data.messages.map((row) => row.message)).toContain(message);
+      expect(existsSync(join(pd, ".tako", "data", "databases", "messages.sqlite"))).toBe(true);
+    } finally {
+      try {
+        process.kill(proc.pid, "SIGKILL");
+      } catch {}
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }, 90_000);
 
   test("presence: joins and removes disconnected tabs", async () => {
     const { tempDir, pd, lf } = prepareFixture("channels-workflows");

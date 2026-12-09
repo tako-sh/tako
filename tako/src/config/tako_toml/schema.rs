@@ -88,6 +88,16 @@ pub struct TakoToml {
     #[serde(default)]
     pub storages: HashMap<String, StorageResourceConfig>,
 
+    /// [db.*] sections - per-database settings for the Tako-hosted SQLite
+    /// databases this project binds in `[envs.<env>].db`.
+    #[serde(default, rename = "db")]
+    pub databases: HashMap<String, DatabaseResourceConfig>,
+
+    /// [kv.*] sections - per-store settings for the Tako-hosted KV stores
+    /// this project binds in `[envs.<env>].kv`.
+    #[serde(default)]
+    pub kv: HashMap<String, DatabaseResourceConfig>,
+
     /// Release hook run on the deploy leader before activation.
     /// Native releases use a packaged executable or Bun module.
     /// Can be overridden per environment via `[envs.<name>].release`.
@@ -161,8 +171,8 @@ pub struct BuildStage {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct EnvConfig {
-    /// Native network, identified by its stable 32-character hexadecimal ID
-    /// (see `tako network list`). Local aliases are not portable project configuration.
+    /// Native network's stable 32-character hexadecimal ID. Local aliases
+    /// belong to this machine and are never stored in project configuration.
     #[cfg_attr(test, schemars(regex(pattern = r"^[0-9a-f]{32}$")))]
     pub network: Option<String>,
 
@@ -174,7 +184,8 @@ pub struct EnvConfig {
     /// Multiple routes. Mutually exclusive with `route`.
     pub routes: Option<Vec<String>>,
 
-    /// Deployment targets. In a native network these are enrolled names or device IDs.
+    /// Deployment targets: enrolled server names or device IDs in the
+    /// environment's network. Omit to target every server in it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub servers: Vec<String>,
 
@@ -186,7 +197,30 @@ pub struct EnvConfig {
     #[serde(default)]
     pub storages: HashMap<String, String>,
 
-    /// Autopilot backup target for this environment.
+    /// Database bindings assigned to this environment.
+    ///
+    /// Key = app binding name exposed as `tako.db.<key>`.
+    /// Value = name of a database created with `tako db create`.
+    #[serde(default, rename = "db")]
+    pub databases: HashMap<String, String>,
+
+    /// KV store bindings assigned to this environment.
+    ///
+    /// Key = app binding name exposed as `tako.kv.<key>`.
+    /// Value = name of a KV store created with `tako kv create`. Binding
+    /// names are shared with `db`: each is used once per environment.
+    #[serde(default)]
+    pub kv: HashMap<String, String>,
+    /// Channel replay settings for this environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<ChannelsConfig>,
+
+    /// Workflow storage settings for this environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflows: Option<WorkflowsEnvConfig>,
+
+    /// Default backup storage of the hosted databases and KV stores this
+    /// environment binds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupConfig>,
 
@@ -211,19 +245,47 @@ pub struct EnvConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
+pub struct ChannelsConfig {
+    /// Hosted database name for channel replay, separate from app database bindings.
+    #[cfg_attr(test, schemars(regex(pattern = super::json_schema::DATABASE_NAME_PATTERN)))]
+    pub db: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowsEnvConfig {
+    /// Hosted database name for workflow runs, separate from app database bindings.
+    #[cfg_attr(test, schemars(regex(pattern = super::json_schema::DATABASE_NAME_PATTERN)))]
+    pub db: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct BackupConfig {
-    /// Private S3-compatible storage resource used for app data backups.
+    /// Private S3-compatible storage resource that receives the backups of
+    /// the hosted databases and KV stores this environment binds, unless
+    /// `[db.<name>]` or `[kv.<name>]` names another.
     pub storage: String,
-    /// SQLite paths relative to TAKO_DATA_DIR, captured continuously.
-    #[serde(default)]
-    pub databases: Vec<String>,
-    /// SQLite paths relative to the server's TAKO_SHARED_DATA_DIR.
-    #[serde(default)]
-    pub shared_databases: Vec<String>,
+}
+
+/// Settings for a Tako-hosted database, from `[db.<name>]`, or a KV
+/// store, from `[kv.<name>]`. The database itself, its server and access,
+/// live in the network's records; this table is needed only to override the
+/// environment's backup storage.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseResourceConfig {
+    /// Private S3-compatible storage resource that receives snapshots.
+    /// Defaults to the deploying environment's `backup.storage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
 }
 
 /// S3-compatible storage resource from [storages.*]. Credentials are stored
-/// encrypted in ignored local state and shared network records, not here.
+/// encrypted in the ignored local state and the network state, not here.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

@@ -8,6 +8,46 @@ Skills teach agents how to develop, deploy, verify, and debug Tako apps. MCP too
 let them inspect logs, diagnose local setup, manage deployments and servers, and
 use the same operations and credentials as the CLI.
 
+## Cloud environments
+
+In the environment's initialization script, run the standard installer as the
+agent user. If the environment checks out the Tako repository, run
+`sh scripts/initialize-cloud.sh` from its root. For an app repository, use:
+
+```bash
+set -e -o pipefail
+curl -fsSL https://tako.sh/install.sh | sh
+"$HOME/.local/bin/tako" --version
+```
+
+Include the installation directory (default `$HOME/.local/bin`) on the agent's
+runtime `PATH` so it can find both the CLI and the dev daemon. A public preview
+needs outbound HTTPS and WebSocket access to `tako.website`. Start one with
+`tako dev --tunnel --background --json` and open the ready record's `url`.
+After editing the app, add `--restart` and verify the change at that URL before
+sharing it. A tunnel preview needs no network identity.
+
+For deployment, create an identity on an authorized machine, replacing the
+example network and app/environment with your target:
+
+```bash
+tako network client add cloud-agent --network production --deploy shop/production --identity
+```
+
+Bind the output as the cloud secret `TAKO_CLIENT_IDENTITY` in the agent's
+runtime. Then `tako deploy --env production --ci` can deploy with the values
+already published on the server. A deploy-scoped identity cannot read secret
+values. A full client identity can manage published secrets. For an app that
+needs a development key, bind just that key as a cloud secret and pipe it into
+`tako secret set` before starting the preview:
+
+```bash
+printf '%s' "$DEV_API_KEY" | tako secret set API_KEY --env development
+```
+
+The `development` environment stores secrets locally. See [native network
+identities](/networks/) for permissions and revocation.
+
 ## Setup
 
 ```bash
@@ -106,7 +146,7 @@ Use `docs/framework-guides` to select a framework-specific topic. Use `docs/dock
 
 Tools have named arguments generated from the CLI's command definitions. Examples
 include `tako_doctor`, `tako_status`, `tako_logs`, `tako_deploy`, `tako_dev_list`,
-`tako_dev_logs`, `tako_secrets_set`, `tako_releases_rollback`, and `tako_run`. Tool descriptions and
+`tako_dev_logs`, `tako_secret_set`, `tako_release_rollback`, and `tako_run`. Tool descriptions and
 schemas document flags, required arguments, and read/write annotations. CLI help
 and aliases remain available in a terminal.
 
@@ -119,7 +159,8 @@ Inspect status before retrying a mutation.
 
 `tako_dev` uses `tako dev --background --json` to start development and return a
 ready record while the dev daemon owns the app process. Use `tako_dev_list` and `tako_dev_stop` to inspect
-or stop it. `tako_dev_logs` returns up to 100 recent local log entries by default
+or stop it. Pass `env` to start, stop, list, or read logs for a custom local
+environment such as `test-e2e`. `tako_dev_logs` defaults to `development` and returns up to 100 recent local log entries by default
 (`limit` supports 1–500). Pass its `next_after` as `after` to fetch new entries;
 `truncated` signals an incomplete history. It reads at most 1 MiB over two seconds
 and closes after 200 ms without new entries. Use `tako_logs` for production log

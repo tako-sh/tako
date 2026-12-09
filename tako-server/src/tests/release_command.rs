@@ -40,9 +40,9 @@ async fn run_release_executes_command_in_release_dir() {
     )
     .unwrap();
 
-    // Seed stale secrets for the app. The release command must use the
-    // command payload, because deploy sends fresh secrets before Deploy stores
-    // them in the state DB.
+    // Seed stale secrets for the app. The release command must use the pinned
+    // snapshot, because Deploy stores the new values only after the release
+    // command runs.
     state
         .state_store
         .set_secrets(
@@ -59,7 +59,15 @@ async fn run_release_executes_command_in_release_dir() {
             command_line: Some("printf %s \"$NODE_ENV-$DATABASE_URL\" > out.txt".to_string()),
             storages: None,
             vars: HashMap::new(),
-            secrets: HashMap::from([("DATABASE_URL".to_string(), "postgres://new".to_string())]),
+            secrets_digest: Some(crate::secret_snapshot::test_file::pin(
+                temp.path(),
+                "my-app/production",
+                crate::secret_snapshot::test_file::TestScope {
+                    app: [("DATABASE_URL".to_string(), "postgres://new".to_string())].into(),
+                    ..Default::default()
+                },
+            )),
+            databases: HashMap::new(),
             force: false,
         })
         .await;
@@ -119,7 +127,8 @@ async fn run_release_returns_error_on_nonzero_exit() {
             command_line: Some("echo boom 1>&2; exit 3".to_string()),
             storages: None,
             vars: HashMap::new(),
-            secrets: HashMap::new(),
+            secrets_digest: None,
+            databases: HashMap::new(),
             force: false,
         })
         .await;
@@ -163,7 +172,8 @@ async fn run_release_rejects_path_outside_release_root() {
             command_line: Some("true".to_string()),
             storages: None,
             vars: HashMap::new(),
-            secrets: HashMap::new(),
+            secrets_digest: None,
+            databases: HashMap::new(),
             force: false,
         })
         .await;
@@ -214,7 +224,8 @@ async fn run_release_rejects_protocol_mismatch_before_executing_command() {
             command_line: Some("touch should-not-exist".to_string()),
             storages: None,
             vars: HashMap::new(),
-            secrets: HashMap::new(),
+            secrets_digest: None,
+            databases: HashMap::new(),
             force: false,
         })
         .await;
@@ -274,7 +285,8 @@ async fn run_release_force_attempts_protocol_mismatch() {
             command_line: Some("touch forced".to_string()),
             storages: None,
             vars: HashMap::new(),
-            secrets: HashMap::new(),
+            secrets_digest: None,
+            databases: HashMap::new(),
             force: true,
         })
         .await;
@@ -314,7 +326,8 @@ async fn native_hook_uses_packaged_arguments_and_validates_every_role_even_with_
         path: release.to_string_lossy().into(),
         command_line,
         vars: Default::default(),
-        secrets: Default::default(),
+        secrets_digest: None,
+        databases: Default::default(),
         storages: None,
         force: true,
     };

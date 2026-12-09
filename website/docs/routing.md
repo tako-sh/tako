@@ -27,7 +27,7 @@ Point public DNS or your external proxy at the selected servers. Declaring a rou
 | `ssl = "cloudflare"`                       | Cloudflare Origin CA                 | `ssl.cloudflare` and Cloudflare-proxied traffic. |
 
 ```bash
-tako credentials set ssl.cloudflare --env production
+tako credential set ssl.cloudflare --env production
 ```
 
 The credential is encrypted and managed by Tako; do not put it in `tako.toml` or expose it to app code. See [Secrets](/secrets/#provider-and-storage-credentials) for the distinction between app and provider credentials.
@@ -53,4 +53,4 @@ Deploy the route configuration, inspect `tako status --json`, and request each p
 
 ## Native private service names
 
-Native networks use `{app}.{env}.{network-id}.tako.internal` for private app discovery. These addresses use authenticated current placements and are separate from public route ownership, DNS, and certificates. Automatic private DNS for native server processes requires active systemd-resolved; Compose has independent managed gateway DNS. Workstations resolve private names while `tako connect` is active. A native network does not redirect external ingress. Mandatory listener-wide PROXY protocol is incompatible with direct native pinned HTTPS; ordinary Cloudflare HTTP forwarding headers do not have that limitation. See [Private service addresses](/networks/#use-private-service-addresses).
+Native networks use `{app}.{env}.tako` for private app discovery. These addresses use authenticated current placements and are separate from public route ownership, DNS, and certificates. Automatic private DNS for native server processes requires active systemd-resolved; Compose has independent managed gateway DNS. Workstations resolve private names while `tako connect` is active. A native network does not redirect external ingress. Mandatory listener-wide PROXY protocol is incompatible with direct native pinned HTTPS; ordinary Cloudflare HTTP forwarding headers do not have that limitation. See [Private service addresses](/networks/#use-private-service-addresses).

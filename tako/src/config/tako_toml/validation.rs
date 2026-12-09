@@ -94,6 +94,9 @@ impl TakoToml {
                 ));
             }
             for env in self.envs.values() {
+                if env.route.is_some() || env.routes.is_some() {
+                    return Err(ConfigError::Validation("Compose routes belong in services.<name>.x-tako.envs.<environment> in compose.yaml".into()));
+                }
                 if env.servers.len() > 1 {
                     return Err(ConfigError::Validation(
                         "Compose deployments require exactly one target server".into(),
@@ -190,6 +193,11 @@ impl TakoToml {
         for (env_name, env_config) in &self.envs {
             if let Some(network) = &env_config.network {
                 crate::config::validate_network_id(network)?;
+                if env_name == "development" {
+                    return Err(ConfigError::Validation(
+                        "[envs.development].network is not supported: development runs locally with `tako dev`".into(),
+                    ));
+                }
             }
             let is_development = env_name == "development";
 
@@ -201,7 +209,11 @@ impl TakoToml {
                 )));
             }
 
-            if !is_development && env_config.route.is_none() && env_config.routes.is_none() {
+            if self.compose.is_none()
+                && !is_development
+                && env_config.route.is_none()
+                && env_config.routes.is_none()
+            {
                 return Err(ConfigError::Validation(format!(
                     "Environment '{}' must define either 'route' or 'routes'",
                     env_name
@@ -234,16 +246,12 @@ impl TakoToml {
                 )));
             }
             for server_name in &env_config.servers {
-                if env_config.network.is_some() {
-                    if server_name.parse::<tako_network::DeviceName>().is_err()
-                        && server_name.parse::<tako_network::DeviceId>().is_err()
-                    {
-                        return Err(ConfigError::Validation(format!(
-                            "Invalid server selector '{server_name}' in [envs.{env_name}].servers. Use an enrolled server name or device ID."
-                        )));
-                    }
-                } else {
-                    validate_server_name(server_name)?;
+                if server_name.parse::<tako_network::DeviceName>().is_err()
+                    && server_name.parse::<tako_network::DeviceId>().is_err()
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid server selector '{server_name}' in [envs.{env_name}].servers. Use an enrolled server name or device ID."
+                    )));
                 }
             }
             for (binding_name, resource_name) in &env_config.storages {
@@ -259,6 +267,58 @@ impl TakoToml {
                     )));
                 }
             }
+            for (binding_name, database_name) in env_config.databases.iter().chain(&env_config.kv) {
+                tako_core::validate_database_name(binding_name).map_err(ConfigError::Validation)?;
+                tako_core::validate_database_name(database_name)
+                    .map_err(ConfigError::Validation)?;
+            }
+            // Both kinds of binding reach apps through one set of names on
+            // the server.
+            let mut shared: Vec<&String> = env_config
+                .kv
+                .keys()
+                .filter(|name| env_config.databases.contains_key(*name))
+                .collect();
+            shared.sort();
+            if let Some(name) = shared.first() {
+                return Err(ConfigError::Validation(format!(
+                    "Environment '{env_name}' binds '{name}' in both db and kv; give the KV store binding another name"
+                )));
+            }
+            if let Some(channels) = &env_config.channels {
+                tako_core::validate_database_name(&channels.db).map_err(|error| {
+                    ConfigError::Validation(format!("[envs.{env_name}.channels].db: {error}"))
+                })?;
+                if env_config.kv.values().any(|store| *store == channels.db) {
+                    return Err(ConfigError::Validation(format!(
+                        "[envs.{env_name}.channels].db names '{}', which this environment binds as a KV store; channel replay needs a SQLite database",
+                        channels.db
+                    )));
+                }
+            }
+            if let Some(workflows) = &env_config.workflows {
+                tako_core::validate_database_name(&workflows.db).map_err(|error| {
+                    ConfigError::Validation(format!("[envs.{env_name}.workflows].db: {error}"))
+                })?;
+                if env_config.kv.values().any(|store| *store == workflows.db) {
+                    return Err(ConfigError::Validation(format!(
+                        "[envs.{env_name}.workflows].db names '{}', which this environment binds as a KV store; workflow runs need a SQLite database",
+                        workflows.db
+                    )));
+                }
+                // App SQL could change the runs, its migrations would run in
+                // the store, and a reset would wipe them.
+                if let Some((binding, _)) = env_config
+                    .databases
+                    .iter()
+                    .find(|(_, name)| **name == workflows.db)
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "[envs.{env_name}.workflows].db names '{}', which this environment also binds as app SQL ('{binding}'); keep workflow runs in their own database",
+                        workflows.db
+                    )));
+                }
+            }
             if let Some(backup) = &env_config.backup {
                 validate_backup_config(self, env_name, backup)?;
             }
@@ -269,14 +329,50 @@ impl TakoToml {
             validate_storage_resource(resource_name, resource)?;
         }
 
+        for (name, database) in &self.databases {
+            validate_database_resource(self, "db", name, database)?;
+        }
+        for (name, store) in &self.kv {
+            validate_database_resource(self, "kv", name, store)?;
+            if self.databases.contains_key(name) {
+                return Err(ConfigError::Validation(format!(
+                    "'{name}' has both [db.{name}] and [kv.{name}]; a name is one database or one KV store"
+                )));
+            }
+        }
+
         Ok(())
     }
 }
 
+fn validate_database_resource(
+    config: &TakoToml,
+    section: &str,
+    name: &str,
+    database: &DatabaseResourceConfig,
+) -> Result<()> {
+    tako_core::validate_database_name(name).map_err(ConfigError::Validation)?;
+    if let Some(storage) = &database.backup {
+        let Some(resource) = config.storages.get(storage) else {
+            return Err(ConfigError::Validation(format!(
+                "[{section}.{name}].backup references missing storage resource '{storage}'"
+            )));
+        };
+        if resource.provider != tako_core::StorageProvider::S3 {
+            return Err(ConfigError::Validation(format!(
+                "[{section}.{name}].backup storage '{storage}' must use provider 's3'"
+            )));
+        }
+        if resource.public_base_url.is_some() {
+            return Err(ConfigError::Validation(format!(
+                "[{section}.{name}].backup storage '{storage}' must be private; remove public_base_url or use a separate private storage resource"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_backup_config(config: &TakoToml, env_name: &str, backup: &BackupConfig) -> Result<()> {
-    tako_core::validate_database_paths(&backup.databases).map_err(ConfigError::Validation)?;
-    tako_core::validate_database_paths(&backup.shared_databases)
-        .map_err(ConfigError::Validation)?;
     let resource_name = backup.storage.as_str();
     if resource_name.is_empty() {
         return Err(ConfigError::Validation(format!(
@@ -385,6 +481,8 @@ pub(super) const TOP_LEVEL_KEYS: &[&str] = &[
     "vars",
     "envs",
     "storages",
+    "db",
+    "kv",
     "servers",
 ];
 

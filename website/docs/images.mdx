@@ -95,7 +95,7 @@ Request the generated URL through the local or deployed Tako hostname. Check the
 ## Server transform cache
 
 On Unix, `tako-server` caches transformed images under
-`<system-temp>/tako-image-cache-v2-<effective-uid>`. The server creates this directory
+`<system-temp>/tako-image-cache-v0-<effective-uid>`. The server creates this directory
 and its partitions with mode `0700`, and cache files with mode `0600`. No installer
 step is needed, including when upgrading an existing service. The cache survives
 server restarts until the operating system clears temporary storage. It retains

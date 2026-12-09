@@ -120,6 +120,15 @@ case "$download_url" in
     exit 1
     ;;
 esac
+
+# BEGIN GENERATED RELEASE VERIFIER
+verify_release_checksum() {
+  manifest="$1" rsa_signature="$2" pq_signature="$3" artifact="$4"
+  python3 -I - "$manifest" "$rsa_signature" "$pq_signature" "$artifact" <<'TAKO_RELEASE_VERIFIER_PY'
+@TAKO_RELEASE_VERIFIER@
+TAKO_RELEASE_VERIFIER_PY
+}
+# END GENERATED RELEASE VERIFIER
 sha_url="${download_url}.sha256"
 
 tmp_payload="$(mktemp)"
@@ -131,8 +140,15 @@ download_file "$download_url" "$tmp_payload"
 echo "OK downloaded tako-server"
 
 echo "Verifying tako-server checksum"
-expected_sha=""
-expected_sha="$(download_stdout "$sha_url" 2>/dev/null | awk '{print $1}' || true)"
+download_file "$sha_url" "$tmp_extract/checksum"
+case "$download_url" in
+  file://*) expected_sha="$(awk 'NR == 1 {print $1}' "$tmp_extract/checksum")" ;;
+  *)
+    download_file "$sha_url.sig" "$tmp_extract/checksum.sig"
+    download_file "$sha_url.ml-dsa-65.sig" "$tmp_extract/checksum.ml-dsa-65.sig"
+    expected_sha="$(verify_release_checksum "$tmp_extract/checksum" "$tmp_extract/checksum.sig" "$tmp_extract/checksum.ml-dsa-65.sig" "${download_url##*/}")"
+    ;;
+esac
 
 if [ -n "$expected_sha" ]; then
   if need_cmd sha256sum; then
@@ -167,7 +183,6 @@ fi
 
 install -m 0755 "$tmp_bin" /usr/local/bin/tako-server
 echo "OK installed tako-server binary"
-install_missing_tako_server_runtime_deps /usr/local/bin/tako-server
 verify_tako_server_runtime_deps
 ensure_privileged_bind_capability
 

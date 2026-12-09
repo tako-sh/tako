@@ -16,7 +16,7 @@ pub(crate) fn hostname(network: &tako_network::NetworkId, server: &DeviceId) -> 
     )
 }
 
-fn trusted_servers(profile: &Profile) -> Result<BTreeMap<DeviceId, ServerInfo>> {
+pub(crate) fn trusted_servers(profile: &Profile) -> Result<BTreeMap<DeviceId, ServerInfo>> {
     match profile {
         Profile::Created { .. } => {
             Err("Add the first server before using network management".into())
@@ -108,7 +108,7 @@ fn prepare_request(
     signed: &SignedRequest,
 ) -> Result<(reqwest::blocking::Client, reqwest::blocking::Request)> {
     info.validate()?;
-    let certificate = reqwest::Certificate::from_pem(
+    let tls = tako_network::tls::client_config(
         info.https_certificate_pem
             .as_ref()
             .ok_or("Server has no pinned HTTPS certificate")?
@@ -116,7 +116,7 @@ fn prepare_request(
     )?;
     let host = hostname(&signed.network_id, &signed.server_id);
     let http = reqwest::blocking::Client::builder()
-        .tls_certs_only([certificate])
+        .use_preconfigured_tls(tls)
         .resolve(
             &host,
             SocketAddr::new(info.wireguard_endpoint.ip(), info.https_port),

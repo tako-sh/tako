@@ -11,6 +11,18 @@ const SECRET: &str = env!("CARGO_PKG_NAME");
 const WEBP_64X32: &str =
     "UklGRjYAAABXRUJQVlA4ICoAAAAQAwCdASpAACAAPpFIn0ulpCKhpAgAsBIJaQAAH2A8tGAA/vjO9XgAAAA=";
 const AVIF_16X8: &str = "AAAAHGZ0eXBhdmlmAAAAAG1pZjFhdmlmbWlhZgAAARdtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAAA5waXRtAAAAAAABAAAANGlsb2MAAAAAREAAAgABAAAAAAE7AAEAAAAAAAAAGAACAAAAAAFTAAEAAAAAAAAAvgAAADhpaW5mAAAAAAACAAAAFWluZmUCAAAAAAEAAGF2MDEAAAAAFWluZmUCAAABAAIAAEV4aWYAAAAAVmlwcnAAAAA4aXBjbwAAAAxhdjFDgQAMAAAAABRpc3BlAAAAAAAAABAAAAAIAAAAEHBpeGkAAAAAAwgICAAAABZpcG1hAAAAAAAAAAEAAQOBAgMAAAAaaXJlZgAAAAAAAAAOY2RzYwACAAEAAQAAAN5tZGF0EgAKCBgMv7BAQ0GhMgoYAAAAQADDXsl8AAAABkV4aWYAAElJKgAIAAAABgASAQMAAQAAAAEAAAAaAQUAAQAAAFYAAAAbAQUAAQAAAF4AAAAoAQMAAQAAAAIAAAATAgMAAQAAAAEAAABphwQAAQAAAGYAAAAAAAAAOGMAAOgDAAA4YwAA6AMAAAYAAJAHAAQAAAAwMjEwAZEHAAQAAAABAgMAAKAHAAQAAAAwMTAwAaADAAEAAAD//wAAAqAEAAEAAAAQAAAAA6AEAAEAAAAIAAAAAAAAAA==";
+/// 64x48 lossless animation from Pillow: four frames that each dispose their
+/// rectangle to background before the next frame draws elsewhere.
+const WEBP_ANIMATION_DISPOSE_BACKGROUND: &str = "UklGRuQAAABXRUJQVlA4WAoAAAACAAAAPwAALwAAQU5JTQYAAAAAAAAABABBTk1GKAAAAAQAAAQAABAAACAAACgAAANWUDhMDwAAAC8QAAgABxD9j/4HIqL/AQBBTk1GKAAAAAkAAAQAABAAACAAAEYAAAFWUDhMDwAAAC8QAAgAB1DkiP4HIqL/AQBBTk1GKAAAAA4AAAQAABAAACAAAG4AAAFWUDhMDwAAAC8QAAgABxDR//4HIqL/AQBBTk1GKAAAABMAAAQAABAAACAAAIIAAABWUDhMEAAAAC8QAAgAB1Dk/kf/AxHR/wA=";
+/// 32x16 two-frame lossless animation from Pillow with EXIF orientation 6
+/// (rotate 90 degrees clockwise). An 8x8 red square marks the top-left corner.
+const WEBP_ANIMATION_EXIF_ORIENTATION_6: &str = "UklGRsYAAABXRUJQVlA4WAoAAAAaAAAAHwAADwAAQU5JTQYAAAAAAAAAAABBTk1GNgAAAAAAAAAAAB8AAA8AADIAAAJWUDhMHQAAAC8fwAMADxDzv//zHw7Egsn8pbsziOh/hAcAAAAAAEFOTUY0AAAAAAAAAAAAHwAADwAAPAAAAFZQOEwcAAAALx/AAxAPMKAR8x8MsWCSv/TuDCL6H+EBAAAAAEVYSUYgAAAARXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAYAAAAAAAA=";
+/// 64x32 lossless still WebP whose EXIF chunk (orientation 6) keeps the
+/// JPEG-style `Exif\0\0` prefix, as several writers emit.
+const WEBP_STILL_PREFIXED_EXIF_ORIENTATION_6: &str = "UklGRmYAAABXRUJQVlA4WAoAAAAIAAAAPwAAHwAAVlA4TB8AAAAvP8AHAA8Q87//8x8OlLZtwPT/pzctj+j/BJCYv/4DAEVYSUYgAAAARXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAYAAAAAAAA=";
+/// 32x16 Adobe YCCK JPEG (APP14 transform 2) from ImageMagick: the left half
+/// is light yellow (250, 225, 150), the right half dark blue (20, 40, 120).
+const JPEG_YCCK_32X16: &str = "/9j/4AAQSkZJRgABAQAAAAAAAAD/7gAOQWRvYmUAZAAAAAAC/9sAQwACAQEBAQECAQEBAgICAgIEAwICAgIFBAQDBAYFBgYGBQYGBgcJCAYHCQcGBggLCAkKCgoKCgYICwwLCgwJCgoK/9sAQwECAgICAgIFAwMFCgcGBwoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoK/8AAFAgAEAAgBAERAAIRAQMRAQQRAP/EABYAAQEBAAAAAAAAAAAAAAAAAAAKCf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAXAQEBAQEAAAAAAAAAAAAAAAAACAoH/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAA4EAQACEQMRBAAAPwDGdVjmbegAUSM8a2E+4AnbaHETqCABRIzxrYT7gD//2Q==";
 const GIF_32X16_TWO_FRAMES: &str = "R0lGODlhIAAQAPAAAP8AAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAAAAAACwAAAAAIAAQAAACFISPqcvtD6OctNqLs968+w+G4kgVACH5BAAAAAAALAAAAAAgABAAgAAA/wAAAAIUhI+py+0Po5y02ouz3rz7D4biSBUAOw==";
 
 fn private_options() -> ImageUrlOptions {
@@ -32,7 +44,7 @@ fn private_options() -> ImageUrlOptions {
 fn signs_path_based_image_urls() {
     let path = sign_image_path(SECRET, &private_options()).expect("sign path");
 
-    assert!(path.starts_with("/_tako/image/v1/"));
+    assert!(path.starts_with("/_tako/image/v0/"));
     assert!(!path.contains('?'));
     assert_eq!(
         payload_value(&path),
@@ -327,7 +339,7 @@ fn rejects_invalid_private_browser_cache_max_age() {
 #[test]
 fn rejects_recursive_local_sources() {
     let mut options = private_options();
-    options.source = "/_tako/image/v1/payload.sig".to_string();
+    options.source = "/_tako/image/v0/payload.sig".to_string();
 
     let err = sign_image_path(SECRET, &options).unwrap_err();
 
@@ -548,7 +560,7 @@ fn public_image_requests_reject_unbounded_variants() {
 
 fn payload_value(path: &str) -> Value {
     let token = path
-        .strip_prefix("/_tako/image/v1/")
+        .strip_prefix("/_tako/image/v0/")
         .expect("image URL prefix");
     assert!(!token.contains('/'));
     let (payload, signature) = token.split_once('.').expect("payload and signature");
@@ -562,17 +574,17 @@ fn payload_value(path: &str) -> Value {
 
 fn tamper_payload(path: &str, mutate: impl FnOnce(&mut Value)) -> String {
     let token = path
-        .strip_prefix("/_tako/image/v1/")
+        .strip_prefix("/_tako/image/v0/")
         .expect("image URL prefix");
     let (_, signature) = token.split_once('.').expect("payload and signature");
     let mut decoded = payload_value(path);
     mutate(&mut decoded);
     let encoded = BASE64_URL_SAFE_NO_PAD.encode(serde_json::to_vec(&decoded).expect("json"));
-    format!("/_tako/image/v1/{encoded}.{signature}")
+    format!("/_tako/image/v0/{encoded}.{signature}")
 }
 
 fn signed_payload(payload: Value) -> String {
     let encoded = BASE64_URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("json"));
     let signature = signature(SECRET, &encoded).expect("sign payload");
-    format!("/_tako/image/v1/{encoded}.{signature}")
+    format!("/_tako/image/v0/{encoded}.{signature}")
 }

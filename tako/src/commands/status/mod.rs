@@ -56,6 +56,7 @@ struct GlobalServerStatusResult {
     server_version: Option<String>,
     server_uptime: Option<String>,
     process_uptime: Option<String>,
+    resources: Option<tako_core::HostStats>,
     routes: Vec<(String, String)>,
     apps: Vec<GlobalAppStatusResult>,
     error: Option<String>,
@@ -66,27 +67,87 @@ static LOCAL_OFFSET: std::sync::OnceLock<::time::UtcOffset> = std::sync::OnceLoc
 
 pub async fn run(
     json: bool,
-    config_path: Option<&std::path::Path>,
+    config: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut servers = super::helpers::load_management_servers(None, None).await?;
+    let networks = choose_networks(json)?;
+    let mut servers = super::helpers::load_management_servers(networks.clone()).await?;
+    // A server added here joins the network status shows, if it picked one.
+    let picked = match networks.as_deref() {
+        Some([only]) => Some(only.id.clone()),
+        _ => None,
+    };
 
     if !json
         && servers.is_empty()
         && server::prompt_to_add_server(
             "No servers configured yet. Add one now to see deployment status.",
-            config_path,
+            picked.as_deref(),
         )
         .await?
         .is_some()
     {
-        servers = crate::commands::helpers::load_management_servers(None, None).await?;
+        servers = crate::commands::helpers::load_management_servers(networks).await?;
     }
 
-    run_global_status(&servers, json).await
+    let project = load_project(config, &servers);
+    run_global_status(&servers, project.as_ref(), json).await
+}
+
+/// The networks to show. With several and no `--network`, an interactive
+/// terminal asks, offering every network; otherwise status shows them all.
+fn choose_networks(
+    json: bool,
+) -> Result<Option<Vec<crate::config::LocalNetwork>>, Box<dyn std::error::Error>> {
+    if json || crate::network::network_flag().is_some() || !output::is_interactive() {
+        return Ok(None);
+    }
+    let networks = crate::config::LocalNetworks::load()?;
+    if networks.networks.len() < 2 {
+        return Ok(None);
+    }
+    let mut options = vec![("All networks".to_string(), None)];
+    let mut listed: Vec<_> = networks.networks.values().cloned().collect();
+    listed.sort_by(|a, b| a.alias.cmp(&b.alias));
+    options.extend(
+        listed
+            .into_iter()
+            .map(|local| (crate::network::network_label(&local), Some(vec![local]))),
+    );
+    Ok(output::select(
+        "Network",
+        Some("This machine has several networks. Pass --network to skip this question."),
+        options,
+    )?)
+}
+
+/// The resources of the project in or named by `config`, when there is one.
+/// Status still renders servers when they can't be read.
+fn load_project(
+    config: Option<&std::path::Path>,
+    servers: &ServerInventory,
+) -> Option<super::project_resources::ProjectResources> {
+    let context = match super::project_context::resolve_optional(config) {
+        Ok(Some(context)) => context,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::debug!("No project for status: {error}");
+            return None;
+        }
+    };
+    let _t = output::timed("Read project resources");
+    match tokio::task::block_in_place(|| super::project_resources::load(&context, servers)) {
+        Ok(project) => Some(project),
+        Err(error) => {
+            output::warning(&format!("Could not read the project's resources: {error}"));
+            tracing::warn!("Could not read the project's resources: {error}");
+            None
+        }
+    }
 }
 
 async fn run_global_status(
     servers: &ServerInventory,
+    project: Option<&super::project_resources::ProjectResources>,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if servers.is_empty() {
@@ -95,6 +156,7 @@ async fn run_global_status(
                 "ok": true,
                 "command": "status",
                 "servers": [],
+                "project": project.map(json_project),
             }))?;
         } else {
             output::warning("No servers configured.");
@@ -104,6 +166,9 @@ async fn run_global_status(
                 output::strong("tako network server add")
             ));
         }
+        if let Some(project) = project {
+            render::render_project(project);
+        }
         return Ok(());
     }
 
@@ -111,9 +176,12 @@ async fn run_global_status(
 
     let mut results = collect_global_status_results(servers, &server_names, !json).await?;
     if json {
-        render_global_status_json(servers, &server_names, &results)?;
+        render_global_status_json(servers, &server_names, &results, project)?;
     } else {
-        render_global_status(servers, &server_names, &mut results);
+        render_global_status(servers, &server_names, &mut results, project);
+        if let Some(project) = project {
+            render::render_project(project);
+        }
     }
 
     Ok(())
@@ -123,30 +191,13 @@ fn render_global_status_json(
     servers: &ServerInventory,
     server_names: &[String],
     server_results: &HashMap<String, GlobalServerStatusResult>,
+    project: Option<&super::project_resources::ProjectResources>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let servers = server_names
         .iter()
         .filter_map(|name| {
             let result = server_results.get(name)?;
-            let entry = servers.get(name.as_str());
-            Some(serde_json::json!({
-                "name": name,
-                "host": entry.map(|entry| entry.host.as_str()),
-                "port": entry.map(|entry| entry.port),
-                "description": entry.and_then(|entry| entry.description.as_deref()),
-                "service_status": &result.service_status,
-                "server_version": &result.server_version,
-                "server_uptime": &result.server_uptime,
-                "process_uptime": &result.process_uptime,
-                "routes": result.routes.iter().map(|(app, pattern)| {
-                    serde_json::json!({
-                        "app": app,
-                        "pattern": pattern,
-                    })
-                }).collect::<Vec<_>>(),
-                "apps": &result.apps,
-                "error": &result.error,
-            }))
+            Some(server_status_json(servers, name, result, project))
         })
         .collect::<Vec<_>>();
 
@@ -154,7 +205,66 @@ fn render_global_status_json(
         "ok": true,
         "command": "status",
         "servers": servers,
+        "project": project.map(json_project),
     }))
+}
+
+fn server_status_json(
+    servers: &ServerInventory,
+    name: &str,
+    result: &GlobalServerStatusResult,
+    project: Option<&super::project_resources::ProjectResources>,
+) -> serde_json::Value {
+    let entry = servers.get(name);
+    serde_json::json!({
+        "name": name,
+        "host": entry.map(|entry| entry.host.as_str()),
+        "port": entry.map(|entry| entry.port),
+        "description": entry.and_then(|entry| entry.description.as_deref()),
+        "service_status": &result.service_status,
+        "server_version": &result.server_version,
+        "server_uptime": &result.server_uptime,
+        "process_uptime": &result.process_uptime,
+        "resources": &result.resources,
+        "routes": result.routes.iter().map(|(app, pattern)| {
+            serde_json::json!({
+                "app": app,
+                "pattern": pattern,
+            })
+        }).collect::<Vec<_>>(),
+        "apps": &result.apps,
+        "databases": server_databases(servers, name, project)
+            .into_iter()
+            .map(|(name, bound_by)| serde_json::json!({
+                "name": name,
+                "bound_by": bound_by,
+            }))
+            .collect::<Vec<_>>(),
+        "error": &result.error,
+    })
+}
+
+/// The project's databases homed on server `name`, with their binders.
+pub(super) fn server_databases(
+    servers: &ServerInventory,
+    name: &str,
+    project: Option<&super::project_resources::ProjectResources>,
+) -> Vec<(String, Vec<String>)> {
+    let Some(project) = project else {
+        return Vec::new();
+    };
+    servers
+        .get(name)
+        .and_then(|entry| entry.native.as_ref())
+        .map(|target| project.databases_on(&target.server_id.to_string()))
+        .unwrap_or_default()
+}
+
+fn json_project(project: &super::project_resources::ProjectResources) -> serde_json::Value {
+    serde_json::json!({
+        "app": project.app,
+        "environments": project.envs,
+    })
 }
 
 fn sorted_server_names(servers: &ServerInventory) -> Vec<String> {
@@ -408,6 +518,8 @@ mod tests {
             service_status: "active".to_string(),
             server_version: Some("0.1.0".to_string()),
             app_status: Some(AppStatus {
+                kind: Default::default(),
+                applications: Vec::new(),
                 replica_overrides: Default::default(),
                 services: Vec::new(),
                 services_error: None,
@@ -602,6 +714,7 @@ servers = ["second"]
                 server_version: None,
                 server_uptime: None,
                 process_uptime: None,
+                resources: None,
                 routes: Vec::new(),
                 apps: Vec::new(),
                 error: Some(format!("Status task failed: {}", err)),
@@ -618,6 +731,42 @@ servers = ["second"]
                 .unwrap_or_default()
                 .contains("Status task failed")
         );
+    }
+
+    #[test]
+    fn server_status_json_keeps_the_address_beside_the_resources() {
+        let mut servers = ServerInventory::default();
+        servers
+            .add(
+                "prod-a".to_string(),
+                crate::config::ServerEntry {
+                    host: "203.0.113.7".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut result = GlobalServerStatusResult {
+            service_status: "active".to_string(),
+            server_version: None,
+            server_uptime: Some("1d 0h".to_string()),
+            process_uptime: None,
+            resources: Some(tako_core::HostStats {
+                uptime_secs: Some(86_400),
+                ..Default::default()
+            }),
+            routes: Vec::new(),
+            apps: Vec::new(),
+            error: None,
+        };
+
+        let json = server_status_json(&servers, "prod-a", &result, None);
+        assert_eq!(json["host"], "203.0.113.7");
+        assert_eq!(json["resources"]["uptime_secs"], 86_400);
+
+        result.resources = None;
+        let json = server_status_json(&servers, "prod-a", &result, None);
+        assert_eq!(json["host"], "203.0.113.7");
+        assert!(json["resources"].is_null());
     }
 
     #[test]
@@ -669,6 +818,8 @@ servers = ["second"]
             service_status: "active".to_string(),
             server_version: Some("0.1.0".to_string()),
             app_status: Some(AppStatus {
+                kind: Default::default(),
+                applications: Vec::new(),
                 replica_overrides: Default::default(),
                 services: Vec::new(),
                 services_error: None,
@@ -716,6 +867,8 @@ servers = ["second"]
             service_status: "active".to_string(),
             server_version: Some("0.1.0".to_string()),
             app_status: Some(AppStatus {
+                kind: Default::default(),
+                applications: Vec::new(),
                 replica_overrides: Default::default(),
                 services: Vec::new(),
                 services_error: None,

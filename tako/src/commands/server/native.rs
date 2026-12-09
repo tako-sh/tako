@@ -57,18 +57,18 @@ pub(super) async fn add(
     ports: ServerInstallPorts,
     endpoint: Option<SocketAddr>,
 ) -> Result<()> {
-    let alias = network::resolve_network(Some(network), None)?;
+    let alias = network::find_network(network)?;
     let profile = network::load_profile(&alias)?;
     let default_name = host.split('.').next().unwrap_or("server").replace(':', "-");
     let name: DeviceName = name.unwrap_or(&default_name).parse()?;
     if output::is_dry_run() {
         output::dry_run_skip(&format!(
             "Install and enroll server {name} ({host}) in network {}",
-            alias.name
+            alias.alias
         ));
         if output::is_json() {
             output::json_result(
-                serde_json::json!({"dry_run": true, "network": alias.name, "server": name, "host": host, "operator": operator}),
+                serde_json::json!({"dry_run": true, "network": alias.alias, "server": name, "host": host, "operator": operator}),
             )?;
         }
         return Ok(());
@@ -81,8 +81,8 @@ pub(super) async fn add(
     let own = profile
         .request()
         .device_id_for(&profile.snapshot().network.id)?;
-    if !profile.snapshot().can_admin(&own, network::now()?)? {
-        return Err("Network administration permission is required to add a server".into());
+    if !profile.snapshot().is_full(&own, network::now()?)? {
+        return Err("Full access is required to add a server".into());
     }
     let endpoint = match endpoint {
         Some(endpoint) => endpoint,
@@ -155,15 +155,16 @@ pub(super) async fn add(
             };
             let verified = pending.verify(&proof, network::now()?)?;
             let mut snapshot = profile.snapshot().clone();
-            let member = snapshot.approve_independent_admin(
+            let member = snapshot.approve_independent_root(
                 verified,
                 Approval {
                     kind: MemberKind::Server(server.clone()),
                     permissions: server_permissions(),
                     approved_by: None,
-                    independent_admin: true,
+                    independent_root: true,
                     created_at: now,
                     expires_at: None,
+                    client: None,
                 },
             )?;
             snapshot.members.push(member);
@@ -180,6 +181,7 @@ pub(super) async fn add(
                     permissions: server_permissions(),
                     expires_at: now + 86400,
                     member_expires_at: None,
+                    client: None,
                 }),
             }
         };
@@ -318,9 +320,9 @@ pub(super) async fn add(
     ssh.start_native_tako_server(ports, network_id.address(&enrollment.request.wg_public_key))
         .await?;
     network::save_profile(&active)?;
-    if let Err(error) = tokio::task::block_in_place(|| network::secrets::pull(&alias, None)) {
+    if let Err(error) = tokio::task::block_in_place(|| network::state::pull(&alias, None)) {
         output::hint(&format!(
-            "Server enrolled; refresh the secret cache with `tako network sync`: {error}"
+            "Server enrolled; refresh network state with `tako network sync`: {error}"
         ));
     }
     network::server_access::save(&alias, &device, host, key)?;
@@ -336,23 +338,18 @@ pub(super) async fn add(
     }
     output::success(&format!(
         "Added {} to {}",
-        enrollment.request.name, alias.name
+        enrollment.request.name, alias.alias
     ));
     if output::is_json() {
         output::json_result(
-            serde_json::json!({"network": alias.name, "id": network_id, "server": device, "name": enrollment.request.name}),
+            serde_json::json!({"network": alias.alias, "id": network_id, "server": device, "name": enrollment.request.name}),
         )?;
     }
     Ok(())
 }
 
 fn server_permissions() -> Permissions {
-    Permissions {
-        network_admin: true,
-        server_admin: true,
-        ssh_user: None,
-        deployments: Default::default(),
-    }
+    Permissions::Full
 }
 
 async fn remote_call(

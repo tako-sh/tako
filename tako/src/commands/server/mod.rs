@@ -1,11 +1,11 @@
 mod crud;
 mod native;
+mod remove;
 mod upgrade;
 mod wizard;
 
 pub use wizard::prompt_to_add_server;
 
-use crate::output;
 use clap::Subcommand;
 
 #[derive(Subcommand)]
@@ -13,26 +13,16 @@ pub enum ServerCommands {
     /// Stop new application traffic and drain a server, keeping management available
     Drain {
         device: String,
-        #[arg(long)]
-        network: Option<String>,
         #[arg(long, default_value_t = 120, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(0..=3600))]
         timeout: u64,
     },
     /// Resume persisted applications on a drained server
-    Resume {
-        device: String,
-        #[arg(long)]
-        network: Option<String>,
-    },
+    Resume { device: String },
 
     /// Add a new server
     Add {
         /// Server host. Use admin-user@host to install or repair with that SSH user.
         host: Option<String>,
-
-        /// Tako network alias or stable ID (defaults to the project or sole network).
-        #[arg(long)]
-        network: Option<String>,
 
         /// Public WireGuard endpoint (defaults to the server's IP on UDP 51820).
         #[arg(long)]
@@ -59,11 +49,29 @@ pub enum ServerCommands {
         https_port: Option<u16>,
     },
 
-    /// Remove a server
-    #[command(visible_aliases = ["rm", "delete"])]
-    Remove {
-        /// Server name (omit to choose interactively)
+    /// Revoke a server's network membership, keeping its apps and data
+    Revoke {
+        /// Server name or network/server selector (omit to choose interactively)
         name: Option<String>,
+
+        /// Skip the confirmation prompt. Required to revoke a network's last server
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
+    },
+
+    /// Remove a server from its network and delete every app and its data there
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// Server name or network/server selector (omit to choose interactively)
+        name: Option<String>,
+
+        /// Also uninstall tako-server and its service files
+        #[arg(long)]
+        uninstall: bool,
+
+        /// Skip confirmation prompts. Required to remove a network's last server
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
     },
 
     /// List all servers
@@ -72,7 +80,7 @@ pub enum ServerCommands {
 
     /// Reload tako-server on a server without downtime
     Reload {
-        /// Server name
+        /// Server name or network/server selector
         name: String,
 
         /// Force a full service restart with brief downtime
@@ -82,63 +90,40 @@ pub enum ServerCommands {
 
     /// Upgrade tako-server via graceful reload with rollback to the previous binary on failure
     Upgrade {
-        /// Server name (omit to upgrade all servers)
+        /// Server name or network/server selector (omit to upgrade every server in the network)
         name: Option<String>,
 
         /// Attempt upgrade despite a protocol version mismatch
         #[arg(long)]
         force: bool,
     },
-
-    /// Remove tako-server and all data from a server
-    Uninstall {
-        /// Server name (omit to choose interactively)
-        name: Option<String>,
-
-        /// Skip confirmation prompts
-        #[arg(short = 'y', long = "yes")]
-        yes: bool,
-    },
 }
 
-pub fn run(
-    cmd: ServerCommands,
-    config_path: Option<&std::path::Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(cmd: ServerCommands) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_async(cmd, config_path))
+    rt.block_on(run_async(cmd))
 }
 
-async fn run_async(
-    cmd: ServerCommands,
-    config_path: Option<&std::path::Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_async(cmd: ServerCommands) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
-        ServerCommands::Drain {
-            device,
-            network,
-            timeout,
-        } => tokio::task::block_in_place(|| {
+        ServerCommands::Drain { device, timeout } => tokio::task::block_in_place(|| {
             super::network::manage_server(
                 &device,
-                network.as_deref(),
-                config_path,
+                crate::network::network_flag(),
                 tako_core::Command::DrainServer {
                     timeout_seconds: timeout,
                 },
             )
         }),
-        ServerCommands::Resume { device, network } => tokio::task::block_in_place(|| {
+        ServerCommands::Resume { device } => tokio::task::block_in_place(|| {
             super::network::manage_server(
                 &device,
-                network.as_deref(),
-                config_path,
+                crate::network::network_flag(),
                 tako_core::Command::ResumeServer,
             )
         }),
         ServerCommands::Add {
             host,
-            network,
             wireguard_endpoint,
             name,
             port,
@@ -149,68 +134,45 @@ async fn run_async(
             let public_ports = wizard::public_ports_from_cli(http_port, https_port)?;
             wizard::add(
                 host.as_deref(),
-                network.as_deref(),
+                crate::network::network_flag(),
                 name.as_deref(),
                 port,
                 ssh_key.as_deref(),
                 public_ports,
                 wireguard_endpoint,
-                config_path,
             )
             .await?;
             Ok(())
         }
-        ServerCommands::Remove { name } => crud::remove_server(name.as_deref()).await,
+        ServerCommands::Revoke { name, yes } => {
+            crud::revoke_server(name.as_deref(), crate::network::network_flag(), yes).await
+        }
+        ServerCommands::Remove {
+            name,
+            uninstall,
+            yes,
+        } => {
+            let removal = if uninstall {
+                remove::Removal::Uninstall
+            } else {
+                remove::Removal::Reset
+            };
+            remove::remove_server(
+                name.as_deref(),
+                crate::network::network_flag(),
+                removal,
+                yes,
+            )
+            .await
+        }
         ServerCommands::List => crud::list_servers().await,
-        ServerCommands::Reload { name, force } => crud::restart_server(&name, force).await,
+        ServerCommands::Reload { name, force } => {
+            crud::restart_server(&name, crate::network::network_flag(), force).await
+        }
         ServerCommands::Upgrade { name, force } => {
-            upgrade::upgrade_servers(name.as_deref(), force).await
+            upgrade::upgrade_servers(name.as_deref(), crate::network::network_flag(), force).await
         }
-        ServerCommands::Uninstall { name, yes } => uninstall_server_cmd(name.as_deref(), yes).await,
     }
-}
-
-async fn uninstall_server_cmd(
-    name: Option<&str>,
-    assume_yes: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let servers = crate::commands::helpers::load_management_servers(None, None).await?;
-
-    if servers.is_empty() {
-        output::error("No servers configured.");
-        return Ok(());
-    }
-
-    let server_name = match name {
-        Some(n) => {
-            if !servers.contains(n) {
-                return Err(format!("Server '{}' not found.", n).into());
-            }
-            n.to_string()
-        }
-        None => {
-            if !output::is_interactive() {
-                return Err(
-                    "No server name provided and selection requires an interactive terminal. Run 'tako network server uninstall <name>'."
-                        .into(),
-                );
-            }
-            let mut names = servers.names();
-            names.sort_unstable();
-            let options: Vec<(String, String)> = names
-                .into_iter()
-                .map(|n| (n.to_string(), n.to_string()))
-                .collect();
-            output::select("Select server to remove", None, options)?
-        }
-    };
-
-    let server = servers
-        .get(&server_name)
-        .ok_or_else(|| format!("Server '{}' not found.", server_name))?
-        .clone();
-
-    crate::commands::implode::implode_server(&server_name, &server, assume_yes).await
 }
 
 struct ParsedAddHost {

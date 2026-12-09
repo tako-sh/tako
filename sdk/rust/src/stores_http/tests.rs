@@ -105,7 +105,7 @@ async fn loader_receives_trusted_params_and_subject_and_offline_policy() {
     assert_eq!(response.headers()[crate::INTERNAL_TOKEN_HEADER], "secret");
     assert_eq!(
         json_body(response).await,
-        json!({"data":[{"id":"m1","text":"hi"}],"offline":{"maxAgeMs":60_000,"version":"1"}})
+        json!({"data":[{"id":"m1","text":"hi"}],"offline":{"maxAgeMs":60_000,"version":"0"}})
     );
 }
 

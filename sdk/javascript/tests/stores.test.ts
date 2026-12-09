@@ -14,7 +14,7 @@ import type { TakoStatus } from "../src/types";
 const status: TakoStatus = {
   status: "healthy",
   app: "stores",
-  version: "1",
+  version: "0",
   instance_id: "1",
   pid: 1,
   uptime_seconds: 0,
@@ -94,7 +94,7 @@ test("internal loader requires the bootstrap token and forwards only trusted par
     },
   });
   stores.register(store);
-  const request = (token?: string, host = "localhost") =>
+  const request = (token?: string, host = "app.tako") =>
     new Request(`http://${host}/stores/load`, {
       method: "POST",
       headers: token ? { "x-tako-internal-token": token } : {},
@@ -126,7 +126,7 @@ test("internal loader requires the bootstrap token and forwards only trusted par
   expect(response.headers.get("x-tako-internal-token")).toBe("store-test-token");
   expect(await response.json()).toEqual({
     data: { params: { chatId: "private" }, subject: "verified-user" },
-    offline: { maxAgeMs: 60_000, version: "1" },
+    offline: { maxAgeMs: 60_000, version: "0" },
   });
   expect(calls).toBe(1);
 });
@@ -150,7 +150,7 @@ test("loader rejects malformed requests and sanitizes failure and invalid or ove
     stores.register(defineStore(name, { load }));
   const call = (body: string, method = "POST") =>
     handleTakoEndpoint(
-      new Request("http://localhost/stores/load", {
+      new Request("http://app.tako/stores/load", {
         method,
         headers: { "x-tako-internal-token": "store-test-token" },
         ...(method === "POST" && { body }),

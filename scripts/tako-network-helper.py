@@ -4,7 +4,9 @@
 import base64
 import binascii
 import contextlib
+import errno
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -17,6 +19,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 NETWORKS = Path('/opt/tako/networks')
@@ -115,16 +119,20 @@ def validate(data, ident):
             result['listen_port'] != 8787, 'listen_port must be 443 or 1024..65535 except reserved gossip port 8787')
     result['ssh_port'] = data.get('ssh_port', 22)
     require(type(result['ssh_port']) is int and 1 <= result['ssh_port'] <= 65535 and
-            result['ssh_port'] not in (53, 80, 443, 9844, 9850), 'invalid or reserved SSH port')
+            result['ssh_port'] not in (53, 80, 443, 9844, 9845, 9847, 9848, 9850), 'invalid or reserved SSH port')
     require(isinstance(data['peers'], list) and len(data['peers']) <= 256, 'too many peers')
     prefix = ipaddress.IPv6Network(result['address'].split('/')[0] + '/48', strict=False)
     ids, addresses, keys = {result['device_id']}, {result['address']}, set()
     peers = []
     for peer in data['peers']:
-        fields(peer, ('device_id', 'name', 'public_key', 'address', 'kind'),
+        fields(peer, ('device_id', 'name', 'public_key', 'address', 'kind',
+                      'preshared_key', 'key_generation', 'key_expires_at'),
                ('endpoint', 'ssh_user', 'ssh_public_key'))
         peer = dict(peer, device_id=device_id(peer['device_id']), address=address(peer['address']),
-                    public_key=key(peer['public_key']))
+                    public_key=key(peer['public_key']), preshared_key=key(peer['preshared_key']))
+        network_id(peer['key_generation'])
+        require(type(peer['key_expires_at']) is int and
+                0 < peer['key_expires_at'] - time.time() <= 300, 'invalid tunnel key deadline')
         require(isinstance(peer['name'], str) and 1 <= len(peer['name']) <= 128 and
                 all(c.isprintable() for c in peer['name']), 'invalid peer name')
         require(peer['kind'] in ('server', 'laptop'), 'invalid peer kind')
@@ -213,6 +221,52 @@ def serialize_state(state):
     return content
 
 
+@contextlib.contextmanager
+def private_config_pipe(content):
+    """Give wg a permitted path while keeping ephemeral keys off the filesystem."""
+    path = WIREGUARD / ('.wg-' + secrets.token_hex(16))
+    os.mkfifo(path, 0o600)
+    stop, done = threading.Event(), threading.Event()
+    errors = []
+
+    def write():
+        fd = None
+        deadline = time.monotonic() + 30
+        try:
+            while not stop.is_set() and time.monotonic() < deadline:
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                    break
+                except OSError as error:
+                    if error.errno != errno.ENXIO:
+                        raise
+                    stop.wait(0.01)
+            require(fd is not None, 'WireGuard configuration pipe unavailable')
+            remaining = memoryview(content.encode())
+            while remaining and not stop.is_set() and time.monotonic() < deadline:
+                try:
+                    remaining = remaining[os.write(fd, remaining):]
+                except BlockingIOError:
+                    stop.wait(0.01)
+            require(not remaining, 'WireGuard configuration pipe timed out')
+        except Exception:
+            errors.append(True)
+        finally:
+            if fd is not None:
+                os.close(fd)
+            done.set()
+
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    try:
+        yield str(path)
+        require(done.wait(1) and not errors, 'WireGuard configuration pipe failed')
+    finally:
+        stop.set()
+        writer.join(timeout=1)
+        path.unlink()
+
+
 class Runner:
     def run(self, *args, input=None):
         label = {
@@ -277,8 +331,21 @@ def bridge_options(ident):
 
 
 def firewall(state):
-    lines = [f'table inet {TABLE} {{', f'comment "{state["owner"]}"',
-             'chain input { type filter hook input priority -10; policy accept;']
+    lines = [f'table inet {TABLE} {{', f'comment "{state["owner"]}"']
+    # Kernel deadlines continue to deny expired keys even if both userspace
+    # services stop. Rebuilding the table uses the remaining lease time.
+    now = time.time()
+    for ident, config in state['networks'].items():
+        lines.append(f'set live_{ident} {{ type ipv6_addr; flags timeout;')
+        elements = []
+        for peer in config['peers']:
+            remaining = min(180_000, int((peer['key_expires_at'] - now) * 1000))
+            if remaining > 0:
+                elements.append(f'{peer["address"].split("/")[0]} timeout {remaining}ms')
+        if elements:
+            lines.append('elements = { ' + ', '.join(elements) + ' }')
+        lines.append('}')
+    lines.append('chain input { type filter hook input priority -10; policy accept;')
     # Drop gossip before generic established-connection rules in the host firewall.
     for ident, config in state['networks'].items():
         dev = interface(ident)
@@ -288,6 +355,7 @@ def firewall(state):
         lines.append(f'{local_match} udp dport 53 accept')
         lines.append(f'{local_match} ct state established ct direction reply accept')
         lines.append(f'ip6 daddr {local} iifname != "{dev}" drop')
+        lines.append(f'iifname "{dev}" ip6 saddr != @live_{ident} drop')
         for peer in config['peers']:
             ip = peer['address'].split('/')[0]
             match = f'iifname "{dev}" ip6 saddr {ip} ip6 daddr {local}'
@@ -296,7 +364,7 @@ def firewall(state):
             if peer['kind'] == 'server':
                 lines.append(f'{match} udp dport 8787 accept')
                 lines.append(f'{match} udp sport 8787 ct state established ct direction reply accept')
-                lines.append(f'{match} tcp dport 9850 accept')
+                lines.append(f'{match} tcp dport {{ 9847, 9848, 9850 }} accept')
             if 'ssh_public_key' in peer:
                 lines.append(f'{match} tcp dport {config.get("ssh_port", 22)} accept')
             lines.append(f'{match} tcp dport {{ 53, 80, 443, 9844 }} accept')
@@ -311,25 +379,67 @@ def firewall(state):
             lines.append(f'{match} tcp dport {{ 53, 80 }} accept')
             lines.append(f'{match} udp dport 53 accept')
             lines.append(f'iifname "{name}" drop')
-    lines.extend(['udp dport 8787 drop', 'tcp dport 9850 drop', '}',
+    lines.extend(['udp dport 8787 drop', 'tcp dport { 9847, 9848, 9850 } drop', '}',
                   'chain forward { type filter hook forward priority -10; policy accept;'])
     for ident in state['networks']:
         lines.extend([f'iifname "{interface(ident)}" drop', f'oifname "{interface(ident)}" drop'])
         if state['networks'][ident].get('compose_bridge'):
             bridge = bridge_config(ident)['interface']
             lines.extend([f'iifname "{bridge}" drop', f'oifname "{bridge}" drop'])
+    lines.extend(['}', 'chain output { type filter hook output priority -10; policy accept;'])
+    for ident in state['networks']:
+        lines.append(f'oifname "{interface(ident)}" ip6 daddr != @live_{ident} drop')
     lines.extend(['}', '}'])
     return '\n'.join(lines) + '\n'
 
 
-def ssh_authorizations(state):
+LOOPBACK_FORWARDING = ('permitopen="127.0.0.1:*",permitopen="localhost:*",permitopen="[::1]:*",'
+                       'permitlisten="localhost:1"')
+NO_FORWARDING = 'no-port-forwarding'
+_forwarding = None
+
+
+def sshd_version(output):
+    match = re.search(r'OpenSSH_(\d+)\.(\d+)', output)
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def forwarding_options():
+    """Key options for port forwarding that this host's sshd can parse.
+
+    sshd ignores a key line with an option it does not know, so an unsupported
+    option would lock every network administrator out. permitlisten needs
+    OpenSSH 7.8; older or unidentified servers keep forwarding disabled.
+    """
+    global _forwarding
+    if _forwarding is None:
+        try:
+            # Recent sshd prints its version for -V; older ones print it in
+            # the usage text for the unknown option.
+            result = subprocess.run(['/usr/sbin/sshd', '-V'], capture_output=True, text=True,
+                                    timeout=5, check=False)
+            version = sshd_version(result.stdout + result.stderr)
+        except (OSError, subprocess.SubprocessError):
+            version = None
+        _forwarding = LOOPBACK_FORWARDING if version and version >= (7, 8) else NO_FORWARDING
+    return _forwarding
+
+
+def ssh_authorizations(state, forwarding=None):
+    forwarding = forwarding or forwarding_options()
     lines = []
     for config in state['networks'].values():
         for peer in config['peers']:
             if 'ssh_public_key' in peer:
                 ip = peer['address'].split('/')[0]
-                lines.append(f'from="{ip}",no-agent-forwarding,no-X11-forwarding,no-port-forwarding '
-                             f'{peer["ssh_public_key"]}')
+                # Local forwarding reaches only the server's loopback, which the
+                # shell this key grants can already reach; it lets `ssh -L` and
+                # editors such as VS Code Remote-SSH work. OpenSSH has no key
+                # option that disables remote forwarding alone, so permitlisten
+                # names privileged port 1, which the unprivileged tako account
+                # can never bind: every `-R` request is refused.
+                lines.append(f'from="{ip}",no-agent-forwarding,no-X11-forwarding,'
+                             f'{forwarding} {peer["ssh_public_key"]}')
     return '\n'.join(sorted(set(lines))) + ('\n' if lines else '')
 
 
@@ -583,7 +693,7 @@ class Host:
             require(active == 'active', 'native service DNS requires active systemd-resolved')
             dev = interface(ident)
             installed = {'dns': [config['address'].split('/')[0]],
-                         'domain': ['~' + ident + '.tako.internal'], 'default-route': ['no']}
+                         'domain': ['~tako'], 'default-route': ['no']}
             current = {setting: self.dns_values(dev, setting) for setting in installed}
             previous = config.get('dns_settings')
             if previous:
@@ -645,6 +755,10 @@ class Host:
         public_key = self.runner.run('wg', 'pubkey', input=desired['private_key'] + '\n').strip()
         require(public_key not in {p['public_key'] for p in desired['peers']}, 'peer uses local WireGuard key')
         config = {k: v for k, v in desired.items() if k != 'private_key'}
+        config['peers'] = [{k: v for k, v in peer.items() if k != 'preshared_key'}
+                           for peer in desired['peers']]
+        for saved_peer, peer in zip(config['peers'], desired['peers']):
+            saved_peer['key_fingerprint'] = hashlib.sha256(peer['preshared_key'].encode()).hexdigest()
         for retained in ('dns_settings', 'compose_bridge', 'creation_group'):
             if previous and retained in previous:
                 config[retained] = previous[retained]
@@ -658,6 +772,17 @@ class Host:
         config['retiring_routes'] = sorted(old_routes - {p['address'] for p in desired['peers']})
         proposed = dict(self.state, networks={**self.state['networks'], ident: config})
         serialize_state(proposed)
+        # Remove old sessions before recording a replacement generation. If
+        # the process dies after saving state, recovery must never mistake an
+        # old kernel session for the recorded generation and reopen its lease.
+        if link:
+            for peer in config['peers']:
+                old = next((item for item in (previous or {}).get('peers', [])
+                            if item['public_key'] == peer['public_key']), None)
+                if old and (old['key_generation'] != peer['key_generation'] or
+                            old['key_expires_at'] != peer['key_expires_at'] or
+                            old.get('key_fingerprint') != peer['key_fingerprint']):
+                    self.runner.run('wg', 'set', dev, 'peer', peer['public_key'], 'remove')
         self.save(proposed)
         self.state = proposed
         owned = bool(link)
@@ -673,16 +798,15 @@ class Host:
             lines = ['[Interface]', 'PrivateKey = ' + desired['private_key'],
                      'ListenPort = ' + str(desired['listen_port'])]
             for peer in desired['peers']:
-                lines.extend(['[Peer]', 'PublicKey = ' + peer['public_key'], 'AllowedIPs = ' + peer['address']])
+                lines.extend(['[Peer]', 'PublicKey = ' + peer['public_key'],
+                              'PresharedKey = ' + peer['preshared_key'],
+                              'AllowedIPs = ' + peer['address']])
                 if 'endpoint' in peer:
                     lines.extend(['Endpoint = ' + peer['endpoint'], 'PersistentKeepalive = 25'])
             # Ubuntu's wg AppArmor profile permits configuration reads beneath
-            # /etc/wireguard. Keep the temporary key file in our root-only directory.
-            with tempfile.NamedTemporaryFile(mode='w', dir=WIREGUARD, prefix='.wg-', delete=True) as secret:
-                os.chmod(secret.name, 0o600)
-                secret.write('\n'.join(lines) + '\n')
-                secret.flush()
-                self.runner.run('wg', 'syncconf', dev, secret.name)
+            # /etc/wireguard. A root-only FIFO keeps ephemeral keys off disk.
+            with private_config_pipe('\n'.join(lines) + '\n') as secret:
+                self.runner.run('wg', 'syncconf', dev, secret)
             for item in addresses:
                 for entry in item.get('addr_info', []):
                     old = entry['local'] + '/' + str(entry['prefixlen'])
@@ -730,7 +854,7 @@ class Host:
         return {'applied_device_ids': []}
 
 
-def operation(args):
+def operation(args, payload=None):
     require(os.geteuid() == 0, 'root required')
     ident, action = request_args(args)
     os.umask(0o077)
@@ -749,8 +873,11 @@ def operation(args):
                         lambda value: write_file(fd, 'state.json', serialize_state(value)),
                         lambda value: write_file(sshfd, 'authorized_keys', value, 0o644))
             if action in ('apply', 'isolate'):
-                desired = read_desired(ident)
-                if action == 'isolate':
+                if action == 'apply':
+                    require(payload is not None, 'missing private apply payload')
+                    desired = validate(json.loads(payload, object_pairs_hook=unique_object), ident)
+                else:
+                    desired = read_desired(ident)
                     desired['peers'] = []
                 result = host.apply(ident, desired)
             elif action == 'bridge':
@@ -793,9 +920,18 @@ def handle_connection(connection, tako_uid):
     try:
         connection.settimeout(5)
         require(peer_uid(connection) in (0, tako_uid), 'unauthorized local caller')
-        request = receive(connection, 41)
-        require(re.fullmatch(rb'[0-9a-f]{32} (apply|isolate|remove|bridge)\n', request), 'invalid request frame')
-        result = operation(request.decode('ascii').strip().split(' '))
+        request = receive(connection, MAX_BYTES + 41)
+        header, separator, payload = request.partition(b'\n')
+        require(separator and re.fullmatch(rb'[0-9a-f]{32} (apply|isolate|remove|bridge)', header), 'invalid request frame')
+        args = header.decode('ascii').split(' ')
+        if args[1] == 'apply':
+            require(0 < len(payload) <= MAX_BYTES, 'missing or oversized private apply payload')
+            # Validate the body before dispatch as well as before mutation.
+            validate(json.loads(payload, object_pairs_hook=unique_object), args[0])
+            result = operation(args, payload)
+        else:
+            require(not payload, 'unexpected request payload')
+            result = operation(args)
     except Exception as error:
         result = failure(error)
         # The same redacted error returned to the caller also belongs in the
@@ -823,6 +959,9 @@ def serve():
 
 def request_operation(args):
     ident, action = request_args(args)
+    payload = sys.stdin.buffer.read(MAX_BYTES + 1) if action == 'apply' else b''
+    if action == 'apply':
+        require(0 < len(payload) <= MAX_BYTES, 'missing or oversized private apply payload')
     info = os.lstat(SOCKET)
     require(stat.S_ISSOCK(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o007,
             'unsafe helper socket')
@@ -830,7 +969,7 @@ def request_operation(args):
         connection.settimeout(900)
         connection.connect(str(SOCKET))
         require(peer_uid(connection) == 0, 'untrusted helper service')
-        connection.sendall(f'{ident} {action}\n'.encode('ascii'))
+        connection.sendall(f'{ident} {action}\n'.encode('ascii') + payload)
         connection.shutdown(socket.SHUT_WR)
         result = json.loads(receive(connection, MAX_BYTES))
         require(isinstance(result, dict) and type(result.get('ok')) is bool, 'invalid helper response')

@@ -116,7 +116,7 @@ async fn assert_slow_response_isolated(bulk: bool, abort_session: bool) {
     };
     use std::io::{Read, Write};
     use tokio_tungstenite::tungstenite::protocol::Role;
-    let ca = tako::dev::LocalCA::generate().unwrap();
+    let ca = tako_cli::dev::LocalCA::generate().unwrap();
     let cert = ca.generate_leaf_cert("app.test").unwrap();
     let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     acceptor
@@ -128,7 +128,6 @@ async fn assert_slow_response_isolated(bulk: bool, abort_session: bool) {
     let acceptor = Arc::new(acceptor.build());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let client = local_proxy_client_with_root("app.test", &addr, ca.ca_cert_pem()).unwrap();
     let (closed_tx, closed_rx) = oneshot::channel();
     let closed_tx = Arc::new(Mutex::new(Some(closed_tx)));
     let server = tokio::spawn(async move {
@@ -189,12 +188,12 @@ async fn assert_slow_response_isolated(bulk: bool, abort_session: bool) {
         listen_addr: addr,
     };
     let state = tunnel_state_with_app(&snapshot.config_path, 0, false);
-    let task = tokio::spawn(run_connection(
+    state.lock().unwrap().proxy_ca_pem = Some(ca.ca_cert_pem().to_owned());
+    let task = tokio::spawn(run_tunnel_connection(
         client_socket,
         snapshot.clone(),
         state,
         snapshot.config_path,
-        client,
     ));
     send_relay(&mut relay, test_request("slow", "/sse")).await;
     assert!(
@@ -306,7 +305,7 @@ fn websocket_url_uses_ws_schemes_and_query() {
     .unwrap();
     assert_eq!(
         url,
-        "wss://tako.website/api/v1/tunnels/connect?host=a8f3k2zz.tako.website&session=session-token"
+        "wss://tako.website/api/v0/tunnels/connect?host=a8f3k2zz.tako.website&session=session-token"
     );
 }
 
@@ -315,7 +314,7 @@ fn websocket_url_accepts_http_for_tests() {
     let url = tunnel_connect_url("http://127.0.0.1:3000/", "host.test", "s").unwrap();
     assert_eq!(
         url,
-        "ws://127.0.0.1:3000/v1/tunnels/connect?host=host.test&session=s"
+        "ws://127.0.0.1:3000/v0/tunnels/connect?host=host.test&session=s"
     );
 }
 
@@ -324,7 +323,7 @@ fn websocket_url_escapes_query_values() {
     let url = tunnel_connect_url("https://tako.website/api", "app.test", "a&b=c space").unwrap();
     assert_eq!(
         url,
-        "wss://tako.website/api/v1/tunnels/connect?host=app.test&session=a%26b%3Dc+space"
+        "wss://tako.website/api/v0/tunnels/connect?host=app.test&session=a%26b%3Dc+space"
     );
 }
 
@@ -423,7 +422,7 @@ async fn local_proxy_client_rejects_untrusted_certificate() {
     use openssl::ssl::{SslAcceptor, SslMethod};
     use openssl::x509::X509;
 
-    let ca = tako::dev::LocalCA::generate().expect("generate test CA");
+    let ca = tako_cli::dev::LocalCA::generate().expect("generate test CA");
     let cert = ca
         .generate_leaf_cert("app.test")
         .expect("generate test certificate");
@@ -463,7 +462,7 @@ async fn local_proxy_client_accepts_certificate_from_explicitly_trusted_ca() {
     use openssl::x509::X509;
     use std::io::{Read, Write};
 
-    let ca = tako::dev::LocalCA::generate().expect("generate test CA");
+    let ca = tako_cli::dev::LocalCA::generate().expect("generate test CA");
     let cert = ca
         .generate_leaf_cert("app.test")
         .expect("generate test certificate");
@@ -518,7 +517,7 @@ async fn tunneled_channel_and_presence_websockets_use_the_trusted_proxy() {
         x509::X509,
     };
     use std::io::{Read, Write};
-    let ca = tako::dev::LocalCA::generate().unwrap();
+    let ca = tako_cli::dev::LocalCA::generate().unwrap();
     let cert = ca.generate_leaf_cert("app.test").unwrap();
     let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     acceptor
@@ -568,7 +567,7 @@ async fn tunneled_channel_and_presence_websockets_use_the_trusted_proxy() {
     for path in paths {
         let url = local_proxy_url("app.test", &address, path).unwrap();
         let (outbound, mut responses) = mpsc::channel(4);
-        let (_sender, receiver) = mpsc::channel(4);
+        let (_sender, receiver) = mpsc::unbounded_channel();
         relay_local_websocket(
             &client,
             &url,
@@ -579,6 +578,7 @@ async fn tunneled_channel_and_presence_websockets_use_the_trusted_proxy() {
             },
             &outbound,
             receiver,
+            &WebSocketQueue::default(),
         )
         .await
         .unwrap();
@@ -689,7 +689,7 @@ async fn local_websocket_open_forwards_initial_text_frame() {
         ],
     };
 
-    let (_to_local, from_tunnel) = mpsc::channel(8);
+    let (_to_local, from_tunnel) = mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
         relay_local_websocket(
             &reqwest::Client::new(),
@@ -697,6 +697,7 @@ async fn local_websocket_open_forwards_initial_text_frame() {
             open,
             &outbound,
             from_tunnel,
+            &WebSocketQueue::default(),
         )
         .await
     });
@@ -770,7 +771,7 @@ async fn local_websocket_may_accept_without_selecting_an_offered_protocol() {
         socket.close(None).await.unwrap();
     });
     let (outbound, mut inbound) = mpsc::channel(8);
-    let (_sender, receiver) = mpsc::channel(8);
+    let (_sender, receiver) = mpsc::unbounded_channel();
     relay_local_websocket(
         &reqwest::Client::new(),
         &format!("http://127.0.0.1:{port}/"),
@@ -781,6 +782,7 @@ async fn local_websocket_may_accept_without_selecting_an_offered_protocol() {
         },
         &outbound,
         receiver,
+        &WebSocketQueue::default(),
     )
     .await
     .unwrap();
@@ -808,7 +810,7 @@ async fn local_websocket_rejection_preserves_status_and_headers() {
             .unwrap();
     });
     let (outbound, mut incoming) = mpsc::channel(4);
-    let (_sender, receiver) = mpsc::channel(8);
+    let (_sender, receiver) = mpsc::unbounded_channel();
     relay_local_websocket(
         &reqwest::Client::new(),
         &format!("http://127.0.0.1:{upstream_port}/"),
@@ -819,6 +821,7 @@ async fn local_websocket_rejection_preserves_status_and_headers() {
         },
         &outbound,
         receiver,
+        &WebSocketQueue::default(),
     )
     .await
     .unwrap();
@@ -882,6 +885,9 @@ pub(super) fn tunnel_state_with_app(
     state.lock().expect("state lock").apps.insert(
         config_path.to_string(),
         crate::state::RuntimeApp {
+            app_namespace: "app".into(),
+            config_file: "/tmp/tako.toml".into(),
+            environment: "development".into(),
             compose: None,
             project_dir: "/tmp".to_string(),
             name: "app".to_string(),
@@ -901,7 +907,25 @@ pub(super) fn tunnel_state_with_app(
             bootstrap_token: "token".to_string(),
             secrets: Default::default(),
             storages: Default::default(),
+            databases: Default::default(),
+            kv: Default::default(),
         },
     );
     state
+}
+
+#[test]
+fn websocket_queue_absorbs_bursts_of_small_messages_and_bounds_bytes() {
+    let queue = WebSocketQueue::default();
+    // An eight-message queue used to close the socket on the ninth.
+    for _ in 0..WEBSOCKET_QUEUE_BYTES / MIN_CHUNK_CREDIT {
+        assert!(queue.try_reserve(1));
+    }
+    assert!(
+        !queue.try_reserve(1),
+        "a consumer this far behind is closed"
+    );
+    queue.release(1);
+    assert!(queue.try_reserve(MIN_CHUNK_CREDIT));
+    assert!(!queue.try_reserve(MAX_WS_FRAME));
 }

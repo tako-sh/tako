@@ -1,6 +1,7 @@
 mod artifacts;
 mod cache;
 mod config;
+mod databases;
 mod format;
 mod manifest;
 mod preflight;
@@ -29,7 +30,7 @@ use config::{
     confirm_production_deploy, has_multiple_deploy_targets, required_env_routes,
     resolve_build_preset_ref, resolve_deploy_environment, resolve_deploy_server_names,
     resolve_deploy_server_names_with_setup, resolve_deploy_server_targets,
-    resolve_effective_build_adapter, validate_runtime_state_storage_for_deploy,
+    resolve_effective_build_adapter,
 };
 use format::{
     common_https_port_for_servers, format_build_plan_target_label, format_parallel_deploy_step,
@@ -46,7 +47,16 @@ use task_tree::{
     DeployTaskTreeController, build_artifact_target_groups, should_use_deploy_task_tree,
 };
 
+pub(crate) use config::{project_needs_channel_replay, project_needs_workflows};
 pub(crate) use manifest::resolve_deploy_main;
+
+/// A deploy-only client cannot create a service's generated database.
+fn unprovisioned_service(service: databases::Service) -> String {
+    format!(
+        "Keep the servers' current {} database (creating one needs a full-access deploy)",
+        service.table()
+    )
+}
 
 /// Deployment configuration
 #[derive(Clone)]
@@ -55,14 +65,18 @@ struct DeployConfig {
     version: String,
     routes: Vec<String>,
     source_ip: tako_core::SourceIpMode,
-    secrets: HashMap<String, String>,
-    runtime_credentials: HashMap<String, String>,
+    /// The app environment's secret snapshot, pinned by the leader server.
+    /// Servers resolve secret values from it; the client never sends them.
+    secrets_digest: Option<String>,
+    /// S3 bindings name their resource and carry no access keys.
     storages: HashMap<String, tako_core::StorageBinding>,
     ssl: tako_core::SslBinding,
-    backup: Option<tako_core::BackupBinding>,
+    /// Database bindings, sent with the release command and the deploy.
+    databases: HashMap<String, tako_core::DatabaseBinding>,
+    channel_database: Option<tako_core::DatabaseBinding>,
+    /// The `@workflows` binding of the app's workflow database.
+    workflows_database: Option<tako_core::DatabaseBinding>,
     force: bool,
-    /// SHA-256 hash of the decrypted secrets for this deploy.
-    secrets_hash: String,
     main: String,
     use_unified_target_process: bool,
 
@@ -97,18 +111,14 @@ struct PreflightPhaseResult {
 struct BuildPhaseResult {
     version: String,
     manifest_main: String,
-    deploy_secrets: HashMap<String, String>,
-    deploy_runtime_credentials: HashMap<String, String>,
     deploy_storages: HashMap<String, tako_core::StorageBinding>,
     deploy_ssl: tako_core::SslBinding,
-    deploy_backup: Option<tako_core::BackupBinding>,
     use_unified_target_process: bool,
     artifacts_by_target: HashMap<String, PathBuf>,
 }
 
 struct ValidationResult {
     tako_config: TakoToml,
-    servers: ServerInventory,
     secrets: SecretsStore,
     env: String,
     warnings: Vec<String>,
@@ -135,6 +145,24 @@ pub(super) fn resolve_release_command(config: &TakoToml, env_name: &str) -> Opti
 }
 
 impl DeployConfig {
+    /// Scoped clients assert only the runtime services' targets. The server
+    /// supplies the existing bindings' secret peer keys and preserves all app
+    /// SQL bindings.
+    fn deploy_databases(&self, full: bool) -> Option<HashMap<String, tako_core::DatabaseBinding>> {
+        let mut bindings = if full {
+            self.databases.clone()
+        } else {
+            HashMap::new()
+        };
+        if let Some(replay) = &self.channel_database {
+            bindings.insert(tako_core::CHANNEL_REPLAY_BINDING.to_owned(), replay.clone());
+        }
+        if let Some(workflows) = &self.workflows_database {
+            bindings.insert(tako_core::WORKFLOWS_BINDING.to_owned(), workflows.clone());
+        }
+        (full || !bindings.is_empty()).then_some(bindings)
+    }
+
     fn release_command_payload(&self, release_dir: &str) -> Option<tako_core::Command> {
         let command_line = self.release_command.as_ref()?;
         Some(tako_core::Command::RunRelease {
@@ -145,8 +173,9 @@ impl DeployConfig {
                 .use_unified_target_process
                 .then(|| command_line.clone()),
             vars: HashMap::new(),
-            secrets: self.secrets.clone(),
+            secrets_digest: self.secrets_digest.clone(),
             storages: self.configure_bindings.then(|| self.storages.clone()),
+            databases: self.databases.clone(),
             force: self.force,
         })
     }
@@ -172,20 +201,32 @@ async fn run_async(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let context = project_context::resolve_existing(config_path)?;
     let project_dir = context.project_dir;
+    // Choosing the network can ask, so it happens before any spinner.
+    let env = resolve_deploy_environment(
+        requested_env,
+        &TakoToml::load_from_file(&context.config_path)?,
+    )?;
+    let network = super::env_network::resolve(
+        &context.config_path,
+        &env,
+        super::env_network::Purpose::Deploy,
+    )?;
     let validation = output::with_spinner_silent(
         "Validating configuration",
         || -> Result<ValidationResult, String> {
             let _t = output::timed("Configuration validation");
             let tako_config =
                 TakoToml::load_from_file(&context.config_path).map_err(|e| e.to_string())?;
-            let env = resolve_deploy_environment(requested_env, &tako_config)?;
-            let network = tako_config
-                .envs
-                .get(&env)
-                .and_then(|env| env.network.as_deref());
-            let servers = ServerInventory::load(network).map_err(|e| e.to_string())?;
-            let secrets = SecretsStore::load_for_environment(&project_dir, &tako_config, &env)
-                .map_err(|e| e.to_string())?;
+            let servers = ServerInventory::load(Some(&network.id)).map_err(|e| e.to_string())?;
+            // Deploy clients never read local secrets or keys: servers resolve
+            // values from the network at deploy.
+            let full = super::helpers::can_configure_bindings(&env).map_err(|e| e.to_string())?;
+            let secrets = if full {
+                SecretsStore::load_for_environment(&project_dir, &tako_config, &env)
+                    .map_err(|e| e.to_string())?
+            } else {
+                SecretsStore::default()
+            };
 
             let config_result = validate_full_config(&tako_config, &servers, Some(&env));
             if config_result.has_errors() {
@@ -198,9 +239,8 @@ async fn run_async(
 
             Ok(ValidationResult {
                 tako_config,
-                servers,
                 secrets,
-                env,
+                env: env.clone(),
                 warnings,
             })
         },
@@ -209,18 +249,11 @@ async fn run_async(
 
     let ValidationResult {
         tako_config,
-        mut servers,
         mut secrets,
         env,
         warnings,
     } = validation;
-    if tako_config
-        .envs
-        .get(&env)
-        .is_some_and(|env| env.network.is_some())
-    {
-        servers = super::helpers::load_management_servers(Some(&tako_config), Some(&env)).await?;
-    }
+    let mut servers = super::helpers::load_management_servers(Some(vec![network.clone()])).await?;
 
     let eff_app_dir = project_dir.clone();
 
@@ -284,25 +317,20 @@ async fn run_async(
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?,
         )
     };
-    if !output::is_dry_run() {
+    let configure_bindings = super::helpers::can_configure_bindings(&env)?;
+    if configure_bindings && !output::is_dry_run() {
         secrets = tokio::task::block_in_place(|| {
-            crate::network::secrets::sync_environment(
-                &project_dir,
-                &tako_config,
-                &app_name,
-                &env,
-                false,
-                false,
-            )
+            crate::network::secrets::sync_environment(&project_dir, &app_name, &env, false, false)
         })?;
     }
-    let configure_bindings = super::helpers::can_configure_bindings(&tako_config, &env)?;
-    let secrets_result = validate_secrets_for_deployment(&secrets, &env);
-    if secrets_result.has_errors() {
-        return Err(format!("Secret errors: {}", secrets_result.errors.join("; ")).into());
-    }
-    for warning in secrets_result.warnings {
-        output::warning(&warning);
+    if configure_bindings {
+        let secrets_result = validate_secrets_for_deployment(&secrets, &env);
+        if secrets_result.has_errors() {
+            return Err(format!("Secret errors: {}", secrets_result.errors.join("; ")).into());
+        }
+        for warning in secrets_result.warnings {
+            output::warning(&warning);
+        }
     }
     let routes = required_env_routes(&tako_config, &env)
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
@@ -323,14 +351,9 @@ async fn run_async(
         resolve_deploy_server_names(&tako_config, &servers, &env)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
     } else {
-        resolve_deploy_server_names_with_setup(
-            &tako_config,
-            &mut servers,
-            &env,
-            &context.config_path,
-        )
-        .await
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+        resolve_deploy_server_names_with_setup(&tako_config, &mut servers, &env)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
     };
 
     for server_name in &server_names {
@@ -339,7 +362,75 @@ async fn run_async(
         }
     }
 
+    let deployment_app_name = tako_core::deployment_app_id(&app_name, &env);
+    let needs_replay =
+        config::needs_channel_replay(&project_dir, &tako_config, preflight_runtime_adapter);
+    let needs_workflows =
+        config::needs_workflows(&project_dir, &tako_config, preflight_runtime_adapter);
+    let environment = &tako_config.envs[&env];
+    if (!environment.databases.is_empty() || !environment.kv.is_empty()) && is_container_release {
+        return Err("Database and KV store bindings are available to native releases only; container and Compose releases cannot use them yet.".into());
+    }
+    // Only deploys that bind, select, provision or revoke a database read the
+    // directory, so an unreadable record cannot block unrelated apps.
+    let reads_directory = configure_bindings
+        || !environment.databases.is_empty()
+        || !environment.kv.is_empty()
+        || environment.channels.is_some()
+        || environment.workflows.is_some()
+        || needs_replay
+        || needs_workflows;
+    let mut database_records = if reads_directory {
+        tokio::task::block_in_place(|| {
+            crate::network::databases::list_from(&network, output::is_dry_run())
+        })?
+    } else {
+        Vec::new()
+    };
+    let mut database_plan = databases::plan(
+        &tako_config,
+        &servers,
+        &network.id,
+        &env,
+        &deployment_app_name,
+        &database_records,
+        configure_bindings,
+        needs_replay,
+        needs_workflows,
+    )?;
+    for service in [databases::Service::Channels, databases::Service::Workflows] {
+        if database_plan.service(service).unprovisioned && !output::is_dry_run() {
+            output::hint(&format!(
+                "No {} database is provisioned for {env}; the servers keep their current one. Deploy once with full access to provision it.",
+                service.table()
+            ));
+        }
+    }
     if output::is_dry_run() {
+        for (name, home) in &database_plan.create {
+            output::dry_run_skip(&format!(
+                "Create database {name} on {} (cached network plan)",
+                home.name
+            ));
+        }
+        for service in [databases::Service::Channels, databases::Service::Workflows] {
+            let planned = database_plan.service(service);
+            if let Some(binding) = &planned.binding {
+                output::dry_run_skip(&format!(
+                    "Use {} database {} on {} ({})",
+                    service.table(),
+                    binding.database_name,
+                    binding.home.name,
+                    if planned.implicit {
+                        "automatic"
+                    } else {
+                        "configured"
+                    }
+                ));
+            } else if planned.unprovisioned {
+                output::dry_run_skip(&unprovisioned_service(service));
+            }
+        }
         output::dry_run_skip("Server checks");
         output::dry_run_skip("Build");
         for name in &server_names {
@@ -350,6 +441,17 @@ async fn run_async(
         }
         let https_port = common_https_port_for_servers(&server_names, &servers);
         print_deploy_summary_with_https_port("App", &app_name, &routes, https_port);
+        if output::is_json() {
+            return output::json_result(serde_json::json!({
+                "ok": true, "command": "deploy", "dry_run": true, "app": deployment_app_name,
+                "servers": server_names, "source": "cached_network",
+                "create_databases": database_plan.create.iter().map(|(name, home)| serde_json::json!({"name":name,"server":home.name})).collect::<Vec<_>>(),
+                "channel_database": database_plan.replay.binding.as_ref().map(|b| serde_json::json!({"name":b.database_name,"server":b.home.name,"implicit":database_plan.replay.implicit})),
+                "channel_replay_unprovisioned": database_plan.replay.unprovisioned,
+                "workflows_database": database_plan.workflows.binding.as_ref().map(|b| serde_json::json!({"name":b.database_name,"server":b.home.name,"implicit":database_plan.workflows.implicit})),
+                "workflows_unprovisioned": database_plan.workflows.unprovisioned,
+            }));
+        }
         return Ok(());
     }
 
@@ -364,24 +466,6 @@ async fn run_async(
     tracing::debug!("{}", format_servers_summary(&server_names));
 
     if configure_bindings {
-        let runtime_state_storage_result = validate_runtime_state_storage_for_deploy(
-            &project_dir,
-            &tako_config,
-            &secrets,
-            &env,
-            server_names.len(),
-        );
-        if runtime_state_storage_result.has_errors() {
-            return Err(format!(
-                "Runtime state storage errors:\n  {}",
-                runtime_state_storage_result.errors.join("\n  ")
-            )
-            .into());
-        }
-        for warning in runtime_state_storage_result.warnings {
-            output::warning(&format!("Validation: {}", warning));
-        }
-
         let storage_result =
             validate_storages_for_deployment(&tako_config, &secrets, &env, server_names.len());
         if storage_result.has_errors() {
@@ -405,42 +489,30 @@ async fn run_async(
     // Check the secrets key now, before starting the task tree, so missing-key
     // errors are shown against a clean terminal instead of being overpainted by
     // the live viewport.
-    if !output::is_dry_run() {
+    if configure_bindings && !output::is_dry_run() {
         crate::commands::secret::ensure_secret_key_available(&env, &secrets, Some(&project_dir))?;
-        if configure_bindings {
-            crate::commands::storage::ensure_backup_keys_for_env(
-                &project_dir,
-                &env,
-                &tako_config,
-                &mut secrets,
-            )?;
-        }
     }
 
-    secrets = tokio::task::block_in_place(|| {
-        crate::network::secrets::sync_environment(
-            &project_dir,
+    // Only full clients publish secrets. A deploy client's servers apply what
+    // full clients last published.
+    if configure_bindings {
+        secrets = tokio::task::block_in_place(|| {
+            crate::network::secrets::sync_environment(&project_dir, &app_name, &env, true, false)
+        })?;
+        let final_validation = config::validate_release_secret_snapshot(
             &tako_config,
-            &app_name,
+            &secrets,
             &env,
-            true,
-            false,
-        )
-    })?;
-    let final_validation = config::validate_release_secret_snapshot(
-        &project_dir,
-        &tako_config,
-        &secrets,
-        &env,
-        server_names.len(),
-        configure_bindings,
-    );
-    if final_validation.has_errors() {
-        return Err(format!(
-            "Secret errors after network synchronization:\n  {}",
-            final_validation.errors.join("\n  ")
-        )
-        .into());
+            server_names.len(),
+            configure_bindings,
+        );
+        if final_validation.has_errors() {
+            return Err(format!(
+                "Secret errors after network synchronization:\n  {}",
+                final_validation.errors.join("\n  ")
+            )
+            .into());
+        }
     }
 
     let deploy_task_tree = should_use_deploy_task_tree()
@@ -462,25 +534,55 @@ async fn run_async(
         force,
         deploy_task_tree.clone(),
     ));
-    let mut build_handle = tokio::spawn(prepare_build_phase(
+    let build = prepare_build_phase(
         project_dir.clone(),
         source_root.clone(),
         eff_app_dir.clone(),
         app_name.clone(),
         env.clone(),
         tako_config.clone(),
-        secrets.clone(),
-        configure_bindings,
         preflight_preset_ref.clone(),
         preflight_runtime_adapter,
         server_targets.clone(),
         build_groups.clone(),
         deploy_task_tree.clone(),
         description.map(str::to_owned),
-    ));
+    );
 
     let mut preflight_result: Option<Result<PreflightPhaseResult, String>> = None;
     let mut build_result: Option<BuildPhaseResult> = None;
+
+    // The build runs project code. A client identity signs the server checks
+    // first, then keeps its keys off disk until the build finishes.
+    let mut suspended_keys = None;
+    if crate::network::identity::is_active() {
+        let result = (&mut preflight_handle)
+            .await
+            .map_err(|e| format!("Server checks task failed: {}", e))
+            .and_then(|result| result);
+        match result {
+            Ok(preflight) => {
+                if deploy_task_tree.is_none() {
+                    output::success_with_elapsed(
+                        &format_preflight_complete_message(&server_names),
+                        preflight.elapsed,
+                    );
+                }
+                preflight_result = Some(Ok(preflight));
+            }
+            Err(error) => {
+                if let Some(task_tree) = &deploy_task_tree {
+                    task_tree.abort_incomplete("Aborted");
+                    task_tree.set_error_summary("Deploy failed".to_string());
+                    task_tree.finalize();
+                    return Err(output::silent_exit_error().into());
+                }
+                return Err(error.into());
+            }
+        }
+        suspended_keys = crate::network::identity::suspend_keys()?;
+    }
+    let mut build_handle = tokio::spawn(build);
 
     while preflight_result.is_none() || build_result.is_none() {
         tokio::select! {
@@ -542,6 +644,10 @@ async fn run_async(
         }
     }
 
+    if let Some(suspended_keys) = suspended_keys {
+        suspended_keys.resume()?;
+    }
+
     preflight_result
         .unwrap()
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
@@ -549,36 +655,100 @@ async fn run_async(
     let BuildPhaseResult {
         version,
         manifest_main,
-        deploy_secrets,
-        deploy_runtime_credentials,
         deploy_storages,
         deploy_ssl,
-        deploy_backup,
         use_unified_target_process,
         artifacts_by_target,
     } = build_result.expect("build result should be present");
 
     // ===== Deploy =====
 
-    let secrets_hash = tako_core::compute_secrets_hash(&deploy_secrets);
-    let deployment_app_name = tako_core::deployment_app_id(&app_name, &env);
     let leader_server = server_names
         .first()
         .cloned()
         .ok_or("no servers selected for deploy")?;
     let release_command = resolve_release_command(&tako_config, &env);
+    if configure_bindings {
+        databases::provision(
+            &database_plan,
+            &network,
+            &deployment_app_name,
+            &mut database_records,
+        )
+        .await?;
+    }
+    // An administrator's deploy also revokes the grants of an environment
+    // that no longer binds the network's databases.
+    let revokes_grants = configure_bindings && !database_records.is_empty();
+    let mut granted = None;
+    if !database_plan.sql.is_empty() || !database_plan.kv.is_empty() || revokes_grants {
+        let prepared = databases::prepare(databases::Preparation {
+            plan: &database_plan,
+            records: &database_records,
+            config: &tako_config,
+            servers: &servers,
+            secrets: &secrets,
+            project_dir: &project_dir,
+            env: &env,
+            app: &deployment_app_name,
+            targets: &server_names,
+            administrator: configure_bindings,
+            release: release_command.is_some(),
+        })
+        .await?;
+        databases::apply_peer_keys(&mut database_plan.sql, &prepared.peer_keys);
+        databases::apply_peer_keys(&mut database_plan.kv, &prepared.peer_keys);
+        if let Some(replay) = &mut database_plan.replay.binding {
+            replay.binding.peer_key = prepared
+                .replay_peer_keys
+                .get(&replay.home.device_id)
+                .cloned();
+        }
+        if let Some(workflows) = &mut database_plan.workflows.binding {
+            workflows.binding.peer_key = prepared
+                .workflows_peer_keys
+                .get(&workflows.home.device_id)
+                .cloned();
+        }
+        granted = Some(prepared);
+    }
+    // Pin the environment's secret snapshot on the leader once it holds what
+    // this deploy published. Every server then applies exactly that snapshot.
+    let secrets_digest = if output::is_dry_run() {
+        None
+    } else {
+        let leader = servers
+            .get(&leader_server)
+            .ok_or("Leader server is missing from the server inventory")?;
+        let mut client = crate::management_http::ManagementClient::for_server(leader).await?;
+        let published = std::mem::take(&mut secrets.published);
+        Some(
+            remote::query_secrets_digest(&mut client, &deployment_app_name, published)
+                .await
+                .map_err(|error| format!("Could not pin this deploy's secrets: {error}"))?,
+        )
+    };
     let deploy_config = Arc::new(DeployConfig {
         app_name: deployment_app_name.clone(),
         version: version.clone(),
         routes: routes.clone(),
         source_ip,
-        secrets: deploy_secrets,
-        runtime_credentials: deploy_runtime_credentials,
+        secrets_digest,
         storages: deploy_storages,
         ssl: deploy_ssl,
-        backup: deploy_backup,
+        // Binding names are unique across databases and KV stores.
+        databases: crate::commands::db::target::wire_bindings(&database_plan.sql)
+            .into_iter()
+            .chain(crate::commands::db::target::wire_bindings(
+                &database_plan.kv,
+            ))
+            .collect(),
+        channel_database: database_plan.replay.binding.map(|replay| replay.binding),
+        workflows_database: database_plan
+            .workflows
+            .binding
+            .map(|workflows| workflows.binding),
         force,
-        secrets_hash,
         main: manifest_main,
         use_unified_target_process,
         release_command,
@@ -737,6 +907,11 @@ async fn run_async(
 
     // ===== Summary =====
     if errors.is_empty() {
+        // Every server runs the new release; grants only the old one used
+        // can go.
+        if let Some(granted) = granted {
+            databases::narrow_grants(granted).await;
+        }
         if let Some(task_tree) = &deploy_task_tree {
             let https_port = common_https_port_for_servers(&server_names, &servers);
             task_tree.set_success_summary(&version, &routes, https_port);
@@ -749,6 +924,12 @@ async fn run_async(
             print_deploy_summary_with_https_port("Release", &version, &routes, https_port);
         }
 
+        if output::is_json() {
+            return output::json_result(serde_json::json!({
+                "ok": true, "command": "deploy",
+                "created_databases": database_plan.create.iter().map(|(name, home)| serde_json::json!({"name":name, "server":home.name})).collect::<Vec<_>>()
+            }));
+        }
         Ok(())
     } else {
         let succeeded = targets.len() - errors.len();

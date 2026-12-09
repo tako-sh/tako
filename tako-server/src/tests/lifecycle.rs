@@ -2,6 +2,191 @@ use super::*;
 use crate::isolation::fixture::TestDataDir as TempDir;
 
 #[tokio::test]
+async fn operator_stop_survives_scale_deploy_and_server_restart() {
+    let temp = TempDir::new().unwrap();
+    let certs = Arc::new(CertManager::new(CertManagerConfig {
+        cert_dir: temp.path().join("certs"),
+        ..Default::default()
+    }));
+    let state = ServerState::new(
+        temp.path().into(),
+        certs.clone(),
+        None,
+        empty_challenge_tokens(),
+    )
+    .unwrap();
+    let release = crate::release::app_release_root(temp.path(), "paused/production", "v1");
+    std::fs::create_dir_all(&release).unwrap();
+    write_release_manifest(
+        &release,
+        "node",
+        "index.js",
+        &["/bin/sh", "-c", "exit 99"],
+        Some("true"),
+        300,
+    );
+    let app = state.app_manager.register_app(AppConfig {
+        name: "paused".into(),
+        environment: "production".into(),
+        version: "v1".into(),
+        path: release.clone(),
+        min_instances: 1,
+        ..Default::default()
+    });
+    state.load_balancer.register_app(app.clone());
+    state
+        .routes
+        .write()
+        .set_app_routes("paused/production".into(), vec!["paused.localhost".into()]);
+    assert!(matches!(
+        state
+            .handle_command(Command::Stop {
+                app: app.name(),
+                service: None
+            })
+            .await,
+        Response::Ok { .. }
+    ));
+    assert_eq!(app.state(), AppState::Stopped);
+    assert_eq!(app.config.read().min_instances, 1);
+    assert!(matches!(
+        state
+            .handle_command(Command::Scale {
+                app: app.name(),
+                instances: Some(0),
+                service: None,
+                reset: false
+            })
+            .await,
+        Response::Ok { .. }
+    ));
+    assert_eq!(
+        app.state(),
+        AppState::Stopped,
+        "scale-to-zero must not re-enable cold starts"
+    );
+    assert!(matches!(state.handle_command(serde_json::from_value(serde_json::json!({
+        "command":"deploy", "app":app.name(), "version":"v1", "path":release, "routes":["paused.localhost"]
+    })).unwrap()).await, Response::Ok { .. }));
+    assert!(
+        app.get_instances().is_empty(),
+        "deploy must not execute the failing command while stopped"
+    );
+    drop(app);
+    drop(state);
+    let restored =
+        ServerState::new(temp.path().into(), certs, None, empty_challenge_tokens()).unwrap();
+    restored.restore_from_state_store().await.unwrap();
+    let app = restored.app_manager.get_app("paused/production").unwrap();
+    assert_eq!(app.state(), AppState::Stopped);
+    assert!(app.config.read().stopped);
+    assert_eq!(app.config.read().min_instances, 0);
+    assert!(restored.load_balancer.get_backend(&app.name()).is_none());
+    assert!(matches!(
+        restored
+            .handle_command(Command::Start {
+                app: app.name(),
+                service: Some("api".into())
+            })
+            .await,
+        Response::Error { .. }
+    ));
+}
+
+#[tokio::test]
+async fn failed_start_of_an_idle_app_keeps_cold_starts_enabled() {
+    let temp = TempDir::new().unwrap();
+    let state = ServerState::new(
+        temp.path().into(),
+        Arc::new(CertManager::new(CertManagerConfig {
+            cert_dir: temp.path().join("certs"),
+            ..Default::default()
+        })),
+        None,
+        empty_challenge_tokens(),
+    )
+    .unwrap();
+    let release = crate::release::app_release_root(temp.path(), "idle/production", "v1");
+    std::fs::create_dir_all(&release).unwrap();
+    write_release_manifest(
+        &release,
+        "node",
+        "index.js",
+        &["/bin/sh", "-c", "exit 99"],
+        Some("true"),
+        300,
+    );
+    let app = state.app_manager.register_app(AppConfig {
+        name: "idle".into(),
+        environment: "production".into(),
+        version: "v1".into(),
+        command: vec!["/bin/sh".into(), "-c".into(), "exit 99".into()],
+        path: release,
+        min_instances: 0,
+        ..Default::default()
+    });
+    app.set_state(AppState::Idle);
+    assert!(matches!(
+        state
+            .handle_command(Command::Start {
+                app: app.name(),
+                service: None
+            })
+            .await,
+        Response::Error { .. }
+    ));
+    assert!(!app.config.read().stopped);
+    assert_eq!(
+        app.state(),
+        AppState::Idle,
+        "a failed start must not stop an app the operator never stopped"
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_compose_child_preserves_the_group_and_files() {
+    let temp = TempDir::new().unwrap();
+    let state = ServerState::new(
+        temp.path().into(),
+        Arc::new(CertManager::new(CertManagerConfig {
+            cert_dir: temp.path().join("certs"),
+            ..Default::default()
+        })),
+        None,
+        empty_challenge_tokens(),
+    )
+    .unwrap();
+    let app = state.app_manager.register_app(AppConfig {
+        name: "shop".into(),
+        environment: "production".into(),
+        compose: Some(
+            serde_json::from_value(
+                serde_json::json!({"file":"compose.yaml", "services":{"api":{"http":true}}}),
+            )
+            .unwrap(),
+        ),
+        ..Default::default()
+    });
+    let root = crate::release::app_root(temp.path(), &app.name());
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("keep"), "group data").unwrap();
+    state.persist_app_state(&app.name()).await;
+    let response = state
+        .handle_command(Command::Delete {
+            app: "shop/production/api".into(),
+        })
+        .await;
+    let Response::Error { message, .. } = response else {
+        panic!("child deletion must fail")
+    };
+    assert!(message.contains("whole group"));
+    assert!(message.contains("Compose file"));
+    assert!(root.join("keep").is_file());
+    assert!(state.app_manager.get_app(&app.name()).is_some());
+    assert_eq!(state.state_store.load_apps().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn scale_command_persists_zero_instances_across_restore() {
     let temp = TempDir::new().unwrap();
     let cert_manager = Arc::new(CertManager::new(CertManagerConfig {
@@ -171,11 +356,10 @@ async fn deploy_preserves_scaled_instance_count() {
             path: broken_release.to_string_lossy().to_string(),
             routes: vec!["api.example.com".to_string()],
             source_ip: tako_core::SourceIpMode::Auto,
-            secrets: Some(HashMap::new()),
-            runtime_credentials: None,
+            secrets_digest: None,
             storages: Some(HashMap::new()),
+            databases: None,
             ssl: tako_core::SslBinding::default(),
-            backup: None,
             force: false,
         })
         .await;
@@ -185,7 +369,7 @@ async fn deploy_preserves_scaled_instance_count() {
 }
 
 #[tokio::test]
-async fn rollback_keeps_the_provisioned_backup_binding() {
+async fn rollback_extracts_a_removed_release_from_its_archive() {
     let temp = TempDir::new().unwrap();
     let state = ServerState::new(
         temp.path().to_path_buf(),
@@ -212,6 +396,18 @@ async fn rollback_keeps_the_provisioned_backup_binding() {
         None,
         300,
     );
+    let archive_path = temp.path().join("original.tar.zst");
+    let encoder =
+        zstd::stream::write::Encoder::new(std::fs::File::create(&archive_path).unwrap(), 3)
+            .unwrap();
+    let mut archive = tar::Builder::new(encoder);
+    archive.append_dir_all(".", &release).unwrap();
+    archive.into_inner().unwrap().finish().unwrap();
+    std::fs::remove_dir_all(&release).unwrap();
+    state
+        .store_uploaded_release_artifact(app_id, "v1", &archive_path)
+        .unwrap();
+    std::fs::remove_dir_all(&release).unwrap();
     state.app_manager.register_app(AppConfig {
         name: "my-app".into(),
         environment: "production".into(),
@@ -223,22 +419,21 @@ async fn rollback_keeps_the_provisioned_backup_binding() {
         .routes
         .write()
         .set_app_routes(app_id.into(), vec!["my-app.localhost".into()]);
-    let backup = serde_json::from_value(serde_json::json!({
-        "storage": {"provider": "s3", "bucket": "archive"},
-        "backup_keys": [{"id": "key-1", "key_base64": "stored-key"}]
-    }))
-    .unwrap();
-    state.state_store.set_backup(app_id, Some(&backup)).unwrap();
     let response = state
         .handle_command(Command::Rollback {
             app: app_id.into(),
             version: "v1".into(),
         })
         .await;
-    assert!(response.is_ok(), "rollback should succeed");
-    assert!(
-        state.state_store.get_backup(app_id).unwrap() == Some(backup),
-        "rollback should preserve the provisioned backup binding"
+    assert!(response.is_ok(), "rollback should succeed: {response:?}");
+    assert!(release.join("app.json").is_file());
+    assert_eq!(
+        std::fs::read(
+            temp.path()
+                .join("apps/my-app/production/archives/v1/release.tar.zst")
+        )
+        .unwrap(),
+        std::fs::read(&archive_path).unwrap(),
     );
     state.app_manager.stop_app(app_id).await.unwrap();
 }
@@ -351,11 +546,10 @@ async fn deploy_on_demand_validates_startup_and_fails_for_unhealthy_build() {
             path: release_dir.to_string_lossy().to_string(),
             routes: vec!["broken.localhost".to_string()],
             source_ip: tako_core::SourceIpMode::Auto,
-            secrets: Some(HashMap::new()),
-            runtime_credentials: None,
+            secrets_digest: None,
             storages: Some(HashMap::new()),
+            databases: None,
             ssl: tako_core::SslBinding::default(),
-            backup: None,
             force: false,
         })
         .await;
@@ -452,11 +646,10 @@ server.serve_forever()
             path: release_dir.to_string_lossy().to_string(),
             routes: vec!["warm.localhost".to_string()],
             source_ip: tako_core::SourceIpMode::Auto,
-            secrets: Some(HashMap::new()),
-            runtime_credentials: None,
+            secrets_digest: None,
             storages: Some(HashMap::new()),
+            databases: None,
             ssl: tako_core::SslBinding::default(),
-            backup: None,
             force: false,
         })
         .await;

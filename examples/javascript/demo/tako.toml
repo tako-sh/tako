@@ -15,8 +15,10 @@ exclude = ["website/src/assets/**", "website/public/**"]
 
 [envs.development]
 routes = ["demo.test", "*.demo.test"]
+db = { mission = "mission" }
 
 [envs.production]
+network = "833562df20b8527c2dbb65684b424545"
+db = { mission = "demo" }
 routes = ["demo.tako.sh", "*.demo.tako.sh"]
 source_ip = "direct"
-network = "91a7313ec552de6956b4044cd8671e11"

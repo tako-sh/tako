@@ -67,7 +67,6 @@ if [ -r /usr/local/libexec/tako/vpn-provider ]; then
 fi
 export TAKO_USER TAKO_HOME TAKO_SOCKET TAKO_VPN
 
-installer_url="https://tako.sh/install-server.sh"
 temporary_dir="$(mktemp -d)"
 installer="$temporary_dir/install-server.sh"
 archive="$temporary_dir/$archive_name"
@@ -83,7 +82,6 @@ download() {
     exit 1
   fi
 }
-download "$installer_url" "$installer"
 download "https://github.com/tako-sh/tako/releases/download/latest/$archive_name" "$archive"
 if command -v sha256sum >/dev/null 2>&1; then
   actual_sha="$(sha256sum "$archive" | awk '{print $1}')"
@@ -93,6 +91,8 @@ fi
 expected_sha="$(printf '%s' "$expected_sha" | tr 'A-F' 'a-f')"
 [ "$actual_sha" = "$expected_sha" ] || { echo "error: release SHA-256 mismatch" >&2; exit 1; }
 printf '%s\n' "$expected_sha" > "$archive.sha256"
+zstd -d "$archive" --stdout | tar -xOf - scripts/install-tako-server.sh > "$installer"
+
 
 install -m 0755 /usr/local/bin/tako-server /usr/local/bin/tako-server.prev
 if ! TAKO_SERVER_URL="file://$archive" TAKO_ALLOW_INSECURE_DOWNLOAD_BASE=1 TAKO_RESTART_SERVICE=0 sh "$installer" </dev/null; then
@@ -113,7 +113,7 @@ set -eu
 
 action="${1:-}"
 case "$action" in
-  reload|restart|upgrade-companions|rollback|cleanup-upgrade|implode)
+  reload|restart|upgrade-companions|rollback|cleanup-upgrade|reset|implode)
     [ "$#" -eq 1 ] || { echo "error: expected one maintenance action" >&2; exit 1; }
     ;;
   configure)
@@ -183,7 +183,10 @@ case "$action" in
     if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
     action=restart
     ;;
-  implode)
+  reset|implode)
+    # reset leaves the network and deletes every app, its data and the server's
+    # network identity, keeping the installed packages so the machine can be
+    # added to a network again; implode also removes Tako.
     {
       IFS= read -r tako_user
       IFS= read -r tako_home
@@ -201,6 +204,7 @@ case "$action" in
     case "$tako_home:$tako_socket" in
       *..*) echo "error: invalid install paths" >&2; exit 1 ;;
     esac
+    # Stopping the agent withdraws every peer and network SSH key first.
     if command -v systemctl >/dev/null 2>&1; then
       systemctl stop tako-server tako-server-standby
       systemctl disable tako-server tako-server-standby 2>/dev/null || true
@@ -208,12 +212,15 @@ case "$action" in
         systemctl disable --now tako-network-agent.service
       fi
     fi
-    rm -f /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service /etc/systemd/system/tako-network-agent.service
-    rm -rf /etc/systemd/system/tako-server.service.d
-    if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
+    if [ "$action" = implode ]; then
+      rm -f /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service /etc/systemd/system/tako-network-agent.service
+      rm -rf /etc/systemd/system/tako-server.service.d
+      if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
+    fi
     rm -rf -- "$tako_home"
     rm -f -- "$tako_socket"
     rmdir -- "$(dirname "$tako_socket")" 2>/dev/null || true
+    [ "$action" = implode ] || exit 0
     rm -f /usr/local/bin/tako-server /usr/local/bin/tako-server.prev /usr/local/bin/tako-provision-app /usr/local/bin/tako-server-service /usr/local/bin/tako-server-install-refresh
     rm -f /etc/sudoers.d/tako /etc/tako/isolation.conf
     rm -rf /usr/local/libexec/tako
@@ -237,7 +244,7 @@ EOF
   cat > /etc/sudoers.d/tako <<EOF
 # Managed by Tako install-server.
 # Fixed root-owned helpers validate their arguments; no arbitrary root shell.
-$TAKO_USER ALL=(root) NOPASSWD: /usr/local/bin/tako-provision-app *, $TAKO_SERVER_INSTALL_REFRESH_HELPER *, $TAKO_SERVER_SERVICE_HELPER reload, $TAKO_SERVER_SERVICE_HELPER restart, $TAKO_SERVER_SERVICE_HELPER upgrade-companions, $TAKO_SERVER_SERVICE_HELPER configure *, $TAKO_SERVER_SERVICE_HELPER rollback, $TAKO_SERVER_SERVICE_HELPER cleanup-upgrade, $TAKO_SERVER_SERVICE_HELPER implode
+$TAKO_USER ALL=(root) NOPASSWD: /usr/local/bin/tako-provision-app *, $TAKO_SERVER_INSTALL_REFRESH_HELPER *, $TAKO_SERVER_SERVICE_HELPER reload, $TAKO_SERVER_SERVICE_HELPER restart, $TAKO_SERVER_SERVICE_HELPER upgrade-companions, $TAKO_SERVER_SERVICE_HELPER configure *, $TAKO_SERVER_SERVICE_HELPER rollback, $TAKO_SERVER_SERVICE_HELPER cleanup-upgrade, $TAKO_SERVER_SERVICE_HELPER reset, $TAKO_SERVER_SERVICE_HELPER implode
 EOF
   chmod 0440 /etc/sudoers.d/tako
 

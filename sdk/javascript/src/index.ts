@@ -16,6 +16,8 @@
  */
 
 import { createLogger } from "./logger";
+import { loadDb } from "./db";
+import { loadKv } from "./kv";
 import { loadStorages } from "./storage";
 import { loadSecrets } from "./tako/secrets";
 import { cache } from "./cache";
@@ -58,6 +60,16 @@ export type { Jsonify, StoreJsonValue } from "./stores/json";
  * Project-specific storage bindings. Augmented by the generated `tako.d.ts` file.
  */
 export interface TakoStorages {}
+
+/**
+ * Project-specific database bindings. Augmented by the generated `tako.d.ts` file.
+ */
+export interface TakoDb {}
+
+/**
+ * Project-specific KV store bindings. Augmented by the generated `tako.d.ts` file.
+ */
+export interface TakoKv {}
 
 /** Environments declared in `tako.toml`, plus `development` and `production`. */
 export type Env = TakoTypeRegistry extends { Env: infer T extends string }
@@ -109,6 +121,25 @@ export const secrets = loadSecrets<TakoSecretBag>();
 /** Tako-managed object storages, typed by project-specific `tako.d.ts` declarations. */
 export const storages = loadStorages<TakoStorages>();
 
+/**
+ * Tako-hosted databases, typed by project-specific `tako.d.ts` declarations.
+ * Each is `{ url, authToken }` for `createClient` from `@libsql/client` or
+ * `connect` from `@tursodatabase/serverless`.
+ */
+export const db = loadDb<TakoDb>();
+
+/**
+ * Tako-hosted KV stores, typed by project-specific `tako.d.ts` declarations.
+ * Each stores JSON values, with an optional TTL in milliseconds:
+ *
+ * ```ts
+ * await tako.kv.sessions.put("session:42", { user: "u1" }, { ttl: 86_400_000 });
+ * const session = await tako.kv.sessions.get<{ user: string }>("session:42");
+ * await tako.kv.sessions.delete("session:42");
+ * ```
+ */
+export const kv = loadKv<TakoKv>();
+
 /** Primary app runtime surface. */
 export const tako = Object.freeze({
   env,
@@ -123,6 +154,8 @@ export const tako = Object.freeze({
   logger,
   secrets,
   storages,
+  db,
+  kv,
   cache,
 } as const);
 
@@ -143,6 +176,8 @@ export type { PresenceMember } from "./presence";
 export { defineWorkflow, signal } from "./workflows/define";
 export type {
   EnqueueOptions,
+  SignalOptions,
+  SignalRunStatus,
   WorkflowContext,
   WorkflowOpts,
   WorkflowStepContext,
@@ -165,6 +200,8 @@ export type {
   TakoStorageBag,
   TakoStorageBinding,
 } from "./storage";
+export type { TakoDbConnection, TakoDbBag } from "./db";
+export type { KvPutOptions, TakoKvBag, TakoKvStore } from "./kv";
 
 /**
  * Extract the payload type from a workflow definition.

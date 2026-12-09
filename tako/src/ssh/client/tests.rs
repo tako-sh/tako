@@ -119,6 +119,14 @@ impl russh::server::Handler for KeyAuthTestServer {
 async fn spawn_key_auth_server(
     allowed_key: russh::keys::PublicKey,
 ) -> Option<(u16, russh::keys::PublicKey, tokio::task::JoinHandle<()>)> {
+    spawn_key_auth_server_with_kex(allowed_key, None).await
+}
+
+#[cfg(unix)]
+async fn spawn_key_auth_server_with_kex(
+    allowed_key: russh::keys::PublicKey,
+    kex: Option<russh::kex::Name>,
+) -> Option<(u16, russh::keys::PublicKey, tokio::task::JoinHandle<()>)> {
     use russh::keys::{Algorithm, PrivateKey};
     use russh::server::Server as _;
     use std::sync::Arc;
@@ -127,6 +135,13 @@ async fn spawn_key_auth_server(
     let host_public_key = host_key.public_key().clone();
 
     let server_config = Arc::new(russh::server::Config {
+        preferred: kex.map_or_else(Default::default, |kex| russh::Preferred {
+            kex: std::borrow::Cow::Owned(vec![
+                kex,
+                russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+            ]),
+            ..Default::default()
+        }),
         auth_rejection_time: Duration::from_millis(0),
         auth_rejection_time_initial: Some(Duration::from_millis(0)),
         inactivity_timeout: Some(Duration::from_secs(5)),
@@ -146,6 +161,49 @@ async fn spawn_key_auth_server(
     });
 
     Some((port, host_public_key, server_task))
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn ssh_requires_hybrid_kex_and_rejects_classical_only_servers() {
+    use russh::keys::{Algorithm, PrivateKey};
+    let keys_dir = tempfile::tempdir().unwrap();
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let path = keys_dir.path().join("id_ed25519");
+    std::fs::write(
+        &path,
+        key.to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap(),
+    )
+    .unwrap();
+    for (algorithm, succeeds) in [
+        (russh::kex::MLKEM768X25519_SHA256, true),
+        (russh::kex::CURVE25519, false),
+    ] {
+        let (port, host_key, task) =
+            spawn_key_auth_server_with_kex(key.public_key().clone(), Some(algorithm))
+                .await
+                .expect("localhost is required to exercise SSH downgrade rejection");
+        russh::keys::known_hosts::learn_known_hosts_path(
+            "127.0.0.1",
+            port,
+            &host_key,
+            keys_dir.path().join("known_hosts"),
+        )
+        .unwrap();
+        let mut config = SshConfig::for_user("127.0.0.1", port, "tako");
+        config.keys_dir = Some(keys_dir.path().into());
+        config.key_path = Some(path.clone());
+        let mut client = SshClient::new(config);
+        let result = tokio::time::timeout(Duration::from_secs(5), client.connect())
+            .await
+            .unwrap();
+        assert_eq!(result.is_ok(), succeeds, "{algorithm:?}: {result:?}");
+        if succeeds {
+            client.disconnect().await.unwrap();
+        }
+        task.abort();
+    }
 }
 
 #[test]
@@ -390,19 +448,10 @@ fn tako_service_status_returns_unknown_without_systemctl() {
 #[test]
 fn install_server_script_installs_and_verifies_runtime_dependencies() {
     let script = super::tako::INSTALL_SERVER_SCRIPT;
-    assert!(script.contains("install_libvips_runtime"));
-    assert!(script.contains("libvips42t64"));
-    assert!(script.contains("libheif-plugin-aomenc"));
-    assert!(script.contains("libheif-plugin-aomdec"));
-    assert!(script.contains("libheif-plugin-dav1d"));
-    assert!(script.contains("apt-get install -y \"$apt_vips_pkg\" $apt_avif_pkgs"));
-    assert!(script.contains("if dnf install -y vips; then"));
-    assert!(script.contains("install_libvips_from_remi"));
-    assert!(script.contains("rpms.remirepo.net"));
-    assert!(script.contains("install_libvips_codec_runtime"));
-    assert!(!script.contains("dnf install -y libvips"));
-    assert!(script.contains("install_missing_tako_server_runtime_deps"));
-    assert!(script.contains("install_missing_tako_server_runtime_deps /usr/local/bin/tako-server"));
+    // Image codecs are statically linked into tako-server.
+    assert!(!script.contains("vips"));
+    assert!(!script.contains("libheif"));
+    assert!(!script.contains("rpms.remirepo.net"));
     assert!(script.contains("verify_tako_server_runtime_deps"));
     assert!(script.contains("missing_runtime_libraries /usr/local/bin/tako-server"));
     assert!(script.contains("install_podman_runtime"));
@@ -414,13 +463,8 @@ fn install_server_script_installs_and_verifies_runtime_dependencies() {
     let install_index = script
         .find("install -m 0755 \"$tmp_bin\" /usr/local/bin/tako-server")
         .unwrap();
-    let runtime_deps_index = script
-        .find("install_missing_tako_server_runtime_deps /usr/local/bin/tako-server")
-        .unwrap();
-    assert!(install_index < runtime_deps_index);
-
-    let between_install_and_runtime_check = &script[install_index..runtime_deps_index];
-    assert!(!between_install_and_runtime_check.contains("install_libvips_runtime"));
+    let runtime_check_index = script.find("\nverify_tako_server_runtime_deps\n").unwrap();
+    assert!(install_index < runtime_check_index);
 }
 
 #[test]

@@ -9,7 +9,7 @@ use crate::{
     Result, error::invalid,
 };
 
-pub const SERVICE_NAMESPACE: &str = "tako-native-services-v1";
+pub const SERVICE_NAMESPACE: &str = "tako-native-services-v0";
 pub const MAX_LEASE_SECONDS: u64 = 30;
 pub const RENEW_SECONDS: u64 = 10;
 /// How far ahead of a verifier's clock a signed timestamp may be. Servers on
@@ -48,9 +48,7 @@ impl ServiceLease {
             signature: String::new(),
         };
         lease.validate()?;
-        lease.signature = keys
-            .sign(SERVICE_NAMESPACE, &lease.transcript()?)?
-            .to_pem(ssh_key::LineEnding::LF)?;
+        lease.signature = keys.sign(SERVICE_NAMESPACE, &lease.transcript()?)?;
         Ok(lease)
     }
 
@@ -66,7 +64,7 @@ impl ServiceLease {
     fn validate(&self) -> Result<()> {
         if self.apps.len() > MAX_SERVICES
             || self.apps.windows(2).any(|pair| pair[0] >= pair[1])
-            || self.signature.len() > 2048
+            || self.signature.len() > crate::signature::MAX_SIGNATURE_BYTES
             || self.expires_at <= self.issued_at
             || self.expires_at - self.issued_at > MAX_LEASE_SECONDS
         {
@@ -113,7 +111,7 @@ impl ServiceLease {
             || member.network_id != *network
             || member.device_id != self.server_id
             || !matches!(member.kind, MemberKind::Server(_))
-            || !member.permissions.server_admin
+            || !member.permissions.is_full()
             || self.issued_at > now.saturating_add(CLOCK_SKEW_SECONDS)
             || self.expires_at <= now
         {
@@ -122,24 +120,38 @@ impl ServiceLease {
                 "wrong network, publisher, or time",
             ));
         }
-        let signature = ssh_key::SshSig::from_pem(&self.signature)?;
-        if signature.hash_alg() != ssh_key::HashAlg::Sha256
-            || signature.to_pem(ssh_key::LineEnding::LF)? != self.signature
-        {
-            return Err(invalid("service lease", "noncanonical signature"));
-        }
-        member.request.ssh_public_key.parsed()?.verify(
-            SERVICE_NAMESPACE,
-            &self.transcript()?,
-            &signature,
-        )?;
+        member
+            .request
+            .verify_signature(SERVICE_NAMESPACE, &self.transcript()?, &self.signature)?;
         Ok(network.address(&member.request.wg_public_key))
     }
 }
 
-pub fn service_hostname(app: &AppEnv, network: &NetworkId) -> String {
+/// Private network names live under this single-label suffix.
+pub const PRIVATE_DOMAIN: &str = "tako";
+/// Internal server identity names. Never resolvable and never public routes.
+const IDENTITY_DOMAIN: &str = "tako.internal";
+
+pub fn service_hostname(app: &AppEnv) -> String {
     let (app, env) = app.as_str().split_once('/').expect("validated AppEnv");
-    format!("{app}.{env}.{network}.tako.internal")
+    format!("{app}.{env}.{PRIVATE_DOMAIN}")
+}
+
+/// Lowercased DNS label for a server name, when the name is usable as one.
+pub fn server_label(name: &str) -> Option<String> {
+    let label = name.to_ascii_lowercase();
+    let bytes = label.as_bytes();
+    (!bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_'))
+    .then_some(label)
+}
+
+pub fn server_hostname(name: &str) -> Option<String> {
+    server_label(name).map(|label| format!("{label}.{PRIVATE_DOMAIN}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,15 +159,26 @@ pub enum ServiceHost {
     Public,
     Reserved,
     App(AppEnv),
+    Server(String),
 }
 
-/// Classify the raw HTTP authority before public wildcard route matching.
-pub fn classify_host(authority: &str, network: &NetworkId) -> ServiceHost {
+fn in_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// Classify the raw HTTP authority or DNS name before public wildcard route matching.
+pub fn classify_host(authority: &str) -> ServiceHost {
     let host = authority
         .split_once(':')
         .map_or(authority, |(host, _)| host);
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if host != "tako.internal" && !host.ends_with(".tako.internal") {
+    if in_domain(&host, IDENTITY_DOMAIN) {
+        return ServiceHost::Reserved;
+    }
+    if !in_domain(&host, PRIVATE_DOMAIN) {
         return ServiceHost::Public;
     }
     if authority.len() > 254
@@ -168,16 +191,16 @@ pub fn classify_host(authority: &str, network: &NetworkId) -> ServiceHost {
     {
         return ServiceHost::Reserved;
     }
-    let suffix = format!(".{network}.tako.internal");
-    let Some(labels) = host.strip_suffix(&suffix) else {
+    let Some(labels) = host.strip_suffix(&format!(".{PRIVATE_DOMAIN}")) else {
         return ServiceHost::Reserved;
     };
-    let Some((app, env)) = labels.split_once('.') else {
-        return ServiceHost::Reserved;
-    };
-    match format!("{app}/{env}").parse() {
-        Ok(scope) => ServiceHost::App(scope),
-        Err(_) => ServiceHost::Reserved,
+    match labels.split('.').collect::<Vec<_>>().as_slice() {
+        [server] => server_label(server).map_or(ServiceHost::Reserved, ServiceHost::Server),
+        [app, env] => match format!("{app}/{env}").parse() {
+            Ok(scope) => ServiceHost::App(scope),
+            Err(_) => ServiceHost::Reserved,
+        },
+        _ => ServiceHost::Reserved,
     }
 }
 

@@ -1,6 +1,6 @@
 use super::{AgentError, MAX_HELPER_BYTES, Result};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tako_network::{
     DeviceId, LocalDeviceKeys, MemberKind, NodeConfig, RegistrySnapshot,
     node_config::protected::Directory,
@@ -22,6 +22,9 @@ struct Peer {
     device_id: DeviceId,
     name: String,
     public_key: String,
+    preshared_key: Zeroizing<String>,
+    key_generation: tako_network::RequestId,
+    key_expires_at: u64,
     address: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     endpoint: Option<std::net::SocketAddr>,
@@ -37,6 +40,7 @@ pub(super) fn desired(
     config: &NodeConfig,
     keys: &LocalDeviceKeys,
     snapshot: &RegistrySnapshot,
+    leases: &BTreeMap<DeviceId, tako_network::transport::Lease>,
     now: u64,
     isolate: bool,
 ) -> Result<Zeroizing<Vec<u8>>> {
@@ -59,24 +63,30 @@ pub(super) fn desired(
     let effective = snapshot.effective_members(now)?;
     let serving = effective
         .get(&config.server_id)
-        .is_some_and(|m| matches!(m.kind, MemberKind::Server(_)) && m.permissions.server_admin);
+        .is_some_and(|m| matches!(m.kind, MemberKind::Server(_)) && m.permissions.is_full());
     let mut peers = Vec::new();
     if serving && !isolate {
         for (id, member) in effective {
-            if id == config.server_id {
+            // Deploy clients manage over pinned HTTPS only: no peer, no shell.
+            if id == config.server_id || !member.permissions.is_full() {
                 continue;
             }
-            // The host service intentionally grants only the service account.
-            // Unsupported user grants do not become a broader `tako` grant.
-            let ssh = member
-                .permissions
-                .ssh_user
-                .as_ref()
-                .filter(|u| u.as_str() == "tako");
+            let Some(lease) = leases.get(&id).filter(|lease| lease.valid(now)) else {
+                continue;
+            };
+            // The host service grants only the service account, and only to
+            // full clients. Servers manage each other without a shell.
+            let ssh = matches!(member.kind, MemberKind::Laptop)
+                .then(|| member.permissions.ssh_user())
+                .flatten();
+            let ssh = ssh.as_ref();
             peers.push(Peer {
                 device_id: id,
                 name: member.request.name.as_str().to_owned(),
                 public_key: member.request.wg_public_key.to_string(),
+                preshared_key: lease.key.to_base64(),
+                key_generation: lease.generation.clone(),
+                key_expires_at: lease.expires_at,
                 address: member.allowed_ip(),
                 endpoint: match &member.kind {
                     MemberKind::Server(s) => Some(s.wireguard_endpoint),
@@ -209,19 +219,23 @@ fn write_corrosion_at(
         "[db]\npath = {}\nschema_paths = [{}]\nsubscriptions_path = {}\n\
          [api]\naddr = \"127.0.0.1:9834\"\nauthz.bearer-token = {}\n\
          [gossip]\naddr = \"[{ip}]:8787\"\nclient_addr = \"[{ip}]:0\"\nbootstrap = {}\nplaintext = false\n\
+         idle_timeout_secs = {}\n\
          [gossip.tls]\ncert_file = {}\nkey_file = {}\nca_file = {}\ninsecure = false\n\
          [gossip.tls.client]\ncert_file = {}\nkey_file = {}\n\
+         [perf]\nmax_sync_backoff = {}\n\
          [admin]\npath = {}\n[log]\nformat = \"json\"\n",
         q(&path("corrosion.db")?)?,
         q(&path("corrosion.schema.sql")?)?,
         q(&path("subscriptions")?)?,
         q(token)?,
         serde_json::to_string(seeds)?,
+        tako_network::corrosion::GOSSIP_IDLE_TIMEOUT_SECS,
         q(&path(&config.files.gossip_certificate)?)?,
         q(&path(&config.files.gossip_private_key)?)?,
         q(&path("corrosion-ca.pem")?)?,
         q(&path(&config.files.gossip_certificate)?)?,
         q(&path(&config.files.gossip_private_key)?)?,
+        tako_network::corrosion::MAX_SYNC_BACKOFF_SECS,
         q(&path("corrosion-admin.sock")?)?
     ));
     directory.write("corrosion-ca.pem", bundle.as_bytes())?;

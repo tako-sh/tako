@@ -187,24 +187,17 @@ exit 1
 }
 
 detect_route_host() {
-  local toml_path=$1
-  local env_name=${2:-production}
-  awk -v env_name="$env_name" '
-    $0 ~ "^\\[envs\\." env_name "\\]" {
-      in_env = 1
-      next
-    }
-    in_env && $0 ~ "^\\[" {
-      in_env = 0
-    }
-    in_env && $1 == "route" {
-      line = $0
-      sub(/^[^=]*=[[:space:]]*"/, "", line)
-      sub(/".*$/, "", line)
-      print line
-      exit
-    }
-  ' "$toml_path"
+  bun - "$1" "${2:-production}" <<'JS'
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+const path = process.argv[2], env = process.argv[3];
+const config = Bun.TOML.parse(readFileSync(path, "utf8"));
+const settings = config.compose
+  ? Object.values(Bun.YAML.parse(readFileSync(resolve(dirname(path), config.compose.file), "utf8")).services).map(service => service["x-tako"]?.envs?.[env])
+  : [config.envs?.[env]];
+const route = settings.flatMap(value => value?.route ? [value.route] : value?.routes ?? [])[0];
+if (route) console.log(route.split("/")[0]);
+JS
 }
 
 detect_app_name() {
@@ -351,23 +344,50 @@ post_route_json() {
   fi
 }
 
+# After a restart, a group's workflows start once the private network
+# reaches the server that holds its workflow database; until then enqueues fail.
+wait_for_workflow_enqueue() {
+  local server_host=$1
+  local route_host=$2
+  local body_file="$TMP_ROOT/workflow-probe.json"
+  local status payload
+  for _ in $(seq 1 60); do
+    payload="{\"message\":\"probe\",\"id\":\"probe-${server_host}-$(date +%s%N)\"}"
+    status=$(curl -sS --http1.1 --connect-timeout 3 --max-time 10 \
+      -H "Host: ${route_host}" -H "X-Forwarded-Proto: https" -H "Forwarded: proto=https" \
+      -H "Connection: close" -H "Content-Type: application/json" \
+      -o "$body_file" -w "%{http_code}" -d "$payload" \
+      "http://${server_host}:8080/enqueue" || true)
+    if [[ "$status" == 200 ]] && jq -e '.ok == true' "$body_file" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "Workflows did not start after the server restart (last status=$status)" >&2
+  cat "$body_file" >&2 || true
+  exit 1
+}
+
 fixture_has_secrets_for_env() {
   local env_name=$1
-  [[ -f "$PROJECT_DIR/.tako/secrets.local.json" ]] && \
+  [[ -f "$PROJECT_DIR/.tako/state.local.json" ]] && \
     jq -e --arg env_name "$env_name" '
       ((.values[$env_name].app // {}) | length > 0) or
       ((.values[$env_name].storages // {}) | length > 0)
     ' \
-      "$PROJECT_DIR/.tako/secrets.local.json" >/dev/null 2>&1
+      "$PROJECT_DIR/.tako/state.local.json" >/dev/null 2>&1
 }
 
 seed_fixture_secrets() {
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
-    printf '%s' 'available-at-import' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secrets set FIXTURE_BINDING --env production
+    printf '%s' 'available-at-import' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret set FIXTURE_BINDING --env production
+  fi
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/compose/sdk" ]]; then
+    printf '%s' 'compose-sdk-secret' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret set SDK_FIXTURE_SECRET --env production
   fi
   if [[ "$FIXTURE_REL" == examples/go/* ]]; then
     for name in API_KEY DATABASE_URL EXAMPLE_SECRET; do
-      printf '%s' 'tako-example-secret' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secrets set "$name" --env production
+      printf '%s' 'tako-example-secret' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret set "$name" --env production
     done
   fi
 }
@@ -453,9 +473,7 @@ run_channels_workflows_checks() {
   echo "Running channel/workflow SSE checks for route: $route_host on $server_host"
 
   rm -f "$events_file" "$ready_file" "$stderr_file"
-  # A newly deployed peer can legitimately reset replay when it first receives
-  # an origin's later event. Exercise the SDK's reconnect/replay contract rather
-  # than a one-shot curl connection that stops on that control event.
+  # Exercise the packed SDK's SSE reader through the deployed proxy.
   (
     cd "$PROJECT_DIR"
     exec bun - "$server_host" "$route_host" "$events_file" "$ready_file" <<'JS'
@@ -523,6 +541,40 @@ JS
   jq -e --arg id "$workflow_message" '.runId == $id' "$TMP_ROOT/post_body.tmp" >/dev/null
 
   cleanup_sse
+}
+
+# A signal addressed to a run that has not reached its wait yet must be kept
+# for that wait, never dropped.
+run_run_signal_checks() {
+  local server_host=$1
+  local route_host=$2
+  local run_id="approval-${server_host}-$(date +%s%N)"
+
+  echo "Running run-addressed signal checks for route: $route_host on $server_host"
+  post_route_json "$server_host" "$route_host" "/approval" "{\"id\":\"$run_id\",\"settleMs\":5000}" "Approval enqueue"
+  jq -e --arg id "$run_id" '.runId == $id' "$TMP_ROOT/post_body.tmp" >/dev/null
+  post_route_json "$server_host" "$route_host" "/signal" \
+    "{\"runId\":\"$run_id\",\"event\":\"decision\",\"payload\":{\"approved\":true}}" "Early run signal"
+  jq -e '.status == "buffered"' "$TMP_ROOT/post_body.tmp" >/dev/null
+  post_route_json "$server_host" "$route_host" "/signal" \
+    "{\"runId\":\"$run_id\",\"event\":\"decision\",\"payload\":{\"approved\":false}}" "Duplicate run signal"
+  jq -e '.status == "duplicate"' "$TMP_ROOT/post_body.tmp" >/dev/null
+
+  local status=""
+  for _ in $(seq 1 60); do
+    post_route_json "$server_host" "$route_host" "/approval/result" "{\"id\":\"$run_id\"}" "Approval result"
+    status=$(jq -r '.status' "$TMP_ROOT/post_body.tmp")
+    [[ "$status" != "timeout" ]] && break
+  done
+  if [[ "$status" != "succeeded" ]] || ! jq -e '.result.approved == true' "$TMP_ROOT/post_body.tmp" >/dev/null; then
+    echo "The buffered signal did not reach the run's wait:" >&2
+    cat "$TMP_ROOT/post_body.tmp" >&2
+    exit 1
+  fi
+
+  post_route_json "$server_host" "$route_host" "/signal" \
+    "{\"runId\":\"$run_id\",\"event\":\"decision\",\"payload\":{}}" "Late run signal"
+  jq -e '.status == "finished"' "$TMP_ROOT/post_body.tmp" >/dev/null
 }
 
 run_network_primitive_checks() {
@@ -642,6 +694,88 @@ run_store_checks() {
   cleanup_store_sse
 }
 
+# Use the full network client to create the fixture's databases once. The
+# second server reaches the same generation over the private network.
+create_fixture_databases() {
+  local server_host=$1
+  local database databases
+  local -a tako=(env HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml")
+  databases=$(bun -e '
+    const env = Bun.TOML.parse(await Bun.file(process.argv[1]).text()).envs.production;
+    console.log([...new Set([...Object.values(env.db ?? {}), env.channels?.db, env.workflows?.db].filter(Boolean))].join("\n"));
+  ' "$PROJECT_DIR/tako.toml")
+  [[ -n "$databases" ]] || return 0
+  while IFS= read -r database; do
+    "${tako[@]}" db create "$database" --server "$server_host"
+  done <<< "$databases"
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
+    "${tako[@]}" --json db list | jq -e --arg home "$server_host" '
+      (.databases | any(.name == "messages" and .in_project)) and
+      (.databases | any(.name == "channel-replay" and .server == $home and .channel_replay_envs == ["production"])) and
+      (.databases | any(.name == "workflow-runs" and .server == $home and .workflow_envs == ["production"]))
+    ' >/dev/null
+    "${tako[@]}" --dry-run --json deploy --env production | jq -e --arg home "$server_host" '
+      .dry_run and .create_databases == [] and
+      .channel_database == {name: "channel-replay", server: $home, implicit: false} and
+      .workflows_database == {name: "workflow-runs", server: $home, implicit: false}
+    ' >/dev/null
+  fi
+}
+
+run_database_checks() {
+  local server_host=$1
+  local route_host=$2
+  local status_json="$TMP_ROOT/sqlite-status-${server_host}.json"
+  local query_json="$TMP_ROOT/sqlite-query-${server_host}.json"
+  local export_file="$TMP_ROOT/messages-${server_host}.sqlite"
+  local log="$TMP_ROOT/sqlite-${server_host}.log"
+  local -a tako=(env HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml")
+
+  echo "Running hosted database checks after deploying to $server_host"
+  if ! "${tako[@]}" --json db status messages >"$status_json" 2>"$log"; then
+    cat "$log" "$status_json" >&2 || true
+    exit 1
+  fi
+  jq -e --arg server "$DATABASE_SERVER" '.databases[0].name == "messages" and .databases[0].server == $server' \
+    "$status_json" >/dev/null
+  if [[ "$server_host" == "$DATABASE_SERVER" ]]; then
+    jq -e '.databases[0].status.bindings | index("cw-e2e/production") != null' "$status_json" >/dev/null
+  else
+    # Instances on this server reach the database through its home server.
+    jq -e '.databases[0].status.remote_grants | index("cw-e2e/production") != null' "$status_json" >/dev/null
+  fi
+
+  if ! "${tako[@]}" --json db shell messages "SELECT count(*) AS n FROM messages" \
+    >"$query_json" 2>"$log"; then
+    cat "$log" "$query_json" >&2 || true
+    exit 1
+  fi
+  local rows
+  rows=$(jq -r '.rows[0][0]' "$query_json")
+  if (( rows < 1 )); then
+    echo "The Store write did not reach the messages database ($rows rows)" >&2
+    exit 1
+  fi
+
+  if ! "${tako[@]}" db export messages "$export_file" >"$log" 2>&1; then
+    cat "$log" >&2 || true
+    exit 1
+  fi
+  local exported
+  exported=$(bun -e 'const { Database } = require("bun:sqlite"); const db = new Database(process.argv[1], { readonly: true }); console.log(db.query("SELECT count(*) AS n FROM messages").get().n)' "$export_file")
+  if [[ "$exported" != "$rows" ]]; then
+    echo "Exported database has $exported rows, expected $rows" >&2
+    exit 1
+  fi
+
+  # Replacing the database with its own export pauses and resumes app access.
+  if ! "${tako[@]}" db import messages "$export_file" --yes >"$log" 2>&1; then
+    cat "$log" >&2 || true
+    exit 1
+  fi
+  run_store_checks "$server_host" "$route_host"
+}
+
 run_cli_post_deploy_checks() {
   local server_host=$1
   local app_name=$2
@@ -668,13 +802,13 @@ run_cli_post_deploy_checks() {
   require_file_contains "$status_log" "$route_host" "tako status"
   require_file_contains "$status_log" "healthy" "tako status"
 
-  if ! HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --config "$PROJECT_DIR/tako.toml" releases list --env production >"$releases_log" 2>&1; then
-    echo "tako releases list failed on $server_host" >&2
+  if ! HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --config "$PROJECT_DIR/tako.toml" release list --env production >"$releases_log" 2>&1; then
+    echo "tako release list failed on $server_host" >&2
     cat "$releases_log" >&2 || true
     exit 1
   fi
-  require_file_contains "$releases_log" "$release_version" "tako releases list"
-  require_file_contains "$releases_log" "[current]" "tako releases list"
+  require_file_contains "$releases_log" "$release_version" "tako release list"
+  require_file_contains "$releases_log" "[current]" "tako release list"
 
   ssh_exec "$server_host" "mkdir -p '$remote_log_dir' && printf '%s [out] [e2e] ${log_marker}\n' \"\$(date -u '+%Y-%m-%dT%H:%M:%S.000Z')\" >> '$remote_log_file' && grep -F '$log_marker' '$remote_log_file' >/dev/null"
 
@@ -758,7 +892,7 @@ run_bun_executable_lifecycle_checks() {
   printf '%s\n' second > "$input"
   deploy_native_release
   assert_release_response second
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" releases rollback "$first_release" --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   assert_release_response first
   printf '%s\n' first > "$input"
 }
@@ -772,7 +906,7 @@ run_go_executable_rollback_check() {
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
   [[ "$(fetch_route_path "$host" "$route" / "$headers" "$body")" == 200 ]]
   require_file_contains "$body" 'Tako Go updated' 'Go executable update'
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" releases rollback "$first_release" --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   [[ "$(fetch_route_path "$host" "$route" / "$headers" "$body")" == 200 ]]
   require_file_contains "$body" 'Tako Go app' 'Go executable rollback'
   mv "$backup" "$source"
@@ -875,10 +1009,10 @@ run_compose_lifecycle_checks() {
   [[ $(compose_container_id web) != "$web_id" ]]
   compose_assert_response 'Updated Bun release!'
   web_id=$(compose_container_id web)
+  # Secret changes apply on the next deploy: publish one and redeploy the same release.
+  printf '%s' 'rotated$VALUE' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret set ROTATION_TOKEN --env production
   compose_probe_start
-  jq -nc --arg app "$APP_NAME/production" '{command:"update_secrets",app:$app,secrets:{ROTATION_TOKEN:"rotated$VALUE"}}' > "$TMP_ROOT/compose-secrets.json"
-  ssh_exec "$server_host" "python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.settimeout(300); s.connect(\"/var/run/tako/tako.sock\"); s.sendall(sys.stdin.buffer.read()); s.shutdown(socket.SHUT_WR); print(s.makefile().readline(), end=\"\")'" < "$TMP_ROOT/compose-secrets.json" > "$TMP_ROOT/compose-secrets-result.json"
-  jq -e '.status == "ok" and .data.restarted == true' "$TMP_ROOT/compose-secrets-result.json" >/dev/null
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
   compose_probe_finish
   compose_assert_redis_unchanged
   [[ $(compose_container_id web) != "$web_id" ]]
@@ -899,14 +1033,14 @@ run_compose_lifecycle_checks() {
   compose_assert_redis_unchanged
   [[ $(compose_container_id web) == "$web_id" ]]
   compose_probe_start
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" releases rollback "$first_release" --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   compose_probe_finish
   compose_assert_redis_unchanged
   compose_assert_release
   compose_assert_response 'Hello from Bun!'
 
   # A failed HTTP health check must recover the old release with its data.
-  sed -i 's#health_path = "/health"#health_path = "/missing"#' "$PROJECT_DIR/tako.toml"
+  sed -i 's#127.0.0.1:3000/health#127.0.0.1:3000/missing#' "$PROJECT_DIR/compose.yaml"
   compose_probe_start
   if HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes >"$TMP_ROOT/compose-failed-deploy.log" 2>&1; then
     echo "Compose deployment with a failing health check unexpectedly succeeded" >&2
@@ -936,9 +1070,12 @@ run_compose_lifecycle_checks() {
   [[ $(compose_container_id web) == "$web_id" ]]
   compose_assert_release
   compose_assert_response 'Hello from Bun!'
-  sed -i 's#health_path = "/missing"#health_path = "/health"#' "$PROJECT_DIR/tako.toml"
+  sed -i 's#127.0.0.1:3000/missing#127.0.0.1:3000/health#' "$PROJECT_DIR/compose.yaml"
   sed -i 's/Updated Bun release!/Hello from Bun!/' "$PROJECT_DIR/server.ts"
   sed -i '/ROTATION_TOKEN:/d' "$PROJECT_DIR/compose.yaml"
+  # Drop the rotation secret too, so later runs of this fixture don't treat it
+  # as an app with injected secrets. The next deploy publishes the removal.
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret rm ROTATION_TOKEN --env production --yes
 
   desired_web=2
   compose_probe_start
@@ -954,6 +1091,145 @@ run_compose_lifecycle_checks() {
   compose_probe_finish
   compose_assert_redis_unchanged
   compose_assert_response 'Hello from Bun!'
+}
+
+run_archive_rollback_checks() {
+  local server_host=$1 route_host=$2 first_release=$3
+  local root="/opt/tako/apps/$APP_NAME/production"
+  local archive="$root/archives/$first_release/release.tar.zst"
+  local original_hash second_release executable
+  original_hash=$(ssh_exec "$server_host" "sha256sum '$archive'")
+  cp "$PROJECT_DIR/index.ts" "$TMP_ROOT/archive-original-index.ts"
+  printf '\n// Archive retention E2E release.\n' >> "$PROJECT_DIR/index.ts"
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  second_release=$(basename "$(resolve_current_release_link "$server_host")")
+  [[ "$second_release" != "$first_release" ]]
+  ssh_exec "$server_host" "test ! -e '$root/releases/$first_release' && test -f '$root/archives/$second_release/release.tar.zst'"
+  [[ "$(ssh_exec "$server_host" "sha256sum '$archive'")" == "$original_hash" ]]
+
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
+  [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$first_release" ]]
+  ssh_exec "$server_host" "test ! -e '$root/releases/$second_release' && test -f '$root/releases/$first_release/app.json'"
+  executable=$(ssh_exec "$server_host" "cat '$root/releases/$first_release/app.json'" | jq -er '.native.http.executable')
+  ssh_exec "$server_host" "test -x '$root/releases/$first_release/$executable'"
+  [[ "$(ssh_exec "$server_host" "sha256sum '$archive'")" == "$original_hash" ]]
+  run_universal_http_checks "$server_host" "$route_host" "$root/releases/$first_release"
+
+  # Reusing the compacted release must restore its executable without reuploading.
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$second_release" ]]
+  executable=$(ssh_exec "$server_host" "cat '$root/releases/$second_release/app.json'" | jq -er '.native.http.executable')
+  ssh_exec "$server_host" "test -x '$root/releases/$second_release/$executable'"
+  run_universal_http_checks "$server_host" "$route_host" "$root/releases/$second_release"
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
+  mv "$TMP_ROOT/archive-original-index.ts" "$PROJECT_DIR/index.ts"
+}
+
+run_compose_sdk_checks() {
+  local server_host=$1 route_host=$2 first_release=$3
+  local body="$TMP_ROOT/compose-sdk-body.json" headers="$TMP_ROOT/compose-sdk-headers"
+  local web_id worker_id redis_id nginx_id marker status
+  echo "Checking Compose SDK services on $server_host"
+  sdk_container_ids() {
+    ssh_exec "$server_host" "docker ps --no-trunc --filter label=sh.tako.compose.service=$1 --format '{{.ID}}'" | sort
+  }
+  sdk_get() {
+    status=$(fetch_route_path "$server_host" "$route_host" "$1" "$headers" "$body" || true)
+    if [[ "$status" != 200 ]]; then
+      echo "Compose SDK request $1 failed: HTTP $status" >&2
+      cat "$body" >&2 || true
+      return 1
+    fi
+  }
+  sdk_assert_data() {
+    sdk_get /data
+    if ! jq -e --arg marker "$marker" '.value == $marker' "$body" >/dev/null; then
+      echo "tako.dataDir did not keep its contents:" >&2
+      cat "$body" >&2
+      return 1
+    fi
+  }
+  sdk_wait_for_ticks() {
+    # Either server can claim a scheduled run from the shared workflow DB.
+    # Require a new successful tick even if an earlier deploy already ran it.
+    local since
+    since=$(date +%s%3N)
+    for _ in $(seq 1 60); do
+      HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" \
+        --json workflow list --env production --name tick --status succeeded --limit 1 >"$body"
+      if jq -e --argjson since "$since" \
+        'any(.runs[]; (.id | startswith("cron:tick:")) and .created_at_ms >= $since)' "$body" >/dev/null; then
+        return 0
+      fi
+      sleep 0.5
+    done
+    echo "No new successful cron tick was visible from $server_host" >&2
+    cat "$body" >&2
+    return 1
+  }
+
+  # The plain routed service keeps working beside the SDK services.
+  status=$(fetch_route_path "$server_host" "nginx.$route_host" / "$headers" "$body" || true)
+  if [[ "$status" != 200 ]]; then
+    echo "Plain Compose service nginx did not answer: HTTP $status" >&2
+    return 1
+  fi
+  # Channels belong to SDK services; a plain service's route says so.
+  status=$(fetch_route_path "$server_host" "nginx.$route_host" /_tako/channels/sse/demo "$headers" "$body" || true)
+  if [[ "$status" != 404 ]] || ! grep -Fq "sdk: true" "$body"; then
+    echo "Channel request on a plain service did not explain sdk: true (HTTP $status)" >&2
+    cat "$body" >&2 || true
+    return 1
+  fi
+  sdk_get /
+  jq -e --arg app "$APP_NAME/production" '.app == $app' "$body" >/dev/null
+
+  # Workflows enqueued by web run in the worker, which publishes to a channel
+  # that a subscriber receives through the web route.
+  run_channels_workflows_checks "$server_host" "$route_host"
+  sdk_wait_for_ticks
+
+  marker="data-$(date +%s%N)"
+  post_route_json "$server_host" "$route_host" /data "{\"value\":\"$marker\"}" "Data directory write"
+  sdk_assert_data
+
+  # A deploy replaces SDK services and keeps the data directory.
+  echo "// redeploy $(date +%s%N)" >> "$PROJECT_DIR/index.ts"
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  sdk_assert_data
+  run_channels_workflows_checks "$server_host" "$route_host"
+
+  # A server restart re-binds the group socket and re-attaches containers.
+  web_id=$(sdk_container_ids web)
+  ssh_exec "$server_host" 'pkill -KILL -x tako-server'
+  start_tako_server "$server_host"
+  [[ $(sdk_container_ids web) == "$web_id" ]]
+  run_universal_http_checks "$server_host" "$route_host" /opt/tako
+  sdk_assert_data
+  wait_for_workflow_enqueue "$server_host" "$route_host"
+  run_channels_workflows_checks "$server_host" "$route_host"
+
+  # A secret rotation replaces web and worker, but not redis or nginx.
+  web_id=$(sdk_container_ids web)
+  worker_id=$(sdk_container_ids worker)
+  redis_id=$(sdk_container_ids redis)
+  nginx_id=$(sdk_container_ids nginx)
+  printf '%s' "rotated-$(date +%s%N)" | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret set SDK_FIXTURE_SECRET --env production
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  [[ $(sdk_container_ids web) != "$web_id" ]]
+  [[ $(sdk_container_ids worker) != "$worker_id" ]]
+  [[ $(sdk_container_ids redis) == "$redis_id" ]]
+  [[ $(sdk_container_ids nginx) == "$nginx_id" ]]
+  run_secret_checks "$server_host" "$route_host"
+  run_channels_workflows_checks "$server_host" "$route_host"
+
+  # Rollback restores the first release, its runtime, and the same data.
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
+  [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$first_release" ]]
+  sdk_get /
+  jq -e --arg build "$first_release" '.build == $build' "$body" >/dev/null
+  sdk_assert_data
+  run_channels_workflows_checks "$server_host" "$route_host"
 }
 
 run_universal_http_checks() {
@@ -1078,47 +1354,47 @@ run_admin_recovery_checks() {
   local source="$TMP_ROOT/recovery-source"
   local host invitation client_home project
   mkdir -p "$source"
-  printf 'name = "admin-recovery"\n[envs.production]\nnetwork = "%s"\nroute = "recovery.example.test"\n' "$NETWORK_ID" > "$source/tako.toml"
+  printf 'name = "admin-recovery"\n[envs.production]\nroute = "recovery.example.test"\nnetwork = "%s"\n' "$NETWORK_ID" > "$source/tako.toml"
   printf '%s' 'recovery-fixture-value' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" \
-    "$TAKO_BIN" --ci --config "$source/tako.toml" secrets set RECOVERY_TOKEN --env production
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$source/tako.toml" secrets sync --env production
+    "$TAKO_BIN" --ci --config "$source/tako.toml" secret set RECOVERY_TOKEN --env production
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$source/tako.toml" secret sync --env production
   for host in server-ubuntu server-alma; do
-    if ssh_exec "$host" /usr/local/bin/tako-server admin invite >/dev/null 2>&1; then
+    if ssh_exec "$host" /usr/local/bin/tako-server client invite "recovered-$host" >/dev/null 2>&1; then
       echo "Service account issued a recovery invitation" >&2
       return 1
     fi
     # Capture the token without logging it, as on a provider's root console.
     invitation=$(HOME="$HOME_DIR" ssh "${SSH_OPTS[@]}" "e2e-admin@$host" \
-      sudo -n /usr/local/bin/tako-server admin invite --json | jq -er '.invitation')
+      sudo -n /usr/local/bin/tako-server client invite "recovered-$host" --json | jq -er '.invitation')
     client_home="$TMP_ROOT/recovered-$host"
     project="$TMP_ROOT/recovered-project-$host"
     mkdir -p "$client_home" "$project"
     chmod 0700 "$client_home"
     cp "$source/tako.toml" "$project/tako.toml"
     printf '%s' "$invitation" | HOME="$client_home" TAKO_HOME="$client_home/tako" \
-      "$TAKO_BIN" --ci network join --name "recovered-$host" --invitation-stdin
+      "$TAKO_BIN" --ci network join --invitation-stdin
     unset invitation
     HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci --json \
       network client list --network e2e > "$client_home/clients.json"
     jq -e --arg name "recovered-$host" \
-      'any(.clients[]; .request.name == $name and .independent_admin == true and .approved_by == null)' \
+      'any(.clients[]; .name == $name and .invited_by == "host recovery" and .access == "full")' \
       "$client_home/clients.json" >/dev/null
     # Materializing a fresh worktree exercises decryption with the new device's
     # wrapped key, without importing the original laptop's environment key.
     HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci \
-      --config "$project/tako.toml" secrets sync --env production
+      --config "$project/tako.toml" secret sync --env production
     HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci --json \
-      --config "$project/tako.toml" secrets list > "$client_home/secrets.json"
+      --config "$project/tako.toml" secret list > "$client_home/secrets.json"
     jq -e 'any(.secrets[]; .name == "RECOVERY_TOKEN")' "$client_home/secrets.json" >/dev/null
   done
   HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci \
-    network client remove recovered-server-ubuntu --network e2e
+    network client revoke recovered-server-ubuntu --network e2e
   HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci network sync e2e
   HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci --json \
     network client list --network e2e > "$client_home/clients.json"
-  jq -e 'any(.clients[]; .request.name == "recovered-server-alma") and
-    (all(.clients[]; .request.name != "recovered-server-ubuntu"))' "$client_home/clients.json" >/dev/null
-  echo "Independent administrator recovery passed on Ubuntu and AlmaLinux"
+  jq -e 'any(.clients[]; .name == "recovered-server-alma") and
+    (all(.clients[]; .name != "recovered-server-ubuntu"))' "$client_home/clients.json" >/dev/null
+  echo "Host recovery passed on Ubuntu and AlmaLinux"
 }
 
 # Wait for SSH on all servers
@@ -1145,6 +1421,9 @@ cp -R "$FIXTURE_DIR" "$PROJECT_DIR"
 
 if [[ -f "$PROJECT_DIR/go.mod" ]]; then
   # ── Go fixture setup ─────────────────────────────────────────────
+  # Go fixtures use the SDK, which registers channels at runtime, so a
+  # multi-member network needs an explicit replay placement.
+  printf '\n[envs.production.channels]\ndb = "channel-replay"\n' >> "$PROJECT_DIR/tako.toml"
   # Copy the Go SDK source (go.mod + *.go + internal/) so the fixture's replace directive resolves.
   mkdir -p "$JS_WORKSPACE_DIR/internal"
   cp "$WORKSPACE/go.mod" "$WORKSPACE/"*.go "$JS_WORKSPACE_DIR/"
@@ -1176,6 +1455,31 @@ if [[ -f "$PROJECT_DIR/package.json" ]]; then
     echo "bun is required in the e2e runner image to build JS fixtures" >&2
     exit 1
   fi
+
+  # Container build inputs do not inherit the runner environment.
+  # Supply this disposable runner's network settings as explicit fixture vars.
+  # Keep the committed fixture and the production environment boundary intact.
+  bun - "$PROJECT_DIR/tako.toml" <<'JS'
+import { readFileSync, writeFileSync } from "node:fs";
+const path = process.argv[2];
+let source = readFileSync(path, "utf8");
+const config = Bun.TOML.parse(source);
+const keys = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+  "SSL_CERT_FILE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "BUN_CONFIG_MAX_HTTP_REQUESTS"];
+// Compose reserves proxy and CA names for its own client, so a Compose
+// fixture receives them prefixed and passes them to its build explicitly.
+const name = key => (config.compose ? `E2E_${key}` : key);
+const entries = keys
+  .filter(key => process.env[key] && config.vars?.production?.[name(key)] === undefined)
+  .map(key => `${name(key)} = ${JSON.stringify(process.env[key])}`).join("\n");
+if (entries) {
+  const section = /^\[vars\.production\][^\n]*$/m;
+  source = section.test(source)
+    ? source.replace(section, header => `${header}\n${entries}`)
+    : `${source}\n[vars.production]\n${entries}\n`;
+  writeFileSync(path, source);
+}
+JS
 
   (cd "$JS_WORKSPACE_DIR" && bun_install)
   (cd "$JS_WORKSPACE_DIR/sdk/javascript" && bun run build)
@@ -1217,6 +1521,7 @@ if [[ -z "$APP_NAME" ]]; then
 fi
 
 seed_fixture_secrets
+DATABASE_SERVER=${SERVERS[0]%%:*}
 
 if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
   for entry in "${SERVERS[@]}"; do
@@ -1231,6 +1536,9 @@ for entry in "${SERVERS[@]}"; do
   echo "=== Testing deploy on $server ($libc) ==="
 
   bind_fixture_target "$PROJECT_DIR/tako.toml" "$server"
+  if [[ "$server" == "$DATABASE_SERVER" ]]; then
+    create_fixture_databases "$server"
+  fi
 
   DEPLOY_LOG="$TMP_ROOT/deploy-${server}.log"
 
@@ -1266,6 +1574,7 @@ for entry in "${SERVERS[@]}"; do
   run_universal_http_checks "$server" "$ROUTE_HOST" "$APP_RELEASE_DIR"
   run_secret_checks "$server" "$ROUTE_HOST"
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
+    post_route_json "$server" "$ROUTE_HOST" /cache '{}' "Server-owned cache"
     run_bun_executable_lifecycle_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION" "$APP_RELEASE_DIR"
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/go/basic" ]]; then
@@ -1276,14 +1585,22 @@ for entry in "${SERVERS[@]}"; do
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
     run_channels_workflows_checks "$server" "$ROUTE_HOST"
+    run_run_signal_checks "$server" "$ROUTE_HOST"
     cp /workspace/e2e/shared-channels.ts "$PROJECT_DIR/check-shared-channels.ts"
     (cd "$PROJECT_DIR" && bun check-shared-channels.ts "$server" "$ROUTE_HOST")
     run_network_primitive_checks "$server"
     run_store_checks "$server" "$ROUTE_HOST"
+    run_database_checks "$server" "$ROUTE_HOST"
   fi
   run_cli_post_deploy_checks "$server" "$APP_NAME" "$ROUTE_HOST" "$CURRENT_VERSION"
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/node" ]]; then
+    run_archive_rollback_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION"
+  fi
   if [[ "$FIXTURE_REL" == "examples/compose/bun-redis" ]]; then
     run_compose_lifecycle_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION"
+  fi
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/compose/sdk" ]]; then
+    run_compose_sdk_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION"
   fi
 
   echo "=== $server passed ==="
@@ -1305,6 +1622,12 @@ if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" && "${#SERVERS[@]}" -gt 1 
     if [[ "$(cat "$TMP_ROOT/multi-body")" == multi ]]; then hook_runs=$((hook_runs + 1)); fi
   done
   [[ "$hook_runs" == 1 ]]
+fi
+
+if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
+  cp "$WORKSPACE/e2e/hosted-channel-replay.ts" "$PROJECT_DIR/check-hosted-replay.ts"
+  (cd "$PROJECT_DIR" && HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" \
+    bun check-hosted-replay.ts "$TAKO_BIN" "$ROUTE_HOST" "$DATABASE_SERVER" "${SERVERS[1]%%:*}")
 fi
 
 if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/tanstack-start" ]]; then

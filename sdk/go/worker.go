@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"math/rand"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -121,6 +121,13 @@ func (s *StepAPI) once(name string, step func() error) error {
 	if s.ownershipLost() {
 		return errOwnershipLost
 	}
+	// Tako saves its own checkpoints (__sleep:, __wait:) in the same
+	// namespace; a step of the same name would read one back.
+	if strings.HasPrefix(name, "__") {
+		return &failSignal{err: fmt.Errorf(
+			"step name %q starts with \"__\", which is reserved for Tako; rename the step (for example %q)",
+			name, strings.TrimLeft(name, "_"))}
+	}
 	s.mu.Lock()
 	if _, reused := s.used[name]; reused {
 		s.mu.Unlock()
@@ -192,10 +199,15 @@ func (s *StepAPI) run(name string, out any, fn func() (any, error), opts ...Step
 	if max == 0 {
 		max = 30 * time.Second
 	}
-	attempts := o.Retries + 1
+	// uint64 so Retries: math.MaxUint32 does not wrap to zero attempts.
+	attempts := uint64(o.Retries) + 1
 
 	var lastErr error
-	for attempt := uint32(1); attempt <= attempts; attempt++ {
+	for attempt := uint64(1); attempt <= attempts; attempt++ {
+		// A run lost between attempts (or during the backoff) stops here.
+		if s.ownershipLost() {
+			return errOwnershipLost
+		}
 		value, err := fn()
 		if err == nil {
 			if perr := s.saveStep(name, value); perr != nil {
@@ -207,12 +219,17 @@ func (s *StepAPI) run(name string, out any, fn func() (any, error), opts ...Step
 		if isControlSignal(err) {
 			return err
 		}
+		// The attempt failed because this worker lost the run (often its
+		// cancelled context): stop, never retry or fail the run over it.
+		if s.ownershipLost() {
+			return errOwnershipLost
+		}
 		lastErr = err
 		if o.NoRetry {
 			return &failSignal{err: err}
 		}
 		if attempt < attempts {
-			time.Sleep(expBackoff(attempt, base, max))
+			time.Sleep(expBackoff(uint32(attempt), base, max))
 		}
 	}
 	return lastErr
@@ -299,10 +316,36 @@ func (s *StepAPI) waitFor(name string, out any, timeout time.Duration) error {
 	}
 	var timeoutAt *time.Time
 	if timeout > 0 {
-		t := time.Now().Add(timeout)
+		t, err := s.waitDeadline(name, timeout)
+		if err != nil {
+			return err
+		}
 		timeoutAt = &t
 	}
 	return &waitSignal{stepName: name, eventName: name, timeoutAt: timeoutAt}
+}
+
+// waitDeadline is when a wait times out, counted from the first time the run
+// reached it rather than from each replay. Without a saved deadline, every
+// resume before the wait completes would restart the clock.
+func (s *StepAPI) waitDeadline(name string, timeout time.Duration) (time.Time, error) {
+	key := "__wait:" + name
+	s.mu.Lock()
+	stored, ok := s.state[key]
+	s.mu.Unlock()
+	if ok {
+		var marker struct {
+			TimeoutAt *int64 `json:"timeoutAt"`
+		}
+		if err := assignCached(stored, &marker); err == nil && marker.TimeoutAt != nil {
+			return time.UnixMilli(*marker.TimeoutAt), nil
+		}
+	}
+	timeoutAt := time.Now().Add(timeout).UnixMilli()
+	if err := s.saveStep(key, map[string]any{"timeoutAt": timeoutAt}); err != nil {
+		return time.Time{}, err
+	}
+	return time.UnixMilli(timeoutAt), nil
 }
 
 func assignCached(cached, out any) error {
@@ -694,9 +737,10 @@ func expBackoff(attempts uint32, base, max time.Duration) time.Duration {
 	if attempts < 1 {
 		attempts = 1
 	}
-	exp := base * time.Duration(math.Pow(2, float64(attempts-1)))
-	if exp > max {
-		exp = max
+	// base << (attempts-1), saturating at max instead of overflowing.
+	exp := max
+	if shift := attempts - 1; shift < 63 && base <= max>>shift {
+		exp = base << shift
 	}
 	jitter := time.Duration(float64(exp) * 0.2 * (rand.Float64()*2 - 1))
 	result := exp + jitter

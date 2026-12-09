@@ -20,8 +20,8 @@ Rust crate for the remote Tako runtime and proxy.
 - Validate app ids, release ids, and deploy paths at the management socket boundary.
 - Persist app runtime registration (config/routes + release metadata) to SQLite and restore it on restart.
 - Read non-secret env vars from release `app.json` and secrets from encrypted SQLite state, then pass the shared bootstrap envelope to native processes on fd 3 or containers through `TAKO_BOOTSTRAP_DATA`.
-- Create, encrypt, index, prune, download, and restore private app data backups when an app environment enables backups.
-- Serve durable channel pub-sub over shared WebSockets at `/_tako/channels/ws`, dedicated WebSockets at `/_tako/channels/ws/<name>`, and SSE at `/_tako/channels/sse/<name>`, with bounded app/env replay history in local SQLite or shared Postgres.
+- Back up hosted databases continuously and KV stores with snapshots, encrypted, to private S3-compatible storage, and restore them.
+- Serve durable channel pub-sub over shared WebSockets at `/_tako/channels/ws`, dedicated WebSockets at `/_tako/channels/ws/<name>`, and SSE at `/_tako/channels/sse/<name>`, with bounded app/env replay history in a hosted database.
 - Serve public optimized WebP image URLs under `/_tako/image`, with optional AVIF when configured, request guardrails, short-lived source caching, queued isolated child-process transforms, same-key in-flight dedupe, and a pruned origin disk cache for successful variants.
 - Persist server upgrade mode in SQLite and reject mutating commands while upgrading.
 - Use a single-owner durable upgrade lock so only one upgrade controller can enter upgrading mode at a time.
@@ -58,9 +58,7 @@ scope, pool bounds and tests. This does not enable TLS handshake offloading.
 
 Deployment hosts require Linux with glibc and systemd on x86_64 or ARM64.
 
-Install libvips first: macOS `brew install vips`; Debian/Ubuntu `sudo apt-get update && sudo apt-get install -y --no-install-recommends libvips-dev`.
-
-Homebrew's `vips` formula includes the codec libraries Tako needs for JPEG, PNG, WebP, and AVIF transforms. Debian/Ubuntu split AVIF encoder and decoder support into optional `libheif` plugin packages such as `libheif-plugin-aomenc`, `libheif-plugin-aomdec`, and `libheif-plugin-dav1d` when they are available.
+The image optimizer statically links its codecs (libwebp, libavif, and dav1d), so the server binary needs no image libraries at runtime. Building it requires CMake 3.22 or newer, Meson, Ninja, and NASM on x86: run `sh scripts/install-image-build-deps.sh` on apt-based Linux or macOS with Homebrew. `mise bootstrap` installs the distro packages, so on distributions whose CMake is older than 3.22 (such as Debian 11) use the script, which falls back to CMake from PyPI.
 
 From the repository root:
 

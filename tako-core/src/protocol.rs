@@ -7,13 +7,94 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 
+use crate::database::{DatabaseBinding, DatabaseMigration, SnapshotReason};
 use crate::storage::StorageBinding;
 
 pub const PROTOCOL_VERSION: u32 = 0;
 pub const UPGRADE_RELOAD_MARKER_FILE: &str = ".upgrade-reload";
 pub const MANAGEMENT_AUTH_NAMESPACE: &str = "tako-management-rpc-v0";
 pub const MAX_RELEASE_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
-pub const DEFAULT_BACKUP_RETENTION_DAYS: u16 = 30;
+/// Operations on the authenticated caller's server-local cache.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum CacheRequest {
+    Get {
+        key: String,
+    },
+    Put {
+        key: String,
+        json: String,
+        ttl_ms: u64,
+    },
+    Delete {
+        key: String,
+    },
+}
+
+/// The longest KV key, in bytes of UTF-8.
+pub const KV_MAX_KEY_BYTES: usize = 1024;
+/// The longest KV value, in bytes of serialized JSON.
+pub const KV_MAX_VALUE_BYTES: usize = 256 * 1024;
+
+/// Operations on one key of a KV store. Values are JSON text, stored as
+/// given. A key without `ttl_ms` stays until it is deleted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum KvRequest {
+    /// Replies with the value's JSON text, or null when the key is missing
+    /// or expired.
+    Get {
+        key: String,
+    },
+    Put {
+        key: String,
+        json: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_ms: Option<u64>,
+    },
+    Delete {
+        key: String,
+    },
+}
+
+impl KvRequest {
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Get { key } | Self::Put { key, .. } | Self::Delete { key } => key,
+        }
+    }
+
+    pub fn writes(&self) -> bool {
+        !matches!(self, Self::Get { .. })
+    }
+
+    /// Checks the key and value limits and that the value is JSON.
+    pub fn validate(&self) -> Result<(), String> {
+        let key = self.key();
+        if key.is_empty() {
+            return Err("KV key cannot be empty.".into());
+        }
+        if key.len() > KV_MAX_KEY_BYTES {
+            return Err(format!("KV key exceeds {KV_MAX_KEY_BYTES} bytes."));
+        }
+        if let Self::Put { json, ttl_ms, .. } = self {
+            if json.len() > KV_MAX_VALUE_BYTES {
+                return Err(format!(
+                    "KV value exceeds {} KiB.",
+                    KV_MAX_VALUE_BYTES / 1024
+                ));
+            }
+            if serde_json::from_str::<serde::de::IgnoredAny>(json).is_err() {
+                return Err("KV value must be JSON.".into());
+            }
+            if *ttl_ms == Some(0) {
+                return Err("KV ttl must be a positive number of milliseconds.".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 const DEPLOYMENT_APP_ID_SEPARATOR: char = '/';
 
 pub fn management_auth_message(timestamp: &str, nonce: &str, body: &[u8]) -> Vec<u8> {
@@ -63,6 +144,7 @@ pub fn logs_request_auth_body(
 pub struct ReleaseUploadPlan {
     pub path: String,
     pub upload_required: bool,
+    pub preparation_required: bool,
 }
 
 pub fn deployment_app_id(app_name: &str, env_name: &str) -> String {
@@ -94,8 +176,12 @@ pub enum Command {
     PrepareRelease {
         app: String,
         path: String,
-        /// This deployment's secrets, used for preparation without persisting them.
-        secrets: HashMap<String, String>,
+        /// The app environment's secret snapshot to prepare with, from
+        /// [`Command::SecretsDigest`]. The server resolves its values and uses
+        /// them without persisting them. Without one, preparation gets no
+        /// secrets.
+        #[serde(default)]
+        secrets_digest: Option<String>,
         #[serde(default)]
         force: bool,
     },
@@ -113,9 +199,13 @@ pub enum Command {
         path: String,
         /// Route patterns for this app (host, wildcard, optional path).
         routes: Vec<String>,
-        /// SSL certificate provider and optional provider credentials.
+        /// SSL certificate provider. The server supplies the provider credential
+        /// from the secret snapshot.
         #[serde(default)]
         ssl: SslBinding,
+        /// The app environment's secret snapshot, from [`Command::SecretsDigest`].
+        #[serde(default)]
+        secrets_digest: Option<String>,
         #[serde(default)]
         force: bool,
     },
@@ -148,11 +238,17 @@ pub enum Command {
         /// Non-secret env vars (matches the env that HTTP instances receive).
         #[serde(default)]
         vars: HashMap<String, String>,
-        /// Decrypted secrets for this invocation. Native hooks receive fd 3.
+        /// The snapshot to resolve through [`Command::SecretsDigest`]. Native
+        /// hooks receive their bindings on fd 3.
         #[serde(default)]
-        secrets: HashMap<String, String>,
+        secrets_digest: Option<String>,
+        /// Storage declarations without credentials, resolved on the host.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        storages: Option<HashMap<String, crate::StorageBinding>>,
+        storages: Option<HashMap<String, StorageBinding>>,
+        /// Databases of the release. The command receives a bootstrap
+        /// envelope with a connection for each.
+        #[serde(default)]
+        databases: HashMap<String, DatabaseBinding>,
         #[serde(default)]
         force: bool,
     },
@@ -170,65 +266,181 @@ pub enum Command {
         #[serde(default)]
         source_ip: SourceIpMode,
 
-        /// Secret environment variables injected into app processes at spawn time.
-        /// Non-secret env vars are read by the server from app.json in the release dir.
-        /// When `None`, the server keeps existing secrets for this app.
+        /// The app environment's secret snapshot, from [`Command::SecretsDigest`].
+        /// The server resolves app secrets and provider credentials from it
+        /// and fills the secret parts of the bindings below. When `None`, the
+        /// server keeps the secrets and credentials it last applied.
+        /// Non-secret env vars are read by the server from app.json in the
+        /// release dir.
         #[serde(default)]
-        secrets: Option<HashMap<String, String>>,
-        /// Tako runtime/provider credentials used by the server only. These
-        /// are not injected into app processes.
-        #[serde(default)]
-        runtime_credentials: Option<HashMap<String, String>>,
-        /// Storage bindings injected into app processes at spawn time.
+        secrets_digest: Option<String>,
+        /// Storage bindings injected into app processes at spawn time. S3
+        /// bindings name their storage resource and carry no access keys.
         /// When `None`, the server keeps existing storage bindings for this app.
         #[serde(default)]
         storages: Option<HashMap<String, StorageBinding>>,
-        /// SSL certificate provider and optional provider credentials.
-        /// Defaults to Let's Encrypt when omitted.
+        /// Database bindings, by binding name. Each bound process receives a
+        /// connection for each binding. When `None`, the server keeps the
+        /// existing database bindings for this app.
+        #[serde(default)]
+        databases: Option<HashMap<String, DatabaseBinding>>,
+        /// SSL certificate provider. Defaults to Let's Encrypt when omitted.
         #[serde(default)]
         ssl: SslBinding,
-        /// Private backup target for this app/environment. When absent, any
-        /// existing backup configuration for the app is cleared.
-        #[serde(default)]
-        backup: Option<Box<BackupBinding>>,
         #[serde(default)]
         force: bool,
     },
 
-    /// Create a backup for the app immediately. When backup is provided, the
-    /// server stores it before running the backup.
-    BackupNow {
-        app: String,
+    /// Create a database hosted on this server.
+    CreateDatabase {
+        name: String,
         #[serde(default)]
-        backup: Option<Box<BackupBinding>>,
+        engine: crate::database::DatabaseEngine,
+        /// Tells this database apart from earlier ones with the same name.
+        generation: String,
+        /// 32-byte key, base64, that encrypts the database's snapshots.
+        backup_key_base64: String,
+        /// Private S3 storage that receives snapshots.
+        #[serde(default)]
+        backup: Option<StorageBinding>,
     },
 
-    /// List backups recorded in the app's remote backup index.
-    ListBackups { app: String },
+    /// Delete a database hosted on this server. Refused while bound. Its
+    /// snapshots are deleted too, unless `keep_snapshots` is set: a copy
+    /// left behind by a move, or one whose recovery failed, shares them
+    /// with the database that lives on.
+    DeleteDatabase {
+        name: String,
+        /// The generation the caller means. When set, a database of that
+        /// name created again meanwhile is not deleted.
+        #[serde(default)]
+        generation: Option<String>,
+        #[serde(default)]
+        keep_snapshots: bool,
+    },
 
-    /// Get backup configuration and latest backup status for an app.
-    BackupStatus { app: String },
+    /// Describe databases hosted on this server: one, or all when `None`.
+    DatabaseStatus {
+        #[serde(default)]
+        name: Option<String>,
+    },
 
-    /// Create a short-lived download URL for a backup archive.
-    BackupDownloadUrl { app: String, backup_id: String },
+    /// Set or clear where a database's snapshots are uploaded.
+    ConfigureDatabaseBackup {
+        name: String,
+        backup: Option<StorageBinding>,
+    },
 
-    /// Restore a full backup, or the SQLite databases of a database snapshot, on this server.
-    RestoreBackup { app: String, backup_id: String },
-
-    /// List uploaded recovery points for one explicitly configured SQLite database.
-    ListDatabaseBackups {
+    /// Let an app environment running on other servers use databases hosted
+    /// on this server. Replaces the environment's previous grants.
+    /// With `keep_existing`, the databases already granted stay granted: a
+    /// deploy widens grants before its rollout, while the previous release
+    /// still runs, and narrows them once the rollout succeeds.
+    GrantDatabases {
+        /// `<app>/<env>` for application SQL, or its separate `#channels` service scope.
         app: String,
-        database: String,
-        shared: bool,
+        databases: Vec<String>,
+        #[serde(default)]
+        keep_existing: bool,
     },
 
-    /// Restore a SQLite database from an uploaded capture; None selects latest.
-    RestoreDatabaseBackup {
-        app: String,
-        database: String,
-        shared: bool,
-        txid: Option<u64>,
+    /// Record a restore point now: a full image for `manual` and
+    /// `scheduled`, otherwise a named transaction of the continuous backup.
+    /// `app` names the app environment that asks (before its release
+    /// command), which must use the database.
+    SnapshotDatabase {
+        name: String,
+        reason: SnapshotReason,
+        #[serde(default)]
+        app: Option<String>,
     },
+
+    /// List a database's restore points and its windows of restorable time.
+    ListDatabaseSnapshots { name: String },
+
+    /// Replace a database with its backed-up state: at the restore point
+    /// `snapshot` (a transaction), at the newest transaction captured at or
+    /// before `at_unix_ms`, or, with neither, at the newest one. The key is
+    /// needed when this server no longer has it (a replacement server).
+    RestoreDatabase {
+        name: String,
+        #[serde(default)]
+        snapshot: Option<String>,
+        #[serde(default)]
+        at_unix_ms: Option<i64>,
+        #[serde(default)]
+        backup_key_base64: Option<String>,
+    },
+
+    /// Run one SQL statement as an administrator, for `tako db shell`.
+    QueryDatabase { name: String, sql: String },
+
+    /// Read or write one key of a KV store this server hosts, as an
+    /// administrator, for `tako kv get|put|delete`. Replies as the internal
+    /// socket's `Kv` does: the value's JSON text or null.
+    QueryKv { name: String, request: KvRequest },
+
+    /// Apply an app's SQL migrations: each pending file in order, once,
+    /// after a snapshot when any are pending. Replies with a
+    /// `DatabaseMigrationReport`. `app` names the app environment that asks
+    /// (a deployer), which must use the database and own the migrations;
+    /// administrators send none.
+    MigrateDatabase {
+        name: String,
+        /// The app the migrations belong to. Apps that share a database
+        /// keep separate histories.
+        owner: String,
+        migrations: Vec<DatabaseMigration>,
+        /// Report the pending migrations without applying them.
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        app: Option<String>,
+    },
+
+    /// Replace a database with an empty one, after a snapshot of its
+    /// contents when backups are configured. `migrations` (of `owner`) are
+    /// applied to the empty database before it replaces the old one, so
+    /// apps never see it without its schema, and a failing migration
+    /// leaves the old one in place.
+    ResetDatabase {
+        name: String,
+        #[serde(default)]
+        owner: Option<String>,
+        #[serde(default)]
+        migrations: Vec<DatabaseMigration>,
+    },
+
+    /// Start replacing a database with an uploaded SQLite file.
+    BeginDatabaseImport {
+        name: String,
+        size_bytes: u64,
+        sha256: String,
+    },
+
+    /// Append one chunk of an import at `offset`.
+    DatabaseImportChunk {
+        name: String,
+        upload_id: String,
+        offset: u64,
+        data_base64: String,
+    },
+
+    /// Verify a completed upload and replace the database with it.
+    FinishDatabaseImport { name: String, upload_id: String },
+
+    /// Write a consistent copy of a database for download.
+    BeginDatabaseExport { name: String },
+
+    /// Read one chunk of an export.
+    DatabaseExportChunk {
+        name: String,
+        export_id: String,
+        offset: u64,
+    },
+
+    /// Remove an export's copy.
+    FinishDatabaseExport { name: String, export_id: String },
 
     /// Update the desired minimum number of instances for an app.
     Scale {
@@ -240,8 +452,19 @@ pub enum Command {
         reset: bool,
     },
 
-    /// Stop an app
-    Stop { app: String },
+    /// Start an app or resume a Compose group, preserving individually stopped apps.
+    Start {
+        app: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service: Option<String>,
+    },
+
+    /// Stop an app or a Compose group without changing replica counts.
+    Stop {
+        app: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service: Option<String>,
+    },
 
     /// Delete an app from runtime state
     Delete { app: String },
@@ -261,10 +484,14 @@ pub enum Command {
     /// List all configured routes (all apps)
     Routes,
 
-    /// Update secrets for an app
-    UpdateSecrets {
+    /// Pin the app environment's current secret snapshot for a deploy. The
+    /// server first waits for the listed versions, which the deploying client
+    /// just published, so a lagging server cannot pin older values. Returns
+    /// `{ "digest": "..." }` for the deploy's other commands.
+    SecretsDigest {
         app: String,
-        secrets: HashMap<String, String>,
+        #[serde(default)]
+        published: Vec<PublishedSecret>,
     },
 
     /// Get the SHA-256 hash of an app's current secrets
@@ -398,6 +625,10 @@ pub enum Command {
     },
 
     /// Worker: park a run waiting for a named event. Resumed by `Signal`.
+    /// When the run's inbox already holds a signal for `event_name`, it is
+    /// consumed as the step result in the same transaction and the run is
+    /// due again at once instead of parked. Replies with
+    /// [`WaitForEventResponse`].
     WaitForEvent {
         app: String,
         id: String,
@@ -408,13 +639,39 @@ pub enum Command {
         timeout_at_ms: Option<i64>,
     },
 
-    /// Anyone: deliver an event payload. Wakes every parked waiter with
-    /// matching `event_name`. The payload is materialized as the step
-    /// result for the waiter's `step_name`.
+    /// Worker: park the run until another run of the same app finishes, and
+    /// save that run's outcome (`RunResult` JSON) as the step result. When
+    /// the target has already finished, is missing, or belongs to another
+    /// workflow than `target_name`, the outcome is saved at once and the run
+    /// is due again immediately. A timeout saves `null`. Replies with
+    /// [`WaitForEventResponse`].
+    WaitForRun {
+        app: String,
+        id: String,
+        worker_id: String,
+        step_name: String,
+        target_name: String,
+        target_id: String,
+        #[serde(default)]
+        timeout_at_ms: Option<i64>,
+    },
+
+    /// Anyone: deliver an event payload.
+    ///
+    /// Without `run_id`, wakes every parked waiter with matching
+    /// `event_name`; the payload is materialized as the step result for the
+    /// waiter's `step_name`, and nothing is kept for runs that are not
+    /// waiting yet. Replies with [`SignalBroadcastResponse`].
+    ///
+    /// With `run_id`, delivers to that run only: a waiting run is woken, and
+    /// a run that has not reached its wait yet keeps the payload in its
+    /// inbox until it does. Replies with [`SignalRunResponse`].
     Signal {
         app: String,
         event_name: String,
         payload: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
     },
 
     /// Server-side channel publish. Used by app/workflow code inside a
@@ -450,6 +707,22 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lifecycle: Option<serde_json::Value>,
     },
+    Cache {
+        app: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shared: bool,
+        #[serde(flatten)]
+        request: CacheRequest,
+    },
+    /// One key of a KV store the caller binds. `token` is the binding's,
+    /// from the app's bootstrap envelope; the server serves the store or
+    /// forwards the request to the store's server.
+    Kv {
+        app: String,
+        token: String,
+        #[serde(flatten)]
+        request: KvRequest,
+    },
     /// Authenticated app-to-app call. `app` is the caller, never the destination.
     NetworkCall {
         app: String,
@@ -457,9 +730,10 @@ pub enum Command {
         request: crate::network::NetworkRequest,
     },
 
-    /// Operator: list an app's workflow runs on this server's store, newest
-    /// first. `limit` defaults to [`WORKFLOW_RUNS_DEFAULT_LIMIT`] and must be
-    /// between 1 and [`WORKFLOW_RUNS_MAX_LIMIT`].
+    /// Operator: list an app's workflow runs, newest first. Every server of
+    /// the environment reads the same shared store. `limit` defaults to
+    /// [`WORKFLOW_RUNS_DEFAULT_LIMIT`] and must be between 1 and
+    /// [`WORKFLOW_RUNS_MAX_LIMIT`].
     ListWorkflowRuns {
         app: String,
         #[serde(default)]
@@ -572,6 +846,58 @@ pub const WORKFLOW_NAME_MAX_BYTES: usize = 256;
 /// many bytes, inside the 1 MiB frame. A list stops early and sets
 /// `has_more`; a run drops its oldest steps.
 pub const WORKFLOW_REPLY_MAX_BYTES: usize = 768 * 1024;
+/// A run holds at most this many buffered signals: payloads delivered with
+/// `Signal { run_id }` before the run started waiting for them. A signal
+/// over the limit is rejected with `signal_inbox_full`, never dropped.
+pub const WORKFLOW_SIGNAL_INBOX_MAX_ENTRIES: usize = 1000;
+/// A run's buffered signal payloads total at most this many bytes of JSON
+/// text. A signal over the limit is rejected with `signal_inbox_full`.
+pub const WORKFLOW_SIGNAL_INBOX_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Event names are 1–255 bytes with no NUL. Names starting with `__` are
+/// reserved for Tako.
+pub const WORKFLOW_EVENT_NAME_MAX_BYTES: usize = 255;
+/// `GetWorkflowRun` lists at most this many buffered signals, oldest first.
+pub const WORKFLOW_RUN_MAX_SIGNALS: usize = 100;
+
+/// Reply to a broadcast `Signal` (one without `run_id`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignalBroadcastResponse {
+    /// Parked runs woken by this signal.
+    pub woken: u64,
+}
+
+/// What a `Signal` addressed to one run did with its payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalRunStatus {
+    /// The run was waiting for this event and was woken with the payload.
+    Delivered,
+    /// The run is not waiting for this event yet; the payload is stored in
+    /// its inbox and is consumed when the run waits for it.
+    Buffered,
+    /// The run already holds a value for this event name, either a buffered
+    /// signal or a completed wait. The first value wins; this one is not stored.
+    Duplicate,
+    /// The run has finished; the payload is not stored.
+    Finished,
+    /// No retained run has this ID; the payload is not stored.
+    Missing,
+}
+
+/// Reply to a `Signal` addressed to one run.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignalRunResponse {
+    pub status: SignalRunStatus,
+}
+
+/// Reply to `WaitForEvent`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaitForEventResponse {
+    /// True when a buffered signal satisfied the wait at once: the run is
+    /// due again immediately instead of parked.
+    #[serde(default)]
+    pub delivered: bool,
+}
 
 /// Lifecycle status of a workflow run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -594,6 +920,12 @@ impl WorkflowRunStatus {
             Self::Dead => "dead",
         }
     }
+
+    /// True once the run has finished and will not run again unless an
+    /// operator retries it.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Cancelled | Self::Dead)
+    }
 }
 
 impl std::fmt::Display for WorkflowRunStatus {
@@ -615,15 +947,6 @@ impl std::str::FromStr for WorkflowRunStatus {
             other => Err(format!("unknown workflow run status '{other}'")),
         }
     }
-}
-
-/// Which workflow store answered. A `postgres` store is shared by every
-/// server of the app/environment; a `sqlite` store belongs to one server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkflowStoreKind {
-    Sqlite,
-    Postgres,
 }
 
 /// A stored JSON value, capped for management replies.
@@ -664,7 +987,6 @@ pub struct WorkflowRunSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListWorkflowRunsResponse {
     pub app: String,
-    pub store: WorkflowStoreKind,
     pub runs: Vec<WorkflowRunSummary>,
     /// True when more runs match than `runs` holds.
     pub has_more: bool,
@@ -684,6 +1006,16 @@ pub struct WorkflowRunWait {
     pub step_name: String,
     pub event_name: String,
     pub expires_at_ms: Option<i64>,
+}
+
+/// A signal delivered to a run before it waited for it, kept until a wait
+/// for `event_name` consumes it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkflowRunSignal {
+    pub event_name: String,
+    pub received_at_ms: i64,
+    /// Stored payload size in bytes of JSON text.
+    pub bytes: u64,
 }
 
 /// Every stored field of a run.
@@ -712,14 +1044,19 @@ pub struct WorkflowRunDetail {
     /// Saved steps in the store; more than `steps.len()` when older ones were left out.
     pub steps_total: u64,
     pub waits: Vec<WorkflowRunWait>,
+    /// The oldest buffered signals not yet consumed by a wait.
+    #[serde(default)]
+    pub signals: Vec<WorkflowRunSignal>,
+    /// Buffered signals in the store; more than `signals.len()` when some were left out.
+    #[serde(default)]
+    pub signals_total: u64,
 }
 
-/// Response payload for `Command::GetWorkflowRun`. `run` is null when this
-/// store has no run with that ID.
+/// Response payload for `Command::GetWorkflowRun`. `run` is null when the
+/// app has no run with that ID.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GetWorkflowRunResponse {
     pub app: String,
-    pub store: WorkflowStoreKind,
     pub run: Option<WorkflowRunDetail>,
 }
 
@@ -727,7 +1064,6 @@ pub struct GetWorkflowRunResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkflowRunTransition {
     pub app: String,
-    pub store: WorkflowStoreKind,
     pub id: String,
     pub previous_status: WorkflowRunStatus,
     pub status: WorkflowRunStatus,
@@ -771,6 +1107,17 @@ pub enum SslProvider {
     Cloudflare,
 }
 
+/// A secret record version a client published for an app environment:
+/// its record kind (`app`, `credential` or `storage`), name and the
+/// revision the server accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishedSecret {
+    pub kind: String,
+    pub name: String,
+    pub revision: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SslBinding {
     #[serde(default)]
@@ -788,199 +1135,20 @@ impl Default for SslBinding {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackupBinding {
-    pub storage: StorageBinding,
-    #[serde(default)]
-    pub databases: Vec<String>,
-    #[serde(default)]
-    pub shared_databases: Vec<String>,
-    #[serde(default)]
-    pub backup_keys: Vec<BackupKeyBinding>,
-    #[serde(default = "default_backup_retention_days")]
-    pub retention_days: u16,
-}
-
+/// A key that encrypts a hosted database's snapshot files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupKeyBinding {
     pub id: String,
     pub key_base64: String,
 }
 
-fn default_backup_retention_days() -> u16 {
-    DEFAULT_BACKUP_RETENTION_DAYS
-}
-
+/// How a snapshot file was encrypted, as its manifest records it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackupEncryptionInfo {
     pub algorithm: String,
     pub key_id: String,
     pub nonce_base64: String,
     pub tag_base64: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BackupInfo {
-    pub id: String,
-    pub app: String,
-    pub environment: String,
-    pub server: String,
-    pub created_at_unix_secs: i64,
-    pub size_bytes: u64,
-    pub sha256_hex: String,
-    pub archive_key: String,
-    pub manifest_key: String,
-    pub encryption: BackupEncryptionInfo,
-    /// Entries written before kinds existed are full archives.
-    #[serde(default)]
-    pub kind: BackupKind,
-    /// Keyed digest of the SQLite databases the entry captured, used to skip
-    /// unchanged database snapshots. Absent on older entries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub database_digest: Option<String>,
-    /// Paths, relative to the app data directory, of the SQLite databases a
-    /// database snapshot contains. Empty for full archives.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub databases: Vec<String>,
-}
-
-impl BackupInfo {
-    /// File name for saving a download of the encrypted archive. Built from
-    /// the id and kind, never from the storage object key: the index is
-    /// remote text that anyone with write access to the bucket can change.
-    /// Fails unless the id has the form Tako creates, `b<secs>-<nanoid>` for
-    /// a full archive or `d<secs>-<nanoid>` for a database snapshot.
-    pub fn archive_file_name(&self) -> Result<String, String> {
-        let prefix = match self.kind {
-            BackupKind::Full => 'b',
-            BackupKind::Databases => 'd',
-        };
-        let valid = self.id.strip_prefix(prefix).is_some_and(|rest| {
-            rest.split_once('-').is_some_and(|(secs, suffix)| {
-                !secs.is_empty()
-                    && secs.bytes().all(|byte| byte.is_ascii_digit())
-                    && !suffix.is_empty()
-                    && suffix
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-            })
-        });
-        if !valid {
-            return Err(format!(
-                "Backup id {:?} is not a valid {} backup id",
-                self.id,
-                self.kind.as_str()
-            ));
-        }
-        Ok(match self.kind {
-            BackupKind::Full => format!("{}.tar.zst.enc", self.id),
-            BackupKind::Databases => format!("{}.databases.tar.zst.enc", self.id),
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum BackupKind {
-    /// The whole app data tree.
-    #[default]
-    Full,
-    /// Only the SQLite databases of the app data tree.
-    Databases,
-}
-
-impl BackupKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Full => "full",
-            Self::Databases => "databases",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BackupListResponse {
-    pub app: String,
-    pub backups: Vec<BackupInfo>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BackupStatusResponse {
-    pub app: String,
-    pub enabled: bool,
-    #[serde(default)]
-    pub databases: Vec<crate::DatabaseBackupStatus>,
-    #[serde(default)]
-    pub retention_days: Option<u16>,
-    /// The latest full archive.
-    #[serde(default)]
-    pub last_backup: Option<BackupInfo>,
-    /// The latest failed manual full archive attempt.
-    #[serde(default)]
-    pub last_backup_failure: Option<BackupFailure>,
-    /// Restore records that still need attention, even if backups are disabled.
-    #[serde(default)]
-    pub unfinished_restores: Vec<BackupRestoreStatus>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BackupRestoreStatus {
-    pub path: String,
-    pub state: BackupRestoreState,
-    pub blocks_app: bool,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum BackupRestoreState {
-    InProgress,
-    Unfinished,
-    Abandoned,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum BackupFailureReason {
-    /// Creating or uploading the full archive failed.
-    Failed,
-    /// Too little free disk for the archive's temporary copies.
-    InsufficientDisk,
-    /// The remote archive index could not be read.
-    IndexUnreadable,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BackupFailure {
-    pub at_unix_secs: i64,
-    pub reason: BackupFailureReason,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BackupDownloadUrlResponse {
-    pub backup: BackupInfo,
-    pub url: String,
-    pub expires_in_seconds: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BackupRestoreResponse {
-    pub backup: BackupInfo,
-    /// What a database snapshot restore changed. Absent for full archives.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub databases: Option<RestoredDatabases>,
-}
-
-/// Paths relative to the app data directory.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RestoredDatabases {
-    /// Live databases replaced by their snapshot copies.
-    pub replaced: Vec<String>,
-    /// Snapshot databases that did not exist live and were created.
-    pub created: Vec<String>,
-    /// Live databases the snapshot does not contain, left as they were.
-    pub untouched: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1011,6 +1179,65 @@ pub struct ServerRuntimeInfo {
     pub server_name: Option<String>,
     #[serde(default)]
     pub server_identity: Option<String>,
+    /// What the server's machine has and uses, read when the info is asked
+    /// for. Absent when none of it could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostStats>,
+}
+
+/// Resources of the machine a server runs on. Each part is absent when the
+/// server could not read it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct HostStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<CpuStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryStats>,
+    /// The filesystem holding the server's data directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DiskStats>,
+}
+
+impl HostStats {
+    pub fn is_empty(&self) -> bool {
+        self.uptime_secs.is_none()
+            && self.cpu.is_none()
+            && self.memory.is_none()
+            && self.disk.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CpuStats {
+    /// Online logical CPUs.
+    pub cores: u32,
+    /// Run-queue load averaged over 1, 5 and 15 minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_average: Option<[f64; 3]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryStats {
+    pub total_bytes: u64,
+    /// Memory that can be given to new work without swapping, page cache
+    /// included.
+    pub available_bytes: u64,
+    #[serde(default)]
+    pub swap_total_bytes: u64,
+    #[serde(default)]
+    pub swap_free_bytes: u64,
+}
+
+/// Sizes as `df` reports them: `used` excludes blocks reserved for root, so
+/// `used + available` can be less than `total`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiskStats {
+    pub path: String,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
 }
 
 /// Response from the server
@@ -1097,6 +1324,10 @@ impl From<crate::SocketError> for Response {
 /// App status information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppStatus {
+    #[serde(default)]
+    pub kind: ApplicationKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applications: Vec<ComposeApplicationStatus>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub replica_overrides: std::collections::BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1113,6 +1344,29 @@ pub struct AppStatus {
     /// Present only while there is instance recovery activity to report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryStatus>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplicationKind {
+    #[default]
+    Application,
+    ApplicationGroup,
+}
+
+/// An x-tako service within a Compose group. Identity and replicas are service-scoped;
+/// releases, networks, volumes and lifecycle transactions belong to the group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposeApplicationStatus {
+    pub name: String,
+    pub service: String,
+    /// `http` for apps with a backend pool, `worker` for SDK workers and jobs.
+    pub kind: crate::compose::ComposeServiceKind,
+    /// Whether the service receives the Tako SDK runtime (`x-tako.sdk`).
+    pub sdk: bool,
+    pub state: AppState,
+    pub routes: Vec<String>,
+    pub instances: Vec<InstanceStatus>,
 }
 
 /// Instance recovery activity since the app was deployed or last stayed healthy.

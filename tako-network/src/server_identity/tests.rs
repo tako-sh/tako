@@ -777,7 +777,7 @@ fn renewal_refuses_corrupt_bindings_and_future_leaf_before_any_writes() {
     let [tls, _] = materials(&identity);
     let names = certificate_names(&identity.prepared.config, identity.request()).unwrap();
     let now = current_time().unwrap();
-    let wrong_key = new_key().unwrap();
+    let wrong_key = https_key().unwrap();
     for target in [
         &identity.tls_paths().ca_private_key,
         &identity.tls_paths().private_key,
@@ -1161,7 +1161,7 @@ fn renewal_refuses_missing_or_wrong_eku_ca_leaf_and_mismatched_sans() {
                 .build(&leaf.x509v3_context(Some(&material.ca), None))
                 .unwrap();
             leaf.append_extension(aki).unwrap();
-            leaf.sign(&material.ca_key, MessageDigest::sha256())
+            leaf.sign(&material.ca_key, signature_digest(gossip))
                 .unwrap();
             let pem = leaf.build().to_pem().unwrap();
             std::fs::write(&paths.certificate, &pem).unwrap();

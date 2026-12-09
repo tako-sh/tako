@@ -68,14 +68,103 @@ async fn reconnect_required(client: &mut TcpStream, id: &str) {
 }
 
 #[tokio::test]
+async fn compose_subscriptions_keep_the_handshake_service() {
+    let temp = TempDir::new().unwrap();
+    let proxy = proxy_for_feed(temp.path(), feed_app().await);
+    let app = proxy.lb.app_manager().get_app("feed-app").unwrap();
+    let mut config = app.config.read().clone();
+    config.compose = Some(
+        serde_json::from_value(json!({
+            "file": "compose.yaml",
+            "services": {
+                "api": {"sdk": true, "envs": {"": {"route": "feed.example"}}},
+                "web": {"http": true}
+            }
+        }))
+        .unwrap(),
+    );
+    config.env_vars.insert(
+        crate::release::TAKO_APP_DATA_DIR_ENV.into(),
+        temp.path().join("data/app").display().to_string(),
+    );
+    std::fs::write(temp.path().join("compose.yaml"), "services: {}\n").unwrap();
+    let runtime = crate::compose_runtime::for_config(&config).unwrap();
+    let instance = app.get_instances().into_iter().next().unwrap();
+    app.set_instance_state(&instance, InstanceState::Starting);
+    instance.set_compose(runtime, "fixture-api".into(), "api".into());
+    app.update_config(config.clone());
+    app.set_instance_state(&instance, InstanceState::Healthy);
+    proxy
+        .routes
+        .write()
+        .set_config_routes(&config, vec!["feed.example".into()]);
+    assert!(
+        proxy.lb.get_backend("feed-app").is_none(),
+        "a group has no implicit app"
+    );
+
+    let mut client = connect(serve(proxy).await).await;
+    for id in ["layout", "page"] {
+        subscribe(&mut client, id).await;
+        assert_eq!(
+            control(&mut client).await,
+            json!({"type":"subscribed", "id":id})
+        );
+    }
+}
+
+#[tokio::test]
+async fn channel_routes_of_plain_compose_services_explain_sdk_true() {
+    let temp = TempDir::new().unwrap();
+    let proxy = proxy_for_feed(temp.path(), feed_app().await);
+    let app = proxy.lb.app_manager().get_app("feed-app").unwrap();
+    let mut config = app.config.read().clone();
+    config.compose = Some(
+        serde_json::from_value(json!({
+            "file": "compose.yaml",
+            "services": {"nginx": {"envs": {"": {"route": "feed.example"}}}}
+        }))
+        .unwrap(),
+    );
+    app.update_config(config.clone());
+    proxy
+        .routes
+        .write()
+        .set_config_routes(&config, vec!["feed.example".into()]);
+    let addr = serve(proxy).await;
+    for path in ["/_tako/channels/sse/feed?id=1", "/_tako/stores/cart"] {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: feed.example\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 404"), "{path}: {response}");
+        assert!(
+            response.contains("Compose service 'nginx' isn't marked sdk: true in x-tako"),
+            "{path}: {response}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn credential_rotation_reconnects_shared_socket_and_refreshes_credentials() {
     let temp = TempDir::new().unwrap();
     let proxy = proxy_for_feed(temp.path(), feed_app().await);
     let resolutions = Arc::new(AtomicUsize::new(0));
     let calls = resolutions.clone();
-    proxy.set_channel_postgres_url_resolver(Arc::new(move |_| {
+    // The fixture's resolver owns the app's database: keep it alive.
+    let previous = proxy.channel_target.read().clone().unwrap();
+    proxy.set_channel_target_resolver(Arc::new(move |app| {
         calls.fetch_add(1, Ordering::SeqCst);
-        Ok(None)
+        previous(app)
     }));
     let addr = serve(proxy.clone()).await;
     let mut client = connect(addr).await;
@@ -107,12 +196,13 @@ async fn credential_rotation_during_handshake_invalidates_the_captured_store() {
     let temp = TempDir::new().unwrap();
     let proxy = proxy_for_feed(temp.path(), feed_app().await);
     let generation = proxy.channel_credentials_generation.clone();
-    proxy.set_channel_postgres_url_resolver(Arc::new(move |_| {
+    let previous = proxy.channel_target.read().clone().unwrap();
+    proxy.set_channel_target_resolver(Arc::new(move |app| {
         // Simulate a deployment landing while the initial credentials resolve.
         generation
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .ok();
-        Ok(None)
+        previous(app)
     }));
     let addr = serve(proxy).await;
     let mut client = connect(addr).await;
@@ -125,26 +215,39 @@ async fn credential_rotation_during_handshake_invalidates_the_captured_store() {
 }
 
 #[tokio::test]
-async fn replaced_reader_reconnects_shared_socket_and_replays_from_the_new_store() {
+async fn replaced_database_reconnects_shared_socket_and_replays_from_the_new_store() {
     let temp = TempDir::new().unwrap();
     let proxy = proxy_for_feed(temp.path(), feed_app().await);
-    let addr = serve(proxy).await;
+    let addr = serve(proxy.clone()).await;
     let mut client = connect(addr).await;
     subscribe(&mut client, "layout").await;
     assert_eq!(control(&mut client).await["type"], "subscribed");
 
-    let path = crate::channels::app_channels_db_path(temp.path(), "feed-app");
-    let directory = path.parent().unwrap();
-    std::fs::rename(directory, temp.path().join("previous-data")).unwrap();
-    std::fs::create_dir_all(directory).unwrap();
-    let store = tako_channels::ChannelStore::open(&path).unwrap();
+    // A deploy binds the app to another database, and another server's
+    // writer publishes there first.
+    let replaced = crate::channels::test_replay::TestReplay::start("feed-app/production");
+    let target = replaced.target();
+    let config = target.config(&crate::native_channel_client::app_scope("feed-app").unwrap());
+    let previous = proxy.channel_target.read().clone().unwrap();
+    proxy.set_channel_target_resolver(Arc::new(move |_| {
+        let _databases = (&previous, &replaced);
+        Ok(target.clone())
+    }));
+    proxy
+        .channel_credentials_generation
+        .fetch_add(1, Ordering::AcqRel);
+    let store = tokio::task::spawn_blocking(move || {
+        Arc::new(tako_channels::ChannelStore::open_config(config).unwrap())
+    })
+    .await
+    .unwrap();
     let publication = tako_channels::TrustedPublication::parse(
         "feed",
         &json!({"id":1}),
         json!({"type":"token", "data":"new backend"}),
     )
     .unwrap();
-    store.publish_trusted(&publication).unwrap();
+    super::publish_trusted(&store, publication).await.unwrap();
 
     subscribe(&mut client, "page").await;
     reconnect_required(&mut client, "page").await;

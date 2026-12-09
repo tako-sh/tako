@@ -1,5 +1,6 @@
 use crate::release::{validate_app_name, validate_release_version};
 use crate::socket::{Command, Response};
+use std::collections::HashMap;
 use tako_core::{HelloResponse, PROTOCOL_VERSION};
 
 /// Commands that only inspect state. Management dispatch runs them without the
@@ -15,19 +16,36 @@ pub(crate) fn command_is_read_only(command: &Command) -> bool {
             | Command::ListReleases { .. }
             | Command::Routes
             | Command::GetSecretsHash { .. }
-            | Command::ListDatabaseBackups { .. }
-            | Command::ListBackups { .. }
-            | Command::BackupStatus { .. }
-            | Command::BackupDownloadUrl { .. }
             | Command::CheckDeploySpace { .. }
             | Command::ListWorkflowRuns { .. }
             | Command::GetWorkflowRun { .. }
+            // Database operations serialize per database and can run for
+            // minutes (snapshots, transfers); they must not hold up deploys.
+            | Command::DatabaseStatus { .. }
+            | Command::ListDatabaseSnapshots { .. }
+            | Command::SnapshotDatabase { .. }
+            | Command::RestoreDatabase { .. }
+            | Command::QueryDatabase { .. }
+            | Command::QueryKv { .. }
+            | Command::MigrateDatabase { .. }
+            | Command::ResetDatabase { .. }
+            | Command::BeginDatabaseImport { .. }
+            | Command::DatabaseImportChunk { .. }
+            | Command::FinishDatabaseImport { .. }
+            | Command::BeginDatabaseExport { .. }
+            | Command::DatabaseExportChunk { .. }
+            | Command::FinishDatabaseExport { .. }
     )
 }
 
 impl crate::ServerState {
     /// Handle a command from the management socket
     pub async fn handle_command(&self, cmd: Command) -> Response {
+        self.handle_command_as(cmd, super::Caller::Full).await
+    }
+
+    /// Handle a command sent by `caller`.
+    pub(crate) async fn handle_command_as(&self, cmd: Command, caller: super::Caller) -> Response {
         if self.is_draining() && super::drain::blocked_while_draining(&cmd) {
             return Response::error(
                 "Server is drained; resume it before starting new application work.",
@@ -49,7 +67,6 @@ impl crate::ServerState {
                         "release_history".to_string(),
                         "rollback".to_string(),
                         "management_http_uploads".to_string(),
-                        "backups".to_string(),
                         "server_drain_resume".to_string(),
                     ],
                     server_identity: self.runtime_config().server_identity.clone(),
@@ -64,10 +81,19 @@ impl crate::ServerState {
 
                 Response::ok(data)
             }
-            Command::PrepareRelease { app, path, secrets, force } => {
+            Command::PrepareRelease {
+                app,
+                path,
+                secrets_digest,
+                force,
+            } => {
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);
                 }
+                let secrets = match self.pinned_app_secrets(&app, secrets_digest.as_deref()).await {
+                    Ok(secrets) => secrets,
+                    Err(error) => return Response::error(error),
+                };
                 self.prepare_release(&app, &path, secrets, force).await
             }
             Command::PrepareReleaseUpload { app, version } => {
@@ -88,7 +114,8 @@ impl crate::ServerState {
                 version,
                 path,
                 routes,
-                ssl,
+                mut ssl,
+                secrets_digest,
                 force,
             } => {
                 if let Err(msg) = validate_app_name(&app) {
@@ -99,6 +126,21 @@ impl crate::ServerState {
                 }
                 if let Some(resp) = self.reject_mutating_when_upgrading("prepare-deploy").await {
                     return resp;
+                }
+                if let Err(error) = self.refuse_claimed_routes(&app, &routes, caller) {
+                    return Response::error(error);
+                }
+                ssl.cloudflare_api_token = None;
+                if let Some(digest) = secrets_digest.as_deref() {
+                    match crate::secret_snapshot::resolve(&self.runtime.data_dir, &app, Some(digest), &[]).await {
+                        Ok(resolved) => {
+                            if let Err(error) = resolved.refuse_expired() {
+                                return Response::error(error);
+                            }
+                            resolved.fill_ssl(&mut ssl)
+                        }
+                        Err(error) => return Response::error(error),
+                    }
                 }
                 self.prepare_deploy(&app, &version, &path, routes, ssl, force)
                     .await
@@ -142,8 +184,9 @@ impl crate::ServerState {
                 path,
                 command_line,
                 vars,
-                secrets,
-                storages,
+                secrets_digest,
+                mut storages,
+                databases,
                 force,
             } => {
                 if let Err(msg) = validate_app_name(&app) {
@@ -152,8 +195,44 @@ impl crate::ServerState {
                 if let Err(msg) = validate_release_version(&version) {
                     return Response::error(msg);
                 }
-                self.run_release(&app, &version, &path, command_line.as_deref(), vars, secrets, storages, force)
-                    .await
+                strip_secret_parts(&mut storages, &mut tako_core::SslBinding::default());
+                let secrets = match secrets_digest.as_deref() {
+                    Some(digest) => {
+                        let resolved = match crate::secret_snapshot::resolve(
+                            &self.runtime.data_dir, &app, Some(digest), &[],
+                        ).await {
+                            Ok(value) => value,
+                            Err(error) => return Response::error(error),
+                        };
+                        if let Err(error) = resolved.refuse_expired() {
+                            return Response::error(error);
+                        }
+                        if let Some(bindings) = storages.as_mut()
+                            && let Err(error) = resolved.fill_storages(bindings)
+                        {
+                            return Response::error(error);
+                        }
+                        resolved.app
+                    }
+                    None => {
+                        if let Err(error) = self.keep_applied_secret_parts(&app, &mut storages) {
+                            return Response::error(error);
+                        }
+                        HashMap::new()
+                    }
+                };
+                self.run_release(super::releases::ReleaseRun {
+                    app_name: &app,
+                    version: &version,
+                    path: &path,
+                    command_line: command_line.as_deref(),
+                    vars,
+                    secrets,
+                    storages,
+                    databases,
+                    force,
+                })
+                .await
             }
             Command::Deploy {
                 app,
@@ -161,11 +240,10 @@ impl crate::ServerState {
                 path,
                 routes,
                 source_ip,
-                secrets,
-                runtime_credentials,
-                storages,
-                ssl,
-                backup,
+                secrets_digest,
+                mut storages,
+                databases,
+                mut ssl,
                 force,
             } => {
                 if let Err(msg) = validate_app_name(&app) {
@@ -177,6 +255,43 @@ impl crate::ServerState {
                 if let Some(resp) = self.reject_mutating_when_upgrading("deploy").await {
                     return resp;
                 }
+                if let Err(error) = self.refuse_claimed_routes(&app, &routes, caller) {
+                    return Response::error(error);
+                }
+                // Clients never send secret values. Fill them from the pinned
+                // snapshot, or keep what this server last applied.
+                strip_secret_parts(&mut storages, &mut ssl);
+                let secrets = match secrets_digest.as_deref() {
+                    Some(digest) => {
+                        let resolved = match crate::secret_snapshot::resolve(
+                            &self.runtime.data_dir,
+                            &app,
+                            Some(digest),
+                            &[],
+                        )
+                        .await
+                        {
+                            Ok(resolved) => resolved,
+                            Err(error) => return Response::error(error),
+                        };
+                        if let Err(error) = resolved.refuse_expired() {
+                            return Response::error(error);
+                        }
+                        resolved.fill_ssl(&mut ssl);
+                        if let Some(storages) = storages.as_mut()
+                            && let Err(error) = resolved.fill_storages(storages)
+                        {
+                            return Response::error(error);
+                        }
+                        Some(resolved.app.clone())
+                    }
+                    None => {
+                        if let Err(error) = self.keep_applied_secret_parts(&app, &mut storages) {
+                            return Response::error(error);
+                        }
+                        None
+                    }
+                };
                 self.deploy_app(super::deploy::DeployRequest {
                     app_name: &app,
                     version: &version,
@@ -184,66 +299,12 @@ impl crate::ServerState {
                     routes,
                     source_ip,
                     secrets,
-                    runtime_credentials,
                     storages,
+                    databases,
                     ssl,
-                    backup: super::deploy::BackupUpdate::Replace(backup),
                     force,
                 })
                 .await
-            }
-            Command::BackupNow { app, backup } => {
-                if let Err(msg) = validate_app_name(&app) {
-                    return Response::error(msg);
-                }
-                if let Some(resp) = self.reject_mutating_when_upgrading("backup-now").await {
-                    return resp;
-                }
-                if let Some(backup) = backup.as_deref() {
-                    if let Err(error) = self.validate_database_registration(&app, Some(backup)) { return Response::error(error); }
-                }
-                if let Some(backup) = backup.as_deref()
-                    && let Err(error) = self.state_store.set_backup(&app, Some(backup))
-                {
-                    return Response::error(format!("Failed to store backup config: {error}"));
-                }
-                self.backup_now(&app).await
-            }
-            Command::ListDatabaseBackups { app, database, shared } => {
-                if let Err(msg) = validate_app_name(&app) { return Response::error(msg); }
-                self.list_database_backups(&app, &database, shared).await
-            }
-            Command::RestoreDatabaseBackup { app, database, shared, txid } => {
-                if let Err(msg) = validate_app_name(&app) { return Response::error(msg); }
-                if let Some(resp) = self.reject_mutating_when_upgrading("restore-database").await { return resp; }
-                self.restore_database_backup(&app, &database, shared, txid).await
-            }
-            Command::ListBackups { app } => {
-                if let Err(msg) = validate_app_name(&app) {
-                    return Response::error(msg);
-                }
-                self.list_backups(&app).await
-            }
-            Command::BackupStatus { app } => {
-                if let Err(msg) = validate_app_name(&app) {
-                    return Response::error(msg);
-                }
-                self.backup_status(&app).await
-            }
-            Command::BackupDownloadUrl { app, backup_id } => {
-                if let Err(msg) = validate_app_name(&app) {
-                    return Response::error(msg);
-                }
-                self.backup_download_url(&app, &backup_id).await
-            }
-            Command::RestoreBackup { app, backup_id } => {
-                if let Err(msg) = validate_app_name(&app) {
-                    return Response::error(msg);
-                }
-                if let Some(resp) = self.reject_mutating_when_upgrading("restore-backup").await {
-                    return resp;
-                }
-                self.restore_backup(&app, &backup_id).await
             }
             Command::Scale { app, instances, service, reset } => {
                 if let Err(msg) = validate_app_name(&app) {
@@ -254,16 +315,61 @@ impl crate::ServerState {
                 }
                 self.scale_app(&app, instances, service.as_deref(), reset).await
             }
-            Command::Stop { app } => {
+            Command::Start { app, service } => {
+                if let Err(msg) = validate_app_name(&app) {
+                    return Response::error(msg);
+                }
+                if let Some(resp) = self.reject_mutating_when_upgrading("start").await {
+                    return resp;
+                }
+                self.start_app(&app, service.as_deref()).await
+            }
+            Command::Stop { app, service } => {
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);
                 }
                 if let Some(resp) = self.reject_mutating_when_upgrading("stop").await {
                     return resp;
                 }
-                self.stop_app(&app).await
+                self.stop_app(&app, service.as_deref()).await
+            }
+            command @ (Command::CreateDatabase { .. }
+            | Command::DeleteDatabase { .. }
+            | Command::DatabaseStatus { .. }
+            | Command::ConfigureDatabaseBackup { .. }
+            | Command::GrantDatabases { .. }
+            | Command::SnapshotDatabase { .. }
+            | Command::ListDatabaseSnapshots { .. }
+            | Command::RestoreDatabase { .. }
+            | Command::QueryDatabase { .. }
+            | Command::QueryKv { .. }
+            | Command::MigrateDatabase { .. }
+            | Command::ResetDatabase { .. }
+            | Command::BeginDatabaseImport { .. }
+            | Command::DatabaseImportChunk { .. }
+            | Command::FinishDatabaseImport { .. }
+            | Command::BeginDatabaseExport { .. }
+            | Command::DatabaseExportChunk { .. }
+            | Command::FinishDatabaseExport { .. }) => {
+                let mutating = !matches!(
+                    command,
+                    Command::DatabaseStatus { .. }
+                        | Command::ListDatabaseSnapshots { .. }
+                        | Command::BeginDatabaseExport { .. }
+                        | Command::DatabaseExportChunk { .. }
+                        | Command::FinishDatabaseExport { .. }
+                );
+                if mutating
+                    && let Some(resp) = self.reject_mutating_when_upgrading("database").await
+                {
+                    return resp;
+                }
+                self.handle_database_command(command).await
             }
             Command::Delete { app } => {
+                if let Some(message) = self.compose_child_delete_error(&app) {
+                    return Response::error(message);
+                }
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);
                 }
@@ -296,16 +402,18 @@ impl crate::ServerState {
                 if let Some(resp) = self.reject_mutating_when_upgrading("rollback").await {
                     return resp;
                 }
-                self.rollback_app(&app, &version).await
+                self.rollback_app_as(&app, &version, caller).await
             }
-            Command::UpdateSecrets { app, secrets } => {
+            Command::SecretsDigest { app, published } => {
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);
                 }
-                if let Some(resp) = self.reject_mutating_when_upgrading("update-secrets").await {
-                    return resp;
+                match crate::secret_snapshot::resolve(&self.runtime.data_dir, &app, None, &published)
+                    .await
+                {
+                    Ok(resolved) => Response::ok(serde_json::json!({ "digest": resolved.digest })),
+                    Err(error) => Response::error(error),
                 }
-                self.update_secrets(&app, secrets).await
             }
             Command::GetSecretsHash { app } => {
                 if let Err(msg) = validate_app_name(&app) {
@@ -408,13 +516,115 @@ impl crate::ServerState {
             | Command::FailRun { .. }
             | Command::DeferRun { .. }
             | Command::WaitForEvent { .. }
+            | Command::WaitForRun { .. }
             | Command::Signal { .. }
             | Command::NetworkCall { .. }
+            | Command::Cache { .. }
+            | Command::Kv { .. }
         | Command::ChannelPublish { .. }
             | Command::ChannelClose { .. } => Response::error(
                 "workflow/channel commands must be sent over the internal socket, not the management socket"
                     .to_string(),
             ),
         }
+    }
+}
+
+/// Drop any secret parts a client sent in bindings; the server fills them.
+fn strip_secret_parts(
+    storages: &mut Option<HashMap<String, tako_core::StorageBinding>>,
+    ssl: &mut tako_core::SslBinding,
+) {
+    ssl.cloudflare_api_token = None;
+    for binding in storages
+        .iter_mut()
+        .flat_map(|storages| storages.values_mut())
+    {
+        if binding.provider == tako_core::StorageProvider::S3 {
+            binding.access_key_id = None;
+            binding.secret_access_key = None;
+        }
+    }
+}
+
+impl crate::ServerState {
+    /// A route belongs to one app environment, so a staging deploy cannot
+    /// take over production's domain.
+    pub(super) fn refuse_claimed_routes(
+        &self,
+        app: &str,
+        routes: &[String],
+        caller: super::Caller,
+    ) -> Result<(), String> {
+        let table = self.routes.read();
+        if let Some((route, owner)) = table.claimed_elsewhere(app, routes) {
+            return Err(format!(
+                "Route '{route}' belongs to {owner}. Remove it from {owner} before deploying it here."
+            ));
+        }
+        // Routing prefers the most specific route, so an overlapping route
+        // could take some of another app environment's requests.
+        if caller == super::Caller::Deploy
+            && let Some((route, other, owner)) = table.overlapping_elsewhere(app, routes)
+        {
+            return Err(format!(
+                "Route '{route}' overlaps route '{other}' of {owner}. A deploy client can't add a route that shares requests with another app environment; deploy it with a full client."
+            ));
+        }
+        Ok(())
+    }
+
+    /// App secrets of the pinned snapshot, or none without a pin.
+    async fn pinned_app_secrets(
+        &self,
+        app: &str,
+        digest: Option<&str>,
+    ) -> Result<HashMap<String, String>, String> {
+        match digest {
+            Some(digest) => {
+                let resolved =
+                    crate::secret_snapshot::resolve(&self.runtime.data_dir, app, Some(digest), &[])
+                        .await?;
+                resolved.refuse_expired()?;
+                Ok(resolved.app)
+            }
+            None => Ok(HashMap::new()),
+        }
+    }
+
+    /// Without a pinned snapshot, bindings keep the access keys this server
+    /// last applied for the same storage.
+    fn keep_applied_secret_parts(
+        &self,
+        app: &str,
+        storages: &mut Option<HashMap<String, tako_core::StorageBinding>>,
+    ) -> Result<(), String> {
+        let same = |a: &tako_core::StorageBinding, b: &tako_core::StorageBinding| {
+            a.provider == b.provider
+                && a.resource == b.resource
+                && a.bucket == b.bucket
+                && a.endpoint == b.endpoint
+                && a.region == b.region
+        };
+        if let Some(storages) = storages.as_mut() {
+            let applied = self
+                .state_store
+                .get_storages(app)
+                .map_err(|error| format!("Failed to read storages: {error}"))?;
+            for (name, binding) in storages.iter_mut() {
+                if binding.provider != tako_core::StorageProvider::S3 {
+                    continue;
+                }
+                let previous = applied
+                    .get(name)
+                    .filter(|previous| same(previous, binding))
+                    .ok_or_else(|| {
+                        format!("Storage binding '{name}' needs its access keys; deploy it with a secret snapshot.")
+                    })?;
+                binding.access_key_id = previous.access_key_id.clone();
+                binding.secret_access_key = previous.secret_access_key.clone();
+            }
+        }
+        Ok(())
     }
 }

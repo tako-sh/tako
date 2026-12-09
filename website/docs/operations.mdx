@@ -9,7 +9,7 @@ Use this page for an existing deployment. Select the app with the current `tako.
 
 ```bash
 tako status --json
-tako releases list --env production --json
+tako release list --env production --json
 tako logs --env production --days 1 --json
 ```
 
@@ -39,15 +39,15 @@ tako scale 0 --env production
 
 Desired instances are server-side state. They persist across deploys, rollbacks, and server restarts. For native and standalone container apps, scaling above the effective server maximum fails and scaling to zero enables cold starts after idle timeout.
 
-For Compose, `tako scale 5` targets the configured HTTP service. Add `--service worker` to scale a different service. These counts override Compose `deploy.replicas` until `tako scale --service worker --reset` clears that service override. HTTP replicas must remain at one or more; dependencies keep their own counts. See [Compose scaling](/docker-compose/#scale-individual-services).
+For Compose, `tako scale 5` targets the group's only tagged app; with several tagged apps, pass `--service api`. Add `--service worker` to scale an ordinary Docker service. These counts override Compose `deploy.replicas` until `tako scale --service worker --reset` clears that service override. Tagged app replicas must remain at one or more; dependencies keep their own counts. See [Compose scaling](/docker-compose/#scale-individual-services).
 
 ## Logs And Releases
 
 ```bash
 tako logs --env production
 tako logs --env production --json
-tako releases list --env production
-tako releases rollback <release-id> --env production
+tako release list --env production
+tako release rollback <release-id> --env production
 ```
 
 Logs include app stdout/stderr and app-scoped server diagnostics. Releases show merged release history across mapped servers and mark the current release. Each release has a description: the commit subject for clean checkouts, `Uncommitted changes based on: <commit subject>` for dirty checkouts, or `Local source snapshot` without Git history. Override it with `tako deploy --description "Fix reconnect handling"`. Custom descriptions retain the dirty indicator.
@@ -55,11 +55,11 @@ Logs include app stdout/stderr and app-scoped server diagnostics. Releases show 
 ## Workflow Runs
 
 ```bash
-tako workflows list --env production --status dead --json
-tako workflows show <run-id> --env production --json
+tako workflow list --env production --status dead --json
+tako workflow show <run-id> --env production --json
 ```
 
-Logs show workflow and step activity; `tako workflows` shows the stored state of each run, including saved steps and the last error. Retry a `dead` run after fixing its cause and cancel work that is no longer wanted. See [Inspect and repair runs](/workflows/#inspect-and-repair-runs).
+Logs show workflow and step activity; `tako workflow` shows the stored state of each run, including saved steps and the last error. Retry a `dead` run after fixing its cause and cancel work that is no longer wanted. See [Inspect and repair runs](/workflows/#inspect-and-repair-runs).
 
 ## Write application logs
 
@@ -126,5 +126,7 @@ Every metric includes a `server` label so one scraper can distinguish hosts in a
 ## Verify a change
 
 After scaling, inspect status and request the real app hostname. After rollback, confirm the selected release is current and exercise the failing request again. A rollback restores release code; use [Backups](/backups/) for app data recovery. Application schema changes must remain compatible with the release you restore.
+
+Rollback extracts the original uploaded archive and prepares its runtime dependencies again before switching traffic. It takes longer than switching to an already-prepared directory and can fail if required packages or images are unavailable. A failed preparation keeps the current release serving and retains the archive for a later retry. See [Deployment](/deployment/) for release retention and working-directory cleanup.
 
 Use finite log history or MCP's bounded local log tool for agent inspection. Keep `--tail` for an intentionally attached terminal. Detailed failures are in app logs; a generic production 5xx response alone does not identify its cause.

@@ -44,11 +44,17 @@ async fn native_deploy_keeps_previous_release_on_failed_commit_and_restart() {
         path: release(version).display().to_string(),
         routes: vec![format!("{version}.localhost")],
         source_ip: Default::default(),
-        secrets: Some(HashMap::from([("secret".into(), version.into())])),
-        runtime_credentials: Some(HashMap::from([("key".into(), version.into())])),
+        secrets_digest: Some(crate::secret_snapshot::test_file::pin(
+            temp.path(),
+            app_id,
+            crate::secret_snapshot::test_file::TestScope {
+                app: [("secret".into(), version.into())].into(),
+                ..Default::default()
+            },
+        )),
         storages: None,
+        databases: None,
         ssl: Default::default(),
-        backup: None,
         force: false,
     };
     for version in ["v1", "v2"] {
@@ -79,13 +85,24 @@ server.serve_forever()
         )
         .unwrap();
         write_release_manifest(&path, "go", "app.py", &["python3", "{main}"], None, 300);
+        retain_test_release(&path);
+        std::fs::write(
+            temp.path()
+                .join("apps")
+                .join(app_id)
+                .join("archives")
+                .join(version)
+                .join("pending"),
+            [],
+        )
+        .unwrap();
     }
 
-    // Abort at the last binding write, after SQLite has updated the app, its
-    // routes and other encrypted bindings inside the same transaction.
-    let db = tako_sqlite::open_local(&temp.path().join("state.sqlite")).unwrap();
+    // Abort at a binding write, after SQLite has updated the app, its routes
+    // and its secrets inside the same transaction.
+    let db = rusqlite::Connection::open(temp.path().join("state.sqlite")).unwrap();
     db.execute_batch(
-        "CREATE TRIGGER reject_first BEFORE INSERT ON app_runtime_credentials
+        "CREATE TRIGGER reject_first BEFORE INSERT ON app_databases
         BEGIN SELECT RAISE(ABORT, 'first commit failed'); END;",
     )
     .unwrap();
@@ -127,7 +144,7 @@ server.serve_forever()
     std::fs::write(manifest, original).unwrap();
 
     db.execute_batch(
-        "CREATE TRIGGER reject_replacement BEFORE UPDATE ON app_runtime_credentials
+        "CREATE TRIGGER reject_replacement BEFORE UPDATE ON app_databases
         BEGIN SELECT RAISE(ABORT, 'replacement commit failed'); END;",
     )
     .unwrap();
@@ -174,7 +191,7 @@ server.serve_forever()
     );
     assert_eq!(app.version(), "v1");
     assert_eq!(
-        state.state_store.get_runtime_credentials(app_id).unwrap()["key"],
+        state.state_store.get_secrets(app_id).unwrap()["secret"],
         "v1"
     );
 
@@ -273,6 +290,82 @@ with os.fdopen(4"#,
         served_build(&restarted.load_balancer.get_backend(app_id).unwrap()).await,
         "v2"
     );
+    assert!(
+        restarted
+            .handle_command(Command::Stop {
+                app: app_id.into(),
+                service: None
+            })
+            .await
+            .is_ok()
+    );
+    assert!(restored.config.read().stopped);
+    assert!(matches!(
+        crate::proxy::resolve_app_backend(
+            &restarted.load_balancer,
+            &restarted.cold_start,
+            &restarted.drain_requested,
+            &restarted.spawn_gate,
+            app_id,
+        )
+        .await,
+        crate::proxy::BackendResolution::Unavailable
+    ));
+    assert!(
+        restored.get_instances().is_empty(),
+        "requests must not wake an operator-stopped app"
+    );
+    assert!(
+        restarted
+            .handle_command(Command::Start {
+                app: app_id.into(),
+                service: None
+            })
+            .await
+            .is_ok()
+    );
+    assert!(!restored.config.read().stopped);
+    assert_eq!(
+        served_build(&restarted.load_balancer.get_backend(app_id).unwrap()).await,
+        "v2"
+    );
+    let ids: Vec<_> = restored
+        .get_instances()
+        .iter()
+        .map(|i| i.id.clone())
+        .collect();
+    assert!(
+        restarted
+            .handle_command(Command::Start {
+                app: app_id.into(),
+                service: None
+            })
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        ids,
+        restored
+            .get_instances()
+            .iter()
+            .map(|i| i.id.clone())
+            .collect::<Vec<_>>(),
+        "starting a running app is idempotent"
+    );
+    // A private successor leaves no current routes. Rollback must recover the
+    // target's committed bindings instead of reusing that empty route table.
+    let config = restored.config.read().clone();
+    restarted
+        .routes
+        .write()
+        .set_config_routes(&config, Vec::new());
+    restarted.state_store.upsert_app(&config, &[]).unwrap();
+    assert!(restarted.rollback_app(app_id, "v1").await.is_ok());
+    assert_eq!(restored.version(), "v1");
+    assert_eq!(
+        restarted.routes.read().routes_for_app(app_id),
+        ["v1.localhost"]
+    );
     restarted.app_manager.shutdown_all().await;
 }
 
@@ -312,10 +405,7 @@ async fn native_deploy_must_stop_previous_compose_even_without_http_instances() 
         )]),
         compose: Some(tako_core::compose::ComposeConfig {
             file: "missing-compose.yaml".into(),
-            service: "web".into(),
-            port: 8080,
-            health_path: "/".into(),
-            health_host: None,
+            services: Default::default(),
         }),
         ..Default::default()
     });
@@ -326,11 +416,10 @@ async fn native_deploy_must_stop_previous_compose_even_without_http_instances() 
             path: release.display().to_string(),
             routes: vec!["compose.localhost".into()],
             source_ip: Default::default(),
-            secrets: None,
-            runtime_credentials: None,
+            secrets_digest: None,
             storages: None,
+            databases: None,
             ssl: Default::default(),
-            backup: None,
             force: false,
         })
         .await;
@@ -365,11 +454,10 @@ async fn deploy_rejects_invalid_app_name() {
             path: temp.path().to_string_lossy().to_string(),
             routes: vec!["api.example.com".to_string()],
             source_ip: tako_core::SourceIpMode::Auto,
-            secrets: Some(HashMap::new()),
-            runtime_credentials: None,
+            secrets_digest: None,
             storages: Some(HashMap::new()),
+            databases: None,
             ssl: tako_core::SslBinding::default(),
-            backup: None,
             force: false,
         })
         .await;
@@ -495,14 +583,20 @@ async fn failed_deploy_does_not_persist_ssl_credentials() {
             path: release_dir.to_string_lossy().to_string(),
             routes: vec!["*.example.com".to_string()],
             source_ip: tako_core::SourceIpMode::Auto,
-            secrets: Some(HashMap::new()),
-            runtime_credentials: None,
+            secrets_digest: Some(crate::secret_snapshot::test_file::pin(
+                temp_dir.path(),
+                app_id,
+                crate::secret_snapshot::test_file::TestScope {
+                    credentials: [("ssl.cloudflare".to_string(), "ssl-token".to_string())].into(),
+                    ..Default::default()
+                },
+            )),
             storages: Some(HashMap::new()),
+            databases: None,
             ssl: tako_core::SslBinding {
                 provider: tako_core::SslProvider::Cloudflare,
-                cloudflare_api_token: Some("ssl-token".to_string()),
+                cloudflare_api_token: None,
             },
-            backup: None,
             force: false,
         })
         .await;
@@ -540,11 +634,10 @@ async fn deploy_rejects_release_path_outside_managed_root() {
             path: outside_release.to_string_lossy().to_string(),
             routes: vec!["api.example.com".to_string()],
             source_ip: tako_core::SourceIpMode::Auto,
-            secrets: Some(HashMap::new()),
-            runtime_credentials: None,
+            secrets_digest: None,
             storages: Some(HashMap::new()),
+            databases: None,
             ssl: tako_core::SslBinding::default(),
-            backup: None,
             force: false,
         })
         .await;
@@ -589,11 +682,10 @@ async fn deploy_rejects_invalid_release_version() {
             path: release_dir.to_string_lossy().to_string(),
             routes: vec!["api.example.com".to_string()],
             source_ip: tako_core::SourceIpMode::Auto,
-            secrets: Some(HashMap::new()),
-            runtime_credentials: None,
+            secrets_digest: None,
             storages: Some(HashMap::new()),
+            databases: None,
             ssl: tako_core::SslBinding::default(),
-            backup: None,
             force: false,
         })
         .await;
@@ -645,11 +737,10 @@ async fn deploy_rejects_protocol_mismatch_before_registering_app() {
             path: release_dir.to_string_lossy().to_string(),
             routes: vec!["app.localhost".to_string()],
             source_ip: tako_core::SourceIpMode::Auto,
-            secrets: Some(HashMap::new()),
-            runtime_credentials: None,
+            secrets_digest: None,
             storages: Some(HashMap::new()),
+            databases: None,
             ssl: tako_core::SslBinding::default(),
-            backup: None,
             force: false,
         })
         .await;
@@ -744,8 +835,14 @@ async fn list_releases_reports_the_sdk_recorded_in_each_manifest() {
             })),
         ),
     ] {
-        let release = crate::release::app_release_root(temp.path(), app_id, version);
+        let release = temp
+            .path()
+            .join("apps")
+            .join(app_id)
+            .join("archives")
+            .join(version);
         std::fs::create_dir_all(&release).unwrap();
+        std::fs::write(release.join("release.tar.zst"), b"original").unwrap();
         write_release_manifest(&release, "bun", "index.ts", &[], None, 300);
         if let Some(sdk) = sdk {
             let path = release.join("app.json");
@@ -781,4 +878,97 @@ async fn list_releases_reports_the_sdk_recorded_in_each_manifest() {
         })
     );
     assert_eq!(sdk_of("without-sdk"), None);
+}
+
+#[tokio::test]
+async fn deploy_clients_cannot_add_a_route_overlapping_another_app_environment() {
+    use crate::operations::Caller;
+    let temp = TempDir::new().unwrap();
+    let state = ServerState::new(
+        temp.path().into(),
+        Arc::new(CertManager::new(CertManagerConfig {
+            cert_dir: temp.path().join("certs"),
+            ..Default::default()
+        })),
+        None,
+        empty_challenge_tokens(),
+    )
+    .unwrap();
+    let app_id = "shop/staging";
+    let release = crate::release::app_release_root(temp.path(), app_id, "v1");
+    std::fs::create_dir_all(&release).unwrap();
+    write_release_manifest(&release, "node", "index.js", &["true"], None, 300);
+    retain_test_release(&release);
+    let config = AppConfig {
+        name: "shop".into(),
+        environment: "staging".into(),
+        version: "v1".into(),
+        path: release.clone(),
+        ..Default::default()
+    };
+    // Release v1 once served shop.example.com; production now owns *.example.com.
+    state
+        .state_store
+        .upsert_app(&config, &["shop.example.com".to_string()])
+        .unwrap();
+    state.app_manager.register_app(config);
+    {
+        let mut routes = state.routes.write();
+        routes.set_app_routes("shop/production".into(), vec!["*.example.com".into()]);
+        routes.set_app_routes(app_id.into(), vec!["staging.example.com".into()]);
+    }
+    let deploy = |route: &str| {
+        serde_json::from_value::<Command>(serde_json::json!({
+            "command": "deploy", "app": app_id, "version": "v2",
+            "path": temp.path().join("missing").to_string_lossy(),
+            "routes": [route],
+        }))
+        .unwrap()
+    };
+    let message = |response: Response| match response {
+        Response::Error { message, .. } => message,
+        Response::Ok { .. } => String::new(),
+    };
+
+    let refused = message(
+        state
+            .handle_command_as(deploy("shop.example.com"), Caller::Deploy)
+            .await,
+    );
+    assert!(
+        refused.contains("overlaps route '*.example.com' of shop/production"),
+        "{refused}"
+    );
+    let refused = message(state.rollback_app_as(app_id, "v1", Caller::Deploy).await);
+    assert!(
+        refused.contains("overlaps route '*.example.com'"),
+        "{refused}"
+    );
+    // A route the environment already holds may stay.
+    let kept = message(
+        state
+            .handle_command_as(deploy("staging.example.com"), Caller::Deploy)
+            .await,
+    );
+    assert!(!kept.contains("overlaps"), "{kept}");
+    // Full clients may split a domain; identical routes stay refused for everyone.
+    let full = message(
+        state
+            .handle_command_as(deploy("shop.example.com"), Caller::Full)
+            .await,
+    );
+    assert!(
+        !full.contains("overlaps") && !full.contains("belongs to"),
+        "{full}"
+    );
+    let full = message(state.rollback_app_as(app_id, "v1", Caller::Full).await);
+    assert!(!full.contains("overlaps"), "{full}");
+    for caller in [Caller::Full, Caller::Deploy] {
+        let taken = message(
+            state
+                .handle_command_as(deploy("*.example.com"), caller)
+                .await,
+        );
+        assert!(taken.contains("belongs to shop/production"), "{taken}");
+    }
 }

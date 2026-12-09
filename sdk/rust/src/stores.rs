@@ -87,7 +87,10 @@ impl fmt::Display for StoreError {
             Self::ScopeTooLarge => f.write_str("Store parameters exceed 16 KiB"),
             Self::TooLarge => f.write_str("Store payload exceeds 1 MiB"),
             Self::Loader(message) => write!(f, "Store loader failed: {message}"),
-            Self::RuntimeUnavailable => f.write_str("Store invalidation requires the Tako runtime"),
+            Self::RuntimeUnavailable => match crate::compose_sdk_hint() {
+                Some(hint) => f.write_str(&hint),
+                None => f.write_str("Store invalidation requires the Tako runtime"),
+            },
             Self::Timeout => f.write_str("Store invalidation timed out"),
             Self::Io(error) => write!(f, "Store invalidation transport failed: {error}"),
             Self::Protocol => f.write_str("invalid Store invalidation response"),
@@ -148,7 +151,7 @@ impl StoreDefinition {
             verify: None,
             load: Arc::new(move |input| Box::pin(load(input))),
             offline: None,
-            offline_version: "1".into(),
+            offline_version: "0".into(),
             keepalive_interval_ms: 25_000,
             max_connection_lifetime_ms: 7_200_000,
         }
@@ -409,11 +412,22 @@ impl StoreHandle {
             }
             remaining = &remaining[count..];
         }
+        // The peer may close with a full reply still buffered. macOS can
+        // reject socket timeout changes after that close.
+        stream.set_nonblocking(true)?;
         let mut response = Vec::new();
         let mut buffer = [0_u8; 4096];
         loop {
-            stream.set_read_timeout(Some(time_remaining(deadline)?))?;
-            let count = stream.read(&mut buffer)?;
+            time_remaining(deadline)?;
+            let count = match stream.read(&mut buffer) {
+                Ok(count) => count,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    wait_for_socket(&stream, libc::POLLIN, deadline)?;
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
             if count == 0 {
                 return Err(StoreError::Protocol);
             }
@@ -514,6 +528,36 @@ fn time_remaining(deadline: Instant) -> Result<Duration, StoreError> {
         .ok_or(StoreError::Timeout)
 }
 
+#[cfg(unix)]
+fn wait_for_socket(
+    fd: &impl std::os::fd::AsRawFd,
+    events: libc::c_short,
+    deadline: Instant,
+) -> Result<(), StoreError> {
+    loop {
+        let milliseconds = time_remaining(deadline)?
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as i32;
+        let mut descriptor = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
+        if result < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        if result == 0 {
+            return Err(StoreError::Timeout);
+        }
+        return Ok(());
+    }
+}
+
 /// Unix socket connection with a total deadline, including a full listen backlog.
 #[cfg(unix)]
 pub(crate) fn connect_with_deadline(
@@ -571,44 +615,23 @@ pub(crate) fn connect_with_deadline(
         if error.raw_os_error() != Some(libc::EINPROGRESS) {
             return Err(error.into());
         }
-        loop {
-            let milliseconds = time_remaining(deadline)?
-                .as_millis()
-                .clamp(1, i32::MAX as u128) as i32;
-            let mut descriptor = libc::pollfd {
-                fd: fd.as_raw_fd(),
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            let result = unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
-            if result < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error.into());
-            }
-            if result == 0 {
-                return Err(StoreError::Timeout);
-            }
-            let mut error = 0_i32;
-            let mut length = std::mem::size_of::<i32>() as libc::socklen_t;
-            if unsafe {
-                libc::getsockopt(
-                    fd.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_ERROR,
-                    (&mut error as *mut i32).cast(),
-                    &mut length,
-                )
-            } != 0
-            {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            if error != 0 {
-                return Err(std::io::Error::from_raw_os_error(error).into());
-            }
-            break;
+        wait_for_socket(&fd, libc::POLLOUT, deadline)?;
+        let mut error = 0_i32;
+        let mut length = std::mem::size_of::<i32>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&mut error as *mut i32).cast(),
+                &mut length,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if error != 0 {
+            return Err(std::io::Error::from_raw_os_error(error).into());
         }
     }
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags) } < 0 {

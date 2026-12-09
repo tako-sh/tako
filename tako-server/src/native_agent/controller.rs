@@ -7,6 +7,7 @@ use super::{
     services::Publisher,
     store::{MonotonicStore, preserves},
 };
+use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -72,10 +73,13 @@ pub(super) fn worker(
                 if let Err(error) = now().and_then(|time| {
                     controller
                         .runtime
-                        .reconcile_secret_grants(time)
+                        .reconcile_record_keys(time)
                         .map_err(Into::into)
                 }) {
-                    tracing::warn!(error = %error, "shared secret key reconciliation pending");
+                    if let AgentError::Runtime(error) = &error {
+                        controller.note_journal_error(error);
+                    }
+                    tracing::warn!(error = %error, "record key reconciliation pending");
                 }
             }
             next = Instant::now() + Duration::from_secs(2);
@@ -92,15 +96,21 @@ pub(super) fn worker(
                 let response = match work.request {
                     AgentCommand::Rpc(request) => controller.handle(request),
                     AgentCommand::Recovery(request) => {
-                        controller.recover_admin(request.recover_admin)
+                        controller.recover_client(request.recover_client)
                     }
+                    AgentCommand::Secrets(request) => controller.scope_secrets(request),
                 };
                 let _ = work.reply.send(response);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => (),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+        if controller.journal_failed.get() {
+            tracing::error!("runtime journal write failed; restarting the agent to reopen it");
+            break;
+        }
     }
+    let journal_failed = controller.journal_failed.get();
     control.withdraw();
     wait_for_broker(&control);
     // The stopped agent can no longer expire grants. Withdraw WireGuard and SSH
@@ -113,7 +123,12 @@ pub(super) fn worker(
     if let Err(error) = &child {
         tracing::error!(error = %error, "agent child shutdown failed");
     }
-    isolation.and(child)
+    isolation.and(child)?;
+    if journal_failed {
+        // A failed exit makes the service manager start the agent again.
+        return Err(AgentError::Invalid("runtime journal write failed"));
+    }
+    Ok(())
 }
 
 fn wait_for_broker(control: &Control) {
@@ -134,6 +149,7 @@ struct Controller {
     known: Rc<RefCell<RegistrySnapshot>>,
     service_store: Rc<RefCell<CorrosionStore>>,
     publisher: Publisher,
+    tunnels: super::transport::Renewals,
     child: OwnedChild,
     token: Zeroizing<String>,
     gossip_hash: [u8; 32],
@@ -145,6 +161,9 @@ struct Controller {
     stop: Arc<AtomicBool>,
     renewal: Renewal,
     control: Control,
+    /// Set once a journal write failed on disk. The worker then exits, so
+    /// the agent restarts and reopens it instead of failing every request.
+    journal_failed: std::cell::Cell<bool>,
 }
 impl Controller {
     fn start(
@@ -195,7 +214,11 @@ impl Controller {
             )?;
             config.bootstrap.clone()
         };
-        if marker && (!directory.exists("corrosion.db")? || !directory.exists("runtime.db")?) {
+        // A legacy `runtime.db` not yet imported still holds the nonce journal.
+        if marker
+            && (!directory.exists("corrosion.db")?
+                || !(directory.exists(JOURNAL)? || directory.exists(LEGACY_JOURNAL)?))
+        {
             Self::initial_isolate(&config, &directory, &keys)?;
             return Err(AgentError::Invalid(
                 "initialized database missing; operator restore required",
@@ -207,7 +230,14 @@ impl Controller {
         validate_gossip_leaf(&config, &directory, &known)?;
         let current_time = now()?;
         // Bring up the overlay before binding gossip to its derived WG address.
-        let desired = projection::desired(&config, &keys, &known, current_time, true)?;
+        let desired = projection::desired(
+            &config,
+            &keys,
+            &known,
+            &Default::default(),
+            current_time,
+            true,
+        )?;
         directory.write("desired.json", &desired)?;
         process::apply(&config, &desired)?;
         let repair_mode = !serving(&config, &known, current_time)?;
@@ -259,10 +289,13 @@ impl Controller {
                 MonotonicStore::new(store, Directory::open(&root, true)?, shared.clone())
                     .with_stop(stop.clone());
             guarded.snapshot()?;
-            for name in ["runtime.db", "runtime.runtime-lock"] {
-                if !directory.exists(name)? {
-                    directory.write(name, b"")?;
-                }
+            // First bootstrap only: never put a placeholder beside a legacy
+            // journal, which the runtime imports instead.
+            if !directory.exists(JOURNAL)? && !directory.exists(LEGACY_JOURNAL)? {
+                directory.write(JOURNAL, b"")?;
+            }
+            if !directory.exists("runtime.runtime-lock")? {
+                directory.write("runtime.runtime-lock", b"")?;
             }
             let service_store = guarded.shared();
             let runtime = ServerRuntime::open(
@@ -274,7 +307,7 @@ impl Controller {
                     boot_id: boot.clone(),
                     limits: RuntimeLimits::default(),
                 },
-                &root.join("runtime.db"),
+                &root.join(JOURNAL),
             )?;
             directory.write("bootstrap-complete", b"1\n")?;
             Ok((runtime, shared, service_store))
@@ -289,6 +322,11 @@ impl Controller {
                 return Err(error);
             }
         };
+        let tunnels = super::transport::Renewals::new(
+            LocalDeviceKeys::load(&root.join(&config.files.keys))?,
+            config.network.id.clone(),
+            config.server_id.clone(),
+        )?;
         Ok(Self {
             config,
             data_dir,
@@ -298,6 +336,7 @@ impl Controller {
             known: shared,
             service_store,
             publisher,
+            tunnels,
             child,
             token,
             gossip_hash: gossip_hash(&bundle, &seeds)?,
@@ -309,14 +348,27 @@ impl Controller {
             stop,
             renewal: Renewal::new(gossip_leaf_hash),
             control,
+            journal_failed: std::cell::Cell::new(false),
         })
+    }
+    fn note_journal_error(&self, error: &RuntimeError) {
+        if error.journal_needs_reopen() {
+            self.journal_failed.set(true);
+        }
     }
     fn initial_isolate(
         config: &NodeConfig,
         directory: &Directory,
         keys: &LocalDeviceKeys,
     ) -> Result<()> {
-        let bytes = projection::desired(config, keys, &config.bootstrap, now()?, true)?;
+        let bytes = projection::desired(
+            config,
+            keys,
+            &config.bootstrap,
+            &Default::default(),
+            now()?,
+            true,
+        )?;
         directory.write("desired.json", &bytes)?;
         process::apply(config, &bytes).map(|_| ())
     }
@@ -326,17 +378,33 @@ impl Controller {
     }
     fn isolate(&mut self) -> Result<()> {
         self.withdraw();
-        let bytes =
-            projection::desired(&self.config, &self.keys, &self.known.borrow(), now()?, true)?;
+        let bytes = projection::desired(
+            &self.config,
+            &self.keys,
+            &self.known.borrow(),
+            &Default::default(),
+            now()?,
+            true,
+        )?;
         self.apply(&bytes)
     }
     fn apply(&mut self, bytes: &[u8]) -> Result<()> {
-        if self.applied.hash != Some(openssl::sha::sha256(bytes)) {
+        if self.applied.authority_hash != Some(authority_hash(bytes)) {
             self.withdraw();
         }
         self.applied
             .enforce_with_membership(bytes, &self.control, || {
-                self.directory.write("desired.json", bytes)?;
+                // Persist only a zero-peer recovery projection. Ephemeral PSKs
+                // cross the root helper's authenticated socket, never disk.
+                let recovery = projection::desired(
+                    &self.config,
+                    &self.keys,
+                    &self.known.borrow(),
+                    &Default::default(),
+                    now()?,
+                    true,
+                )?;
+                self.directory.write("desired.json", &recovery)?;
                 process::apply(&self.config, bytes)
             })
     }
@@ -350,13 +418,23 @@ impl Controller {
     }
     fn reconcile(&mut self) -> Result<()> {
         let now = now()?;
+        self.tunnels.drain(&mut self.runtime, now);
         // Runtime projection advances its durable clock floor and includes
         // local denial intent even when remote publication failed.
-        let snapshot = self.runtime.desired_host_state(now)?.snapshot;
+        let host = self.runtime.desired_host_state(now)?;
+        let snapshot = host.snapshot;
+        self.tunnels.request(&snapshot, &host.tunnel_leases, now)?;
         if !self.control.matches(&snapshot) {
             self.withdraw();
         }
-        let desired = projection::desired(&self.config, &self.keys, &snapshot, now, false)?;
+        let desired = projection::desired(
+            &self.config,
+            &self.keys,
+            &snapshot,
+            &host.tunnel_leases,
+            now,
+            false,
+        )?;
         self.apply(&desired)?;
         if !serving(&self.config, &snapshot, now)? {
             // Empty desired state has already removed peers and SSH access.
@@ -530,7 +608,8 @@ impl Controller {
         // handle(), consuming another nonce, or creating a management grant.
         let current = (|| -> Result<_> {
             let read_at = now()?;
-            let snapshot = self.runtime.desired_host_state(read_at)?.snapshot;
+            let host = self.runtime.desired_host_state(read_at)?;
+            let snapshot = host.snapshot;
             // Store I/O can outlast a member's remaining lifetime. Evaluate
             // expiry after that read, not against its earlier start timestamp.
             let time = now()?;
@@ -544,8 +623,15 @@ impl Controller {
             if !serving(&self.config, &snapshot, time)? {
                 return Err(RuntimeError::Denied.into());
             }
-            let desired = projection::desired(&self.config, &self.keys, &snapshot, time, false)?;
-            if self.applied.hash != Some(openssl::sha::sha256(&desired))
+            let desired = projection::desired(
+                &self.config,
+                &self.keys,
+                &snapshot,
+                &host.tunnel_leases,
+                time,
+                false,
+            )?;
+            if self.applied.hash != Some(Sha256::digest(&desired).into())
                 || !self.control.matches(&snapshot)
                 || self.stop.load(Ordering::Acquire)
             {
@@ -574,7 +660,7 @@ impl Controller {
             &self.control,
         ))
     }
-    fn recover_admin(
+    fn recover_client(
         &mut self,
         grant: tako_network::invitation::CreateInvitation,
     ) -> AgentResponse {
@@ -590,6 +676,30 @@ impl Controller {
         self.response(result)
     }
 
+    fn scope_secrets(&mut self, request: super::SecretsRequest) -> AgentResponse {
+        self.reconcile_or_isolate();
+        if !self.ready {
+            return AgentResponse::unavailable(&self.boot);
+        }
+        match self
+            .runtime
+            .scope_secrets(&request.secrets_scope, &request.published)
+        {
+            Ok(secrets) => AgentResponse {
+                status: 200,
+                response: None,
+                secrets: Some(secrets),
+                error: None,
+                boot: self.boot.clone(),
+                ready: self.ready,
+            },
+            Err(error) => {
+                tracing::warn!("Could not read app environment secrets: {error}");
+                self.response(Err(error.into()))
+            }
+        }
+    }
+
     fn handle(&mut self, request: AgentRequest) -> AgentResponse {
         if authority::reserved_route(&request.method, &request.path) {
             if request.method == authority::METHOD && request.path == authority::PATH {
@@ -598,6 +708,7 @@ impl Controller {
             return self.response(Err(AgentError::Runtime(RuntimeError::Authentication)));
         }
         let repair = allowed_while_unready(&request.signed.request);
+        let tunnel_key = matches!(&request.signed.request, RpcRequest::WireguardKey { .. });
         let was_ready = self.ready;
         if self.ready {
             self.reconcile_or_isolate();
@@ -621,6 +732,7 @@ impl Controller {
                     | Err(AgentError::Runtime(
                         RuntimeError::Transport
                             | RuntimeError::Database(_)
+                            | RuntimeError::Journal(_)
                             | RuntimeError::Corrosion(_)
                             | RuntimeError::Capacity(_)
                     ))
@@ -634,16 +746,23 @@ impl Controller {
         // scheduled reconciler retries enforcement; another blocking helper
         // attempt here would prevent an administrator from inspecting/repairing
         // a capacity or helper failure. These responses retain ready=false.
-        if was_ready {
+        if was_ready || tunnel_key {
             self.reconcile_or_isolate();
+        }
+        if tunnel_key && !self.ready {
+            return AgentResponse::unavailable(&self.boot);
         }
         self.response(result)
     }
     fn response(&self, result: Result<tako_network::api::RpcResponse>) -> AgentResponse {
+        if let Err(AgentError::Runtime(error)) = &result {
+            self.note_journal_error(error);
+        }
         match result {
             Ok(response) => AgentResponse {
                 status: 200,
                 response: Some(response),
+                secrets: None,
                 error: None,
                 boot: self.boot.clone(),
                 ready: self.ready,
@@ -668,6 +787,7 @@ impl Controller {
                 AgentResponse {
                     status,
                     response: None,
+                    secrets: None,
                     error: Some(message.into()),
                     boot: self.boot.clone(),
                     ready: self.ready,
@@ -683,6 +803,7 @@ const DNS_RETRY_MAX: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct ApplyCache {
     hash: Option<[u8; 32]>,
+    authority_hash: Option<[u8; 32]>,
     dns_status: Option<DnsStatus>,
     dns_retry_at: Option<Instant>,
     dns_backoff: Duration,
@@ -704,7 +825,7 @@ impl ApplyCache {
         clock: impl Fn() -> Instant,
         apply: impl FnOnce() -> Result<DnsStatus>,
     ) -> Result<()> {
-        if self.hash != Some(openssl::sha::sha256(bytes)) {
+        if self.authority_hash != Some(authority_hash(bytes)) {
             control.withdraw();
         }
         let result = self.enforce_with_clock(bytes, clock, apply);
@@ -727,7 +848,7 @@ impl ApplyCache {
         clock: impl Fn() -> Instant,
         apply: impl FnOnce() -> Result<DnsStatus>,
     ) -> Result<()> {
-        let hash = openssl::sha::sha256(bytes);
+        let hash: [u8; 32] = Sha256::digest(bytes).into();
         let unchanged = self.hash == Some(hash);
         if unchanged
             && self.dns_status.as_ref().is_some_and(|dns| {
@@ -740,6 +861,7 @@ impl ApplyCache {
             self.dns_backoff = Duration::ZERO;
         }
         self.hash = None;
+        self.authority_hash = None;
         self.dns_status = None;
         self.dns_retry_at = None;
         let dns = apply()?;
@@ -755,9 +877,37 @@ impl ApplyCache {
             self.dns_retry_at = Some(clock() + self.dns_backoff);
         }
         self.hash = Some(hash);
+        self.authority_hash = Some(authority_hash(bytes));
         self.dns_status = Some(dns);
         Ok(())
     }
+}
+
+/// Rotating a key does not change membership or tear down application streams.
+/// Adding/removing peers and every authorization field still withdraw admission.
+fn authority_hash(bytes: &[u8]) -> [u8; 32] {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Sha256::digest(bytes).into();
+    };
+    if let Some(peers) = value
+        .get_mut("peers")
+        .and_then(|value| value.as_array_mut())
+    {
+        for peer in peers {
+            if let Some(peer) = peer.as_object_mut() {
+                for field in ["preshared_key", "key_generation", "key_expires_at"] {
+                    if let Some(serde_json::Value::String(mut value)) = peer.remove(field) {
+                        use zeroize::Zeroize;
+                        value.zeroize();
+                    }
+                }
+            }
+        }
+    }
+    Sha256::digest(Zeroizing::new(
+        serde_json::to_vec(&value).expect("JSON value serializes"),
+    ))
+    .into()
 }
 
 const RENEWAL_INTERVAL: Duration = Duration::from_secs(3600);
@@ -823,7 +973,7 @@ fn renew_identity(config: &NodeConfig, root: &Path, directory: &Directory) -> Re
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or(AgentError::Invalid("invalid managed gossip fullchain path"))?;
-    Ok(openssl::sha::sha256(&directory.read(name, 128 * 1024)?))
+    Ok(Sha256::digest(&directory.read(name, 128 * 1024)?).into())
 }
 
 fn serving(config: &NodeConfig, snapshot: &RegistrySnapshot, now: u64) -> Result<bool> {
@@ -831,48 +981,41 @@ fn serving(config: &NodeConfig, snapshot: &RegistrySnapshot, now: u64) -> Result
         .effective_members(now)?
         .get(&config.server_id)
         .is_some_and(|member| {
-            matches!(member.kind, MemberKind::Server(_)) && member.permissions.server_admin
+            matches!(member.kind, MemberKind::Server(_)) && member.permissions.is_full()
         }))
 }
 
 fn allowed_while_unready(request: &RpcRequest) -> bool {
-    matches!(request, RpcRequest::Snapshot | RpcRequest::Revoke { .. })
+    matches!(
+        request,
+        RpcRequest::Snapshot | RpcRequest::Revoke { .. } | RpcRequest::WireguardKey { .. }
+    )
 }
+
+/// The runtime's redb journal and the SQLite journal it replaces, which
+/// `ServerRuntime::open` imports once.
+const JOURNAL: &str = "runtime.redb";
+const LEGACY_JOURNAL: &str = "runtime.db";
 
 fn verify_existing_databases(directory: &Directory, root: &Path) -> Result<()> {
     use std::io::Read;
-    for name in ["corrosion.db", "runtime.db"] {
-        let mut file = directory.open_file(name)?;
-        let mut header = [0u8; 16];
-        if file.read_exact(&mut header).is_err() || &header != b"SQLite format 3\0" {
-            return Err(AgentError::Invalid(
-                "initialized database empty or invalid; operator restore required",
-            ));
-        }
-    }
-    // Runtime::open creates its schema for first bootstrap; do not let that
-    // recreate an erased nonce journal on a previously initialized node.
-    let db = rusqlite::Connection::open_with_flags(
-        root.join("runtime.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|_| AgentError::Invalid("runtime journal requires operator restore"))?;
-    let identity: i64 = db
-        .query_row(
-            "SELECT count(*) FROM runtime_identity WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|_| AgentError::Invalid("runtime identity missing; operator restore required"))?;
-    db.query_row("SELECT count(*) FROM consumed_nonces", [], |r| {
-        r.get::<_, i64>(0)
-    })
-    .map_err(|_| AgentError::Invalid("nonce journal missing; operator restore required"))?;
-    if identity != 1 {
+    let mut file = directory.open_file("corrosion.db")?;
+    let mut header = [0u8; 16];
+    if file.read_exact(&mut header).is_err() || &header != b"SQLite format 3\0" {
         return Err(AgentError::Invalid(
-            "runtime identity missing; operator restore required",
+            "initialized database empty or invalid; operator restore required",
         ));
     }
+    // Refuses a journal file that is linked, foreign or not owner-only.
+    for name in [JOURNAL, LEGACY_JOURNAL] {
+        directory.exists(name)?;
+    }
+    // Runtime::open creates an empty journal for first bootstrap; do not let
+    // that recreate an erased nonce journal on a previously initialized node.
+    tako_network::runtime::verify_journal(&root.join(JOURNAL)).map_err(|error| {
+        tracing::error!(error = %error, "runtime journal failed verification");
+        AgentError::Invalid("runtime journal requires operator restore")
+    })?;
     Ok(())
 }
 
@@ -905,7 +1048,7 @@ fn wait_for_corrosion(
 }
 
 fn gossip_hash(bundle: &str, seeds: &[String]) -> Result<[u8; 32]> {
-    Ok(openssl::sha::sha256(&serde_json::to_vec(&(bundle, seeds))?))
+    Ok(Sha256::digest(&serde_json::to_vec(&(bundle, seeds))?).into())
 }
 fn validate_gossip_leaf(
     config: &NodeConfig,
@@ -1090,6 +1233,7 @@ mod tests {
             &fixture.config,
             &fixture.keys,
             &fixture.config.bootstrap,
+            &super::super::tests::leases(&fixture.config.bootstrap, 2),
             2,
             false,
         )
@@ -1320,10 +1464,24 @@ mod tests {
         let mut snapshot = fixture.config.bootstrap.clone();
         snapshot.members[0].expires_at = Some(2);
         snapshot.members[1].expires_at = Some(3);
-        let before =
-            projection::desired(&fixture.config, &fixture.keys, &snapshot, 2, false).unwrap();
-        let after =
-            projection::desired(&fixture.config, &fixture.keys, &snapshot, 3, false).unwrap();
+        let before = projection::desired(
+            &fixture.config,
+            &fixture.keys,
+            &snapshot,
+            &super::super::tests::leases(&snapshot, 2),
+            2,
+            false,
+        )
+        .unwrap();
+        let after = projection::desired(
+            &fixture.config,
+            &fixture.keys,
+            &snapshot,
+            &super::super::tests::leases(&snapshot, 3),
+            3,
+            false,
+        )
+        .unwrap();
         assert_eq!(&*before, &*after);
         assert!(serving(&fixture.config, &snapshot, 2).unwrap());
         assert!(!serving(&fixture.config, &snapshot, 3).unwrap());
@@ -1345,11 +1503,19 @@ mod tests {
         let temp = crate::isolation::fixture::private_tempdir();
         let directory = Directory::open(temp.path(), true).unwrap();
         directory.write("corrosion.db", b"").unwrap();
-        directory.write("runtime.db", b"").unwrap();
+        directory.write(JOURNAL, b"").unwrap();
         assert!(verify_existing_databases(&directory, temp.path()).is_err());
         let db = rusqlite::Connection::open(temp.path().join("corrosion.db")).unwrap();
         db.execute_batch("CREATE TABLE fixture(x)").unwrap();
-        let db = rusqlite::Connection::open(temp.path().join("runtime.db")).unwrap();
+        // The first-bootstrap placeholder is not a journal.
+        assert!(verify_existing_databases(&directory, temp.path()).is_err());
+        std::fs::write(temp.path().join(JOURNAL), b"not a journal").unwrap();
+        assert!(verify_existing_databases(&directory, temp.path()).is_err());
+        std::fs::remove_file(temp.path().join(JOURNAL)).unwrap();
+        assert!(verify_existing_databases(&directory, temp.path()).is_err());
+        // An upgraded node's legacy SQLite journal is checked before its import.
+        directory.write(LEGACY_JOURNAL, b"").unwrap();
+        let db = rusqlite::Connection::open(temp.path().join(LEGACY_JOURNAL)).unwrap();
         db.execute_batch(
             "CREATE TABLE runtime_identity(singleton); INSERT INTO runtime_identity VALUES (1)",
         )
@@ -1358,6 +1524,64 @@ mod tests {
         db.execute_batch("CREATE TABLE consumed_nonces(nonce)")
             .unwrap();
         verify_existing_databases(&directory, temp.path()).unwrap();
+    }
+    #[test]
+    fn legacy_journal_verifies_before_and_after_its_import() {
+        use super::super::tests::{Fixture, MemoryStore};
+        let fixture = Fixture::new();
+        let temp = crate::isolation::fixture::private_tempdir();
+        let directory = Directory::open(temp.path(), true).unwrap();
+        directory.write("corrosion.db", b"").unwrap();
+        rusqlite::Connection::open(temp.path().join("corrosion.db"))
+            .unwrap()
+            .execute_batch("CREATE TABLE fixture(x)")
+            .unwrap();
+        let limits = RuntimeLimits::default();
+        directory.write(LEGACY_JOURNAL, b"").unwrap();
+        let db = rusqlite::Connection::open(temp.path().join(LEGACY_JOURNAL)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_identity (singleton INTEGER PRIMARY KEY, network TEXT, server TEXT, last_time INTEGER, auth_window INTEGER);
+            CREATE TABLE consumed_nonces (signer TEXT, nonce TEXT, expires INTEGER, PRIMARY KEY(signer, nonce));
+            INSERT INTO consumed_nonces VALUES ('signer', 'nonce', 500);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO runtime_identity VALUES (1, ?1, ?2, 2, ?3)",
+            rusqlite::params![
+                serde_json::to_string(&fixture.config.network).unwrap(),
+                fixture.config.server_id.to_string(),
+                limits.auth_window_seconds as i64
+            ],
+        )
+        .unwrap();
+        drop(db);
+        verify_existing_databases(&directory, temp.path()).unwrap();
+        let snapshot = fixture.config.bootstrap.clone();
+        let runtime = ServerRuntime::open(
+            MemoryStore(Rc::new(RefCell::new(snapshot))),
+            fixture.keys,
+            RuntimeConfig {
+                network: fixture.config.network.clone(),
+                server_id: fixture.config.server_id.clone(),
+                boot_id: BootId::random().unwrap(),
+                limits,
+            },
+            &temp.path().join(JOURNAL),
+        )
+        .unwrap();
+        drop(runtime);
+        assert!(!directory.exists(LEGACY_JOURNAL).unwrap());
+        assert!(directory.exists("runtime.db.migrated").unwrap());
+        verify_existing_databases(&directory, temp.path()).unwrap();
+        assert_eq!(
+            tako_network::runtime::verify_journal(&temp.path().join(JOURNAL))
+                .unwrap()
+                .consumed_nonces,
+            1
+        );
+        // Losing the imported journal is never repaired from the migrated copy.
+        std::fs::remove_file(temp.path().join(JOURNAL)).unwrap();
+        assert!(verify_existing_databases(&directory, temp.path()).is_err());
     }
     #[test]
     fn helper_failure_is_not_cached_and_each_boot_applies() {

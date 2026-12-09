@@ -1,4 +1,6 @@
-//! Shared ciphertext cache and an independent draft journal in each worktree.
+//! App environment secrets: an independent draft journal in each worktree,
+//! published to and merged from the network state.
+use super::state::{pull, read_cache};
 use super::{Profile, Result};
 use crate::config::{LocalNetwork, LocalNetworks, SecretsStore, TakoToml};
 use serde::{Deserialize, Serialize};
@@ -7,8 +9,8 @@ use std::path::Path;
 use tako_network::api::{RpcRequest, RpcResponse};
 use tako_network::sealed::SealedValue;
 use tako_network::shared::{
-    SECRET_RETRY_SECONDS, SecretAddress, SecretContent, SecretKind, SecretMutation, SecretReceipt,
-    SharedSnapshot,
+    PUBLICATION_RETRY_SECONDS, RecordAddress, RecordContent, RecordKind, RecordMutation,
+    RecordReceipt, SharedSnapshot,
 };
 use tako_network::{AppEnv, DeviceId, LocalDeviceKeys, NetworkId, RequestId};
 use zeroize::Zeroizing;
@@ -35,21 +37,22 @@ struct EnvironmentState {
 #[serde(deny_unknown_fields)]
 struct Pending {
     issuer: DeviceId,
-    mutation: SecretMutation,
+    mutation: RecordMutation,
     local: Option<Row>,
 }
 
 fn lock(project: &Path) -> Result<std::fs::File> {
     let directory = project.join(".tako");
     super::private_directory(&directory)?;
+    let lock = super::private_file(&directory.join("state.lock"), true)?;
+    lock.lock()?;
     let ignore = directory.join(".gitignore");
     if !ignore.try_exists()? {
         super::write_bytes(&ignore, b"*\n", false)?;
     }
-    let lock = super::private_file(&directory.join("secrets.lock"), true)?;
-    lock.lock()?;
     Ok(lock)
 }
+
 fn read_workspace(project: &Path) -> Result<Workspace> {
     let path = SecretsStore::default_path(project);
     if path.try_exists()? {
@@ -72,7 +75,16 @@ fn read_workspace(project: &Path) -> Result<Workspace> {
                 }
             }
         }
-        return Ok(serde_json::from_value(value)?);
+        let mut workspace: Workspace = serde_json::from_value(value)?;
+        // App data archive keys are no longer local rows, so their last
+        // published copies and queued commands are not unpublished changes.
+        for entry in workspace.environments.values_mut() {
+            entry.base.retain(|row| !retired(row.key.kind));
+            entry
+                .pending
+                .retain(|pending| !retired(pending.mutation.address.kind));
+        }
+        return Ok(workspace);
     }
     let legacy = project.join(".tako/secrets.json");
     let values = if legacy.try_exists()? {
@@ -85,6 +97,12 @@ fn read_workspace(project: &Path) -> Result<Workspace> {
         ..Default::default()
     })
 }
+/// Kinds of the removed app data archive keys, which older releases kept
+/// with an environment's secrets.
+fn retired(kind: RecordKind) -> bool {
+    matches!(kind, RecordKind::BackupKey | RecordKind::BackupActive)
+}
+
 fn write_workspace(project: &Path, state: &Workspace) -> Result<()> {
     state.values.validate()?;
     super::write_json(&SecretsStore::default_path(project), state, true)
@@ -112,12 +130,14 @@ pub(crate) fn load_local_with_config(
     if let Some(config) = config
         && let Some(app) = config.name.as_deref()
     {
-        let networks = LocalNetworks::load()?;
-        for (env, spec) in &config.envs {
+        // Read saved networks only for an environment that needs one, so an
+        // unreadable profile never breaks apps that use no network.
+        let mut saved_networks = None;
+        for env in config.envs.keys() {
             if environment.is_some_and(|selected| selected != env) {
                 continue;
             }
-            let Some(id) = spec.network.as_deref() else {
+            let Some(id) = crate::commands::env_network::current_id(config, env) else {
                 continue;
             };
             let scope: AppEnv = format!("{app}/{env}").parse()?;
@@ -126,14 +146,28 @@ pub(crate) fn load_local_with_config(
                 .values
                 .targets
                 .insert(env.clone(), (scope.clone(), network.clone()));
-            if state.environments.contains_key(env) {
-                bind(&mut state, env, &scope, &network)?;
+            if state
+                .environments
+                .get(env)
+                .is_some_and(|entry| entry.network == network && entry.scope == scope)
+            {
                 continue;
             }
-            let Ok(alias) = networks.select(Some(id)) else {
-                continue;
+            // Unbound, or bound to another network or app: start from the
+            // target's cache. A binding elsewhere gives way only when nothing
+            // in it is unpublished.
+            let networks = match &mut saved_networks {
+                Some(networks) => &*networks,
+                empty => &*empty.insert(LocalNetworks::load()?),
             };
-            let Some(cache) = read_cache(alias)? else {
+            let cached = match networks.networks.get(&id) {
+                Some(alias) => read_cache(alias)?.map(|cache| (alias, cache)),
+                None => None,
+            };
+            let Some((alias, cache)) = cached else {
+                if state.environments.contains_key(env) {
+                    bind(&mut state, env, &scope, &network)?;
+                }
                 continue;
             };
             let profile = super::load_profile(alias)?;
@@ -174,61 +208,28 @@ pub(crate) fn save_local(project: &Path, values: &SecretsStore) -> Result<()> {
     write_workspace(project, &state)
 }
 
-fn cache_path(alias: &LocalNetwork) -> Result<std::path::PathBuf> {
-    Ok(alias.profile_path()?.with_file_name("secrets.json"))
-}
-fn read_cache(alias: &LocalNetwork) -> Result<Option<SharedSnapshot>> {
-    let path = cache_path(alias)?;
-    if !path.try_exists()? {
-        return Ok(None);
-    }
-    let stored: serde_json::Value = super::read_json(&path)?;
-    let cache = SharedSnapshot::from_persisted(&serde_json::to_vec(&stored)?)?;
-    if cache.network.to_string() != alias.id {
-        return Err("Secret cache belongs to another network".into());
-    }
-    cache.validate()?;
-    Ok(Some(cache))
-}
-fn cache_merge(
-    alias: &LocalNetwork,
-    incoming: &SharedSnapshot,
-    profile: &Profile,
-) -> Result<SharedSnapshot> {
-    let path = cache_path(alias)?;
-    let lock = super::private_file(&path.with_extension("lock"), true)?;
-    lock.lock()?;
-    let mut cache =
-        read_cache(alias)?.unwrap_or_else(|| SharedSnapshot::empty(incoming.network.clone()));
-    cache.merge(incoming)?;
-    let own = profile.request().device_id_for(&cache.network)?;
-    cache = cache.for_permissions(profile.snapshot().permissions(&own, super::now()?)?)?;
-    super::write_json(&path, &cache, true)?;
-    Ok(cache)
-}
-
-/// Pulling membership or shared values never publishes any worktree's drafts.
-pub(crate) fn pull(
-    alias: &LocalNetwork,
-    scope: Option<AppEnv>,
-) -> Result<(Profile, SharedSnapshot)> {
-    let profile = super::client::refresh(alias)?;
-    let server = super::client::available_server(&profile)?;
-    let RpcResponse::Secrets(incoming) =
-        super::client::call(&profile, &server, RpcRequest::PullSecrets { scope })?
-    else {
-        return Err("Unexpected shared secret response".into());
-    };
-    let cache = cache_merge(alias, &incoming, &profile)?;
-    Ok((profile, cache))
-}
-
 fn bind<'a>(
     state: &'a mut Workspace,
     env: &str,
     scope: &AppEnv,
     network: &NetworkId,
 ) -> Result<&'a mut EnvironmentState> {
+    if let Some(entry) = state.environments.get(env)
+        && (&entry.network != network || &entry.scope != scope)
+    {
+        let current = local::rows(state.values.environments.get(env))?;
+        if !entry.pending.is_empty() || !unpublished(entry, &current).is_empty() {
+            return Err(format!(
+                "This checkout has unpublished {env} secrets for app {} on network {}. Publish them with `tako secret sync --env {env} --network {}`, or remove them.",
+                entry.scope, entry.network, entry.network
+            )
+            .into());
+        }
+        // Every value here is a copy of what the other network has, so the
+        // environment starts over from its new network.
+        state.environments.remove(env);
+        state.values.environments.remove(env);
+    }
     let entry = state
         .environments
         .entry(env.into())
@@ -238,11 +239,127 @@ fn bind<'a>(
             base: vec![],
             pending: vec![],
         });
-    if &entry.network != network || &entry.scope != scope {
-        return Err("This checkout's secret drafts are bound to another app or network. Use a fresh worktree for a different deployment target".into());
-    }
     Ok(entry)
 }
+/// Whether this checkout has unpublished `env` secrets bound to a network
+/// other than `network`. Reads local state only.
+pub(crate) fn unpublished_elsewhere(project: &Path, env: &str, network: &str) -> Result<bool> {
+    let state = read_workspace(project)?;
+    let Some(entry) = state.environments.get(env) else {
+        return Ok(false);
+    };
+    if entry.network.to_string() == network {
+        return Ok(false);
+    }
+    let current = local::rows(state.values.environments.get(env))?;
+    Ok(!entry.pending.is_empty() || !unpublished(entry, &current).is_empty())
+}
+
+/// Rows whose local value differs from the last published one, including
+/// rows whose publication is not confirmed yet.
+fn unpublished(entry: &EnvironmentState, current: &Rows) -> BTreeSet<RowKey> {
+    let previous: Rows = entry
+        .base
+        .iter()
+        .map(|row| (row.key.clone(), row.clone()))
+        .collect();
+    let mut dirty: BTreeSet<_> = current
+        .keys()
+        .chain(previous.keys())
+        .filter(|key| current.get(*key) != previous.get(*key))
+        .cloned()
+        .collect();
+    dirty.extend(entry.pending.iter().map(|pending| RowKey {
+        kind: pending.mutation.address.kind,
+        name: pending.mutation.address.name.clone(),
+    }));
+    dirty
+}
+
+/// Who last changed an app secret, as this worktree knows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LastChange {
+    /// A change in this worktree that is not published yet.
+    Draft,
+    /// The device that published the current value, with its name while it
+    /// is still in the network's membership.
+    Published {
+        device: DeviceId,
+        name: Option<String>,
+    },
+}
+
+/// The last change of each app secret of a network-bound environment, by
+/// secret name, read from local state only. Secrets of an environment without
+/// a network, or without a cached network state, have no entry.
+pub(crate) fn last_changes(
+    project: &Path,
+    config: &TakoToml,
+    env: &str,
+) -> Result<BTreeMap<String, LastChange>> {
+    let mut changes = BTreeMap::new();
+    let (Some(app), Some(id)) = (
+        config.name.as_deref(),
+        crate::commands::env_network::current_id(config, env),
+    ) else {
+        return Ok(changes);
+    };
+    let scope: AppEnv = format!("{app}/{env}").parse()?;
+    let networks = LocalNetworks::load()?;
+    let Some(alias) = networks.networks.get(&id) else {
+        return Ok(changes);
+    };
+    if let Some(cache) = read_cache(alias)? {
+        let profile = super::load_profile(alias)?;
+        // Clients keep one name across their keys, so history reads the same
+        // after a key is replaced or a client comes back.
+        let clients = profile.snapshot().client_names();
+        let names: BTreeMap<_, _> = profile
+            .snapshot()
+            .members
+            .iter()
+            .map(|member| {
+                let name = clients
+                    .get(&member.device_id)
+                    .map_or(member.request.name.as_str(), String::as_str);
+                (&member.device_id, name)
+            })
+            .collect();
+        for record in &cache.records {
+            if record.address.scope == scope
+                && record.address.kind == RecordKind::App
+                && !record.is_deletion()
+            {
+                changes.insert(
+                    record.address.name.clone(),
+                    LastChange::Published {
+                        device: record.author.clone(),
+                        name: names.get(&record.author).map(|name| (*name).to_owned()),
+                    },
+                );
+            }
+        }
+    }
+    let _lock = if crate::output::is_dry_run() {
+        None
+    } else {
+        Some(lock(project)?)
+    };
+    let state = read_workspace(project)?;
+    let current = local::rows(state.values.environments.get(env))?;
+    let drafts = match state.environments.get(env) {
+        Some(entry) => unpublished(entry, &current),
+        // Nothing in this worktree has been published for the environment.
+        None => current.keys().cloned().collect(),
+    };
+    for key in drafts {
+        if key.kind == RecordKind::App && current.contains_key(&key) {
+            changes.insert(key.name, LastChange::Draft);
+        }
+    }
+    Ok(changes)
+}
+
 fn merge_remote(
     state: &mut Workspace,
     env: &str,
@@ -250,34 +367,28 @@ fn merge_remote(
     profile: &Profile,
     cache: &SharedSnapshot,
 ) -> Result<()> {
-    let previous = bind(state, env, scope, &cache.network)?
-        .base
-        .iter()
-        .map(|row| (row.key.clone(), row.clone()))
-        .collect::<Rows>();
+    // Bind first: moving to another network drops the old network's copies,
+    // and rows read before that would come back as drafts for the new one.
+    bind(state, env, scope, &cache.network)?;
     let current = local::rows(state.values.environments.get(env))?;
-    let mut dirty: BTreeSet<_> = current
-        .keys()
-        .chain(previous.keys())
-        .filter(|key| current.get(*key) != previous.get(*key))
-        .cloned()
-        .collect();
-    dirty.extend(
-        bind(state, env, scope, &cache.network)?
-            .pending
-            .iter()
-            .map(|pending| RowKey {
-                kind: pending.mutation.address.kind,
-                name: pending.mutation.address.name.clone(),
-            }),
-    );
+    let dirty = unpublished(&state.environments[env], &current);
     let keys = LocalDeviceKeys::load(&super::keys_path(&profile.request().request_id)?)?;
     let device = profile.request().device_id_for(&cache.network)?;
     let permissions = profile.snapshot().permissions(&device, super::now()?)?;
     let latest = cache.latest()?;
     let records: Vec<_> = latest
         .values()
-        .filter(|record| &record.address.scope == scope && record.address.allowed(permissions))
+        .filter(|record| {
+            &record.address.scope == scope
+                && !matches!(
+                    record.address.kind,
+                    RecordKind::Database
+                        | RecordKind::DatabaseKey
+                        | RecordKind::BackupKey
+                        | RecordKind::BackupActive
+                )
+                && record.address.readable(permissions)
+        })
         .copied()
         .collect();
     if records.is_empty() && current.is_empty() {
@@ -299,10 +410,10 @@ fn merge_remote(
     };
     let mut remote = Rows::new();
     for record in records {
-        let Some(bytes) = record.decrypt(cache, &keys, &device)? else {
+        let Some(bytes) = record.open(cache, &keys, &device)? else {
             continue;
         };
-        let content: SecretContent = serde_json::from_slice(&bytes)?;
+        let content: RecordContent = serde_json::from_slice(&bytes)?;
         let key = RowKey {
             kind: record.address.kind,
             name: record.address.name.clone(),
@@ -328,26 +439,28 @@ fn merge_remote(
     Ok(())
 }
 
+/// The environment's network, which the command resolved before acting.
+fn environment_target(app: &str, env: &str) -> Result<(LocalNetwork, AppEnv)> {
+    let alias = crate::commands::env_network::resolved(env)
+        .ok_or_else(|| format!("Environment '{env}' has no resolved network"))?;
+    let scope: AppEnv = format!("{app}/{env}").parse()?;
+    Ok((alias, scope))
+}
+
 pub(crate) fn sync_environment(
     project: &Path,
-    config: &TakoToml,
     app: &str,
     env: &str,
     publish: bool,
     retry_expired: bool,
 ) -> Result<SecretsStore> {
-    let id = config
-        .envs
-        .get(env)
-        .and_then(|spec| spec.network.as_deref())
-        .ok_or("Set this environment's network ID in tako.toml before synchronizing secrets")?;
-    let alias = LocalNetworks::load()?.select(Some(id))?.clone();
-    let scope: AppEnv = format!("{app}/{env}").parse()?;
+    let (alias, scope) = environment_target(app, env)?;
     let _lock = lock(project)?;
     let mut state = read_workspace(project)?;
     let (profile, cache) = pull(&alias, Some(scope.clone()))?;
     merge_remote(&mut state, env, &scope, &profile, &cache)?;
     write_workspace(project, &state)?;
+    let mut published = Vec::new();
     if publish {
         if retry_expired {
             let now = super::now()?;
@@ -356,15 +469,100 @@ pub(crate) fn sync_environment(
                 .retain(|pending| pending.mutation.expires_at > now);
             write_workspace(project, &state)?;
         }
-        publish_changes(project, &mut state, env, &scope, &alias, &profile)?;
+        published = publish_changes(project, &mut state, env, &scope, &alias, &profile, None)?;
         let (profile, cache) = pull(&alias, Some(scope.clone()))?;
         merge_remote(&mut state, env, &scope, &profile, &cache)?;
         write_workspace(project, &state)?;
     }
     let mut values = state.values;
+    values.published = published;
     values.targets.insert(env.into(), (scope, cache.network));
     values.loaded = Some(values.environments.clone());
     Ok(values)
+}
+
+/// Names `clear_environment` would delete, from this worktree's drafts and the
+/// device's cached network state. Reads no network and writes nothing.
+pub(crate) fn preview_clear(project: &Path, app: &str, env: &str) -> Result<Vec<String>> {
+    let (alias, scope) = environment_target(app, env)?;
+    let network: NetworkId = alias.id.parse()?;
+    let mut state = read_workspace(project)?;
+    bind(&mut state, env, &scope, &network)?;
+    let mut names: BTreeSet<String> = state
+        .values
+        .environments
+        .get(env)
+        .map(|values| values.app.keys().cloned().collect())
+        .unwrap_or_default();
+    if let Some(cache) = read_cache(&alias)? {
+        names.extend(
+            cache
+                .latest()?
+                .into_values()
+                .filter(|record| {
+                    record.address.scope == scope
+                        && record.address.kind == RecordKind::App
+                        && !record.is_deletion()
+                })
+                .map(|record| record.address.name.clone()),
+        );
+    }
+    Ok(names.into_iter().collect())
+}
+
+/// Delete every app secret of one environment from its network and from this
+/// worktree's drafts, publishing the deletions immediately. Unpublished drafts
+/// of other kinds, such as provider credentials, stay local. Storage
+/// credentials are never touched: hosted database backups need them.
+pub(crate) fn clear_environment(project: &Path, app: &str, env: &str) -> Result<Vec<String>> {
+    let (alias, scope) = environment_target(app, env)?;
+    let _lock = lock(project)?;
+    let mut state = read_workspace(project)?;
+    // Merge first so values published by other devices or worktrees are known
+    // and receive a deletion marker, not only this worktree's drafts.
+    let (profile, cache) = pull(&alias, Some(scope.clone()))?;
+    merge_remote(&mut state, env, &scope, &profile, &cache)?;
+    // Published values whose drafts were already removed are deleted as well.
+    let mut cleared: BTreeSet<String> = bind(&mut state, env, &scope, &cache.network)?
+        .base
+        .iter()
+        .filter(|row| row.key.kind == RecordKind::App)
+        .map(|row| row.key.name.clone())
+        .collect();
+    if let Some(values) = state.values.environments.get_mut(env) {
+        cleared.extend(std::mem::take(&mut values.app).into_keys());
+    }
+    // The deletions supersede expired app-secret commands. Values those
+    // commands may have published already are in the merged baseline above.
+    let now = super::now()?;
+    bind(&mut state, env, &scope, &cache.network)?
+        .pending
+        .retain(|pending| {
+            pending.mutation.address.kind != RecordKind::App || pending.mutation.expires_at > now
+        });
+    write_workspace(project, &state)?;
+    // From here the deletions are saved drafts: a later sync or deploy of this
+    // environment publishes them even if this command stops.
+    (|| -> Result<()> {
+        publish_changes(
+            project,
+            &mut state,
+            env,
+            &scope,
+            &alias,
+            &profile,
+            Some(RecordKind::App),
+        )?;
+        let (profile, cache) = pull(&alias, Some(scope.clone()))?;
+        merge_remote(&mut state, env, &scope, &profile, &cache)?;
+        write_workspace(project, &state)
+    })()
+    .map_err(|error| {
+        format!(
+            "Clearing {env} did not finish: {error}. The deletions are saved in this worktree; run `tako secret clear --env {env}` again to finish. Syncing or deploying {env} also publishes them."
+        )
+    })?;
+    Ok(cleared.into_iter().collect())
 }
 
 fn publish_changes(
@@ -374,31 +572,40 @@ fn publish_changes(
     scope: &AppEnv,
     alias: &LocalNetwork,
     profile: &Profile,
-) -> Result<()> {
+    // Publish only changes of this kind; other drafts stay local.
+    only: Option<RecordKind>,
+) -> Result<Vec<tako_core::PublishedSecret>> {
     let network = &profile.snapshot().network.id;
+    let mut published = Vec::new();
     // Finish durable commands first, even when a subsequent edit superseded
     // their local values. They retain their original server-assigned revision.
+    // Commands of other kinds stay queued, in order, for the next full sync.
     loop {
-        let pending = bind(state, env, scope, network)?.pending.first().cloned();
-        let Some(pending) = pending else {
+        let entry = bind(state, env, scope, network)?;
+        let Some(index) = entry
+            .pending
+            .iter()
+            .position(|pending| only.is_none_or(|kind| pending.mutation.address.kind == kind))
+        else {
             break;
         };
+        let pending = entry.pending[index].clone();
         if pending.mutation.expires_at <= super::now()? {
-            return Err("Secret publication retry expired. Local drafts are preserved. Run `tako secrets sync --retry-expired` to publish the current drafts as new changes".into());
+            return Err("Secret publication retry expired. Local drafts are preserved. Run `tako secret sync --retry-expired` to publish the current drafts as new changes".into());
         }
         let observed = read_cache(alias)?.and_then(|cache| {
             cache
-                .secrets
+                .records
                 .into_iter()
                 .find(|record| record.id == pending.mutation.id)
         });
         let record = if let Some(record) = observed {
-            SecretReceipt::from(&record)
+            RecordReceipt::from(&record)
         } else {
-            let RpcResponse::SecretPublished(record) = super::client::call(
+            let RpcResponse::RecordPublished(record) = super::client::call(
                 profile,
                 &pending.issuer,
-                RpcRequest::PublishSecret(Box::new(pending.mutation.clone())),
+                RpcRequest::PublishRecord(Box::new(pending.mutation.clone())),
             )?
             else {
                 return Err("Unexpected secret publication response".into());
@@ -413,6 +620,14 @@ fn publish_changes(
         {
             return Err("Secret publication response does not match the pending command".into());
         }
+        published.push(tako_core::PublishedSecret {
+            kind: serde_json::to_value(pending.mutation.address.kind)?
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            name: pending.mutation.address.name.clone(),
+            revision: record.revision,
+        });
         let entry = bind(state, env, scope, network)?;
         let key = RowKey {
             kind: pending.mutation.address.kind,
@@ -422,23 +637,17 @@ fn publish_changes(
         if let Some(row) = pending.local {
             entry.base.push(row);
         }
-        entry.pending.remove(0);
+        entry.pending.remove(index);
         write_workspace(project, state)?;
     }
-    let previous: Rows = bind(state, env, scope, network)?
-        .base
-        .iter()
-        .map(|row| (row.key.clone(), row.clone()))
-        .collect();
+    // Every selected pending command has drained, so only edits remain unpublished.
     let current = local::rows(state.values.environments.get(env))?;
-    let dirty: BTreeSet<_> = current
-        .keys()
-        .chain(previous.keys())
-        .filter(|key| current.get(*key) != previous.get(*key))
-        .cloned()
+    let dirty: BTreeSet<_> = unpublished(bind(state, env, scope, network)?, &current)
+        .into_iter()
+        .filter(|key| only.is_none_or(|kind| key.kind == kind))
         .collect();
     if dirty.is_empty() {
-        return Ok(());
+        return Ok(published);
     }
     let issuer = super::client::available_server(profile)?;
     let members = profile.snapshot().effective_members(super::now()?)?;
@@ -459,19 +668,19 @@ fn publish_changes(
     let observed = observed_cache.latest()?;
     for row_key in dirty {
         let id = RequestId::random()?;
-        let address = SecretAddress {
+        let address = RecordAddress {
             scope: scope.clone(),
             kind: row_key.kind,
             name: row_key.name.clone(),
         };
         let observed_revision = observed.get(&address).map_or(0, |record| record.revision);
-        let mut mutation = SecretMutation {
+        let mut mutation = RecordMutation {
             id,
             address,
             value: None,
             observed_revision,
             expires_at: super::now()?
-                .checked_add(SECRET_RETRY_SECONDS)
+                .checked_add(PUBLICATION_RETRY_SECONDS)
                 .ok_or("Secret retry deadline overflow")?,
         };
         mutation.value = current
@@ -496,7 +705,10 @@ fn publish_changes(
     write_workspace(project, state)?;
     // The second pass only drains the just-persisted operations. No new dirty
     // records remain once their exact local values become the baseline.
-    publish_changes(project, state, env, scope, alias, profile)
+    published.extend(publish_changes(
+        project, state, env, scope, alias, profile, only,
+    )?);
+    Ok(published)
 }
 
 #[cfg(test)]

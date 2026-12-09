@@ -4,24 +4,8 @@
     "BackupConfig": {
       "additionalProperties": false,
       "properties": {
-        "databases": {
-          "default": [],
-          "description": "SQLite paths relative to TAKO_DATA_DIR, captured continuously.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "shared_databases": {
-          "default": [],
-          "description": "SQLite paths relative to the server's TAKO_SHARED_DATA_DIR.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
         "storage": {
-          "description": "Private S3-compatible storage resource used for app data backups.",
+          "description": "Private S3-compatible storage resource that receives the backups of\nthe hosted databases and KV stores this environment binds, unless\n`[db.<name>]` or `[kv.<name>]` names another.",
           "type": "string"
         }
       },
@@ -95,36 +79,28 @@
       "required": ["run"],
       "type": "object"
     },
+    "ChannelsConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "db": {
+          "description": "Hosted database name for channel replay, separate from app database bindings.",
+          "pattern": "^[a-z][a-z0-9_-]{0,62}$",
+          "type": "string"
+        }
+      },
+      "required": ["db"],
+      "type": "object"
+    },
     "ComposeConfig": {
       "additionalProperties": false,
-      "description": "One Compose project on one server, with one HTTP service exposed by Tako.",
+      "description": "One deployment group. Compose owns the service processes and shared resources.",
       "properties": {
         "file": {
           "description": "Compose file, relative to the app directory and inside it.",
           "type": "string"
-        },
-        "health_host": {
-          "description": "HTTP Host header sent with health checks.",
-          "type": "string"
-        },
-        "health_path": {
-          "default": "/",
-          "description": "HTTP health check path.",
-          "type": "string"
-        },
-        "port": {
-          "description": "Port the service listens on inside its container.",
-          "format": "uint16",
-          "maximum": 65535,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "service": {
-          "description": "Compose service that receives HTTP traffic.",
-          "type": "string"
         }
       },
-      "required": ["file", "service", "port"],
+      "required": ["file"],
       "type": "object"
     },
     "ContainerOptions": {
@@ -201,6 +177,17 @@
       "required": ["uid", "gid"],
       "type": "object"
     },
+    "DatabaseResourceConfig": {
+      "additionalProperties": false,
+      "description": "Settings for a Tako-hosted database, from `[db.<name>]`, or a KV\nstore, from `[kv.<name>]`. The database itself, its server and access,\nlive in the network's records; this table is needed only to override the\nenvironment's backup storage.",
+      "properties": {
+        "backup": {
+          "description": "Private S3-compatible storage resource that receives snapshots.\nDefaults to the deploying environment's `backup.storage`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "EnvConfig": {
       "additionalProperties": false,
       "description": "Deploy environment from `[envs.<name>]`. Use either `route` or `routes`, not both. Put environment variables in `[vars.<name>]`.",
@@ -210,7 +197,19 @@
       "properties": {
         "backup": {
           "$ref": "#/$defs/BackupConfig",
-          "description": "Autopilot backup target for this environment."
+          "description": "Default backup storage of the hosted databases and KV stores this\nenvironment binds."
+        },
+        "channels": {
+          "$ref": "#/$defs/ChannelsConfig",
+          "description": "Channel replay settings for this environment."
+        },
+        "db": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Database bindings assigned to this environment.\n\nKey = app binding name exposed as `tako.db.<key>`.\nValue = name of a database created with `tako db create`.",
+          "type": "object"
         },
         "idle_timeout": {
           "default": 300,
@@ -219,8 +218,16 @@
           "minimum": 1,
           "type": "integer"
         },
+        "kv": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "KV store bindings assigned to this environment.\n\nKey = app binding name exposed as `tako.kv.<key>`.\nValue = name of a KV store created with `tako kv create`. Binding\nnames are shared with `db`: each is used once per environment.",
+          "type": "object"
+        },
         "network": {
-          "description": "Native network, identified by its stable 32-character hexadecimal ID\n(see `tako network list`). Local aliases are not portable project configuration.",
+          "description": "Native network's stable 32-character hexadecimal ID. Local aliases\nbelong to this machine and are never stored in project configuration.",
           "pattern": "^[0-9a-f]{32}$",
           "type": "string"
         },
@@ -240,7 +247,7 @@
           "type": "array"
         },
         "servers": {
-          "description": "Deployment targets. In a native network these are enrolled names or device IDs.",
+          "description": "Deployment targets: enrolled server names or device IDs in the\nenvironment's network. Omit to target every server in it.",
           "items": {
             "type": "string"
           },
@@ -262,6 +269,10 @@
           "default": {},
           "description": "Storage bindings assigned to this environment.\n\nKey = app binding name exposed as `tako.storages.<key>`.\nValue = backing storage resource name from `[storages.<value>]`, or\nthe built-in `local` resource.",
           "type": "object"
+        },
+        "workflows": {
+          "$ref": "#/$defs/WorkflowsEnvConfig",
+          "description": "Workflow storage settings for this environment."
         }
       },
       "type": "object"
@@ -358,7 +369,7 @@
     },
     "StorageResourceConfig": {
       "additionalProperties": false,
-      "description": "S3-compatible storage resource from [storages.*]. Credentials are stored\nencrypted in ignored local state and shared network records, not here.",
+      "description": "S3-compatible storage resource from [storages.*]. Credentials are stored\nencrypted in the ignored local state and the network state, not here.",
       "properties": {
         "bucket": {
           "description": "Bucket name. Required for `s3`.",
@@ -450,12 +461,46 @@
         "pattern": "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$"
       },
       "type": "object"
+    },
+    "WorkflowsEnvConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "db": {
+          "description": "Hosted database name for workflow runs, separate from app database bindings.",
+          "pattern": "^[a-z][a-z0-9_-]{0,62}$",
+          "type": "string"
+        }
+      },
+      "required": ["db"],
+      "type": "object"
     }
   },
   "$id": "https://tako.sh/schemas/tako-toml.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "description": "Tako app configuration. Reference: https://tako.sh/docs/tako-toml. This schema can be looser than the CLI's validation; `tako` remains the authority.",
+  "else": {
+    "properties": {
+      "envs": {
+        "additionalProperties": {
+          "anyOf": [
+            {
+              "required": ["route"]
+            },
+            {
+              "required": ["routes"]
+            }
+          ]
+        },
+        "properties": {
+          "development": {}
+        }
+      }
+    }
+  },
+  "if": {
+    "required": ["compose"]
+  },
   "properties": {
     "app_root": {
       "default": "src",
@@ -482,7 +527,7 @@
     },
     "compose": {
       "$ref": "#/$defs/ComposeConfig",
-      "description": "Docker Compose release: one Compose project on one server, with one HTTP service exposed by Tako."
+      "description": "Docker Compose application group on one server. Services with x-tako are apps; other services are managed only by Compose."
     },
     "container": {
       "description": "Container file path for container releases, relative to `tako.toml`. `container`, `image`, and `[compose]` are mutually exclusive.",
@@ -491,6 +536,16 @@
     "container_options": {
       "$ref": "#/$defs/ContainerOptions",
       "description": "Container release options. Require `container` or `image`."
+    },
+    "db": {
+      "additionalProperties": {
+        "$ref": "#/$defs/DatabaseResourceConfig"
+      },
+      "description": "Per-database settings for Tako-hosted SQLite databases, which environments bind in `[envs.<env>].db`. Create databases with `tako db create`.",
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_-]{0,62}$"
+      },
+      "type": "object"
     },
     "dev": {
       "description": "Custom `tako dev` command, such as `[\"vite\", \"dev\"]`. Overrides preset and runtime defaults unless a CLI command is passed.",
@@ -501,21 +556,7 @@
     },
     "envs": {
       "additionalProperties": {
-        "allOf": [
-          {
-            "$ref": "#/$defs/EnvConfig"
-          },
-          {
-            "anyOf": [
-              {
-                "required": ["route"]
-              },
-              {
-                "required": ["routes"]
-              }
-            ]
-          }
-        ]
+        "$ref": "#/$defs/EnvConfig"
       },
       "description": "Environments. Deploy environments must define `route` or `routes`. `development` is reserved for `tako dev`.",
       "properties": {
@@ -533,6 +574,16 @@
     "images": {
       "$ref": "#/$defs/ImagesConfig",
       "description": "Public image optimizer allowlists. Each array replaces its default and must be non-empty."
+    },
+    "kv": {
+      "additionalProperties": {
+        "$ref": "#/$defs/DatabaseResourceConfig"
+      },
+      "description": "Per-store settings for Tako-hosted KV stores, which environments bind in `[envs.<env>].kv`. Create stores with `tako kv create`.",
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_-]{0,62}$"
+      },
+      "type": "object"
     },
     "main": {
       "description": "Project-relative source entry for Bun or executable path for Go and other native builds.",
@@ -630,6 +681,24 @@
     },
     "workflows": {
       "$ref": "#/$defs/Workflows"
+    }
+  },
+  "then": {
+    "properties": {
+      "envs": {
+        "additionalProperties": {
+          "not": {
+            "anyOf": [
+              {
+                "required": ["route"]
+              },
+              {
+                "required": ["routes"]
+              }
+            ]
+          }
+        }
+      }
     }
   },
   "title": "tako.toml",

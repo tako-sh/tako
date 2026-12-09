@@ -1,8 +1,10 @@
+use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+use hpke::{Deserializable, Kem, Serializable, kem::XWing};
 use std::path::Path;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use openssl::pkey::{Id, PKey, Private};
 use serde::{Deserialize, Serialize};
+use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -12,8 +14,9 @@ use crate::{
 };
 
 pub struct LocalDeviceKeys {
-    pub(crate) wg: PKey<Private>,
-    pub(crate) encryption: PKey<Private>,
+    pub(crate) wg: StaticSecret,
+    pub(crate) encryption: <XWing as Kem>::PrivateKey,
+    signing: PqdsaKeyPair,
     ssh: ssh_key::PrivateKey,
 }
 
@@ -24,13 +27,16 @@ struct SecretFile {
     ssh_private_key: Zeroizing<String>,
     wg_private_key: Zeroizing<String>,
     encryption_private_key: Zeroizing<String>,
+    signing_private_key: Zeroizing<String>,
 }
 
 impl LocalDeviceKeys {
     pub fn generate() -> Result<Self> {
         Ok(Self {
-            wg: PKey::generate_x25519()?,
-            encryption: PKey::generate_x25519()?,
+            wg: new_x25519_secret()?,
+            encryption: XWing::gen_keypair().0,
+            signing: PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
+                .map_err(|_| invalid("signing key", "ML-DSA key generation failed"))?,
             ssh: ssh_key::PrivateKey::random(
                 &mut ssh_key::rand_core::OsRng,
                 ssh_key::Algorithm::Ed25519,
@@ -39,12 +45,7 @@ impl LocalDeviceKeys {
     }
 
     pub fn wg_public_key(&self) -> Result<WgPublicKey> {
-        WgPublicKey::from_bytes(
-            self.wg
-                .raw_public_key()?
-                .try_into()
-                .map_err(|_| invalid("WG public key", "expected 32 bytes"))?,
-        )
+        WgPublicKey::from_bytes(PublicKey::from(&self.wg).to_bytes())
     }
 
     pub fn ssh_public_key(&self) -> Result<SshPublicKey> {
@@ -54,12 +55,11 @@ impl LocalDeviceKeys {
     }
 
     pub fn encryption_public_key(&self) -> Result<EncryptionPublicKey> {
-        EncryptionPublicKey::from_bytes(
-            self.encryption
-                .raw_public_key()?
-                .try_into()
-                .map_err(|_| invalid("encryption public key", "expected 32 bytes"))?,
-        )
+        EncryptionPublicKey::from_bytes(&XWing::sk_to_pk(&self.encryption).to_bytes())
+    }
+
+    pub fn signing_public_key(&self) -> Result<crate::SigningPublicKey> {
+        crate::SigningPublicKey::from_bytes(self.signing.public_key().as_ref())
     }
 
     pub fn device_id(&self, network: &NetworkId, kind: DeviceKind) -> Result<DeviceId> {
@@ -68,13 +68,14 @@ impl LocalDeviceKeys {
             kind,
             &self.ssh_public_key()?,
             &self.wg_public_key()?,
+            &self.signing_public_key()?,
+            &self.encryption_public_key()?,
         )
     }
 
     /// Export only to the privileged WireGuard configurator, never a public profile.
     pub fn wireguard_private_key(&self) -> Result<Zeroizing<String>> {
-        let raw = Zeroizing::new(self.wg.raw_private_key()?);
-        Ok(Zeroizing::new(STANDARD.encode(raw.as_slice())))
+        Ok(Zeroizing::new(STANDARD.encode(self.wg.as_bytes())))
     }
 
     /// Export only to a temporary owner-only identity file for the SSH client.
@@ -83,10 +84,24 @@ impl LocalDeviceKeys {
         Ok(self.ssh.to_openssh(ssh_key::LineEnding::LF)?)
     }
 
-    pub fn sign(&self, namespace: &str, message: &[u8]) -> Result<ssh_key::SshSig> {
-        Ok(self
-            .ssh
-            .sign(namespace, ssh_key::HashAlg::Sha256, message)?)
+    pub fn sign(&self, namespace: &str, message: &[u8]) -> Result<String> {
+        let transcript = crate::signature::transcript(namespace, message);
+        let mut pq = vec![0u8; 3309];
+        let len = self
+            .signing
+            .sign(&transcript, &mut pq)
+            .map_err(|_| invalid("signature", "ML-DSA signing failed"))?;
+        if len != pq.len() {
+            return Err(invalid("signature", "unexpected ML-DSA signature size"));
+        }
+        Ok(serde_json::to_string(&crate::signature::Signature {
+            version: crate::signature::VERSION,
+            ed25519: self
+                .ssh
+                .sign(namespace, ssh_key::HashAlg::Sha256, &transcript)?
+                .to_pem(ssh_key::LineEnding::LF)?,
+            ml_dsa_65: STANDARD.encode(pq),
+        })?)
     }
 
     pub fn enrollment_request(
@@ -118,34 +133,53 @@ impl LocalDeviceKeys {
             wg_public_key: self.wg_public_key()?,
             ssh_public_key: self.ssh_public_key()?,
             encryption_public_key: self.encryption_public_key()?,
+            signing_public_key: self.signing_public_key()?,
             expires_at,
             proof: String::new(),
         };
-        request.proof = self
-            .sign(ENROLLMENT_NAMESPACE, &request.canonical_bytes()?)?
-            .to_pem(ssh_key::LineEnding::LF)?;
+        request.proof = self.sign(ENROLLMENT_NAMESPACE, &request.canonical_bytes()?)?;
         Ok(request)
     }
 
     /// Atomically publishes a new 0600 key file without replacing any existing path.
     pub fn save_new(&self, path: &Path) -> Result<()> {
+        secure_file::save_new(path, &self.to_private_bytes()?)
+    }
+
+    /// Private IPC handoff to the local tunnel helper. Never publish or log.
+    pub fn to_private_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
         let payload = SecretFile {
-            version: 2,
+            version: 0,
             ssh_private_key: self.ssh_private_key()?,
             wg_private_key: self.wireguard_private_key()?,
+            signing_private_key: Zeroizing::new(
+                STANDARD.encode(
+                    self.signing
+                        .to_pkcs8v1()
+                        .map_err(|_| invalid("signing key", "serialization failed"))?
+                        .as_ref(),
+                ),
+            ),
             encryption_private_key: Zeroizing::new(
-                STANDARD.encode(Zeroizing::new(self.encryption.raw_private_key()?).as_slice()),
+                STANDARD.encode(Zeroizing::new(self.encryption.to_bytes()).as_slice()),
             ),
         };
-        let bytes = Zeroizing::new(serde_json::to_vec(&payload)?);
-        secure_file::save_new(path, &bytes)
+        Ok(Zeroizing::new(serde_json::to_vec(&payload)?))
     }
 
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = secure_file::load(path)?;
+        Self::from_private_bytes(&bytes)
+    }
+
+    /// Decode a bounded private handoff after the caller authenticates its IPC.
+    pub fn from_private_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > 32 * 1024 {
+            return Err(invalid("key file", "too large"));
+        }
         let payload: SecretFile =
-            serde_json::from_slice(&bytes).map_err(|_| invalid("key file", "invalid encoding"))?;
-        if payload.version != 2 {
+            serde_json::from_slice(bytes).map_err(|_| invalid("key file", "invalid encoding"))?;
+        if payload.version != 0 {
             return Err(invalid("key file", "unsupported version"));
         }
         let ssh = ssh_key::PrivateKey::from_openssh(payload.ssh_private_key.as_bytes())?;
@@ -181,15 +215,82 @@ impl LocalDeviceKeys {
                 "expected a separate 32-byte key",
             ));
         }
+        let signing_raw = Zeroizing::new(
+            STANDARD
+                .decode(payload.signing_private_key.as_bytes())
+                .map_err(|_| invalid("signing key", "invalid base64"))?,
+        );
+        if STANDARD.encode(signing_raw.as_slice()) != *payload.signing_private_key {
+            return Err(invalid("signing key", "noncanonical encoding"));
+        }
         let keys = Self {
             ssh,
-            wg: PKey::private_key_from_raw_bytes(&raw, Id::X25519)?,
-            encryption: PKey::private_key_from_raw_bytes(&encryption_raw, Id::X25519)?,
+            wg: StaticSecret::from(
+                <[u8; 32]>::try_from(raw.as_slice()).expect("validated key length"),
+            ),
+            encryption: <XWing as Kem>::PrivateKey::from_bytes(&encryption_raw)
+                .map_err(|_| invalid("encryption key", "invalid X-Wing seed"))?,
+            signing: PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, &signing_raw)
+                .map_err(|_| invalid("signing key", "invalid ML-DSA private key"))?,
         };
         keys.wg_public_key()?;
         keys.ssh_public_key()?;
         keys.encryption_public_key()?;
+        keys.signing_public_key()?;
         Ok(keys)
+    }
+}
+
+pub(crate) fn new_x25519_secret() -> Result<StaticSecret> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    getrandom::fill(bytes.as_mut()).map_err(|_| invalid("randomness", "OS entropy unavailable"))?;
+    // Persist the same clamped scalar representation as OpenSSL and WireGuard.
+    bytes[0] &= 248;
+    bytes[31] &= 127;
+    bytes[31] |= 64;
+    Ok(StaticSecret::from(*bytes))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use openssl::pkey::PKey;
+
+    #[test]
+    fn openssl_wireguard_key_keeps_its_identity_in_the_pq_key_file() {
+        let wg = PKey::generate_x25519().unwrap();
+        let mut keys = LocalDeviceKeys::generate().unwrap();
+        keys.wg = StaticSecret::from(<[u8; 32]>::try_from(wg.raw_private_key().unwrap()).unwrap());
+        let dir = crate::private_tempdir();
+        let original = dir.path().join("openssl.json");
+        keys.save_new(&original).unwrap();
+        let payload: SecretFile =
+            serde_json::from_slice(&secure_file::load(&original).unwrap()).unwrap();
+        let loaded = LocalDeviceKeys::load(&original).unwrap();
+        assert_eq!(
+            loaded.wg_public_key().unwrap().as_bytes().as_slice(),
+            wg.raw_public_key().unwrap()
+        );
+        assert_eq!(
+            loaded.encryption_public_key().unwrap(),
+            keys.encryption_public_key().unwrap()
+        );
+        assert_eq!(
+            loaded.signing_public_key().unwrap(),
+            keys.signing_public_key().unwrap()
+        );
+        assert_eq!(
+            loaded.wireguard_private_key().unwrap(),
+            payload.wg_private_key
+        );
+        let saved = dir.path().join("rustcrypto.json");
+        loaded.save_new(&saved).unwrap();
+        let saved: SecretFile =
+            serde_json::from_slice(&secure_file::load(&saved).unwrap()).unwrap();
+        assert_eq!(saved.wg_private_key, payload.wg_private_key);
+        assert_eq!(saved.encryption_private_key, payload.encryption_private_key);
+        assert_eq!(saved.ssh_private_key, payload.ssh_private_key);
+        assert_eq!(saved.signing_private_key, payload.signing_private_key);
     }
 }
 

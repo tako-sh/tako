@@ -3,11 +3,10 @@ use clap::{Parser, Subcommand};
 #[cfg(test)]
 use crate::commands::server;
 use crate::commands::{
-    self, backups, credentials, delete, releases, scale, secret, storage, upgrade, workflows,
+    self, credentials, db, delete, kv, releases, scale, secret, storage, upgrade, workflows,
 };
 use clap::CommandFactory;
 
-const DEV_PUBLIC_PORT: u16 = 47831;
 const VERSION_BASE: &str = env!("CARGO_PKG_VERSION");
 const VERSION_BUILD_SHA: Option<&str> = option_env!("TAKO_BUILD_SHA");
 
@@ -61,6 +60,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PASSPHRASE")]
     pub ssh_passphrase: Option<String>,
 
+    /// Network to act on, by this machine's alias or its ID
+    #[arg(long = "network", global = true, value_name = "NETWORK")]
+    pub network_flag: Option<String>,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -70,11 +73,15 @@ mod tests;
 
 #[derive(clap::Args, Debug)]
 pub struct DevArgs {
+    /// Environment to run locally (defaults to development)
+    #[arg(long, global = true)]
+    pub env: Option<String>,
+
     /// Run a variant of the app (e.g. --variant foo → myapp-foo.test)
     #[arg(long, visible_alias = "var")]
     pub variant: Option<String>,
 
-    /// Start with a temporary public tunnel URL enabled
+    /// Serve a temporary public preview without sudo or local routing setup
     #[arg(long)]
     pub tunnel: bool,
 
@@ -140,7 +147,6 @@ pub enum Commands {
     },
 
     /// Start development server
-    #[command(args_conflicts_with_subcommands = true)]
     Dev {
         #[command(subcommand)]
         command: Option<DevSubcommands>,
@@ -149,59 +155,62 @@ pub enum Commands {
         args: DevArgs,
     },
 
-    /// Print a local diagnostic report
+    /// Print a local diagnostic report, with project checks inside a project
     Doctor,
 
-    /// Show deployment status across configured servers
+    /// Show deployment status across configured servers, with a project's resources inside one
     Status,
 
     /// Private network membership and portable configuration
     #[command(subcommand)]
     Network(commands::network::NetworkCommands),
 
-    /// Connect local applications to a private network until explicitly disconnected
+    /// Connect local applications to a private network, switching from any other
     Connect { network: Option<String> },
 
-    /// Disconnect local applications and remove the network's resolver configuration
+    /// Disconnect a private network (the connected one by default) and remove its names
     Disconnect { network: Option<String> },
 
     /// SSH to an approved server using this machine's network identity
     Ssh {
         server: String,
-        #[arg(long)]
-        network: Option<String>,
         #[arg(last = true)]
         command: Vec<String>,
     },
 
     /// Secret management commands
     #[command(subcommand)]
-    Secrets(secret::SecretCommands),
+    Secret(secret::SecretCommands),
 
     /// Object storage commands
     #[command(subcommand)]
-    Storages(storage::StorageCommands),
+    Storage(storage::StorageCommands),
 
-    /// App data backup commands
-    #[command(subcommand)]
-    Backups(backups::BackupCommands),
+    /// Tako-hosted SQLite databases
+    Db(db::DbArgs),
+
+    /// Tako-hosted KV stores of JSON values with optional expiry
+    Kv(kv::KvArgs),
 
     /// Provider credentials used by Tako
     #[command(visible_alias = "creds")]
-    Credentials {
+    Credential {
         #[command(subcommand)]
         command: Option<credentials::CredentialCommands>,
     },
 
     /// Release history and rollback commands
     #[command(subcommand)]
-    Releases(releases::ReleaseCommands),
+    Release(releases::ReleaseCommands),
 
     /// Inspect, retry, and cancel workflow runs of a deployed environment
     #[command(subcommand)]
-    Workflows(workflows::WorkflowCommands),
+    Workflow(workflows::WorkflowCommands),
 
     /// Upgrade the local tako CLI to the latest version
+    ///
+    /// Installing a new version requests shutdown of the local dev server.
+    /// Run `tako dev` in each project when you want to start it again.
     Upgrade,
 
     /// Install shell completions
@@ -233,6 +242,9 @@ pub enum Commands {
     /// Delete a deployed app from a specific environment/server deployment
     #[command(visible_aliases = ["rm", "remove", "undeploy", "destroy"])]
     Delete {
+        /// Compose children cannot be deleted individually; edit Compose and redeploy
+        #[arg(long)]
+        service: Option<String>,
         /// Environment to delete from
         #[arg(long)]
         env: Option<String>,
@@ -279,13 +291,41 @@ pub enum Commands {
     /// Show version information
     Version,
 
+    /// Start a deployed app or application group
+    Start {
+        /// Start one x-tako app in a Compose group
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long)]
+        server: Option<String>,
+        /// App or group name (required outside a project directory)
+        #[arg(long)]
+        app: Option<String>,
+    },
+
+    /// Stop a deployed app or application group, preserving its replica counts
+    Stop {
+        /// Stop one x-tako app in a Compose group
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long)]
+        server: Option<String>,
+        /// App or group name (required outside a project directory)
+        #[arg(long)]
+        app: Option<String>,
+    },
+
     /// Change the desired instance count for a deployed app
     Scale {
         /// Desired instance count per targeted server
         #[arg(required_unless_present = "reset", conflicts_with = "reset")]
         instances: Option<u8>,
 
-        /// Compose service to scale (defaults to the HTTP service)
+        /// Compose service to scale (required when the group has multiple apps)
         #[arg(long)]
         service: Option<String>,
 
@@ -305,6 +345,27 @@ pub enum Commands {
         #[arg(long)]
         app: Option<String>,
     },
+}
+
+/// Whether `command` talks to a Tako network, and so may act as the client in
+/// `TAKO_CLIENT_IDENTITY`. The others never activate an identity: several run
+/// project code (`run`, `dev`, `generate`, `init`), which must not find its keys
+/// on disk. `mcp` runs each tool as a child `tako` process that decides for
+/// itself.
+fn uses_network_identity(command: &Commands) -> bool {
+    !matches!(
+        command,
+        Commands::Version
+            | Commands::Init
+            | Commands::Agents { .. }
+            | Commands::Mcp
+            | Commands::Dev { .. }
+            | Commands::Run { .. }
+            | Commands::Generate { .. }
+            | Commands::Upgrade
+            | Commands::Completions { .. }
+            | Commands::Uninstall { .. }
+    )
 }
 
 fn telemetry_command(command: &Commands) -> &'static str {
@@ -328,12 +389,13 @@ fn telemetry_command(command: &Commands) -> &'static str {
         Commands::Connect { .. } => "connect",
         Commands::Disconnect { .. } => "disconnect",
         Commands::Ssh { .. } => "ssh",
-        Commands::Secrets(_) => "secrets",
-        Commands::Storages(_) => "storages",
-        Commands::Backups(_) => "backups",
-        Commands::Credentials { .. } => "credentials",
-        Commands::Releases(_) => "releases",
-        Commands::Workflows(_) => "workflows",
+        Commands::Secret(_) => "secret",
+        Commands::Storage(_) => "storage",
+        Commands::Db(_) => "db",
+        Commands::Kv(_) => "kv",
+        Commands::Credential { .. } => "credential",
+        Commands::Release(_) => "release",
+        Commands::Workflow(_) => "workflow",
         Commands::Upgrade => "upgrade",
         Commands::Completions { .. } => "completions",
         Commands::Uninstall { .. } => "uninstall",
@@ -342,6 +404,8 @@ fn telemetry_command(command: &Commands) -> &'static str {
         Commands::Deploy { .. } => "deploy",
         Commands::Delete { .. } => "delete",
         Commands::Scale { .. } => "scale",
+        Commands::Start { .. } => "start",
+        Commands::Stop { .. } => "stop",
         Commands::Version => "version",
     }
 }
@@ -349,42 +413,47 @@ fn telemetry_command(command: &Commands) -> &'static str {
 pub(crate) fn supports_dry_run(path: &[&str]) -> bool {
     matches!(
         path,
-        ["agents" | "deploy" | "delete" | "scale" | "connect" | "disconnect" | "ssh"]
+        ["agents"
+            | "deploy"
+            | "delete"
+            | "scale"
+            | "start"
+            | "stop"
+            | "connect"
+            | "disconnect"
+            | "ssh"]
             | [
                 "network",
-                "sync"
-                    | "join"
-                    | "create"
-                    | "request"
-                    | "approve"
-                    | "revoke"
-                    | "status"
-                    | "import"
-                    | "export"
-                    | "list"
+                "sync" | "join" | "create" | "status" | "export" | "list" | "rename"
             ]
             | [
                 "network",
                 "server",
-                "drain" | "resume" | "add" | "remove" | "list" | "uninstall"
+                "drain" | "resume" | "add" | "revoke" | "remove" | "list"
             ]
-            | ["network", "client", "add" | "remove" | "list"]
-            | ["secrets", "migrate" | "sync"]
-            | ["backups", "now" | "download" | "restore"]
-            | ["workflows", "retry" | "cancel"]
+            | ["network", "client", "add" | "revoke" | "list"]
+            | ["secret", "migrate" | "sync" | "clear"]
+            | [
+                "db",
+                "create" | "backup" | "restore" | "import" | "export" | "delete"
+            ]
+            | ["kv", "create" | "delete"]
+            | ["workflow", "retry" | "cancel"]
     )
 }
 
 pub(crate) fn is_read_only(path: &[&str]) -> bool {
     matches!(
         path,
-        ["version" | "status" | "doctor" | "logs" | "completions" | "credentials"]
+        ["version" | "status" | "doctor" | "logs" | "completions" | "credential"]
             | [
-                "dev" | "secrets" | "credentials" | "releases" | "workflows",
+                "dev" | "secret" | "credential" | "release" | "workflow",
                 "list"
             ]
-            | ["workflows", "show"]
-            | ["backups" | "network", "list" | "status"]
+            | ["workflow", "show"]
+            | ["network", "list" | "status"]
+            | ["db", "list" | "status" | "backups"]
+            | ["kv", "list" | "status"]
             | ["network", "client" | "server", "list"]
     )
 }
@@ -392,6 +461,7 @@ pub(crate) fn is_read_only(path: &[&str]) -> bool {
 impl Cli {
     pub fn run(self, matches: &clap::ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
         crate::ssh::set_key_passphrase(self.ssh_passphrase.clone());
+        crate::network::set_network_flag(self.network_flag.clone());
         let json = self.json;
 
         if self.version {
@@ -426,6 +496,15 @@ impl Cli {
             }
         }
         crate::telemetry::maybe_send(telemetry_command(&command), self.ci, &display_version());
+        // With TAKO_CLIENT_IDENTITY, network commands act as that client for
+        // this process only; its keys stay in a private temporary directory.
+        // Commands that need no network, several of which run project code,
+        // never write the keys at all.
+        let _identity = if uses_network_identity(&command) {
+            crate::network::identity::activate_from_env()?
+        } else {
+            None
+        };
 
         match command {
             Commands::Version => print_version(json),
@@ -450,106 +529,96 @@ impl Cli {
                 match command {
                     None => {
                         rt.block_on(commands::dev::run(
-                            DEV_PUBLIC_PORT,
                             args.variant,
                             args.tunnel,
                             args.restart,
                             None,
                             self.config.as_deref(),
                             args.background,
+                            args.env.as_deref().unwrap_or("development"),
                         ))?;
                         Ok(())
                     }
                     Some(DevSubcommands::Run(cmd)) => {
                         rt.block_on(commands::dev::run(
-                            DEV_PUBLIC_PORT,
                             args.variant,
                             args.tunnel,
                             args.restart,
                             Some(cmd),
                             self.config.as_deref(),
                             args.background,
+                            args.env.as_deref().unwrap_or("development"),
                         ))?;
                         Ok(())
                     }
                     Some(DevSubcommands::Stop { name, all }) => {
-                        rt.block_on(commands::dev::stop(name, all, self.config.as_deref()))?;
+                        rt.block_on(commands::dev::stop(
+                            name,
+                            all,
+                            self.config.as_deref(),
+                            args.env.as_deref(),
+                        ))?;
                         json_success(json, "dev")
                     }
                     Some(DevSubcommands::List) => {
-                        rt.block_on(commands::dev::ls())?;
+                        rt.block_on(commands::dev::ls(args.env.as_deref()))?;
                         Ok(())
                     }
                 }
             }
             Commands::Doctor => {
                 let rt = tokio::runtime::Runtime::new()?;
-                rt.block_on(commands::doctor::run())
+                rt.block_on(commands::doctor::run(self.config.as_deref()))
             }
-            Commands::Network(cmd) => commands::network::run(cmd, self.config.as_deref()),
-            Commands::Connect { network } => {
-                commands::network::connect(network.as_deref(), self.config.as_deref())
-            }
-            Commands::Disconnect { network } => {
-                commands::network::disconnect(network.as_deref(), self.config.as_deref())
-            }
-            Commands::Ssh {
-                server,
-                network,
-                command,
-            } => commands::network::ssh(
-                &server,
-                network.as_deref(),
-                self.config.as_deref(),
-                &command,
-            ),
-            Commands::Secrets(cmd) => {
-                let emit_generic = json && !matches!(cmd, secret::SecretCommands::List);
-                secret::run(cmd, self.config.as_deref())?;
-                if emit_generic {
-                    json_success(true, "secrets")
-                } else {
-                    Ok(())
-                }
-            }
-            Commands::Storages(cmd) => {
-                storage::run(cmd, self.config.as_deref())?;
-                json_success(json, "storages")
-            }
-            Commands::Backups(cmd) => {
+            Commands::Network(cmd) => commands::network::run(cmd),
+            Commands::Connect { network } => commands::network::connect(network.as_deref()),
+            Commands::Disconnect { network } => commands::network::disconnect(network.as_deref()),
+            Commands::Ssh { server, command } => commands::network::ssh(&server, None, &command),
+            Commands::Secret(cmd) => {
                 let emit_generic = json
                     && !matches!(
                         cmd,
-                        backups::BackupCommands::List { .. }
-                            | backups::BackupCommands::Status { .. }
+                        secret::SecretCommands::List | secret::SecretCommands::Clear { .. }
                     );
-                backups::run(cmd, self.config.as_deref())?;
+                secret::run(cmd, self.config.as_deref())?;
                 if emit_generic {
-                    json_success(true, "backups")
+                    json_success(true, "secret")
                 } else {
                     Ok(())
                 }
             }
-            Commands::Credentials { command } => {
+            Commands::Storage(cmd) => {
+                storage::run(cmd, self.config.as_deref())?;
+                json_success(json, "storage")
+            }
+            Commands::Db(cmd) => {
+                // Each subcommand prints its own JSON result.
+                db::run(cmd, self.config.as_deref())
+            }
+            Commands::Kv(cmd) => {
+                // Each subcommand prints its own JSON result.
+                kv::run(cmd, self.config.as_deref())
+            }
+            Commands::Credential { command } => {
                 let emit_generic =
                     json && !matches!(command, None | Some(credentials::CredentialCommands::List));
                 credentials::run(command, self.config.as_deref())?;
                 if emit_generic {
-                    json_success(true, "credentials")
+                    json_success(true, "credential")
                 } else {
                     Ok(())
                 }
             }
-            Commands::Releases(cmd) => {
+            Commands::Release(cmd) => {
                 let emit_generic = json && !matches!(cmd, releases::ReleaseCommands::List { .. });
                 releases::run(cmd, self.config.as_deref())?;
                 if emit_generic {
-                    json_success(true, "releases")
+                    json_success(true, "release")
                 } else {
                     Ok(())
                 }
             }
-            Commands::Workflows(cmd) => workflows::run(cmd, self.config.as_deref()),
+            Commands::Workflow(cmd) => workflows::run(cmd, self.config.as_deref()),
             Commands::Upgrade => {
                 upgrade::run()?;
                 json_success(json, "upgrade")
@@ -578,17 +647,22 @@ impl Cli {
                 yes,
                 force,
                 description,
+            } => commands::deploy::run(
+                env.as_deref(),
+                yes,
+                force,
+                description.as_deref(),
+                self.config.as_deref(),
+            ),
+            Commands::Delete {
+                env,
+                server,
+                yes,
+                service,
             } => {
-                commands::deploy::run(
-                    env.as_deref(),
-                    yes,
-                    force,
-                    description.as_deref(),
-                    self.config.as_deref(),
-                )?;
-                json_success(json, "deploy")
-            }
-            Commands::Delete { env, server, yes } => {
+                if let Some(service) = service {
+                    return Err(format!("Cannot delete app '{service}' individually: it belongs to a Compose application group. Remove the service from the Compose file and redeploy, or delete the whole group.").into());
+                }
                 delete::run(
                     env.as_deref(),
                     server.as_deref(),
@@ -596,6 +670,38 @@ impl Cli {
                     self.config.as_deref(),
                 )?;
                 json_success(json, "delete")
+            }
+            Commands::Start {
+                service,
+                env,
+                server,
+                app,
+            } => {
+                commands::lifecycle::run(
+                    true,
+                    service.as_deref(),
+                    env.as_deref(),
+                    server.as_deref(),
+                    app.as_deref(),
+                    self.config.as_deref(),
+                )?;
+                json_success(json, "start")
+            }
+            Commands::Stop {
+                service,
+                env,
+                server,
+                app,
+            } => {
+                commands::lifecycle::run(
+                    false,
+                    service.as_deref(),
+                    env.as_deref(),
+                    server.as_deref(),
+                    app.as_deref(),
+                    self.config.as_deref(),
+                )?;
+                json_success(json, "stop")
             }
             Commands::Scale {
                 instances,

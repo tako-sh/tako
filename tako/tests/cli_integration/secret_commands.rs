@@ -48,11 +48,11 @@ main = "index.ts"
     )
     .unwrap();
 
-    let output = run_tako(&["secrets", "list"], &project_dir);
+    let output = run_tako(&["secret", "list"], &project_dir);
 
     assert!(
         output.status.success(),
-        "tako secrets list failed: {}",
+        "tako secret list failed: {}",
         stderr_str(&output)
     );
 
@@ -74,7 +74,7 @@ fn test_secret_ls_prints_table_without_section_heading() {
     write_secret_test_tako_toml(&project_dir);
 
     let set_output = run_tako_with_stdin_and_env(
-        &["secrets", "set", "API_KEY", "--env", "production"],
+        &["secret", "set", "API_KEY", "--env", "production"],
         &project_dir,
         "secret123\n",
         &home,
@@ -87,12 +87,12 @@ fn test_secret_ls_prints_table_without_section_heading() {
         stderr_str(&set_output)
     );
 
-    let output = run_tako_with_env(&["secrets", "list"], &project_dir, &home, &tako_home);
+    let output = run_tako_with_env(&["secret", "list"], &project_dir, &home, &tako_home);
     let combined = format!("{}{}", stdout_str(&output), stderr_str(&output));
 
     assert!(
         output.status.success(),
-        "tako secrets list failed: {}",
+        "tako secret list failed: {}",
         combined
     );
     assert!(
@@ -120,7 +120,7 @@ fn test_secret_set_reads_from_stdin() {
     // Set a secret - value comes from stdin
     let output = run_tako_with_stdin(
         &[
-            "secrets",
+            "secret",
             "set",
             "API_KEY",
             "--env",
@@ -139,7 +139,7 @@ fn test_secret_set_reads_from_stdin() {
         stderr_str(&output)
     );
 
-    let secrets_path = project_dir.join(".tako").join("secrets.local.json");
+    let secrets_path = project_dir.join(".tako").join("state.local.json");
     assert!(secrets_path.exists(), "secrets file should be created");
 
     let raw = fs::read_to_string(&secrets_path).expect("read secrets file");
@@ -172,7 +172,7 @@ fn test_secret_set_reads_multiline_value_from_stdin() {
 
     let secret_value = "-----BEGIN TOKEN-----\nline-one\nline-two\n-----END TOKEN-----\n";
     let output = run_tako_with_stdin_and_env(
-        &["secrets", "set", "PRIVATE_TOKEN", "--env", "production"],
+        &["secret", "set", "PRIVATE_TOKEN", "--env", "production"],
         &project_dir,
         secret_value,
         &home,
@@ -186,7 +186,7 @@ fn test_secret_set_reads_multiline_value_from_stdin() {
         stderr_str(&output)
     );
 
-    let raw = fs::read_to_string(project_dir.join(".tako").join("secrets.local.json"))
+    let raw = fs::read_to_string(project_dir.join(".tako").join("state.local.json"))
         .expect("read secrets file");
     let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse secrets json");
     let key_id = parsed["values"]["production"]["key_id"]
@@ -211,7 +211,7 @@ fn test_secret_set_omits_expiry_when_not_provided() {
     write_secret_test_tako_toml(&project_dir);
 
     let output = run_tako_with_stdin(
-        &["secrets", "set", "API_KEY", "--env", "production"],
+        &["secret", "set", "API_KEY", "--env", "production"],
         &project_dir,
         "secret123\n",
     );
@@ -223,7 +223,7 @@ fn test_secret_set_omits_expiry_when_not_provided() {
         stderr_str(&output)
     );
 
-    let raw = fs::read_to_string(project_dir.join(".tako").join("secrets.local.json"))
+    let raw = fs::read_to_string(project_dir.join(".tako").join("state.local.json"))
         .expect("read secrets file");
     let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse secrets json");
     assert!(
@@ -241,7 +241,7 @@ fn test_secret_set_requires_env_when_non_interactive() {
 
     write_secret_test_tako_toml(&project_dir);
 
-    let output = run_tako_with_stdin(&["secrets", "set", "API_KEY"], &project_dir, "secret123\n");
+    let output = run_tako_with_stdin(&["secret", "set", "API_KEY"], &project_dir, "secret123\n");
     let combined = format!("{}{}", stdout_str(&output), stderr_str(&output));
 
     assert!(
@@ -293,7 +293,7 @@ fn test_secret_key_import_reads_bundle_from_stdin() {
     let raw_key = [7u8; 32];
     let key_b64 = BASE64.encode(raw_key);
     let payload = serde_json::to_vec(&serde_json::json!({
-        "version": 1,
+        "version": 0,
         "id": key_id,
         "key": key_b64,
     }))
@@ -301,7 +301,7 @@ fn test_secret_key_import_reads_bundle_from_stdin() {
     let bundle = format!("{}\n", BASE64_URL.encode(payload));
 
     let output = run_tako_with_stdin_and_env(
-        &["secrets", "key", "import"],
+        &["secret", "key", "import"],
         &project_dir,
         &bundle,
         &home,
@@ -358,7 +358,7 @@ fn test_secret_key_import_accepts_env_for_exported_key() {
     let raw_key = [7u8; 32];
     let key_b64 = BASE64.encode(raw_key);
     let payload = serde_json::to_vec(&serde_json::json!({
-        "version": 1,
+        "version": 0,
         "id": key_id,
         "key": key_b64,
     }))
@@ -366,7 +366,7 @@ fn test_secret_key_import_accepts_env_for_exported_key() {
     let bundle = format!("{}\n", BASE64_URL.encode(payload));
 
     let output = run_tako_with_stdin_and_env(
-        &["secrets", "key", "import", "--env", "production"],
+        &["secret", "key", "import", "--env", "production"],
         &project_dir,
         &bundle,
         &home,
@@ -404,7 +404,7 @@ fn test_secret_key_import_passphrase_initializes_environment_key() {
 
     let output = run_tako_with_stdin_and_env(
         &[
-            "secrets",
+            "secret",
             "key",
             "import",
             "--passphrase",
@@ -430,7 +430,7 @@ fn test_secret_key_import_passphrase_initializes_environment_key() {
     );
 
     let secrets_json: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(project_dir.join(".tako/secrets.local.json")).unwrap(),
+        &fs::read_to_string(project_dir.join(".tako/state.local.json")).unwrap(),
     )
     .unwrap();
     let key_id = secrets_json["values"]["production"]["key_id"]
@@ -438,7 +438,7 @@ fn test_secret_key_import_passphrase_initializes_environment_key() {
         .expect("production key id");
     let expected_key = pbkdf2::pbkdf2_hmac_array::<sha2::Sha256, 32>(
         b"correct horse battery staple",
-        format!("tako-secrets-v1:{key_id}").as_bytes(),
+        format!("tako-secrets-v0:{key_id}").as_bytes(),
         600_000,
     );
 
@@ -452,9 +452,18 @@ fn test_secret_key_import_passphrase_initializes_environment_key() {
 fn test_secret_sync_requires_network_even_without_local_secrets() {
     let temp = TempDir::new().unwrap();
     write_secret_test_tako_toml(temp.path());
-    let output = run_tako(&["secrets", "sync", "--env", "production"], temp.path());
+    let output = run_tako_with_env(
+        &["secret", "sync", "--env", "production"],
+        temp.path(),
+        temp.path(),
+        &temp.path().join("tako-home"),
+    );
     assert!(!output.status.success());
-    assert!(stderr_str(&output).contains("network ID in tako.toml"));
+    assert!(
+        stderr_str(&output).contains("No network on this machine"),
+        "{}",
+        stderr_str(&output)
+    );
 }
 
 #[test]
@@ -470,14 +479,14 @@ fn test_secret_sync_reports_network_failure_and_preserves_draft() {
     )
     .unwrap();
     let output = run_tako_with_stdin_and_env(
-        &["secrets", "set", "API_KEY", "--env", "production"],
+        &["secret", "set", "API_KEY", "--env", "production"],
         project,
         "local-draft",
         &fixture.home,
         &fixture.tako_home,
     );
     assert!(output.status.success(), "{}", stderr_str(&output));
-    let path = project.join(".tako/secrets.local.json");
+    let path = project.join(".tako/state.local.json");
     let before = fs::read(&path).unwrap();
     let draft: serde_json::Value = serde_json::from_slice(&before).unwrap();
     assert_eq!(
@@ -489,7 +498,7 @@ fn test_secret_sync_reports_network_failure_and_preserves_draft() {
         fixture.profile.snapshot.network.id.to_string()
     );
     let output = run_tako_with_env(
-        &["secrets", "sync", "--env", "production"],
+        &["secret", "sync", "--env", "production"],
         project,
         &fixture.home,
         &fixture.tako_home,

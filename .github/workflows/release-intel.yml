@@ -53,9 +53,9 @@ jobs:
           rustup toolchain install stable --profile minimal --target x86_64-apple-darwin
           rustup default stable
 
-      - name: Install libvips
+      - name: Install image codec build tools
         if: steps.release.outputs.current == 'true'
-        run: sh scripts/install-libvips-runtime.sh
+        run: sh scripts/install-image-build-deps.sh
 
       - name: Build and test
         if: steps.release.outputs.current == 'true'
@@ -114,6 +114,12 @@ jobs:
         with:
           name: signed-bin-tako-darwin-x86_64
           path: signed-dist
+
+      - name: Sign release checksums
+        env:
+          TAKO_SERVER_RELEASE_SIGNING_KEY_PEM: ${{ secrets.TAKO_SERVER_RELEASE_SIGNING_KEY_PEM }}
+          TAKO_RELEASE_MLDSA65_SIGNING_KEY_PEM: ${{ secrets.TAKO_RELEASE_MLDSA65_SIGNING_KEY_PEM }}
+        run: python3 -I scripts/sign-release.py signed-dist
 
       - name: Publish if release is still current
         env:

@@ -21,7 +21,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="fail if the shipped installer is stale")
     args = parser.parse_args()
+    verifier = (ROOT / "release-verifier.py").read_bytes().rstrip()
     generated = b"".join((ROOT / "server-installer" / name).read_bytes() for name in PARTS)
+    generated = generated.replace(b"@TAKO_RELEASE_VERIFIER@", verifier)
+    cli = ROOT / "install-tako.sh"
+    current = cli.read_bytes()
+    start = current.index(b"\n", current.index(b"<<'TAKO_RELEASE_VERIFIER_PY'")) + 1
+    end = current.index(b"\nTAKO_RELEASE_VERIFIER_PY", start)
+    updated = current[:start] + verifier + current[end:]
+    if args.check and updated != current:
+        parser.exit(1, "CLI release verifier is stale; run python3 scripts/build-server-installer.py\n")
+    if not args.check:
+        cli.write_bytes(updated)
     destination = ROOT / "install-tako-server.sh"
     if args.check:
         if destination.read_bytes() != generated:

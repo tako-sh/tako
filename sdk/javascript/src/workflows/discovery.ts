@@ -8,7 +8,7 @@ import type { ModuleLoader } from "../tako/module-loaders";
  *     handler and opts are read directly from the object.
  *   - A plain function — registered with empty opts.
  *
- * Nested directories are not scanned in v1 — flat structure only.
+ * Nested directories are not scanned; discovery uses a flat structure.
  */
 
 import { readdir, stat } from "node:fs/promises";

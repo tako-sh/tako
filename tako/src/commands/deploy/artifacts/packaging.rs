@@ -34,6 +34,7 @@ pub(super) async fn build_target_artifacts(
     env: &str,
     target_groups: &[ArtifactBuildGroup],
     server_workflow_targets: &BTreeMap<&str, String>,
+    secret_names: &[String],
     stages: &[BuildStage],
     excludes: &[String],
     assets: &[String],
@@ -93,7 +94,7 @@ pub(super) async fn build_target_artifacts(
                 if runtime == BuildAdapter::Bun {
                     install_js_dependencies(&workspace, &app, package_manager)?;
                     manifest.sdk = detect_release_sdk(runtime.id(), &app, &workspace);
-                    generate_js(&app, config, env, &manifest.secret_names)?;
+                    generate_js(&app, config, env, secret_names)?;
                 }
                 let go_env = match (runtime, target) {
                     (BuildAdapter::Go, NativeTarget::LinuxX86_64Glibc) => &[

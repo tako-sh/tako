@@ -14,6 +14,27 @@ pub(super) struct Fixture {
     pub keys: LocalDeviceKeys,
     pub admin: LocalDeviceKeys,
 }
+
+pub(super) fn leases(
+    snapshot: &RegistrySnapshot,
+    now: u64,
+) -> std::collections::BTreeMap<tako_network::DeviceId, tako_network::transport::Lease> {
+    snapshot
+        .members
+        .iter()
+        .map(|member| {
+            (
+                member.device_id.clone(),
+                tako_network::transport::Lease::issue(
+                    tako_network::RequestId::random().unwrap(),
+                    now,
+                    None,
+                )
+                .unwrap(),
+            )
+        })
+        .collect()
+}
 impl Fixture {
     pub fn new() -> Self {
         let network_id = NetworkId::random().unwrap();
@@ -21,12 +42,7 @@ impl Fixture {
         let keys = LocalDeviceKeys::generate().unwrap();
         let admin_id = admin.device_id(&network_id, DeviceKind::Laptop).unwrap();
         let server_id = keys.device_id(&network_id, DeviceKind::Server).unwrap();
-        let mut rights = Permissions {
-            network_admin: true,
-            server_admin: true,
-            ..Default::default()
-        };
-        rights.ssh_user = Some("tako".parse().unwrap());
+        let rights = Permissions::Full;
         let root = Member {
             network_id: network_id.clone(),
             device_id: admin_id.clone(),
@@ -40,10 +56,11 @@ impl Fixture {
             kind: MemberKind::Laptop,
             permissions: rights.clone(),
             approved_by: None,
-            independent_admin: false,
+            independent_root: false,
             wg_verified: true,
             created_at: 1,
             expires_at: None,
+            client: Some("operator".parse().unwrap()),
         };
         let server = Member {
             network_id: network_id.clone(),
@@ -66,10 +83,11 @@ impl Fixture {
             }),
             permissions: rights,
             approved_by: None,
-            independent_admin: true,
+            independent_root: true,
             wg_verified: true,
             created_at: 1,
             expires_at: None,
+            client: None,
         };
         let network = NetworkDescriptor {
             name: "test".parse().unwrap(),
@@ -77,7 +95,7 @@ impl Fixture {
             initial_admin: admin_id,
         };
         let config = NodeConfig {
-            version: 1,
+            version: 0,
             network: network.clone(),
             server_id,
             bootstrap: RegistrySnapshot {
@@ -105,15 +123,22 @@ impl Fixture {
             admin,
         }
     }
+    /// Record a denial as another replica would, without `plan_revocation`'s
+    /// refusal to revoke oneself or the last full client.
     pub fn revoke(&self, snapshot: &mut RegistrySnapshot, target: &tako_network::DeviceId) {
-        let revocation = snapshot
-            .plan_revocation(
-                RevocationId::random().unwrap(),
-                &self.config.network.initial_admin,
-                target,
-                2,
-            )
+        let member = snapshot
+            .members
+            .iter()
+            .find(|member| &member.device_id == target)
             .unwrap();
+        let revocation = tako_network::Revocation::of(
+            RevocationId::random().unwrap(),
+            member,
+            self.config.network.initial_admin.clone(),
+            [self.config.server_id.clone()].into(),
+            2,
+        )
+        .unwrap();
         snapshot.revocations.push(revocation);
     }
 }
@@ -156,6 +181,7 @@ fn node_config_fullchain_unknown_fields_and_unsafe_paths() {
         "local-services-owner.json",
         "local-services-export.lock",
         "runtime.db-wal",
+        "runtime.redb",
         "agent-process-lock",
         "api-token",
     ] {
@@ -172,7 +198,15 @@ fn node_config_fullchain_unknown_fields_and_unsafe_paths() {
 fn helper_projection_revokes_peers_and_ssh_on_self_revocation() {
     let fixture = Fixture::new();
     let mut snapshot = fixture.config.bootstrap.clone();
-    let desired = projection::desired(&fixture.config, &fixture.keys, &snapshot, 2, false).unwrap();
+    let desired = projection::desired(
+        &fixture.config,
+        &fixture.keys,
+        &snapshot,
+        &super::tests::leases(&snapshot, 2),
+        2,
+        false,
+    )
+    .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&desired).unwrap();
     assert_eq!(value["ssh_port"], 22);
     assert_eq!(value["peers"].as_array().unwrap().len(), 1);
@@ -181,7 +215,15 @@ fn helper_projection_revokes_peers_and_ssh_on_self_revocation() {
     assert!(value["peers"][0].get("endpoint").is_none());
     assert!(value.get("ssh_authorizations").is_none());
     fixture.revoke(&mut snapshot, &fixture.config.server_id);
-    let bytes = projection::desired(&fixture.config, &fixture.keys, &snapshot, 2, false).unwrap();
+    let bytes = projection::desired(
+        &fixture.config,
+        &fixture.keys,
+        &snapshot,
+        &super::tests::leases(&snapshot, 2),
+        2,
+        false,
+    )
+    .unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["peers"],
         serde_json::json!([])
@@ -189,15 +231,57 @@ fn helper_projection_revokes_peers_and_ssh_on_self_revocation() {
 }
 
 #[test]
-fn cached_projection_does_not_map_other_ssh_users_to_tako() {
+fn deploy_clients_are_neither_peers_nor_shell_users() {
     let fixture = Fixture::new();
     let mut snapshot = fixture.config.bootstrap.clone();
-    snapshot.members[0].permissions.ssh_user = Some("app".parse().unwrap());
-    let bytes = projection::desired(&fixture.config, &fixture.keys, &snapshot, 2, false).unwrap();
+    let network_id = snapshot.network.id.clone();
+    let ci = LocalDeviceKeys::generate().unwrap();
+    let request = ci
+        .enrollment_request(
+            Some(network_id.clone()),
+            DeviceKind::Laptop,
+            "ci".parse().unwrap(),
+        )
+        .unwrap();
+    snapshot.members.push(Member {
+        network_id: network_id.clone(),
+        device_id: request.device_id_for(&network_id).unwrap(),
+        request,
+        kind: MemberKind::Laptop,
+        permissions: Permissions::Deploy(["shop/production".parse().unwrap()].into()),
+        approved_by: Some(snapshot.network.initial_admin.clone()),
+        independent_root: false,
+        wg_verified: true,
+        created_at: 1,
+        expires_at: None,
+        client: Some("ci".parse().unwrap()),
+    });
+    let bytes = projection::desired(
+        &fixture.config,
+        &fixture.keys,
+        &snapshot,
+        &super::tests::leases(&snapshot, 2),
+        2,
+        false,
+    )
+    .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(value["peers"][0].get("ssh_user").is_none());
-    assert!(value["peers"][0].get("ssh_public_key").is_none());
-    let bytes = projection::desired(&fixture.config, &fixture.keys, &snapshot, 2, true).unwrap();
+    let peers = value["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1, "only the full laptop peers");
+    assert_eq!(
+        peers[0]["device_id"],
+        snapshot.network.initial_admin.to_string()
+    );
+    assert_eq!(peers[0]["ssh_user"], "tako");
+    let bytes = projection::desired(
+        &fixture.config,
+        &fixture.keys,
+        &snapshot,
+        &super::tests::leases(&snapshot, 2),
+        2,
+        true,
+    )
+    .unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["peers"],
         serde_json::json!([])
@@ -234,6 +318,14 @@ fn generated_corrosion_toml_uses_exact_local_api_and_mutual_tls() {
         Some("offline-fixture-token")
     );
     assert_eq!(value["gossip"]["plaintext"].as_bool(), Some(false));
+    assert_eq!(
+        value["gossip"]["idle_timeout_secs"].as_integer(),
+        Some(tako_network::corrosion::GOSSIP_IDLE_TIMEOUT_SECS.into())
+    );
+    assert_eq!(
+        value["perf"]["max_sync_backoff"].as_integer(),
+        Some(tako_network::corrosion::MAX_SYNC_BACKOFF_SECS.into())
+    );
     assert_eq!(value["gossip"]["tls"]["insecure"].as_bool(), Some(false));
     assert_eq!(
         value["gossip"]["tls"]["key_file"],
@@ -248,7 +340,7 @@ fn generated_corrosion_toml_uses_exact_local_api_and_mutual_tls() {
 }
 
 #[derive(Clone)]
-struct MemoryStore(Rc<RefCell<RegistrySnapshot>>);
+pub(super) struct MemoryStore(pub(super) Rc<RefCell<RegistrySnapshot>>);
 impl RegistryStore for MemoryStore {
     fn snapshot(&mut self) -> RuntimeResult<RegistrySnapshot> {
         Ok(self.0.borrow().clone())
@@ -315,8 +407,13 @@ fn actual_method_path_and_nonce_are_checked_by_guarded_runtime() {
         boot_id: BootId::random().unwrap(),
         limits: RuntimeLimits::default(),
     };
-    let mut runtime =
-        ServerRuntime::open(guard, fixture.keys, config, &temp.path().join("runtime.db")).unwrap();
+    let mut runtime = ServerRuntime::open(
+        guard,
+        fixture.keys,
+        config,
+        &temp.path().join("runtime.redb"),
+    )
+    .unwrap();
     let signed = tako_network::api::SignedRequest::sign(
         &fixture.admin,
         fixture.config.network.id.clone(),
@@ -328,20 +425,20 @@ fn actual_method_path_and_nonce_are_checked_by_guarded_runtime() {
     .unwrap();
     assert!(
         runtime
-            .handle(signed.clone(), "GET", "/v1/network/snapshot", 2)
+            .handle(signed.clone(), "GET", "/v0/network/snapshot", 2)
             .is_err()
     );
     assert!(
         runtime
-            .handle(signed.clone(), "POST", "/v1/network/revoke", 2)
+            .handle(signed.clone(), "POST", "/v0/network/revoke", 2)
             .is_err()
     );
     runtime
-        .handle(signed.clone(), "POST", "/v1/network/snapshot", 2)
+        .handle(signed.clone(), "POST", "/v0/network/snapshot", 2)
         .unwrap();
     assert!(
         runtime
-            .handle(signed, "POST", "/v1/network/snapshot", 2)
+            .handle(signed, "POST", "/v0/network/snapshot", 2)
             .is_err()
     );
 }
@@ -390,6 +487,14 @@ fn isolated_repair_config_uses_only_loopback_and_no_gossip_seeds() {
     assert_eq!(config["gossip"]["client_addr"].as_str(), Some("[::1]:0"));
     assert!(config["gossip"]["bootstrap"].as_array().unwrap().is_empty());
     assert_eq!(config["gossip"]["plaintext"].as_bool(), Some(false));
+    assert_eq!(
+        config["gossip"]["idle_timeout_secs"].as_integer(),
+        Some(tako_network::corrosion::GOSSIP_IDLE_TIMEOUT_SECS.into())
+    );
+    assert_eq!(
+        config["perf"]["max_sync_backoff"].as_integer(),
+        Some(tako_network::corrosion::MAX_SYNC_BACKOFF_SECS.into())
+    );
     assert_eq!(config["gossip"]["tls"]["insecure"].as_bool(), Some(false));
     assert_eq!(
         &*directory.read("corrosion-ca.pem", 16 * 1024).unwrap(),
@@ -400,7 +505,15 @@ fn isolated_repair_config_uses_only_loopback_and_no_gossip_seeds() {
     // No live gossip issuer remains. Local repair does not depend on recovering
     // positive membership or generating a new issuer to trust.
     assert!(projection::gossip(&fixture.config, &denied, 3).is_err());
-    let desired = projection::desired(&fixture.config, &fixture.keys, &denied, 3, true).unwrap();
+    let desired = projection::desired(
+        &fixture.config,
+        &fixture.keys,
+        &denied,
+        &super::tests::leases(&denied, 3),
+        3,
+        true,
+    )
+    .unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&desired).unwrap()["peers"],
         serde_json::json!([])
@@ -459,7 +572,7 @@ fn guarded_runtime_retries_exact_durable_denial_after_local_store_recovers() {
                 boot_id: BootId::random().unwrap(),
                 limits: RuntimeLimits::default(),
             },
-            &temp.path().join("runtime.db"),
+            &temp.path().join("runtime.redb"),
         )
         .unwrap()
     };
@@ -481,7 +594,7 @@ fn guarded_runtime_retries_exact_durable_denial_after_local_store_recovers() {
     let mut runtime = open();
     assert!(
         runtime
-            .handle(sign(id.clone(), 2), "POST", "/v1/network/revoke", 2)
+            .handle(sign(id.clone(), 2), "POST", "/v0/network/revoke", 2)
             .is_err()
     );
     assert!(backend.borrow().revocations.is_empty());
@@ -491,7 +604,7 @@ fn guarded_runtime_retries_exact_durable_denial_after_local_store_recovers() {
     assert!(runtime.desired_host_state(3).unwrap().peers.is_empty());
     fail.set(false); // models isolated loopback SQL becoming available, no WG grant
     let RpcResponse::Revoked(revocation) = runtime
-        .handle(sign(id.clone(), 3), "POST", "/v1/network/revoke", 3)
+        .handle(sign(id.clone(), 3), "POST", "/v0/network/revoke", 3)
         .unwrap()
     else {
         panic!("wrong response")
@@ -504,7 +617,7 @@ fn guarded_runtime_retries_exact_durable_denial_after_local_store_recovers() {
         runtime.handle(
             sign(RevocationId::random().unwrap(), 4),
             "POST",
-            "/v1/network/revoke",
+            "/v0/network/revoke",
             4
         ),
         Err(RuntimeError::Denied)
@@ -541,8 +654,15 @@ fn helper_projection_pins_custom_local_ssh_port_during_isolation() {
     info.ssh_port = 2200;
     snapshot.members.insert(0, peer);
     for isolate in [false, true] {
-        let bytes =
-            projection::desired(&fixture.config, &fixture.keys, &snapshot, 2, isolate).unwrap();
+        let bytes = projection::desired(
+            &fixture.config,
+            &fixture.keys,
+            &snapshot,
+            &super::tests::leases(&snapshot, 2),
+            2,
+            isolate,
+        )
+        .unwrap();
         let desired: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(desired["ssh_port"], 2222);
         assert_eq!(desired["listen_port"], 443);
@@ -558,7 +678,15 @@ fn helper_projection_pins_custom_local_ssh_port_during_isolation() {
         }
     }
     fixture.revoke(&mut snapshot, &fixture.config.server_id);
-    let bytes = projection::desired(&fixture.config, &fixture.keys, &snapshot, 3, false).unwrap();
+    let bytes = projection::desired(
+        &fixture.config,
+        &fixture.keys,
+        &snapshot,
+        &super::tests::leases(&snapshot, 3),
+        3,
+        false,
+    )
+    .unwrap();
     let desired: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(desired["ssh_port"], 2222);
     assert_eq!(desired["peers"], serde_json::json!([]));
@@ -604,7 +732,7 @@ fn trusted_authority_recheck_does_not_replay_or_consume_the_original_nonce() {
             boot_id: BootId::random().unwrap(),
             limits: RuntimeLimits::default(),
         },
-        &temp.path().join("runtime.db"),
+        &temp.path().join("runtime.redb"),
     )
     .unwrap();
     let signed = SignedRequest::sign(
@@ -622,7 +750,7 @@ fn trusted_authority_recheck_does_not_replay_or_consume_the_original_nonce() {
     )
     .unwrap();
     let original = runtime
-        .handle(signed.clone(), "POST", "/v1/network/authorize", 2)
+        .handle(signed.clone(), "POST", "/v0/network/authorize", 2)
         .unwrap();
     let current = runtime.desired_host_state(500).unwrap().snapshot;
     let (control, _, _) = lifecycle::Control::new();
@@ -634,13 +762,7 @@ fn trusted_authority_recheck_does_not_replay_or_consume_the_original_nonce() {
         assert!(matches!(rechecked, RpcResponse::Authorized { .. }));
     }
     assert_eq!(*backend.borrow(), snapshot); // no registry mutation
-    let db = rusqlite::Connection::open_with_flags(
-        temp.path().join("runtime.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    let nonces: i64 = db
-        .query_row("SELECT count(*) FROM consumed_nonces", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(nonces, 1); // first authentication only
+    drop(runtime);
+    let journal = tako_network::runtime::verify_journal(&temp.path().join("runtime.redb")).unwrap();
+    assert_eq!(journal.consumed_nonces, 1); // first authentication only
 }

@@ -1,15 +1,18 @@
 //! Bounded, signed native RPC messages shared by clients and server transports.
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     AppEnv, DeviceId, DeviceKind, EnrollmentRequest, LocalDeviceKeys, MemberKind, NetworkId,
     NetworkPublicProfile, PendingApprovalProfile, Permissions, RegistrySnapshot, RequestId,
-    Revocation, RevocationId, SshPublicKey, WgChallenge, WgProof,
+    Revocation, RevocationId, WgChallenge, WgProof,
 };
 
-pub const RPC_NAMESPACE: &str = "tako-network-rpc-v1";
-pub const MAX_RPC_BYTES: usize = 128 * 1024;
-pub const MAX_SIGNATURE_BYTES: usize = 2048;
+pub const RPC_NAMESPACE: &str = "tako-network-rpc-v0";
+// A maximum-size admission record still needs the outer hybrid signature and
+// RPC framing. Keep the record/storage limits independent of transport overhead.
+pub const MAX_RPC_BYTES: usize = crate::corrosion::MAX_RECORD_BYTES + 16 * 1024;
+pub const MAX_SIGNATURE_BYTES: usize = crate::signature::MAX_SIGNATURE_BYTES;
 /// Largest body a native management listener relays to a client. Snapshot
 /// readers must accept at least this much; the registry projection inside is
 /// bounded by `corrosion::MAX_REGISTRY_BYTES`.
@@ -42,10 +45,41 @@ pub enum RuntimeError {
     Corrosion(&'static str),
     #[error("local runtime database error: {0}")]
     Database(#[from] rusqlite::Error),
+    #[error("local runtime journal error: {0}")]
+    Journal(#[from] redb::Error),
     #[error("runtime I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid runtime JSON: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+macro_rules! journal_errors {
+    ($($error:ty),*) => {$(
+        impl From<$error> for RuntimeError {
+            fn from(error: $error) -> Self {
+                Self::Journal(error.into())
+            }
+        }
+    )*};
+}
+journal_errors!(
+    redb::DatabaseError,
+    redb::TransactionError,
+    redb::TableError,
+    redb::StorageError,
+    redb::CommitError,
+    redb::SetDurabilityError
+);
+
+impl RuntimeError {
+    /// The journal failed to write to disk. redb then refuses every later
+    /// write until the database is opened again.
+    pub fn journal_needs_reopen(&self) -> bool {
+        matches!(
+            self,
+            Self::Journal(redb::Error::Io(_) | redb::Error::PreviousIo)
+        )
+    }
 }
 
 /// The commitment binds an authenticated identity to one management operation.
@@ -108,6 +142,9 @@ pub struct ApproveRequest {
     pub permissions: Permissions,
     pub expires_at: u64,
     pub member_expires_at: Option<u64>,
+    /// The client name a laptop is admitted under. Servers have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<crate::DeviceName>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +155,9 @@ pub struct ApproveRequest {
     deny_unknown_fields
 )]
 pub enum RpcRequest {
+    WireguardKey {
+        generation: RequestId,
+    },
     Authorize {
         action: ManagementAction,
     },
@@ -133,10 +173,10 @@ pub enum RpcRequest {
         proof: WgProof,
     },
     Snapshot,
-    PullSecrets {
+    PullRecords {
         scope: Option<AppEnv>,
     },
-    PublishSecret(Box<crate::shared::SecretMutation>),
+    PublishRecord(Box<crate::shared::RecordMutation>),
     Revoke {
         id: RevocationId,
         target: DeviceId,
@@ -146,16 +186,17 @@ pub enum RpcRequest {
 impl RpcRequest {
     pub fn path(&self) -> &'static str {
         match self {
-            Self::Authorize { .. } => "/v1/network/authorize",
-            Self::CreateInvitation(_) => "/v1/network/invitation/create",
-            Self::ClaimInvitation(_) => "/v1/network/invitation/claim",
-            Self::Approve(_) => "/v1/network/approve",
-            Self::Begin { .. } => "/v1/network/begin",
-            Self::Complete { .. } => "/v1/network/complete",
-            Self::Snapshot => "/v1/network/snapshot",
-            Self::PullSecrets { .. } => "/v1/network/secrets/pull",
-            Self::PublishSecret(_) => "/v1/network/secrets/publish",
-            Self::Revoke { .. } => "/v1/network/revoke",
+            Self::WireguardKey { .. } => "/v0/network/wireguard-key",
+            Self::Authorize { .. } => "/v0/network/authorize",
+            Self::CreateInvitation(_) => "/v0/network/invitation/create",
+            Self::ClaimInvitation(_) => "/v0/network/invitation/claim",
+            Self::Approve(_) => "/v0/network/approve",
+            Self::Begin { .. } => "/v0/network/begin",
+            Self::Complete { .. } => "/v0/network/complete",
+            Self::Snapshot => "/v0/network/snapshot",
+            Self::PullRecords { .. } => "/v0/network/records/pull",
+            Self::PublishRecord(_) => "/v0/network/records/publish",
+            Self::Revoke { .. } => "/v0/network/revoke",
         }
     }
 }
@@ -190,10 +231,7 @@ impl SignedRequest {
             request,
             signature: String::new(),
         };
-        signed.signature = keys
-            .sign(RPC_NAMESPACE, &signed.transcript()?)?
-            .to_pem(ssh_key::LineEnding::LF)
-            .map_err(crate::Error::from)?;
+        signed.signature = keys.sign(RPC_NAMESPACE, &signed.transcript()?)?;
         signed.check_size()?;
         Ok(signed)
     }
@@ -221,7 +259,7 @@ impl SignedRequest {
         if body.len() > MAX_RPC_BYTES {
             return Err(RuntimeError::Capacity("RPC body"));
         }
-        let mut bytes = b"tako-network-native-rpc-v1\0".to_vec();
+        let mut bytes = b"tako-network-native-rpc-v0\0".to_vec();
         bytes.extend_from_slice(self.network_id.as_bytes());
         bytes.extend_from_slice(self.server_id.as_bytes());
         bytes.extend_from_slice(self.signer.as_bytes());
@@ -231,24 +269,13 @@ impl SignedRequest {
         }
         bytes.extend_from_slice(&self.timestamp.to_be_bytes());
         bytes.extend_from_slice(self.nonce.as_bytes());
-        bytes.extend_from_slice(&openssl::sha::sha256(&body));
+        bytes.extend_from_slice(&Sha256::digest(&body));
         Ok(bytes)
     }
 
-    pub(crate) fn verify(&self, key: &SshPublicKey) -> RuntimeResult<()> {
+    pub(crate) fn verify(&self, key: &EnrollmentRequest) -> RuntimeResult<()> {
         self.check_size()?;
-        let signature =
-            ssh_key::SshSig::from_pem(&self.signature).map_err(|_| RuntimeError::Authentication)?;
-        if signature.hash_alg() != ssh_key::HashAlg::Sha256
-            || signature
-                .to_pem(ssh_key::LineEnding::LF)
-                .map_err(|_| RuntimeError::Authentication)?
-                != self.signature
-        {
-            return Err(RuntimeError::Authentication);
-        }
-        key.parsed()?
-            .verify(RPC_NAMESPACE, &self.transcript()?, &signature)
+        key.verify_signature(RPC_NAMESPACE, &self.transcript()?, &self.signature)
             .map_err(|_| RuntimeError::Authentication)
     }
 }
@@ -261,6 +288,7 @@ impl SignedRequest {
     deny_unknown_fields
 )]
 pub enum RpcResponse {
+    WireguardKey(crate::transport::SealedLease),
     Authorized {
         signer: DeviceId,
         permissions: Permissions,
@@ -276,8 +304,8 @@ pub enum RpcResponse {
     },
     Active(NetworkPublicProfile),
     Snapshot(RegistrySnapshot),
-    Secrets(crate::shared::SharedSnapshot),
-    SecretPublished(crate::shared::SecretReceipt),
+    Records(crate::shared::SharedSnapshot),
+    RecordPublished(crate::shared::RecordReceipt),
     Revoked(Revocation),
 }
 
@@ -299,7 +327,9 @@ mod tests {
             RpcRequest::Snapshot,
         )
         .unwrap();
-        let public = keys.ssh_public_key().unwrap();
+        let public = keys
+            .enrollment_request(None, DeviceKind::Laptop, "test".parse().unwrap())
+            .unwrap();
         signed.verify(&public).unwrap();
         let roundtrip = SignedRequest::from_slice(&serde_json::to_vec(&signed).unwrap()).unwrap();
         assert_eq!(signed, roundtrip);
@@ -330,7 +360,7 @@ mod tests {
                 .verify(
                     &LocalDeviceKeys::generate()
                         .unwrap()
-                        .ssh_public_key()
+                        .enrollment_request(None, DeviceKind::Laptop, "other".parse().unwrap())
                         .unwrap()
                 )
                 .is_err()
@@ -343,6 +373,6 @@ mod tests {
         assert!(
             serde_json::from_str::<RpcRequest>(r#"{"type":"snapshot","root_admin":true}"#).is_err()
         );
-        assert!(serde_json::from_str::<RpcRequest>(r#"{"type":"independent_admin"}"#).is_err());
+        assert!(serde_json::from_str::<RpcRequest>(r#"{"type":"independent_root"}"#).is_err());
     }
 }

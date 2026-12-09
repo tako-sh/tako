@@ -1,4 +1,5 @@
 //! Typed access to the authenticated, local Corrosion 1.0 HTTP API.
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -26,6 +27,15 @@ mod shared_store;
 pub const MAX_REGISTRY_ROWS: usize = 10_000;
 pub const MAX_REGISTRY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_RECORD_BYTES: usize = 128 * 1024;
+/// Gossip QUIC idle timeout; Corrosion sends keep-alives at half of it. A peer
+/// that crashed leaves the others writing into its dead connection until this
+/// expires, so nothing reaches the restarted server before then. Corrosion's
+/// default of 30 s outlasts the time a deploy waits for published secrets.
+pub const GOSSIP_IDLE_TIMEOUT_SECS: u32 = 10;
+/// Longest pause between Corrosion's anti-entropy syncs (default 15 s). Changes
+/// broadcast into a dead connection reach the restarted server only through
+/// the next sync, so this bounds how long they wait after it reconnects.
+pub const MAX_SYNC_BACKOFF_SECS: u32 = 5;
 // Start with large pages to minimize loopback round-trips for small records.
 const PAGE_ROWS: usize = 256;
 const MAX_ADMISSION_ROWS: usize = MAX_REGISTRY_ROWS / 2;
@@ -65,11 +75,11 @@ pub trait RegistryStore {
     fn append_ack(&mut self, ack: &Ack) -> RuntimeResult<()>;
 
     fn shared_snapshot(&mut self) -> RuntimeResult<crate::shared::SharedSnapshot> {
-        Err(RuntimeError::Invalid("shared secret store unavailable"))
+        Err(RuntimeError::Invalid("shared record store unavailable"))
     }
 
-    fn append_secret(&mut self, _record: &crate::shared::SecretRecord) -> RuntimeResult<()> {
-        Err(RuntimeError::Invalid("shared secret store unavailable"))
+    fn append_record(&mut self, _record: &crate::shared::SharedRecord) -> RuntimeResult<()> {
+        Err(RuntimeError::Invalid("shared record store unavailable"))
     }
 }
 
@@ -258,7 +268,7 @@ impl CorrosionStore {
         if payload.len() > record_limit(kind) {
             return Err(RuntimeError::Capacity("registry record"));
         }
-        let digest = hex::encode(openssl::sha::sha256(payload.as_bytes()));
+        let digest = hex::encode(Sha256::digest(payload.as_bytes()));
         let body = json!([[
             "INSERT OR IGNORE INTO tako_network_records (kind, record_id, digest, payload) VALUES (?, ?, ?, ?)",
             [kind, id, digest, payload]
@@ -272,8 +282,8 @@ impl RegistryStore for CorrosionStore {
         crate::shared::SharedStore::shared_snapshot(self)
     }
 
-    fn append_secret(&mut self, record: &crate::shared::SecretRecord) -> RuntimeResult<()> {
-        crate::shared::SharedStore::append_secret(self, record)
+    fn append_record(&mut self, record: &crate::shared::SharedRecord) -> RuntimeResult<()> {
+        crate::shared::SharedStore::append_record(self, record)
     }
 
     fn snapshot(&mut self) -> RuntimeResult<RegistrySnapshot> {
@@ -347,7 +357,7 @@ impl RegistryStore for CorrosionStore {
             return Err(RuntimeError::Invalid("ACK target or server"));
         }
         let payload = serde_json::to_string(ack)?;
-        let digest = hex::encode(openssl::sha::sha256(payload.as_bytes()));
+        let digest = hex::encode(Sha256::digest(payload.as_bytes()));
         let id = ack_id(ack);
         if self
             .record::<Ack>("ack", &id)?
@@ -473,7 +483,7 @@ pub(crate) fn record_payload(row: &[Value]) -> RuntimeResult<&str> {
     if payload.len() > record_limit(row[0].as_str().unwrap_or_default()) {
         return Err(RuntimeError::Capacity("registry stored record"));
     }
-    if row[2].as_str() != Some(&hex::encode(openssl::sha::sha256(payload.as_bytes()))) {
+    if row[2].as_str() != Some(&hex::encode(Sha256::digest(payload.as_bytes()))) {
         return Err(RuntimeError::Corrosion("payload digest mismatch"));
     }
     Ok(payload)
@@ -659,7 +669,7 @@ mod tests {
         vec![
             json!(kind),
             json!(id),
-            json!(hex::encode(openssl::sha::sha256(payload.as_bytes()))),
+            json!(hex::encode(Sha256::digest(payload.as_bytes()))),
             json!(payload),
         ]
     }
@@ -723,7 +733,7 @@ mod tests {
                 rusqlite::params![
                     "member",
                     "same-id",
-                    hex::encode(openssl::sha::sha256(payload.as_bytes())),
+                    hex::encode(Sha256::digest(payload.as_bytes())),
                     payload
                 ],
             )

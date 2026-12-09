@@ -23,7 +23,7 @@ afterEach(async () => {
 describe("secret expiry prompt", () => {
   test("accepts blank input as no expiration", async () => {
     const term = TakoTerminal.spawn({
-      args: ["secrets", "set", "API_KEY", "--env", "production"],
+      args: ["secret", "set", "API_KEY", "--env", "production"],
       cwd: tempDir,
       env: { HOME: tempDir, TAKO_HOME: takoHome },
     });
@@ -44,7 +44,7 @@ describe("secret expiry prompt", () => {
     expect(await term.waitForExit({ timeout: 5000 })).toBe(0);
 
     const secrets = JSON.parse(
-      await readFile(join(tempDir, ".tako", "secrets.local.json"), "utf8"),
+      await readFile(join(tempDir, ".tako", "state.local.json"), "utf8"),
     ).values;
     expect(secrets.production.app.API_KEY.expires_on).toBeUndefined();
   }, 15_000);

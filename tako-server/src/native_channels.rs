@@ -1,8 +1,11 @@
 //! Agent-owned channel writer and authenticated direct WireGuard peer transport.
 //! The membership input must contain only snapshots already enforced by roothelper.
+#[cfg(any(target_os = "linux", test))]
 mod broker;
 mod ipc;
+#[cfg(any(target_os = "linux", test))]
 mod peer;
+#[cfg(any(target_os = "linux", test))]
 mod presence;
 mod wire;
 
@@ -10,25 +13,34 @@ mod wire;
 pub(crate) use ipc::StreamClosed;
 pub use ipc::{Client, Notification, Subscription, is_stream_closed, publish_refusal};
 
+#[cfg(target_os = "linux")]
 use broker::Broker;
+#[cfg(target_os = "linux")]
 use std::{
     collections::BTreeMap,
-    io,
     path::PathBuf,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
+use std::{io, time::Duration};
+#[cfg(target_os = "linux")]
 use tako_network::{DeviceId, LocalDeviceKeys, NodeConfig, RegistrySnapshot};
+#[cfg(target_os = "linux")]
 use tokio::{
     net::{TcpListener, TcpSocket},
     sync::watch,
     task::JoinSet,
 };
 
+#[cfg(target_os = "linux")]
 pub const PEER_PORT: u16 = 9850;
+#[cfg(any(target_os = "linux", test))]
 const MAX_CONNECTIONS: usize = 64;
+#[cfg(any(target_os = "linux", test))]
 const MAX_APPS: usize = 128;
+#[cfg(any(target_os = "linux", test))]
 const MAX_SUBSCRIPTIONS: usize = 256;
+#[cfg(target_os = "linux")]
 const MAX_LOCAL_CONNECTIONS: usize = MAX_SUBSCRIPTIONS + 64;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -36,6 +48,7 @@ fn error(message: &'static str) -> io::Error {
     io::Error::other(message)
 }
 
+#[cfg(target_os = "linux")]
 pub async fn run(
     data_dir: PathBuf,
     config: NodeConfig,
@@ -75,11 +88,7 @@ pub async fn run(
     let outbound = wire::Budget::new(16 * wire::MAX_FRAME);
     let replies = wire::Budget::new(8 * wire::MAX_FRAME);
     let notifications = wire::Budget::new(8 * wire::MAX_FRAME);
-    let broker = Broker::new(
-        PathBuf::from("/opt/tako/apps"),
-        notifications,
-        config.server_id.clone(),
-    );
+    let broker = Broker::new(notifications, config.server_id.clone());
     let (control, control_rx) = watch::channel(broker::Control::default());
     let (broker_shutdown, broker_shutdown_rx) = watch::channel(false);
     let mut broker_task = tokio::spawn(async move {

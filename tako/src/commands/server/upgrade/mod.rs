@@ -24,18 +24,6 @@ const REPO_OWNER: &str = "tako-sh";
 const REPO_NAME: &str = "tako";
 const LATEST_TAG: &str = "latest";
 const SERVER_CHECKSUM_MANIFEST_ASSET: &str = "tako-server-sha256s.txt";
-const SERVER_CHECKSUM_SIGNATURE_ASSET: &str = "tako-server-sha256s.txt.sig";
-const SERVER_RELEASE_SIGNING_PUBLIC_KEY_PEM: &str = "-----BEGIN PUBLIC KEY-----\n\
-MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAuSti08sNCTG7S1oGDSB3\n\
-vThbzAfQQzGq+wQjVkjN1VEPFk21eWqYMEAN2jU3FhTZDrsfl5iEMv1NsE6bimjd\n\
-LN3UtdvqnxdF08wlCmbu4tO7thJE4CNY1uY4qHjI1aqBSozJ92x8vkel1DZKUxG0\n\
-aK1YdrP0bqbuikK8f5wFgMGPO0sfSH5FKH7N0SseEoMZt1bGh7bL8G2EEDo91uEb\n\
-w0OcbZGhZ/G3Kbv9dBQAS16eEgH/d0ssruPjdsQbFD+hnywgiqC8lOro1cmr1bBN\n\
-d+Q7l60r6e3Y4kmH3OCqRzmIcKnv+6Piot9YHqMxptd6BuiE6x72w9j2loOLnB5j\n\
-ytknLq3YykchWrbwLYqVspjN6FcqPZgI6bIEhsaFLRD6tjTqYBmEHcpLk//26p7a\n\
-1/r22DyKdHO3/GS0L2sYVKkD/7R9N5QfnRd3erbx7je0pzDDe/x31h4X7vGgjCTy\n\
-xm4tDiIHBg92bd3+ag9qnvulBH1uEb2i+grxFYefUkKpAgMBAAE=\n\
------END PUBLIC KEY-----\n";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VerifiedReleaseAsset {
@@ -66,70 +54,9 @@ fn default_download_base() -> String {
     format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{LATEST_TAG}")
 }
 
+#[cfg(test)]
 fn parse_sha256_manifest_value(manifest: &str, filename: &str) -> Result<String, String> {
-    for line in manifest
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-    {
-        let mut parts = line.split_whitespace();
-        let Some(hash) = parts.next() else {
-            continue;
-        };
-        let Some(name) = parts.next() else {
-            continue;
-        };
-        let normalized_name = name.trim_start_matches('*').trim_start_matches("./");
-        if normalized_name == filename {
-            if hash.len() == 64 && hash.chars().all(|ch| ch.is_ascii_hexdigit()) {
-                return Ok(hash.to_ascii_lowercase());
-            }
-            return Err(format!(
-                "checksum manifest entry for '{filename}' contains an invalid SHA-256 value"
-            ));
-        }
-    }
-    Err(format!("checksum manifest missing entry for '{filename}'"))
-}
-
-fn verify_signed_server_checksum_manifest(manifest: &[u8], signature: &[u8]) -> Result<(), String> {
-    let key =
-        openssl::pkey::PKey::public_key_from_pem(SERVER_RELEASE_SIGNING_PUBLIC_KEY_PEM.as_bytes())
-            .map_err(|e| format!("failed to load embedded server release public key: {e}"))?;
-    let mut verifier =
-        openssl::sign::Verifier::new(openssl::hash::MessageDigest::sha256(), &key)
-            .map_err(|e| format!("failed to initialize server release signature verifier: {e}"))?;
-    verifier
-        .update(manifest)
-        .map_err(|e| format!("failed to hash server release checksum manifest: {e}"))?;
-    let verified = verifier
-        .verify(signature)
-        .map_err(|e| format!("failed to verify server checksum signature: {e}"))?;
-    if verified {
-        Ok(())
-    } else {
-        Err("server checksum signature verification failed".to_string())
-    }
-}
-
-async fn fetch_release_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::new();
-    let response =
-        crate::github::apply_auth_for_url(client.get(url).header("User-Agent", "tako-cli"), url)
-            .send()
-            .await
-            .map_err(|e| format!("request failed for {url}: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "download failed for {url}: HTTP {}",
-            response.status()
-        ));
-    }
-    response
-        .bytes()
-        .await
-        .map(|bytes| bytes.to_vec())
-        .map_err(|e| format!("failed to read response body from {url}: {e}"))
+    crate::release_trust::checksum(manifest.as_bytes(), filename)
 }
 
 async fn resolve_verified_server_release_asset(
@@ -149,13 +76,8 @@ async fn resolve_verified_server_release_asset(
     let archive_name = server_binary_archive_name(target);
     let download_url = format!("{base}/{archive_name}");
     let manifest_url = format!("{base}/{SERVER_CHECKSUM_MANIFEST_ASSET}");
-    let manifest = fetch_release_bytes(&manifest_url).await?;
-    let signature_url = format!("{base}/{SERVER_CHECKSUM_SIGNATURE_ASSET}");
-    let signature = fetch_release_bytes(&signature_url).await?;
-    verify_signed_server_checksum_manifest(&manifest, &signature)?;
-    let manifest_text = std::str::from_utf8(&manifest)
-        .map_err(|e| format!("signed checksum manifest was not valid UTF-8: {e}"))?;
-    let expected_sha256 = parse_sha256_manifest_value(manifest_text, &archive_name)?;
+    let expected_sha256 =
+        crate::release_trust::verified_checksum(&manifest_url, &archive_name).await?;
     Ok(VerifiedReleaseAsset {
         download_url,
         expected_sha256,
@@ -195,9 +117,10 @@ async fn refresh_upgrade_companions(ssh: &SshClient) -> Result<(), String> {
 
 pub(super) async fn upgrade_servers(
     name: Option<&str>,
+    network: Option<&str>,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let servers = crate::commands::helpers::load_management_servers(None, None).await?;
+    let servers = crate::commands::helpers::load_management_servers(None).await?;
     if servers.is_empty() {
         output::error("No servers configured.");
         output::hint(&format!(
@@ -207,14 +130,18 @@ pub(super) async fn upgrade_servers(
         return Ok(());
     }
 
+    let networks = crate::config::LocalNetworks::load()?;
     let names: Vec<String> = if let Some(name) = name {
-        if !servers.contains(name) {
-            return Err(format!("Server '{}' not found.", name).into());
-        }
-        vec![name.to_string()]
+        vec![crate::commands::helpers::resolve_server_selector(
+            &networks, &servers, name, network,
+        )?]
     } else {
-        let mut names: Vec<String> = servers.names().iter().map(|s| s.to_string()).collect();
-        names.sort_unstable();
+        let (local, names) =
+            crate::commands::helpers::network_servers(&networks, &servers, network)?;
+        if names.is_empty() {
+            output::error(&format!("No servers in network {}.", local.alias));
+            return Ok(());
+        }
         names
     };
 

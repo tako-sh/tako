@@ -1,22 +1,67 @@
 use super::*;
+use crate::AppEnv;
 use crate::shared::{
-    LegacySecretGrant, SECRET_RETRY_SECONDS, SecretMutation, SecretReceipt, SecretRecord,
-    SharedSnapshot,
+    LegacyKeyGrant, PUBLICATION_RETRY_SECONDS, RecordAddress, RecordMutation, RecordReceipt,
+    SharedRecord, SharedSnapshot,
 };
+use sha2::{Digest, Sha256};
 
-const MAX_PUBLICATION_RECEIPTS: i64 = 100_000;
+const MAX_PUBLICATION_RECEIPTS: u64 = 100_000;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Publication {
     mutation_hash: String,
-    receipt: SecretReceipt,
+    receipt: RecordReceipt,
     // Only an unfinished write retains ciphertext. Once acknowledged, the
     // receipt alone answers retries without reviving an overwritten value.
-    pending: Option<SecretRecord>,
+    pending: Option<SharedRecord>,
 }
 
 impl<S: RegistryStore> ServerRuntime<S> {
+    /// Open `scope`'s current values with this server's key grants, for the
+    /// local server process applying a deploy. Never reachable over RPC.
+    pub fn scope_secrets(
+        &mut self,
+        scope: &AppEnv,
+        published: &[crate::shared::PublishedVersion],
+    ) -> RuntimeResult<crate::shared::ScopeSecrets> {
+        let state = self.shared_snapshot()?;
+        let latest = state.latest()?;
+        let caught_up = published.iter().all(|version| {
+            let address = RecordAddress {
+                scope: scope.clone(),
+                kind: version.kind,
+                name: version.name.clone(),
+            };
+            latest
+                .get(&address)
+                .is_some_and(|record| record.revision >= version.revision)
+        });
+        let mut values = Vec::new();
+        let mut missing_keys = Vec::new();
+        for (address, record) in &latest {
+            if &address.scope != scope {
+                continue;
+            }
+            match record.open(&state, &self.keys, &self.config.server_id) {
+                Ok(Some(bytes)) => values.push(crate::shared::ScopeValue {
+                    kind: address.kind,
+                    name: address.name.clone(),
+                    content: serde_json::from_slice(&bytes)?,
+                }),
+                Ok(None) => {}
+                Err(_) => missing_keys.push(address.name.clone()),
+            }
+        }
+        Ok(crate::shared::ScopeSecrets {
+            digest: state.scope_digest(scope)?,
+            caught_up,
+            missing_keys,
+            values,
+        })
+    }
+
     fn shared_snapshot(&mut self) -> RuntimeResult<SharedSnapshot> {
         let snapshot = self.store.shared_snapshot()?;
         snapshot.validate()?;
@@ -27,31 +72,31 @@ impl<S: RegistryStore> ServerRuntime<S> {
         let mut legacy_grants = Vec::new();
         let mut seen_ids = std::collections::BTreeSet::new();
         {
-            let mut statement = self
-                .db
-                .prepare("SELECT kind, id, payload FROM shared_observed ORDER BY kind, id")?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let kind: String = row.get(0)?;
-                let payload: String = row.get(2)?;
+            let txn = self.db.begin_read()?;
+            for row in txn.open_table(SHARED_OBSERVED)?.iter()? {
+                let (key, payload) = row?;
+                let (kind, id) = key.value();
+                let payload = payload.value();
                 if payload.len() > crate::shared::MAX_SHARED_RECORD_BYTES {
                     return Err(RuntimeError::Capacity("observed shared record"));
                 }
-                match kind.as_str() {
+                match kind {
+                    // Record rows keep the `secret` tag they were stored with,
+                    // including plaintext records.
                     "secret" => {
-                        let record: SecretRecord = serde_json::from_str(&payload)?;
+                        let record: SharedRecord = serde_json::from_str(payload)?;
                         seen_ids.insert(record.id.clone());
-                        observed.secrets.push(record);
+                        observed.records.push(record);
                     }
                     "grant" => legacy_grants.push((
-                        row.get::<_, String>(1)?,
-                        serde_json::from_str::<LegacySecretGrant>(&payload)?,
+                        id.to_owned(),
+                        serde_json::from_str::<LegacyKeyGrant>(payload)?,
                     )),
                     _ => return Err(RuntimeError::Invalid("observed shared record kind")),
                 }
             }
         }
-        seen_ids.extend(snapshot.secrets.iter().map(|record| record.id.clone()));
+        seen_ids.extend(snapshot.records.iter().map(|record| record.id.clone()));
         observed.merge(&snapshot)?;
         for (_, grant) in &legacy_grants {
             observed.import_grant(grant)?;
@@ -60,86 +105,80 @@ impl<S: RegistryStore> ServerRuntime<S> {
         // Repair with the durable current value if replication is temporarily
         // missing it. This cache is one record per address, not a value history.
         let replicated: BTreeMap<_, _> = snapshot
-            .secrets
+            .records
             .iter()
             .map(|record| (&record.id, record))
             .collect();
-        for record in &observed.secrets {
+        for record in &observed.records {
             if replicated.get(&record.id).copied() != Some(record) {
-                self.store.append_secret(record)?;
+                self.store.append_record(record)?;
             }
         }
-        let tx = self.db.transaction()?;
-        tx.execute("DELETE FROM shared_observed WHERE kind='secret'", [])?;
-        for record in &observed.secrets {
-            tx.execute(
-                "INSERT INTO shared_observed VALUES ('secret',?1,?2)",
-                params![
-                    serde_json::to_string(&record.address)?,
-                    serde_json::to_string(record)?
-                ],
-            )?;
-        }
-        for (id, grant) in &legacy_grants {
-            if seen_ids.contains(&grant.record) {
-                tx.execute(
-                    "DELETE FROM shared_observed WHERE kind='grant' AND id=?1",
-                    [id],
-                )?;
+        // One write transaction replaces every record row.
+        let txn = write(&self.db)?;
+        {
+            let mut table = txn.open_table(SHARED_OBSERVED)?;
+            table.retain_in(("secret", "")..("secret\0", ""), |_, _| false)?;
+            for record in &observed.records {
+                let address = serde_json::to_string(&record.address)?;
+                if table
+                    .insert(
+                        ("secret", address.as_str()),
+                        serde_json::to_string(record)?.as_str(),
+                    )?
+                    .is_some()
+                {
+                    return Err(RuntimeError::Conflict("duplicate current record"));
+                }
+            }
+            for (id, grant) in &legacy_grants {
+                if seen_ids.contains(&grant.record) {
+                    table.remove(("grant", id.as_str()))?;
+                }
             }
         }
-        // The old protocol's commands have no retry deadline. New clients must
-        // explicitly replace those pending commands; published values have just
-        // been preserved above. Do not retain their historical ciphertexts.
-        tx.execute_batch(
-            "DROP TABLE IF EXISTS shared_commands; DROP TABLE IF EXISTS shared_grants;",
-        )?;
-        tx.commit()?;
+        // The old protocol's commands had no retry deadline and were never
+        // imported from the SQLite journal: new clients replace them.
+        txn.commit()?;
         Ok(observed)
     }
 
-    pub(super) fn publish_secret(
+    pub(super) fn publish_record(
         &mut self,
-        mutation: SecretMutation,
+        mutation: RecordMutation,
         author: &DeviceId,
         registry: &RegistrySnapshot,
         now: u64,
     ) -> RuntimeResult<RpcResponse> {
         mutation.address.validate()?;
-        if !mutation.address.allowed(registry.permissions(author, now)?) {
+        if !mutation
+            .address
+            .writable(registry.permissions(author, now)?)
+        {
             return Err(RuntimeError::Denied);
         }
         if mutation.expires_at <= now
             || mutation.expires_at
                 > now
-                    .saturating_add(SECRET_RETRY_SECONDS)
+                    .saturating_add(PUBLICATION_RETRY_SECONDS)
                     .saturating_add(self.config.limits.auth_window_seconds)
         {
-            return Err(RuntimeError::Invalid("secret publication deadline"));
+            return Err(RuntimeError::Invalid("publication deadline"));
         }
-        self.db.execute(
-            "DELETE FROM shared_publications WHERE expires<=?1",
-            [sql_time(now)?],
-        )?;
-        let hash = hex::encode(openssl::sha::sha256(&serde_json::to_vec(&mutation)?));
-        let previous: Option<String> = self
-            .db
-            .query_row(
-                "SELECT payload FROM shared_publications WHERE id=?1",
-                [mutation.id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let mut publication = if let Some(previous) = previous {
+        self.purge_publications(now)?;
+        let id = mutation.id.to_string();
+        let hash = hex::encode(Sha256::digest(&serde_json::to_vec(&mutation)?));
+        let previous = SHARED_PUBLICATIONS.get(&self.db, &id)?;
+        let mut publication = if let Some((_, previous)) = previous {
             let saved: Publication = serde_json::from_str(&previous)?;
             if &saved.receipt.author != author || saved.mutation_hash != hash {
-                return Err(RuntimeError::Conflict("secret operation"));
+                return Err(RuntimeError::Conflict("record operation"));
             }
             saved
         } else {
             let state = self.shared_snapshot()?;
-            if state.secrets.iter().any(|record| record.id == mutation.id) {
-                return Err(RuntimeError::Conflict("secret operation issuer"));
+            if state.records.iter().any(|record| record.id == mutation.id) {
+                return Err(RuntimeError::Conflict("record operation issuer"));
             }
             let revision = state
                 .latest()?
@@ -147,7 +186,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 .map_or(0, |previous| previous.revision)
                 .max(mutation.observed_revision)
                 .checked_add(1)
-                .ok_or(RuntimeError::Capacity("secret revision"))?;
+                .ok_or(RuntimeError::Capacity("record revision"))?;
             let plaintext = mutation
                 .value
                 .as_ref()
@@ -155,16 +194,16 @@ impl<S: RegistryStore> ServerRuntime<S> {
                     value.open(
                         &self.keys,
                         &mutation.context(&self.config.network.id).map_err(|_| {
-                            crate::error::invalid("secret command", "invalid context")
+                            crate::error::invalid("record command", "invalid context")
                         })?,
                     )
                 })
                 .transpose()?;
             if let Some(plaintext) = &plaintext {
-                let content: crate::shared::SecretContent = serde_json::from_slice(plaintext)?;
+                let content: crate::shared::RecordContent = serde_json::from_slice(plaintext)?;
                 content.validate()?;
             }
-            let record = SecretRecord::encrypt(
+            let record = SharedRecord::create(
                 &mutation,
                 plaintext.as_ref().map(|value| value.as_slice()),
                 revision,
@@ -178,49 +217,47 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 receipt: (&record).into(),
                 pending: Some(record),
             };
-            let count: i64 =
-                self.db
-                    .query_row("SELECT count(*) FROM shared_publications", [], |row| {
-                        row.get(0)
-                    })?;
-            if count >= MAX_PUBLICATION_RECEIPTS {
-                return Err(RuntimeError::Capacity("secret publication receipts"));
+            let txn = write(&self.db)?;
+            if SHARED_PUBLICATIONS.count(&txn)? >= MAX_PUBLICATION_RECEIPTS {
+                return Err(RuntimeError::Capacity("publication receipts"));
             }
-            self.db.execute(
-                "INSERT INTO shared_publications VALUES (?1,?2,?3)",
-                params![
-                    mutation.id.to_string(),
-                    sql_time(mutation.expires_at)?,
-                    serde_json::to_string(&publication)?
-                ],
+            SHARED_PUBLICATIONS.put(
+                &txn,
+                &id,
+                journal_time(mutation.expires_at)?,
+                &serde_json::to_string(&publication)?,
             )?;
+            txn.commit()?;
             publication
         };
         if let Some(record) = &publication.pending {
-            // The FULL synchronous outbox commit precedes publication. After a
-            // lost response, retry uses the original revision and ciphertext.
-            self.store.append_secret(record)?;
+            // The durable outbox commit precedes publication. After a lost
+            // response, retry uses the original revision and ciphertext.
+            self.store.append_record(record)?;
             let state = self.shared_snapshot()?;
             if state
                 .latest()?
                 .get(&record.address)
                 .is_none_or(|current| current.order() < record.order())
             {
-                return Err(RuntimeError::Corrosion("published secret absent"));
+                return Err(RuntimeError::Corrosion("published record absent"));
             }
             publication.pending = None;
-            self.db.execute(
-                "UPDATE shared_publications SET payload=?1 WHERE id=?2",
-                params![
-                    serde_json::to_string(&publication)?,
-                    mutation.id.to_string()
-                ],
-            )?;
+            let txn = write(&self.db)?;
+            SHARED_PUBLICATIONS.update(&txn, &id, &serde_json::to_string(&publication)?)?;
+            txn.commit()?;
         }
-        Ok(RpcResponse::SecretPublished(publication.receipt))
+        Ok(RpcResponse::RecordPublished(publication.receipt))
     }
 
-    pub(super) fn pull_secrets(
+    fn purge_publications(&self, now: u64) -> RuntimeResult<()> {
+        let txn = write(&self.db)?;
+        SHARED_PUBLICATIONS.purge_through(&txn, journal_time(now)?)?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn pull_records(
         &mut self,
         signer: &DeviceId,
         scope: Option<&crate::AppEnv>,
@@ -229,9 +266,14 @@ impl<S: RegistryStore> ServerRuntime<S> {
     ) -> RuntimeResult<RpcResponse> {
         let effective = registry.effective_members(now)?;
         let member = effective.get(signer).ok_or(RuntimeError::Denied)?;
+        // Deployers read the database directory; the filter below leaves out
+        // what they may not read, such as snapshot keys.
+        let database_directory = |scope: &crate::AppEnv| {
+            scope.as_str() == crate::shared::DATABASE_SCOPE && member.permissions.deploys()
+        };
         if let Some(scope) = scope
-            && !(member.permissions.network_admin && member.permissions.server_admin)
             && !member.permissions.can_deploy(scope)
+            && !database_directory(scope)
         {
             return Err(RuntimeError::Denied);
         }
@@ -240,34 +282,39 @@ impl<S: RegistryStore> ServerRuntime<S> {
             .for_permissions(&member.permissions)?;
         let mut filtered = state.clone();
         filtered
-            .secrets
+            .records
             .retain(|record| scope.is_none_or(|scope| &record.address.scope == scope));
-        for record in &mut filtered.secrets {
-            if record.value.is_some() && !record.keys.contains_key(signer) {
+        for record in &mut filtered.records {
+            // A server that has not received a record's key yet returns the
+            // record without one, so one record cannot fail the whole pull.
+            // The reader asks another server for the key.
+            if record.value.is_some()
+                && !record.keys.contains_key(signer)
+                && record
+                    .content_key(&state, &self.keys, &self.config.server_id)
+                    .is_ok()
+            {
                 let granted = record.grant(&state, &self.keys, &self.config.server_id, member)?;
-                self.store.append_secret(&granted)?;
+                self.store.append_record(&granted)?;
                 *record = granted;
             }
         }
         filtered.validate()?;
         // Persist newly wrapped keys before acknowledging them.
         self.shared_snapshot()?;
-        Ok(RpcResponse::Secrets(filtered))
+        Ok(RpcResponse::Records(filtered))
     }
 
     /// Supply current value keys to newly admitted servers. Superseded versions
     /// are never granted, and each successful reconciliation also retires them.
-    pub fn reconcile_secret_grants(&mut self, now: u64) -> RuntimeResult<()> {
-        self.db.execute(
-            "DELETE FROM shared_publications WHERE expires<=?1",
-            [sql_time(now)?],
-        )?;
+    pub fn reconcile_record_keys(&mut self, now: u64) -> RuntimeResult<()> {
+        self.purge_publications(now)?;
         let registry = self.snapshot()?;
         self.require_server(&registry, now)?;
         let state = self.shared_snapshot()?;
         let members = registry.effective_members(now)?;
         let mut published = 0;
-        for current in &state.secrets {
+        for current in &state.records {
             if current.value.is_none()
                 || current
                     .content_key(&state, &self.keys, &self.config.server_id)
@@ -278,7 +325,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
             let mut record = current.clone();
             for member in members.values().filter(|member| {
                 matches!(member.kind, MemberKind::Server(_))
-                    && current.address.allowed(&member.permissions)
+                    && current.address.readable(&member.permissions)
                     && !current.keys.contains_key(&member.device_id)
             }) {
                 record = record.grant(&state, &self.keys, &self.config.server_id, member)?;
@@ -288,7 +335,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 }
             }
             if record != *current {
-                self.store.append_secret(&record)?;
+                self.store.append_record(&record)?;
             }
             if published >= 32 {
                 break;

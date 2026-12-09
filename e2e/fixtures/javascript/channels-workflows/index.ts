@@ -1,3 +1,6 @@
+import { hostname } from "node:os";
+import { signal, tako, WorkflowResultError } from "tako.sh";
+import approval from "./src/workflows/approval";
 import broadcast from "./src/workflows/broadcast";
 import demo from "./src/channels/demo";
 import messages, { appendMessage } from "./src/stores/messages";
@@ -17,10 +20,45 @@ export default async function fetch(request: Request): Promise<Response> {
     return Response.json({ ok: true, runId });
   }
 
+  if (url.pathname === "/approval" && request.method === "POST") {
+    const { id, settleMs } = (await request.json()) as { id: string; settleMs: number };
+    const runId = await approval.enqueue({ settleMs }, { id });
+    return Response.json({ ok: true, runId });
+  }
+
+  if (url.pathname === "/approval/result" && request.method === "POST") {
+    const { id } = (await request.json()) as { id: string };
+    try {
+      const result = await approval.result(id, { timeout: "1s" });
+      return Response.json({ ok: true, status: "succeeded", result });
+    } catch (error) {
+      if (error instanceof WorkflowResultError) {
+        return Response.json({ ok: true, status: error.status });
+      }
+      throw error;
+    }
+  }
+
+  if (url.pathname === "/signal" && request.method === "POST") {
+    const { runId, event, payload } = (await request.json()) as {
+      runId: string;
+      event: string;
+      payload: unknown;
+    };
+    const status = await signal(event, payload, { runId });
+    return Response.json({ ok: true, status });
+  }
+
   if (url.pathname === "/publish" && request.method === "POST") {
     const { message } = (await request.json()) as { message: string };
     const published = await demo.publish({ type: "message", data: { message } });
-    return Response.json({ ok: true, id: published.id });
+    return Response.json({
+      ok: true,
+      id: published.id,
+      publisher: hostname(),
+      databaseBindings: Object.keys(tako.db),
+      hasReplayBinding: tako.db["@channels"] !== undefined,
+    });
   }
 
   if (url.pathname === "/store/messages" && request.method === "POST") {
@@ -31,7 +69,7 @@ export default async function fetch(request: Request): Promise<Response> {
     if (typeof chatId !== "string" || typeof message !== "string") {
       return new Response("Invalid input", { status: 400 });
     }
-    appendMessage(chatId, message);
+    await appendMessage(chatId, message);
     await messages.invalidate({ chat: { id: chatId } });
     return Response.json({ ok: true });
   }

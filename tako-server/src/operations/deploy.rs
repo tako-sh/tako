@@ -10,11 +10,6 @@ use crate::release::{
 use crate::socket::{AppState, Response};
 use std::collections::HashMap;
 
-pub(super) enum BackupUpdate {
-    Preserve,
-    Replace(Option<Box<tako_core::BackupBinding>>),
-}
-
 pub(crate) struct DeployRequest<'a> {
     pub(crate) app_name: &'a str,
     pub(crate) version: &'a str,
@@ -22,15 +17,23 @@ pub(crate) struct DeployRequest<'a> {
     pub(crate) routes: Vec<String>,
     pub(crate) source_ip: tako_core::SourceIpMode,
     pub(crate) secrets: Option<HashMap<String, String>>,
-    pub(crate) runtime_credentials: Option<HashMap<String, String>>,
     pub(crate) storages: Option<HashMap<String, tako_core::StorageBinding>>,
+    pub(crate) databases: Option<HashMap<String, tako_core::DatabaseBinding>>,
     pub(crate) ssl: tako_core::SslBinding,
-    pub(super) backup: BackupUpdate,
     pub(crate) force: bool,
 }
 
 impl crate::ServerState {
     pub(crate) async fn deploy_app(&self, request: DeployRequest<'_>) -> Response {
+        let lock = self.get_deploy_lock(request.app_name).await;
+        let _guard = match self.lock_deploy_for_operator(request.app_name, &lock).await {
+            Ok(guard) => guard,
+            Err(message) => return Response::error(message),
+        };
+        self.deploy_app_locked(request).await
+    }
+
+    pub(super) async fn deploy_app_locked(&self, request: DeployRequest<'_>) -> Response {
         let DeployRequest {
             app_name,
             version,
@@ -38,10 +41,9 @@ impl crate::ServerState {
             routes,
             source_ip,
             secrets,
-            runtime_credentials,
             storages,
+            databases,
             ssl,
-            backup,
             force,
         } = request;
 
@@ -53,7 +55,9 @@ impl crate::ServerState {
         if let Err(msg) = validate_release_version(version) {
             return Response::error(msg);
         }
-        if let Err(msg) = validate_deploy_routes(&routes) {
+        if !routes.is_empty()
+            && let Err(msg) = validate_deploy_routes(&routes)
+        {
             return Response::error(msg);
         }
         let release_path =
@@ -73,18 +77,6 @@ impl crate::ServerState {
             Ok(value) => value,
             Err(msg) => return Response::error(msg),
         };
-
-        let lock = self.get_deploy_lock(app_name).await;
-        let _guard = match self.lock_deploy_for_operator(app_name, &lock).await {
-            Ok(guard) => guard,
-            Err(message) => {
-                tracing::warn!(app = app_name, %message, "Deploy rejected");
-                return Response::error(message);
-            }
-        };
-        if let Some(response) = self.refuse_unresolved_restore(app_name) {
-            return response;
-        }
 
         let data_paths = match ensure_app_runtime_data_dirs(&self.runtime.data_dir, app_name) {
             Ok(paths) => paths,
@@ -109,17 +101,11 @@ impl crate::ServerState {
                 Err(error) => return Response::error(format!("Failed to read secrets: {error}")),
             }
         };
-        let runtime_credentials = if let Some(new_runtime_credentials) = runtime_credentials {
-            new_runtime_credentials
-        } else {
-            match self.state_store.get_runtime_credentials(app_name) {
-                Ok(credentials) => credentials,
-                Err(error) => {
-                    return Response::error(format!("Failed to read runtime credentials: {error}"));
-                }
+        let storages = if let Some(mut new_storages) = storages {
+            match self.state_store.get_storages(app_name) {
+                Ok(previous) => keep_local_signing_keys(&mut new_storages, &previous),
+                Err(error) => return Response::error(format!("Failed to read storages: {error}")),
             }
-        };
-        let storages = if let Some(new_storages) = storages {
             new_storages
         } else {
             match self.state_store.get_storages(app_name) {
@@ -135,18 +121,6 @@ impl crate::ServerState {
         }
 
         let existing = self.app_manager.get_app(app_name);
-        let backup = match backup {
-            BackupUpdate::Preserve => match self.state_store.get_backup(app_name) {
-                Ok(binding) => binding,
-                Err(error) => {
-                    return Response::error(format!("Failed to read backup config: {error}"));
-                }
-            },
-            BackupUpdate::Replace(binding) => binding.map(|binding| *binding),
-        };
-        if let Err(error) = self.validate_database_registration(app_name, backup.as_ref()) {
-            return Response::error(error);
-        }
         let mut config = existing.as_ref().map_or_else(
             || {
                 let (name, environment) = requested_deployment_identity(app_name);
@@ -165,31 +139,60 @@ impl crate::ServerState {
         if let Err(error) = apply_release_runtime_to_config(&mut config, release_path.clone()) {
             return Response::error(format!("Invalid app release: {error}"));
         }
-        if let Some(binding) = &backup {
-            if let Err(error) =
-                crate::replica_worker::prepare_sources(&data_paths.app, &binding.databases)
-                    .and_then(|()| {
-                        crate::replica_worker::prepare_sources(
-                            &data_paths.shared,
-                            &binding.shared_databases,
-                        )
-                    })
-            {
-                return Response::error(error);
-            }
+        if config.compose.is_none()
+            && let Err(msg) = validate_deploy_routes(&routes)
+        {
+            return Response::error(msg);
         }
         inject_app_data_dir_env(&mut config.env_vars, &data_paths);
         config.secrets = secrets;
         config.storages = storages;
+        // A scoped deploy keeps precisely the committed bindings it was authorized
+        // against, even if the previous app could not be started during recovery.
+        let previous_databases = match self.state_store.get_app_databases(app_name) {
+            Ok(previous) => previous,
+            Err(error) => {
+                return Response::error(format!("Failed to read database bindings: {error}"));
+            }
+        };
+        let requested_databases = databases.unwrap_or_else(|| {
+            previous_databases
+                .iter()
+                .map(|(name, binding)| (name.clone(), binding.binding.clone()))
+                .collect()
+        });
+        // Held until this deploy ends, so a database it binds cannot be
+        // deleted between being checked here and the release using it, nor
+        // one the previous release binds while its instances drain.
+        let _database_pins = match self.databases.pin(
+            requested_databases
+                .values()
+                .map(|binding| binding.name.as_str())
+                .chain(
+                    previous_databases
+                        .values()
+                        .map(|binding| binding.binding.name.as_str()),
+                ),
+        ) {
+            Ok(pins) => pins,
+            Err(error) => return Response::error(error),
+        };
+        config.databases =
+            match self
+                .databases
+                .prepare_bindings(&previous_databases, requested_databases, &config)
+            {
+                Ok(bindings) => bindings,
+                Err(error) => return Response::error(error),
+            };
         let ssl = ssl.cloudflare_api_token.is_some().then_some(ssl);
         if config.compose.is_some() {
             return self
                 .deploy_compose(super::compose::ComposeDeployment {
                     config,
                     routes,
-                    runtime_credentials,
                     ssl,
-                    backup,
+                    require_workflow_store: true,
                 })
                 .await;
         }
@@ -198,6 +201,12 @@ impl crate::ServerState {
             return Response::error(format!("Deploy failed: {error}"));
         }
         config.apply_internal_defaults();
+        let database_connections = self.databases.connections(&config.databases);
+        let kv_connections = crate::databases::kv_connections(&config.databases);
+        // The workflow store opens with the new binding's token, so the host
+        // must know it first; the previous release's tokens stay valid.
+        self.databases
+            .apply_bindings(app_name, &[&previous_databases, &config.databases]);
         let workflows = match self
             .prepare_app_workflows(
                 app_name,
@@ -205,7 +214,10 @@ impl crate::ServerState {
                 crate::server_state::WorkflowBindings {
                     secrets: &config.secrets,
                     storages: &config.storages,
-                    postgres_url: runtime_credentials.get("postgres_url"),
+                    databases: &database_connections,
+                    kv: &kv_connections,
+                    store: crate::databases::workflow_store(app_name, &config.databases),
+                    require_store: true,
                 },
                 tako_workflows::manager::ScheduleActivation::Deploy,
             )
@@ -213,9 +225,59 @@ impl crate::ServerState {
         {
             Ok(prepared) => prepared,
             Err(error) => {
+                self.databases
+                    .apply_bindings(app_name, &[&previous_databases]);
                 return Response::error(format!("Deploy failed to prepare workflows: {error}"));
             }
         };
+
+        if config.stopped {
+            // A release may advance while paused, but must not start HTTP or
+            // workflow processes. Start will use this newly committed release.
+            // Stop with the previous configuration so a Compose -> native
+            // transition also tears down untagged dependency containers.
+            if existing.is_some()
+                && let Err(error) = self.app_manager.stop_app(app_name).await
+            {
+                self.databases
+                    .apply_bindings(app_name, &[&previous_databases]);
+                return Response::error(format!("Could not stop previous release: {error}"));
+            }
+            if let Err(error) = self.state_store.commit_deployment(
+                &config,
+                &routes,
+                ssl.as_ref(),
+                workflows
+                    .as_ref()
+                    .and_then(|runtime| runtime.schedule_revision()),
+            ) {
+                self.databases
+                    .apply_bindings(app_name, &[&previous_databases]);
+                return Response::error(format!("Could not commit stopped deployment: {error}"));
+            }
+            self.databases
+                .apply_bindings(app_name, &[&config.databases]);
+            let app = existing.unwrap_or_else(|| self.app_manager.register_app(config.clone()));
+            app.update_config(config.clone());
+            self.load_balancer.register_app(app.clone());
+            self.routes
+                .write()
+                .set_config_routes(&config, routes.clone());
+            self.channel_credentials_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.cold_start.mark_failed(app_name, "app_stopped");
+            self.workflows
+                .stop(app_name, std::time::Duration::from_secs(120))
+                .await;
+            app.set_state(AppState::Stopped);
+            for route in &routes {
+                self.ensure_route_certificate(app_name, route.split('/').next().unwrap_or(route))
+                    .await;
+            }
+            return Response::ok(serde_json::json!({
+                "status":"deployed", "app":app_name, "version":version, "stopped":true
+            }));
+        }
 
         // Prepare TLS with the incoming binding before publishing new hostnames.
         for route in &routes {
@@ -234,30 +296,37 @@ impl crate::ServerState {
         if previous_compose {
             let _lifecycle = app.lifecycle_gate.write().await;
             if let Err(error) = self.app_manager.stop_app_locked(&app).await {
+                self.databases
+                    .apply_bindings(app_name, &[&previous_databases]);
                 app.set_state(AppState::Error);
                 app.set_last_error(format!("Failed to stop the previous stack: {error}"));
                 return Response::error(format!("Failed to stop the previous stack: {error}"));
             }
             app.set_state(AppState::Deploying);
         }
+        // Old and new instances run side by side during the rollout.
+        self.databases
+            .apply_bindings(app_name, &[&previous_databases, &config.databases]);
         let old_count = app.get_instances().len();
         let target = target_new_instances_for_build(config.min_instances, old_count);
         let updater =
             RollingUpdater::new(self.app_manager.spawner(), RollingUpdateConfig::default());
+        // Old instances can fail to drain after the commit; the committed
+        // bindings must then stay served.
+        let committed = std::sync::atomic::AtomicBool::new(false);
         let rollout = updater
             .update(&app, &config, target, || {
                 self.state_store
                     .commit_deployment(
                         &config,
                         &routes,
-                        &runtime_credentials,
                         ssl.as_ref(),
-                        backup.as_ref(),
                         workflows
                             .as_ref()
                             .and_then(|runtime| runtime.schedule_revision()),
                     )
                     .map_err(|error| format!("Could not commit deployment: {error}"))?;
+                committed.store(true, std::sync::atomic::Ordering::Release);
                 app.update_config(config.clone());
                 if first_deploy {
                     self.app_manager.publish_app(&app);
@@ -280,8 +349,18 @@ impl crate::ServerState {
             })
             .await;
         let result = match rollout {
-            Ok(result) if result.success => result,
+            Ok(result) if result.success => {
+                self.databases
+                    .apply_bindings(app_name, &[&config.databases]);
+                result
+            }
             failed => {
+                let served = if committed.load(std::sync::atomic::Ordering::Acquire) {
+                    &config.databases
+                } else {
+                    &previous_databases
+                };
+                self.databases.apply_bindings(app_name, &[served]);
                 let error = match failed {
                     Ok(result) => result
                         .error
@@ -335,5 +414,65 @@ impl crate::ServerState {
             response["warm_instance"] = true.into();
         }
         Response::ok(response)
+    }
+}
+
+/// Signed local-storage URLs must outlive a deploy, but every deploy brings a
+/// fresh key. Keep the key a local binding already has while it serves the
+/// same path; a new path starts with the new key.
+fn keep_local_signing_keys(
+    storages: &mut HashMap<String, tako_core::StorageBinding>,
+    previous: &HashMap<String, tako_core::StorageBinding>,
+) {
+    for (name, binding) in storages.iter_mut() {
+        let Some(old) = previous.get(name) else {
+            continue;
+        };
+        if binding.provider == tako_core::StorageProvider::Local
+            && old.provider == tako_core::StorageProvider::Local
+            && binding.path == old.path
+            && let Some(key) = old.signing_key.as_ref().filter(|key| !key.is_empty())
+        {
+            binding.signing_key = Some(key.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod signing_key_tests {
+    use super::*;
+
+    fn local(path: &str, key: &str) -> tako_core::StorageBinding {
+        tako_core::StorageBinding {
+            provider: tako_core::StorageProvider::Local,
+            resource: None,
+            bucket: None,
+            endpoint: None,
+            region: None,
+            access_key_id: None,
+            secret_access_key: None,
+            force_path_style: false,
+            public_base_url: None,
+            path: Some(path.into()),
+            signing_key: Some(key.into()),
+        }
+    }
+
+    #[test]
+    fn deploys_keep_a_local_bindings_signing_key_while_its_path_is_unchanged() {
+        let previous = HashMap::from([
+            ("files".to_string(), local("storage/files", "old")),
+            ("moved".to_string(), local("storage/before", "old")),
+        ]);
+        let mut next = HashMap::from([
+            ("files".to_string(), local("storage/files", "new")),
+            ("moved".to_string(), local("storage/after", "new")),
+            ("added".to_string(), local("storage/added", "new")),
+        ]);
+        keep_local_signing_keys(&mut next, &previous);
+        let key = |name: &str| next[name].signing_key.as_deref().unwrap();
+        assert_eq!(key("files"), "old", "issued URLs keep verifying");
+        assert_eq!(key("moved"), "new");
+        assert_eq!(key("added"), "new");
     }
 }

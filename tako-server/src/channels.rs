@@ -1,53 +1,198 @@
 pub use tako_channels::*;
 
 use crate::instances::{INTERNAL_TOKEN_HEADER, Instance, internal_app_host_for_app_id};
-use crate::release::{app_runtime_data_paths, requested_deployment_identity};
-use std::path::{Path, PathBuf};
 
-/// A restored data tree has a new inode even when its configured path is unchanged.
-/// Use stat, not an extra open/close of the SQLite file (POSIX locks are process-wide).
-#[derive(Clone)]
-pub(crate) struct LocalChannelFile {
-    path: PathBuf,
-    identity: (u64, u64),
+/// Without a native broker the proxy and SDK publisher use the very same
+/// handle, including its memory-only notifications and presence.
+#[derive(Default)]
+pub(crate) struct DirectChannelStores(
+    parking_lot::Mutex<std::collections::HashMap<tako_network::AppEnv, DirectStore>>,
+);
+
+struct DirectStore {
+    target: ChannelTarget,
+    store: std::sync::Arc<ChannelStore>,
 }
 
-impl LocalChannelFile {
-    pub(crate) fn capture(path: PathBuf) -> std::io::Result<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = std::fs::metadata(&path)?;
-        Ok(Self {
-            path,
-            identity: (metadata.dev(), metadata.ino()),
-        })
+impl DirectChannelStores {
+    /// The app's writer for `target`. Blocking: opening reaches the database.
+    pub(crate) fn open(
+        &self,
+        app: &tako_network::AppEnv,
+        target: &ChannelTarget,
+    ) -> Result<std::sync::Arc<ChannelStore>, ChannelError> {
+        if let Some(cached) = self.0.lock().get(app)
+            && cached.target == *target
+        {
+            return Ok(cached.store.clone());
+        }
+        // Opened without the lock, so one app's unreachable database does
+        // not hold up every other app's requests.
+        let store = std::sync::Arc::new(
+            ChannelStore::open_config(target.config(app))
+                .map_err(|error| error.or_storage("cannot open channel storage"))?,
+        );
+        let mut stores = self.0.lock();
+        if let Some(cached) = stores.get(app)
+            && cached.target == *target
+        {
+            // Another request opened it meanwhile; keep the one in use.
+            return Ok(cached.store.clone());
+        }
+        if let Some(old) = stores.insert(
+            app.clone(),
+            DirectStore {
+                target: target.clone(),
+                store: store.clone(),
+            },
+        ) {
+            old.store.signal_gap(None);
+        }
+        Ok(store)
     }
 
-    pub(crate) fn is_current(&self) -> bool {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(&self.path)
-            .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.identity)
+    /// Forgets a deleted app's store. Its maintenance worker stops once the
+    /// last request still holding the store finishes.
+    pub(crate) fn remove(&self, app: &tako_network::AppEnv) {
+        if let Some(old) = self.0.lock().remove(app) {
+            old.store.signal_gap(None);
+        }
     }
 }
 
-pub(crate) fn app_channels_db_path(data_dir: &Path, app_name: &str) -> PathBuf {
-    let (name, environment) = requested_deployment_identity(app_name);
-    let deployment_id = tako_core::deployment_app_id(&name, &environment);
-    tako_channels::channels_db_path(&app_runtime_data_paths(data_dir, &deployment_id).tako)
+/// An app's channel replay database binding. A broker registration never
+/// accepts the hosted HTTP endpoint: both processes derive it from server
+/// configuration, not the IPC caller.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ChannelTarget {
+    Hosted { token: zeroize::Zeroizing<String> },
 }
 
-pub(crate) fn app_channel_store_config(data_dir: &Path, app_name: &str) -> ChannelStoreConfig {
-    ChannelStoreConfig::sqlite(app_channels_db_path(data_dir, app_name))
-}
+pub(crate) type ChannelTargetResolver =
+    std::sync::Arc<dyn Fn(&str) -> Result<ChannelTarget, ChannelError> + Send + Sync>;
 
-pub(crate) fn app_channel_store_config_with_postgres(
-    data_dir: &Path,
-    app_name: &str,
-    postgres_url: Option<&str>,
-) -> ChannelStoreConfig {
-    if let Some(url) = postgres_url {
-        return ChannelStoreConfig::postgres(url, app_name);
+impl ChannelTarget {
+    /// The app's committed replay binding. An app none of whose deployed
+    /// releases uses channels has none, and its channels are unavailable.
+    pub(crate) fn for_app(
+        store: &crate::state_store::SqliteStateStore,
+        app: &str,
+    ) -> Result<Self, ChannelError> {
+        let hosted = store
+            .channel_credentials(app)
+            .map_err(|_| ChannelError::Storage("channel credentials unavailable".into()))?;
+        Self::resolve(hosted)
     }
-    app_channel_store_config(data_dir, app_name)
+
+    fn hosted_url(token: &str) -> String {
+        #[cfg(test)]
+        if let Some(url) = test_replay::url(token) {
+            return url;
+        }
+        let _ = token;
+        format!("http://127.0.0.1:{}", crate::databases::app_port())
+    }
+
+    pub(crate) fn resolve(
+        hosted: Option<tako_core::DatabaseConnection>,
+    ) -> Result<Self, ChannelError> {
+        let connection = hosted.ok_or(ChannelError::NotProvisioned)?;
+        if connection.url != Self::hosted_url(&connection.auth_token) {
+            return Err(ChannelError::Storage(
+                "invalid hosted channel replay endpoint".into(),
+            ));
+        }
+        let target = Self::Hosted {
+            token: zeroize::Zeroizing::new(connection.auth_token),
+        };
+        target
+            .validate()
+            .map_err(|error| ChannelError::Storage(error.into()))?;
+        Ok(target)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        let Self::Hosted { token } = self;
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid hosted channel replay credential");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn config(&self, app: &tako_network::AppEnv) -> ChannelStoreConfig {
+        let Self::Hosted { token } = self;
+        ChannelStoreConfig::hosted(Self::hosted_url(token), token.as_str(), app.as_str())
+    }
+}
+
+/// Hosted replay databases for this crate's tests. Each test serves its own
+/// database host; targets naming one of its bindings reach it instead of the
+/// server's fixed endpoint.
+#[cfg(test)]
+pub(crate) mod test_replay {
+    use super::ChannelTarget;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use tako_db::testing::TestServer;
+
+    fn urls() -> &'static Mutex<HashMap<String, String>> {
+        static URLS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+        URLS.get_or_init(Default::default)
+    }
+
+    pub(super) fn url(token: &str) -> Option<String> {
+        urls().lock().unwrap().get(token).cloned()
+    }
+
+    /// A binding that `url` serves, but that no database there knows.
+    pub(crate) fn target_at(url: &str) -> ChannelTarget {
+        let token = tako_db::generate_token();
+        urls().lock().unwrap().insert(token.clone(), url.into());
+        ChannelTarget::Hosted {
+            token: zeroize::Zeroizing::new(token),
+        }
+    }
+
+    pub(crate) struct TestReplay {
+        pub(crate) server: TestServer,
+        pub(crate) path: std::path::PathBuf,
+        token: String,
+    }
+
+    impl TestReplay {
+        /// A replay database for `app`, bound as a deploy binds `@channels`.
+        pub(crate) fn start(app: &str) -> Self {
+            let server = TestServer::start();
+            let database = server.database(&tako_core::channel_replay_grant_scope(app));
+            urls()
+                .lock()
+                .unwrap()
+                .insert(database.token.clone(), server.url.clone());
+            Self {
+                server,
+                path: database.path,
+                token: database.token,
+            }
+        }
+
+        pub(crate) fn target(&self) -> ChannelTarget {
+            ChannelTarget::Hosted {
+                token: zeroize::Zeroizing::new(self.token.clone()),
+            }
+        }
+
+        /// Direct access to the database file, as an operator's tools have.
+        pub(crate) fn sql(&self) -> rusqlite::Connection {
+            rusqlite::Connection::open(&self.path).unwrap()
+        }
+    }
+
+    impl Drop for TestReplay {
+        fn drop(&mut self) {
+            urls().lock().unwrap().remove(&self.token);
+        }
+    }
 }
 
 pub(crate) async fn authorize_channel_request(
@@ -318,7 +463,16 @@ mod tests {
             })
             .await
             .unwrap();
-        let store = Arc::new(ChannelStore::open_in_memory().unwrap());
+        let replay = test_replay::TestReplay::start("app/production");
+        let target = replay.target();
+        let store = tokio::task::spawn_blocking(move || {
+            Arc::new(
+                ChannelStore::open_config(target.config(&"app/production".parse().unwrap()))
+                    .unwrap(),
+            )
+        })
+        .await
+        .unwrap();
         // The same composition as the server's publisher: registry check,
         // then the store, with channel errors converted to coded replies.
         let publisher: tako_workflows::ChannelPublishFn = {
@@ -393,51 +547,83 @@ mod tests {
     }
 
     #[test]
-    fn channel_db_path_is_scoped_by_deployment_environment() {
-        let data_dir = Path::new("/opt/tako");
+    fn deleted_apps_release_their_direct_channel_store() {
+        let replay = test_replay::TestReplay::start("chat/production");
+        let stores = DirectChannelStores::default();
+        let app = crate::native_channel_client::app_scope("chat/production").unwrap();
+        let store = stores.open(&app, &replay.target()).unwrap();
+        assert!(Arc::ptr_eq(
+            &stores.open(&app, &replay.target()).unwrap(),
+            &store
+        ));
+        let mut gap = store.resets("room");
+        assert_eq!(std::sync::Arc::strong_count(&store), 2);
+        stores.remove(&app);
+        // Only this caller still holds the store, and its subscribers reload.
+        assert_eq!(std::sync::Arc::strong_count(&store), 1);
+        assert!(stores.0.lock().is_empty());
+        assert!(gap.has_changed().unwrap());
+        gap.borrow_and_update();
+    }
 
-        assert_eq!(
-            app_channels_db_path(data_dir, "my-app/production"),
-            Path::new("/opt/tako/apps/my-app/production/data/tako/channels.sqlite")
+    #[test]
+    fn apps_without_a_replay_binding_have_no_channels() {
+        let error = ChannelTarget::resolve(None).err().unwrap();
+        assert!(matches!(error, ChannelError::NotProvisioned));
+        assert!(
+            error
+                .to_string()
+                .contains("deploy a release that uses channels"),
+            "{error}"
         );
+        let (status, body) = tako_channels::authorize::error_response(&error);
+        assert_eq!(status, 503);
+        assert_eq!(body["error"], error.to_string());
         assert_eq!(
-            app_channels_db_path(data_dir, "my-app/staging"),
-            Path::new("/opt/tako/apps/my-app/staging/data/tako/channels.sqlite")
+            tako_core::SocketError::from(error).code,
+            Some(tako_core::ErrorCode::Unavailable)
         );
     }
 
     #[test]
-    fn bare_app_channel_db_path_defaults_to_production_environment() {
+    fn hosted_replay_owns_the_fixed_endpoint() {
+        let token = tako_db::generate_token();
+        let connection = tako_core::DatabaseConnection {
+            url: ChannelTarget::hosted_url(&token),
+            auth_token: token,
+        };
+        let target = ChannelTarget::resolve(Some(connection.clone())).unwrap();
+        let scope = crate::native_channel_client::app_scope("chat").unwrap();
         assert_eq!(
-            app_channels_db_path(Path::new("/opt/tako"), "my-app"),
-            Path::new("/opt/tako/apps/my-app/production/data/tako/channels.sqlite")
+            target.config(&scope),
+            ChannelStoreConfig::hosted(&connection.url, &connection.auth_token, "chat/production")
         );
-    }
-
-    #[test]
-    fn channel_store_config_uses_local_sqlite_path() {
-        assert_eq!(
-            app_channel_store_config(Path::new("/opt/tako"), "my-app/staging"),
-            ChannelStoreConfig::Sqlite {
-                path: Path::new("/opt/tako/apps/my-app/staging/data/tako/channels.sqlite")
-                    .to_path_buf(),
-            },
-        );
-    }
-
-    #[test]
-    fn channel_store_config_uses_postgres_when_url_is_set() {
-        assert_eq!(
-            app_channel_store_config_with_postgres(
-                Path::new("/opt/tako"),
-                "my-app/staging",
-                Some("postgres://db")
-            ),
-            ChannelStoreConfig::Postgres {
-                url: "postgres://db".to_string(),
-                schema: POSTGRES_CHANNELS_SCHEMA.to_string(),
-                app_id: "my-app/staging".to_string(),
-            },
+        let wire = serde_json::to_value(&target).unwrap();
+        assert_eq!(wire["kind"], "hosted");
+        assert!(wire.get("url").is_none());
+        let mut invalid = wire;
+        invalid["url"] = "http://127.0.0.1:1".into();
+        assert!(serde_json::from_value::<ChannelTarget>(invalid).is_err());
+        for url in [
+            "http://example.com",
+            "http://localhost:9845",
+            "file:///home/db",
+            "http://127.0.0.1:9845/other",
+        ] {
+            assert!(
+                ChannelTarget::resolve(Some(tako_core::DatabaseConnection {
+                    url: url.into(),
+                    ..connection.clone()
+                }))
+                .is_err()
+            );
+        }
+        assert!(
+            ChannelTarget::resolve(Some(tako_core::DatabaseConnection {
+                auth_token: String::new(),
+                ..connection
+            }))
+            .is_err()
         );
     }
 }

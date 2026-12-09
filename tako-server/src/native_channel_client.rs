@@ -2,6 +2,7 @@
 mod blocking;
 pub(crate) use blocking::BlockingPublisher;
 
+use crate::channels::{ChannelTarget, DirectChannelStores};
 use crate::native_channels::{Client, Notification, Subscription};
 use async_trait::async_trait;
 use std::{
@@ -13,11 +14,10 @@ use std::{
 use tako_channels::PresenceMember;
 use tako_channels::{
     ChannelAuthResponse, ChannelError, ChannelLifecycle, ChannelMessage, ChannelPublishPayload,
-    ChannelStore, ChannelStoreConfig,
+    ChannelStore,
 };
 use tako_network::AppEnv;
 use tokio::{sync::watch, task::JoinHandle};
-use zeroize::Zeroizing;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_RETRY: Duration = Duration::from_millis(100);
@@ -38,7 +38,7 @@ fn unavailable() -> ChannelError {
 
 #[async_trait]
 trait BrokerLink: Send + Sync {
-    async fn register(&self, app: AppEnv, postgres_url: Option<String>) -> io::Result<()>;
+    async fn register(&self, app: AppEnv, target: ChannelTarget) -> io::Result<()>;
     async fn subscribe(&self, app: AppEnv) -> io::Result<Subscription>;
     async fn sync(&self, app: AppEnv, channel: String, auth: ChannelAuthResponse)
     -> io::Result<()>;
@@ -66,8 +66,8 @@ trait BrokerLink: Send + Sync {
 }
 #[async_trait]
 impl BrokerLink for Client {
-    async fn register(&self, app: AppEnv, postgres_url: Option<String>) -> io::Result<()> {
-        self.register(app, postgres_url).await
+    async fn register(&self, app: AppEnv, target: ChannelTarget) -> io::Result<()> {
+        self.register(app, target).await
     }
     async fn subscribe(&self, app: AppEnv) -> io::Result<Subscription> {
         self.subscribe(app).await
@@ -120,7 +120,6 @@ enum Readiness {
 struct Native {
     link: Arc<dyn BrokerLink>,
     app: AppEnv,
-    postgres_url: Option<Zeroizing<String>>,
     readiness: watch::Receiver<Readiness>,
     task: JoinHandle<()>,
 }
@@ -131,10 +130,15 @@ impl Drop for Native {
 }
 
 /// The existing proxy cache owns this wrapper. Tasks never keep the wrapper or reader alive.
+///
+/// Without a native broker (a server outside any native network) the proxy
+/// writes through the app's direct writer handle, which it shares with the
+/// server's SDK publisher. Replay lives in the app's hosted database either
+/// way; presence lives in that handle's memory, as it does in a broker's.
 pub(crate) struct ProxyChannelStore {
     store: Arc<ChannelStore>,
     native: Option<Native>,
-    local_file: Option<crate::channels::LocalChannelFile>,
+    target: ChannelTarget,
 }
 impl Deref for ProxyChannelStore {
     type Target = Arc<ChannelStore>;
@@ -144,83 +148,44 @@ impl Deref for ProxyChannelStore {
 }
 impl ProxyChannelStore {
     pub(crate) async fn open(
-        config: ChannelStoreConfig,
         app: AppEnv,
+        target: ChannelTarget,
         native: Option<Client>,
+        direct: Arc<DirectChannelStores>,
     ) -> Result<Self, ChannelError> {
-        let link = native.map(|client| Arc::new(client) as Arc<dyn BrokerLink>);
-        Self::open_with_link(config, app, link).await
+        if let Some(link) = native {
+            return Self::open_with_link(app, target, Arc::new(link)).await;
+        }
+        let to_open = target.clone();
+        let store = tokio::task::spawn_blocking(move || direct.open(&app, &to_open))
+            .await
+            .map_err(|_| ChannelError::Storage("channel store worker failed".into()))??;
+        Ok(Self {
+            store,
+            target,
+            native: None,
+        })
     }
     async fn open_with_link(
-        mut config: ChannelStoreConfig,
         app: AppEnv,
-        link: Option<Arc<dyn BrokerLink>>,
+        target: ChannelTarget,
+        link: Arc<dyn BrokerLink>,
     ) -> Result<Self, ChannelError> {
-        let postgres_url = match &mut config {
-            ChannelStoreConfig::Postgres { url, app_id, .. } => {
-                if link.is_some() {
-                    *app_id = app.to_string();
-                }
-                Some(Zeroizing::new(url.clone()))
-            }
-            ChannelStoreConfig::Sqlite { .. } => None,
-        };
-        if let Some(link) = &link {
-            link.register(
-                app.clone(),
-                postgres_url.as_deref().map(|url| url.to_owned()),
-            )
+        let config = target.config(&app);
+        link.register(app.clone(), target.clone())
             .await
             .map_err(|_| unavailable())?;
-        }
-        let reader_only = link.is_some();
-        let (store, local_file) = tokio::task::spawn_blocking(move || {
-            let path = match &config {
-                ChannelStoreConfig::Sqlite { path } => Some(path.clone()),
-                _ => None,
-            };
-            let previous_file = path
-                .as_ref()
-                .and_then(|path| crate::channels::LocalChannelFile::capture(path.clone()).ok());
-            let store = if reader_only {
-                ChannelStore::open_reader_config(config)
-            } else {
-                ChannelStore::open_config(config)
-            }?;
-            if previous_file
-                .as_ref()
-                .is_some_and(|file| !file.is_current())
-            {
-                return Err(ChannelError::Storage(
-                    "channel data changed while opening reader".into(),
-                ));
-            }
-            let local_file = path
-                .map(crate::channels::LocalChannelFile::capture)
-                .transpose()
-                .map_err(|_| ChannelError::Storage("cannot identify channel storage".into()))?;
-            Ok::<_, ChannelError>((store, local_file))
-        })
-        .await
-        .map_err(|_| ChannelError::Storage("channel store worker failed".into()))?
-        .map_err(|_| ChannelError::Storage("cannot open channel storage".into()))?;
-        let store = Arc::new(store);
-        if let Some(link) = link {
-            Self::subscribe(store, app, postgres_url, link, local_file).await
-        } else {
-            Ok(Self {
-                store,
-                native: None,
-                local_file,
-            })
-        }
+        let store = tokio::task::spawn_blocking(move || ChannelStore::open_reader_config(config))
+            .await
+            .map_err(|_| ChannelError::Storage("channel store worker failed".into()))?
+            .map_err(|error| error.or_storage("cannot open channel storage"))?;
+        Self::subscribe(Arc::new(store), app, target, link).await
     }
     async fn subscribe(
         store: Arc<ChannelStore>,
         app: AppEnv,
-        postgres_url: Option<Zeroizing<String>>,
+        target: ChannelTarget,
         link: Arc<dyn BrokerLink>,
-        local_file: Option<crate::channels::LocalChannelFile>,
     ) -> Result<Self, ChannelError> {
         // A subscriber is established before callers can capture replay heads.
         let subscription = link
@@ -232,18 +197,16 @@ impl ProxyChannelStore {
             Arc::downgrade(&store),
             link.clone(),
             app.clone(),
-            postgres_url.clone(),
+            target.clone(),
             subscription,
             ready,
-            local_file.clone(),
         ));
         Ok(Self {
             store,
-            local_file,
+            target,
             native: Some(Native {
                 link,
                 app,
-                postgres_url,
                 readiness,
                 task,
             }),
@@ -263,33 +226,22 @@ impl ProxyChannelStore {
             native.task.abort();
         }
     }
-    pub(crate) fn check_backend(&self, postgres_url: Option<&str>) -> Result<(), ChannelError> {
-        if self
-            .local_file
-            .as_ref()
-            .is_some_and(|file| !file.is_current())
-        {
-            return Err(ChannelError::Storage(
-                "channel data was replaced; reopen reader".into(),
-            ));
-        }
-        if let Some(native) = &self.native
-            && native.postgres_url.as_ref().map(|url| url.as_str()) != postgres_url
-        {
+    pub(crate) fn check_backend(&self, target: &ChannelTarget) -> Result<(), ChannelError> {
+        if self.target != *target {
             return Err(ChannelError::Storage(
                 "channel backend configuration changed; broker re-registration required".into(),
             ));
         }
-        Ok(())
-    }
-    pub(crate) async fn ensure_ready(&self) -> Result<(), ChannelError> {
         if self
-            .local_file
+            .native
             .as_ref()
-            .is_some_and(|file| !file.is_current())
+            .is_some_and(|native| native.task.is_finished())
         {
             return Err(unavailable());
         }
+        Ok(())
+    }
+    pub(crate) async fn ensure_ready(&self) -> Result<(), ChannelError> {
         let Some(native) = &self.native else {
             return Ok(());
         };
@@ -444,17 +396,13 @@ async fn notifications(
     store: Weak<ChannelStore>,
     link: Arc<dyn BrokerLink>,
     app: AppEnv,
-    postgres_url: Option<Zeroizing<String>>,
+    target: ChannelTarget,
     mut subscription: Subscription,
     ready: watch::Sender<Readiness>,
-    local_file: Option<crate::channels::LocalChannelFile>,
 ) {
     let _reset = ResetOnDrop(store.clone());
     loop {
         while let Ok(notification) = subscription.recv().await {
-            if local_file.as_ref().is_some_and(|file| !file.is_current()) {
-                return;
-            }
             let Some(reader) = store.upgrade() else {
                 return;
             };
@@ -464,6 +412,7 @@ async fn notifications(
                 }
                 Notification::Wake { channel } => reader.wake(&channel),
                 Notification::Gap => reader.signal_gap(None),
+                Notification::BackendChanged => return,
             }
         }
         ready.send_replace(Readiness::Disconnected);
@@ -475,18 +424,10 @@ async fn notifications(
         let mut delay = FIRST_RETRY;
         loop {
             tokio::time::sleep(delay).await;
-            if local_file.as_ref().is_some_and(|file| !file.is_current()) {
-                return;
-            }
             if store.strong_count() == 0 {
                 return;
             }
-            let registered = link
-                .register(
-                    app.clone(),
-                    postgres_url.as_deref().map(|url| url.to_owned()),
-                )
-                .await;
+            let registered = link.register(app.clone(), target.clone()).await;
             if registered.is_ok()
                 && let Ok(next) = link.subscribe(app.clone()).await
             {

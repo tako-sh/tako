@@ -58,7 +58,11 @@ fn servers_add_requires_native_network_without_writing_inventory() {
         &tako_home,
     );
     assert!(!out.status.success());
-    assert!(stderr_str(&out).contains("No network configured"));
+    assert!(
+        stderr_str(&out).contains("No network on this machine"),
+        "{}",
+        stderr_str(&out)
+    );
     assert!(!tako_home.join("networks/identities.json").exists());
 }
 
@@ -126,48 +130,14 @@ fn legacy_inventory_does_not_grant_server_membership() {
 }
 
 #[test]
-fn native_server_add_honors_selected_project_config_and_explicit_network() {
+fn network_commands_use_explicit_or_sole_network_without_a_saved_default() {
     let temp = TempDir::new().unwrap();
     let tako_home = temp.path().join("tako-home");
-    for alias in ["default", "selected"] {
-        let out = run_tako_with_env(
-            &["network", "create", alias],
-            temp.path(),
-            temp.path(),
-            &tako_home,
-        );
-        assert!(out.status.success(), "{}", stderr_str(&out));
-    }
-    let inventory_before = fs::read(tako_home.join("networks/identities.json")).unwrap();
-    let listed = run_tako_with_env(
-        &["--json", "network", "list"],
-        temp.path(),
-        temp.path(),
-        &tako_home,
-    );
-    let config: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
-    for (alias, file) in [("default", "tako.toml"), ("selected", "other.toml")] {
-        let network = config["networks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|network| network["name"].as_str() == Some(alias))
-            .unwrap();
-        fs::write(
-            temp.path().join(file),
-            format!(
-                "name = 'test-app'\n[envs.production]\nroute = 'test.example.com'\nnetwork = '{}'\n",
-                network["id"].as_str().unwrap(),
-            ),
-        )
-        .unwrap();
-    }
+    let run = |args: &[&str]| run_tako_with_env(args, temp.path(), temp.path(), &tako_home);
     let add = |extra: &[&str]| {
         let mut args = vec![
             "--dry-run",
             "--json",
-            "--config",
-            "other.toml",
             "network",
             "server",
             "add",
@@ -176,17 +146,112 @@ fn native_server_add_honors_selected_project_config_and_explicit_network() {
             "edge",
         ];
         args.extend_from_slice(extra);
-        let out = run_tako_with_env(&args, temp.path(), temp.path(), &tako_home);
-        assert!(out.status.success(), "{}", stderr_str(&out));
-        serde_json::from_str::<serde_json::Value>(&stdout_str(&out)).unwrap()
+        run(&args)
     };
-    assert_eq!(add(&[])["network"], "selected");
-    assert_eq!(add(&["--network", "default"])["network"], "default");
-    fs::remove_file(temp.path().join("tako.toml")).unwrap();
-    assert_eq!(add(&[])["network"], "selected");
+    let network_of = |out: std::process::Output| {
+        assert!(out.status.success(), "{}", stderr_str(&out));
+        serde_json::from_str::<serde_json::Value>(&stdout_str(&out)).unwrap()["network"].clone()
+    };
+
+    assert!(run(&["network", "create", "default"]).status.success());
+    // A sole network is selected without naming it.
+    assert_eq!(network_of(add(&[])), "default");
+
+    assert!(run(&["network", "create", "selected"]).status.success());
+    let listed: serde_json::Value =
+        serde_json::from_slice(&run(&["--json", "network", "list"]).stdout).unwrap();
+    let selected_id = listed["networks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|network| network["name"] == "selected")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A project's production network no longer selects one implicitly.
+    fs::write(
+        temp.path().join("tako.toml"),
+        format!(
+            "name = 'test-app'\n[envs.production]\nroute = 'test.example.com'\nnetwork = '{selected_id}'\n"
+        ),
+    )
+    .unwrap();
+    let ambiguous = add(&[]);
+    assert!(!ambiguous.status.success());
+    assert!(
+        stderr_str(&ambiguous).contains("Pass --network with one of: default, selected"),
+        "{}",
+        stderr_str(&ambiguous)
+    );
+    assert!(
+        listed["networks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|network| network.get("default").is_none())
+    );
+
+    let inventory_before = fs::read(tako_home.join("networks/identities.json")).unwrap();
+    let used = run(&["--json", "network", "use", "selected"]);
+    assert!(!used.status.success(), "there is no saved default network");
+    assert_eq!(network_of(add(&["--network", &selected_id])), "selected");
+    assert_eq!(network_of(add(&["--network", "default"])), "default");
+    assert!(
+        !add(&[]).status.success(),
+        "explicit selection is per command"
+    );
+    assert!(!add(&["--network", "missing"]).status.success());
     assert_eq!(
         fs::read(tako_home.join("networks/identities.json")).unwrap(),
         inventory_before
+    );
+}
+
+#[test]
+fn bare_server_names_resolve_in_the_selected_network() {
+    let fixture = super::native_management::Fixture::with_servers(&["edge"]);
+    let run = |args: &[&str]| {
+        run_tako_with_env(
+            args,
+            fixture.directory.path(),
+            &fixture.home,
+            &fixture.tako_home,
+        )
+    };
+    let bare = run(&["--ci", "--dry-run", "network", "server", "revoke", "edge"]);
+    assert!(bare.status.success(), "{}", stderr_str(&bare));
+    assert!(
+        stderr_str(&bare).contains("fleet/edge"),
+        "{}",
+        stderr_str(&bare)
+    );
+    let explicit = run(&[
+        "--ci",
+        "--dry-run",
+        "network",
+        "server",
+        "revoke",
+        "edge",
+        "--network",
+        "fleet",
+    ]);
+    assert!(explicit.status.success(), "{}", stderr_str(&explicit));
+    let unknown = run(&[
+        "--ci",
+        "--dry-run",
+        "network",
+        "server",
+        "revoke",
+        "edge",
+        "--network",
+        "missing",
+    ]);
+    assert!(!unknown.status.success());
+    assert!(
+        stderr_str(&unknown).contains("Network 'missing' is not on this machine"),
+        "{}",
+        stderr_str(&unknown)
     );
 }
 
@@ -209,11 +274,12 @@ fn servers_list_reads_enrolled_names_and_endpoints() {
 }
 
 #[test]
-fn server_remove_requires_selection_and_preserves_membership_when_cancelled() {
-    let fixture = super::native_management::Fixture::with_servers(&["edge"]);
+fn server_revoke_requires_selection_and_preserves_membership_when_cancelled() {
+    // Two servers, so the prompt is reached; the last one needs --yes.
+    let fixture = super::native_management::Fixture::with_servers(&["edge", "backup"]);
     let before = fs::read(&fixture.profile_path).unwrap();
     let missing = run_tako_with_env(
-        &["network", "server", "remove"],
+        &["network", "server", "revoke"],
         fixture.directory.path(),
         &fixture.home,
         &fixture.tako_home,
@@ -221,12 +287,83 @@ fn server_remove_requires_selection_and_preserves_membership_when_cancelled() {
     assert!(!missing.status.success());
     assert!(stderr_str(&missing).contains("interactive"));
     let cancelled = run_tako_with_env(
-        &["network", "server", "remove", "fleet/edge"],
+        &["network", "server", "revoke", "fleet/edge"],
         fixture.directory.path(),
         &fixture.home,
         &fixture.tako_home,
     );
     assert!(cancelled.status.success(), "{}", stderr_str(&cancelled));
     assert!(stderr_str(&cancelled).contains("Operation cancelled"));
+    assert_eq!(fs::read(&fixture.profile_path).unwrap(), before);
+}
+
+#[test]
+fn server_revoke_refuses_the_last_server_without_yes() {
+    let fixture = super::native_management::Fixture::with_servers(&["edge"]);
+    let before = fs::read(&fixture.profile_path).unwrap();
+    let last = run_tako_with_env(
+        &["network", "server", "revoke", "fleet/edge"],
+        fixture.directory.path(),
+        &fixture.home,
+        &fixture.tako_home,
+    );
+    assert!(!last.status.success());
+    let message = stderr_str(&last);
+    assert!(
+        message.contains("last server in network fleet") && message.contains("--yes"),
+        "{message}"
+    );
+    assert_eq!(fs::read(&fixture.profile_path).unwrap(), before);
+}
+
+#[test]
+fn server_remove_refuses_the_last_server_without_yes_and_dry_run_preserves_membership() {
+    let fixture = super::native_management::Fixture::with_servers(&["edge"]);
+    let before = fs::read(&fixture.profile_path).unwrap();
+    let run = |args: &[&str]| {
+        run_tako_with_env(
+            args,
+            fixture.directory.path(),
+            &fixture.home,
+            &fixture.tako_home,
+        )
+    };
+    let missing = run(&["network", "server", "remove"]);
+    assert!(!missing.status.success());
+    assert!(stderr_str(&missing).contains("interactive"));
+    let unknown = run(&["network", "server", "rm", "ghost", "--yes"]);
+    assert!(!unknown.status.success());
+    assert!(stderr_str(&unknown).contains("not found"));
+    let last = run(&["--dry-run", "network", "server", "remove", "fleet/edge"]);
+    assert!(!last.status.success());
+    let message = stderr_str(&last);
+    assert!(
+        message.contains("last server in network fleet") && message.contains("--yes"),
+        "{message}"
+    );
+    let dry = run(&[
+        "--dry-run",
+        "--json",
+        "network",
+        "server",
+        "remove",
+        "fleet/edge",
+        "--uninstall",
+        "--yes",
+    ]);
+    assert!(dry.status.success(), "{}", stderr_str(&dry));
+    let report: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(report["network"], "fleet");
+    assert_eq!(report["server"], "fleet/edge");
+    assert_eq!(report["uninstalled"], true);
+    let preview = run(&["--dry-run", "network", "server", "remove", "edge", "--yes"]);
+    assert!(preview.status.success(), "{}", stderr_str(&preview));
+    assert!(
+        stderr_str(&preview).contains("Delete every app and its data on fleet/edge"),
+        "{}",
+        stderr_str(&preview)
+    );
+    assert!(!stderr_str(&preview).contains("Remove tako-server"));
     assert_eq!(fs::read(&fixture.profile_path).unwrap(), before);
 }

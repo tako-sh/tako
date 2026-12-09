@@ -1,13 +1,11 @@
-amends "package://github.com/jdx/hk/releases/download/v2.8.1/hk@2.8.1#/Config.pkl"
+amends "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Config.pkl"
+
+import "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Builtins.pkl"
 
 hooks {
     ["commit-msg"] {
         steps {
-            ["cocogitto"] {
-                check = new Command {
-                    argv = List("cog", "--quiet", "verify", "--file", "{{commit_msg_file}}")
-                }
-            }
+            ["check-conventional-commit"] = Builtins.check_conventional_commit
         }
     }
     ["pre-commit"] {
@@ -34,6 +32,7 @@ hooks {
             }
             ["lint"] = new Group {
                 steps = new Mapping<String, Step> {
+                    ["check-merge-conflict"] = Builtins.check_merge_conflict
                     ["clippy"] = new Step {
                         glob = List("*.rs", "*.toml", "Cargo.lock")
                         check = "cargo clippy --workspace --all-targets"

@@ -2,7 +2,7 @@
 //! Each WebSocket binary message contains one named MessagePack value.
 use serde::{Deserialize, Serialize};
 
-pub const TUNNEL_PROTOCOL: &str = "tako-tunnel-v2";
+pub const TUNNEL_PROTOCOL: &str = "tako-tunnel-v0";
 pub const MAX_IN_FLIGHT: usize = 32;
 pub const CHUNK_SIZE: usize = 64 * 1024;
 // A byte budget, with a minimum charge to bound tiny-frame metadata/queue costs.

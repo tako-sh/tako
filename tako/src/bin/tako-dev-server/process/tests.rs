@@ -22,6 +22,9 @@ fn idle_wake_app(directory: &std::path::Path) -> (Arc<Mutex<State>>, String) {
         s.apps.insert(
             config_path.clone(),
             RuntimeApp {
+                app_namespace: "app".into(),
+                config_file: "/tmp/tako.toml".into(),
+                environment: "development".into(),
                 compose: None,
                 project_dir: directory.display().to_string(),
                 name: "wake".to_string(),
@@ -41,6 +44,8 @@ fn idle_wake_app(directory: &std::path::Path) -> (Arc<Mutex<State>>, String) {
                 bootstrap_token: "dev-token".to_string(),
                 secrets: std::collections::HashMap::new(),
                 storages: std::collections::HashMap::new(),
+                databases: Default::default(),
+                kv: Default::default(),
             },
         );
         s.routes.set_routes(
@@ -51,6 +56,54 @@ fn idle_wake_app(directory: &std::path::Path) -> (Arc<Mutex<State>>, String) {
         );
     }
     (state, config_path)
+}
+
+#[tokio::test(start_paused = true)]
+async fn compose_cleanup_uses_config_file_for_environment_registrations() {
+    let directory = tempfile::tempdir().unwrap();
+    let (state, config_file) = idle_wake_app(directory.path());
+    std::fs::write(&config_file, "name = \"wake\"\n").unwrap();
+    std::fs::write(
+        directory.path().join("compose.yaml"),
+        "services:\n  web:\n    image: busybox\n    x-tako: {http: true}\n",
+    )
+    .unwrap();
+    let key = format!("test-e2e:{config_file}");
+    let runtime = tako_compose::ComposeRuntime::development(
+        directory.path().into(),
+        tako_compose::load_config(directory.path(), "compose.yaml").unwrap(),
+        Default::default(),
+        &key,
+    )
+    .unwrap();
+    {
+        let mut s = state.lock().unwrap();
+        let mut app = s.apps.remove(&config_file).unwrap();
+        app.config_file = config_file.clone();
+        app.environment = "test-e2e".into();
+        app.compose = Some(runtime);
+        s.apps.insert(key.clone(), app);
+    }
+    // Hold startup's lifecycle lock so cleanup can cancel it without calling Docker.
+    let lock = crate::compose::app_lock(&state, &key);
+    let _guard = lock.lock().await;
+    let mut cancelled = startup_cancellation(&state, &key);
+    let mut cleanup = Box::pin(stale_app_cleanup_loop(state.clone()));
+    tokio::select! {
+        _ = &mut cleanup => panic!("cleanup loop unexpectedly exited"),
+        _ = cancelled.changed() => panic!("existing config must not trigger Compose cleanup"),
+        _ = tokio::time::sleep(Duration::from_secs(61)) => {}
+    }
+    assert!(state.lock().unwrap().apps.contains_key(&key));
+
+    std::fs::remove_file(&config_file).unwrap();
+    tokio::select! {
+        _ = &mut cleanup => panic!("cleanup loop unexpectedly exited"),
+        result = cancelled.changed() => result.unwrap(),
+        _ = tokio::time::sleep(Duration::from_secs(60)) => {
+            panic!("deleted config must trigger Compose cleanup")
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -277,6 +330,9 @@ async fn readiness_keeps_waiting_when_route_becomes_active_without_fd4_signal() 
         s.apps.insert(
             config_path.clone(),
             RuntimeApp {
+                app_namespace: "app".into(),
+                config_file: "/tmp/tako.toml".into(),
+                environment: "development".into(),
                 compose: None,
                 project_dir: "/tmp/tako-readiness".to_string(),
                 name: "readiness".to_string(),
@@ -296,6 +352,8 @@ async fn readiness_keeps_waiting_when_route_becomes_active_without_fd4_signal() 
                 bootstrap_token: "dev-token".to_string(),
                 secrets: std::collections::HashMap::new(),
                 storages: std::collections::HashMap::new(),
+                databases: Default::default(),
+                kv: Default::default(),
             },
         );
         s.routes.set_routes(
@@ -548,6 +606,12 @@ async fn restart_and_stop_interrupt_pending_readiness_without_error_logs() {
 
     let directory = tempfile::tempdir().unwrap();
     let (state, config_path) = idle_wake_app(directory.path());
+    // Simulate a previously healthy generation whose old process monitor has
+    // not yet run. A replacement PID alone must not reactivate its old ports.
+    state.lock().unwrap().routes.activate_compose(
+        &format!("reg:{config_path}"),
+        std::collections::HashMap::from([("wake.test".into(), 31337)]),
+    );
     let mut events = state.lock().unwrap().events.subscribe();
     state
         .lock()
@@ -571,6 +635,15 @@ async fn restart_and_stop_interrupt_pending_readiness_without_error_logs() {
     assert!(matches!(response, Response::AppRestarting { .. }));
     wait_for_startup_event(&mut events, false).await;
     let first_pid = state.lock().unwrap().apps[&config_path].pid.unwrap();
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .routes
+            .lookup("wake.test", "/")
+            .unwrap()
+            .active
+    );
 
     // Restart while the first command is still waiting, then stop the next wait.
     let response = tokio::time::timeout(
@@ -661,6 +734,9 @@ async fn spawn_app_exposes_bootstrap_envelope_on_fd3() {
         "postgres://localhost/dev".to_string(),
     )]);
     let app = RuntimeApp {
+        app_namespace: "app".into(),
+        config_file: "/tmp/tako.toml".into(),
+        environment: "development".into(),
         compose: None,
         project_dir: tmp.path().display().to_string(),
         name: "bootstrap-test".to_string(),
@@ -684,6 +760,8 @@ async fn spawn_app_exposes_bootstrap_envelope_on_fd3() {
         bootstrap_token: "dev-token".to_string(),
         secrets: secrets.clone(),
         storages: std::collections::HashMap::new(),
+        databases: Default::default(),
+        kv: Default::default(),
     };
 
     let (mut child, readiness_fd) = spawn_app(&app.project_dir, &app, None).await.unwrap();
@@ -705,6 +783,9 @@ async fn spawn_app_exposes_bootstrap_envelope_on_fd3() {
 #[test]
 fn readiness_failure_message_uses_client_hint() {
     let app = RuntimeApp {
+        app_namespace: "app".into(),
+        config_file: "/tmp/tako.toml".into(),
+        environment: "development".into(),
         compose: None,
         project_dir: "/tmp/tako-readiness".to_string(),
         name: "readiness".to_string(),
@@ -724,6 +805,8 @@ fn readiness_failure_message_uses_client_hint() {
         bootstrap_token: "dev-token".to_string(),
         secrets: std::collections::HashMap::new(),
         storages: std::collections::HashMap::new(),
+        databases: Default::default(),
+        kv: Default::default(),
     };
 
     assert_eq!(readiness_failure_message(&app), "custom readiness hint");

@@ -37,12 +37,12 @@ pub(super) fn blocked_while_draining(command: &Command) -> bool {
         | Command::FinalizeRelease { .. }
         | Command::RunRelease { .. }
         | Command::Deploy { .. }
-        | Command::BackupNow { .. }
-        | Command::RestoreDatabaseBackup { .. }
-        | Command::RestoreBackup { .. }
         | Command::Scale { .. }
+        | Command::Start { .. }
+        | Command::Stop {
+            service: Some(_), ..
+        }
         | Command::Rollback { .. }
-        | Command::UpdateSecrets { .. }
         | Command::EnqueueRun { .. }
         | Command::RegisterSchedules { .. }
         | Command::ClaimRun { .. }
@@ -55,11 +55,8 @@ pub(super) fn blocked_while_draining(command: &Command) -> bool {
         | Command::CleanupPreparedDeploy { .. }
         | Command::CleanupRelease { .. }
         | Command::CheckDeploySpace { .. }
-        | Command::ListDatabaseBackups { .. }
-        | Command::ListBackups { .. }
-        | Command::BackupStatus { .. }
-        | Command::BackupDownloadUrl { .. }
-        | Command::Stop { .. }
+        | Command::SecretsDigest { .. }
+        | Command::Stop { service: None, .. }
         | Command::Delete { .. }
         | Command::Status { .. }
         | Command::List
@@ -80,9 +77,32 @@ pub(super) fn blocked_while_draining(command: &Command) -> bool {
         | Command::FailRun { .. }
         | Command::DeferRun { .. }
         | Command::WaitForEvent { .. }
+        | Command::WaitForRun { .. }
         | Command::NetworkCall { .. }
+        | Command::Cache { .. }
+        | Command::Kv { .. }
         | Command::ChannelPublish { .. }
-        | Command::ChannelClose { .. } => false,
+        | Command::ChannelClose { .. }
+        // Database operations neither start app processes nor touch
+        // releases; restores pause the database themselves.
+        | Command::CreateDatabase { .. }
+        | Command::DeleteDatabase { .. }
+        | Command::DatabaseStatus { .. }
+        | Command::ConfigureDatabaseBackup { .. }
+        | Command::GrantDatabases { .. }
+        | Command::SnapshotDatabase { .. }
+        | Command::ListDatabaseSnapshots { .. }
+        | Command::RestoreDatabase { .. }
+        | Command::QueryDatabase { .. }
+        | Command::QueryKv { .. }
+        | Command::MigrateDatabase { .. }
+        | Command::ResetDatabase { .. }
+        | Command::BeginDatabaseImport { .. }
+        | Command::DatabaseImportChunk { .. }
+        | Command::FinishDatabaseImport { .. }
+        | Command::BeginDatabaseExport { .. }
+        | Command::DatabaseExportChunk { .. }
+        | Command::FinishDatabaseExport { .. } => false,
     }
 }
 

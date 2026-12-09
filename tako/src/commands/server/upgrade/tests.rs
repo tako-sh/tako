@@ -72,12 +72,14 @@ fn parse_sha256_manifest_value_finds_named_asset() {
 }
 
 #[test]
-fn verify_signed_server_checksum_manifest_accepts_valid_signature() {
+fn classical_release_signature_alone_is_rejected() {
     let signature = base64::engine::general_purpose::STANDARD
         .decode(TEST_SERVER_CHECKSUM_MANIFEST_SIG_BASE64)
         .unwrap();
-    verify_signed_server_checksum_manifest(TEST_SERVER_CHECKSUM_MANIFEST.as_bytes(), &signature)
-        .unwrap();
+    assert!(
+        crate::release_trust::verify(TEST_SERVER_CHECKSUM_MANIFEST.as_bytes(), &signature, &[])
+            .is_err()
+    );
 }
 
 #[test]
@@ -85,9 +87,10 @@ fn verify_signed_server_checksum_manifest_rejects_tampering() {
     let signature = base64::engine::general_purpose::STANDARD
         .decode(TEST_SERVER_CHECKSUM_MANIFEST_SIG_BASE64)
         .unwrap();
-    let err = verify_signed_server_checksum_manifest(
+    let err = crate::release_trust::verify(
         b"1111111111111111111111111111111111111111111111111111111111111111  tako-server-linux-x86_64-glibc.tar.zst\n",
         &signature,
+        &[],
     )
     .unwrap_err();
     assert!(err.contains("signature verification failed"));

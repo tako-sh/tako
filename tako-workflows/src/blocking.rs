@@ -1,7 +1,4 @@
-//! Bound synchronous storage operations before dispatching them off the runtime,
-//! and keep blocking destructors off it too.
-
-use std::ops::{Deref, DerefMut};
+//! Bound synchronous storage operations before dispatching them off the runtime.
 
 use tokio::sync::Semaphore;
 
@@ -10,11 +7,21 @@ static STORAGE_OPERATIONS: Semaphore = Semaphore::const_new(32);
 // A network invocation can call back into the recipient's storage socket.
 // Never hold a storage permit while waiting for that round trip.
 static NETWORK_OPERATIONS: Semaphore = Semaphore::const_new(64);
+// KV calls never call back into a socket, so they wait for a permit rather
+// than fail. Their own pool keeps a busy or unreachable store from starving
+// network calls and storage operations, and the reverse.
+static KV_OPERATIONS: Semaphore = Semaphore::const_new(256);
 
 pub(crate) async fn run<T: Send + 'static>(
     operation: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
     run_with(&STORAGE_OPERATIONS, operation).await
+}
+
+pub(crate) async fn run_kv<T: Send + 'static>(
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    run_with(&KV_OPERATIONS, operation).await
 }
 
 pub(crate) async fn run_network<T: Send + 'static>(
@@ -49,45 +56,6 @@ async fn run_with<T: Send + 'static>(
         operation()
     })
     .await
-}
-
-/// Owns a value whose destructor blocks, such as the synchronous Postgres
-/// client: it closes its connection with `block_on`, which panics on a
-/// runtime thread. Stores are released from async code (stop, retire,
-/// replacement, a metrics scrape holding the last handle), so the value is
-/// moved to a plain thread when it is dropped inside a runtime. A plain
-/// thread, not the blocking pool, also works while the runtime shuts down.
-pub(crate) struct ReleaseOffRuntime<T: Send + 'static>(Option<T>);
-
-impl<T: Send + 'static> ReleaseOffRuntime<T> {
-    pub(crate) fn new(value: T) -> Self {
-        Self(Some(value))
-    }
-}
-
-impl<T: Send + 'static> Deref for ReleaseOffRuntime<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        self.0.as_ref().expect("value is present until drop")
-    }
-}
-
-impl<T: Send + 'static> DerefMut for ReleaseOffRuntime<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        self.0.as_mut().expect("value is present until drop")
-    }
-}
-
-impl<T: Send + 'static> Drop for ReleaseOffRuntime<T> {
-    fn drop(&mut self) {
-        let Some(value) = self.0.take() else {
-            return;
-        };
-        if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::spawn(move || drop(value));
-        }
-    }
 }
 
 #[cfg(test)]

@@ -104,6 +104,60 @@ async fn bootstrap_backpressure_respects_startup_timeout() {
     assert!(!instance.is_alive().await);
 }
 
+#[tokio::test]
+async fn apps_that_read_their_bootstrap_after_becoming_ready_start() {
+    let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
+    let received = dir.path().join("received");
+    let (tx, _rx) = mpsc::channel(4);
+    let app = App::new(
+        AppConfig {
+            name: "lazy-bootstrap".into(),
+            path: dir.path().into(),
+            // Ready first, then read the bootstrap only after the startup
+            // deadline, as an app reading it on its first request would.
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "echo 8080 >&4; sleep 1; wc -c <&3 > {}; exec sleep 5",
+                    received.display()
+                ),
+            ],
+            secrets: HashMap::from([("LARGE".into(), "x".repeat(1024 * 1024))]),
+            startup_timeout: Duration::from_millis(500),
+            ..Default::default()
+        },
+        tx,
+        noop_log_handle(),
+    );
+    let instance = app.allocate_instance();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        Spawner::new()
+            .with_data_dir(dir.path().to_path_buf())
+            .spawn(&app, instance.clone()),
+    )
+    .await
+    .expect("spawn returns")
+    .expect("the instance becomes ready before it reads its bootstrap");
+    // The rest of the bootstrap still arrives.
+    let mut bytes = 0u64;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(text) = std::fs::read_to_string(&received)
+            && let Ok(count) = text.trim().parse::<u64>()
+        {
+            bytes = count;
+            break;
+        }
+    }
+    assert!(
+        bytes > 1024 * 1024,
+        "the whole bootstrap was delivered: {bytes}"
+    );
+    let _ = instance.kill().await;
+}
+
 #[test]
 fn test_spawner_creation() {
     let _spawner = Spawner::new();
@@ -268,6 +322,59 @@ async fn spawn_timeout_reports_startup_timeout() {
     assert!(message.contains("Instance startup timeout"), "{message}");
 }
 
+fn shell_app(dir: &std::path::Path, script: &str, startup_timeout: Duration) -> App {
+    let (instance_tx, _instance_rx) = mpsc::channel(4);
+    App::new(
+        AppConfig {
+            name: "test-app".to_string(),
+            path: dir.to_path_buf(),
+            command: vec!["sh".to_string(), "-c".to_string(), script.to_string()],
+            startup_timeout,
+            ..Default::default()
+        },
+        instance_tx,
+        noop_log_handle(),
+    )
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn startup_output_larger_than_a_pipe_buffer_does_not_block_readiness() {
+    let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
+    // 256 KiB fills any pipe buffer before the app can report readiness.
+    let app = shell_app(
+        dir.path(),
+        "i=0; while [ $i -lt 4096 ]; do echo 'startup log line padded to sixty-four bytes .......'; \
+         echo 'and the same on stderr, also padded to sixty-four bytes ......' >&2; i=$((i+1)); done; \
+         echo 43123 >&4; sleep 30",
+        Duration::from_secs(20),
+    );
+    let spawner = Spawner::new().with_data_dir(dir.path().to_path_buf());
+    let instance = app.allocate_instance();
+    spawner.spawn(&app, instance.clone()).await.unwrap();
+    assert_eq!(instance.port(), Some(43123));
+    let _ = instance.kill().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn failed_starts_still_report_their_output() {
+    let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
+    let spawner = Spawner::new().with_data_dir(dir.path().to_path_buf());
+    for (script, expected) in [
+        ("echo exit boom >&2; exit 3", "exit code 3): exit boom"),
+        ("echo timeout boom >&2; sleep 5", "readiness: timeout boom"),
+    ] {
+        let app = shell_app(dir.path(), script, Duration::from_millis(1500));
+        let error = spawner
+            .spawn(&app, app.allocate_instance())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn app_children_request_sigterm_when_server_dies() {
@@ -321,8 +428,16 @@ async fn bootstrap_pipe_envelope_has_token_and_secrets() {
     let token = "test-token-abc";
 
     let storages = HashMap::new();
-    let (read_end, writer) =
-        create_bootstrap_pipe(token, &secrets, &storages).expect("create pipe");
+    let (read_end, writer) = create_bootstrap_pipe(
+        token,
+        tako_core::bootstrap::Bindings {
+            secrets: &secrets,
+            storages: &storages,
+            databases: &HashMap::new(),
+            kv: &HashMap::new(),
+        },
+    )
+    .expect("create pipe");
 
     let reader = tokio::task::spawn_blocking(move || {
         let mut buf = String::new();
@@ -353,8 +468,16 @@ async fn bootstrap_pipe_is_created_even_with_empty_secrets() {
     let token = "still-has-a-token";
 
     let storages = HashMap::new();
-    let (read_end, writer) =
-        create_bootstrap_pipe(token, &secrets, &storages).expect("create pipe");
+    let (read_end, writer) = create_bootstrap_pipe(
+        token,
+        tako_core::bootstrap::Bindings {
+            secrets: &secrets,
+            storages: &storages,
+            databases: &HashMap::new(),
+            kv: &HashMap::new(),
+        },
+    )
+    .expect("create pipe");
 
     let reader = tokio::task::spawn_blocking(move || {
         let mut buf = String::new();

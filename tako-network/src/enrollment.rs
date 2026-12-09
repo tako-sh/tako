@@ -4,8 +4,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const ENROLLMENT_VERSION: u32 = 2;
-pub const ENROLLMENT_NAMESPACE: &str = "tako-network-enrollment-v2";
+pub const ENROLLMENT_VERSION: u32 = 0;
+pub const ENROLLMENT_NAMESPACE: &str = "tako-network-enrollment-v0";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +19,7 @@ pub struct EnrollmentRequest {
     pub wg_public_key: WgPublicKey,
     pub ssh_public_key: SshPublicKey,
     pub encryption_public_key: EncryptionPublicKey,
+    pub signing_public_key: crate::SigningPublicKey,
     pub expires_at: Option<u64>,
     pub proof: String,
 }
@@ -27,12 +28,6 @@ impl EnrollmentRequest {
     pub fn verify(&self) -> Result<()> {
         if self.version != ENROLLMENT_VERSION {
             return Err(invalid("enrollment version", "unsupported version"));
-        }
-        if self.encryption_public_key.as_bytes() == self.wg_public_key.as_bytes() {
-            return Err(invalid(
-                "encryption public key",
-                "must be independent of WireGuard",
-            ));
         }
         match (&self.network_id, &self.device_id) {
             (Some(network), Some(id)) if *id == self.device_id_for(network)? => {}
@@ -44,24 +39,18 @@ impl EnrollmentRequest {
                 ));
             }
         }
-        if self.proof.len() > 2048 {
-            return Err(invalid("enrollment proof", "signature too large"));
-        }
-        let signature = ssh_key::SshSig::from_pem(&self.proof)?;
-        if signature.hash_alg() != ssh_key::HashAlg::Sha256
-            || signature.to_pem(ssh_key::LineEnding::LF)? != self.proof
-        {
-            return Err(invalid(
-                "enrollment proof",
-                "expected canonical SHA-256 SSHSIG",
-            ));
-        }
-        self.ssh_public_key.parsed()?.verify(
-            ENROLLMENT_NAMESPACE,
-            &self.canonical_bytes()?,
-            &signature,
-        )?;
+        self.verify_signature(ENROLLMENT_NAMESPACE, &self.canonical_bytes()?, &self.proof)?;
         Ok(())
+    }
+
+    pub fn verify_signature(&self, namespace: &str, message: &[u8], signature: &str) -> Result<()> {
+        crate::signature::verify(
+            &self.ssh_public_key,
+            &self.signing_public_key,
+            namespace,
+            message,
+            signature,
+        )
     }
 
     pub fn device_id_for(&self, network: &NetworkId) -> Result<DeviceId> {
@@ -77,11 +66,13 @@ impl EnrollmentRequest {
             self.kind,
             &self.ssh_public_key,
             &self.wg_public_key,
+            &self.signing_public_key,
+            &self.encryption_public_key,
         )
     }
 
     /// Fixed framing: domain, version, IDs, length-prefixed name, WG bytes,
-    /// length-prefixed SSH wire key and encryption key. Integers are big-endian.
+    /// length-prefixed SSH wire, encryption, and PQ signing keys. Integers are big-endian.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
         let mut bytes = b"tako-network-enrollment\0".to_vec();
         bytes.extend_from_slice(&self.version.to_be_bytes());
@@ -111,7 +102,8 @@ impl EnrollmentRequest {
         append_field(&mut bytes, self.name.as_str().as_bytes());
         bytes.extend_from_slice(self.wg_public_key.as_bytes());
         append_field(&mut bytes, &self.ssh_public_key.parsed()?.to_bytes()?);
-        bytes.extend_from_slice(self.encryption_public_key.as_bytes());
+        append_field(&mut bytes, self.encryption_public_key.as_bytes());
+        append_field(&mut bytes, self.signing_public_key.as_bytes());
         Ok(bytes)
     }
 }

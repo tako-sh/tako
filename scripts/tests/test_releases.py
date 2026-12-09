@@ -69,7 +69,6 @@ class InstallerTests(unittest.TestCase):
                 for name, body in {
                     "uname": f'case "$1" in -s) echo Darwin ;; -m) echo {machine} ;; esac',
                     "codesign": "exit 0",
-                    "vips": "exit 0",
                 }.items():
                     command = commands / name
                     command.write_text(f"#!/bin/sh\n{body}\n")
@@ -155,6 +154,8 @@ class IntelPublishTests(unittest.TestCase):
                 "release", "upload", "latest", "--clobber",
                 "signed-dist/tako-darwin-x86_64.tar.gz",
                 "signed-dist/tako-darwin-x86_64.tar.gz.sha256",
+                "signed-dist/tako-darwin-x86_64.tar.gz.sha256.sig",
+                "signed-dist/tako-darwin-x86_64.tar.gz.sha256.ml-dsa-65.sig",
             ],
         )
 

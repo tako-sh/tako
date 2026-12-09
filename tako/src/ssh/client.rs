@@ -229,6 +229,14 @@ impl SshClient {
             self.config.user, self.config.host, self.config.port
         ));
         let ssh_config = Config {
+            preferred: russh::Preferred {
+                kex: std::borrow::Cow::Borrowed(&[
+                    russh::kex::MLKEM768X25519_SHA256,
+                    russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+                    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+                ]),
+                ..Default::default()
+            },
             inactivity_timeout: Some(self.config.timeout),
             keepalive_interval: Some(Duration::from_secs(15)),
             keepalive_max: 3,

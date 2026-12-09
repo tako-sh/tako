@@ -3,17 +3,23 @@ title: Native networks
 description: "Create a Tako network, enroll servers and devices, deploy over pinned HTTPS from a sandbox, and understand private routing and revocation."
 ---
 
-A native network identifies trusted devices and servers without an external account. Each device generates its own keys. A project selects the network by its stable 32-character hexadecimal ID; the network name is shared by every enrolled device. Human-readable commands use that name; `tako network list --json` includes the ID for `tako.toml`.
+A native network identifies trusted devices and servers without an external account. Each device generates its own keys. Every network has a stable 32-character hexadecimal ID and a name shared by every member. The name is set when the network is created, can't change, and may repeat across networks. Each machine also gives every network it belongs to a local [alias](#name-networks-on-this-machine), unique on that machine. Commands take a network by alias or ID, never by its shared name.
 
-Network names are currently immutable and need not be globally unique. If two enrolled networks share a name, select one by its ID. [Server maintenance selectors](/servers/#server-maintenance) include IDs when needed to distinguish names.
+A project stores each environment's network ID in `[envs.<env>].network` in `tako.toml`, which you commit to Git. Inside a project, pass `--env` and Tako finds the network; see [Choose an environment's network](#choose-an-environments-network).
 
-Management uses signed requests over pinned HTTPS. Deploy, status, logs, releases, and scaling do not require a workstation WireGuard interface, TUN device, or SSH agent. Server installation still needs administrator SSH access. Tako networking is the supported enrollment path; see [re-enrollment](/servers/#choose-the-vpn-provider) for older installations.
+Network commands such as `network status`, `network client add`, `network server add`, `connect`, and `ssh` act on the network passed as an argument or with the global `--network` flag. Without one, they use this machine's only network. With several, an interactive terminal asks which one; without a terminal the command fails and lists this machine's aliases. There is no default network. [Server maintenance selectors](/servers/#server-maintenance) name their network by alias, such as `production/edge-a`.
 
-This protocol-v0 update changes the enrollment format to bind a separate secret-encryption key. Older native identities and profiles require a coordinated upgrade and fresh enrollment; ordinary server upgrade does not migrate them in place. Preserve application data, old network state, and legacy environment keys before rebuilding an existing network. `secrets migrate` preserves app secret values and keys, but does not convert old network identities.
+## Cryptography coverage
+
+Native management HTTPS requires TLS 1.3 with hybrid X25519/ML-KEM-768 key exchange, ML-DSA-65 certificates, and 256-bit traffic encryption. Enrollment, management requests, service leases, channel challenges, and native invocation proofs require both Ed25519 and ML-DSA-65 signatures. Network secret envelopes use hybrid X-Wing HPKE; their content remains encrypted with AES-256-GCM.
+
+Tako SSH connections require `mlkem768x25519-sha256`. Bootstrap servers must support this exchange before installation; interactive SSH also requires OpenSSH 9.9 or newer on the workstation. SSH host/user keys remain conventional; native SSH additionally requires the post-quantum authenticated outer tunnel.
+
+The server mesh, `tako connect`, and rootless `tako ssh` require an independent 256-bit WireGuard preshared key for each peer pair. Tako distributes it over pinned, authenticated post-quantum HTTPS, renews it every 60 seconds, checks for restart recovery every 10 seconds, and stops peer traffic if it expires after 180 seconds. The server enforces that deadline even if its agent stops. Corrosion runs inside these keyed tunnels. Release archives require both RSA and ML-DSA-65 signatures before installation. Public/browser TLS, public development tunnels, first server bootstrap, and third-party connections retain their own trust boundaries.
 
 ## Create a network and enroll a server
 
-Run these commands on the administrator's machine:
+Run these commands on your machine:
 
 ```bash
 tako network create production
@@ -30,7 +36,7 @@ Stopping the native network agent withdraws its WireGuard peers and SSH grants. 
 
 A public listener configured with mandatory `trusted_proxy.proxy_protocol` cannot also accept direct native pinned HTTPS. Remove that mandatory listener setting before native enrollment; the server refuses to start with both enabled. Ordinary Cloudflare HTTP forwarding headers remain supported without PROXY protocol. Review the listener configuration before bootstrap so enrollment does not leave a server awaiting an incompatible restart.
 
-Copy the stable ID from `network list` into your project:
+Set the network ID from `tako network list --json` in `tako.toml`. If omitted, the first `tako deploy --env production` uses this machine's only network, or asks which one, and records its ID in the same table:
 
 ```toml
 [envs.production]
@@ -38,11 +44,10 @@ network = "0123456789abcdef0123456789abcdef"
 route = "app.example.com"
 ```
 
-Omitting `servers` deploys to every trusted server in the network. To place an app on specific hosts, list their enrolled names or device IDs in that app’s project:
+Omitting `servers` deploys to every trusted server in the environment's network. To place an app on specific hosts, list their enrolled names or device IDs in that app’s project:
 
 ```toml
 [envs.production]
-network = "0123456789abcdef0123456789abcdef"
 servers = ["edge-a", "edge-b"]
 route = "shop.example.com"
 ```
@@ -55,39 +60,90 @@ tako status --json
 tako logs --env production --days 1 --json
 ```
 
-Check the command exit status, membership, and application response separately. A successful dry run or upload does not verify a deployed application. Compose environments still require exactly one target server. Outside a project, `tako status` lists every configured network; one whose membership cannot be refreshed is reported as a warning and skipped instead of failing the command.
+Check the command exit status, membership, and application response separately. A successful dry run or upload does not verify a deployed application. Compose environments still require exactly one target server. With several networks, `tako status` in an interactive terminal (without `--json`) asks for all networks or one; `--network` narrows it to one, and without a terminal it shows every network. When it shows every network, one whose membership cannot be refreshed is reported as a warning and skipped instead of failing the command.
 
 Deploy resolves membership and cached secret values for the selected environment's network. An expired membership in an unrelated network does not block that deploy. Invalid membership in the selected network remains an error.
+
+## Choose an environment's network
+
+`tako.toml` stores the network each environment deploys to, by ID:
+
+```toml
+[envs.production]
+network = "0123456789abcdef0123456789abcdef"
+route = "app.example.com"
+```
+
+Set the ID yourself or let Tako record it on first deploy. Commit the config so every clone deploys each environment to the same network. Recording preserves comments and formatting and honors `--config`; alternate config files have their own environment networks. `.tako/`, including `state.local.json`, stays local and ignored.
+
+A project command picks the environment's network in this order:
+
+1. The global `--network <alias-or-id>`.
+2. `[envs.<env>].network` in the selected TOML config.
+3. This machine's only network.
+4. In an interactive terminal, a `Network for <env>` question. Without a terminal, the command fails, lists this machine's aliases, and asks for `--network`.
+
+`tako deploy` puts an environment on a network, so it records the network it used and prints a hint to commit the config. When `--network` names a different network than the configured one, it asks to move the environment (the default answer is no) and then updates `network`; without a terminal it fails. A move is refused before anything is recorded while this checkout has unpublished secret drafts for the old network. `tako secret set`, `rm`, and `sync` record the network only when the environment has none yet; with a different `--network` they act on that network for that run, which publishes drafts written for another network. Other commands, such as `logs`, `release list`, `release rollback`, `start`, `stop`, `scale`, `delete`, `workflow`, and `secret clear`, use `--network` for that run only and leave the config unchanged.
+
+A recorded network that this machine hasn't joined fails the command with a hint to run `tako network join` or pass `--network`. The `development` environment runs locally with `tako dev` and never has a network. In CI, `TAKO_CLIENT_IDENTITY` holds exactly one network, so commands use it without flags; a network recorded for the environment must be that one.
+
+Moving an environment does not copy its secrets. See [Secrets](/secrets/#move-an-environment-to-another-network) before moving one.
+
+## Name networks on this machine
+
+Each machine names every network it belongs to by its own alias. Commands accept the alias or the stable ID wherever they take a network. Aliases follow the network-name rules: they start with a lowercase letter, use only lowercase letters, digits, and `-`, are at most 63 characters, and can't look like a network ID. An alias is unique on its machine; other machines can call the same network something else.
+
+```bash
+tako network create production --alias prod-eu
+tako network join --alias acme-prod
+tako network rename prod-eu europe
+tako network list --json
+```
+
+- `network create <name>` uses the name as the alias. When this machine already has a network with that alias, an interactive terminal asks for another, suggesting `<name>-2`; without a terminal the command fails and asks for `--alias`.
+- `network join` asks for the alias in a terminal, suggesting the network's name, or `<name>-2` when that alias is taken here. `--alias` skips the question. Without a terminal, join uses the name when it is free and otherwise fails and asks for `--alias`. It never picks `<name>-2` on its own, so a script's next `--network <name>` can't reach an older network. Joining a network this machine already has keeps its alias.
+- `network rename <alias-or-id> <new-alias>` changes only this machine's alias. Other members keep theirs, and the shared name stays the same.
+- `network list` prints each alias, with the shared name in parentheses when the two differ, such as `prod-eu (production)`. `--json` returns `{"networks": [{"alias", "name", "id", "device"}]}`.
+
+`tako.toml` records networks by ID, so aliases never reach committed files.
 
 ## Enroll another laptop or sandbox
 
 Create a short-lived, single-use invitation on an authorized machine:
 
 ```bash
-tako network client add --network production --admin
-# Or limit a deployment client to a specific app/environment:
-tako network client add --network production --deploy shop/production
+tako network client add laptop-b --network production
+# Or restrict a client to deploying a specific app/environment:
+tako network client add shop-ci --network production --deploy shop/production
 ```
 
 Transfer the invitation privately. On the new machine, clone the app repository and run:
 
 ```bash
-tako network join --name laptop-b
+tako network join
 tako network sync production
 tako deploy --env production --ci
 ```
 
-`join` prompts for the invitation; automation can supply it on stdin with `--invitation-stdin`. Each joining device generates its own signing, WireGuard, and encryption keys. An invitation is a one-use enrollment credential, not a reusable device key. It expires after one hour by default; `client add --expires-in` accepts 60–86400 seconds. The issuing server must be reachable to redeem it. Retrying the same join on the same machine can recover a lost response; another machine cannot reuse the invitation.
+The clone brings `tako.toml`, so `tako deploy --env production` uses the network configured for production, whatever this machine calls it. `join` prompts for the invitation and this machine's [alias](#name-networks-on-this-machine) for the network; automation can supply the invitation on stdin with `--invitation-stdin` and the alias with `--alias`. Each joining device generates its own signing, WireGuard, and encryption keys. An invitation is a one-use enrollment credential, not a reusable device key. It expires after one hour by default; `client add --expires-in` accepts 60–86400 seconds. The issuing server must be reachable to redeem it. Retrying the same join on the same machine can recover a lost response; another machine cannot reuse the invitation.
 
-Authorized administrators can decrypt shared app secrets, provider credentials, storage credentials, and backup keys. Scoped clients can decrypt app secrets only for their granted app/environments. Add `--ssh` to an administrator invitation only when the device needs a Tako administrator shell. Network access does not replace application authentication.
+A client has one of two access levels. A **full** client, the default, can do everything in the network: decrypt shared app secrets, provider credentials, storage credentials, and database keys, deploy any app, invite and revoke clients, add servers, open the `tako` shell, and join the private network with `tako connect`. A **deploy** client, created with one or more `--deploy app/env` scopes, can only release code to those environments: deploy, run the release command, roll back, and read status and releases. It cannot read or change secrets or credentials, read logs, scale, stop, delete, or manage databases, backups, and workflows. It manages over pinned HTTPS and never becomes a WireGuard peer, so `tako connect` and `tako ssh` refuse it. Treat a network as the trust boundary: put people or environments you do not fully trust on a separate network. Network access does not replace application authentication.
 
-Clients contact servers only. Servers replicate membership and encrypted values with Corrosion; clients do not run Corrosion or connect to each other. A join and membership changes refresh the local cache. `network sync` pulls published values without publishing worktree drafts. `deploy` and `secrets sync` also publish that worktree's changes for the selected environment. No background client connection is required.
+Clients contact servers only. Servers replicate membership and encrypted values with Corrosion; clients do not run Corrosion or connect to each other. A join and membership changes refresh the local cache. `network sync` pulls the network state without publishing worktree drafts. `deploy` and `secret sync` also publish that worktree's changes for the selected environment. No background client connection is required.
 
-The lower-level `network request`, `approve`, and `import` commands remain available for explicit request/profile exchange. Import requires the private keys that created the request.
+For a machine that keeps no state between runs, such as a CI runner, create a client identity instead of an invitation:
 
-A scoped sandbox deploy uses routes and server-level credential/storage bindings already provisioned by an administrator. The server checks the exact app/environment scope and rejects unauthorized route or binding changes. Provision these before granting access; a scoped deploy cannot create global ingress configuration. The sandbox needs outbound access to the servers' HTTPS endpoints and its usual build dependencies, but no local VPN setup.
+```bash
+tako network client add shop-ci --network production --deploy shop/production --identity
+```
 
-If an import loses its successful response, retry the import or connection. After the approval expires, Tako can recover membership that the server already admitted. The device must still have valid membership. Expired approvals cannot enroll new devices.
+The identity is the new client's keys and network profile in one string, printed on stdout so it can go straight into a secret store. Set it as `TAKO_CLIENT_IDENTITY` and `tako deploy` acts as that client; the keys stay in a private temporary directory for the command and never reach the Tako home. `tako network join` also accepts an identity and stores it like a joined device. Anyone holding the identity is that client until you run `tako network client revoke shop-ci`, so keep it in a protected secret and give it `--deploy` scopes. Without `--deploy`, the identity has full access and `client add` warns about it.
+
+A deploy client needs no local secrets or keys. It sends no secret values: servers apply the environment's values that full clients published. It can make the first deploy of its app/environment and change its routes, SSL provider, and storage settings in `tako.toml`; the servers fill in credentials. Database bindings need a full client, which grants database access. Every server rejects a route that another app or environment already claims, for every client. A deploy client also can't add a route that overlaps another environment's route, such as `shop.example.com` under production's `*.example.com` or `example.com/api/*` under production's `example.com`, since the more specific route would take those requests; routes its environment already has may stay. Split a domain between environments with a full client. The sandbox needs outbound access to the servers' HTTPS endpoints and its usual build dependencies, but no local VPN setup.
+
+Give CI its scoped identity after a full client provisions the app SQL, channel replay, and workflow bindings on the deployment targets. A directory record alone does not grant access. When a database home or app target changes, deploy with full access to update grants; CI can then deploy normally without receiving a database token.
+
+If a join loses its successful response, run the join again on the same machine. After the invitation expires, Tako can recover membership that the server already admitted. The device must still have valid membership. Expired approvals cannot enroll new devices.
 
 ## Keep network identity and app secrets separate
 
@@ -97,51 +153,66 @@ tako network export production --output production.public.json
 
 Network export contains public membership and server trust information. It contains neither private device keys nor app secrets, and it cannot enroll a different device by itself. Use an invitation to enroll a new device.
 
-Network membership grants access according to the device's permissions; published secrets are encrypted to authorized device keys. Keep `tako.toml` in Git, including app configuration and network IDs. Keep `.tako/` local and ignored. An invitation restores access to published values, but cannot recover another machine's unpublished drafts. Back up server state and administrator keys. Before revoking an administrator, verify that a remaining administrator's authority does not depend on it: an invited client remains subject to its inviter's revocation chain.
+Network membership grants access according to the device's access level; published secrets are encrypted to authorized device keys. Keep `tako.toml`, including each environment's network ID, in Git. Keep `.tako/` local and ignored. An invitation restores access to the network state, but cannot recover another machine's unpublished drafts. Back up server state and the keys of at least one full client.
 
 See [Secrets](/secrets/) for worktree isolation, publication, and migration from a tracked secret file. Legacy environment-key import/export remains available for migration and explicit recovery; it is no longer the normal new-device workflow.
 
-## Recover administrator access
+## Recover access
 
-If the administrator's laptop is lost, open a surviving server through the provider's web console or administrator SSH and run:
+If the only full client's laptop is lost, open a surviving server through the provider's web console or the server's SSH and run:
 
 ```bash
-sudo tako-server admin invite
+sudo tako-server client invite
 ```
 
 On the replacement machine, run `tako network join` and paste the invitation at the prompt. The string includes the issuing server's IP and ports, certificate trust information, network name and ID, a single-use token, and its expiry. The replacement generates its own private keys. The issuing server must remain reachable until the join completes.
 
-The invitation defaults to one hour; `--expires-in` accepts 60–86400 seconds. Add `--ssh` to grant a Tako administrator shell, or `--json` for structured output. The token is sensitive: give it only to the intended administrator. Only root on the server can issue recovery invitations; this command is unavailable through the public management API or the unprivileged `tako` account.
+The invitation creates a full client. It defaults to one hour; `--expires-in` accepts 60–86400 seconds, and `--json` prints structured output. The token is sensitive: give it only to the intended person. Only root on the server can issue recovery invitations; this command is unavailable through the public management API or the unprivileged `tako` account.
 
-A recovered administrator has independent authority. Verify access with `tako network sync NETWORK_NAME`, list the clients, then revoke the lost device with `tako network client remove DEVICE --network NETWORK_NAME`. Revoking the lost device does not revoke the recovered administrator. Ordinary `network client add --admin` invitations retain their inviter's delegation chain, so use this host recovery flow for an independent administrator handoff as well.
+Verify access with `tako network sync NETWORK`, list the clients, then revoke the lost device's client with `tako network client revoke CLIENT --network NETWORK`, where `NETWORK` is the alias you chose at join. The recovered client has no inviter, so nothing about the lost device affects it.
 
-Recovery requires an active server with its network state, private keys, and network agent intact. A server whose membership is revoked cannot issue recovery invitations. This restores access to surviving published state; it cannot reconstruct unpublished laptop drafts or a network whose every copy and key has been lost. App-data backups do not include the network registry or device keys.
+Recovery requires an active server with its network state, private keys, and network agent intact. A server whose membership is revoked cannot issue recovery invitations. This restores access to surviving published state; it cannot reconstruct unpublished laptop drafts or a network whose every copy and key has been lost. Database backups do not include the network registry or device keys.
 
 ## Revoke a device
 
-Inspect device IDs before revoking:
+Inspect clients before revoking:
 
 ```bash
 tako network status production --json
 tako network client list --network production
-tako network client remove DEVICE_ID --network production
+tako network client revoke CLIENT --network production
 tako network status production --json
 ```
 
-Revocation invalidates the device and approvals derived from it. Descendants cannot retain authority through an expired or revoked issuer. The first server bootstrapped from a newly created network receives independent administrator membership, so revoking the creating laptop does not remove that server solely through the laptop's delegation chain. Later delegated memberships remain subject to their issuer chains.
+Revocation affects only the revoked device. Clients it invited keep their access, because an invitation stays valid once the inviter approved it while still valid; an approval recorded after the inviter's revocation grants nothing. Someone holding a stolen full device can invite a client before you revoke the device, and that client survives the revocation. To cut off everything a device invited, directly or through the clients it invited, add `--include-invited`: `tako network client revoke CLIENT --include-invited --network production`. A device cannot revoke itself, and the last full client cannot be revoked; use [host recovery](#recover-access) when no full client remains.
 
-Revocations merge monotonically: importing or refreshing an older snapshot cannot restore a revoked identity. Offline servers still need to receive the updated state before they enforce it. Revocation prevents access to future secret values after enforcement; it cannot erase plaintext or keys the device already copied. A revoke response can report enforcement as pending; inspect refreshed membership and enforcement acknowledgments rather than assuming every peer has already applied the change. If the response is lost, repeat the same revoke command on the same device. Tako keeps the original request ID and issuer so the retry cannot become a different revocation, even after that device revokes itself. An unreachable issuer leaves the attempt pending.
+Revocations merge monotonically: importing or refreshing an older snapshot cannot restore a revoked identity. Offline servers still need to receive the updated state before they enforce it. Revocation prevents access to future secret values after enforcement; it cannot erase plaintext or keys the device already copied. A revoke response can report enforcement as pending; inspect refreshed membership and enforcement acknowledgments rather than assuming every peer has already applied the change. If the response is lost, repeat the same revoke command on the same device. Tako keeps the original request ID and issuer so the retry cannot become a different revocation. An unreachable issuer leaves the attempt pending.
 
-## SSH without administrator access
+## SSH without a public port
 
 ```bash
 tako ssh edge-a --network production
 tako ssh edge-a --network production -- uname -a
 ```
 
-The device needs an approved SSH permission (`--admin --ssh` during approval). Tako uses that device's SSH identity, the approved username, and the server's pinned host key. Public TCP port 22 can stay closed; the server's WireGuard UDP endpoint must be reachable and its private SSH listener must be running.
+Full clients have SSH access to the `tako` account; deploy clients have none. Tako uses the device's SSH identity and the server's pinned host key. Public TCP port 22 can stay closed; the server's WireGuard UDP endpoint must be reachable and its private SSH listener must be running.
 
 Tako embeds BoringTun and a userspace TCP stack. `tako ssh` needs OpenSSH but no WireGuard executable, sudo, TUN device, system routes, or DNS changes. Concurrent sessions to the same server share an SSH transport. If `tako connect` is already active, SSH uses that system connection.
+
+If the server never answers the WireGuard handshake, `tako ssh` stops after 10 seconds with `UDP 51820 to 203.0.113.10 isn't getting through` instead of waiting on OpenSSH. A firewall that drops UDP and a server that does not yet know this device look the same from outside, so check the server's firewall and provider security group first, then membership. A refused port means nothing is listening there or a firewall is rejecting it. If the handshake succeeds but SSH does not answer, the error says so. `tako doctor` runs the same handshake check against every server in every local network.
+
+### Use scp, rsync, and editors
+
+```bash
+tako connect production
+scp backup.tar edge-a:
+rsync -a ./data/ edge-a:data/
+ssh -L 5432:localhost:5432 edge-a
+```
+
+While [connected](#connect-local-applications), the SSH aliases `edge-a` and `edge-a.tako` work with any OpenSSH-based tool, including scp, rsync, sftp, local port forwarding, and VS Code Remote-SSH, without public port 22. Without a connection, use `tako ssh` for a shell or a single command.
+
+Network SSH keys allow local forwarding (`ssh -L`, `ssh -D`) only to the server's own loopback addresses, such as a database bound to `127.0.0.1`. That is no more than the granted shell can already reach. Remote forwarding (`-R`), agent forwarding, and X11 stay disabled. Servers on earlier releases refuse all forwarding until upgraded. Servers running OpenSSH older than 7.8, and servers whose sshd sets `AllowTcpForwarding no`, keep refusing it.
 
 ## Connect local applications
 
@@ -149,36 +220,40 @@ Tako embeds BoringTun and a userspace TCP stack. `tako ssh` needs OpenSSH but no
 tako connect production
 ssh edge-a
 psql -h edge-a -p 5432 -U app app
-tako disconnect production
+curl http://shop.production.tako/
+tako disconnect
 ```
 
 `connect` runs the embedded BoringTun engine in a background Tako process and configures private routes, server names, and private service DNS. It supports macOS and Linux. Network setup requires administrator access; Tako explains the reason before asking for the local sudo password. Linux also needs `/dev/net/tun`, `iproute2`, and an active systemd-resolved resolver with `resolvectl`. macOS uses its native tunnel interface and scoped resolver files. Neither platform needs `wg-quick`, `wg`, or `wireguard-go` installed.
 
-While connected, ordinary applications can resolve server names such as `edge-a` and `edge-a.NETWORK_ID.tako.internal`. Tako adds managed entries to `/etc/hosts` and, for devices with SSH permission, a managed block in `~/.ssh/config` with the approved identity, username, and host-key pin. Conflicting existing aliases produce an error instead of being overwritten. A database must listen on its private address and allow the connection; network membership does not replace database authentication or expose a container-only port.
+While connected, ordinary applications can resolve server names such as `edge-a` and `edge-a.tako`. Tako adds managed entries to `/etc/hosts` and, for devices with SSH permission, a managed block in `~/.ssh/config` with the approved identity, username, and host-key pin. Conflicting existing aliases produce an error instead of being overwritten. A database must listen on its private address and allow the connection; network membership does not replace database authentication or expose a container-only port.
 
-`disconnect` removes Tako's routes, resolver settings, host entries, and SSH aliases while preserving unrelated settings. Server peers, names, and SSH settings are refreshed by each `connect`; rerun it after membership changes. Finish active `tako ssh` sessions before changing the system connection. If upgrading from the old external WireGuard implementation with a connection still active, disconnect it using the previous Tako version first.
+After connecting, Tako waits a few seconds for a WireGuard handshake with each server and names any server that did not answer, with the UDP endpoint to check. Management keeps working over HTTPS even when that UDP port is blocked.
+
+One network owns `.tako` names on a workstation at a time, so `connect` disconnects any other connected network first. `disconnect` removes Tako's routes, resolver settings, host entries, and SSH aliases while preserving unrelated settings. Without a network argument it disconnects whichever network is connected. Server peers, names, and SSH settings are refreshed by each `connect`; rerun it after membership changes. Finish active `tako ssh` sessions before changing the system connection.
 
 ## Use private service addresses
 
-Private app hostnames have this form:
+Private names live under `.tako`:
 
 ```text
-shop.production.0123456789abcdef0123456789abcdef.tako.internal
+shop.production.tako    # app "shop", environment "production"
+edge-a.tako             # server "edge-a"
 ```
 
-The components are app name, environment, and stable network ID. Native service discovery uses current authenticated placement information. Missing, expired, revoked, or drained placements are unavailable; a private name must not fall through to a public wildcard route. Placements are short-lived and signed by the server that runs the app, so keep server clocks synchronized: peers accept a placement signed up to five seconds ahead of their own clock and ignore one further ahead until their clock catches up. Supported Compose services use Tako's private gateway and resolver for this traffic.
+App names have two labels: app and environment. Server names have one label, the lowercased server name. Active servers in a network must have unique names; enrollment rejects a duplicate. Names that are not a single DNS label, such as names containing dots, are not published. Native service discovery uses current authenticated placement information. Missing, expired, revoked, or drained placements are unavailable; a private name must not fall through to a public wildcard route. Placements are short-lived and signed by the server that runs the app, so keep server clocks synchronized: peers accept a placement signed up to five seconds ahead of their own clock and ignore one further ahead until their clock catches up. Supported Compose services use Tako's private gateway and resolver for this traffic.
 
 Automatic private DNS for native processes on the server requires an active systemd-resolved service. If it is absent, the WireGuard helper can still configure the link but reports `dns_supported = false` with a DNS error; do not treat link setup as successful DNS setup. Compose uses its managed gateway DNS independently of host systemd-resolved.
 
-While `tako connect` is active, the workstation sends queries for this network's private domain to its servers over WireGuard. Public DNS and the default route stay unchanged. Applications using their own DNS resolver instead of the operating system may need separate configuration. A scoped HTTPS deployment does not need a local connection. Ordinary HTTP clients still need a reachable URL. [Network primitive calls](/network-primitives/) use `app.primitive` addresses and resolve placement through Tako, without a user-configured base URL.
+While `tako connect` is active, the workstation sends `.tako` queries to the connected network's servers over WireGuard. Each server belongs to one network, so its `.tako` names are unambiguous. Browsers treat bare `.tako` names as searches; type `http://` or a trailing `/` the first time. Public DNS and the default route stay unchanged. Applications using their own DNS resolver instead of the operating system may need separate configuration. A scoped HTTPS deployment does not need a local connection. Ordinary HTTP clients still need a reachable URL. [Network primitive calls](/network-primitives/) use `app.primitive` addresses and resolve placement through Tako, without a user-configured base URL.
 
 Public application DNS, certificates, and ingress routes remain separate. A native network does not move your public hostname between servers or configure an external load balancer.
 
 ## Understand replay and maintenance limits
 
-Native servers can replicate bounded channel replay and fan out events over their private transport. Presence uses expiring, server-bound leases. These are live-delivery mechanisms, not permanent application history. When replay is unavailable, the JavaScript SDK handles protocol resets quietly and application code reloads authoritative state. See [Channels](/channels/#deploy-replay-storage) for replay storage and recovery requirements. Durable channel replay, presence, and store notifications can use SQLite across servers without Postgres; a configured Postgres credential is preserved and validated. Ephemeral channels use memory-only delivery without replay.
+With hosted SQLite, all servers running an app read and write its durable channel history at one database home. Brokers send notifications over the network; a lost notification does not create another copy of the database. Native presence uses expiring in-memory leases, and ephemeral messages reach only live subscribers. Selecting the same database for two apps does not share channel names, rooms or membership between them.
 
-Channel replication does not migrate durable workflow executions, databases, or volumes. [Workflow storage](/workflows/) and [Compose volumes](/docker-compose/) retain their own persistence requirements.
+Automatic creation requires exactly one trusted **server in the network**, regardless of the app's `servers` setting. On larger networks deploy reuses an existing placement; for a missing replay database, choose a home with `tako db create <name> --server <server>` and set `[envs.<env>.channels].db`. A database on another server is available through the private network while its home is reachable; it does not fail over to a replica. See [Channels](/channels/#deploy-replay-storage) for cutover and recovery. [Workflow storage](/workflows/#storage-and-multiple-servers) follows the same rules with `[envs.<env>.workflows].db`; [Compose volumes](/docker-compose/) remain separate.
 
 ```bash
 tako network server drain edge-a --network production --timeout 120 --json

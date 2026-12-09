@@ -17,9 +17,9 @@
     "directory": "sdk/javascript"
   },
   "bin": {
-    "tako-sh-gen-channel-types": "./dist/gen-channel-types.mjs",
-    "tako-sh-gen-network-types": "./dist/gen-network-types.mjs",
-    "tako-sh-gen-store-types": "./dist/gen-store-types.mjs",
+    "tako-gen-channel-types": "./dist/gen-channel-types.mjs",
+    "tako-gen-network-types": "./dist/gen-network-types.mjs",
+    "tako-gen-store-types": "./dist/gen-store-types.mjs",
     "tako-worker": "./dist/entrypoints/bun-worker.mjs",
     "tako.sh": "./dist/cli.mjs"
   },
@@ -79,7 +79,7 @@
     "typescript": "^6.0.3"
   },
   "devDependencies": {
-    "@happy-dom/global-registrator": "^20.11.6",
+    "@happy-dom/global-registrator": "^21.0.0",
     "@testing-library/react": "^16.3.2",
     "@tsconfig/strictest": "catalog:dev",
     "@types/bun": "catalog:dev",

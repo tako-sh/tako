@@ -58,8 +58,14 @@ async fn run_async(
         None
     };
 
-    let servers =
-        super::helpers::load_management_servers(project_tako.as_ref(), requested_env).await?;
+    let servers = super::env_network::servers_for_target(
+        project_context
+            .as_ref()
+            .map(|context| context.config_path.as_path()),
+        project_tako.as_ref(),
+        requested_env,
+    )
+    .await?;
 
     validate_confirmation_mode(assume_yes, interactive)
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
@@ -283,7 +289,7 @@ async fn discover_server_deployments(
     Ok(deployments)
 }
 
-fn parse_list_apps_response(response: Response) -> Result<Vec<String>, String> {
+pub(crate) fn parse_list_apps_response(response: Response) -> Result<Vec<String>, String> {
     match response {
         Response::Ok { data } => {
             let mut names = data

@@ -11,7 +11,8 @@ impl Spawner {
             .begin_rollout()
             .await
             .map_err(InstanceError::HealthCheckFailed)?;
-        config.min_instances = rollout.replicas()[&runtime.config.service];
+        config.min_instances = runtime.ingress_count(&rollout.replicas());
+        app.set_compose_desired_replicas(rollout.replicas());
         app.update_config(config.clone());
         let old = app.get_instances();
         let mut attached = Vec::new();
@@ -39,10 +40,9 @@ impl Spawner {
                 if adopted {
                     continue;
                 }
-                let instance = app.allocate_instance();
+                let instance = app.allocate_compose_instance(&runtime, &web.service);
                 attached.push(instance.clone());
-                self.attach_compose(app, instance, &runtime, web, rollout.containers())
-                    .await?;
+                self.attach_compose(app, instance, &runtime, web).await?;
             }
             // Any stale logical observers must relinquish container ownership
             // before cleanup. A restored container may now have a new port.
@@ -71,6 +71,9 @@ impl Spawner {
         for instance in attached {
             instance.own_compose_container(true);
         }
+        app.sync_compose_logs(&runtime, rollout.containers())
+            .await
+            .map_err(InstanceError::HealthCheckFailed)?;
         // The desired configuration is already durable. Cleanup failure must
         // not reintroduce containers from an abandoned generation.
         rollout
@@ -85,28 +88,18 @@ impl Spawner {
         instance: Arc<Instance>,
         runtime: &crate::compose_runtime::ComposeRuntime,
         web: &tako_compose::ServiceContainer,
-        containers: &[tako_compose::ServiceContainer],
     ) -> Result<(), InstanceError> {
         let config = app.config.read().clone();
         let port = web.port.ok_or_else(|| {
             InstanceError::HealthCheckFailed("Compose HTTP ingress has no loopback port".into())
         })?;
-        instance.set_compose(runtime.clone(), web.id.clone());
-        instance.set_health_probe(
-            config.health_check_host.clone(),
-            config.health_check_path.clone(),
-        );
-        instance.set_sdk_health(false);
+        instance.set_compose(runtime.clone(), web.id.clone(), web.service.clone());
+        // SDK services answer Tako's authenticated /status check with the
+        // group token; plain services an ordinary HTTP probe.
+        instance.set_sdk_health(runtime.sdk().is_some() && runtime.config.is_sdk(&web.service));
         app.set_instance_state(&instance, InstanceState::Starting);
-        // Only slot zero follows shared dependency logs; each replica follows
-        // its own HTTP container to avoid duplicate app log entries.
-        let logs: Vec<_> = containers
-            .iter()
-            .filter(|c| c.id == web.id || (web.slot == 0 && c.service != runtime.config.service))
-            .cloned()
-            .collect();
         let child = runtime
-            .logs(&logs)
+            .logs(std::slice::from_ref(web))
             .await
             .map_err(InstanceError::HealthCheckFailed)?;
         instance.set_process(child);
@@ -134,6 +127,9 @@ impl Spawner {
                 app.set_instance_state(&instance, InstanceState::Unhealthy);
                 Err(InstanceError::HealthCheckFailed(match result {
                     Ok(Err(error)) => error.to_string(),
+                    _ if runtime.sdk().is_some() && runtime.config.is_sdk(&web.service) => {
+                        runtime.readiness_error(&web.service)
+                    }
                     _ => "Compose HTTP service did not become healthy before the startup deadline"
                         .into(),
                 }))

@@ -96,10 +96,7 @@ fn authorized(signed: &SignedRequest, permissions: Permissions) -> RpcResponse {
     }
 }
 fn scoped() -> Permissions {
-    Permissions {
-        deployments: ["demo/production".parse().unwrap()].into_iter().collect(),
-        ..Default::default()
-    }
+    Permissions::Deploy(["demo/production".parse().unwrap()].into_iter().collect())
 }
 
 #[tokio::test]
@@ -115,14 +112,14 @@ async fn exact_body_action_and_audience_are_required_before_dispatch() {
     })
     .unwrap();
     let response = handle_using(
-        request("/v1/management/rpc", &signed, altered),
+        request("/v0/management/rpc", &signed, altered),
         state.clone(),
         |_| async { panic!("mismatched body reached agent") },
     )
     .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let response = handle_using(
-        request("/v1/management/logs", &signed, body.clone()),
+        request("/v0/management/logs", &signed, body.clone()),
         state.clone(),
         |_| async { panic!("wrong action reached agent") },
     )
@@ -133,7 +130,7 @@ async fn exact_body_action_and_audience_are_required_before_dispatch() {
         *signer = signed.server_id.clone();
     }
     let response = handle_using(
-        request("/v1/management/rpc", &signed, body),
+        request("/v0/management/rpc", &signed, body),
         state,
         |_| async { Ok(wrong) },
     )
@@ -150,15 +147,9 @@ async fn server_admin_still_requires_exact_application_scope() {
     .unwrap();
     for scope in [None, Some("other/production")] {
         let signed = rpc(&body, scope);
-        let response = authorized(
-            &signed,
-            Permissions {
-                server_admin: true,
-                ..Default::default()
-            },
-        );
+        let response = authorized(&signed, Permissions::Full);
         let response = handle_using(
-            request("/v1/management/rpc", &signed, body.clone()),
+            request("/v0/management/rpc", &signed, body.clone()),
             state.clone(),
             |_| async { Ok(response) },
         )
@@ -173,14 +164,14 @@ async fn unready_agent_denies_even_probes_and_queries_are_not_authentication() {
     let body = serde_json::to_vec(&Command::ServerInfo).unwrap();
     let signed = rpc(&body, None);
     let response = handle_using(
-        request("/v1/management/rpc", &signed, body.clone()),
+        request("/v0/management/rpc", &signed, body.clone()),
         state.clone(),
         |_| async { Err(StatusCode::SERVICE_UNAVAILABLE) },
     )
     .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let response = handle_using(
-        request("/v1/management/rpc?token=secret", &signed, body),
+        request("/v0/management/rpc?token=secret", &signed, body),
         state,
         |_| async { panic!("query reached agent") },
     )
@@ -193,7 +184,7 @@ async fn duplicate_authorization_and_body_quota_are_rejected() {
     let (_dir, state) = state();
     let body = serde_json::to_vec(&Command::ServerInfo).unwrap();
     let signed = rpc(&body, None);
-    let mut req = request("/v1/management/rpc", &signed, body);
+    let mut req = request("/v0/management/rpc", &signed, body);
     let value = req.headers()[AUTH_HEADER].clone();
     req.headers_mut().append(AUTH_HEADER, value);
     assert_eq!(
@@ -222,7 +213,7 @@ async fn duplex_http_transport_dispatches_authenticated_probe() {
     })
     .unwrap();
     let signed = rpc(&body, None);
-    let response = authorized(&signed, Permissions::default());
+    let response = authorized(&signed, Permissions::Deploy(Default::default()));
     let expected = signed.clone();
     let (mut client, server) = tokio::io::duplex(16 * 1024);
     let serve = tokio::spawn(async move {
@@ -249,7 +240,7 @@ async fn duplex_http_transport_dispatches_authenticated_probe() {
             .unwrap();
     });
     let headers = format!(
-        "POST /v1/management/rpc HTTP/1.1\r\nHost: reserved-native.invalid\r\n{AUTH_HEADER}: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /v0/management/rpc HTTP/1.1\r\nHost: reserved-native.invalid\r\n{AUTH_HEADER}: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         STANDARD.encode(serde_json::to_vec(&signed).unwrap()),
         body.len()
     );
@@ -277,8 +268,9 @@ async fn log_descriptor_matches_scope_and_reads_existing_format() {
         scope: Some("demo/production".parse().unwrap()),
         sha256: hex::encode(Sha256::digest(&descriptor)),
     });
-    let response = authorized(&signed, scoped());
-    let req = Request::post("/v1/management/logs")
+    // Logs can contain secrets, so they need full access.
+    let response = authorized(&signed, Permissions::Full);
+    let req = Request::post("/v0/management/logs")
         .header(
             AUTH_HEADER,
             STANDARD.encode(serde_json::to_vec(&signed).unwrap()),
@@ -298,17 +290,26 @@ async fn log_descriptor_matches_scope_and_reads_existing_format() {
     );
 }
 
+fn release_archive() -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    for (path, contents) in [
+        ("hello.txt", "hello"),
+        ("app.json", r#"{"protocol_version":0,"idle_timeout":300}"#),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, path, contents.as_bytes())
+            .unwrap();
+    }
+    zstd::stream::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap()
+}
+
 #[tokio::test]
 async fn upload_verifies_digest_and_confines_extraction() {
     let (dir, state) = state();
-    let mut tar = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_gnu();
-    header.set_size(5);
-    header.set_mode(0o644);
-    header.set_cksum();
-    tar.append_data(&mut header, "hello.txt", &b"hello"[..])
-        .unwrap();
-    let archive = zstd::stream::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap();
+    let archive = release_archive();
     for bad_digest in [true, false] {
         let digest = if bad_digest {
             "00".repeat(32)
@@ -326,7 +327,7 @@ async fn upload_verifies_digest_and_confines_extraction() {
             sha256: hex::encode(Sha256::digest(&descriptor)),
         });
         let response = authorized(&signed, scoped());
-        let req = Request::post("/v1/management/release-artifact")
+        let req = Request::post("/v0/management/release-artifact")
             .header(
                 AUTH_HEADER,
                 STANDARD.encode(serde_json::to_vec(&signed).unwrap()),
@@ -356,6 +357,14 @@ async fn upload_verifies_digest_and_confines_extraction() {
         b"hello"
     );
     assert_eq!(
+        std::fs::read(
+            dir.path()
+                .join("apps/demo/production/archives/v1/release.tar.zst")
+        )
+        .unwrap(),
+        archive
+    );
+    assert_eq!(
         std::fs::read_dir(dir.path().join("tmp/uploads"))
             .unwrap()
             .count(),
@@ -364,11 +373,16 @@ async fn upload_verifies_digest_and_confines_extraction() {
 }
 
 #[test]
-fn default_ssl_is_allowed_only_after_provisioning_and_a_successful_state_read() {
+fn deploy_clients_make_first_deploys_and_failed_state_reads_deny() {
     let (dir, state) = state();
     let scope: AppEnv = "demo/production".parse().unwrap();
     let release = dir.path().join("apps/demo/production/releases/v1");
     std::fs::create_dir_all(&release).unwrap();
+    std::fs::write(
+        release.join("app.json"),
+        r#"{"protocol_version":0,"idle_timeout":300,"environment":"production"}"#,
+    )
+    .unwrap();
     let routes = vec!["demo.example".into()];
     let command = Command::Deploy {
         app: scope.as_str().to_owned(),
@@ -377,86 +391,21 @@ fn default_ssl_is_allowed_only_after_provisioning_and_a_successful_state_read() 
         routes: routes.clone(),
         ssl: Default::default(),
         source_ip: Default::default(),
-        runtime_credentials: None,
+        secrets_digest: None,
         storages: None,
-        backup: None,
-        secrets: None,
+        databases: None,
         force: false,
     };
     let check = || authorize_command(&state, &scoped(), Some(&scope), &command);
-    assert!(check().is_err());
-    state
-        .state_store
-        .upsert_app(
-            &crate::instances::AppConfig {
-                name: "demo".into(),
-                environment: "production".into(),
-                version: "v1".into(),
-                ..Default::default()
-            },
-            &routes,
-        )
-        .unwrap();
+    // CI alone can run an app: a deploy client may make the first deploy.
     assert_eq!(check(), Ok(()));
+    // A failed state read never authorizes.
     let conn = rusqlite::Connection::open(state.state_store.path()).unwrap();
-    conn.execute_batch("DROP TABLE app_ssl").unwrap();
+    conn.execute_batch("DROP TABLE app_databases").unwrap();
     assert_eq!(
         check().unwrap_err(),
         "Cannot read provisioned management state"
     );
-}
-
-#[tokio::test]
-async fn policy_reads_bindings_after_acquiring_the_dispatch_guard() {
-    let (dir, state) = state();
-    let release = dir.path().join("apps/demo/production/releases/v1");
-    std::fs::create_dir_all(&release).unwrap();
-    let config = crate::instances::AppConfig {
-        name: "demo".into(),
-        environment: "production".into(),
-        version: "v1".into(),
-        ..Default::default()
-    };
-    state
-        .state_store
-        .upsert_app(&config, &["old.example".into()])
-        .unwrap();
-    state
-        .state_store
-        .set_ssl("demo/production", &Default::default())
-        .unwrap();
-    let command = Command::PrepareDeploy {
-        app: "demo/production".into(),
-        version: "v1".into(),
-        path: release.to_str().unwrap().into(),
-        routes: vec!["old.example".into()],
-        ssl: Default::default(),
-        force: false,
-    };
-    let body = serde_json::to_vec(&command).unwrap();
-    let signed = rpc(&body, Some("demo/production"));
-    let authorized = authorized(&signed, scoped());
-    let guard = state.management_lock.lock().await;
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let pending = tokio::spawn(handle_using(
-        request("/v1/management/rpc", &signed, body),
-        state.clone(),
-        move |_| async {
-            tx.send(()).unwrap();
-            Ok(authorized)
-        },
-    ));
-    // Authorization must wait behind the dispatch guard too.
-    state
-        .state_store
-        .upsert_app(&config, &["new.example".into()])
-        .unwrap();
-    drop(guard);
-    rx.await.unwrap();
-    let response = pending.await.unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    assert!(String::from_utf8_lossy(&body).contains("provisioned routes"));
 }
 
 #[test]
@@ -522,7 +471,7 @@ async fn disconnected_stream_removes_partial_upload_without_extraction() {
     });
     let response = authorized(&signed, scoped());
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    let req = Request::post("/v1/management/release-artifact")
+    let req = Request::post("/v0/management/release-artifact")
         .header(
             AUTH_HEADER,
             STANDARD.encode(serde_json::to_vec(&signed).unwrap()),
@@ -566,7 +515,7 @@ async fn prepare_upload_rpc_cannot_follow_an_existing_shared_log_redirect() {
     let signed = rpc(&body, Some("demo/production"));
     let response = authorized(&signed, scoped());
     let response = handle_using(
-        request("/v1/management/rpc", &signed, body),
+        request("/v0/management/rpc", &signed, body),
         state,
         |_| async { Ok(response) },
     )
@@ -587,7 +536,7 @@ async fn read_only_request_is_authorized_and_answered_while_dispatch_lock_is_hel
     let response = tokio::time::timeout(
         Duration::from_secs(2),
         handle_using(
-            request("/v1/management/rpc", &signed, body),
+            request("/v0/management/rpc", &signed, body),
             state.clone(),
             move |_| async move { Ok(response) },
         ),
@@ -606,6 +555,7 @@ async fn queued_request_checks_authority_only_after_dispatch_lock() {
     // Mutations queue behind the lock; inspection is dispatched immediately.
     let body = serde_json::to_vec(&Command::Stop {
         app: "demo/production".into(),
+        service: None,
     })
     .unwrap();
     let signed = rpc(&body, None);
@@ -615,7 +565,7 @@ async fn queued_request_checks_authority_only_after_dispatch_lock() {
     let callback_checked = checked.clone();
     let lock = state.management_lock.lock().await;
     let pending = tokio::spawn(handle_using(
-        request("/v1/management/rpc", &signed, body),
+        request("/v0/management/rpc", &signed, body),
         state.clone(),
         move |_| async move {
             callback_checked.store(true, std::sync::atomic::Ordering::Release);
@@ -655,7 +605,7 @@ async fn received_upload_cannot_publish_after_authority_is_withdrawn() {
     });
     let response = authorized(&signed, scoped());
     let expected = signed.clone();
-    let req = Request::post("/v1/management/release-artifact")
+    let req = Request::post("/v0/management/release-artifact")
         .header(
             AUTH_HEADER,
             STANDARD.encode(serde_json::to_vec(&signed).unwrap()),
@@ -685,68 +635,4 @@ async fn received_upload_cannot_publish_after_authority_is_withdrawn() {
             .count(),
         0
     );
-}
-
-#[test]
-fn scoped_deploy_preserves_backup_without_disclosing_keys_to_client() {
-    let (dir, state) = state();
-    let scope: AppEnv = "demo/production".parse().unwrap();
-    let release = dir.path().join("apps/demo/production/releases/v1");
-    std::fs::create_dir_all(&release).unwrap();
-    let routes = vec!["demo.example".into()];
-    state
-        .state_store
-        .upsert_app(
-            &crate::instances::AppConfig {
-                name: "demo".into(),
-                environment: "production".into(),
-                version: "v1".into(),
-                ..Default::default()
-            },
-            &routes,
-        )
-        .unwrap();
-    let backup: tako_core::BackupBinding = serde_json::from_value(serde_json::json!({
-        "storage":{"provider":"s3","bucket":"private","endpoint":"https://storage.example.test","access_key_id":"key-id","secret_access_key":"server-only"},
-        "backup_keys":[{"id":"key-1","key_base64":"server-only-key"}],"retention_days":7
-    })).unwrap();
-    state
-        .state_store
-        .set_backup(scope.as_str(), Some(&backup))
-        .unwrap();
-    let mut command = Command::Deploy {
-        app: scope.as_str().into(),
-        version: "v1".into(),
-        path: release.to_str().unwrap().into(),
-        routes,
-        ssl: Default::default(),
-        source_ip: Default::default(),
-        runtime_credentials: None,
-        storages: None,
-        backup: None,
-        secrets: None,
-        force: false,
-    };
-    inherit_scoped_backup(&state, &scoped(), Some(&scope), &mut command).unwrap();
-    assert!(matches!(&command, Command::Deploy {backup:Some(value),..} if value.as_ref()==&backup));
-    authorize_command(&state, &scoped(), Some(&scope), &command).unwrap();
-    if let Command::Deploy {
-        backup: Some(value),
-        ..
-    } = &mut command
-    {
-        value.retention_days = 1;
-    }
-    inherit_scoped_backup(&state, &scoped(), Some(&scope), &mut command).unwrap();
-    assert!(authorize_command(&state, &scoped(), Some(&scope), &command).is_err());
-    if let Command::Deploy { backup, .. } = &mut command {
-        *backup = None;
-    }
-    let admin = Permissions {
-        server_admin: true,
-        network_admin: true,
-        ..Default::default()
-    };
-    inherit_scoped_backup(&state, &admin, Some(&scope), &mut command).unwrap();
-    assert!(matches!(command, Command::Deploy { backup: None, .. }));
 }

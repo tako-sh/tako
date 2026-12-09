@@ -1,21 +1,41 @@
 use super::*;
+use crate::network::state::cache_merge;
 use crate::network::tests::{TestHome, fixture};
-use tako_network::shared::{SecretRecord, SharedStore};
+use tako_network::shared::{SharedRecord, SharedStore};
 
-fn published(profile: &Profile, name: &str, value: Option<&str>, revision: u64) -> SecretRecord {
-    let mutation = SecretMutation {
+#[test]
+fn concurrent_first_writes_initialize_ignored_state() {
+    let home = TestHome::new();
+    let project = home.directory.path().join("checkout");
+    let ready = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                ready.wait();
+                let _lock = lock(&project).unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(project.join(".tako/.gitignore")).unwrap(),
+                    "*\n"
+                );
+            });
+        }
+    });
+}
+
+fn published(profile: &Profile, name: &str, value: Option<&str>, revision: u64) -> SharedRecord {
+    let mutation = RecordMutation {
         observed_revision: 0,
         expires_at: 86400,
         id: RequestId::random().unwrap(),
-        address: SecretAddress {
+        address: RecordAddress {
             scope: "demo/production".parse().unwrap(),
-            kind: SecretKind::App,
+            kind: RecordKind::App,
             name: name.into(),
         },
         value: None,
     };
     let content = value.map(|value| {
-        serde_json::to_vec(&SecretContent {
+        serde_json::to_vec(&RecordContent {
             value: Zeroizing::new(value.into()),
             expires_on: None,
         })
@@ -25,7 +45,7 @@ fn published(profile: &Profile, name: &str, value: Option<&str>, revision: u64) 
         .request()
         .device_id_for(&profile.snapshot().network.id)
         .unwrap();
-    SecretRecord::encrypt(
+    SharedRecord::create(
         &mutation,
         content.as_deref(),
         revision,
@@ -48,12 +68,13 @@ fn decrypted(values: &SecretsStore, name: &str) -> String {
 fn first_uncached_edit_binds_only_its_environment_and_rechecks_the_target_on_save() {
     let home = TestHome::new();
     let project = home.directory.path().join("checkout");
+    std::fs::create_dir_all(&project).unwrap();
     let network = NetworkId::random().unwrap();
     let config = |app: &str, network: &NetworkId| {
         TakoToml::parse(&format!(
             "name='{app}'\n\
-             [envs.production]\nnetwork='{network}'\nroute='prod.example.test'\n\
-             [envs.staging]\nnetwork='{network}'\nroute='staging.example.test'\n"
+             [envs.production]\nroute='prod.example.test'\nnetwork='{network}'\n\
+             [envs.staging]\nroute='staging.example.test'\nnetwork='{network}'\n"
         ))
         .unwrap()
     };
@@ -79,18 +100,23 @@ fn first_uncached_edit_binds_only_its_environment_and_rechecks_the_target_on_sav
         "first/production"
     );
     assert_eq!(state.environments["production"].network, network);
-    for changed in [&alternate, &config("first", &NetworkId::random().unwrap())] {
+    // A deploy checks this before it moves the environment.
+    let other = NetworkId::random().unwrap().to_string();
+    assert!(unpublished_elsewhere(&project, "production", &other).unwrap());
+    assert!(!unpublished_elsewhere(&project, "production", &network.to_string()).unwrap());
+    assert!(!unpublished_elsewhere(&project, "staging", &other).unwrap());
+    // Unpublished drafts keep the checkout bound to their app and network.
+    for changed in [alternate, config("first", &NetworkId::random().unwrap())] {
         let error =
-            SecretsStore::load_for_environment(&project, changed, "production").unwrap_err();
+            SecretsStore::load_for_environment(&project, &changed, "production").unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("bound to another app or network")
+            error.to_string().contains("unpublished production secrets"),
+            "{error}"
         );
     }
 
-    // Another command can bind an empty environment by reading a newly available cache.
-    // Its values still match our editor's baseline, so checking values alone would miss it.
+    // Another command can bind an empty environment to another app. Nothing
+    // there is unpublished, so the edit starts the environment over instead.
     let mut editor = SecretsStore::load_for_environment(&project, &original, "staging").unwrap();
     let mut state = read_workspace(&project).unwrap();
     bind(
@@ -109,18 +135,13 @@ fn first_uncached_edit_binds_only_its_environment_and_rechecks_the_target_on_sav
             crate::crypto::encrypt("draft", &key).unwrap(),
         )
         .unwrap();
-    let error = save_local(&project, &editor).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("bound to another app or network")
+    save_local(&project, &editor).unwrap();
+    let state = read_workspace(&project).unwrap();
+    assert_eq!(
+        state.environments["staging"].scope.to_string(),
+        "first/staging"
     );
-    assert!(
-        !read_workspace(&project)
-            .unwrap()
-            .values
-            .contains("staging", "TOKEN")
-    );
+    assert!(state.values.contains("staging", "TOKEN"));
 }
 
 #[test]
@@ -135,7 +156,7 @@ fn selected_environment_cache_and_type_generation_leave_other_environments_untou
     for (fixture, local) in [(&healthy, &locals[0]), (&stale, &locals[1])] {
         let mut cache = SharedSnapshot::empty(fixture.profile.snapshot().network.id.clone());
         cache
-            .secrets
+            .records
             .push(published(&fixture.profile, "TOKEN", Some("published"), 1));
         cache_merge(local, &cache, &fixture.profile).unwrap();
     }
@@ -154,9 +175,10 @@ fn selected_environment_cache_and_type_generation_leave_other_environments_untou
     let project = home.directory.path().join("checkout");
     std::fs::create_dir_all(&project).unwrap();
     let config = TakoToml::parse(&format!(
-        "name='demo'\n[envs.production]\nnetwork='{}'\nroute='demo.example.test'\n[envs.staging]\nnetwork='{}'\nroute='staging.example.test'\n",
+        "name='demo'\n[envs.production]\nroute='demo.example.test'\nnetwork='{}'\n[envs.staging]\nroute='staging.example.test'\nnetwork='{}'\n",
         locals[0].id, locals[1].id,
-    )).unwrap();
+    ))
+    .unwrap();
     let values = SecretsStore::load_for_environment(&project, &config, "production").unwrap();
     assert!(decrypted(&values, "TOKEN") == "published");
     assert!(
@@ -197,6 +219,64 @@ fn selected_environment_cache_and_type_generation_leave_other_environments_untou
 }
 
 #[test]
+fn a_clean_checkout_follows_its_environment_to_another_network() {
+    let home = TestHome::new();
+    let fixtures = [fixture(), fixture()];
+    let locals = fixtures.each_ref().map(|fixture| {
+        super::super::store_keys(&fixture.profile.request().request_id, &fixture.keys).unwrap();
+        super::super::save_profile(&fixture.profile).unwrap()
+    });
+    for ((fixture, local), value) in fixtures.iter().zip(&locals).zip(["from-a", "from-b"]) {
+        let mut cache = SharedSnapshot::empty(fixture.profile.snapshot().network.id.clone());
+        cache
+            .records
+            .push(published(&fixture.profile, "TOKEN", Some(value), 1));
+        cache_merge(local, &cache, &fixture.profile).unwrap();
+    }
+    let project = home.directory.path().join("checkout");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut config =
+        TakoToml::parse("name='demo'\n[envs.production]\nroute='demo.example.test'\n").unwrap();
+    config.envs.get_mut("production").unwrap().network = Some(locals[0].id.clone());
+    let values = SecretsStore::load_for_environment(&project, &config, "production").unwrap();
+    assert_eq!(decrypted(&values, "TOKEN"), "from-a");
+
+    // Every value is published, so the checkout takes the new network's
+    // values instead of carrying the old ones over as drafts.
+    config.envs.get_mut("production").unwrap().network = Some(locals[1].id.clone());
+    let values = SecretsStore::load_for_environment(&project, &config, "production").unwrap();
+    assert_eq!(decrypted(&values, "TOKEN"), "from-b");
+    let state = read_workspace(&project).unwrap();
+    let entry = &state.environments["production"];
+    assert_eq!(entry.network.to_string(), locals[1].id);
+    let current = local::rows(state.values.environments.get("production")).unwrap();
+    assert!(unpublished(entry, &current).is_empty());
+    assert!(entry.pending.is_empty());
+
+    // An older release published an app data archive key with the
+    // environment's secrets. It is no local row, and no unpublished change.
+    let mut state = state;
+    let key = RowKey {
+        kind: RecordKind::BackupKey,
+        name: "backup-key-0000000000000000".into(),
+    };
+    state
+        .environments
+        .get_mut("production")
+        .unwrap()
+        .base
+        .push(Row {
+            key,
+            value: "sealed".into(),
+            expires_on: None,
+        });
+    write_workspace(&project, &state).unwrap();
+    let state = read_workspace(&project).unwrap();
+    let entry = &state.environments["production"];
+    assert!(unpublished(entry, &current).is_empty());
+}
+
+#[test]
 fn two_worktrees_share_published_values_but_keep_drafts_and_deletions_separate() {
     let home = TestHome::new();
     let fixture = fixture();
@@ -204,10 +284,10 @@ fn two_worktrees_share_published_values_but_keep_drafts_and_deletions_separate()
     let alias = super::super::save_profile(&fixture.profile).unwrap();
     let mut cache = SharedSnapshot::empty(fixture.profile.snapshot().network.id.clone());
     cache
-        .secrets
+        .records
         .push(published(&fixture.profile, "TOKEN", Some("published"), 1));
     cache
-        .secrets
+        .records
         .push(published(&fixture.profile, "DELETE_ME", Some("old"), 1));
     cache_merge(&alias, &cache, &fixture.profile).unwrap();
     let a = home.directory.path().join("checkout-a");
@@ -216,12 +296,10 @@ fn two_worktrees_share_published_values_but_keep_drafts_and_deletions_separate()
         std::fs::create_dir_all(project).unwrap();
         std::fs::write(
             project.join("tako.toml"),
-            format!(
-                "name = 'demo'\n[envs.production]\nnetwork = '{}'\nroute = 'example.test'\n",
-                alias.id
-            ),
+            "name = 'demo'\n[envs.production]\nroute = 'example.test'\n",
         )
         .unwrap();
+        TakoToml::record_network(&project.join("tako.toml"), "production", &alias.id).unwrap();
     }
     let older = cache.clone();
     let mut first = load_local(&a).unwrap();
@@ -253,14 +331,14 @@ fn two_worktrees_share_published_values_but_keep_drafts_and_deletions_separate()
     let second = load_local(&b).unwrap();
     assert_eq!(decrypted(&second, "TOKEN"), "published");
     assert!(second.contains("production", "DELETE_ME"));
-    cache.secrets.push(published(
+    cache.records.push(published(
         &fixture.profile,
         "OTHER",
         Some("from-other-client"),
         2,
     ));
     cache
-        .append_secret(&published(&fixture.profile, "DELETE_ME", None, 2))
+        .append_record(&published(&fixture.profile, "DELETE_ME", None, 2))
         .unwrap();
     let mut state = read_workspace(&a).unwrap();
     merge_remote(
@@ -294,7 +372,7 @@ fn two_worktrees_share_published_values_but_keep_drafts_and_deletions_separate()
             .latest()
             .unwrap()
             .values()
-            .any(|record| record.address.name == "DELETE_ME" && record.value.is_none())
+            .any(|record| record.address.name == "DELETE_ME" && record.is_deletion())
     );
 }
 
@@ -443,20 +521,12 @@ fn migration_checks_legacy_keys_even_when_a_different_local_draft_exists() {
 }
 
 #[test]
-fn backup_selection_and_storage_pairs_survive_record_ordering() {
+fn storage_pairs_survive_record_ordering_and_legacy_backup_keys_are_ignored() {
     let key = crate::crypto::EncryptionKey::generate().unwrap();
     let mut values = crate::config::EnvironmentSecrets {
         key_id: "a".repeat(16),
         ..Default::default()
     };
-    for id in ["backup-key-ffffffffffffffff", "backup-key-0000000000000000"] {
-        values
-            .backup_keys
-            .push(crate::config::EncryptedBackupKey::new(
-                id.into(),
-                crate::crypto::encrypt(id, &key).unwrap(),
-            ));
-    }
     let pair = crate::config::EncryptedStorageCredentials {
         access_key_id: crate::config::EncryptedSecretValue::new(
             crate::crypto::encrypt("access", &key).unwrap(),
@@ -468,19 +538,156 @@ fn backup_selection_and_storage_pairs_survive_record_ordering() {
         ),
     };
     values.storages.insert("archive".into(), pair);
-    let rows = local::rows(Some(&values)).unwrap();
+    let mut rows = local::rows(Some(&values)).unwrap();
     assert_eq!(
         rows.values()
-            .filter(|row| row.key.kind == SecretKind::Storage)
+            .filter(|row| row.key.kind == RecordKind::Storage)
             .count(),
         1
     );
-    let rebuilt = local::environment(values.key_id.clone(), &rows).unwrap();
-    assert_eq!(rebuilt, values);
-    let mut partial = rows.clone();
-    partial.remove(&RowKey {
-        kind: SecretKind::BackupKey,
-        name: "backup-key-0000000000000000".into(),
-    });
-    assert!(local::environment(values.key_id, &partial).is_err());
+    assert_eq!(
+        local::environment(values.key_id.clone(), &rows).unwrap(),
+        values
+    );
+    // Records of app data archive keys, which Tako no longer makes, change nothing.
+    for (kind, name) in [
+        (RecordKind::BackupKey, "backup-key-0000000000000000"),
+        (RecordKind::BackupActive, "active"),
+    ] {
+        let key = RowKey {
+            kind,
+            name: name.into(),
+        };
+        rows.insert(
+            key.clone(),
+            Row {
+                key,
+                value: "value".into(),
+                expires_on: None,
+            },
+        );
+    }
+    assert_eq!(
+        local::environment(values.key_id.clone(), &rows).unwrap(),
+        values
+    );
+}
+
+#[test]
+fn last_changes_name_the_publishing_device_and_mark_unpublished_drafts() {
+    let home = TestHome::new();
+    let fixture = fixture();
+    super::super::store_keys(&fixture.profile.request().request_id, &fixture.keys).unwrap();
+    let alias = super::super::save_profile(&fixture.profile).unwrap();
+    let mut cache = SharedSnapshot::empty(fixture.profile.snapshot().network.id.clone());
+    for name in ["TOKEN", "EDITED", "REMOVED"] {
+        cache
+            .records
+            .push(published(&fixture.profile, name, Some("published"), 1));
+    }
+    cache_merge(&alias, &cache, &fixture.profile).unwrap();
+    let project = home.directory.path().join("checkout");
+    std::fs::create_dir_all(&project).unwrap();
+    let toml = "name = 'demo'\n[envs.production]\nroute = 'example.test'\n".to_string();
+    std::fs::write(project.join("tako.toml"), &toml).unwrap();
+    TakoToml::record_network(&project.join("tako.toml"), "production", &alias.id).unwrap();
+    let config = TakoToml::load_from_dir(&project).unwrap();
+
+    let mut values = load_local(&project).unwrap();
+    let key = crate::crypto::KeyStore::for_key_id(values.get_key_id("production").unwrap())
+        .unwrap()
+        .load_key()
+        .unwrap();
+    for (name, value) in [("EDITED", "draft"), ("NEW", "draft")] {
+        values
+            .set(
+                "production",
+                name,
+                crate::crypto::encrypt(value, &key).unwrap(),
+            )
+            .unwrap();
+    }
+    values.remove("production", "REMOVED").unwrap();
+    save_local(&project, &values).unwrap();
+
+    let changes = last_changes(&project, &config, "production").unwrap();
+    let device = fixture
+        .profile
+        .request()
+        .device_id_for(&fixture.profile.snapshot().network.id)
+        .unwrap();
+    assert_eq!(
+        changes["TOKEN"],
+        LastChange::Published {
+            device,
+            name: Some(fixture.profile.request().name.as_str().to_owned()),
+        }
+    );
+    assert_eq!(changes["EDITED"], LastChange::Draft);
+    assert_eq!(changes["NEW"], LastChange::Draft);
+    // A local removal keeps the published entry; the listing shows it unset.
+    assert!(matches!(
+        changes.get("REMOVED"),
+        Some(LastChange::Published { .. })
+    ));
+    // An environment without a network has no record of who changed it.
+    assert!(
+        last_changes(&project, &config, "staging")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn apps_without_network_environments_ignore_unreadable_network_profiles() {
+    let home = TestHome::new();
+    let network = NetworkId::random().unwrap();
+    let device = "ab".repeat(32);
+    let networks = home.directory.path().join("networks");
+    let profile = networks
+        .join(network.to_string())
+        .join(&device)
+        .join("profile.json");
+    super::super::private_directory(profile.parent().unwrap()).unwrap();
+    super::super::write_bytes(&profile, br#"{"state":"created"}"#, false).unwrap();
+    super::super::write_json(
+        &networks.join("identities.json"),
+        &serde_json::json!([{"id": network.to_string(), "device": device}]),
+        false,
+    )
+    .unwrap();
+    let project = home.directory.path().join("checkout");
+    let config =
+        TakoToml::parse("name='plain'\n[envs.production]\nroute='plain.example.test'\n").unwrap();
+
+    SecretsStore::load_with_config(&project, &config).unwrap();
+
+    let error = LocalNetworks::load().unwrap_err().to_string();
+    assert!(
+        error.contains(&profile.display().to_string()),
+        "error should name the unreadable profile: {error}"
+    );
+}
+
+#[test]
+fn local_state_with_archive_backup_keys_still_loads() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let project = directory.path();
+    std::fs::create_dir_all(project.join(".tako")).unwrap();
+    std::fs::write(
+        SecretsStore::default_path(project),
+        serde_json::json!({
+            "values": {
+                "production": {
+                    "key_id": "k1",
+                    "backup_keys": [{"id": "b1", "value": "sealed"}],
+                }
+            },
+            "environments": {},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let state = read_workspace(project).unwrap();
+    assert_eq!(state.values.environments["production"].key_id, "k1");
 }

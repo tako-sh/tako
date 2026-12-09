@@ -18,7 +18,9 @@ impl crate::ServerState {
         ssl: tako_core::SslBinding,
         force: bool,
     ) -> Response {
-        if let Err(msg) = validate_deploy_routes(&routes) {
+        if !routes.is_empty()
+            && let Err(msg) = validate_deploy_routes(&routes)
+        {
             return Response::error(msg);
         }
         let release_path =
@@ -32,14 +34,17 @@ impl crate::ServerState {
             return Response::error(error);
         }
 
-        match load_release_manifest(&release_path) {
-            Ok(manifest) if manifest.release_kind == ReleaseKind::Native => {
-                if let Err(error) = manifest.validate_native(&release_path) {
-                    return Response::error(error);
-                }
-            }
-            Ok(_) => {}
+        let manifest = match load_release_manifest(&release_path) {
+            Ok(manifest) => manifest,
             Err(error) => return Response::error(error),
+        };
+        if routes.is_empty() && manifest.compose.is_none() {
+            return Response::error("Deploy rejected: app must define at least one route");
+        }
+        if manifest.release_kind == ReleaseKind::Native
+            && let Err(error) = manifest.validate_native(&release_path)
+        {
+            return Response::error(error);
         }
 
         if let Err(error) = self.validate_deploy_ssl_binding(&routes, &ssl).await {
@@ -120,19 +125,19 @@ impl crate::ServerState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn run_release(
-        &self,
-        app_name: &str,
-        version: &str,
-        path: &str,
-        command_line: Option<&str>,
-        vars: HashMap<String, String>,
-        secrets: HashMap<String, String>,
-        storages: Option<HashMap<String, tako_core::StorageBinding>>,
-        force: bool,
-    ) -> Response {
+    pub(crate) async fn run_release(&self, run: ReleaseRun<'_>) -> Response {
         use crate::release_command;
+        let ReleaseRun {
+            app_name,
+            version,
+            path,
+            command_line,
+            vars,
+            secrets,
+            storages,
+            databases,
+            force,
+        } = run;
 
         let release_path =
             match validate_release_path_for_app(&self.runtime.data_dir, app_name, path) {
@@ -154,9 +159,6 @@ impl crate::ServerState {
             Ok(guard) => guard,
             Err(message) => return Response::error(message),
         };
-        if let Some(response) = self.refuse_unresolved_restore(app_name) {
-            return response;
-        }
 
         let manifest = match load_release_manifest(&release_path) {
             Ok(manifest) => manifest,
@@ -181,10 +183,82 @@ impl crate::ServerState {
             return Response::error("Release version does not match the release directory");
         }
 
+        let native_command = if manifest.release_kind == ReleaseKind::Native {
+            if command_line.is_some() {
+                return Response::error(
+                    "Native release hooks must be packaged in app.json. Rebuild with the current Tako CLI.",
+                );
+            }
+            if let Err(error) = manifest.validate_native(&release_path) {
+                return Response::error(error);
+            }
+            let native = match manifest.native() {
+                Ok(native) => native,
+                Err(error) => return Response::error(error),
+            };
+            let Some(hook) = native.hook.as_ref() else {
+                return Response::error("Native release has no packaged release hook");
+            };
+            match (
+                hook.resolve(&release_path, native.target),
+                manifest.working_dir(&release_path),
+            ) {
+                (Ok(command), Ok(cwd)) => Some((command, cwd)),
+                (Err(error), _) | (_, Err(error)) => return Response::error(error),
+            }
+        } else {
+            None
+        };
+
         let mut env = manifest.env_vars.clone();
         env.extend(vars);
         inject_app_data_dir_env(&mut env, &data_paths);
         env.insert("TAKO_BUILD".to_string(), version.to_string());
+        let release_databases = ReleaseDatabases {
+            state: self,
+            app: app_name,
+        };
+        let mut connections = (HashMap::new(), HashMap::new());
+        let has_database_bindings = !databases.is_empty();
+        if has_database_bindings {
+            let mut release_config = crate::instances::AppConfig::default();
+            if let Some(app) = self.app_manager.get_app(app_name) {
+                release_config.databases = app.config.read().databases.clone();
+            }
+            connections = match self
+                .databases
+                .begin_release(app_name, &release_config, databases)
+            {
+                Ok(connections) => connections,
+                Err(error) => return Response::error(format!("Release command failed: {error}")),
+            };
+        }
+        let storages = match storages {
+            Some(storages) => storages,
+            None => match self.state_store.get_storages(app_name) {
+                Ok(storages) => storages,
+                Err(error) => return Response::error(format!("Failed to read storages: {error}")),
+            },
+        };
+        let bindings = tako_core::bootstrap::Bindings {
+            secrets: &secrets,
+            storages: &storages,
+            databases: &connections.0,
+            kv: &connections.1,
+        };
+        if native_command.is_none() {
+            env.extend(secrets.clone());
+        }
+        if native_command.is_some() || !connections.1.is_empty() {
+            env.insert(
+                tako_core::instance_env::TAKO_APP_NAME_ENV.into(),
+                app_name.into(),
+            );
+            env.insert(
+                tako_core::instance_env::TAKO_INTERNAL_SOCKET_ENV.into(),
+                self.workflows.socket_path().display().to_string(),
+            );
+        }
         if let Ok(path) = std::env::var("PATH") {
             env.entry("PATH".to_string()).or_insert(path);
         }
@@ -196,54 +270,37 @@ impl crate::ServerState {
             };
 
         let outcome = async {
-            if manifest.release_kind != ReleaseKind::Native {
-                let command_line = command_line
-                    .filter(|value| !value.trim().is_empty())
-                    .ok_or("Release command is empty")?;
-                env.extend(secrets);
-                return release_command::run(
-                    command_line,
-                    &release_path,
-                    &env,
-                    #[cfg(unix)]
-                    Some(isolation),
-                )
-                .await;
+            if let Some((command, cwd)) = native_command {
+                env.remove(tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV);
+                env.insert(
+                    tako_core::native_release::TAKO_RELEASE_ROLE.into(),
+                    "hook".into(),
+                );
+                let payload = tako_core::bootstrap::envelope_bytes(&nanoid::nanoid!(32), bindings);
+                return release_command::run_executable(&command, &cwd, &env, payload, isolation)
+                    .await;
             }
-            if command_line.is_some() {
-                return Err("Native release hooks must be packaged in app.json. Rebuild with the current Tako CLI.".into());
+            let command_line = command_line
+                .filter(|value| !value.trim().is_empty())
+                .ok_or("Release command is empty")?;
+            if has_database_bindings {
+                env.insert(
+                    tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV.into(),
+                    tako_core::bootstrap::envelope_string("", bindings),
+                );
             }
-            manifest.validate_native(&release_path)?;
-            let native = manifest.native()?;
-            let hook = native
-                .hook
-                .as_ref()
-                .ok_or("Native release has no packaged release hook")?;
-            let command = hook.resolve(&release_path, native.target)?;
-            let cwd = manifest.working_dir(&release_path)?;
-            let storages = match storages {
-                Some(storages) => storages,
-                None => self
-                    .state_store
-                    .get_storages(app_name)
-                    .map_err(|error| error.to_string())?,
-            };
-            env.remove("TAKO_BOOTSTRAP_DATA");
-            env.insert(
-                tako_core::native_release::TAKO_RELEASE_ROLE.into(),
-                "hook".into(),
-            );
-            env.insert("TAKO_APP_NAME".into(), app_name.into());
-            env.insert(
-                "TAKO_INTERNAL_SOCKET".into(),
-                self.workflows.socket_path().display().to_string(),
-            );
-            let payload =
-                tako_core::bootstrap::envelope_bytes(&nanoid::nanoid!(32), &secrets, &storages);
-            release_command::run_executable(&command, &cwd, &env, payload, isolation).await
+            release_command::run(
+                command_line,
+                &release_path,
+                &env,
+                #[cfg(unix)]
+                Some(isolation),
+            )
+            .await
         };
-
-        match crate::process_output::during_preparation(self.drain_flag(), outcome).await {
+        let outcome = crate::process_output::during_preparation(self.drain_flag(), outcome).await;
+        drop(release_databases);
+        match outcome {
             Err(spawn_err) => Response::error(format!("Release command failed: {spawn_err}")),
             Ok(outcome) if outcome.succeeded() => Response::ok(serde_json::json!({
                 "status": "released",
@@ -278,7 +335,7 @@ impl crate::ServerState {
         let current_version = current_release_version(&app_root);
 
         let mut releases = Vec::new();
-        let entries = match std::fs::read_dir(&releases_root) {
+        let entries = match super::release_artifacts::release_entries(&releases_root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Response::ok(ListReleasesResponse {
@@ -295,21 +352,14 @@ impl crate::ServerState {
             }
         };
 
-        for entry in entries.flatten() {
-            let release_root = entry.path();
-            if !release_root.is_dir() {
-                continue;
-            }
-
-            let Some(version) = entry.file_name().to_str().map(|value| value.to_string()) else {
-                continue;
-            };
-
+        for (version, release_root) in entries {
             let manifest_path = release_root.join("app.json");
             let metadata = read_release_manifest_metadata(&manifest_path);
             releases.push(ReleaseInfo {
                 current: current_version.as_deref() == Some(version.as_str()),
-                deployed_at_unix_secs: directory_modified_unix_secs(&release_root),
+                deployed_at_unix_secs: directory_modified_unix_secs(
+                    &release_root.join("release.tar.zst"),
+                ),
                 version,
                 commit_message: metadata.commit_message,
                 description: metadata.description,
@@ -330,31 +380,97 @@ impl crate::ServerState {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn rollback_app(&self, app_name: &str, version: &str) -> Response {
-        let _app = match self.app_manager.get_app(app_name) {
-            Some(app) => app,
+        self.rollback_app_as(app_name, version, super::Caller::Full)
+            .await
+    }
+
+    pub(crate) async fn rollback_app_as(
+        &self,
+        app_name: &str,
+        version: &str,
+        caller: super::Caller,
+    ) -> Response {
+        let lock = self.get_deploy_lock(app_name).await;
+        let _guard = match self.lock_deploy_for_operator(app_name, &lock).await {
+            Ok(guard) => guard,
+            Err(error) => return Response::error(error),
+        };
+        let release_preexisted =
+            app_release_root(&self.runtime.data_dir, app_name, version).is_dir();
+        let pending_preexisted = self
+            .runtime
+            .data_dir
+            .join("apps")
+            .join(app_name)
+            .join("archives")
+            .join(version)
+            .join("pending")
+            .exists();
+        let response = self.rollback_app_locked(app_name, version, caller).await;
+        if !response.is_ok()
+            && !self
+                .app_manager
+                .get_app(app_name)
+                .is_some_and(|app| app.version() == version)
+        {
+            // Keep the immutable archive when preparation or readiness fails.
+            if let Err(error) = self
+                .discard_restored_release(app_name, version, release_preexisted, pending_preexisted)
+                .await
+            {
+                tracing::warn!(app = app_name, version, %error, "Could not clean up failed rollback");
+            }
+        }
+        response
+    }
+
+    async fn rollback_app_locked(
+        &self,
+        app_name: &str,
+        version: &str,
+        caller: super::Caller,
+    ) -> Response {
+        let environment = match self.app_manager.get_app(app_name) {
+            Some(app) => app.config.read().environment.clone(),
             None => return Response::error(format!("App not found: {}", app_name)),
         };
 
-        let app_root = self.runtime.data_dir.join("apps").join(app_name);
-        let target_path = app_root.join("releases").join(version);
+        let (target_path, needs_preparation) =
+            match self.restore_release_artifact(app_name, version).await {
+                Ok(restored) => restored,
+                Err(error) => return Response::error(error),
+            };
 
-        if !target_path.is_dir() {
-            return Response::error(format!(
-                "Release '{}' not found for app '{}'",
-                version, app_name
-            ));
-        }
-
-        let routes = {
-            let route_table = self.routes.read();
-            route_table.routes_for_app(app_name)
+        let target = match load_release_manifest(&target_path) {
+            Ok(manifest) => manifest,
+            Err(error) => return Response::error(error),
         };
-        if routes.is_empty() {
+        let historical = match self.state_store.release_routing(app_name, version) {
+            Ok(value) => value,
+            Err(error) => {
+                return Response::error(format!("Failed to read release routes: {error}"));
+            }
+        };
+        // Compose routes are part of the immutable service configuration. A
+        // rollback restores those bindings, including a Docker-only group.
+        let routes = match &target.compose {
+            Some(compose) => compose.routes(&environment),
+            None => historical
+                .as_ref()
+                .map(|routing| routing.routes.clone())
+                .unwrap_or_else(|| self.routes.read().routes_for_app(app_name)),
+        };
+        if routes.is_empty() && target.compose.is_none() {
             return Response::error(format!(
                 "Cannot rollback '{}': no routes are configured",
                 app_name
             ));
+        }
+        // An older release may name a route another app environment owns now.
+        if let Err(error) = self.refuse_claimed_routes(app_name, &routes, caller) {
+            return Response::error(error);
         }
         let ssl = match self.state_store.get_ssl(app_name) {
             Ok(value) => value.unwrap_or_default(),
@@ -362,32 +478,46 @@ impl crate::ServerState {
                 return Response::error(format!("Failed to read SSL credentials: {error}"));
             }
         };
-        let source_ip = self
-            .app_manager
-            .get_app(app_name)
-            .map(|app| app.config.read().source_ip)
-            .unwrap_or_default();
+        let source_ip = historical
+            .map(|routing| routing.source_ip)
+            .unwrap_or_else(|| {
+                self.app_manager
+                    .get_app(app_name)
+                    .map(|app| app.config.read().source_ip)
+                    .unwrap_or_default()
+            });
 
         let target_path = target_path.to_string_lossy();
+        if needs_preparation {
+            let secrets = match self.state_store.get_secrets(app_name) {
+                Ok(secrets) => secrets,
+                Err(error) => return Response::error(format!("Failed to read secrets: {error}")),
+            };
+            let prepared = self
+                .prepare_release(app_name, &target_path, secrets, false)
+                .await;
+            if !prepared.is_ok() {
+                return prepared;
+            }
+        }
         let response = self
-            .deploy_app(super::deploy::DeployRequest {
+            .deploy_app_locked(super::deploy::DeployRequest {
                 app_name,
                 version,
                 path: &target_path,
                 routes,
                 source_ip,
                 secrets: None,
-                runtime_credentials: None,
                 storages: None,
+                databases: None,
                 ssl,
-                backup: super::deploy::BackupUpdate::Preserve,
                 force: false,
             })
             .await;
         if matches!(response, Response::Ok { .. }) {
             // Rollback runs directly through this RPC rather than the CLI's
             // deploy pipeline, which normally finalizes the release marker.
-            if let Err(error) = self.finalize_release_inner(app_name, version).await {
+            if let Err(error) = self.finalize_release_locked(app_name, version).await {
                 return Response::error(format!(
                     "Rollback activated '{version}', but release finalization failed: {error}"
                 ));
@@ -420,5 +550,30 @@ mod tests {
 
         assert!(tail.starts_with('…'));
         assert!(tail.len() <= 4_000 + "…".len());
+    }
+}
+
+/// A release command to run once before a deploy's rollout.
+pub(crate) struct ReleaseRun<'a> {
+    pub(crate) app_name: &'a str,
+    pub(crate) version: &'a str,
+    pub(crate) path: &'a str,
+    pub(crate) command_line: Option<&'a str>,
+    pub(crate) vars: HashMap<String, String>,
+    pub(crate) secrets: HashMap<String, String>,
+    pub(crate) storages: Option<HashMap<String, tako_core::StorageBinding>>,
+    pub(crate) databases: HashMap<String, tako_core::DatabaseBinding>,
+    pub(crate) force: bool,
+}
+
+/// Removes a release command's temporary database bindings.
+struct ReleaseDatabases<'a> {
+    state: &'a crate::ServerState,
+    app: &'a str,
+}
+
+impl Drop for ReleaseDatabases<'_> {
+    fn drop(&mut self) {
+        self.state.databases.end_release(self.app);
     }
 }

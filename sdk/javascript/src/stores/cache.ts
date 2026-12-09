@@ -34,7 +34,7 @@ class IndexedDBStoreCache implements StoreCache {
     if (typeof globalThis.indexedDB === "undefined") return Promise.resolve(undefined);
     this.connection ??= new Promise<IDBDatabase | undefined>((resolve, reject) => {
       let failed = false;
-      const request = globalThis.indexedDB.open(DATABASE_NAME, 1);
+      const request = globalThis.indexedDB.open(DATABASE_NAME);
       request.onupgradeneeded = () => {
         request.result.createObjectStore(TABLE_NAME, { keyPath: "key" });
       };
