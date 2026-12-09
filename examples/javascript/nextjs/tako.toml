@@ -1,4 +1,6 @@
 name = "nextjs-example"
+# Use the Next.js guide for a production Node.js image.
+# https://tako.sh/docs/nextjs/
 runtime = "node"
 package_manager = "bun"
 preset = "nextjs"

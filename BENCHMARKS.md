@@ -40,3 +40,23 @@ absolute throughput do not establish a code regression.
 The earlier controlled buffer-lifetime validation remains separate evidence for
 keeping the merged memory fix. Local unaccepted allocator/TLS/body prototypes
 are not used in this full-suite dataset.
+
+## Native executable release checks
+
+Measured on Debian 13 x86-64 with Bun 1.4.4 using
+`bun build --compile --target=bun-linux-x64-baseline --no-compile-autoload-dotenv --no-compile-autoload-bunfig`.
+The dependency and compiler download caches were populated before the timed
+runs. Readiness measures local process start to fd 4. The compressed archives
+contain the executable and declared files from each fixture.
+
+| Fixture | Compressed archive | First standalone compile | Repeat standalone compile | Readiness |
+| --- | ---: | ---: | ---: | ---: |
+| Bun | 50,579,712 bytes | 1.32 s including locked dependency install | 3.62 s | 0.062 s |
+| TanStack Start | 50,966,309 bytes | 1.89 s | 1.39 s | 0.338 s |
+
+TanStack Start's framework build took 13.93 s on the first run and 13.95 s
+on the repeat. Its clean-directory process served SSR with references to
+the packaged client assets. The Bun fixture also passed the HTTP, health,
+hook, and declared-file checks under QEMU ARM64 with an ARM64 glibc 2.41
+sysroot. These local measurements leave network upload timing and production
+rollout timing unmeasured.

@@ -464,10 +464,10 @@ mod tests {
         assert_eq!(def.package_manager.id, "npm");
         assert!(
             def.package_manager
-                .install
-                .as_deref()
-                .unwrap()
-                .contains("npm")
+                .development
+                .as_ref()
+                .and_then(|dev| dev.install.as_deref())
+                .is_some_and(|install| install == "npm install")
         );
     }
 
