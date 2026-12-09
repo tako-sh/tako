@@ -704,7 +704,13 @@ async fn explicit_key_path_is_used_exclusively() {
             .expect("chmod key file");
     };
 
-    let accepted_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key");
+    let accepted_key = PrivateKey::random(
+        &mut rand::rng(),
+        Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP256,
+        },
+    )
+    .expect("ECDSA key");
     let rejected_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key");
 
     let key_dir = TempDir::new().expect("temp key dir");
@@ -749,7 +755,7 @@ async fn explicit_key_path_is_used_exclusively() {
 
     // A rejected explicit key fails even when the default key would be accepted.
     let default_keys_dir = TempDir::new().expect("temp keys dir");
-    write_key(&default_keys_dir.path().join("id_ed25519"), &accepted_key);
+    write_key(&default_keys_dir.path().join("id_ecdsa"), &accepted_key);
     let mut ssh = SshClient::new(config_with_key(&default_keys_dir, &rejected_path));
     let err = tokio::time::timeout(Duration::from_secs(10), ssh.connect())
         .await
@@ -765,6 +771,27 @@ async fn explicit_key_path_is_used_exclusively() {
         .expect("connect timed out")
         .expect_err("missing explicit key must fail");
     assert!(matches!(err, SshError::KeyLoad { .. }), "got: {err}");
+
+    // An RSA key at a custom path is recognized even without an RSA signer.
+    let rsa_path = key_dir.path().join("old-maintenance-key");
+    assert!(
+        std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "rsa", "-b", "2048", "-N", "", "-f"])
+            .arg(&rsa_path)
+            .status()
+            .expect("ssh-keygen")
+            .success()
+    );
+    let mut ssh = SshClient::new(config_with_key(&default_keys_dir, &rsa_path));
+    let err = tokio::time::timeout(Duration::from_secs(10), ssh.connect())
+        .await
+        .expect("connect timed out")
+        .expect_err("RSA key must be rejected");
+    assert!(
+        err.to_string()
+            .contains("Use an authorized Ed25519 or ECDSA key"),
+        "{err}"
+    );
 
     // Cleanup.
     server_task.abort();

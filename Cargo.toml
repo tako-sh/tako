@@ -37,6 +37,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.1"
 rusqlite = { version = "0.43", features = ["bundled"] }
+# Match the version pinned by russh 0.66.
+ssh-key = { version = "=0.7.0-rc.13", features = ["ed25519", "getrandom"] }
 
 [profile.release]
 lto = "thin"

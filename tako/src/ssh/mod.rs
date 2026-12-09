@@ -45,8 +45,21 @@ pub(crate) fn key_passphrase_for_path(path: &Path) -> Option<String> {
     Some(passphrase)
 }
 
-// id_dsa is obsolete (OpenSSH dropped support in 7.0) — don't try it.
-pub(crate) const DEFAULT_KEY_NAMES: [&str; 3] = ["id_ed25519", "id_rsa", "id_ecdsa"];
+pub(crate) const DEFAULT_KEY_NAMES: [&str; 2] = ["id_ed25519", "id_ecdsa"];
+
+/// Key files need a built-in signer. Agent-backed security keys sign on the device.
+pub(crate) fn supports_file_key(algorithm: &russh::keys::Algorithm) -> bool {
+    russh::Preferred::DEFAULT.key.contains(algorithm)
+}
+
+pub(crate) fn supports_agent_key(algorithm: &russh::keys::Algorithm) -> bool {
+    use russh::keys::Algorithm;
+    supports_file_key(algorithm)
+        || matches!(
+            algorithm,
+            Algorithm::SkEd25519 | Algorithm::SkEcdsaSha2NistP256
+        )
+}
 
 /// Expand a leading `~` to the user's home directory.
 pub(crate) fn expand_tilde(path: &Path) -> PathBuf {

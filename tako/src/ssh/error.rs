@@ -12,7 +12,9 @@ pub enum SshError {
     #[error("Authentication failed: {0}")]
     Authentication(String),
 
-    #[error("No SSH keys found in {0}")]
+    #[error(
+        "No usable SSH key found in {0} or the agent. Configure an authorized Ed25519 or ECDSA key"
+    )]
     NoKeysFound(PathBuf),
 
     #[error("Failed to load SSH key {path}: {reason}")]
@@ -45,6 +47,17 @@ pub enum SshError {
 
 impl From<russh::Error> for SshError {
     fn from(e: russh::Error) -> Self {
+        if matches!(
+            &e,
+            russh::Error::NoCommonAlgo {
+                kind: russh::AlgorithmKind::Key,
+                ..
+            }
+        ) {
+            return SshError::Protocol(format!(
+                "{e}. Enable an Ed25519 or ECDSA host key in sshd and verify it in known_hosts"
+            ));
+        }
         SshError::Protocol(e.to_string())
     }
 }
