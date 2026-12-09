@@ -1498,6 +1498,9 @@ JS
   # Install deps in the fixture dir. This creates a bun.lock that matches
   # the rewritten package.json (tarball instead of workspace:*).
   (cd "$PROJECT_DIR" && bun_install)
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
+    HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" gen
+  fi
 fi
 
 ARCH_RAW=$(uname -m)
