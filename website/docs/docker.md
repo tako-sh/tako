@@ -26,6 +26,8 @@ tako status --json
 tako logs --env production --days 1 --json
 ```
 
+Rootless Podman needs non-overlapping subordinate UID and GID ranges for the `tako` service account. The installer allocates ranges for a newly created account when the host supports it. On a host with an existing account, verify its ranges with `getsubids tako` and `getsubids -g tako`.
+
 Tako builds with Podman, starts the image's default command, probes the app, and rolls healthy replacements into traffic. The server publishes a private loopback port to container port `3000`; Tako's proxy handles public TLS and routing. See [Deployment](/deployment/#rolling-updates) for rollout behavior.
 
 ## Runtime contract
@@ -69,7 +71,7 @@ servers = ["prod"]
 
 The image must listen on `0.0.0.0` at the configured port. SDK mode defaults to `true`, port to `3000`, health path to `/status`, and data path to `/tako/data`. Plain mode accepts HTTP 2xx or 3xx from the configured path without an internal token. Set `health_host = "app.example.com"` for applications that restrict allowed Host headers. Only names listed in `secret_env` receive secret environment values; SDK mode continues to read secrets through the bootstrap envelope.
 
-`user` uses Podman's `keep-id` mapping so the container UID/GID can write the service-owned data directory without changing its host ownership. Configure the host's rootless Podman subordinate UID/GID ranges before using this option. Omitting it preserves the image's default user; images with a non-root USER may need the explicit mapping. `command = ["argument", "..."]` overrides the image command, and `entrypoint = "/path/to/program"` overrides its entrypoint.
+`user` uses Podman's `keep-id` mapping so the container UID/GID can write the service-owned data directory without changing its host ownership. Omitting it preserves the image's default user; images with a non-root USER may need the explicit mapping. `command = ["argument", "..."]` overrides the image command, and `entrypoint = "/path/to/program"` overrides its entrypoint.
 
 Pulled images receive a release-specific local tag so rollback uses the prepared image even when the upstream tag changes. Stop and replacement explicitly stop/remove the old container. Persistent files remain in the app data directory.
 

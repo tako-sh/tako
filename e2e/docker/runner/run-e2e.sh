@@ -1295,7 +1295,7 @@ run_universal_http_checks() {
   fi
 
   if [[ "$response_kind" == "html" ]]; then
-    mapfile -t html_asset_paths < <(grep -Eo "/[^\"'[:space:]>]+\\.(js|mjs|css)(\\?[^\"'[:space:]>]+)?" "$root_body" | sort -u)
+    mapfile -t html_asset_paths < <(grep -aEo "/[^\"'[:space:]>]+\\.(js|mjs|css)(\\?[^\"'[:space:]>]+)?" "$root_body" | sort -u)
     if (( ${#html_asset_paths[@]} > 0 )); then
       for asset_path in "${html_asset_paths[@]}"; do
         check_http_ok_optional "$server_host" "$route_host" "$asset_path" "Compiled asset"
@@ -1308,10 +1308,10 @@ run_universal_http_checks() {
     local framework_asset
     if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/nextjs" ]]; then
       require_file_contains "$root_body" 'Tako Next app' 'Next.js SSR'
-      framework_asset=$(grep -oE '/_next/static/[^"<>[:space:]]+\.(js|css)' "$root_body" | sed -n '1p')
+      framework_asset=$(grep -aoE '/_next/static/[^"<>[:space:]]+\.(js|css)' "$root_body" | sed -n '1p')
     else
       require_file_contains "$root_body" 'Tako app' 'TanStack Start SSR'
-      framework_asset=$(grep -oE '/assets/[^"<>[:space:]]+\.(js|css)' "$root_body" | sed -n '1p')
+      framework_asset=$(grep -aoE '/assets/[^"<>[:space:]]+\.(js|css)' "$root_body" | sed -n '1p')
       ssh_exec "$server_host" "test -f '$release_app_dir/dist/client$framework_asset'"
     fi
     local framework_body="$TMP_ROOT/framework-asset"

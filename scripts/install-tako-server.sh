@@ -1691,8 +1691,13 @@ ensure_privileged_bind_capability
 if ! id -u "$TAKO_USER" >/dev/null 2>&1; then
   if need_cmd useradd; then
     groupadd --system "$TAKO_USER" 2>/dev/null || true
-    useradd --system --create-home --home-dir "/home/$TAKO_USER" --shell /bin/bash --gid "$TAKO_USER" "$TAKO_USER" 2>/dev/null || \
-      useradd --system --create-home --home-dir "/home/$TAKO_USER" --shell /bin/sh --gid "$TAKO_USER" "$TAKO_USER"
+    # Rootless Podman needs subordinate IDs to unpack image ownership.
+    system_subids=
+    if useradd --help 2>&1 | grep -q -- '--add-subids-for-system'; then
+      system_subids=--add-subids-for-system
+    fi
+    useradd --system ${system_subids:+"$system_subids"} --create-home --home-dir "/home/$TAKO_USER" --shell /bin/bash --gid "$TAKO_USER" "$TAKO_USER" 2>/dev/null || \
+      useradd --system ${system_subids:+"$system_subids"} --create-home --home-dir "/home/$TAKO_USER" --shell /bin/sh --gid "$TAKO_USER" "$TAKO_USER"
   elif need_cmd adduser; then
     addgroup -S "$TAKO_USER" 2>/dev/null || true
     adduser -S -D -h "/home/$TAKO_USER" -s /bin/sh -G "$TAKO_USER" "$TAKO_USER"
