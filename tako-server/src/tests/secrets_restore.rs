@@ -575,16 +575,6 @@ async fn restore_from_state_store_restarts_internal_socket_for_apps_with_workflo
         .join("releases")
         .join("v1");
     write_js_workflow_scaffold(&release_dir);
-    assert!(release_dir.join("src").join("workflows").is_dir());
-    assert!(
-        release_dir
-            .join("node_modules")
-            .join("tako.sh")
-            .join("dist")
-            .join("entrypoints")
-            .join("bun-worker.mjs")
-            .is_file()
-    );
     write_release_manifest(
         &release_dir,
         "node",

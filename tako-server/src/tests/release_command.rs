@@ -316,10 +316,12 @@ async fn native_hook_uses_packaged_arguments_and_validates_every_role_even_with_
     let app = "native-hook/production";
     let release = crate::release::app_release_root(temp.path(), app, version);
     write_release_manifest(&release, "native", "", &["/bin/true"], None, 300);
-    std::fs::copy("/bin/echo", release.join("hook")).unwrap();
+    std::fs::copy("/bin/sh", release.join("hook")).unwrap();
     mutate_release_manifest(&release, |manifest| {
-        manifest["native"]["hook"] =
-            serde_json::json!({"executable": "hook", "args": ["a b; $literal"]});
+        manifest["native"]["hook"] = serde_json::json!({
+            "executable": "hook",
+            "args": ["-c", r#"printf '%s\n' "$1""#, "hook", "a b; $literal"],
+        });
     });
     let request = |command_line| Command::RunRelease {
         app: app.into(),

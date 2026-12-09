@@ -532,20 +532,14 @@ async fn successful_deploy_resets_the_backoff() {
             .join(name)
             .join("releases")
             .join(version);
-        std::fs::create_dir_all(&path).unwrap();
-        std::fs::write(
-            path.join("app.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "protocol_version": tako_core::PROTOCOL_VERSION,
-                "release_kind": "container",
-                "main": "index.js",
-                "idle_timeout": 300,
-                "app_dir": "",
-                "start": sh(READY),
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        crate::tests::write_release_manifest(
+            &path,
+            "native",
+            "",
+            &["/bin/sh", "-c", READY],
+            None,
+            300,
+        );
         path
     };
     let deploy = |version: &'static str, path: std::path::PathBuf| Command::Deploy {
@@ -677,7 +671,6 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
         serde_json::to_vec(&serde_json::json!({
             "protocol_version": tako_core::PROTOCOL_VERSION,
             "release_kind": "container",
-            "main": "index.js",
             "idle_timeout": 300,
             "app_dir": "",
         }))
@@ -690,7 +683,7 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
             app_name: &name,
             version: "v1",
             path: &release_path,
-            command_line: None,
+            command_line: Some("true"),
             vars: HashMap::new(),
             secrets: HashMap::new(),
             storages: None,

@@ -724,8 +724,7 @@ async fn deploy_rejects_protocol_mismatch_before_registering_app() {
         release_dir.join("app.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "protocol_version": tako_core::PROTOCOL_VERSION + 1,
-            "runtime": "bun",
-            "main": "index.ts",
+            "release_kind": "container",
             "idle_timeout": 300,
         }))
         .unwrap(),
