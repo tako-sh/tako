@@ -126,11 +126,10 @@ mod tests {
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let result = client.build().connect(host, socket).and_then(|mut tls| {
+            let result = client.build().connect(host, socket).map(|mut tls| {
                 let mut bytes = [0; 2];
                 tls.read_exact(&mut bytes).unwrap();
                 assert_eq!(&bytes, b"ok");
-                Ok(())
             });
             assert_eq!(result.is_ok(), expected, "{host} {group}");
             assert_eq!(worker.join().unwrap(), expected);

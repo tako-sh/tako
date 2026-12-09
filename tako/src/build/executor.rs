@@ -213,10 +213,11 @@ fn collect_source_archive_files(
     let walk_root = source_root.to_path_buf();
     walker
         .hidden(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .parents(true)
+        .ignore(!native)
+        .git_ignore(!native)
+        .git_global(!native)
+        .git_exclude(!native)
+        .parents(!native)
         .require_git(false)
         .filter_entry(move |entry| {
             entry

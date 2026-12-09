@@ -560,21 +560,6 @@ fn tail_string(s: &str, max_bytes: usize) -> String {
     format!("…{}", &s[start..])
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tail_string_handles_multibyte_boundary() {
-        let input = "あ".repeat(2_000);
-
-        let tail = tail_string(&input, 4_000);
-
-        assert!(tail.starts_with('…'));
-        assert!(tail.len() <= 4_000 + "…".len());
-    }
-}
-
 /// A release command to run once before a deploy's rollout.
 pub(crate) struct ReleaseRun<'a> {
     pub(crate) app_name: &'a str,
@@ -597,5 +582,20 @@ struct ReleaseDatabases<'a> {
 impl Drop for ReleaseDatabases<'_> {
     fn drop(&mut self) {
         self.state.databases.end_release(self.app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_string_handles_multibyte_boundary() {
+        let input = "あ".repeat(2_000);
+
+        let tail = tail_string(&input, 4_000);
+
+        assert!(tail.starts_with('…'));
+        assert!(tail.len() <= 4_000 + "…".len());
     }
 }

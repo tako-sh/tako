@@ -241,6 +241,17 @@ impl ServerState {
                         return Err(StateStoreError::InvalidData(error.to_string()));
                     }
                 };
+                crate::process_output::during_preparation(
+                    self.drain_flag(),
+                    crate::container_runtime::ensure_release_image(
+                        &self.runtime.data_dir,
+                        app_name,
+                        build,
+                        &image,
+                    ),
+                )
+                .await
+                .map_err(StateStoreError::InvalidData)?;
                 worker_env.insert(
                     tako_core::instance_env::TAKO_APP_NAME_ENV.to_string(),
                     app_name.to_string(),

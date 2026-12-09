@@ -66,6 +66,56 @@ pub(crate) async fn release_image_exists(image: &str) -> bool {
         .is_ok()
 }
 
+/// Ensure a committed standalone release can start after its local image was pruned.
+pub(crate) async fn ensure_release_image(
+    data_dir: &Path,
+    app: &str,
+    version: &str,
+    image: &str,
+) -> Result<(), String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use tokio::sync::Mutex;
+
+    if release_image_exists(image).await {
+        return Ok(());
+    }
+    // Several cold HTTP requests or a worker may need the image together.
+    // Bound the lock table and keep unrelated warm images off the lock path.
+    static IMPORTS: [Mutex<()>; 32] = [const { Mutex::const_new(()) }; 32];
+    let mut hash = DefaultHasher::new();
+    image.hash(&mut hash);
+    let _import = IMPORTS[(hash.finish() % IMPORTS.len() as u64) as usize]
+        .lock()
+        .await;
+    if release_image_exists(image).await {
+        return Ok(());
+    }
+
+    crate::release::validate_app_name(app)?;
+    crate::release::validate_release_version(version)?;
+    let archive_root = crate::release::app_root(data_dir, app)
+        .join("archives")
+        .join(version);
+    let manifest = crate::app_command::load_release_manifest(&archive_root)?;
+    if release_image(&manifest)? != image {
+        return Err("Container image differs from the retained release".into());
+    }
+    if manifest.container_image_id.is_none() {
+        return prepare_release_image(&archive_root, &manifest, false).await;
+    }
+
+    // The expanded release is app-owned. Use the server's immutable archive.
+    let staged = tokio::task::spawn_blocking(move || {
+        let archive = archive_root.join("release.tar.zst");
+        let staged = tempfile::tempdir().map_err(|error| error.to_string())?;
+        crate::extract_zstd_archive(&archive, staged.path())?;
+        Ok::<_, String>(staged)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    prepare_release_image(staged.path(), &manifest, false).await
+}
+
 pub(crate) async fn prepare_release_image(
     release_dir: &Path,
     manifest: &ReleaseManifest,

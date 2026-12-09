@@ -52,7 +52,7 @@ async fn drain_reaps_preparation_before_releasing_a_detached_mutation_guard() {
         assert!(task_lock.try_lock().is_err());
         completed.send(output.err().unwrap().kind()).unwrap();
     });
-    let waiter = tokio::spawn(async move { worker.await });
+    let waiter = tokio::spawn(worker);
     let pid = ready.await.unwrap();
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());

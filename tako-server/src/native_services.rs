@@ -419,13 +419,12 @@ impl ServiceDirectory {
             .gateway
             .as_ref()
             .is_some_and(|g| g.admits(destination, peer))
+            && let Some(placement) = placements.first()
         {
-            if let Some(placement) = placements.first() {
-                return PrivateRoute::Remote {
-                    app,
-                    address: placement.address,
-                };
-            }
+            return PrivateRoute::Remote {
+                app,
+                address: placement.address,
+            };
         }
         PrivateRoute::Unavailable
     }

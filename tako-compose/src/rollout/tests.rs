@@ -1,4 +1,5 @@
 use super::*;
+use crate::{docker_command, engine_output};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
@@ -565,7 +566,7 @@ async fn production_rollouts_preserve_dependencies_and_recover_interrupted_gener
     );
     // This IPv4 fixture uses Docker's service alias, independently of the CI
     // host's search domains or upstream IPv6 DNS configuration.
-    assert_eq!(
+    assert!(
         exec(
             service(&initial, "web"),
             &["nslookup", "-type=A", "redis", "127.0.0.11"]
@@ -573,8 +574,7 @@ async fn production_rollouts_preserve_dependencies_and_recover_interrupted_gener
         .await
         .matches("redis")
         .count()
-            > 0,
-        true
+            > 0
     );
     let mut inspect = docker_command(false);
     inspect.args([
@@ -955,6 +955,63 @@ services:
         previous = Some((id.to_string(), identity, container.id.clone()));
         rollout.finish().await.unwrap();
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker Compose"]
+async fn pruned_bundled_image_recovers_from_the_retained_release_on_prepare_and_start() {
+    fn extract(archive: &Path, dest: &Path) -> Result<(), String> {
+        let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
+        let decoder = zstd::stream::Decoder::new(file).map_err(|e| e.to_string())?;
+        tar::Archive::new(decoder)
+            .unpack(dest)
+            .map_err(|e| e.to_string())
+    }
+    let mut fixture = Fixture::new();
+    let archive = fixture.dir.path().join("retained.tar.zst");
+    let runtime = fixture
+        .unprepared_release("pruned", "services: {web: {build: .}}")
+        .with_retained_archive(archive.clone(), extract);
+    let release = runtime.directory.parent().unwrap();
+    std::fs::write(
+        runtime.directory.join("Dockerfile"),
+        "FROM scratch\nCOPY Dockerfile /release-marker\nLABEL recovery=first\nEXPOSE 8080\nCMD [\"/app\"]\n",
+    )
+    .unwrap();
+    prepare_fixture(&runtime).await.unwrap();
+    let (_, pins) = runtime.prepared().unwrap();
+    let alias = &pins["web"];
+    let first = crate::inspect_prepared_image(alias, None).await.unwrap();
+    let first_fingerprint = crate::image_fingerprint(&first).unwrap();
+    let output = std::fs::File::create(&archive).unwrap();
+    let mut tar = tar::Builder::new(zstd::stream::write::Encoder::new(output, 1).unwrap());
+    tar.append_dir_all("images", release.join("images"))
+        .unwrap();
+    tar.into_inner().unwrap().finish().unwrap();
+    // A pruned or modified expanded release is never a recovery source.
+    std::fs::remove_dir_all(release.join("images")).unwrap();
+    for start in [false, true] {
+        let image = crate::inspect_prepared_image(alias, None).await.unwrap();
+        let mut remove = docker_command(false);
+        remove.args(["image", "rm", "--force", image["Id"].as_str().unwrap()]);
+        engine_output(remove, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert!(crate::inspect_prepared_image(alias, None).await.is_err());
+        if start {
+            runtime.begin_rollout().await.unwrap();
+        } else {
+            runtime.prepare(release).await.unwrap();
+        }
+        let restored = crate::inspect_prepared_image(alias, None).await.unwrap();
+        assert_eq!(
+            crate::image_fingerprint(&restored).unwrap(),
+            first_fingerprint
+        );
+    }
+    // A healthy alias requires no archive access.
+    std::fs::remove_file(&archive).unwrap();
+    runtime.prepare(release).await.unwrap();
 }
 
 #[tokio::test]

@@ -264,6 +264,126 @@ fn in_network(servers: &ServerInventory, name: &str, local: &crate::config::Loca
         .is_some_and(|target| target.network.id == local.id)
 }
 
+/// Servers of `networks`, or of every network on this machine (only the
+/// `--network` one when given) for listing. Listing tolerates a network it
+/// cannot refresh; named networks do not.
+pub(crate) async fn load_management_servers(
+    networks: Option<Vec<crate::config::LocalNetwork>>,
+) -> Result<ServerInventory, String> {
+    let mut servers = ServerInventory::default();
+    let aliases = crate::config::LocalNetworks::load().map_err(|error| error.to_string())?;
+    let (selected, targeted) = match (networks, crate::network::network_flag()) {
+        (Some(networks), _) => (networks, true),
+        (None, Some(flag)) => (
+            vec![
+                aliases
+                    .select(Some(flag))
+                    .map_err(|error| error.to_string())?
+                    .clone(),
+            ],
+            true,
+        ),
+        (None, None) => (aliases.networks.values().cloned().collect(), false),
+    };
+    let refresh = !output::is_dry_run();
+    for alias in selected {
+        let network = alias.alias.clone();
+        let namespace = alias.alias.clone();
+        let entries = tokio::task::spawn_blocking(move || {
+            let profile = match if refresh {
+                crate::network::client::refresh(&alias)
+            } else {
+                crate::network::load_profile(&alias)
+            } {
+                Ok(profile) => profile,
+                // Listing only: the saved membership still names the servers, and
+                // the status call itself reports one that stays unreachable. A
+                // targeted environment keeps requiring refreshed membership.
+                Err(error) if refresh && !targeted => match crate::network::load_profile(&alias) {
+                    Ok(profile) => {
+                        warn_network(&format!(
+                            "Network {}: using saved membership ({error})",
+                            alias.alias
+                        ));
+                        profile
+                    }
+                    Err(_) => return Err(error.to_string()),
+                },
+                Err(error) => return Err(error.to_string()),
+            };
+            native_server_entries(&alias, &profile, &namespace)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        match entries {
+            Ok(entries) => {
+                for (name, entry) in entries {
+                    servers.servers.insert(name, entry);
+                }
+            }
+            Err(error) if !targeted => {
+                warn_network(&format!("Skipping network {network}: {error}"));
+            }
+            Err(error) => return Err(format!("Network {network}: {error}")),
+        }
+    }
+    Ok(servers)
+}
+
+pub(crate) fn warn_network(message: &str) {
+    if output::is_pretty() {
+        output::warning(message);
+    } else {
+        tracing::warn!("{message}");
+    }
+}
+
+pub(crate) fn native_server_entries(
+    alias: &crate::config::LocalNetwork,
+    profile: &crate::network::Profile,
+    namespace: &str,
+) -> Result<Vec<(String, crate::config::ServerEntry)>, String> {
+    let members = crate::network::server_members(profile).map_err(|error| error.to_string())?;
+    let mut names = std::collections::BTreeMap::new();
+    for member in members.values() {
+        *names
+            .entry(member.request.name.to_string())
+            .or_insert(0usize) += 1;
+    }
+    members
+        .into_iter()
+        .map(|(server_id, member)| {
+            let tako_network::MemberKind::Server(info) = member.kind else {
+                unreachable!()
+            };
+            let name = if names[&member.request.name.to_string()] == 1 {
+                format!("{namespace}/{}", member.request.name)
+            } else {
+                format!("{namespace}/{}/{}", member.request.name, server_id)
+            };
+            let access = crate::network::server_access::load(alias, &server_id)
+                .map_err(|error| error.to_string())?;
+            Ok((
+                name,
+                crate::config::ServerEntry {
+                    native: Some(crate::management_http::NativeTarget {
+                        network: alias.clone(),
+                        server_id,
+                        server_name: member.request.name.clone(),
+                    }),
+                    host: access
+                        .host
+                        .unwrap_or_else(|| info.wireguard_endpoint.ip().to_string()),
+                    port: info.ssh_port,
+                    https_port: info.https_port,
+                    key_path: access.key_path,
+                    ..Default::default()
+                },
+            ))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,124 +780,4 @@ mod tests {
         assert_eq!(resolve_env_silent(None), "production");
         assert_eq!(resolve_env_silent(Some("staging")), "staging");
     }
-}
-
-/// Servers of `networks`, or of every network on this machine (only the
-/// `--network` one when given) for listing. Listing tolerates a network it
-/// cannot refresh; named networks do not.
-pub(crate) async fn load_management_servers(
-    networks: Option<Vec<crate::config::LocalNetwork>>,
-) -> Result<ServerInventory, String> {
-    let mut servers = ServerInventory::default();
-    let aliases = crate::config::LocalNetworks::load().map_err(|error| error.to_string())?;
-    let (selected, targeted) = match (networks, crate::network::network_flag()) {
-        (Some(networks), _) => (networks, true),
-        (None, Some(flag)) => (
-            vec![
-                aliases
-                    .select(Some(flag))
-                    .map_err(|error| error.to_string())?
-                    .clone(),
-            ],
-            true,
-        ),
-        (None, None) => (aliases.networks.values().cloned().collect(), false),
-    };
-    let refresh = !output::is_dry_run();
-    for alias in selected {
-        let network = alias.alias.clone();
-        let namespace = alias.alias.clone();
-        let entries = tokio::task::spawn_blocking(move || {
-            let profile = match if refresh {
-                crate::network::client::refresh(&alias)
-            } else {
-                crate::network::load_profile(&alias)
-            } {
-                Ok(profile) => profile,
-                // Listing only: the saved membership still names the servers, and
-                // the status call itself reports one that stays unreachable. A
-                // targeted environment keeps requiring refreshed membership.
-                Err(error) if refresh && !targeted => match crate::network::load_profile(&alias) {
-                    Ok(profile) => {
-                        warn_network(&format!(
-                            "Network {}: using saved membership ({error})",
-                            alias.alias
-                        ));
-                        profile
-                    }
-                    Err(_) => return Err(error.to_string()),
-                },
-                Err(error) => return Err(error.to_string()),
-            };
-            native_server_entries(&alias, &profile, &namespace)
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-        match entries {
-            Ok(entries) => {
-                for (name, entry) in entries {
-                    servers.servers.insert(name, entry);
-                }
-            }
-            Err(error) if !targeted => {
-                warn_network(&format!("Skipping network {network}: {error}"));
-            }
-            Err(error) => return Err(format!("Network {network}: {error}")),
-        }
-    }
-    Ok(servers)
-}
-
-pub(crate) fn warn_network(message: &str) {
-    if output::is_pretty() {
-        output::warning(message);
-    } else {
-        tracing::warn!("{message}");
-    }
-}
-
-pub(crate) fn native_server_entries(
-    alias: &crate::config::LocalNetwork,
-    profile: &crate::network::Profile,
-    namespace: &str,
-) -> Result<Vec<(String, crate::config::ServerEntry)>, String> {
-    let members = crate::network::server_members(profile).map_err(|error| error.to_string())?;
-    let mut names = std::collections::BTreeMap::new();
-    for member in members.values() {
-        *names
-            .entry(member.request.name.to_string())
-            .or_insert(0usize) += 1;
-    }
-    members
-        .into_iter()
-        .map(|(server_id, member)| {
-            let tako_network::MemberKind::Server(info) = member.kind else {
-                unreachable!()
-            };
-            let name = if names[&member.request.name.to_string()] == 1 {
-                format!("{namespace}/{}", member.request.name)
-            } else {
-                format!("{namespace}/{}/{}", member.request.name, server_id)
-            };
-            let access = crate::network::server_access::load(alias, &server_id)
-                .map_err(|error| error.to_string())?;
-            Ok((
-                name,
-                crate::config::ServerEntry {
-                    native: Some(crate::management_http::NativeTarget {
-                        network: alias.clone(),
-                        server_id,
-                        server_name: member.request.name.clone(),
-                    }),
-                    host: access
-                        .host
-                        .unwrap_or_else(|| info.wireguard_endpoint.ip().to_string()),
-                    port: info.ssh_port,
-                    https_port: info.https_port,
-                    key_path: access.key_path,
-                    ..Default::default()
-                },
-            ))
-        })
-        .collect()
 }

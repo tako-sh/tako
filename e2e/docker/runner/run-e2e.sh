@@ -850,6 +850,28 @@ verify_bun_release_layout() {
   printf '%s\n' "$release_dir"
 }
 
+run_pruned_container_cold_start_check() {
+  local host=$1 route=$2 release_dir image status
+  release_dir=$(resolve_current_release_link "$host")
+  image=$(ssh_exec "$host" "cat '$release_dir/app.json'" | jq -er '.container_image_id')
+  [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 0 --env production
+  # Remove exactly the inactive fixture image and check it really is absent.
+  ssh_exec "$host" "podman image rm -- '$image' && { podman image exists -- '$image'; test \$? -eq 1; }"
+  for _ in $(seq 1 10); do
+    status=$(fetch_route_path "$host" "$route" / "$TMP_ROOT/pruned-container-headers" "$TMP_ROOT/pruned-container-body" || true)
+    if [[ "$status" == 200 ]]; then
+      require_file_contains "$TMP_ROOT/pruned-container-body" '<h1>Tako app</h1>' 'cold-started container response'
+      ssh_exec "$host" "podman image exists -- '$image'"
+      return
+    fi
+    sleep 0.5
+  done
+  echo "Pruned container failed to cold-start, last HTTP status $status" >&2
+  return 1
+}
+
 run_bun_executable_lifecycle_checks() {
   local host=$1 route=$2 first_release=$3 release_root=$4
   local release_dir
@@ -1017,6 +1039,9 @@ run_compose_lifecycle_checks() {
   redis_id=$(compose_container_id redis)
   web_id=$(compose_container_id web)
   [[ -n "$redis_id" && -n "$web_id" ]]
+  local first_web_image
+  first_web_image=$(ssh_exec "$server_host" "docker inspect --format '{{.Image}}' $web_id")
+  [[ "$first_web_image" =~ ^sha256:[0-9a-f]{64}$ ]]
   compose_assert_response 'Hello from Bun!'
   compose_probe_start
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 5 --env production
@@ -1058,6 +1083,13 @@ run_compose_lifecycle_checks() {
   compose_assert_response 'Updated Bun release!'
   compose_assert_redis_unchanged
   [[ $(compose_container_id web) == "$web_id" ]]
+  # Simulate Docker garbage collection after the old release was compacted.
+  # The web service must be recoverable from its retained archive while Redis stays live.
+  if [[ -n $(ssh_exec "$server_host" "docker ps --filter ancestor='$first_web_image' --format '{{.ID}}'") ]]; then
+    echo "The previous Compose web image still has a running container" >&2
+    return 1
+  fi
+  ssh_exec "$server_host" "docker image rm --force '$first_web_image' >/dev/null && ! docker image inspect '$first_web_image' >/dev/null 2>&1"
   compose_probe_start
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   compose_probe_finish
@@ -1639,6 +1671,9 @@ for entry in "${SERVERS[@]}"; do
     run_database_checks "$server" "$ROUTE_HOST"
   fi
   run_cli_post_deploy_checks "$server" "$APP_NAME" "$ROUTE_HOST" "$CURRENT_VERSION"
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/node" ]]; then
+    run_pruned_container_cold_start_check "$server" "$ROUTE_HOST"
+  fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
     run_archive_rollback_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION"
   fi

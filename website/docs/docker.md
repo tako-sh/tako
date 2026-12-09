@@ -5,7 +5,7 @@ description: "Deploy Dockerfile-based applications with Tako's routing, TLS, sec
 
 For multiple services, see [Docker Compose](/docker-compose/).
 
-Set `container = "Dockerfile"` to deploy an app as an image. The deploy client uses Docker Buildx to build one Linux image per target architecture and uploads it directly to the servers that use it. Configure a Docker builder on the machine running `tako deploy`.
+Set `container = "Dockerfile"` to deploy an app as an image. The deploy client uses Docker Buildx to build one Linux image per target architecture and uploads it directly to the servers that use it. The machine running `tako deploy` needs Docker Buildx and Docker API 1.48 or newer on both the client and engine for platform-specific image export.
 
 ## Configure a container release
 
@@ -28,7 +28,7 @@ tako logs --env production --days 1 --json
 
 Rootless Podman needs non-overlapping subordinate UID and GID ranges for the `tako` service account. The installer allocates ranges for a newly created account when the host supports it. On a host with an existing account, verify its ranges with `getsubids tako` and `getsubids -g tako`.
 
-The server verifies the bundled image, imports it into Podman, starts its default command, and probes the app before routing traffic. The server publishes a private loopback port to container port `3000`; Tako's proxy handles public TLS and routing. See [Deployment](/deployment/#rolling-updates) for rollout behavior.
+The server verifies the bundled image, imports it into Podman, starts its default command, and probes the app before routing traffic. If the image is pruned while the app is stopped or scaled to zero, the next start restores it from the retained release archive. The server publishes a private loopback port to container port `3000`; Tako's proxy handles public TLS and routing. See [Deployment](/deployment/#rolling-updates) for rollout behavior.
 
 ## Runtime contract
 

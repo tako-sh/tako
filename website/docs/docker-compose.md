@@ -84,7 +84,7 @@ Production does not load an implicit `.env` file. Use Tako variables and secrets
 
 The release contains the service definition with its build instructions removed. Use `build.include` for read-only bind mounts, explicit service `env_file` files, and file-backed configs or secrets needed at runtime. Tako checks these paths before upload. Named volumes persist on the server. Variables and encrypted secrets can be resolved there at deployment without embedding their values in the template. Build-time secrets must be available on the builder.
 
-The first successful preparation of a release is immutable. Preparing that release again reuses its captured source and images, even if uploaded files or image tags have changed; deploy a new release to rebuild or pull updated images.
+If Docker prunes a built service image, Tako reloads it from the retained release archive on rollout or rollback. The first successful preparation of a release is immutable. Preparing that release again reuses its captured source and images, even if uploaded files or image tags have changed; deploy a new release to rebuild or pull updated images.
 
 Decrypted interpolation values remain in memory. Rotating an environment-backed Compose secret or config replaces its consuming services so their injected files receive the new value.
 

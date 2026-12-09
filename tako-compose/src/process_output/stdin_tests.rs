@@ -1,9 +1,5 @@
 use super::*;
 use std::process::Stdio;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 
 fn command(script: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("sh");

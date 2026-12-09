@@ -37,6 +37,7 @@ pub(super) async fn build_container_target_artifacts(
     // own ignore file within the existing Tako workspace exclusions.
     let context = inputs.path().join("context");
     if config.container.is_some() {
+        tako_compose::image_bundle::check_export_support().await?;
         crate::build::create_workdir(project, &context)
             .map_err(|e| format!("Prepare local Dockerfile context: {e}"))?;
     }

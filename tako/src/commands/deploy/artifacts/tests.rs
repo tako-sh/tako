@@ -144,6 +144,84 @@ fn resolve_build_stages_falls_back_to_runtime_default() {
 }
 
 #[test]
+fn default_bun_build_has_an_uncached_invocation() {
+    let config = TakoToml::default();
+    let app = TempDir::new().unwrap();
+    let stages = || {
+        resolve_build_stages(
+            &config.build,
+            &[],
+            native_default_build(BuildAdapter::Bun, app.path(), app.path(), &config.build)
+                .as_deref(),
+        )
+    };
+    std::fs::write(
+        app.path().join("package.json"),
+        r#"{"scripts":{"dev":"bun index.ts"}}"#,
+    )
+    .unwrap();
+    assert!(stages().is_empty());
+    assert!(
+        uncached_build_invocation(BuildAdapter::Bun, &config, &stages())
+            .unwrap()
+            .is_none()
+    );
+
+    std::fs::write(
+        app.path().join("package.json"),
+        r#"{
+            // Bun accepts comments and trailing commas in package.json.
+            "scripts":{"build":"echo $APP_BUILD_VALUE",},
+        }"#,
+    )
+    .unwrap();
+    assert!(!stages().is_empty());
+    assert!(
+        uncached_build_invocation(BuildAdapter::Bun, &config, &stages())
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn bun_default_build_uses_the_nearest_workspace_manifest() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    let app = workspace.join("projects/demo");
+    std::fs::create_dir_all(&app).unwrap();
+    let config = TakoToml::default();
+    let default_build = || native_default_build(BuildAdapter::Bun, &workspace, &app, &config.build);
+
+    let script = r#"{"scripts":{"build":"echo build"}}"#;
+    std::fs::write(temp.path().join("package.json"), script).unwrap();
+    assert!(
+        default_build().is_none(),
+        "manifests above the snapshot are out of scope"
+    );
+
+    let root_manifest = workspace.join("package.json");
+    std::fs::write(&root_manifest, script).unwrap();
+    assert!(
+        default_build().is_some(),
+        "the app inherits the workspace build"
+    );
+
+    let nearer_manifest = workspace.join("projects/package.json");
+    std::fs::write(&nearer_manifest, "{}").unwrap();
+    assert!(
+        default_build().is_none(),
+        "a nearer manifest without scripts stops the search"
+    );
+
+    std::fs::write(&nearer_manifest, "{ invalid").unwrap();
+    std::fs::write(root_manifest, "{}").unwrap();
+    assert!(
+        default_build().is_some(),
+        "Bun must be allowed to diagnose the invalid manifest"
+    );
+}
+
+#[test]
 fn resolve_build_stages_returns_empty_when_nothing_configured() {
     let resolved = resolve_build_stages(&crate::config::BuildConfig::default(), &[], None);
     assert!(resolved.is_empty());
@@ -729,6 +807,51 @@ ssl="cloudflare"
 }
 
 #[test]
+fn native_snapshot_hashes_selected_gitignored_inputs_only() {
+    let source = TempDir::new().unwrap();
+    let app = source.path().join("apps/app");
+    std::fs::create_dir_all(app.join("private")).unwrap();
+    std::fs::create_dir_all(app.join("public")).unwrap();
+    std::fs::write(app.join("public/draft.txt"), "local draft").unwrap();
+    std::fs::write(app.join(".gitignore"), "private/\npublic/draft.txt\n").unwrap();
+    for name in ["selected.txt", "excluded.txt", "unused.txt", ".env"] {
+        std::fs::write(app.join("private").join(name), "original").unwrap();
+    }
+
+    let snapshot_hash = || {
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().join("inputs");
+        crate::build::create_workdir(source.path(), &workspace).unwrap();
+        packaging::snapshot_native_runtime_files(
+            &app,
+            &workspace,
+            "apps/app",
+            &[
+                "private/selected.txt".into(),
+                "private/excluded.txt".into(),
+                "private/.env".into(),
+            ],
+            &["private/excluded.txt".into()],
+        )
+        .unwrap();
+        assert!(!workspace.join("apps/app/public/draft.txt").exists());
+        let snapshot = workspace.join("apps/app/private");
+        assert!(snapshot.join("selected.txt").is_file());
+        for name in ["excluded.txt", "unused.txt", ".env"] {
+            assert!(!snapshot.join(name).exists());
+        }
+        BuildExecutor::new(source.path())
+            .compute_native_source_hash(&workspace)
+            .unwrap()
+    };
+    let original = snapshot_hash();
+    std::fs::write(app.join("private/excluded.txt"), "excluded change").unwrap();
+    assert_eq!(snapshot_hash(), original);
+    std::fs::write(app.join("private/selected.txt"), "selected change").unwrap();
+    assert_ne!(snapshot_hash(), original);
+}
+
+#[test]
 fn native_compiler_identity_uses_the_installed_bun_version() {
     let project = TempDir::new().unwrap();
     let Ok(version) = std::process::Command::new("bun")
@@ -768,6 +891,11 @@ fn native_go_archive_uses_a_real_executable_for_each_target() {
     std::fs::write(root.join("main.go"), "package main\nfunc main() {}\n").unwrap();
     std::fs::create_dir(root.join("migrations")).unwrap();
     std::fs::write(root.join("migrations/init.sql"), "SELECT 1;").unwrap();
+    std::fs::create_dir_all(root.join("public")).unwrap();
+    std::fs::write(root.join("public/draft.txt"), "local draft").unwrap();
+    std::fs::write(root.join(".gitignore"), "migrations/\npublic/draft.txt\n").unwrap();
+    std::fs::write(root.join("migrations/.env.local"), "secret").unwrap();
+    std::fs::write(root.join("migrations/scratch.txt"), "excluded seed").unwrap();
     std::fs::write(root.join(".env"), "secret=must-not-ship").unwrap();
     std::fs::create_dir_all(root.join("dist/client")).unwrap();
     std::fs::write(root.join("dist/client/app.js"), "").unwrap();
@@ -784,7 +912,7 @@ include = ["migrations/**"]
 
 [[build_stages]]
 cwd = "migrations"
-run = "printf 'SELECT 2;' > generated.sql && touch scratch.txt"
+run = "test -f init.sql && test ! -e scratch.txt && printf 'SELECT 2;' > generated.sql && touch scratch.txt"
 exclude = ["scratch.txt"]
 
 [[build_stages]]
@@ -880,7 +1008,9 @@ workers = 1
             "SELECT 2;"
         );
         assert!(!unpacked.path().join("migrations/scratch.txt").exists());
+        assert!(!unpacked.path().join("migrations/.env.local").exists());
         assert!(!unpacked.path().join("public/generated.sql").exists());
+        assert!(!unpacked.path().join("public/draft.txt").exists());
         for asset_root in ["dist/client", "public"] {
             assert!(unpacked.path().join(asset_root).join("app.js").is_file());
             assert!(!unpacked.path().join(asset_root).join("app.js.map").exists());

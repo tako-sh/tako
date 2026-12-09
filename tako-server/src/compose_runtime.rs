@@ -1,5 +1,4 @@
 use crate::app_command::{ReleaseManifest, safe_subdir};
-#[cfg(test)]
 use crate::release::TAKO_APP_DATA_DIR_ENV;
 #[cfg(test)]
 use serde_json::json;
@@ -101,6 +100,25 @@ pub(crate) fn sdk_runtime(
     })
 }
 
+fn production_runtime(
+    directory: std::path::PathBuf,
+    config: tako_core::compose::ComposeConfig,
+    env: HashMap<String, String>,
+    version: &str,
+) -> Result<ComposeRuntime, String> {
+    crate::release::validate_release_version(version)?;
+    let data = env
+        .get(TAKO_APP_DATA_DIR_ENV)
+        .ok_or("Compose requires an app data directory")?;
+    let app = Path::new(data)
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("Invalid app data directory")?;
+    let archive = app.join("archives").join(version).join("release.tar.zst");
+    Ok(ComposeRuntime::new(directory, config, env)?
+        .with_retained_archive(archive, crate::extract_zstd_archive))
+}
+
 pub(crate) fn for_config(config: &crate::instances::AppConfig) -> Result<ComposeRuntime, String> {
     let mut env = config.env_vars.clone();
     env.extend(config.secrets.clone());
@@ -117,13 +135,14 @@ pub(crate) fn for_config(config: &crate::instances::AppConfig) -> Result<Compose
     if let Some(data) = config.env_vars.get(crate::release::TAKO_APP_DATA_DIR_ENV) {
         env.insert(crate::release::TAKO_APP_DATA_DIR_ENV.into(), data.clone());
     }
-    ComposeRuntime::new(
+    production_runtime(
         config.path.clone(),
         config
             .compose
             .clone()
             .ok_or("App is not a Compose project")?,
         env,
+        &config.version,
     )
     .map(|runtime| {
         let mut runtime = runtime
@@ -151,7 +170,11 @@ pub(crate) async fn prepare(
     let directory = safe_subdir(release, &manifest.app_dir)?;
     let mut env = env.clone();
     env.insert("ENV".into(), manifest.environment.clone());
-    ComposeRuntime::new(directory, config, env)?
+    let version = release
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Invalid release directory")?;
+    production_runtime(directory, config, env, version)?
         .prepare(release)
         .await
 }

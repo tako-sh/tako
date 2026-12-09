@@ -59,6 +59,7 @@ pub async fn package_compose_images(
             .map_err(|_| "Docker Compose returned an invalid build model")?;
         select_platform(&mut build, &tags, platform)?;
         let groups = shared_builds(&mut build)?;
+        image_bundle::check_export_support().await?;
         let result = async {
             client.compose(&build, &["build"]).await?;
             let mut exported = BTreeMap::new();

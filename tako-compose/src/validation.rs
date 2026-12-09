@@ -201,17 +201,17 @@ pub(crate) fn validate_service(name: &str, service: &Value) -> Result<(), String
             ));
         }
     }
-    if let Some(options) = service.get("security_opt") {
-        if !options.as_array().is_some_and(|options| {
+    if let Some(options) = service.get("security_opt")
+        && !options.as_array().is_some_and(|options| {
             options.iter().all(|value| {
                 matches!(
                     value.as_str(),
                     Some("no-new-privileges" | "no-new-privileges:true" | "no-new-privileges=true")
                 )
             })
-        }) {
-            return Err("Compose security_opt supports no-new-privileges only".into());
-        }
+        })
+    {
+        return Err("Compose security_opt supports no-new-privileges only".into());
     }
     if let Some(logging) = service.get("logging") {
         if logging
@@ -264,10 +264,10 @@ pub(crate) fn validate_service(name: &str, service: &Value) -> Result<(), String
         }
     }
     for volume in service["volumes"].as_array().into_iter().flatten() {
-        if let Some(kind) = volume.get("type") {
-            if !matches!(kind.as_str(), Some("bind" | "volume" | "tmpfs")) {
-                return Err("Compose mounts support bind, volume, and tmpfs only".into());
-            }
+        if let Some(kind) = volume.get("type")
+            && !matches!(kind.as_str(), Some("bind" | "volume" | "tmpfs"))
+        {
+            return Err("Compose mounts support bind, volume, and tmpfs only".into());
         }
     }
     Ok(())
@@ -329,13 +329,12 @@ pub(crate) fn validate_resources(
             {
                 return Err(format!("Compose {kind} requires the {driver} driver"));
             }
-            if let Some(key) = resource["environment"].as_str() {
-                if env.is_some_and(|env| !env.contains_key(key)) {
-                    return Err(
-                        "Compose resource environment must reference an app variable or secret"
-                            .into(),
-                    );
-                }
+            if let Some(key) = resource["environment"].as_str()
+                && env.is_some_and(|env| !env.contains_key(key))
+            {
+                return Err(
+                    "Compose resource environment must reference an app variable or secret".into(),
+                );
             }
         }
     }

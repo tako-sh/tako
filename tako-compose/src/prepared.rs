@@ -19,6 +19,9 @@ pub(crate) struct Prepared {
     // A single directory component allocated by tempfile under the private root.
     attempt: String,
     pub images: BTreeMap<String, String>,
+    // Only locally built services have config IDs recoverable from the release.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    bundled_images: BTreeMap<String, String>,
 }
 
 impl ComposeRuntime {
@@ -107,6 +110,7 @@ impl ComposeRuntime {
                 .ok_or("Invalid preparation directory")?
                 .into(),
             images,
+            bundled_images: self.bundled_images.clone(),
         };
         let root = self.preparation_root()?;
         let mut file = tempfile::NamedTempFile::new_in(&root).map_err(|e| e.to_string())?;
@@ -151,6 +155,7 @@ impl ComposeRuntime {
         }
         let mut runtime = self.clone();
         runtime.source = Some(root.join(&record.attempt).join("source"));
+        runtime.bundled_images = record.bundled_images;
         Ok((runtime, record.images))
     }
 }

@@ -23,6 +23,7 @@ const MAX_IMAGE_LAYERS: usize = 1024;
 #[serde(rename_all = "PascalCase")]
 struct DockerImage {
     config: PathBuf,
+    #[serde(deserialize_with = "docker_layers")]
     layers: Vec<PathBuf>,
 }
 
@@ -43,7 +44,15 @@ struct ImageConfig {
 
 #[derive(Deserialize)]
 struct ImageRootFs {
+    #[serde(deserialize_with = "docker_layers")]
     diff_ids: Vec<String>,
+}
+
+// Docker serializes both layer lists as null for a filesystem-free scratch image.
+fn docker_layers<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> Result<Vec<T>, D::Error> {
+    Ok(Option::<Vec<T>>::deserialize(de)?.unwrap_or_default())
 }
 
 /// Validate a full, canonical OCI config ID and return its filename component.
@@ -57,6 +66,39 @@ pub fn validate_image_id(id: &str) -> Result<&str, String> {
         return Err("Expected a full sha256 container image ID".into());
     }
     Ok(digest)
+}
+
+/// Check the API used by Docker's platform-specific image save before starting a build.
+pub async fn check_export_support() -> Result<(), String> {
+    let mut command = crate::docker_command(true);
+    command.args([
+        "version",
+        "--format",
+        "{{.Client.APIVersion}} {{.Server.APIVersion}}",
+    ]);
+    let output = run(command, "Check deploy builder Docker API").await?;
+    validate_export_versions(output.trim())
+}
+
+fn validate_export_versions(output: &str) -> Result<(), String> {
+    let (client, server) = output
+        .split_once(' ')
+        .ok_or("Docker did not report client and server API versions")?;
+    for (name, version) in [("client", client), ("server", server)] {
+        let parsed = version.split_once('.').and_then(|(major, minor)| {
+            Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
+        });
+        match parsed {
+            Some(api) if api >= (1, 48) => {}
+            Some(_) => {
+                return Err(format!(
+                    "Building release images requires Docker API 1.48 or newer on the deploy machine. Docker {name} reports {version}."
+                ));
+            }
+            None => return Err(format!("Invalid Docker {name} API version '{version}'")),
+        }
+    }
+    Ok(())
 }
 
 /// Build on the deploy client's selected builder. Loading a single-platform
@@ -655,6 +697,16 @@ fn layer_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_export_requires_api_1_48_on_both_ends() {
+        for versions in ["1.48 1.48", "1.100 1.51", "2.0 1.48"] {
+            assert!(validate_export_versions(versions).is_ok());
+        }
+        for versions in ["1.47 1.56", "1.56 1.47", "unknown 1.48", "1.48"] {
+            assert!(validate_export_versions(versions).is_err());
+        }
+    }
     use std::io::Write;
 
     fn fixture(
@@ -694,6 +746,30 @@ mod tests {
         }
         source.as_file_mut().rewind().unwrap();
         (source, format!("sha256:{digest}"))
+    }
+
+    #[test]
+    fn zero_layer_docker_image_preserves_config_and_normalizes_the_bundle_manifest() {
+        let config =
+            br#"{"os":"linux","architecture":"amd64","rootfs":{"type":"layers","diff_ids":null}}"#;
+        let manifest = br#"[{"Config":"config.json","RepoTags":[],"Layers":null}]"#;
+        let input = tempfile::NamedTempFile::new().unwrap();
+        let mut tar = tar::Builder::new(input.as_file());
+        for (name, bytes) in [
+            ("config.json", config.as_slice()),
+            ("manifest.json", manifest.as_slice()),
+        ] {
+            append(&mut tar, Path::new(name), bytes.len() as u64, bytes).unwrap();
+        }
+        tar.finish().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let id = stage_archive(input.path(), "linux/amd64", stage.path()).unwrap();
+        let hash = hex::encode(Sha256::digest(config));
+        assert_eq!(id, format!("sha256:{hash}"));
+        let archive = File::open(stage.path().join("images").join(format!("{hash}.tar"))).unwrap();
+        verify_bundle(&archive, &id, "linux/amd64", MAX_IMAGE_BYTES, None).unwrap();
+        // The server accepts only the canonical list emitted by Tako.
+        assert!(serde_json::from_slice::<[BundledImage; 1]>(manifest).is_err());
     }
 
     #[test]

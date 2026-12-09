@@ -188,6 +188,14 @@ impl Spawner {
         container_port: u16,
     ) -> Result<(), InstanceError> {
         let app_name = config.deployment_id();
+        crate::container_runtime::ensure_release_image(
+            &self.data_dir,
+            &app_name,
+            &config.version,
+            &image,
+        )
+        .await
+        .map_err(|error| InstanceError::SpawnError(std::io::Error::other(error)))?;
         let instance_id = instance.id.clone();
         let host_port = allocate_loopback_port().map_err(InstanceError::SpawnError)?;
         let env = build_container_env(config, container_port);

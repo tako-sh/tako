@@ -76,6 +76,7 @@ fn native_source_hash_tracks_changes_to_prebuilt_executables() {
 
     let temp = TempDir::new().unwrap();
     let root = temp.path();
+    fs::write(root.join(".gitignore"), "target/\n").unwrap();
     fs::create_dir(root.join("target")).unwrap();
     let executable = root.join("target/app");
     fs::write(&executable, "version 1").unwrap();

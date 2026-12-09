@@ -115,16 +115,14 @@ impl ServerState {
                 errors.push(format!("{app_name}: {e}"));
                 HashMap::new()
             });
-            if matches!(config.launch, crate::instances::AppLaunch::Container { .. }) {
-                if let Some(path) = config.env_vars.get(crate::release::TAKO_APP_DATA_DIR_ENV) {
-                    if let Err(error) = crate::container_runtime::cleanup_app_containers(path).await
-                    {
-                        tracing::error!(app = %app_name, %error, "Failed to reconcile app containers");
-                        errors.push(format!("{app_name}: {error}"));
-                        self.record_persisted_restore_failure(&persisted.config, &error);
-                        continue;
-                    }
-                }
+            if matches!(config.launch, crate::instances::AppLaunch::Container { .. })
+                && let Some(path) = config.env_vars.get(crate::release::TAKO_APP_DATA_DIR_ENV)
+                && let Err(error) = crate::container_runtime::cleanup_app_containers(path).await
+            {
+                tracing::error!(app = %app_name, %error, "Failed to reconcile app containers");
+                errors.push(format!("{app_name}: {error}"));
+                self.record_persisted_restore_failure(&persisted.config, &error);
+                continue;
             }
             config.storages = self
                 .state_store

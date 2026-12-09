@@ -159,6 +159,14 @@ fn is_js_path(path: &Path) -> bool {
     )
 }
 
+fn is_bun_hook_path(path: &Path) -> bool {
+    is_js_path(path)
+        || matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("cjs" | "cts" | "jsx")
+        )
+}
+
 pub(super) fn generate_js(
     app: &Path,
     config: &TakoToml,
@@ -349,7 +357,7 @@ pub(super) fn release_roles(
     if runtime == BuildAdapter::Bun
         && let Some(hook) = hook.as_mut()
         && let Some(program) = hook.first_mut()
-        && is_js_path(Path::new(program))
+        && is_bun_hook_path(Path::new(program))
     {
         let path = normalize_main_path(program, "release")?;
         if !app.join(&path).is_file() {
@@ -471,6 +479,42 @@ pub(super) fn executable_paths(release: &NativeRelease) -> BTreeSet<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_bun_hooks_accept_more_extensions_than_discovered_modules() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path();
+        std::fs::create_dir(app.join("workflows")).unwrap();
+        for filename in ["hook.cjs", "hook.cts", "hook.jsx"] {
+            std::fs::write(app.join("workflows").join(filename), "").unwrap();
+            let config = TakoToml::parse(&format!(
+                "start = [\"bin/app\"]\nrelease = \"{filename} argument\""
+            ))
+            .unwrap();
+            let error = release_roles(
+                app,
+                app,
+                "",
+                &config,
+                "production",
+                BuildAdapter::Bun,
+                None,
+                "",
+                NativeTarget::LinuxX86_64Glibc,
+                &[],
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                format!("Release hook module '{filename}' missing after build")
+            );
+        }
+        assert!(
+            definition_loaders(app, Path::new(""), "workflows")
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn bun_helper_does_not_replace_user_executables() {

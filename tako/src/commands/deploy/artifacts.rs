@@ -251,18 +251,6 @@ pub(super) async fn prepare_build_phase(
         ssl: deploy_ssl,
     } = deployment_bindings(&tako_config, &env)?;
 
-    let runtime_default_build = if explicit_start.is_some() {
-        None
-    } else {
-        tako_runtime::runtime_def_for(runtime_adapter.id(), Some(&eff_app_dir))
-            .and_then(|def| def.preset.build)
-    };
-    let resolved_stages = resolve_build_stages(
-        &tako_config.build,
-        &tako_config.build_stages,
-        runtime_default_build.as_deref(),
-    );
-
     let exclude_patterns = build_artifact_exclude_patterns(&tako_config);
     let asset_roots = build_asset_roots(&build_preset, &tako_config)?;
 
@@ -317,6 +305,28 @@ pub(super) async fn prepare_build_phase(
     let workspace = snapshot.path().join("workspace");
     crate::build::create_workdir(&source_root, &workspace)
         .map_err(|error| format!("Snapshot native build source: {error}"))?;
+    packaging::snapshot_native_runtime_files(
+        &eff_app_dir,
+        &workspace,
+        &manifest.app_dir,
+        &tako_config.build.include,
+        &exclude_patterns,
+    )?;
+    let runtime_default_build = if explicit_start.is_some() {
+        None
+    } else {
+        native_default_build(
+            runtime_adapter,
+            &workspace,
+            &workspace.join(&manifest.app_dir),
+            &tako_config.build,
+        )
+    };
+    let resolved_stages = resolve_build_stages(
+        &tako_config.build,
+        &tako_config.build_stages,
+        runtime_default_build.as_deref(),
+    );
     let dependencies = if runtime_adapter == BuildAdapter::Bun {
         Some(
             crate::build::BunDependencies::read(&source_root, &workspace)
@@ -329,20 +339,8 @@ pub(super) async fn prepare_build_phase(
         .compute_native_source_hash(&workspace)
         .map_err(|error| error.to_string())?;
 
-    // User-provided shell stages can read inputs outside the build workspace.
-    let has_custom_build = !tako_config.build_stages.is_empty()
-        || [&tako_config.build.run, &tako_config.build.install]
-            .into_iter()
-            .flatten()
-            .any(|command| !command.trim().is_empty());
-    let build_invocation = has_custom_build
-        .then(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos().to_string())
-        })
-        .transpose()
-        .map_err(|error| error.to_string())?;
+    let build_invocation =
+        uncached_build_invocation(runtime_adapter, &tako_config, &resolved_stages)?;
 
     let secret_names = if runtime_adapter == BuildAdapter::Bun {
         crate::build::secret_names(&project_dir, Some(&tako_config), Some(&env))
@@ -483,6 +481,64 @@ pub(super) fn build_artifact_exclude_patterns(config: &TakoToml) -> Vec<String> 
         return patterns;
     }
     config.build.exclude.clone()
+}
+
+fn native_default_build(
+    runtime: BuildAdapter,
+    workspace: &Path,
+    app: &Path,
+    config: &crate::config::BuildConfig,
+) -> Option<String> {
+    // An explicit install stage may prepare the package or its build script.
+    let installs = config
+        .install
+        .as_deref()
+        .is_some_and(|command| !command.trim().is_empty());
+    if runtime == BuildAdapter::Bun && !installs && !bun_default_build_needed(workspace, app) {
+        return None;
+    }
+    tako_runtime::runtime_def_for(runtime.id(), Some(app)).and_then(|def| def.preset.build)
+}
+
+fn bun_default_build_needed(workspace: &Path, app: &Path) -> bool {
+    for directory in app.ancestors().take_while(|dir| dir.starts_with(workspace)) {
+        let package = match std::fs::read_to_string(directory.join("package.json")) {
+            Ok(package) => package,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        };
+        let package: serde_json::Value =
+            match jsonc_parser::parse_to_serde_value(&package, &Default::default()) {
+                Ok(package) => package,
+                // Let Bun diagnose an invalid manifest while executing the stage.
+                Err(_) => return true,
+            };
+        return !package.is_object() || package["scripts"]["build"].is_string();
+    }
+    false
+}
+
+fn uncached_build_invocation(
+    runtime: BuildAdapter,
+    config: &TakoToml,
+    stages: &[crate::config::BuildStage],
+) -> Result<Option<String>, String> {
+    // Bun's default build stage can execute a project script with access to
+    // inherited environment and files outside the workspace.
+    let runs_project_commands = runtime == BuildAdapter::Bun && !stages.is_empty()
+        || !config.build_stages.is_empty()
+        || [&config.build.run, &config.build.install]
+            .into_iter()
+            .flatten()
+            .any(|command| !command.trim().is_empty());
+    runs_project_commands
+        .then(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos().to_string())
+        })
+        .transpose()
+        .map_err(|error| error.to_string())
 }
 
 pub(super) fn build_asset_roots(

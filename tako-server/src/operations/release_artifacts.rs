@@ -35,41 +35,6 @@ impl crate::ServerState {
         }
     }
 
-    pub(super) async fn ensure_deploy_container_image(
-        &self,
-        app: &str,
-        version: &str,
-        image: &str,
-    ) -> Result<(), String> {
-        use crate::container_runtime::{
-            prepare_release_image, release_image, release_image_exists,
-        };
-        if release_image_exists(image).await {
-            return Ok(());
-        }
-
-        let paths = self.release_paths(app, version)?;
-        let manifest = crate::app_command::load_release_manifest(&paths.archive_root)?;
-        if release_image(&manifest)? != image {
-            return Err("Container image differs from the retained release".to_owned());
-        }
-        if manifest.container_image_id.is_none() {
-            return prepare_release_image(&paths.archive_root, &manifest, false).await;
-        }
-
-        // Expanded release files are app-owned. On a cold engine, import from
-        // a fresh extraction of the version's immutable retained archive.
-        let staged = tokio::task::spawn_blocking(move || {
-            let archive = paths.archive_root.join("release.tar.zst");
-            let staged = tempfile::tempdir().map_err(|error| error.to_string())?;
-            crate::extract_zstd_archive(&archive, staged.path())?;
-            Ok::<_, String>(staged)
-        })
-        .await
-        .map_err(|error| error.to_string())??;
-        prepare_release_image(staged.path(), &manifest, false).await
-    }
-
     pub(crate) async fn cleanup_release(&self, app: &str, version: &str) -> Response {
         let lock = self.get_deploy_lock(app).await;
         let _guard = lock.lock().await;
@@ -282,10 +247,10 @@ impl crate::ServerState {
     ) -> Result<(), String> {
         let lock = self.get_deploy_lock(app).await;
         let _guard = lock.lock().await;
-        if let Some(current) = self.app_manager.get_app(app) {
-            if current.version() != version {
-                return Err("Cannot finalize a release that is not active".into());
-            }
+        if let Some(current) = self.app_manager.get_app(app)
+            && current.version() != version
+        {
+            return Err("Cannot finalize a release that is not active".into());
         }
         self.finalize_release_locked(app, version).await
     }

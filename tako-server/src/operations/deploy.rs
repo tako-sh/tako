@@ -147,7 +147,12 @@ impl crate::ServerState {
         if let AppLaunch::Container { image, .. } = &config.launch
             && let Err(error) = crate::process_output::during_preparation(
                 self.drain_flag(),
-                self.ensure_deploy_container_image(app_name, version, image),
+                crate::container_runtime::ensure_release_image(
+                    &self.runtime.data_dir,
+                    app_name,
+                    version,
+                    image,
+                ),
             )
             .await
         {

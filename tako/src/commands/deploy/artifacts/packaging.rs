@@ -93,8 +93,7 @@ pub(super) async fn build_target_artifacts(
                     snapshot.to_path_buf()
                 } else {
                     let workspace = directory.path().join("workspace");
-                    crate::build::create_workdir(snapshot, &workspace)
-                        .map_err(|error| error.to_string())?;
+                    tako_compose::build_context::copy_snapshot(snapshot, &workspace)?;
                     if let Some(prepared) = dependencies {
                         prepared
                             .copy_into(snapshot, &workspace)
@@ -210,6 +209,32 @@ fn stage_native_release(
     )?;
     write_archive_manifest(staging, manifest)?;
     package_target_artifact(staging, cache_paths, native.target.label())
+}
+
+/// Add selected runtime inputs that the source snapshot's ignore rules might
+/// have omitted. The build receives these files and can still replace them.
+pub(super) fn snapshot_native_runtime_files(
+    source: &Path,
+    workspace: &Path,
+    app_dir: &str,
+    includes: &[String],
+    excludes: &[String],
+) -> Result<(), String> {
+    if includes.is_empty() {
+        return Ok(());
+    }
+    let destination = workspace.join(app_dir);
+    let matcher = crate::build::compile_patterns(&destination, excludes, "exclude")
+        .map_err(|error| error.to_string())?;
+    let manifest_path = workspace.join("app.json");
+    crate::build::copy_build_files(source, &destination, includes, |path| {
+        path.is_file()
+            || path == manifest_path.as_path()
+            || matcher
+                .as_ref()
+                .is_some_and(|matcher| matcher.matched_path_or_any_parents(path, false).is_ignore())
+    })
+    .map_err(|error| error.to_string())
 }
 
 pub(super) fn stage_native_payload(

@@ -119,6 +119,7 @@ fn docker_command(development: bool) -> Command {
     }
     if development {
         for key in [
+            "DOCKER_API_VERSION",
             "DOCKER_HOST",
             "DOCKER_CONTEXT",
             "DOCKER_TLS_VERIFY",
@@ -147,12 +148,20 @@ pub struct ComposeRuntime {
     override_file: PathBuf,
     // Bound to one immutable, service-private preparation during a rollout.
     source: Option<PathBuf>,
+    bundled_images: BTreeMap<String, String>,
+    retained_archive: Option<RetainedArchive>,
     replicas: BTreeMap<String, u32>,
     stopped: bool,
     stopped_services: BTreeSet<String>,
     native_network: Option<NativeNetwork>,
     ingress_ports: BTreeMap<String, u16>,
     sdk: Option<SdkRuntime>,
+}
+
+#[derive(Clone)]
+struct RetainedArchive {
+    path: PathBuf,
+    extract: fn(&Path, &Path) -> Result<(), String>,
 }
 
 /// The Tako runtime that `sdk: true` services receive. One group is one Tako
@@ -238,6 +247,8 @@ impl ComposeRuntime {
             development_hosts: None,
             override_file: PathBuf::from(OVERRIDE_FILE),
             source: None,
+            bundled_images: BTreeMap::new(),
+            retained_archive: None,
             replicas: BTreeMap::new(),
             stopped: false,
             stopped_services: BTreeSet::new(),
@@ -245,6 +256,16 @@ impl ComposeRuntime {
             ingress_ports: BTreeMap::new(),
             sdk: None,
         })
+    }
+
+    /// The service-owned release archive used to restore pruned bundled images.
+    pub fn with_retained_archive(
+        mut self,
+        path: PathBuf,
+        extract: fn(&Path, &Path) -> Result<(), String>,
+    ) -> Self {
+        self.retained_archive = Some(RetainedArchive { path, extract });
+        self
     }
 
     /// Give `sdk: true` services the Tako runtime.
@@ -641,12 +662,14 @@ impl ComposeRuntime {
                 .flat_map(|services| services.values())
             {
                 for volume in service["volumes"].as_array().into_iter().flatten() {
-                    if let Some(target) = volume["target"].as_str() {
-                        if Path::new(target).starts_with(SHARED_DATA_MOUNT)
-                            || Path::new(SHARED_DATA_MOUNT).starts_with(target)
-                        {
-                            return Err("Compose volumes must not overlap the managed /tako/shared-data mount".into());
-                        }
+                    if let Some(target) = volume["target"].as_str()
+                        && (Path::new(target).starts_with(SHARED_DATA_MOUNT)
+                            || Path::new(SHARED_DATA_MOUNT).starts_with(target))
+                    {
+                        return Err(
+                            "Compose volumes must not overlap the managed /tako/shared-data mount"
+                                .into(),
+                        );
                     }
                 }
             }
@@ -706,11 +729,12 @@ impl ComposeRuntime {
             .try_exists()
             .map_err(|e| e.to_string())?
         {
-            self.prepared()?;
+            let (runtime, images) = self.prepared()?;
+            runtime.ensure_bundled_images(&images).await?;
             return Ok(());
         }
         let capture = self.clone();
-        let (runtime, snapshot) = tokio::task::spawn_blocking(move || capture.snapshot())
+        let (mut runtime, snapshot) = tokio::task::spawn_blocking(move || capture.snapshot())
             .await
             .map_err(|e| format!("Compose source capture failed: {e}"))??;
         process_output::check_cancellation().map_err(|e| e.to_string())?;
@@ -727,10 +751,10 @@ impl ComposeRuntime {
                 .as_str()
                 .ok_or_else(|| format!("Compose service '{service}' has no release image"))?;
             let platform = definition["platform"].as_str();
+            let bundled = bundled_image_id(reference)?;
             let (source, hash) = match resolved.entry((reference, platform)) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    let bundled = bundled_image_id(reference)?;
                     let target = if let Some(id) = bundled.as_ref() {
                         match imported.entry(id.clone()) {
                             std::collections::btree_map::Entry::Occupied(image) => image.into_mut(),
@@ -769,21 +793,15 @@ impl ComposeRuntime {
             // Containerd-backed engines can identify an attestation-bearing
             // index whose digest changes on a cached rebuild. Identity follows
             // the runnable configuration, filesystem, and platform instead.
-            let image = format!("tako-compose/{}:{}-{hash}", self.project, digest(service));
-            let mut tag = docker_command(self.development);
-            tag.args([
-                "--host",
-                "unix:///var/run/docker.sock",
-                "image",
-                "tag",
-                source.as_str(),
-                &image,
-            ]);
-            engine_output(tag, Duration::from_secs(30)).await?;
+            let image = self.prepared_alias(service, hash);
+            tag_prepared_image(source, &image).await?;
+            if let Some(id) = bundled {
+                runtime.bundled_images.insert(service.clone(), id);
+            }
             images.insert(service.clone(), image);
         }
         process_output::check_cancellation().map_err(|e| e.to_string())?;
-        self.commit_preparation(snapshot, images)
+        runtime.commit_preparation(snapshot, images)
     }
 
     async fn pull_registry_image(
@@ -804,6 +822,68 @@ impl ComposeRuntime {
             }
             format!("Could not pull Compose release image: {detail}")
         })
+    }
+
+    fn prepared_alias(&self, service: &str, fingerprint: &str) -> String {
+        format!(
+            "tako-compose/{}:{}-{fingerprint}",
+            self.project,
+            digest(service)
+        )
+    }
+
+    /// A private preparation outlives the Docker image cache. Validate its
+    /// aliases before use and re-create them only from the pinned bundle bytes.
+    async fn ensure_bundled_images(
+        &self,
+        images: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, Value>, String> {
+        let mut metadata = BTreeMap::new();
+        let mut missing = BTreeMap::new();
+        for (service, id) in &self.bundled_images {
+            let alias = images
+                .get(service)
+                .ok_or("Prepared Compose service is missing its image alias")?;
+            if let Ok(image) = inspect_prepared_image(alias, None).await
+                && self.prepared_alias(service, &image_fingerprint(&image)?) == *alias
+            {
+                metadata.insert(service.clone(), image);
+            } else {
+                missing
+                    .entry(id)
+                    .or_insert_with(Vec::new)
+                    .push((service, alias));
+            }
+        }
+        if missing.is_empty() {
+            return Ok(metadata);
+        }
+        let archive = self
+            .retained_archive
+            .clone()
+            .ok_or("The retained release archive is required to restore a bundled Compose image")?;
+        let release = tokio::task::spawn_blocking(move || {
+            let release = tempfile::tempdir().map_err(|e| e.to_string())?;
+            (archive.extract)(&archive.path, release.path())?;
+            Ok::<_, String>(release)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        for (id, services) in missing {
+            let engine_id = image_bundle::import_image("docker", release.path(), id).await?;
+            let image = inspect_prepared_image(&engine_id, None).await?;
+            let fingerprint = image_fingerprint(&image)?;
+            for (service, alias) in services {
+                if self.prepared_alias(service, &fingerprint) != *alias {
+                    return Err(format!(
+                        "Bundled Compose image for '{service}' differs from its prepared fingerprint"
+                    ));
+                }
+                tag_prepared_image(&engine_id, alias).await?;
+                metadata.insert(service.clone(), image.clone());
+            }
+        }
+        Ok(metadata)
     }
 
     pub async fn start_development(&self) -> Result<Child, String> {
@@ -1006,6 +1086,14 @@ fn bundled_image_id(reference: &str) -> Result<Option<String>, String> {
         })
         .ok_or("Invalid Tako Compose image bundle reference")?;
     Ok(Some(format!("sha256:{hash}")))
+}
+
+async fn tag_prepared_image(source: &str, alias: &str) -> Result<(), String> {
+    let mut tag = docker_command(false);
+    tag.args(["image", "tag", "--", source, alias]);
+    engine_output(tag, Duration::from_secs(30))
+        .await
+        .map(|_| ())
 }
 
 async fn inspect_prepared_image(reference: &str, platform: Option<&str>) -> Result<Value, String> {
