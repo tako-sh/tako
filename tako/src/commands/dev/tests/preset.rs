@@ -1,4 +1,185 @@
 use super::*;
+use crate::commands::dev::project::resolve_dev_build_adapter;
+
+#[test]
+fn rust_project_ignores_an_ancestor_bun_workspace() {
+    let temp = TempDir::new().unwrap();
+    std::fs::write(temp.path().join("bun.lock"), "").unwrap();
+    let app = temp.path().join("packages").join("users");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"users\"\n").unwrap();
+
+    assert_eq!(
+        resolve_dev_build_adapter(&app, &TakoToml::default()).unwrap(),
+        BuildAdapter::Unknown
+    );
+    let command = vec!["cargo".to_string(), "run".to_string()];
+    assert!(
+        uses_explicit_command_without_runtime_preset(&app, &TakoToml::default(), Some(&command))
+            .unwrap()
+    );
+}
+
+#[test]
+fn a_local_javascript_manifest_wins_over_a_mixed_cargo_project() {
+    let temp = TempDir::new().unwrap();
+    std::fs::write(
+        temp.path().join("Cargo.toml"),
+        "[package]\nname = \"users\"\n",
+    )
+    .unwrap();
+    std::fs::write(temp.path().join("package.json"), r#"{"name":"users"}"#).unwrap();
+    let cfg = TakoToml {
+        container: Some("Dockerfile".to_string()),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        resolve_dev_build_adapter(temp.path(), &cfg).unwrap(),
+        BuildAdapter::Node
+    );
+}
+
+#[test]
+fn a_rust_exporter_keeps_rust_startup_for_a_mixed_project() {
+    let temp = TempDir::new().unwrap();
+    std::fs::create_dir_all(temp.path().join("examples")).unwrap();
+    std::fs::write(
+        temp.path().join("Cargo.toml"),
+        "[package]\nname = \"users\"\n",
+    )
+    .unwrap();
+    std::fs::write(temp.path().join("package.json"), r#"{"name":"users"}"#).unwrap();
+    std::fs::write(
+        temp.path().join("examples/tako_schema.rs"),
+        "fn main() {}\n",
+    )
+    .unwrap();
+    let cfg = TakoToml::default();
+    let command = vec!["cargo".to_string(), "run".to_string()];
+
+    assert_eq!(
+        resolve_dev_build_adapter(temp.path(), &cfg).unwrap(),
+        BuildAdapter::Unknown
+    );
+    assert!(
+        uses_explicit_command_without_runtime_preset(temp.path(), &cfg, Some(&command)).unwrap()
+    );
+}
+
+#[test]
+fn explicit_dev_command_resolves_a_configured_entrypoint() {
+    let temp = TempDir::new().unwrap();
+    let cfg = TakoToml {
+        main: Some("target/debug/users".to_string()),
+        dev: vec!["{main}".to_string()],
+        ..Default::default()
+    };
+
+    let main = resolve_explicit_dev_main(temp.path(), &cfg, None).unwrap();
+    assert_eq!(main, "target/debug/users");
+    let command = resolve_dev_run_command(
+        &cfg,
+        &crate::build::BuildPreset::default(),
+        &main,
+        BuildAdapter::Unknown,
+        false,
+        temp.path(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        command,
+        vec![
+            temp.path()
+                .join("target/debug/users")
+                .to_string_lossy()
+                .to_string()
+        ]
+    );
+}
+
+#[test]
+fn explicit_dev_command_reports_a_missing_entrypoint_for_main_expansion() {
+    let temp = TempDir::new().unwrap();
+    let cfg = TakoToml {
+        dev: vec!["{main}".to_string()],
+        ..Default::default()
+    };
+
+    let err = resolve_explicit_dev_main(temp.path(), &cfg, None).unwrap_err();
+    assert!(err.contains("Set `main`"), "{err}");
+}
+
+#[test]
+fn explicit_dev_command_may_omit_main_when_unused() {
+    let temp = TempDir::new().unwrap();
+    let cfg = TakoToml {
+        dev: vec!["cargo".to_string(), "run".to_string()],
+        ..Default::default()
+    };
+
+    assert_eq!(
+        resolve_explicit_dev_main(temp.path(), &cfg, None).unwrap(),
+        ""
+    );
+}
+
+#[test]
+fn explicit_command_runs_without_a_preset_for_an_unknown_runtime() {
+    let temp = TempDir::new().unwrap();
+    let cfg = TakoToml::default();
+    let command = vec!["cargo".to_string(), "run".to_string()];
+
+    assert!(
+        uses_explicit_command_without_runtime_preset(temp.path(), &cfg, Some(&command)).unwrap()
+    );
+    assert!(
+        !uses_explicit_command_without_runtime_preset(temp.path(), &cfg, None).unwrap(),
+        "without an explicit command Tako still needs a preset"
+    );
+}
+
+#[test]
+fn configured_dev_command_runs_without_a_preset_for_an_unknown_runtime() {
+    let temp = TempDir::new().unwrap();
+    let cfg = TakoToml {
+        dev: vec!["cargo".to_string(), "run".to_string()],
+        ..Default::default()
+    };
+
+    assert!(uses_explicit_command_without_runtime_preset(temp.path(), &cfg, None).unwrap());
+}
+
+#[test]
+fn explicit_command_still_uses_a_configured_runtime_or_preset() {
+    let temp = TempDir::new().unwrap();
+    let command = vec!["cargo".to_string(), "run".to_string()];
+    for cfg in [
+        TakoToml {
+            runtime: Some("node".to_string()),
+            ..Default::default()
+        },
+        TakoToml {
+            preset: Some("vite".to_string()),
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            !uses_explicit_command_without_runtime_preset(temp.path(), &cfg, Some(&command))
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn resolve_dev_preset_ref_explains_how_to_run_an_unknown_runtime() {
+    let temp = TempDir::new().unwrap();
+
+    let err = resolve_dev_preset_ref(temp.path(), &TakoToml::default()).unwrap_err();
+    assert!(err.contains("tako dev -- cargo run"), "{err}");
+    assert!(err.contains("set `dev`"), "{err}");
+}
 
 #[test]
 fn resolve_dev_preset_ref_uses_build_adapter_override_when_preset_is_missing() {

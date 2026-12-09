@@ -324,7 +324,10 @@ pub(super) fn inject_dev_secrets(
     Ok(secrets)
 }
 
-fn resolve_dev_build_adapter(project_dir: &Path, cfg: &TakoToml) -> Result<BuildAdapter, String> {
+pub(super) fn resolve_dev_build_adapter(
+    project_dir: &Path,
+    cfg: &TakoToml,
+) -> Result<BuildAdapter, String> {
     if let Some(adapter_override) = cfg
         .runtime
         .as_deref()
@@ -337,6 +340,16 @@ fn resolve_dev_build_adapter(project_dir: &Path, cfg: &TakoToml) -> Result<Build
                 adapter_override
             )
         });
+    }
+
+    // A Cargo project owns its runtime even inside a Bun workspace. Otherwise
+    // an ancestor `bun.lock` would make `tako dev` generate JavaScript files
+    // and delete the Rust app's schema. A local JavaScript manifest still wins
+    // for mixed projects such as a Node app with a native addon.
+    if crate::build::schemas::has_rust_schema_exporter(project_dir, cfg)
+        || crate::build::schemas::is_rust_native_project(project_dir, cfg)
+    {
+        return Ok(BuildAdapter::Unknown);
     }
 
     Ok(crate::build::detect_build_adapter(project_dir))
@@ -370,7 +383,15 @@ pub(super) fn resolve_dev_preset_ref(project_dir: &Path, cfg: &TakoToml) -> Resu
     {
         return qualify_runtime_local_preset_ref(runtime, preset_ref);
     }
+    if runtime == BuildAdapter::Unknown {
+        return Err(unknown_runtime_dev_command_hint());
+    }
     Ok(runtime.default_preset().to_string())
+}
+
+fn unknown_runtime_dev_command_hint() -> String {
+    "Cannot determine a dev command because the runtime is unknown. Pass one after `tako dev --` (for example `tako dev -- cargo run`), or set `dev` in tako.toml."
+        .to_string()
 }
 
 fn resolve_runtime_default_dev_command(
@@ -378,10 +399,7 @@ fn resolve_runtime_default_dev_command(
     main: &str,
 ) -> Result<Vec<String>, String> {
     let Some(runtime_def) = runtime_adapter.runtime_def() else {
-        return Err(
-            "Cannot determine default dev command because runtime is unknown. Set top-level `runtime` or set `preset`."
-                .to_string(),
-        );
+        return Err(unknown_runtime_dev_command_hint());
     };
     if runtime_def.preset.dev.is_empty() {
         return Err(format!(
@@ -456,6 +474,50 @@ pub(super) fn has_explicit_dev_preset(cfg: &TakoToml) -> bool {
         .as_deref()
         .map(str::trim)
         .is_some_and(|preset| !preset.is_empty())
+}
+
+/// An explicit dev command can run a runtime Tako cannot detect, such as a
+/// Rust binary, without a build preset. The dev server still supplies the
+/// runtime contract (`HOST`, `PORT`, bootstrap, and readiness pipes).
+pub(super) fn uses_explicit_command_without_runtime_preset(
+    project_dir: &Path,
+    cfg: &TakoToml,
+    command_override: Option<&[String]>,
+) -> Result<bool, String> {
+    let explicit_command =
+        command_override.is_some_and(|cmd| !cmd.is_empty()) || !cfg.dev.is_empty();
+    if !explicit_command
+        || has_explicit_dev_preset(cfg)
+        || cfg
+            .runtime
+            .as_deref()
+            .is_some_and(|runtime| !runtime.trim().is_empty())
+    {
+        return Ok(false);
+    }
+    Ok(resolve_dev_build_adapter(project_dir, cfg)? == BuildAdapter::Unknown)
+}
+
+/// Resolve the entrypoint used by `{main}` in an explicit dev command. A
+/// command that does not reference `{main}` may omit `main` entirely.
+pub(super) fn resolve_explicit_dev_main(
+    project_dir: &Path,
+    cfg: &TakoToml,
+    command_override: Option<&[String]>,
+) -> Result<String, String> {
+    let command = command_override
+        .filter(|command| !command.is_empty())
+        .or_else(|| (!cfg.dev.is_empty()).then_some(cfg.dev.as_slice()));
+    let uses_main = command.is_some_and(|args| args.iter().any(|arg| arg == "{main}"));
+    if cfg.main.is_some() || uses_main {
+        return crate::commands::deploy::resolve_deploy_main(
+            project_dir,
+            BuildAdapter::Unknown,
+            cfg,
+            None,
+        );
+    }
+    Ok(String::new())
 }
 
 pub(super) fn resolve_dev_run_command(

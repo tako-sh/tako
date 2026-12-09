@@ -14,12 +14,8 @@ pub fn run(
     for warning in tako_config.ignored_reserved_var_warnings() {
         output::warning(&format!("Validation: {}", warning));
     }
-    let native_root = build::schemas::native_root(&ctx.project_dir, &tako_config);
-    if tako_config.runtime.is_none()
-        && native_root.join("Cargo.toml").is_file()
-        && (tako_config.container.is_some()
-            || tako_config.build.cwd.is_some()
-            || !native_root.join("package.json").is_file())
+    if build::schemas::has_rust_schema_exporter(&ctx.project_dir, &tako_config)
+        || build::schemas::is_rust_native_project(&ctx.project_dir, &tako_config)
     {
         let changed =
             build::schemas::generate_native(&ctx.project_dir, &tako_config, true, update_schemas)?;

@@ -8,6 +8,7 @@ description: "Learn how tako dev provides trusted HTTPS, custom .test domains, h
 ```bash
 tako dev
 tako dev vite dev
+tako dev -- cargo run
 ```
 
 Default URL:
@@ -54,6 +55,8 @@ tako dev -- vite dev
 ```
 
 The command-line override wins over `dev` in `tako.toml`. Use `--` when the child command conflicts with a Tako subcommand such as `stop` or `list`, or when the child command starts with a flag.
+
+An explicit command can run a runtime that has no Tako preset, such as a Rust Axum app: `tako dev -- cargo run`. Tako still injects `HOST`, `PORT`, bootstrap data, and the fd-4 readiness pipe, so the app uses the same SDK entry point as in production. Set `dev = ["cargo", "run"]` to make plain `tako dev` use that command.
 
 The local dev proxy does not apply Tako's deployed-response Brotli/gzip compression, so browser debugging shows the app response body directly.
 

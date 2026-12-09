@@ -32,6 +32,16 @@ impl Application {
         self.primitives.push(json!({"kind":"handler","name":name,"input":namespace(input,"Input"),"result":namespace(result,"Output")}));
         self
     }
+    /// Export every descriptor in the application's shared handler registry.
+    pub fn handlers(mut self, registry: &crate::handler::Registry) -> Self {
+        for handler in registry.handlers() {
+            let schema = handler.schema();
+            let input = (schema.input)(&mut self.input).to_value();
+            let result = (schema.result)(&mut self.output).to_value();
+            self.primitives.push(json!({"kind":"handler","name":handler.name(),"input":namespace(input,"Input"),"result":namespace(result,"Output")}));
+        }
+        self
+    }
     pub fn workflow<P: JsonSchema, R: JsonSchema>(mut self, name: &str) -> Self {
         let payload = self.input.subschema_for::<P>().to_value();
         let result = self.output.subschema_for::<R>().to_value();
@@ -92,6 +102,12 @@ mod tests {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     }
+
+    #[tako::handler("lookup")]
+    async fn lookup(input: Input) -> Result<Input, std::io::Error> {
+        Ok(input)
+    }
+
     #[test]
     fn serde_wire_names_presence_and_separate_contracts() {
         let schema = Application::new("users")
@@ -103,5 +119,20 @@ mod tests {
         );
         assert!(schema["$defs"]["InputInput"]["properties"]["note"].is_object());
         assert!(schema["$defs"].get("OutputInput").is_some());
+    }
+
+    #[test]
+    fn registry_exports_the_same_declaration_that_dispatches() {
+        let registry = crate::handler::Registry::new([lookup_handler()]).unwrap();
+        let schema = Application::new("users").handlers(&registry).finish();
+        assert_eq!(schema["x-tako"]["primitives"][0]["name"], "lookup");
+        assert_eq!(
+            schema["x-tako"]["primitives"][0]["input"]["$ref"],
+            "#/$defs/InputInput"
+        );
+        assert_eq!(
+            schema["x-tako"]["primitives"][0]["result"]["$ref"],
+            "#/$defs/OutputInput"
+        );
     }
 }

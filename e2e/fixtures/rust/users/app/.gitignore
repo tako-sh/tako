@@ -1,0 +1,6 @@
+/target
+/tako-schema.json
+/tako-schema.lock
+/tako.d.ts
+/tako.imports.ts
+/tako.exports.d.ts

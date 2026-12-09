@@ -27,7 +27,7 @@ Keep the package metadata Cargo created and add these dependencies to `Cargo.tom
 [dependencies]
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
-tako = { version = "0.2.1", features = ["axum"] }
+tako = { version = "0.2.2", features = ["axum"] }
 ```
 
 The `tako` crate's `axum` feature provides the serving adapter. This example follows the [Rust and Axum guide](/docs/axum/); the implementation is in the [Rust SDK source](https://github.com/tako-sh/tako/tree/master/sdk/rust).
