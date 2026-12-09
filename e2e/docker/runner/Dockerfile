@@ -1,3 +1,5 @@
+FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS node
+
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 
 RUN --mount=type=secret,id=proxy_ca,mode=0444 \
@@ -30,20 +32,8 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
   curl -fsSL https://bun.sh/install | bash -s -- bun-v1.4.4 \
   && ln -s "${BUN_INSTALL}/bin/bun" /usr/local/bin/bun
 
-# Node.js + pnpm (for node fixtures)
-RUN --mount=type=secret,id=proxy_ca,mode=0444 \
-  if [ -s /run/secrets/proxy_ca ]; then \
-    export SSL_CERT_FILE=/run/secrets/proxy_ca CURL_CA_BUNDLE=/run/secrets/proxy_ca NODE_EXTRA_CA_CERTS=/run/secrets/proxy_ca; \
-    printf 'Acquire::https::CaInfo "/run/secrets/proxy_ca";\n' > /tmp/e2e-apt.conf; \
-    export APT_CONFIG=/tmp/e2e-apt.conf; \
-    trap 'rm -f /tmp/e2e-apt.conf' EXIT; \
-  fi; \
-  curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource.sh \
-  && bash /tmp/nodesource.sh \
-  && rm /tmp/nodesource.sh \
-  && apt-get install -y --no-install-recommends nodejs \
-  && npm install -g pnpm \
-  && rm -rf /var/lib/apt/lists/*
+# Node is a builder tool for JavaScript fixtures.
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
 
 # Go (for go fixtures)
 RUN --mount=type=secret,id=proxy_ca,mode=0444 \
