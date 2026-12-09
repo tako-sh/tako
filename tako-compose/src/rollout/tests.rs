@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -29,12 +30,12 @@ impl Fixture {
 
     async fn release(&mut self, version: &str, yaml: &str) -> ComposeRuntime {
         let runtime = self.unprepared_release(version, yaml);
-        runtime.prepare(version).await.unwrap();
+        prepare_fixture(&runtime).await.unwrap();
         runtime
     }
 
     fn unprepared_release(&mut self, version: &str, yaml: &str) -> ComposeRuntime {
-        let dir = self.dir.path().join(version);
+        let dir = self.dir.path().join(version).join("app");
         std::fs::create_dir_all(&dir).unwrap();
         // Fixtures use both YAML and JSON (valid Compose YAML). Tag the web
         // app in either representation so every rollout exercises app readiness.
@@ -54,6 +55,40 @@ impl Fixture {
         self.runtimes.push(runtime.clone());
         runtime
     }
+}
+
+async fn package_and_prepare_fixture(
+    runtime: &ComposeRuntime,
+    project_dir: &Path,
+) -> Result<(), String> {
+    let release_root = runtime.directory.parent().unwrap();
+    let platform = if cfg!(target_arch = "aarch64") {
+        "linux/arm64"
+    } else {
+        "linux/amd64"
+    };
+    let vars = runtime.env.clone().into_iter().collect();
+    crate::package_compose_images(
+        project_dir,
+        project_dir,
+        &runtime.config,
+        platform,
+        &vars,
+        release_root,
+    )
+    .await?;
+    std::fs::remove_file(runtime.directory.join("Dockerfile"))
+        .map_err(|error| error.to_string())?;
+    runtime.prepare(release_root).await
+}
+
+async fn prepare_fixture(runtime: &ComposeRuntime) -> Result<(), String> {
+    let project = tempfile::tempdir().map_err(|error| error.to_string())?;
+    for file in ["compose.yaml", "Dockerfile"] {
+        std::fs::copy(runtime.directory.join(file), project.path().join(file))
+            .map_err(|error| error.to_string())?;
+    }
+    package_and_prepare_fixture(runtime, project.path()).await
 }
 
 impl Drop for Fixture {
@@ -169,7 +204,7 @@ async fn unchanged_non_root_service_keeps_its_private_mount_across_releases() {
         let path = runtime.directory.join("input/settings.txt");
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-        runtime.prepare(version).await.unwrap();
+        prepare_fixture(&runtime).await.unwrap();
         let mut rollout = runtime.begin_rollout().await.unwrap();
         rollout.apply().await.unwrap();
         let reader = service(rollout.containers(), "reader");
@@ -455,7 +490,7 @@ async fn rollback_preserves_started_and_completed_dependency_conditions() {
 
 #[tokio::test]
 #[ignore = "requires Docker Compose and shared Docker build paths; run with the Docker integration harness"]
-async fn build_inputs_are_local_copied_and_validated_before_building() {
+async fn build_inputs_remain_with_the_image_builder() {
     let mut fixture = Fixture::new();
     let runtime = fixture.unprepared_release(
         "build-inputs",
@@ -472,16 +507,25 @@ secrets:
     file: ./build-token
 "#,
     );
-    std::fs::create_dir(runtime.directory.join("extra")).unwrap();
-    std::fs::write(runtime.directory.join("extra/marker"), "safe-context\n").unwrap();
-    std::fs::write(runtime.directory.join("build-token"), "safe-build-token").unwrap();
-    std::fs::write(runtime.directory.join("Dockerfile"), "FROM docker.io/library/busybox:1.37\nCOPY --from=extra marker /www/index.html\nRUN --mount=type=secret,id=build_token test \"$(cat /run/secrets/build_token)\" = safe-build-token\nCMD [\"httpd\",\"-f\",\"-p\",\"8080\",\"-h\",\"/www\"]\n").unwrap();
-    runtime.prepare("build-inputs").await.unwrap();
-    std::fs::write(
-        runtime.directory.join("extra/marker"),
-        "changed-after-build\n",
+    let project = tempfile::tempdir().unwrap();
+    let source = project.path();
+    std::fs::copy(
+        runtime.directory.join("compose.yaml"),
+        source.join("compose.yaml"),
     )
     .unwrap();
+    std::fs::create_dir(source.join("extra")).unwrap();
+    std::fs::write(source.join("extra/marker"), "safe-context\n").unwrap();
+    std::fs::write(source.join("build-token"), "safe-build-token").unwrap();
+    std::fs::write(source.join("Dockerfile"), "FROM docker.io/library/busybox:1.37\nCOPY --from=extra marker /www/index.html\nRUN --mount=type=secret,id=build_token test \"$(cat /run/secrets/build_token)\" = safe-build-token\nCMD [\"httpd\",\"-f\",\"-p\",\"8080\",\"-h\",\"/www\"]\n").unwrap();
+    package_and_prepare_fixture(&runtime, source).await.unwrap();
+    for input in ["Dockerfile", "extra", "build-token"] {
+        assert!(
+            !runtime.directory.join(input).exists(),
+            "{input} reached the release"
+        );
+    }
+    std::fs::write(source.join("extra/marker"), "changed-after-build\n").unwrap();
     let mut rollout = runtime.begin_rollout().await.unwrap();
     rollout.apply().await.unwrap();
     assert!(
@@ -753,7 +797,7 @@ async fn image_volumes_require_an_exact_explicit_mount() {
         let path = runtime.directory.join("Dockerfile");
         let dockerfile = std::fs::read_to_string(&path).unwrap();
         std::fs::write(path, format!("{dockerfile}\nVOLUME [\"/state/data\"]\n")).unwrap();
-        runtime.prepare(version).await.unwrap();
+        prepare_fixture(&runtime).await.unwrap();
         runtime
     }
     let mut fixture = Fixture::new();
@@ -927,11 +971,7 @@ async fn concurrent_preparations_pin_their_own_images() {
     );
     let left = fixture.unprepared_release("parallel-left", &yaml);
     let right = fixture.unprepared_release("parallel-right", &yaml);
-    tokio::try_join!(
-        left.prepare("parallel-left"),
-        right.prepare("parallel-right")
-    )
-    .unwrap();
+    tokio::try_join!(prepare_fixture(&left), prepare_fixture(&right)).unwrap();
     let mut first = left.begin_rollout().await.unwrap();
     first.apply().await.unwrap();
     assert!(
@@ -958,7 +998,10 @@ async fn concurrent_preparations_pin_their_own_images() {
         "FROM docker.io/library/busybox:1.37\nCMD [\"false\"]\n",
     )
     .unwrap();
-    right.prepare("parallel-right").await.unwrap();
+    right
+        .prepare(right.directory.parent().unwrap())
+        .await
+        .unwrap();
     let restarted = ComposeRuntime::new(
         right.directory.clone(),
         right.config.clone(),

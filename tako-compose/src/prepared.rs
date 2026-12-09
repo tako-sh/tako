@@ -82,7 +82,7 @@ impl ComposeRuntime {
         yaml.apply_merge()
             .map_err(|_| "Invalid Compose YAML merge")?;
         let raw = serde_json::to_value(yaml).map_err(|_| "Invalid Compose YAML model")?;
-        crate::validation::validate_source(&raw, &source, &self.env)?;
+        crate::validation::validate_source(&raw, &source, Some(&self.env))?;
         write_private(
             &snapshot.path().join("compose.json"),
             &serde_json::to_vec(&raw).map_err(|e| e.to_string())?,
@@ -255,9 +255,12 @@ fn copy_tree(
             .ok_or("Compose source exceeds 100,000 entries")?;
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
-        // The server installs a shared log symlink at the release root. Logs
-        // are runtime output and never part of a production build input.
-        if depth == 0 && name == "logs" {
+        // Ignore the server's shared log symlink. A real directory named
+        // logs under the app can still be an explicitly staged runtime input.
+        if depth == 0
+            && name == "logs"
+            && entry.file_type().map_err(|e| e.to_string())?.is_symlink()
+        {
             continue;
         }
         let name_c = CString::new(name.as_encoded_bytes()).map_err(|e| e.to_string())?;
@@ -498,6 +501,17 @@ mod tests {
     }
 
     #[test]
+    fn captures_an_explicit_logs_mount() {
+        let (_dir, runtime) =
+            fixture("services: {web: {image: busybox, volumes: ['./logs:/input:ro']}}");
+        std::fs::create_dir(runtime.directory.join("logs")).unwrap();
+        std::fs::write(runtime.directory.join("logs/settings.txt"), "runtime input").unwrap();
+        let (capture, _snapshot) = runtime.snapshot().unwrap();
+        let path = capture.working_directory().join("logs/settings.txt");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "runtime input");
+    }
+
+    #[test]
     fn interrupted_private_input_removal_does_not_reuse_the_old_snapshot() {
         let (_dir, runtime) = fixture("services: {web: {image: busybox}}\n");
         let (_, snapshot) = runtime.snapshot().unwrap();
@@ -544,6 +558,18 @@ mod tests {
                 "{kind} must not enter a privileged build context"
             );
         }
+    }
+
+    #[test]
+    fn image_only_source_rejects_builds_and_points_to_missing_runtime_inputs() {
+        let (_dir, runtime) = fixture("services: {web: {build: .}}");
+        let error = runtime.snapshot().err().unwrap();
+        assert!(error.contains("production releases require built images"));
+
+        let (_dir, runtime) = fixture("services: {web: {image: busybox, env_file: runtime.env}}");
+        let error = runtime.snapshot().err().unwrap();
+        assert!(error.contains("runtime.env"));
+        assert!(error.contains("[build].include"));
     }
 
     #[test]

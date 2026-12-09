@@ -58,7 +58,7 @@ pub(crate) struct ReleaseManifest {
     #[serde(default)]
     pub app_dir: String,
     #[serde(default)]
-    pub container_file: Option<String>,
+    pub container_image_id: Option<String>,
     #[serde(default)]
     pub container_image: Option<String>,
     #[serde(default)]
@@ -103,6 +103,23 @@ pub(crate) fn load_release_manifest(release_dir: &Path) -> Result<ReleaseManifes
         )),
         ReleaseKind::Container | ReleaseKind::Compose if manifest.native.is_some() => {
             Err("Container and Compose manifests cannot contain a native role table".into())
+        }
+        ReleaseKind::Container => {
+            match (&manifest.container_image_id, &manifest.container_image) {
+                (Some(id), None) => {
+                    tako_compose::image_bundle::validate_image_id(id)?;
+                }
+                (None, Some(reference)) => {
+                    crate::container_runtime::validate_registry_image(reference)?;
+                }
+                _ => {
+                    return Err(
+                        "Container release must contain exactly one image ID or registry reference"
+                            .into(),
+                    );
+                }
+            }
+            Ok(manifest)
         }
         _ => Ok(manifest),
     }
@@ -173,14 +190,16 @@ pub(crate) fn host_bun_target() -> Option<&'static str> {
     }
 }
 
-#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use tako_core::native_release::{NativeCommand, NativeRelease, NativeTarget, NativeWorker};
 
     #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     fn checks_all_native_roles_and_preserves_literal_arguments() {
+        use tako_core::native_release::{NativeCommand, NativeRelease, NativeTarget, NativeWorker};
+
         let dir = tempfile::TempDir::new().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
@@ -261,8 +280,14 @@ mod tests {
         }))
         .unwrap_err();
         assert!(error.contains("Rebuild with the current Tako CLI"));
-        let container = write(json!({
+        let error = write(json!({
             "protocol_version": 0, "release_kind": "container", "container_file": "Dockerfile",
+            "idle_timeout": 300,
+        }))
+        .unwrap_err();
+        assert!(error.contains("exactly one image ID or registry reference"));
+        let container = write(json!({
+            "protocol_version": 0, "release_kind": "container", "container_image": "docker.io/library/alpine:latest",
             "workflow_run": ["node", "worker.js", "a b"], "idle_timeout": 300,
         }))
         .unwrap();

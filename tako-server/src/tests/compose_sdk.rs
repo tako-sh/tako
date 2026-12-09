@@ -185,22 +185,38 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
     };
     let release = crate::release::app_release_root(dir.path(), APP, "v1");
     std::fs::create_dir_all(&release).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("compose.yaml"), COMPOSE).unwrap();
+    std::fs::write(project.path().join("Dockerfile"), DOCKERFILE).unwrap();
+    std::fs::write(project.path().join("handler.sh"), HANDLER).unwrap();
+    let platform = if cfg!(target_arch = "aarch64") {
+        "linux/arm64"
+    } else {
+        "linux/amd64"
+    };
+    tako_compose::package_compose_images(
+        project.path(),
+        project.path(),
+        &compose,
+        platform,
+        &std::collections::BTreeMap::new(),
+        &release,
+    )
+    .await
+    .unwrap();
     std::fs::write(
         release.join("app.json"),
         serde_json::json!({
             "protocol_version":tako_core::PROTOCOL_VERSION, "release_kind":"compose",
             "app_name":"sdk", "environment":"production", "version":"v1",
-            "idle_timeout":300, "compose":compose,
+            "idle_timeout":300, "compose":compose, "app_dir":"app",
             "env_vars":{"TAKO_BUILD":"v1"},
         })
         .to_string(),
     )
     .unwrap();
-    std::fs::write(release.join("compose.yaml"), COMPOSE).unwrap();
-    std::fs::write(release.join("Dockerfile"), DOCKERFILE).unwrap();
-    std::fs::write(release.join("handler.sh"), HANDLER).unwrap();
     let runtime = ComposeRuntime::new(
-        release,
+        release.join("app"),
         compose,
         HashMap::from([(
             crate::release::TAKO_APP_DATA_DIR_ENV.into(),
@@ -222,7 +238,7 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
         }
     }
     let _cleanup = Cleanup(runtime.clone());
-    runtime.prepare("v1").await.unwrap();
+    runtime.prepare(&release).await.unwrap();
 
     let server = state(dir.path()).await;
     let created = server

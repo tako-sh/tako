@@ -10,6 +10,12 @@ pub fn load_config(directory: &Path, file: &str) -> Result<ComposeConfig, String
         ..Default::default()
     };
     config.validate()?;
+    config.services = service_configs(&load_source(directory, file)?)?;
+    config.validate()?;
+    Ok(config)
+}
+
+pub(crate) fn load_source(directory: &Path, file: &str) -> Result<Value, String> {
     let root = directory.canonicalize().map_err(|e| e.to_string())?;
     let path = directory
         .join(file)
@@ -32,10 +38,7 @@ pub fn load_config(directory: &Path, file: &str) -> Result<ComposeConfig, String
         serde_yaml_ng::from_slice(&bytes).map_err(|_| "Invalid Compose YAML")?;
     yaml.apply_merge()
         .map_err(|_| "Invalid Compose YAML merge")?;
-    let model = serde_json::to_value(yaml).map_err(|_| "Invalid Compose model")?;
-    config.services = service_configs(&model)?;
-    config.validate()?;
-    Ok(config)
+    serde_json::to_value(yaml).map_err(|_| "Invalid Compose model".into())
 }
 
 pub(crate) fn service_configs(

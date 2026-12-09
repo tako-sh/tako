@@ -96,6 +96,20 @@ impl crate::ServerState {
             Err(error) => return Response::error(format!("Invalid app release: {}", error)),
         };
 
+        let allow_mutable_pull = if manifest.container_image.is_some() {
+            let version = release_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            match self.state_store.release_routing(app_name, version) {
+                Ok(historical) => historical.is_none(),
+                Err(error) => {
+                    return Response::error(format!("Failed to read release history: {error}"));
+                }
+            }
+        } else {
+            true
+        };
         let mut release_env = manifest.env_vars;
         if manifest.release_kind != ReleaseKind::Native {
             release_env.extend(secrets);
@@ -116,7 +130,7 @@ impl crate::ServerState {
 
         match crate::process_output::during_preparation(
             self.drain_flag(),
-            prepare_release_runtime(&release_path, &release_env),
+            prepare_release_runtime(&release_path, &release_env, allow_mutable_pull),
         )
         .await
         {
@@ -496,7 +510,7 @@ impl crate::ServerState {
             });
 
         let target_path = target_path.to_string_lossy();
-        if needs_preparation {
+        if needs_preparation && target.release_kind != ReleaseKind::Container {
             let secrets = match self.state_store.get_secrets(app_name) {
                 Ok(secrets) => secrets,
                 Err(error) => return Response::error(format!("Failed to read secrets: {error}")),

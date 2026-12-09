@@ -1,6 +1,7 @@
 use super::super::cache::artifact_cache_paths;
+use super::container::build_container_target_artifacts;
 use super::local_build::summarize_build_stages;
-use super::packaging::{build_container_target_artifacts, package_target_artifact};
+use super::packaging::package_target_artifact;
 use super::*;
 use crate::build::{BuildExecutor, BuildPreset};
 use crate::commands::deploy::format::format_build_stages_summary_for_output;
@@ -323,106 +324,135 @@ fn run_local_build_stage_cwd_rejects_symlink_escape() {
 }
 
 #[test]
-fn build_container_target_artifacts_packages_source_and_manifest() {
+fn container_archives_track_only_the_image_and_selected_runtime_files() {
     let temp = TempDir::new().unwrap();
-    let repo = temp.path().join("repo");
-    let source = repo.join("apps/frontend");
-    std::fs::create_dir_all(source.join("src")).unwrap();
-    std::fs::write(source.join("Dockerfile"), "FROM scratch\n").unwrap();
-    std::fs::write(source.join(".dockerignore"), "dist\n").unwrap();
-    std::fs::write(source.join("src/app.js"), "console.log('ok');\n").unwrap();
-    std::fs::write(source.join(".env.production"), "SECRET=hidden\n").unwrap();
+    let project = temp.path().join("project");
+    let cache = temp.path().join("cache");
+    std::fs::create_dir_all(project.join("public")).unwrap();
+    std::fs::write(project.join("public/logo.txt"), "logo").unwrap();
+    std::fs::write(project.join("Dockerfile"), "FROM scratch").unwrap();
+    std::fs::write(project.join(".env.production"), "SECRET=hidden").unwrap();
+    std::fs::write(project.join("source.js"), "source").unwrap();
+    let mut config = TakoToml::parse(r#"image = "registry.example/web:v1""#).unwrap();
+    let groups = [ArtifactBuildGroup {
+        build_target_label: "linux-x86_64-glibc".into(),
+        cache_target_label: "shared-container".into(),
+        target_labels: vec!["linux-x86_64-glibc".into(), "linux-aarch64-glibc".into()],
+        display_target_label: None,
+    }];
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let build = |config: &TakoToml| {
+        let mut manifest = build_container_deploy_archive_manifest(
+            "web",
+            "production",
+            "",
+            300,
+            None,
+            None,
+            None,
+            HashMap::new(),
+            Default::default(),
+            "app".into(),
+            None,
+            None,
+        );
+        manifest.container_image.clone_from(&config.image);
+        runtime
+            .block_on(build_container_target_artifacts(
+                &project, &project, &cache, manifest, config, &groups, None,
+            ))
+            .unwrap()
+    };
+    let (original, paths) = build(&config);
+    assert_eq!(paths["linux-x86_64-glibc"], paths["linux-aarch64-glibc"]);
+    let empty = TempDir::new().unwrap();
+    BuildExecutor::extract_archive(&paths["linux-x86_64-glibc"], empty.path()).unwrap();
+    assert!(empty.path().join("app.json").is_file());
+    assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 1);
+    std::fs::write(project.join("source.js"), "unrelated change").unwrap();
+    assert_eq!(build(&config).0, original);
+    config.build.include = vec!["public/**".into()];
+    let (with_files, paths) = build(&config);
+    assert_ne!(with_files, original);
+    let included = TempDir::new().unwrap();
+    BuildExecutor::extract_archive(&paths["linux-x86_64-glibc"], included.path()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(included.path().join("app/public/logo.txt")).unwrap(),
+        "logo"
+    );
+    assert!(!included.path().join("app/source.js").exists());
+    assert!(!included.path().join("app/Dockerfile").exists());
+    std::fs::write(project.join("public/logo.txt"), "new logo").unwrap();
+    assert_ne!(build(&config).0, with_files);
+}
 
-    std::fs::write(repo.join("sibling-project.txt"), "private repository file").unwrap();
-    let cache_dir = temp.path().join("cache");
-    std::fs::create_dir_all(&cache_dir).unwrap();
-    let mut manifest = build_container_deploy_archive_manifest(
+#[tokio::test]
+#[ignore = "requires Docker Buildx"]
+async fn dockerfile_archives_use_each_target_image_and_omit_the_context() {
+    let temp = TempDir::new().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(
+        project.join("Dockerfile"),
+        "FROM scratch\nCOPY marker /marker\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("marker"), "image content").unwrap();
+    std::fs::write(project.join("server.conf"), "extra file").unwrap();
+    let config =
+        TakoToml::parse("container = 'Dockerfile'\n[build]\ninclude = ['server.conf']").unwrap();
+    let manifest = build_container_deploy_archive_manifest(
         "web",
         "production",
-        "v1",
-        "Dockerfile",
-        0,
+        "",
+        300,
         None,
         None,
         None,
         HashMap::new(),
         Default::default(),
-        "apps/frontend".into(),
+        "app".into(),
         None,
         None,
     );
-    let groups = vec![ArtifactBuildGroup {
-        build_target_label: "linux-x86_64-glibc".to_string(),
-        cache_target_label: "container".to_string(),
-        target_labels: vec![
-            "linux-x86_64-glibc".to_string(),
-            "linux-aarch64-glibc".to_string(),
-        ],
-        display_target_label: None,
-    }];
-
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let artifacts = runtime
-        .block_on(build_container_target_artifacts(
-            &source, &repo, &cache_dir, &manifest, "v1", &groups, None,
-        ))
-        .unwrap();
-
-    assert_eq!(artifacts.len(), 2);
-    assert_eq!(
-        artifacts.get("linux-x86_64-glibc"),
-        artifacts.get("linux-aarch64-glibc")
-    );
-
-    let unpacked = temp.path().join("unpacked");
-    BuildExecutor::extract_archive(artifacts.get("linux-x86_64-glibc").unwrap(), &unpacked)
-        .unwrap();
-    let context = unpacked.join("apps/frontend");
-    assert!(!unpacked.join("sibling-project.txt").exists());
-    assert!(context.join("Dockerfile").exists());
-    assert!(context.join(".dockerignore").is_file());
-    assert!(context.join("src/app.js").exists());
-    assert!(unpacked.join("app.json").exists());
-    assert!(!context.join(".env.production").exists());
-
-    let manifest_raw = std::fs::read_to_string(unpacked.join("app.json")).unwrap();
-    let archived: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
-    assert_eq!(archived["release_kind"], "container");
-    assert_eq!(archived["container_file"], "Dockerfile");
-
-    manifest.container_image = Some("registry.example/web:v1".into());
-    manifest.container_file = None;
-    manifest.app_dir.clear();
-    for has_public in [false, true] {
-        if has_public {
-            std::fs::create_dir(source.join("public")).unwrap();
-            std::fs::write(source.join("public/brand.txt"), "logo").unwrap();
-        }
-        let artifacts = runtime
-            .block_on(build_container_target_artifacts(
-                &source, &repo, &cache_dir, &manifest, "v2", &groups, None,
-            ))
-            .unwrap();
+    let groups = ["linux-x86_64-glibc", "linux-aarch64-glibc"].map(|label| ArtifactBuildGroup {
+        build_target_label: label.into(),
+        cache_target_label: label.into(),
+        target_labels: vec![label.into()],
+        display_target_label: Some(label.into()),
+    });
+    let cache = temp.path().join("cache");
+    let build = || {
+        build_container_target_artifacts(
+            &project,
+            &project,
+            &cache,
+            manifest.clone(),
+            &config,
+            &groups,
+            None,
+        )
+    };
+    let (first, archives) = build().await.unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    for archive in archives.values() {
         let release = TempDir::new().unwrap();
-        BuildExecutor::extract_archive(&artifacts["linux-x86_64-glibc"], release.path()).unwrap();
-        let mut entries = std::fs::read_dir(release.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect::<Vec<_>>();
-        entries.sort();
-        let expected = if has_public {
-            vec!["app.json", "public"]
-        } else {
-            vec!["app.json"]
-        };
-        assert_eq!(entries, expected);
-        if has_public {
-            assert_eq!(
-                std::fs::read_to_string(release.path().join("public/brand.txt")).unwrap(),
-                "logo"
-            );
-        }
+        BuildExecutor::extract_archive(archive, release.path()).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(release.path().join("app.json")).unwrap())
+                .unwrap();
+        let id = manifest["container_image_id"].as_str().unwrap();
+        let hex = tako_compose::image_bundle::validate_image_id(id).unwrap();
+        assert!(release.path().join(format!("images/{hex}.tar")).is_file());
+        assert_eq!(manifest["version"], first);
+        assert!(release.path().join("app/server.conf").is_file());
+        assert!(!release.path().join("app/marker").exists());
+        assert!(!release.path().join("app/Dockerfile").exists());
+        ids.insert(id.to_owned());
     }
+    assert_eq!(ids.len(), 2);
+    std::fs::write(project.join("marker"), "changed image content").unwrap();
+    assert_ne!(first, build().await.unwrap().0);
 }
 
 #[test]
@@ -497,9 +527,8 @@ fn build_stage_summary_output_is_shown_when_non_empty() {
 #[test]
 fn prepare_build_phase_packages_container_release_without_native_entrypoint() {
     let project = TempDir::new().unwrap();
-    std::fs::write(project.path().join("Dockerfile"), "FROM scratch\n").unwrap();
     let mut tako_config = TakoToml {
-        container: Some("Dockerfile".to_string()),
+        image: Some("registry.example/web:v1".to_string()),
         ..Default::default()
     };
     tako_config.workflows.retention_ms = None;
@@ -533,7 +562,6 @@ fn prepare_build_phase_packages_container_release_without_native_entrypoint() {
     let build_phase = result.unwrap();
 
     assert_eq!(build_phase.manifest_main, "container");
-    assert!(build_phase.use_unified_target_process);
     let archive = build_phase
         .artifacts_by_target
         .get("linux-x86_64-glibc")
@@ -544,7 +572,7 @@ fn prepare_build_phase_packages_container_release_without_native_entrypoint() {
     let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
     assert_eq!(manifest["description"], "Ship container update");
     assert_eq!(manifest["release_kind"], "container");
-    assert_eq!(manifest["container_file"], "Dockerfile");
+    assert_eq!(manifest["container_image"], "registry.example/web:v1");
     assert!(manifest["workflow_retention_ms"].is_null());
 }
 

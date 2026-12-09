@@ -94,7 +94,7 @@ fn apply_release_runtime_to_config_sets_container_launch() {
     let temp = TempDir::new().unwrap();
     std::fs::write(
         temp.path().join("app.json"),
-        r#"{"protocol_version":0,"release_kind":"container","app_name":"my-app","environment":"production","version":"v1","idle_timeout":300,"container_file":"Dockerfile","container_options":{"port":3000}}"#,
+        r#"{"protocol_version":0,"release_kind":"container","app_name":"my-app","environment":"production","version":"v1","idle_timeout":300,"container_image_id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","container_options":{"port":3000}}"#,
     )
     .unwrap();
 
@@ -104,7 +104,7 @@ fn apply_release_runtime_to_config_sets_container_launch() {
     assert_eq!(
         config.launch,
         AppLaunch::Container {
-            image: "tako/my-app-production:v1".to_string(),
+            image: format!("sha256:{}", "a".repeat(64)),
             port: 3000
         }
     );

@@ -7588,15 +7588,19 @@ dependencies = [
 name = "tako-compose"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "hex",
+ "ignore",
  "libc",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.11.0",
  "tako-core",
+ "tar",
  "tempfile",
  "tokio",
+ "zstd 0.14.0",
 ]
 
 [[package]]

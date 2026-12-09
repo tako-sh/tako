@@ -10,6 +10,10 @@ tokio::task_local! {
     static DRAIN_REQUESTED: std::sync::Arc<std::sync::atomic::AtomicBool>;
 }
 
+pub(crate) fn cancellation_flag() -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    DRAIN_REQUESTED.try_with(Clone::clone).ok()
+}
+
 pub(crate) fn check_cancellation() -> io::Result<()> {
     if DRAIN_REQUESTED
         .try_with(|flag| flag.load(std::sync::atomic::Ordering::Acquire))

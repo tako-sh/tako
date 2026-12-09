@@ -8,14 +8,10 @@ use crate::config::{BuildStage, TakoToml};
 use crate::output;
 
 use super::super::cache::{
-    ArtifactCachePaths, artifact_cache_paths, artifact_cache_paths_for_manifest,
-    artifact_cache_temp_path, load_valid_cached_artifact, persist_cached_artifact,
-    remove_cached_artifact_files,
+    ArtifactCachePaths, artifact_cache_paths_for_manifest, artifact_cache_temp_path,
+    load_valid_cached_artifact, persist_cached_artifact, remove_cached_artifact_files,
 };
-use super::super::format::{
-    format_artifact_ready_message, format_path_relative_to, format_prepare_artifact_message,
-    format_size,
-};
+use super::super::format::format_size;
 use super::super::manifest::{DeployArchiveManifest, detect_release_sdk};
 use super::super::task_tree::{ArtifactBuildGroup, DeployTaskTreeController};
 use super::native::{executable_paths, generate_js, release_roles};
@@ -212,7 +208,7 @@ fn stage_native_release(
         excludes,
         assets,
     )?;
-    write_native_manifest(staging, manifest)?;
+    write_archive_manifest(staging, manifest)?;
     package_target_artifact(staging, cache_paths, native.target.label())
 }
 
@@ -300,116 +296,12 @@ pub(super) fn stage_native_payload(
     native.validate(staging)
 }
 
-pub(super) fn write_native_manifest(
+pub(super) fn write_archive_manifest(
     staging: &Path,
     manifest: &DeployArchiveManifest,
 ) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(manifest).map_err(|error| error.to_string())?;
     std::fs::write(staging.join("app.json"), bytes).map_err(|error| error.to_string())
-}
-
-pub(super) async fn build_container_target_artifacts(
-    project_dir: &Path,
-    source_root: &Path,
-    cache_dir: &Path,
-    manifest: &DeployArchiveManifest,
-    version: &str,
-    target_groups: &[ArtifactBuildGroup],
-    task_tree: Option<DeployTaskTreeController>,
-) -> Result<HashMap<String, PathBuf>, String> {
-    let app_manifest_bytes = serde_json::to_vec_pretty(manifest).map_err(|e| e.to_string())?;
-    let mut artifacts = HashMap::new();
-
-    for target_group in target_groups.iter().cloned() {
-        let tree_target_label = target_group
-            .display_target_label
-            .as_deref()
-            .unwrap_or("shared target")
-            .to_string();
-        let build_dir = project_dir.join(".tako/build");
-        crate::build::cleanup_workdir(&build_dir);
-
-        if let Some(task_tree) = &task_tree {
-            task_tree.mark_build_step_running(&tree_target_label, "package-artifact");
-        } else {
-            output::bullet(&format_prepare_artifact_message(
-                target_group.display_target_label.as_deref(),
-            ));
-        }
-
-        let result = (|| -> Result<u64, String> {
-            if manifest.compose.is_some() {
-                // Compose can reference sibling build contexts and bind-mounted files.
-                crate::build::create_workdir(source_root, &build_dir)
-                    .map_err(|e| format!("Failed to create Compose project: {e}"))?;
-            } else if manifest.container_image.is_some() {
-                std::fs::create_dir_all(&build_dir).map_err(|e| e.to_string())?;
-                // The proxy serves public/ from the release even for registry images.
-                let public = project_dir.join("public");
-                match std::fs::symlink_metadata(&public) {
-                    Ok(meta) if meta.is_dir() => {
-                        crate::build::create_workdir(&public, &build_dir.join("public"))
-                            .map_err(|e| format!("Failed to package public assets: {e}"))?;
-                    }
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.to_string()),
-                }
-            } else {
-                let context = build_dir.join(&manifest.app_dir);
-                crate::build::create_workdir(project_dir, &context)
-                    .map_err(|e| format!("Failed to create container build context: {e}"))?;
-            }
-            std::fs::write(build_dir.join("app.json"), &app_manifest_bytes)
-                .map_err(|e| format!("Failed to write app.json: {e}"))?;
-
-            let target_label_for_path =
-                (target_groups.len() > 1).then_some(target_group.cache_target_label.as_str());
-            let cache_paths = artifact_cache_paths(cache_dir, version, target_label_for_path);
-            package_target_artifact(&build_dir, &cache_paths, &target_group.build_target_label)
-        })();
-
-        crate::build::cleanup_workdir(&build_dir);
-        let artifact_size = match result {
-            Ok(size) => size,
-            Err(error) => {
-                if let Some(task_tree) = &task_tree {
-                    task_tree.fail_build_step(
-                        &tree_target_label,
-                        "package-artifact",
-                        error.clone(),
-                    );
-                    task_tree.fail_build_target(&tree_target_label, error.clone());
-                }
-                return Err(error);
-            }
-        };
-
-        let target_label_for_path =
-            (target_groups.len() > 1).then_some(target_group.cache_target_label.as_str());
-        let cache_paths = artifact_cache_paths(cache_dir, version, target_label_for_path);
-        for target_label in &target_group.target_labels {
-            artifacts.insert(target_label.clone(), cache_paths.artifact_path.clone());
-        }
-        if let Some(task_tree) = &task_tree {
-            task_tree.succeed_build_step(
-                &tree_target_label,
-                "package-artifact",
-                Some(format_size(artifact_size)),
-            );
-            task_tree.succeed_build_target(&tree_target_label, Some(format_size(artifact_size)));
-        }
-        tracing::debug!(
-            "{}",
-            format_artifact_ready_message(
-                target_group.display_target_label.as_deref(),
-                &format_path_relative_to(project_dir, &cache_paths.artifact_path),
-                &format_size(artifact_size),
-            )
-        );
-    }
-
-    Ok(artifacts)
 }
 
 pub(super) fn package_target_artifact(

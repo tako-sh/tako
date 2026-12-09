@@ -86,7 +86,7 @@ struct DeployConfig {
     workflows_database: Option<tako_core::DatabaseBinding>,
     force: bool,
     main: String,
-    use_unified_target_process: bool,
+    is_container_release: bool,
 
     /// Configured release command, used to schedule the leader hook.
     release_command: Option<String>,
@@ -121,7 +121,6 @@ struct BuildPhaseResult {
     manifest_main: String,
     deploy_storages: HashMap<String, tako_core::StorageBinding>,
     deploy_ssl: tako_core::SslBinding,
-    use_unified_target_process: bool,
     artifacts_by_target: HashMap<String, PathBuf>,
 }
 
@@ -177,9 +176,7 @@ impl DeployConfig {
             app: self.app_name.clone(),
             version: self.version.clone(),
             path: release_dir.to_string(),
-            command_line: self
-                .use_unified_target_process
-                .then(|| command_line.clone()),
+            command_line: self.is_container_release.then(|| command_line.clone()),
             vars: HashMap::new(),
             secrets_digest: self.secrets_digest.clone(),
             storages: self.configure_bindings.then(|| self.storages.clone()),
@@ -492,13 +489,13 @@ async fn run_async(
         }
     }
 
-    let use_unified_target_process = is_container_release;
+    let share_artifact = tako_config.image.is_some();
     if let Some(server_targets_summary) =
-        format_server_targets_summary(&server_targets, use_unified_target_process)
+        format_server_targets_summary(&server_targets, share_artifact)
     {
         tracing::debug!("{}", server_targets_summary);
     }
-    let build_groups = build_artifact_target_groups(&server_targets, use_unified_target_process);
+    let build_groups = build_artifact_target_groups(&server_targets, share_artifact);
 
     // Check the secrets key now, before starting the task tree, so missing-key
     // errors are shown against a clean terminal instead of being overpainted by
@@ -680,7 +677,6 @@ async fn run_async(
         manifest_main,
         deploy_storages,
         deploy_ssl,
-        use_unified_target_process,
         artifacts_by_target,
     } = build_result.expect("build result should be present");
 
@@ -773,7 +769,7 @@ async fn run_async(
             .map(|workflows| workflows.binding),
         force,
         main: manifest_main,
-        use_unified_target_process,
+        is_container_release,
         release_command,
         configure_bindings,
         leader_server,

@@ -590,11 +590,7 @@ pub(super) async fn deploy_to_server(
 
         tracing::debug!(
             "{}",
-            super::format::format_deploy_main_message(
-                &config.main,
-                target_label,
-                config.use_unified_target_process,
-            )
+            super::format::format_deploy_main_message(&config.main, target_label,)
         );
 
         release_start_attempted = true;

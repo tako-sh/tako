@@ -23,7 +23,7 @@ Choose managed hosting when you want the provider to run the infrastructure. Con
 
 These deployment descriptions were checked against [Render's deploy documentation](https://render.com/docs/deploys), [Railway's build documentation](https://docs.railway.com/builds), and [Vercel's Git deployment documentation](https://vercel.com/docs/deployments/git) on September 8, 2026. They describe supported workflows, not a hands-on performance comparison.
 
-Tako also supports [container releases](/blog/how-to-deploy-a-dockerfile-to-a-vps-with-tako-container-releases/): it uploads source and builds with Podman on the server. Native releases are the default path; a Dockerfile is an option when your app needs it.
+Tako also supports [container releases](/blog/how-to-deploy-a-dockerfile-to-a-vps-with-tako-container-releases/): it builds a Linux image on the deploy client and runs it with Podman on the server. Native releases are the default path; a Dockerfile is an option when your app needs it.
 
 ## Runtime and cold starts
 

@@ -122,13 +122,9 @@ fn deploy_summary_lines_support_non_url_primary_field() {
 }
 
 #[test]
-fn format_deploy_main_message_omits_target_for_unified_process() {
+fn format_deploy_main_message_records_the_artifact_target() {
     assert_eq!(
-        format_deploy_main_message("dist/server/tako-entry.mjs", "linux-aarch64-glibc", true),
-        "Deploy main: dist/server/tako-entry.mjs"
-    );
-    assert_eq!(
-        format_deploy_main_message("dist/server/tako-entry.mjs", "linux-aarch64-glibc", false),
+        format_deploy_main_message("dist/server/tako-entry.mjs", "linux-aarch64-glibc"),
         "Deploy main: dist/server/tako-entry.mjs (artifact target: linux-aarch64-glibc)"
     );
 }

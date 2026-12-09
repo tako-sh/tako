@@ -1194,8 +1194,8 @@ run_compose_sdk_checks() {
 
   # The plain routed service keeps working beside the SDK services.
   status=$(fetch_route_path "$server_host" "nginx.$route_host" / "$headers" "$body" || true)
-  if [[ "$status" != 200 ]]; then
-    echo "Plain Compose service nginx did not answer: HTTP $status" >&2
+  if [[ "$status" != 200 ]] || ! grep -Fq "Included Compose runtime file" "$body"; then
+    echo "Plain Compose service nginx did not serve its included file: HTTP $status" >&2
     return 1
   fi
   # Channels belong to SDK services; a plain service's route says so.
@@ -1607,6 +1607,14 @@ for entry in "${SERVERS[@]}"; do
     APP_RELEASE_DIR="$CURRENT_LINK/$MANIFEST_APP_DIR"
   else
     APP_RELEASE_DIR="$CURRENT_LINK"
+  fi
+
+  if [[ -f "$PROJECT_DIR/Dockerfile" ]]; then
+    # The extracted release must run after every build input has been left behind.
+    image_bundle=$(ssh_exec "$server" "find '$CURRENT_LINK/images' -type f -name '*.tar' -print -quit")
+    [[ -n "$image_bundle" ]] || { echo "Missing bundled image" >&2; exit 1; }
+    source_entry=$(ssh_exec "$server" "find '$CURRENT_LINK' \( -name Dockerfile -o -name tako.toml -o -name tako-sdk.tgz -o -name node_modules -o -name server.ts -o -name index.ts \) -print -quit")
+    [[ -z "$source_entry" ]] || { echo "Container release included a build input: $source_entry" >&2; exit 1; }
   fi
 
   run_universal_http_checks "$server" "$ROUTE_HOST" "$APP_RELEASE_DIR"

@@ -27,6 +27,11 @@ if [[ -n "$E2E_PROXY_CA" ]]; then
   TRUST_OVERRIDE=$(mktemp)
   cat > "$TRUST_OVERRIDE" <<'YAML'
 services:
+  image-builder:
+    environment:
+      SSL_CERT_FILE: /etc/e2e-proxy-ca.pem
+    volumes:
+      - ${E2E_PROXY_CA}:/etc/e2e-proxy-ca.pem:ro
   server-ubuntu: &trusted
     build:
       secrets: [proxy_ca]
@@ -160,4 +165,7 @@ fi
 "${COMPOSE[@]}" run --rm --no-deps --entrypoint sh runner \
   -c "rm -f /opt/e2e/keys/id_ed25519 /opt/e2e/keys/id_ed25519.pub && ssh-keygen -t ed25519 -N '' -f /opt/e2e/keys/id_ed25519 -q"
 "${COMPOSE[@]}" up -d --force-recreate server-ubuntu server-alma
+if grep -Eq '^[[:space:]]*(container[[:space:]]*=|\[compose\])' "$REPO_ROOT/$FIXTURE/tako.toml"; then
+  "${COMPOSE[@]}" up -d --wait image-builder
+fi
 "${COMPOSE[@]}" run --rm runner "$FIXTURE"

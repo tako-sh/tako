@@ -234,7 +234,7 @@ impl ServerState {
                         return Err(StateStoreError::InvalidData(error.to_string()));
                     }
                 };
-                let image = match image_tag_for_manifest(&manifest) {
+                let image = match release_image(&manifest) {
                     Ok(image) => image,
                     Err(error) => {
                         tracing::warn!(app = app_name, error = %error, "Skipping workflow engine: invalid container image tag");

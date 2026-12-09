@@ -671,6 +671,7 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
         serde_json::to_vec(&serde_json::json!({
             "protocol_version": tako_core::PROTOCOL_VERSION,
             "release_kind": "container",
+            "container_image": "docker.io/library/alpine:latest",
             "idle_timeout": 300,
             "app_dir": "",
         }))

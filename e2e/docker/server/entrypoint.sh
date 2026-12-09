@@ -11,7 +11,7 @@ fi
 test "$(cat /proc/1/cgroup)" = "0::/"
 
 # The AlmaLinux container image masks logind. Use a regular host's user
-# manager so rootless Podman's build steps can create their systemd scopes.
+# manager so rootless Podman can create systemd scopes for containers.
 if [ "$(readlink /etc/systemd/system/systemd-logind.service || true)" = /dev/null ]; then
   systemctl --root=/ unmask systemd-logind.service
 fi

@@ -1,5 +1,5 @@
 use crate::instances::{
-    AppConfig, RollingUpdateConfig, RollingUpdater, default_max_instances_for_host,
+    AppConfig, AppLaunch, RollingUpdateConfig, RollingUpdater, default_max_instances_for_host,
     target_new_instances_for_build, validate_requested_instances,
 };
 use crate::release::{
@@ -143,6 +143,15 @@ impl crate::ServerState {
             && let Err(msg) = validate_deploy_routes(&routes)
         {
             return Response::error(msg);
+        }
+        if let AppLaunch::Container { image, .. } = &config.launch
+            && let Err(error) = crate::process_output::during_preparation(
+                self.drain_flag(),
+                self.ensure_deploy_container_image(app_name, version, image),
+            )
+            .await
+        {
+            return Response::error(format!("Release preparation failed: {error}"));
         }
         inject_app_data_dir_env(&mut config.env_vars, &data_paths);
         config.secrets = secrets;

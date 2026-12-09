@@ -50,9 +50,26 @@ services:
       - ./server/start-server.sh:/opt/e2e/start-server.sh:ro
       - ./server/entrypoint.sh:/usr/local/bin/tako-e2e-entrypoint.sh:ro
       - ./server/verify-compose-inputs.sh:/opt/e2e/verify-compose-inputs.sh:ro
+  image-builder:
+    image: docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679
+    privileged: true
+    entrypoint: [dockerd]
+    command: [--host=unix:///builder/docker.sock, --storage-driver=vfs]
+    environment:
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-}
+    volumes:
+      - build_socket:/builder
+    healthcheck:
+      test: [CMD, docker, --host=unix:///builder/docker.sock, info]
+      interval: 2s
+      timeout: 5s
+      retries: 60
   runner:
     environment:
       TAKO_TELEMETRY: "0"
+      DOCKER_HOST: unix:///builder/docker.sock
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: "${NO_PROXY:-},localhost,127.0.0.1,server-ubuntu,server-alma"
@@ -68,6 +85,7 @@ services:
       - server-ubuntu
       - server-alma
     volumes:
+      - build_socket:/builder
       - ../..:/workspace:ro
       - ./runner/run-e2e.sh:/usr/local/bin/run-e2e.sh:ro
       - e2e_ssh_keys:/opt/e2e/keys
@@ -76,3 +94,4 @@ services:
 
 volumes:
   e2e_ssh_keys:
+  build_socket:

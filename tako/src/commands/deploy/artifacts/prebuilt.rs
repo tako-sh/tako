@@ -15,7 +15,7 @@ use super::super::format::format_size;
 use super::super::manifest::DeployArchiveManifest;
 use super::super::task_tree::{ArtifactBuildGroup, DeployTaskTreeController};
 use super::native::{build_tempdir, release_roles};
-use super::packaging::{package_target_artifact, stage_native_payload, write_native_manifest};
+use super::packaging::{package_target_artifact, stage_native_payload, write_archive_manifest};
 
 pub(super) fn is_prebuilt(runtime: BuildAdapter, config: &TakoToml) -> bool {
     runtime == BuildAdapter::Unknown
@@ -131,7 +131,7 @@ pub(super) fn package_prebuilt(
             }
             cached.size_bytes
         } else {
-            write_native_manifest(staging.path(), manifest)?;
+            write_archive_manifest(staging.path(), manifest)?;
             let size = package_target_artifact(staging.path(), &cache_paths, label)?;
             if let Some(tree) = task_tree {
                 tree.succeed_build_step(label, "package-artifact", Some(format_size(size)));

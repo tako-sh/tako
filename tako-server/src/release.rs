@@ -1,5 +1,5 @@
 use crate::app_command::{ReleaseKind, load_release_manifest};
-use crate::container_runtime::{build_release_image, image_tag_for_manifest};
+use crate::container_runtime::{prepare_release_image, release_image};
 use crate::instances::{AppConfig, AppLaunch};
 use crate::socket::{AppState, BuildStatus, InstanceState, InstanceStatus};
 use std::collections::HashMap;
@@ -236,7 +236,7 @@ pub(crate) fn apply_release_runtime_to_config(
             .unwrap_or_default();
         config.command.clear();
         config.launch = AppLaunch::Container {
-            image: image_tag_for_manifest(&manifest)?,
+            image: release_image(&manifest)?,
             port: manifest.container_options.port,
         };
     } else {
@@ -290,14 +290,15 @@ fn derive_build_state(instances: &[InstanceStatus]) -> AppState {
 pub(crate) async fn prepare_release_runtime(
     release_dir: &Path,
     env: &HashMap<String, String>,
+    allow_mutable_pull: bool,
 ) -> Result<(), String> {
     crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
     let manifest = load_release_manifest(release_dir)?;
     match manifest.release_kind {
         ReleaseKind::Native => manifest.validate_native(release_dir),
-        ReleaseKind::Container => build_release_image(release_dir, &manifest)
-            .await
-            .map(|_| ()),
+        ReleaseKind::Container => {
+            prepare_release_image(release_dir, &manifest, allow_mutable_pull).await
+        }
         ReleaseKind::Compose => crate::compose_runtime::prepare(release_dir, &manifest, env).await,
     }
 }

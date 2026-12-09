@@ -1,11 +1,11 @@
 ---
 title: Container Releases
-description: "Deploy Dockerfile-based applications with Tako's routing, TLS, secrets, health checks, and rolling updates using server-side Podman image builds."
+description: "Deploy Dockerfile-based applications with Tako's routing, TLS, secrets, health checks, and rolling updates using locally built images and Podman on the server."
 ---
 
 For multiple services, see [Docker Compose](/docker-compose/).
 
-Set `container = "Dockerfile"` to deploy an app as an image. Tako uploads the source context and builds the image on each target server with Podman. You write a Dockerfile; a local Docker daemon or image registry is not required for `tako deploy`.
+Set `container = "Dockerfile"` to deploy an app as an image. The deploy client uses Docker Buildx to build one Linux image per target architecture and uploads it directly to the servers that use it. Configure a Docker builder on the machine running `tako deploy`.
 
 ## Configure a container release
 
@@ -18,7 +18,7 @@ route = "container.example.com"
 servers = ["prod"]
 ```
 
-Choose an existing [server](/servers/), configure [Secrets](/secrets/) and bindings, and use a [Dockerfile](/dockerfile/) for your application's language. The image owns the production build and command. Container releases reject `main`, `start`, `assets`, `[build]`, and `[[build_stages]]` in `tako.toml`.
+Choose an existing [server](/servers/), configure [Secrets](/secrets/) and bindings, and use a [Dockerfile](/dockerfile/) for your application's language. The image owns the production build and command. Use `[build].include` for files that Tako needs outside the image, such as `public/**` for proxy-served assets. Place files the container itself reads in the image.
 
 ```bash
 tako deploy --env production
@@ -28,7 +28,7 @@ tako logs --env production --days 1 --json
 
 Rootless Podman needs non-overlapping subordinate UID and GID ranges for the `tako` service account. The installer allocates ranges for a newly created account when the host supports it. On a host with an existing account, verify its ranges with `getsubids tako` and `getsubids -g tako`.
 
-Tako builds with Podman, starts the image's default command, probes the app, and rolls healthy replacements into traffic. The server publishes a private loopback port to container port `3000`; Tako's proxy handles public TLS and routing. See [Deployment](/deployment/#rolling-updates) for rollout behavior.
+The server verifies the bundled image, imports it into Podman, starts its default command, and probes the app before routing traffic. The server publishes a private loopback port to container port `3000`; Tako's proxy handles public TLS and routing. See [Deployment](/deployment/#rolling-updates) for rollout behavior.
 
 ## Runtime contract
 
@@ -69,7 +69,7 @@ route = "app.example.com"
 servers = ["prod"]
 ```
 
-For a registry image, the release archive contains `app.json` and any local `public/` files served by the proxy. The server pulls the image by its configured reference.
+For a registry image the CLI sends the release manifest and files selected with `build.include`. The server pulls the configured image. Use a digest to pin the same registry content across hosts.
 
 The image must listen on `0.0.0.0` at the configured port. SDK mode defaults to `true`, port to `3000`, health path to `/status`, and data path to `/tako/data`. Plain mode accepts HTTP 2xx or 3xx from the configured path without an internal token. Set `health_host = "app.example.com"` for applications that restrict allowed Host headers. Only names listed in `secret_env` receive secret environment values; SDK mode continues to read secrets through the bootstrap envelope.
 

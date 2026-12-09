@@ -9,7 +9,7 @@ pub(crate) use workflows::WorkflowBindings;
 
 use crate::container_runtime::{
     build_container_run_env, build_container_workflow_run_args, detect_container_engine,
-    image_tag_for_manifest,
+    release_image,
 };
 use crate::instances::{AppManager, clamp_instances_to_limit};
 use crate::lb::LoadBalancer;

@@ -89,6 +89,7 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({
                 "protocol_version": protocol_version,
                 "release_kind": "container",
+                "container_image": "docker.io/library/alpine:latest",
                 "idle_timeout": 300
             }))
             .unwrap(),

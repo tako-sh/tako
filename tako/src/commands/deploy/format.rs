@@ -144,14 +144,7 @@ pub(super) fn format_artifact_ready_message(
     }
 }
 
-pub(super) fn format_deploy_main_message(
-    main: &str,
-    target_label: &str,
-    use_unified_target_process: bool,
-) -> String {
-    if use_unified_target_process {
-        return format!("Deploy main: {}", main);
-    }
+pub(super) fn format_deploy_main_message(main: &str, target_label: &str) -> String {
     format!("Deploy main: {} (artifact target: {})", main, target_label)
 }
 
@@ -230,9 +223,9 @@ pub(super) fn format_server_target_metadata_error(
 
 pub(super) fn format_server_targets_summary(
     server_targets: &[(String, crate::config::ServerTarget)],
-    use_unified_target_process: bool,
+    shared_artifact: bool,
 ) -> Option<String> {
-    if use_unified_target_process {
+    if shared_artifact {
         return None;
     }
     let mut labels = server_targets

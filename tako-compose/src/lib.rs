@@ -14,8 +14,12 @@ const SHARED_DATA_MOUNT: &str = "/tako/shared-data";
 pub const SDK_SOCKET_MOUNT: &str = "/run/tako";
 /// The group's app data directory inside `sdk: true` services.
 pub const SDK_DATA_MOUNT: &str = "/tako/data";
+pub mod build_context;
+mod client;
+pub use client::package_compose_images;
 mod config;
 mod engine;
+pub mod image_bundle;
 pub use config::{SDK_DEFAULT_PORT, http_port, ingress_port, load_config};
 mod native_network;
 pub use native_network::NativeNetwork;
@@ -75,6 +79,17 @@ const CLIENT_ENV: &[&str] = &[
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
 ];
+
+fn reserved_client_variable(key: &str) -> bool {
+    key.starts_with("DOCKER_")
+        || key.starts_with("COMPOSE_")
+        || key.starts_with("BUILDX_")
+        || key.starts_with("BUILDKIT_")
+        || key.starts_with("LD_")
+        || key.starts_with("DYLD_")
+        || CLIENT_ENV.contains(&key)
+        || matches!(key, "EXPERIMENTAL_BUILDKIT_SOURCE_POLICY")
+}
 
 fn docker_command(development: bool) -> Command {
     let mut command = Command::new("docker");
@@ -210,15 +225,7 @@ impl ComposeRuntime {
             }
         }
         for key in env.keys() {
-            if key.starts_with("DOCKER_")
-                || key.starts_with("COMPOSE_")
-                || key.starts_with("BUILDX_")
-                || key.starts_with("BUILDKIT_")
-                || key.starts_with("LD_")
-                || key.starts_with("DYLD_")
-                || CLIENT_ENV.contains(&key.as_str())
-                || matches!(key.as_str(), "EXPERIMENTAL_BUILDKIT_SOURCE_POLICY")
-            {
+            if reserved_client_variable(key) {
                 return Err(format!("'{key}' is reserved for the Compose client"));
             }
         }
@@ -688,7 +695,7 @@ impl ComposeRuntime {
         Ok(())
     }
 
-    pub async fn prepare(&self, _version: &str) -> Result<(), String> {
+    pub async fn prepare(&self, release_root: &Path) -> Result<(), String> {
         process_output::check_cancellation().map_err(|e| e.to_string())?;
         if self.development {
             return Err("Production preparation requested for a development project".into());
@@ -708,73 +715,55 @@ impl ComposeRuntime {
             .map_err(|e| format!("Compose source capture failed: {e}"))??;
         process_output::check_cancellation().map_err(|e| e.to_string())?;
         runtime.check_version().await?;
-        let mut model = runtime.model().await?;
-        // Compose otherwise builds into a mutable project/service tag (or the
-        // user's image tag). Concurrent preparations must never share that tag.
-        // Build exactly the validated model, with inputs in the private source
-        // copy. Resolved values travel on stdin, never through a release file.
-        let attempt = digest(&snapshot.path().to_string_lossy());
-        let mut temporary_images = Vec::new();
-        for (service, definition) in model["services"]
-            .as_object_mut()
-            .ok_or("Compose has no services")?
-        {
-            if definition.get("build").is_some() {
-                let image = format!(
-                    "tako-compose-build/{}:{attempt}-{}",
-                    self.project,
-                    digest(service)
-                );
-                definition["image"] = serde_json::json!(image);
-                temporary_images.push(image);
-            }
-        }
-        for args in [&["build"][..], &["pull", "--ignore-buildable"][..]] {
-            let child = runtime.spawn_model(&model, args).await?;
-            let output = process_output::capture(
-                child,
-                Some(Duration::from_secs(1800)),
-                process_output::StdoutMode::Tail,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            if !output.status.is_some_and(|status| status.success()) {
-                let mut detail = String::from_utf8_lossy(&output.stderr).into_owned();
-                for value in self.env.values().filter(|value| !value.is_empty()) {
-                    detail = detail.replace(value, "[redacted]");
-                }
-                return Err(format!(
-                    "Compose {} failed or timed out: {}",
-                    args[0],
-                    detail.trim()
-                ));
-            }
-        }
+        let model = runtime.model().await?;
         let services = model["services"]
             .as_object()
             .ok_or("Compose has no services")?;
+        let mut imported = BTreeMap::new();
+        let mut resolved = BTreeMap::new();
         let mut images = BTreeMap::new();
         for (service, definition) in services {
-            let original = definition["image"]
+            let reference = definition["image"]
                 .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{}-{service}", self.project));
-            let mut inspect = docker_command(self.development);
-            inspect.args(["image", "inspect", "--format", "{{json .}}"]);
-            if let Some(platform) = definition["platform"].as_str() {
-                inspect.args(["--platform", platform]);
-            }
-            inspect.arg(&original);
-            let metadata = engine_output(inspect, Duration::from_secs(30)).await?;
-            let metadata: Value = serde_json::from_slice(&metadata)
-                .map_err(|_| "Docker returned invalid image metadata")?;
-            let id = metadata["Id"]
-                .as_str()
-                .ok_or("Docker returned no image ID")?;
-            id.strip_prefix("sha256:")
-                .filter(|hash| hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()))
-                .ok_or("Docker returned an invalid image ID")?;
-            let hash = image_fingerprint(&metadata)?;
+                .ok_or_else(|| format!("Compose service '{service}' has no release image"))?;
+            let platform = definition["platform"].as_str();
+            let (source, hash) = match resolved.entry((reference, platform)) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let bundled = bundled_image_id(reference)?;
+                    let target = if let Some(id) = bundled.as_ref() {
+                        match imported.entry(id.clone()) {
+                            std::collections::btree_map::Entry::Occupied(image) => image.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(image) => {
+                                let loaded =
+                                    crate::image_bundle::import_image("docker", release_root, id)
+                                        .await?;
+                                image.insert(loaded)
+                            }
+                        }
+                    } else {
+                        runtime.pull_registry_image(reference, platform).await?;
+                        reference
+                    };
+                    let metadata = inspect_prepared_image(target, platform).await?;
+                    let source = if bundled.is_some() {
+                        target
+                    } else {
+                        metadata["Id"]
+                            .as_str()
+                            .and_then(|id| {
+                                id.strip_prefix("sha256:")
+                                    .filter(|hash| {
+                                        hash.len() == 64
+                                            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                                    })
+                                    .map(|_| id)
+                            })
+                            .ok_or("Docker returned an invalid image ID")?
+                    };
+                    entry.insert((source.to_owned(), image_fingerprint(&metadata)?))
+                }
+            };
             // Content-addressed tags keep unchanged services stable across
             // releases while protecting prepared images from dangling-image GC.
             // Containerd-backed engines can identify an attestation-bearing
@@ -787,21 +776,34 @@ impl ComposeRuntime {
                 "unix:///var/run/docker.sock",
                 "image",
                 "tag",
-                id,
+                source.as_str(),
                 &image,
             ]);
             engine_output(tag, Duration::from_secs(30)).await?;
             images.insert(service.clone(), image);
         }
-        for image in temporary_images {
-            // The content-addressed tag now protects this image. Removing only
-            // this attempt's build tag cannot affect another preparation.
-            let mut remove = docker_command(self.development);
-            remove.args(["image", "rm", &image]);
-            let _ = engine_output(remove, Duration::from_secs(30)).await;
-        }
         process_output::check_cancellation().map_err(|e| e.to_string())?;
         self.commit_preparation(snapshot, images)
+    }
+
+    async fn pull_registry_image(
+        &self,
+        reference: &str,
+        platform: Option<&str>,
+    ) -> Result<(), String> {
+        let mut pull = docker_command(false);
+        pull.args(["image", "pull"]);
+        if let Some(platform) = platform {
+            pull.args(["--platform", platform]);
+        }
+        pull.args(["--", reference]);
+        let result = engine_output(pull, Duration::from_secs(1800)).await;
+        result.map(|_| ()).map_err(|mut detail| {
+            for value in self.env.values().filter(|value| !value.is_empty()) {
+                detail = detail.replace(value, "[redacted]");
+            }
+            format!("Could not pull Compose release image: {detail}")
+        })
     }
 
     pub async fn start_development(&self) -> Result<Child, String> {
@@ -990,6 +992,33 @@ fn sdk_mounts(sdk: &SdkRuntime) -> [Value; 2] {
     ]
 }
 
+fn bundled_image_id(reference: &str) -> Result<Option<String>, String> {
+    let Some(reference) = reference.strip_prefix("tako-bundle/") else {
+        return Ok(None);
+    };
+    let hash = reference
+        .strip_suffix(":release")
+        .filter(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        })
+        .ok_or("Invalid Tako Compose image bundle reference")?;
+    Ok(Some(format!("sha256:{hash}")))
+}
+
+async fn inspect_prepared_image(reference: &str, platform: Option<&str>) -> Result<Value, String> {
+    let mut inspect = docker_command(false);
+    inspect.args(["image", "inspect", "--format", "{{json .}}"]);
+    if let Some(platform) = platform {
+        inspect.args(["--platform", platform]);
+    }
+    inspect.args(["--", reference]);
+    let metadata = engine_output(inspect, Duration::from_secs(30)).await?;
+    serde_json::from_slice(&metadata).map_err(|_| "Docker returned invalid image metadata".into())
+}
+
 fn image_fingerprint(metadata: &Value) -> Result<String, String> {
     if !metadata["Config"].is_object()
         || metadata["RootFS"]["Type"] != "layers"
@@ -1023,7 +1052,7 @@ async fn engine_output(mut command: Command, deadline: Duration) -> Result<Vec<u
             .map_err(|e| e.to_string())?;
     if !output.status.is_some_and(|status| status.success()) {
         return Err(format!(
-            "Docker project cleanup failed or timed out: {}",
+            "Docker command failed or timed out: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
@@ -1068,9 +1097,7 @@ fn validate_model_with_mode(
     for (name, service) in services {
         if !development {
             validation::validate_service(name, service)?;
-            if let Some(build) = service.get("build") {
-                validation::validate_build(build, &root, false)?;
-            }
+            validation::validate_image_only(name, service)?;
         }
         for key in ["container_name", "network_mode", "profiles"] {
             if service.get(key).is_some() {
@@ -1537,6 +1564,23 @@ fi
         );
         assert!(!exec(id("plain"), "printenv TAKO_BOOTSTRAP_DATA").await.0);
         runtime.stop().await.unwrap();
+    }
+
+    #[test]
+    fn bundle_names_are_reserved_for_exact_image_ids() {
+        let hash = "ab".repeat(32);
+        assert_eq!(
+            bundled_image_id(&format!("tako-bundle/{hash}:release")).unwrap(),
+            Some(format!("sha256:{hash}")),
+        );
+        assert_eq!(bundled_image_id("docker.io/library/redis:7").unwrap(), None);
+        for reference in [
+            "tako-bundle/short:release",
+            "tako-bundle/short",
+            "tako-bundle/short:latest",
+        ] {
+            assert!(bundled_image_id(reference).is_err());
+        }
     }
 
     #[test]

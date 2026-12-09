@@ -223,6 +223,7 @@ fn write_test_release_archive(archive_path: &Path) {
         serde_json::json!({
             "protocol_version": tako_core::PROTOCOL_VERSION,
             "release_kind": "container",
+            "container_image": "docker.io/library/alpine:latest",
             "idle_timeout": 300,
         })
         .to_string(),

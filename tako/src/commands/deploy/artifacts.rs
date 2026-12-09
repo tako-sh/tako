@@ -1,3 +1,4 @@
+mod container;
 mod local_build;
 mod native;
 mod packaging;
@@ -23,7 +24,7 @@ pub(super) const LOCAL_ARTIFACT_CACHE_KEEP_TARGET_ARTIFACTS: usize = 90;
 
 use local_build::{resolve_build_stages, run_local_build};
 
-use packaging::{build_container_target_artifacts, build_target_artifacts};
+use packaging::build_target_artifacts;
 
 #[derive(Default)]
 struct DeploymentBindings {
@@ -88,48 +89,28 @@ pub(super) async fn prepare_build_phase(
             }
         }
     }
-    let is_prebuilt = prebuilt::is_prebuilt(runtime_adapter, &tako_config);
-    let version = if is_prebuilt {
-        // The prebuilt release derives its version from the selected output.
-        String::new()
-    } else {
-        resolve_deploy_version(&executor, &source_root).map_err(|e| e.to_string())?
-    };
     let git_commit_message = resolve_git_commit_message(&source_root);
     let git_dirty = executor.is_git_dirty().ok();
-    tracing::debug!("Version: {}", version);
 
     if tako_config.container.is_some()
         || tako_config.image.is_some()
         || tako_config.compose.is_some()
     {
-        let container_file = tako_config.container.as_deref().unwrap_or_default();
-        let env_idle_timeout = tako_config.get_idle_timeout(&env);
-        let app_dir = project_dir
-            .strip_prefix(&source_root)
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
         let mut manifest = build_container_deploy_archive_manifest(
             &app_name,
             &env,
-            &version,
-            container_file,
-            env_idle_timeout,
+            "",
+            tako_config.get_idle_timeout(&env),
             git_commit_message.clone(),
             git_dirty,
             description.as_deref(),
             tako_config.get_merged_vars(&env),
             tako_config.images.clone(),
-            app_dir,
+            "app".into(),
             resolve_configured_workflow_run(&tako_config)?,
             tako_config.workflows.retention_ms,
         );
-        manifest.container_file = tako_config.container.clone();
         manifest.container_image = tako_config.image.clone();
-        if manifest.container_image.is_some() {
-            // A registry image has no build context. Its optional public files live at the archive root.
-            manifest.app_dir.clear();
-        }
         manifest.container_options = tako_config.container_options.clone();
         manifest.sdk = container_release_sdk(&tako_config, &eff_app_dir, &source_root);
         if let Some(compose) = &tako_config.compose {
@@ -144,14 +125,14 @@ pub(super) async fn prepare_build_phase(
             ssl: deploy_ssl,
         } = deployment_bindings(&tako_config, &env)?;
 
-        let artifacts_by_target = build_container_target_artifacts(
+        let (version, artifacts_by_target) = container::build_container_target_artifacts(
             &project_dir,
             &source_root,
             &cache_dir,
-            &manifest,
-            &version,
+            manifest,
+            &tako_config,
             &build_groups,
-            task_tree.clone(),
+            task_tree.as_ref(),
         )
         .await?;
 
@@ -165,11 +146,17 @@ pub(super) async fn prepare_build_phase(
             manifest_main: "container".to_string(),
             deploy_storages,
             deploy_ssl,
-            use_unified_target_process: true,
             artifacts_by_target,
         });
     }
 
+    let is_prebuilt = prebuilt::is_prebuilt(runtime_adapter, &tako_config);
+    let version = if is_prebuilt {
+        // The prebuilt release derives its version from the selected output.
+        String::new()
+    } else {
+        resolve_deploy_version(&executor, &source_root).map_err(|e| e.to_string())?
+    };
     let explicit_start = explicit_start_command(&tako_config);
     let mut build_preset = if explicit_start.is_some() {
         BuildPreset {
@@ -320,7 +307,6 @@ pub(super) async fn prepare_build_phase(
             manifest_main,
             deploy_storages,
             deploy_ssl,
-            use_unified_target_process: false,
             artifacts_by_target,
         });
     }
@@ -431,7 +417,6 @@ pub(super) async fn prepare_build_phase(
         },
         deploy_storages,
         deploy_ssl,
-        use_unified_target_process: false,
         artifacts_by_target,
     })
 }

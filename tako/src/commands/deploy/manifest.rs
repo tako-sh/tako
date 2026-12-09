@@ -4,7 +4,7 @@ use std::path::{Component, Path};
 use crate::build::{BuildAdapter, BuildError, BuildExecutor};
 use crate::config::TakoToml;
 
-#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub(super) struct DeployArchiveManifest {
     pub(super) protocol_version: u32,
     #[serde(default)]
@@ -32,7 +32,7 @@ pub(super) struct DeployArchiveManifest {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) app_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) container_file: Option<String>,
+    pub(super) container_image_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) container_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -247,7 +247,7 @@ pub(super) fn build_deploy_archive_manifest(
         commit_message,
         git_dirty,
         app_dir,
-        container_file: None,
+        container_image_id: None,
         container_image: None,
         compose: None,
         container_options: Default::default(),
@@ -260,7 +260,6 @@ pub(super) fn build_container_deploy_archive_manifest(
     app_name: &str,
     environment: &str,
     version: &str,
-    container_file: &str,
     idle_timeout: u32,
     commit_message: Option<String>,
     git_dirty: Option<bool>,
@@ -291,7 +290,7 @@ pub(super) fn build_container_deploy_archive_manifest(
         commit_message,
         git_dirty,
         app_dir,
-        container_file: Some(container_file.to_string()),
+        container_image_id: None,
         container_image: None,
         compose: None,
         container_options: Default::default(),
@@ -419,7 +418,7 @@ mod tests {
         assert_eq!(manifest.description, "feat: ship it");
         assert_eq!(manifest.git_dirty, Some(false));
         assert_eq!(manifest.release_kind, DeployReleaseKind::Native);
-        assert_eq!(manifest.container_file, None);
+        assert_eq!(manifest.container_image_id, None);
         assert_eq!(
             manifest.workflow_retention_ms,
             Some(tako_workflows::DEFAULT_RETENTION_MS)
@@ -432,7 +431,6 @@ mod tests {
             "my-app",
             "production",
             "v123",
-            "Dockerfile",
             300,
             Some("feat: ship it".to_string()),
             Some(false),
@@ -446,7 +444,7 @@ mod tests {
 
         assert_eq!(manifest.description, "Ship container update");
         assert_eq!(manifest.release_kind, DeployReleaseKind::Container);
-        assert_eq!(manifest.container_file.as_deref(), Some("Dockerfile"));
+        assert_eq!(manifest.container_image_id, None);
         assert_eq!(manifest.container_options.port, 3000);
         assert_eq!(manifest.app_dir, "apps/web");
         assert_eq!(
@@ -475,7 +473,6 @@ mod tests {
             "my-app",
             "production",
             "v123",
-            "Dockerfile",
             300,
             None,
             None,

@@ -21,7 +21,7 @@ Same VPS instinct. Different control surface.
 | ------------------ | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | Primary interface  | Web dashboard, plus CLI                                                          | CLI-first, config in `tako.toml`                                                                 |
 | Runtime model      | Docker containers on Docker Swarm                                                | Native Bun, Node, and Go processes by default; Podman containers when `container = "Dockerfile"` |
-| Deploy input       | `captain-definition`, tar upload, Dockerfile/image, CI action, or dashboard flow | `tako deploy` builds locally, uploads over SFTP, or packages source for a container release      |
+| Deploy input       | `captain-definition`, tar upload, Dockerfile/image, CI action, or dashboard flow | `tako deploy` ships native executables or Linux images over signed private HTTP      |
 | Proxy/TLS          | nginx plus Let's Encrypt integration                                             | Pingora proxy with Let's Encrypt or Cloudflare SSL modes                                         |
 | Secrets/config     | App environment variables in CapRover app config                                 | Encrypted project secrets, injected through SDK bootstrap data                                   |
 | Local dev          | Bring your own local workflow                                                    | Built-in [`tako dev`](/docs/development/) with HTTPS, local DNS, logs, and SDK runtime           |
@@ -67,7 +67,7 @@ tako logs --env production --tail
 
 The server is still doing real platform work. It runs the Pingora proxy, terminates TLS, tracks app instances, performs health checks, stores secrets encrypted server-side, streams logs, and rolls releases forward only after fresh instances are healthy. But the source of truth is the repo plus the CLI, not a browser dashboard database.
 
-The native deploy path is the other big difference. CapRover is Docker-first. Tako defaults to native processes for the runtimes it knows deeply: Bun, Node, and Go. A deploy builds locally, uploads a compressed artifact over SFTP, runs production install when needed, and starts the app directly under `tako-server`. The [deployment docs](/docs/deployment/) spell out the full release flow.
+The native deploy path is the other big difference. CapRover is Docker-first. Tako defaults to native processes for the runtimes it knows deeply: Bun and Go. A deploy builds locally, uploads a compressed artifact over signed private HTTP, and starts the executable under `tako-server`. The [deployment docs](/docs/deployment/) spell out the full release flow.
 
 That matters for small VPS apps because most of them do not need a container boundary. They need a good proxy, HTTPS, secrets, logs, health checks, and a reliable rolling update.
 
@@ -96,7 +96,7 @@ container = "Dockerfile"
 dev = ["go", "run", "."]
 ```
 
-With `container = "Dockerfile"`, production deploys package source for a container release. The server builds the image with Podman, starts HTTP containers from the image defaults, and still keeps Tako routing, TLS, secrets, logs, and rolling updates around it. Containers are not the default abstraction, but they are available when they are the honest fit.
+With `container = "Dockerfile"`, the deploy client builds a Linux image. The server imports it into Podman, starts HTTP containers from the image defaults, and still keeps Tako routing, TLS, secrets, logs, and rolling updates around it. Containers are not the default abstraction, but they are available when they are the honest fit.
 
 ## Platform Primitives, Not Just App Starts
 

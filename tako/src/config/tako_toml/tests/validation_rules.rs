@@ -211,7 +211,7 @@ container = "Dockerfile"
 run = "bun run build"
 "#;
     let err = TakoToml::parse(build).unwrap_err();
-    assert!(err.to_string().contains("cannot use [build]"));
+    assert!(err.to_string().contains("support only build.include"));
 
     let build_stages = r#"
 container = "Dockerfile"

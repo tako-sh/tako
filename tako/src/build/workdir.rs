@@ -1,4 +1,4 @@
-use std::path::{Component, Path};
+use std::path::{Path, PathBuf};
 
 use super::BuildError;
 
@@ -11,53 +11,8 @@ pub fn create_workdir(source_root: &Path, workdir: &Path) -> Result<(), BuildErr
     if workdir.exists() {
         std::fs::remove_dir_all(workdir)?;
     }
-    std::fs::create_dir_all(workdir)?;
-
-    let mut walker = ignore::WalkBuilder::new(source_root);
-    let walk_root = source_root.to_path_buf();
-    walker
-        .hidden(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .parents(true)
-        .require_git(false)
-        .filter_entry(move |entry| {
-            entry
-                .path()
-                .strip_prefix(&walk_root)
-                .is_ok_and(|relative| !should_force_exclude(relative))
-        });
-
-    for entry in walker.build() {
-        let entry = entry.map_err(|e| BuildError::ArchiveError(e.to_string()))?;
-        let path = entry.path();
-        let relative = path.strip_prefix(source_root).map_err(|e| {
-            BuildError::ArchiveError(format!(
-                "Failed to compute relative path for {}: {}",
-                path.display(),
-                e
-            ))
-        })?;
-
-        if relative.as_os_str().is_empty() {
-            continue;
-        }
-
-        let dest = workdir.join(relative);
-        if let Some(ft) = entry.file_type() {
-            if ft.is_dir() {
-                std::fs::create_dir_all(&dest)?;
-            } else if ft.is_file() {
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::copy(path, &dest)?;
-            }
-        }
-    }
-
-    Ok(())
+    tako_compose::build_context::copy_selected(source_root, workdir, &[PathBuf::new()])
+        .map_err(BuildError::ArchiveError)
 }
 
 /// Remove the workdir directory.
@@ -65,18 +20,7 @@ pub fn cleanup_workdir(workdir: &Path) {
     let _ = std::fs::remove_dir_all(workdir);
 }
 
-pub(super) fn should_force_exclude(relative_path: &Path) -> bool {
-    for component in relative_path.components() {
-        if let Component::Normal(name) = component {
-            match name.to_str() {
-                Some(".git") | Some(".tako") | Some("node_modules") => return true,
-                Some(name) if name.starts_with(".env") => return true,
-                _ => {}
-            }
-        }
-    }
-    false
-}
+pub(super) use tako_compose::build_context::excluded as should_force_exclude;
 
 #[cfg(test)]
 mod tests {

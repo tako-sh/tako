@@ -725,6 +725,7 @@ async fn deploy_rejects_protocol_mismatch_before_registering_app() {
         serde_json::to_vec_pretty(&serde_json::json!({
             "protocol_version": tako_core::PROTOCOL_VERSION + 1,
             "release_kind": "container",
+            "container_image": "docker.io/library/alpine:latest",
             "idle_timeout": 300,
         }))
         .unwrap(),
@@ -900,6 +901,7 @@ async fn deploy_clients_cannot_add_a_route_overlapping_another_app_environment()
         serde_json::json!({
             "protocol_version": tako_core::PROTOCOL_VERSION,
             "release_kind": "container",
+            "container_image": "docker.io/library/alpine:latest",
             "idle_timeout": 300,
         })
         .to_string(),

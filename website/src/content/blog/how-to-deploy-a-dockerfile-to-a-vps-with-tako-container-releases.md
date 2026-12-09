@@ -11,7 +11,7 @@ Tako still does not default to Docker. Native releases are faster, smaller, and 
 
 But sometimes your app is already shaped like a container. Maybe it needs system packages. Maybe the runtime is not a native Tako runtime yet. Maybe your team already has a carefully tuned Dockerfile and you just want the VPS deploy experience around it.
 
-That is what container releases are for. Set `container = "Dockerfile"` in `tako.toml`, and [`tako deploy`](/docs/deployment/) packages your source, uploads it to your server, builds the image there with Podman, and runs it behind the same Tako routing, TLS, secrets, logs, and rolling update machinery as the rest of your apps.
+That is what container releases are for. Set `container = "Dockerfile"` in `tako.toml`, and [`tako deploy`](/docs/deployment/) builds for the target Linux architecture with Docker Buildx, uploads the image, and runs it with Podman behind the same Tako routing, TLS, secrets, logs, and rolling update machinery as the rest of your apps.
 
 ## Start With A Tako-Shaped App
 
@@ -103,7 +103,7 @@ main = "app"
 run = "go build -o app ."
 ```
 
-For a container release, the Dockerfile owns the production build. Tako will reject `main`, `start`, `assets`, `[build]`, and `[[build_stages]]` alongside `container` so there is only one build contract to reason about. The [`tako.toml` reference](/docs/tako-toml/) has the full schema and the current container-release limits.
+For a container release, the Dockerfile owns the production build. Tako will reject `main`, `start`, `assets`, native build commands, and `[[build_stages]]` alongside `container` so there is only one build contract to reason about. The [`tako.toml` reference](/docs/tako-toml/) has the full schema and the current container-release limits.
 
 Local development stays boring on purpose:
 
@@ -133,22 +133,22 @@ Here is the flow:
 direction: right
 
 laptop: "Laptop\nsource + tako.toml" {style.fill: "#FFF9F4"; style.stroke: "#2F2A44"; style.font-size: 16}
-archive: "Source archive\nDockerfile + .dockerignore" {style.fill: "#9BC4B6"; style.font-size: 16}
+archive: "Image archive\nLinux target" {style.fill: "#9BC4B6"; style.font-size: 16}
 server: "VPS\ntako-server" {style.fill: "#E88783"; style.font-size: 16}
-image: "Podman build\ntako/app-env:version" {style.fill: "#9BC4B6"; style.font-size: 16}
+image: "Imported image\nOCI config digest" {style.fill: "#9BC4B6"; style.font-size: 16}
 instance: "HTTP container\nHOST=0.0.0.0 PORT=3000" {style.fill: "#FFF9F4"; style.stroke: "#2F2A44"; style.font-size: 16}
 proxy: "Pingora proxy\nTLS + routing" {style.fill: "#E88783"; style.font-size: 16}
 internet: "https://container.example.com" {style.fill: "#FFF9F4"; style.stroke: "#2F2A44"; style.font-size: 16}
 
 laptop -> archive: "tako deploy"
 archive -> server: "upload"
-server -> image: "build"
+server -> image: "verify + import"
 image -> instance: "start + probe"
 instance -> proxy: "healthy"
 proxy -> internet: "serve"
 ```
 
-On the server, `tako-server` builds the image from the uploaded app directory, tags it as `tako/{app}-{env}:{version}`, starts HTTP containers from the image's Dockerfile defaults, and publishes each one on `127.0.0.1:<assigned-port>:3000`. Pingora terminates HTTPS and routes public traffic only to healthy instances.
+On the server, `tako-server` verifies and imports the uploaded Linux image, starts HTTP containers from the image's Dockerfile defaults, and publishes each one on `127.0.0.1:<assigned-port>:3000`. Pingora terminates HTTPS and routes public traffic only to healthy instances.
 
 That means a Dockerfile-shaped app still gets the usual Tako deploy behavior:
 
@@ -167,7 +167,7 @@ Container releases are deliberately small in v0. The shape is easy to remember:
 | Rule                         | Why it exists                                                                   |
 | ---------------------------- | ------------------------------------------------------------------------------- |
 | `container` path is relative | The container file must stay inside the app directory                           |
-| Dockerfile owns production   | No `main`, `start`, `assets`, `[build]`, or `[[build_stages]]` at the same time |
+| Dockerfile owns production   | Use `build.include` for files needed outside the image |
 | Container listens on `3000`  | Tako maps an internal loopback port to container port `3000`                    |
 | Use the Tako SDK             | Health checks, secrets, storages, and internal status depend on the SDK         |
 | Secrets are not env vars     | They arrive inside `TAKO_BOOTSTRAP_DATA`, then the SDK exposes them safely      |

@@ -263,7 +263,7 @@ volumes:
             )]),
         )
         .unwrap();
-        runtime.prepare(version).await.unwrap();
+        runtime.prepare(&runtime.directory).await.unwrap();
         runtimes.push(runtime);
     }
     struct Cleanup(ComposeRuntime);
@@ -546,7 +546,7 @@ services:
         }
     }
     let _cleanup = Cleanup(runtime.clone());
-    runtime.prepare("v1").await.unwrap();
+    runtime.prepare(&runtime.directory).await.unwrap();
     let server = state(dir.path(), false);
     ok(server
         .handle_command(
@@ -906,7 +906,7 @@ services:
         )]),
     )
     .unwrap();
-    private_runtime.prepare("v2").await.unwrap();
+    private_runtime.prepare(&private_release).await.unwrap();
     ok(restarted
         .prepare_deploy(
             APP,

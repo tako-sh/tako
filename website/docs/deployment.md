@@ -122,7 +122,7 @@ The [Docker section](/docker/) covers image configuration, [Dockerfiles by langu
 container = "Dockerfile"
 ```
 
-Container releases upload source and let `tako-server` build the image with Podman. HTTP containers run from the image defaults and receive `HOST=0.0.0.0`, `PORT=3000`, app vars, `TAKO_BUILD`, and `TAKO_BOOTSTRAP_DATA`.
+Dockerfile releases upload one locally built image per target architecture. Registry-image releases carry the image reference. Compose releases carry a runtime service definition, locally built service images, and registry references. Use `build.include` for any extra runtime files. Rebuild container and Compose releases when upgrading to this format. HTTP containers run from the image defaults and receive `HOST=0.0.0.0`, `PORT=3000`, app vars, `TAKO_BUILD`, and `TAKO_BOOTSTRAP_DATA`.
 
 Use a Tako SDK inside the container so secrets, storage bindings, internal status, and health-probe authentication follow the same contract as native releases. Container HTTP instances receive a persistent data mount and `TAKO_DATA_DIR`. They do not receive fd 3, fd 4, or the internal workflow socket. Plain images may opt out of the SDK contract with `container_options.sdk = false`; see [Container releases](/docker/).
 

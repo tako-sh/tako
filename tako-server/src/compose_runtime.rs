@@ -152,7 +152,7 @@ pub(crate) async fn prepare(
     let mut env = env.clone();
     env.insert("ENV".into(), manifest.environment.clone());
     ComposeRuntime::new(directory, config, env)?
-        .prepare(&manifest.version)
+        .prepare(release)
         .await
 }
 
@@ -374,7 +374,7 @@ mod tests {
             if cleanup.is_none() {
                 cleanup = Some(Cleanup(runtime.project.clone()));
             }
-            runtime.prepare("v1").await.unwrap();
+            runtime.prepare(&release).await.unwrap();
             let deploy = serde_json::from_value(json!({"command":"deploy", "app":name,
                 "version":"v1", "path":release, "routes":["delete.localhost"]}))
             .unwrap();
@@ -479,7 +479,7 @@ volumes:
                 }
             }
             let _cleanup = Cleanup(runtime.clone());
-            runtime.prepare("compose").await.unwrap();
+            runtime.prepare(&release).await.unwrap();
             let state = crate::ServerState::new(
                 dir.path().into(),
                 Arc::new(crate::tls::CertManager::new(

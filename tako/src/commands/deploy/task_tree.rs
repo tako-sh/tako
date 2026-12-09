@@ -634,7 +634,7 @@ fn cancel_pending_children(parent: &mut TaskItemState) {
 
 pub(super) fn build_artifact_target_groups(
     server_targets: &[(String, ServerTarget)],
-    use_unified_target_process: bool,
+    shared_artifact: bool,
 ) -> Vec<ArtifactBuildGroup> {
     let unique_targets: Vec<String> = server_targets
         .iter()
@@ -647,7 +647,7 @@ pub(super) fn build_artifact_target_groups(
         return Vec::new();
     }
 
-    if use_unified_target_process {
+    if shared_artifact {
         let build_target_label = unique_targets[0].clone();
         return vec![ArtifactBuildGroup {
             build_target_label,

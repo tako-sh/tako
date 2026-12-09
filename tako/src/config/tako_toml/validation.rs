@@ -586,12 +586,10 @@ fn validate_container_release_config(config: &TakoToml) -> Result<()> {
             .cwd
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
-        || !config.build.include.is_empty()
         || !config.build.exclude.is_empty()
     {
         return Err(ConfigError::Validation(
-            "container releases cannot use [build]; the Dockerfile owns production build steps"
-                .to_string(),
+            "container releases support only build.include for runtime files".to_string(),
         ));
     }
     if !config.build_stages.is_empty() {

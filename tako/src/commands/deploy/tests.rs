@@ -31,7 +31,7 @@ fn release_command_payload_pins_the_secret_snapshot() {
         ssl: tako_core::SslBinding::default(),
         force: true,
         main: "index.ts".to_string(),
-        use_unified_target_process: false,
+        is_container_release: false,
         release_command: Some("migrations/run.ts".to_string()),
         configure_bindings: true,
         server_count: 1,

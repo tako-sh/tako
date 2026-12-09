@@ -29,6 +29,7 @@ async fn run_release_executes_command_in_release_dir() {
     let manifest = serde_json::json!({
         "protocol_version": tako_core::PROTOCOL_VERSION,
         "release_kind": "container",
+        "container_image": "docker.io/library/alpine:latest",
         "main": "index.ts",
         "idle_timeout": 300,
         "app_dir": "",
@@ -109,6 +110,7 @@ async fn run_release_returns_error_on_nonzero_exit() {
     let manifest = serde_json::json!({
         "protocol_version": tako_core::PROTOCOL_VERSION,
         "release_kind": "container",
+        "container_image": "docker.io/library/alpine:latest",
         "main": "index.ts",
         "idle_timeout": 300,
         "app_dir": "",
@@ -208,6 +210,7 @@ async fn run_release_rejects_protocol_mismatch_before_executing_command() {
         serde_json::to_vec_pretty(&serde_json::json!({
             "protocol_version": tako_core::PROTOCOL_VERSION + 1,
             "release_kind": "container",
+            "container_image": "docker.io/library/alpine:latest",
             "main": "index.ts",
             "idle_timeout": 300,
             "app_dir": "",
@@ -269,6 +272,7 @@ async fn run_release_force_attempts_protocol_mismatch() {
         serde_json::to_vec_pretty(&serde_json::json!({
             "protocol_version": tako_core::PROTOCOL_VERSION + 1,
             "release_kind": "container",
+            "container_image": "docker.io/library/alpine:latest",
             "main": "index.ts",
             "idle_timeout": 300,
             "app_dir": "",
