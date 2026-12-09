@@ -12,8 +12,7 @@ extern crate self as tako;
 mod axum_shutdown_tests;
 pub mod error;
 pub mod handler;
-#[cfg(feature = "axum")]
-mod handler_http;
+pub mod internal_http;
 mod kv;
 pub mod network;
 pub mod presence;
@@ -235,7 +234,6 @@ pub fn internal_token() -> Option<&'static str> {
     bootstrap().ok().and_then(Bootstrap::token)
 }
 
-#[cfg_attr(not(feature = "axum"), allow(dead_code))]
 pub(crate) fn token_matches(expected: Option<&str>, provided: Option<&str>) -> bool {
     let (Some(expected), Some(provided)) = (expected, provided) else {
         return false;
@@ -413,10 +411,10 @@ pub mod axum {
 
     use ::axum::Router;
     use ::axum::body::Body;
-    use ::axum::http::header::{CONTENT_TYPE, HOST, HeaderName, HeaderValue};
-    use ::axum::http::{Request, StatusCode};
+    use ::axum::extract::State;
+    use ::axum::http::Request;
     use ::axum::middleware::{self, Next};
-    use ::axum::response::{IntoResponse, Response};
+    use ::axum::response::Response;
 
     pub use tako_macros::main;
 
@@ -461,7 +459,7 @@ pub mod axum {
     where
         S: Clone + Send + Sync + 'static,
     {
-        router.layer(middleware::from_fn(status_middleware))
+        router.layer(middleware::from_fn_with_state(None, internal_middleware))
     }
 
     pub async fn serve(router: Router) -> io::Result<()> {
@@ -578,10 +576,7 @@ pub mod axum {
 
     /// Install typed private network handlers alongside status probes.
     ///
-    /// The dispatcher is independent of Axum; this adapter authenticates the
-    /// internal host and bootstrap token, then invokes the registered
-    /// descriptor. An application-owned route at `/network` still serves
-    /// public traffic.
+    /// Public requests to `/network` and `/status` reach the application.
     pub fn router_with_handlers<S>(
         router: Router<S>,
         registry: Arc<crate::handler::Registry>,
@@ -589,10 +584,10 @@ pub mod axum {
     where
         S: Clone + Send + Sync + 'static,
     {
-        self::router(router.layer(middleware::from_fn_with_state(
-            registry,
-            crate::handler_http::network_middleware,
-        )))
+        router.layer(middleware::from_fn_with_state(
+            Some(registry),
+            internal_middleware,
+        ))
     }
 
     pub async fn serve_with_handlers(
@@ -602,39 +597,16 @@ pub mod axum {
         serve_router(router_with_handlers(router, registry)).await
     }
 
-    async fn status_middleware(request: Request<Body>, next: Next) -> Response {
-        let host = request
-            .headers()
-            .get(HOST)
-            .and_then(|value| value.to_str().ok());
-        if crate::is_internal_status_request(host, request.uri().path()) {
-            let request_token = request
-                .headers()
-                .get(crate::INTERNAL_TOKEN_HEADER)
-                .and_then(|value| value.to_str().ok());
-            return if crate::token_matches(crate::internal_token(), request_token) {
-                status_response()
-            } else {
-                (StatusCode::FORBIDDEN, r#"{"error":"Forbidden"}"#).into_response()
-            };
+    async fn internal_middleware(
+        State(registry): State<Option<Arc<crate::handler::Registry>>>,
+        request: Request<Body>,
+        next: Next,
+    ) -> Response {
+        use crate::internal_http::{Dispatch, dispatch};
+        match dispatch(request, registry.as_deref()).await {
+            Dispatch::Handled(response) => response.map(Body::new),
+            Dispatch::PassThrough(request) => next.run(request).await,
         }
-        next.run(request).await
-    }
-
-    fn status_response() -> Response {
-        let body = crate::status_body().to_string();
-        let mut response = (StatusCode::OK, body).into_response();
-        response
-            .headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        if let Some(token) =
-            crate::internal_token().and_then(|token| HeaderValue::from_str(token).ok())
-        {
-            response
-                .headers_mut()
-                .insert(HeaderName::from_static("x-tako-internal-token"), token);
-        }
-        response
     }
 }
 

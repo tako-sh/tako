@@ -27,7 +27,7 @@
       "type": "framework",
       "description": "tako.sh Rust SDK: bootstrap secrets, listener binding, Axum entry serving and direct network handlers with Tako internal status handling, authenticated presence, and live Stores with cached offline reads.",
       "url": "https://tako.sh/.well-known/agent-skills/tako-sdk-rust/SKILL.md",
-      "sha256": "19769dde87fc3570c601f5352dc516cc73537d234193f97095645eef78559c1b"
+      "sha256": "d77c7ff5e6702e3a552e582ee82a1c851c8f229c44a3f89d2ebfce40bbe378b6"
     }
   ]
 }

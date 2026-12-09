@@ -1,9 +1,8 @@
 use super::*;
 use crate::handler::Registry;
-use ::axum::body::to_bytes;
-use ::axum::http::Request;
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Deserialize)]
@@ -62,7 +61,7 @@ fn registry() -> Registry {
     .unwrap()
 }
 
-fn request(path: &str, method: &str, token: Option<&str>, body: Value) -> Request<Body> {
+fn request(path: &str, method: &str, token: Option<&str>, body: Value) -> Request<Full<Bytes>> {
     let mut builder = Request::builder()
         .uri(path)
         .method(method)
@@ -70,11 +69,13 @@ fn request(path: &str, method: &str, token: Option<&str>, body: Value) -> Reques
     if let Some(token) = token {
         builder = builder.header(crate::INTERNAL_TOKEN_HEADER, token);
     }
-    builder.body(Body::from(body.to_string())).unwrap()
+    builder
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap()
 }
 
-async fn json_body(response: Response) -> Value {
-    serde_json::from_slice(&to_bytes(response.into_body(), LIMIT).await.unwrap()).unwrap()
+async fn json_body(response: Response<ResponseBody>) -> Value {
+    serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
 }
 
 fn invocation(name: &str, body: Value) -> Value {
@@ -87,7 +88,7 @@ async fn unauthorized_requests_never_invoke_user_code() {
     for token in [None, Some("wrong")] {
         let response = handle_network(
             request(
-                NETWORK_PATH,
+                "/network",
                 "POST",
                 token,
                 invocation("never", json!({"user_id": "u1"})),
@@ -112,7 +113,7 @@ async fn call_dispatches_once_with_renamed_wire_fields() {
     LOOKUP_CALLS.store(0, Ordering::SeqCst);
     let response = handle_network(
         request(
-            NETWORK_PATH,
+            "/network",
             "POST",
             Some("secret"),
             invocation("lookup", json!({"user_id": "u1"})),
@@ -141,7 +142,7 @@ async fn malformed_unknown_and_unauthenticated_requests_do_not_invoke() {
         json!({"request": {"operation": "call", "input": {}}}),
     ] {
         let response = handle_network(
-            request(NETWORK_PATH, "POST", Some("secret"), body),
+            request("/network", "POST", Some("secret"), body),
             &registry,
             Some("secret"),
         )
@@ -157,7 +158,7 @@ async fn malformed_unknown_and_unauthenticated_requests_do_not_invoke() {
     }
     let response = handle_network(
         request(
-            NETWORK_PATH,
+            "/network",
             "GET",
             Some("secret"),
             invocation("never", json!({"user_id": "u1"})),
@@ -176,7 +177,7 @@ async fn invalid_input_is_reported_before_user_code_and_errors_stay_private() {
     FAIL_CALLS.store(0, Ordering::SeqCst);
     let response = handle_network(
         request(
-            NETWORK_PATH,
+            "/network",
             "POST",
             Some("secret"),
             invocation("never", json!({"user_id": 7})),
@@ -190,7 +191,7 @@ async fn invalid_input_is_reported_before_user_code_and_errors_stay_private() {
 
     let response = handle_network(
         request(
-            NETWORK_PATH,
+            "/network",
             "POST",
             Some("secret"),
             invocation("fail", json!({"user_id": "u1"})),
@@ -221,7 +222,7 @@ async fn request_and_response_limits_are_enforced() {
     LARGE_CALLS.store(0, Ordering::SeqCst);
     let oversized = json!({"name": "never", "request": {"operation": "call", "input": {"user_id": "u".repeat(LIMIT)}}});
     let response = handle_network(
-        request(NETWORK_PATH, "POST", Some("secret"), oversized),
+        request("/network", "POST", Some("secret"), oversized),
         &registry,
         Some("secret"),
     )
@@ -230,7 +231,7 @@ async fn request_and_response_limits_are_enforced() {
 
     let response = handle_network(
         request(
-            NETWORK_PATH,
+            "/network",
             "POST",
             Some("secret"),
             invocation("large", json!({"user_id": "u1"})),
@@ -243,25 +244,52 @@ async fn request_and_response_limits_are_enforced() {
     assert_eq!(LARGE_CALLS.load(Ordering::SeqCst), 1);
 }
 
-#[test]
-fn only_the_internal_host_and_network_path_are_dispatched() {
-    assert!(is_network_request(&request(
-        NETWORK_PATH,
-        "POST",
-        None,
-        Value::Null
-    )));
-    assert!(!is_network_request(&request(
-        "/",
-        "POST",
-        None,
-        Value::Null
-    )));
-    let mut external = request(NETWORK_PATH, "POST", None, Value::Null);
-    *external.headers_mut().get_mut("host").unwrap() = "example.com".parse().unwrap();
-    assert!(!is_network_request(&external));
+struct UnreadBody;
+
+impl Body for UnreadBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        panic!("polled a pass-through body")
+    }
 }
 
+#[tokio::test]
+async fn pass_through_preserves_the_original_request_without_polling() {
+    let handlers = registry();
+    for (host, uri, registry) in [
+        (Some("example.com"), "/status?probe", Some(&handlers)),
+        (Some("example.com"), "/network", Some(&handlers)),
+        (Some("app.prod.tako"), "/network", Some(&handlers)),
+        (None, "http://app.tako/status", None),
+        (Some("app.tako"), "/network", None),
+        (Some("app.tako"), "/other", Some(&handlers)),
+    ] {
+        let marker = Arc::new(());
+        let mut builder = Request::builder()
+            .uri(uri)
+            .method("PATCH")
+            .header("x-app", "keep")
+            .extension(marker.clone());
+        if let Some(host) = host {
+            builder = builder.header(HOST, host);
+        }
+        let request = builder.body(UnreadBody).unwrap();
+        let Dispatch::PassThrough(original) = dispatch(request, registry).await else {
+            panic!("claimed {host:?} {uri}");
+        };
+        assert_eq!(original.uri().to_string(), uri);
+        assert_eq!(original.method(), Method::PATCH);
+        assert_eq!(original.headers()["x-app"], "keep");
+        assert!(Arc::ptr_eq(original.extensions().get().unwrap(), &marker));
+    }
+}
+
+#[cfg(feature = "axum")]
 #[tokio::test]
 async fn composes_with_presence_and_stores_adapters() {
     use ::axum::routing::get;
@@ -279,12 +307,13 @@ async fn composes_with_presence_and_stores_adapters() {
         .uri("/")
         .method("GET")
         .header("host", "example.com")
-        .body(Body::empty())
+        .body(::axum::body::Body::empty())
         .unwrap();
     let response = app.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 }
 
+#[cfg(feature = "axum")]
 #[tokio::test]
 async fn an_application_owned_public_network_route_is_left_alone() {
     use ::axum::routing::post;
@@ -295,21 +324,21 @@ async fn an_application_owned_public_network_route_is_left_alone() {
         Arc::new(registry()),
     );
     let mut request = Request::builder()
-        .uri(NETWORK_PATH)
+        .uri("/network")
         .method("POST")
         .header("host", "example.com")
-        .body(Body::empty())
+        .body(::axum::body::Body::empty())
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), LIMIT).await.unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body[..], b"app-owned");
 
     request = Request::builder()
         .uri("/")
         .method("GET")
         .header("host", "app.tako")
-        .body(Body::empty())
+        .body(::axum::body::Body::empty())
         .unwrap();
     let response = app.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);

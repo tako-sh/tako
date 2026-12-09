@@ -52,7 +52,13 @@ signal handling to the application's own server loop.
 ## Custom Servers
 
 Use `tako::std_listener()` or `tako::listener().await` with the `tokio` feature
-when a framework owns its server loop. These helpers report readiness but do not wrap HTTP requests. For a custom Axum loop, use `tako::axum::router(app)` to retain internal status authentication. Other frameworks need their own authenticated status handler.
+to bind the listener and report readiness. For a custom Axum loop, wrap the
+app with `tako::axum::router(app)` or `router_with_handlers`. Other servers
+can call `tako::internal_http::dispatch(request, registry).await` before
+application routing. Pass `None` for internal status probes or `Some(&handlers)`
+to also handle network calls. Send `Dispatch::Handled(response)` directly and
+route the original `Dispatch::PassThrough(request)` with its body unread.
+The application controls shutdown.
 
 Secrets are available through `tako::secret("NAME")` or
 `tako::bootstrap()?.secret("NAME")`.
