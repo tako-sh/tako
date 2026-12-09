@@ -326,23 +326,21 @@ pub(super) async fn prepare_build_phase(
     }
 
     let compiler = native::compiler_identity(runtime_adapter, &eff_app_dir)?;
-    let bun_snapshot = if runtime_adapter == BuildAdapter::Bun {
-        let snapshot = native::build_tempdir(&source_root, "tako-bun-inputs-")?;
-        let workspace = snapshot.path().join("workspace");
-        crate::build::create_workdir(&source_root, &workspace)
-            .map_err(|error| format!("Snapshot Bun build source: {error}"))?;
-        let dependencies = crate::build::BunDependencies::read(&source_root, &workspace)
-            .map_err(|error| format!("Fingerprint prepared Bun dependencies: {error}"))?;
-        Some((snapshot, workspace, dependencies))
+    // Every target builds from the same files that identify this release.
+    let snapshot = native::build_tempdir(&source_root, "tako-native-inputs-")?;
+    let workspace = snapshot.path().join("workspace");
+    crate::build::create_workdir(&source_root, &workspace)
+        .map_err(|error| format!("Snapshot native build source: {error}"))?;
+    let dependencies = if runtime_adapter == BuildAdapter::Bun {
+        Some(
+            crate::build::BunDependencies::read(&source_root, &workspace)
+                .map_err(|error| format!("Fingerprint prepared Bun dependencies: {error}"))?,
+        )
     } else {
         None
     };
     let source_hash = executor
-        .compute_native_source_hash(
-            bun_snapshot
-                .as_ref()
-                .map_or(source_root.as_path(), |(_, workspace, _)| workspace),
-        )
+        .compute_native_source_hash(&workspace)
         .map_err(|error| error.to_string())?;
 
     // User-provided shell stages can read inputs outside the build workspace.
@@ -377,9 +375,9 @@ pub(super) async fn prepare_build_phase(
         &exclude_patterns,
         &tako_config,
         &env,
-        bun_snapshot
+        dependencies
             .as_ref()
-            .map(|(_, _, dependencies)| &dependencies.fingerprint),
+            .map(|dependencies| &dependencies.fingerprint),
         &build_invocation,
         &server_workflow_targets,
         &secret_names,
@@ -399,9 +397,8 @@ pub(super) async fn prepare_build_phase(
     let artifacts_by_target = build_target_artifacts(
         &project_dir,
         &source_root,
-        bun_snapshot
-            .as_ref()
-            .map(|(_, workspace, dependencies)| (workspace.as_path(), dependencies)),
+        &workspace,
+        dependencies.as_ref(),
         &cache_dir,
         &mut manifest,
         &version,

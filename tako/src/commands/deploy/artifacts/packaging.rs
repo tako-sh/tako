@@ -25,7 +25,8 @@ use super::run_local_build;
 pub(super) async fn build_target_artifacts(
     project_dir: &Path,
     source_root: &Path,
-    bun_snapshot: Option<(&Path, &BunDependencies)>,
+    snapshot: &Path,
+    dependencies: Option<&BunDependencies>,
     cache_dir: &Path,
     manifest: &mut DeployArchiveManifest,
     version: &str,
@@ -44,7 +45,7 @@ pub(super) async fn build_target_artifacts(
 ) -> Result<HashMap<String, PathBuf>, String> {
     let inputs = serde_json::to_vec(manifest).map_err(|error| error.to_string())?;
     let mut artifacts = HashMap::new();
-    let mut prepared_bun_snapshot = false;
+    let mut pending_dependencies = dependencies;
     for (index, group) in target_groups.iter().enumerate() {
         let label = &group.build_target_label;
         let target = [
@@ -86,29 +87,23 @@ pub(super) async fn build_target_artifacts(
             let result = (|| {
                 let _timer = output::timed(&format!("Native executable build ({label})"));
                 let directory = super::native::build_tempdir(source_root, "tako-native-build-")?;
-                let workspace = if let Some((snapshot, dependencies)) = bun_snapshot {
-                    if !prepared_bun_snapshot {
-                        dependencies
-                            .copy_into(source_root, snapshot)
-                            .and_then(|()| dependencies.verify(snapshot))
-                            .map_err(|error| {
-                                format!("Snapshot prepared Bun dependencies: {error}")
-                            })?;
-                        prepared_bun_snapshot = true;
-                    }
-                    if index + 1 == target_groups.len() {
-                        snapshot.to_path_buf()
-                    } else {
-                        let workspace = directory.path().join("workspace");
-                        crate::build::create_workdir(snapshot, &workspace)
-                            .and_then(|()| dependencies.copy_into(snapshot, &workspace))
-                            .map_err(|error| error.to_string())?;
-                        workspace
-                    }
+                if let Some(prepared) = pending_dependencies.take() {
+                    prepared
+                        .copy_into(source_root, snapshot)
+                        .and_then(|()| prepared.verify(snapshot))
+                        .map_err(|error| format!("Snapshot prepared Bun dependencies: {error}"))?;
+                }
+                let workspace = if index + 1 == target_groups.len() {
+                    snapshot.to_path_buf()
                 } else {
                     let workspace = directory.path().join("workspace");
-                    crate::build::create_workdir(source_root, &workspace)
+                    crate::build::create_workdir(snapshot, &workspace)
                         .map_err(|error| error.to_string())?;
+                    if let Some(prepared) = dependencies {
+                        prepared
+                            .copy_into(snapshot, &workspace)
+                            .map_err(|error| error.to_string())?;
+                    }
                     workspace
                 };
                 let app = workspace.join(&manifest.app_dir);
