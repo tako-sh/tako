@@ -10,6 +10,12 @@ fi
 # systemd owns only this disposable container's private cgroup namespace.
 test "$(cat /proc/1/cgroup)" = "0::/"
 
+# The AlmaLinux container image masks logind. Use a regular host's user
+# manager so rootless Podman's build steps can create their systemd scopes.
+if [ "$(readlink /etc/systemd/system/systemd-logind.service || true)" = /dev/null ]; then
+  systemctl --root=/ unmask systemd-logind.service
+fi
+
 if ! getent group tako >/dev/null 2>&1; then
   groupadd --system tako
 fi

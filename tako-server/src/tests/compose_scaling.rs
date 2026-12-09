@@ -224,7 +224,7 @@ async fn compose_service_scaling_survives_deploy_restart_and_failed_commit() {
             serde_json::json!({
                 "protocol_version":tako_core::PROTOCOL_VERSION, "release_kind":"compose",
                 "app_name":"scale", "environment":"production", "version":version,
-                "runtime":"compose", "main":"", "idle_timeout":300, "compose":compose,
+                "idle_timeout":300, "compose":compose,
             })
             .to_string(),
         )
@@ -517,7 +517,7 @@ services:
         serde_json::json!({
             "protocol_version":tako_core::PROTOCOL_VERSION, "release_kind":"compose",
             "app_name":"scale", "environment":"production", "version":"v1",
-            "runtime":"compose", "main":"", "idle_timeout":300, "compose":compose,
+            "idle_timeout":300, "compose":compose,
         })
         .to_string(),
     )

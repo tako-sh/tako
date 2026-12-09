@@ -190,7 +190,7 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
         serde_json::json!({
             "protocol_version":tako_core::PROTOCOL_VERSION, "release_kind":"compose",
             "app_name":"sdk", "environment":"production", "version":"v1",
-            "runtime":"compose", "main":"", "idle_timeout":300, "compose":compose,
+            "idle_timeout":300, "compose":compose,
             "env_vars":{"TAKO_BUILD":"v1"},
         })
         .to_string(),

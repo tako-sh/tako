@@ -230,11 +230,16 @@ mod tests {
             )
             .unwrap(),
         };
-        std::fs::write(release.join("app.json"), json!({
-            "protocol_version":tako_core::PROTOCOL_VERSION,
-            "release_kind":"compose", "app_name":"compose", "environment":"production",
-            "version":"v1", "runtime":"compose", "main":"", "idle_timeout":300, "compose":config,
-        }).to_string()).unwrap();
+        std::fs::write(
+            release.join("app.json"),
+            json!({
+                "protocol_version":tako_core::PROTOCOL_VERSION,
+                "release_kind":"compose", "app_name":"compose", "environment":"production",
+                "version":"v1", "idle_timeout":300, "compose":config,
+            })
+            .to_string(),
+        )
+        .unwrap();
         std::fs::write(
             release.join("compose.yaml"),
             include_str!("../../e2e/fixtures/compose/web-worker/compose.yaml"),
@@ -355,7 +360,7 @@ mod tests {
                 json!({
                     "protocol_version":tako_core::PROTOCOL_VERSION, "release_kind":"compose",
                     "app_name":"delete-compose", "environment":"production", "version":"v1",
-                    "runtime":"compose", "main":"", "idle_timeout":300, "compose":config,
+                    "idle_timeout":300, "compose":config,
                 })
                 .to_string(),
             )
@@ -410,6 +415,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[tokio::test]
     #[ignore = "requires Docker Compose, Python 3, and shared host/container loopback and project paths"]
     async fn leaving_compose_stops_background_services_and_failed_native_deploy_restores_them() {
@@ -429,11 +435,16 @@ mod tests {
                 )
                 .unwrap(),
             };
-            std::fs::write(release.join("app.json"), json!({
-                "protocol_version":tako_core::PROTOCOL_VERSION,
-                "release_kind":"compose", "app_name":"transition", "environment":"production",
-                "version":"compose", "runtime":"compose", "main":"", "idle_timeout":300, "compose":config,
-            }).to_string()).unwrap();
+            std::fs::write(
+                release.join("app.json"),
+                json!({
+                    "protocol_version":tako_core::PROTOCOL_VERSION,
+                    "release_kind":"compose", "app_name":"transition", "environment":"production",
+                    "version":"compose", "idle_timeout":300, "compose":config,
+                })
+                .to_string(),
+            )
+            .unwrap();
             std::fs::write(release.join("compose.yaml"), r#"
 services:
   web:
@@ -506,18 +517,14 @@ volumes:
             // stack, including the worker that was stopped for the transition.
             for version in ["broken", "native"] {
                 let native = crate::release::app_release_root(dir.path(), app_name, version);
-                std::fs::create_dir_all(&native).unwrap();
-                std::fs::write(
-                    native.join("app.json"),
-                    json!({
-                        "protocol_version":tako_core::PROTOCOL_VERSION,
-                        "app_name":"transition", "environment":"production", "version":version,
-                        "runtime":"go", "main":"server.py", "idle_timeout":300,
-                        "start":["/usr/bin/python3", "{main}"],
-                    })
-                    .to_string(),
-                )
-                .unwrap();
+                crate::tests::write_release_manifest(
+                    &native,
+                    "native",
+                    "server.py",
+                    &["python3", "{main}"],
+                    None,
+                    300,
+                );
                 std::fs::write(
                     native.join("server.py"),
                     if version == "broken" {
@@ -543,10 +550,14 @@ server.serve_forever()
                 )
                 .unwrap();
             }
-            assert!(matches!(
-                state.handle_command(deploy("broken")).await,
-                Response::Error { .. }
-            ));
+            let broken = state.handle_command(deploy("broken")).await;
+            assert!(
+                broken
+                    .error_message()
+                    .is_some_and(|error| error
+                        .starts_with("Deploy failed; rolled back to previous release:")),
+                "the failed native startup must reach the rollback path"
+            );
             assert!(app.config.read().compose.is_some());
             assert_eq!(app.config.read().version, "compose");
             let restored = runtime.containers().await.unwrap();

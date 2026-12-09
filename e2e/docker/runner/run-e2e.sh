@@ -1319,7 +1319,10 @@ run_universal_http_checks() {
   fi
 
   if [[ "$response_kind" == "html" ]]; then
-    mapfile -t html_asset_paths < <(grep -aEo "/[^\"'[:space:]>]+\\.(js|mjs|css)(\\?[^\"'[:space:]>]+)?" "$root_body" | sort -u)
+    mapfile -t html_asset_paths < <(
+      grep -aiEo "[[:space:]](src|href)=[\"']/[^\"'[:space:]>]+\.(js|mjs|css)(\?[^\"'[:space:]>]*)?[\"']" "$root_body" |
+        sed -E 's/^[^=]*=.(.*).$/\1/' | sort -u
+    )
     if (( ${#html_asset_paths[@]} > 0 )); then
       for asset_path in "${html_asset_paths[@]}"; do
         check_http_ok_optional "$server_host" "$route_host" "$asset_path" "Compiled asset"
