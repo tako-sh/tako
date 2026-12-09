@@ -216,13 +216,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires Docker Compose and shared build paths"]
+    #[ignore = "requires Docker Compose and registry access"]
     async fn first_compose_prepare_uses_incoming_secrets_without_committing_them() {
         let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
         let app = "compose/production";
         let data = crate::release::ensure_app_runtime_data_dirs(dir.path(), app).unwrap();
         let release = crate::release::app_release_root(dir.path(), app, "v1");
-        std::fs::create_dir_all(&release).unwrap();
+        let app_dir = release.join("app");
+        std::fs::create_dir_all(&app_dir).unwrap();
         let config = ComposeConfig {
             file: "compose.yaml".into(),
             services: serde_json::from_value(
@@ -235,19 +236,22 @@ mod tests {
             json!({
                 "protocol_version":tako_core::PROTOCOL_VERSION,
                 "release_kind":"compose", "app_name":"compose", "environment":"production",
-                "version":"v1", "idle_timeout":300, "compose":config,
+                "version":"v1", "idle_timeout":300, "compose":config, "app_dir":"app",
             })
             .to_string(),
         )
         .unwrap();
         std::fs::write(
-            release.join("compose.yaml"),
-            include_str!("../../e2e/fixtures/compose/web-worker/compose.yaml"),
-        )
-        .unwrap();
-        std::fs::write(
-            release.join("Dockerfile"),
-            "FROM docker.io/library/busybox:1.37\nCMD [\"httpd\",\"-f\",\"-p\",\"8080\"]\n",
+            app_dir.join("compose.yaml"),
+            r#"services:
+  web:
+    image: docker.io/library/busybox:1.37
+    expose: ["8080"]
+    command: ["httpd", "-f", "-p", "8080"]
+    environment:
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+    x-tako: {envs: {production: {route: fixture.localhost}}}
+"#,
         )
         .unwrap();
         let state = crate::ServerState::new(
@@ -279,11 +283,11 @@ mod tests {
             .await;
         assert!(
             matches!(prepared, tako_core::Response::Ok { .. }),
-            "Compose preparation with incoming secrets must succeed"
+            "Compose preparation with incoming secrets failed: {prepared:?}"
         );
         assert!(state.state_store.get_secrets(app).unwrap().is_empty());
         let runtime = ComposeRuntime::new(
-            release,
+            app_dir,
             config,
             HashMap::from([
                 (TAKO_APP_DATA_DIR_ENV.into(), data.app.display().to_string()),

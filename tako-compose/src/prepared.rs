@@ -2,13 +2,14 @@
 //! app-writable release. Only source text and image identities are persisted;
 //! interpolated environments remain in memory.
 use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
+use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::{ComposeRuntime, digest, write_private};
@@ -246,39 +247,34 @@ fn copy_tree(
     }
     // Walk through directory descriptors. No path component can be exchanged
     // for a symlink between validation and opening a source file.
-    for entry in std::fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))
-        .map_err(|e| e.to_string())?
-    {
+    for entry in Dir::read_from(directory).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
         budget.entries = budget
             .entries
             .checked_sub(1)
             .ok_or("Compose source exceeds 100,000 entries")?;
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name();
-        // Ignore the server's shared log symlink. A real directory named
-        // logs under the app can still be an explicitly staged runtime input.
-        if depth == 0
-            && name == "logs"
-            && entry.file_type().map_err(|e| e.to_string())?.is_symlink()
-        {
-            continue;
+        // Only the server's top-level logs symlink is exempt from the snapshot.
+        if depth == 0 && name.to_bytes() == b"logs" {
+            let stat = fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| e.to_string())?;
+            if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink {
+                continue;
+            }
         }
-        let name_c = CString::new(name.as_encoded_bytes()).map_err(|e| e.to_string())?;
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                name_c.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-            )
-        };
-        if fd < 0 {
-            return Err(
-                "Compose source files must be readable and must not contain symlinks".into(),
-            );
-        }
-        let file = unsafe { File::from_raw_fd(fd) };
+        let file = fs::openat(
+            directory,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|_| "Compose source files must be readable and must not contain symlinks")?;
         let metadata = file.metadata().map_err(|e| e.to_string())?;
-        let target = destination.join(name);
+        let target = destination.join(OsStr::from_bytes(name.to_bytes()));
         if metadata.is_dir() {
             create_source_directory(&target)?;
             copy_tree(&file, &target, budget, depth + 1)?;
@@ -339,30 +335,26 @@ fn open_directory(path: &Path) -> Result<File, String> {
             Component::Normal(name) => name,
             _ => return Err("Invalid Compose source directory".into()),
         };
-        let name = CString::new(name.as_encoded_bytes()).map_err(|e| e.to_string())?;
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-            )
-        };
-        if fd < 0 {
-            return Err("Compose source directory must not contain symlinks".into());
-        }
-        directory = unsafe { File::from_raw_fd(fd) };
+        directory = fs::openat(
+            &directory,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|_| "Compose source directory must not contain symlinks")?;
     }
     Ok(directory)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ComposeConfig;
     use std::collections::HashMap;
 
     fn fixture(yaml: &str) -> (tempfile::TempDir, ComposeRuntime) {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let release = directory.path().join("release");
         std::fs::create_dir(&release).unwrap();
         std::fs::create_dir(directory.path().join("data")).unwrap();
@@ -549,7 +541,8 @@ mod tests {
                 "symlink" => std::os::unix::fs::symlink(outside, &entry).unwrap(),
                 "hardlink" => std::fs::hard_link(outside, &entry).unwrap(),
                 _ => {
-                    let entry = CString::new(entry.as_os_str().as_encoded_bytes()).unwrap();
+                    let entry =
+                        std::ffi::CString::new(entry.as_os_str().as_encoded_bytes()).unwrap();
                     assert_eq!(unsafe { libc::mkfifo(entry.as_ptr(), 0o600) }, 0);
                 }
             }

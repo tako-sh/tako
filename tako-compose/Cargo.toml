@@ -16,5 +16,6 @@ serde.workspace = true
 sha2 = "0.11"
 hex = "0.4"
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
 ignore = "0.4"
