@@ -404,7 +404,10 @@ async fn interrupted_release_deletion_restores_from_the_unchanged_archive() {
     let restored: tako_core::ReleaseUploadPlan = serde_json::from_value(data).unwrap();
     assert!(!restored.upload_required && restored.preparation_required);
     assert!(Path::new(&restored.path).join("app.json").is_file());
-    assert!(!private_inputs.exists());
+    assert_eq!(
+        std::fs::read(private_inputs.join("release.json")).unwrap(),
+        serde_json::to_vec(&plan.path).unwrap(),
+    );
     assert_eq!(
         std::fs::read(root.join("archives/v1/release.tar.zst")).unwrap(),
         std::fs::read(upload).unwrap(),
@@ -677,7 +680,11 @@ async fn release_finalization_succeeds_when_compaction_fails_and_cleanup_retries
     let current = state
         .store_uploaded_release_artifact(app, "v2", &upload)
         .unwrap();
-    // A malformed private Compose directory interrupts cleanup after the rename.
+    // Retained releases keep their prepared inputs. An abandoned tree has
+    // no archive and must retire its inputs before its version disappears.
+    let abandoned = root.join("releases/abandoned");
+    std::fs::create_dir(&abandoned).unwrap();
+    std::fs::write(abandoned.join("app.json"), b"unarchived").unwrap();
     std::fs::write(root.join("compose"), "not a directory").unwrap();
     assert!(state.finalize_release(app, "v2").await.is_ok());
     assert_eq!(
@@ -685,18 +692,7 @@ async fn release_finalization_succeeds_when_compaction_fails_and_cleanup_retries
         Path::new(&current.path)
     );
     assert!(!root.join("archives/v2/pending").exists());
-    assert!(!Path::new(&old.path).exists());
-    let removed = std::fs::read_dir(root.join("releases"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .as_encoded_bytes()
-                .starts_with(b".remove-")
-        })
-        .unwrap();
-    assert!(removed.join("tree/app.json").is_file());
+    assert!(abandoned.join("app.json").is_file());
     state.app_manager.register_app(AppConfig {
         name: "my-app".into(),
         environment: "production".into(),
@@ -710,10 +706,10 @@ async fn release_finalization_succeeds_when_compaction_fails_and_cleanup_retries
             .await
             .unwrap()
             .unwrap();
-        assert!(removed.is_dir(), "housekeeping must yield to operators");
+        assert!(abandoned.is_dir(), "housekeeping must yield to operators");
     }
     state.compact_app_releases(app).await.unwrap();
-    assert!(!removed.exists());
+    assert!(!abandoned.exists());
     assert!(!Path::new(&old.path).exists());
     assert!(root.join("archives/v1/release.tar.zst").is_file());
 }

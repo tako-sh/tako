@@ -799,16 +799,9 @@ fn remove_release(path: &Path) -> Result<(), String> {
         .parent()
         .and_then(Path::parent)
         .ok_or("Invalid release path")?;
-    let removed = path
-        .exists()
-        .then(|| stage_directory_removal(path))
-        .transpose()?
-        .map(tempfile::TempDir::keep);
+    // Keep the version discoverable for a retry if private input cleanup fails.
     tako_compose::remove_release_preparations(path, &app_root.join("data/app"))?;
-    if let Some(removed) = removed {
-        std::fs::remove_dir_all(removed).map_err(|error| error.to_string())?;
-    }
-    Ok(())
+    remove_expanded_release(path)
 }
 
 fn remove_directory(path: &Path) -> Result<(), String> {
