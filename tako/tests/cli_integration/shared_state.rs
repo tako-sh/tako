@@ -92,6 +92,30 @@ fn protected_directory(path: &Path) {
     }
 }
 
+fn read_post(stream: &mut impl Read, limit: usize) -> (String, Vec<u8>) {
+    let mut headers = Vec::new();
+    while !headers.ends_with(b"\r\n\r\n") && headers.len() < 16 * 1024 {
+        let mut byte = [0];
+        if stream.read_exact(&mut byte).is_err() {
+            break;
+        }
+        headers.push(byte[0]);
+    }
+    let headers = String::from_utf8(headers).unwrap();
+    let length = headers
+        .lines()
+        .find_map(|line| {
+            line.split_once(':')
+                .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+        })
+        .unwrap();
+    assert!(length <= limit);
+    let mut bytes = vec![0; length];
+    stream.read_exact(&mut bytes).unwrap();
+    (headers, bytes)
+}
+
 pub(super) struct ApiServer {
     directory: TempDir,
     pub(super) owner_home: PathBuf,
@@ -251,26 +275,7 @@ impl ApiServer {
                     let Ok(mut stream) = tls.accept(stream) else {
                         continue;
                     };
-                    let mut headers = Vec::new();
-                    while !headers.ends_with(b"\r\n\r\n") && headers.len() < 16 * 1024 {
-                        let mut byte = [0];
-                        if stream.read_exact(&mut byte).is_err() {
-                            break;
-                        }
-                        headers.push(byte[0]);
-                    }
-                    let headers = String::from_utf8(headers).unwrap();
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            line.split_once(':')
-                                .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                                .map(|(_, value)| value.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap();
-                    assert!(length <= tako_network::api::MAX_RPC_BYTES);
-                    let mut bytes = vec![0; length];
-                    stream.read_exact(&mut bytes).unwrap();
+                    let (headers, bytes) = read_post(&mut stream, tako_network::api::MAX_RPC_BYTES);
                     let (status, body) = if headers.starts_with("POST /v0/management/rpc ") {
                         let command: tako_core::Command = serde_json::from_slice(&bytes).unwrap();
                         let app = tako_core::deployment_app_id("demo", "production");
@@ -1639,4 +1644,206 @@ fn clear_leaves_other_pending_publications_queued() {
         .unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0]["mutation"]["address"]["name"], "ssl.cloudflare");
+}
+
+// A real CLI process is killed after the host commits its snapshot and before
+// the Install response. On retry only the normal authenticated HTTPS API exists.
+#[test]
+fn first_pairing_recovers_a_lost_install_response_without_a_token_or_issuer() {
+    use openssl::ssl::{SslAcceptor, SslFiletype, SslMethod};
+    use tako_network::invitation::InvitationToken;
+    use tako_network::pairing::{self, PairingAction, PairingRequest, PairingToken};
+
+    let api = ApiServer::new();
+    let home = &api.owner_home;
+    let mut initial = api.store.0.lock().unwrap().0.clone();
+    let owner = initial.network.initial_admin.clone();
+    let server = initial
+        .members
+        .iter()
+        .find(|member| matches!(member.kind, MemberKind::Server(_)))
+        .unwrap()
+        .clone();
+    initial.members.retain(|member| member.device_id == owner);
+    let profile_path = home
+        .join("networks")
+        .join(api.network.to_string())
+        .join(owner.to_string())
+        .join("profile.json");
+    let creator = serde_json::json!({"state":"created","request":initial.members[0].request,"snapshot":initial});
+    fs::write(&profile_path, serde_json::to_vec(&creator).unwrap()).unwrap();
+    api.store.0.lock().unwrap().0 = initial;
+    let identity = ServerIdentity::renew(api.directory.path().join("server-identity")).unwrap();
+    let paths = identity.tls_paths();
+    let leaf = openssl::x509::X509::from_pem(&fs::read(&paths.fullchain).unwrap()).unwrap();
+    let mut tls = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+    tls.set_private_key_file(&paths.private_key, SslFiletype::PEM)
+        .unwrap();
+    tls.set_certificate_chain_file(&paths.fullchain).unwrap();
+    let tls = tls.build();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let token = PairingToken {
+        token: InvitationToken::random().unwrap(),
+        pin: KeyFingerprint::of_bytes(&leaf.to_der().unwrap()),
+        endpoint: listener.local_addr().unwrap().to_string(),
+    };
+    let expected = token.token.clone();
+    let (committed, signal) = std::sync::mpsc::channel();
+    let (stop, wait) = std::sync::mpsc::channel();
+    let store = api.store.clone();
+    let worker = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let accept = || {
+            let start = std::time::Instant::now();
+            loop {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        socket.set_nonblocking(false).unwrap();
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        return tls.accept(socket);
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(20) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("pairing listener: {error}"),
+                }
+            }
+        };
+        // The wrong pin aborts TLS before any HTTP request is sent.
+        assert!(accept().is_err());
+        let mut capability = None;
+        for _ in 0..3 {
+            let mut connection = accept().unwrap();
+            let (headers, bytes) = read_post(&mut connection, MAX_BOOTSTRAP_BYTES);
+            assert!(headers.starts_with("POST /v0/pairing "));
+            let request: PairingRequest = serde_json::from_slice(&bytes).unwrap();
+            let response = match request.action {
+                PairingAction::Claim {
+                    token,
+                    network,
+                    name,
+                    owner: claimant,
+                } => {
+                    assert!(token == expected && capability.is_none());
+                    assert_eq!(claimant, owner);
+                    assert_eq!(Some(network), identity.request().network_id);
+                    assert_eq!(name, identity.request().name);
+                    capability = Some(request.resume);
+                    BootstrapResponse::Prepared {
+                        request: identity.request().clone(),
+                        server: identity.server_info().clone(),
+                    }
+                }
+                PairingAction::Answer { challenge } => {
+                    assert!(Some(request.resume) == capability);
+                    BootstrapResponse::Proof {
+                        proof: identity.answer_challenge(&challenge, now()).unwrap(),
+                    }
+                }
+                PairingAction::Install {
+                    snapshot,
+                    signature,
+                    attestation,
+                } => {
+                    assert!(Some(&request.resume) == capability.as_ref() && attestation.is_none());
+                    pairing::verify_install(&owner, &request.resume, &snapshot, &signature, now())
+                        .unwrap();
+                    let members = snapshot.effective_members(now()).unwrap();
+                    assert_eq!(members.len(), 2);
+                    assert!(members[&server.device_id].independent_root);
+                    store.0.lock().unwrap().0 = snapshot;
+                    committed.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(12)).unwrap();
+                    return; // Drop the response and destroy the bootstrap listener.
+                }
+                _ => panic!("unexpected first-server operation"),
+            };
+            let body = serde_json::to_vec(&response).unwrap();
+            write!(
+                connection,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            connection.write_all(&body).unwrap();
+            connection.flush().unwrap();
+        }
+        panic!("pairing did not reach Install");
+    });
+    let args = [
+        "network",
+        "server",
+        "add",
+        "--network",
+        "fleet",
+        "--name",
+        "edge",
+        "--token-stdin",
+    ];
+    let project = api.project("pairing");
+    let wrong = PairingToken {
+        pin: KeyFingerprint::of_bytes(b"wrong host"),
+        ..token.clone()
+    };
+    // A separate workstation state avoids mixing the deliberately bad pin into
+    // the actual claimant's journal.
+    let wrong_home = api.directory.path().join("wrong-home");
+    let create = api.run(&wrong_home, &project, &["network", "create", "fleet"], None);
+    assert!(create.status.success(), "{}", stderr_str(&create));
+    let wrong_encoded = wrong.encode().unwrap();
+    let rejected = api.run(&wrong_home, &project, &args, Some(&wrong_encoded));
+    assert!(!rejected.status.success());
+    assert!(stderr_str(&rejected).contains("pinned pairing endpoint"));
+    assert!(!stderr_str(&rejected).contains(wrong_encoded.as_str()));
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tako"));
+    command
+        .env("TAKO_HOME", home)
+        .env_remove("SSH_AUTH_SOCK")
+        .env("HOME", &project)
+        .current_dir(&project)
+        .args(["--ci", "--json"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_coverage_env(&mut command);
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(token.encode().unwrap().as_bytes())
+        .unwrap();
+    if signal.recv_timeout(Duration::from_secs(20)).is_err() {
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        panic!("installer did not commit: {}", stderr_str(&output));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    stop.send(()).unwrap();
+    worker.join().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&profile_path).unwrap()).unwrap()["state"],
+        "created"
+    );
+    let retry = api.run(
+        home,
+        &project,
+        &["network", "server", "add", "--name", "edge", "--resume"],
+        None,
+    );
+    assert!(retry.status.success(), "{}", stderr_str(&retry));
+    let result: serde_json::Value = serde_json::from_slice(&retry.stdout).unwrap();
+    assert_eq!(result["ready"], true);
+    let status = api.run(home, &project, &["network", "status", "fleet"], None);
+    assert!(status.status.success(), "{}", stderr_str(&status));
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["members"].as_object().unwrap().len(), 2);
 }

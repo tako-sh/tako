@@ -77,7 +77,7 @@ if [ -f "$TAKO_CONFIG" ]; then
   CONFIG_SERVER_NAME="$(config_get server_name)"
 fi
 
-maybe_prompt_server_name() {
+configure_server_name() {
   default_name="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo "")"
 
   # Env var takes precedence
@@ -98,22 +98,7 @@ maybe_prompt_server_name() {
     return
   fi
 
-  # Interactive prompt
-  if [ -t 0 ] 2>/dev/null; then
-    printf 'Server name (used in metrics) [%s]: ' "$default_name"
-    IFS= read -r TAKO_SERVER_NAME || TAKO_SERVER_NAME=""
-    if [ -z "$TAKO_SERVER_NAME" ]; then
-      TAKO_SERVER_NAME="$default_name"
-    fi
-  elif [ -e /dev/tty ]; then
-    printf 'Server name (used in metrics) [%s]: ' "$default_name" > /dev/tty
-    IFS= read -r TAKO_SERVER_NAME < /dev/tty || TAKO_SERVER_NAME=""
-    if [ -z "$TAKO_SERVER_NAME" ]; then
-      TAKO_SERVER_NAME="$default_name"
-    fi
-  else
-    TAKO_SERVER_NAME="$default_name"
-  fi
+  TAKO_SERVER_NAME="$default_name"
 
   if [ -n "$TAKO_SERVER_NAME" ]; then
     CONFIG_SERVER_NAME="$TAKO_SERVER_NAME"
@@ -122,6 +107,6 @@ maybe_prompt_server_name() {
   fi
 }
 
-maybe_prompt_server_name
+configure_server_name
 
 configure_public_ports

@@ -1,18 +1,21 @@
-use std::collections::BTreeMap;
-use std::net::SocketAddr;
-use std::path::Path;
+use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tako_network::api::{ApproveRequest, RpcRequest, RpcResponse};
 use tako_network::{
-    Approval, BootstrapRequest, BootstrapResponse, DeviceId, DeviceName, EnrollmentRequest,
-    MemberKind, NetworkDescriptor, NetworkPublicProfile, Permissions, RegistrySnapshot, RequestId,
-    ServerInfo, WgChallenge,
+    Approval, BootstrapResponse, DeviceId, DeviceName, EnrollmentRequest, KeyFingerprint,
+    MemberKind, NetworkDescriptor, Permissions, RegistrySnapshot, RequestId, ServerInfo,
+    WgChallenge,
 };
 
+use crate::config::LocalNetwork;
 use crate::network::{self, Profile, Result};
 use crate::output;
-use crate::ssh::{ServerInstallPorts, SshClient, SshConfig};
+use tako_network::invitation::InvitationToken;
+use tako_network::pairing::{self, PairingAction, PairingRequest, PairingToken};
+use zeroize::Zeroizing;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,125 +34,305 @@ enum Stage {
         grant: Box<ApproveRequest>,
     },
     Admitted {
+        #[serde(default)]
+        issuer: Option<DeviceId>,
         snapshot: RegistrySnapshot,
     },
 }
 
-/// The server-side rule: UDP 443 is an explicit WireGuard option independent
-/// of HTTPS, and 8787 is reserved for gossip.
-fn validate_wireguard_port(port: u16) -> Result<()> {
-    if (port < 1024 && port != 443) || port == 8787 {
-        return Err(
-            "WireGuard must use UDP 443 or a port from 1024 to 65535 other than 8787".into(),
-        );
-    }
-    Ok(())
+/// Written before the first network request. Losing a claim response cannot
+/// lose the capability needed to resume it. The installer secret is never saved.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Claim {
+    version: u8,
+    token_hash: KeyFingerprint,
+    endpoint: String,
+    pin: KeyFingerprint,
+    owner: DeviceId,
+    name: DeviceName,
+    device: Option<DeviceId>,
+    resume: Option<InvitationToken>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn add(
-    host: &str,
-    operator: &str,
-    network: &str,
-    name: Option<&str>,
-    ssh_port: u16,
-    key: Option<&Path>,
-    ports: ServerInstallPorts,
-    endpoint: Option<SocketAddr>,
-) -> Result<()> {
-    let alias = network::find_network(network)?;
-    let profile = network::load_profile(&alias)?;
-    let default_name = host.split('.').next().unwrap_or("server").replace(':', "-");
-    let name: DeviceName = name.unwrap_or(&default_name).parse()?;
-    if output::is_dry_run() {
-        output::dry_run_skip(&format!(
-            "Install and enroll server {name} ({host}) in network {}",
-            alias.alias
-        ));
-        if output::is_json() {
-            output::json_result(
-                serde_json::json!({"dry_run": true, "network": alias.alias, "server": name, "host": host, "operator": operator}),
-            )?;
+fn read_token(from_stdin: bool) -> Result<PairingToken> {
+    let encoded = if from_stdin {
+        if std::io::stdin().is_terminal() {
+            return Err("Pipe the pairing token to --token-stdin, or use the protected prompt without this flag".into());
         }
-        return Ok(());
+        let mut value = Zeroizing::new(String::new());
+        std::io::stdin()
+            .take(64 * 1024 + 1)
+            .read_to_string(&mut value)?;
+        value
+    } else {
+        if !output::is_interactive() {
+            return Err("Pipe the installer-issued pairing token to --token-stdin".into());
+        }
+        Zeroizing::new(output::password_field("One-time pairing token")?)
+    };
+    PairingToken::decode(&encoded).map_err(|_| {
+        "Invalid server pairing token. Copy the complete token printed by the server installer."
+            .into()
+    })
+}
+
+pub(super) async fn add(
+    alias: &LocalNetwork,
+    requested_name: Option<DeviceName>,
+    token_stdin: bool,
+    resume: bool,
+) -> Result<()> {
+    let token = if resume {
+        None
+    } else {
+        Some(read_token(token_stdin)?)
+    };
+    let name = match requested_name {
+        Some(name) => name,
+        None if output::is_interactive() => {
+            let history = crate::config::CliHistoryToml::load().unwrap_or_default();
+            output::TextField::new("Server name")
+                .with_placeholder("edge")
+                .suggestions(&history.server_name_suggestions())
+                .prompt()?
+                .parse()?
+        }
+        None => return Err("Pass --name when pairing noninteractively".into()),
+    };
+    // All native network and pinned pairing transports in this procedure are blocking.
+    tokio::task::block_in_place(|| enroll(alias, name, token.as_ref()))
+}
+
+/// A Created profile has no online authority to serialize independent roots.
+/// Retain this reservation across process exits until the profile becomes Active.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FirstServer {
+    name: DeviceName,
+    token_hash: KeyFingerprint,
+}
+fn load_claim(
+    directory: &Path,
+    name: DeviceName,
+    owner: &DeviceId,
+    token: Option<&PairingToken>,
+    first: Option<&FirstServer>,
+) -> Result<(PathBuf, Claim)> {
+    let prefix = format!(
+        "claim-{}-",
+        KeyFingerprint::of_bytes(name.as_str().as_bytes())
+    );
+    let token_hash: Option<KeyFingerprint> = token
+        .map(|token| token.token.hash())
+        .transpose()?
+        .map(|hash| hash.parse())
+        .transpose()?;
+    if let Some(first) = first
+        && (first.name != name
+            || token_hash
+                .as_ref()
+                .is_some_and(|hash| hash != &first.token_hash))
+    {
+        return Err(format!("The first server {} already has a pending admission. Finish it on this workstation with `tako network server add --name {} --resume`.", first.name, first.name).into());
+    }
+    let (path, claim): (_, Claim) = if let (Some(token), Some(token_hash)) = (token, token_hash) {
+        let path = directory.join(format!("{prefix}{token_hash}.json"));
+        let claim: Claim = if path.try_exists()? {
+            network::read_json(&path)?
+        } else {
+            let claim = Claim {
+                version: 0,
+                token_hash,
+                endpoint: token.endpoint.clone(),
+                pin: token.pin.clone(),
+                owner: owner.clone(),
+                name: name.clone(),
+                device: None,
+                resume: Some(InvitationToken::random()?),
+            };
+            network::write_json(&path, &claim, false)?;
+            claim
+        };
+        if claim.pin != token.pin || claim.endpoint != token.endpoint {
+            return Err(
+                "Saved enrollment does not match the address and host pin in this token".into(),
+            );
+        }
+        (path, claim)
+    } else if let Some(first) = first {
+        let path = directory.join(format!("{prefix}{}.json", first.token_hash));
+        let claim = network::read_json(&path)?;
+        (path, claim)
+    } else {
+        let mut pending = Vec::new();
+        let mut finished = Vec::new();
+        for entry in directory.read_dir()? {
+            let entry = entry?;
+            if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+                continue;
+            }
+            let claim: Claim = network::read_json(&entry.path())?;
+            if claim.resume.is_some() {
+                pending.push((entry.path(), claim));
+            } else {
+                finished.push((entry.path(), claim));
+            }
+        }
+        let mut matching = if pending.is_empty() {
+            finished
+        } else {
+            pending
+        };
+        match matching.len() {
+            1 => matching.pop().unwrap(),
+            0 => return Err(format!("No saved pairing for {name}. Run server add with the installer-issued token.").into()),
+            _ => return Err(format!("Several pairing attempts for {name} exist. Run server add with the original token to select one.").into()),
+        }
+    };
+    if claim.version != 0 || claim.owner != *owner || claim.name != name {
+        return Err("Saved pairing does not match this workstation or server name".into());
+    }
+    Ok((path, claim))
+}
+
+fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) -> Result<()> {
+    let directory = alias.profile_path()?.with_file_name("server-enrollments");
+    network::private_directory(&directory)?;
+    // Serialize the decision to use the offline creator or an online issuer.
+    let lock = network::private_file(&directory.join("enroll.lock"), true)?;
+    lock.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => {
+            "Another server pairing is in progress on this workstation".to_string()
+        }
+        std::fs::TryLockError::Error(error) => error.to_string(),
+    })?;
+    let profile = network::load_profile(alias)?;
+    let network_id = profile.snapshot().network.id.clone();
+    let own = profile.request().device_id_for(&network_id)?;
+    let first_path = directory.join("first-server.json");
+    let first = if matches!(profile, Profile::Created { .. }) && first_path.try_exists()? {
+        Some(network::read_json::<FirstServer>(&first_path)?)
+    } else {
+        None
+    };
+    let (claim_path, mut claim) = load_claim(&directory, name, &own, token, first.as_ref())?;
+    if claim.resume.is_none() {
+        let device = claim.device.as_ref().ok_or("Invalid pairing receipt")?;
+        output::hint(&format!(
+            "This token was already used to pair {} with {}",
+            claim.name, alias.alias
+        ));
+        return report_ready(alias, &profile, device, &claim.name);
+    }
+    // A lost install response may leave the new server as the only reachable
+    // authority. Its pinned management endpoint can certify the committed result
+    // even when the profile on disk still describes a creator without servers.
+    if let Some(device) = &claim.device {
+        let path = directory.join(format!("{device}.json"));
+        if path.try_exists()? {
+            let saved: Enrollment = network::read_json(&path)?;
+            if let Stage::Admitted { snapshot, .. } = &saved.stage {
+                let active = active_profile(&profile, &saved, device, snapshot)?;
+                if network::client::check_server_ready(&active, device).is_ok() {
+                    network::save_profile(&active)?;
+                    claim.resume = None;
+                    network::write_json(&claim_path, &claim, true)?;
+                    return report_ready(alias, &active, device, &claim.name);
+                }
+            }
+        }
     }
     let profile = if matches!(profile, Profile::Created { .. }) {
         profile
     } else {
-        tokio::task::block_in_place(|| network::client::refresh(&alias))?
+        network::client::refresh(alias)?
     };
-    let own = profile
-        .request()
-        .device_id_for(&profile.snapshot().network.id)?;
     if !profile.snapshot().is_full(&own, network::now()?)? {
         return Err("Full access is required to add a server".into());
     }
-    let endpoint = match endpoint {
-        Some(endpoint) => endpoint,
-        None => tokio::net::lookup_host((host.trim_matches(['[', ']']), 51820))
-            .await?
-            .next()
-            .ok_or("The server hostname has no IP address; pass --wireguard-endpoint")?,
+    let resume = claim.resume.clone().ok_or("Missing pairing capability")?;
+    let exchange = |action| -> Result<BootstrapResponse> {
+        Ok(pairing::exchange(
+            &claim.endpoint,
+            &claim.pin,
+            &PairingRequest {
+                resume: resume.clone(),
+                action,
+            },
+        )?)
     };
-    validate_wireguard_port(endpoint.port())?;
-    let mut ssh = SshClient::new(SshConfig::for_user(host, ssh_port, operator).with_key_path(key));
-    ssh.connect().await?;
-    output::info("Installing native network components");
-    ssh.install_native_tako_server(ports).await?;
-    let network_id = profile.snapshot().network.id.clone();
-    let prepared = ssh
-        .native_bootstrap(&BootstrapRequest::Prepare {
-            network: network_id.clone(),
-            name,
-            wireguard_endpoint: endpoint,
-            ssh_port,
-            https_port: ports.https_port,
-        })
-        .await?;
-    let BootstrapResponse::Prepared { request, server } = prepared else {
-        return Err("Unexpected server preparation response".into());
-    };
-    request.verify()?;
-    server.validate()?;
-    let device = request.device_id_for(&network_id)?;
-    if request.kind != tako_network::DeviceKind::Server || server.wireguard_endpoint != endpoint {
-        return Err("Prepared server identity does not match the requested endpoint".into());
-    }
-    let directory = alias
-        .profile_path()?
-        .parent()
-        .unwrap()
-        .join("server-enrollments");
-    network::private_directory(&directory)?;
-    let journal_path = directory.join(format!("{device}.json"));
-    let mut enrollment = if journal_path.try_exists()? {
-        let saved: Enrollment = network::read_json(&journal_path)?;
-        if saved.network != profile.snapshot().network
-            || saved.request != request
-            || saved.server != server
+    let previous = claim
+        .device
+        .as_ref()
+        .map(|device| directory.join(format!("{device}.json")));
+    let (device, mut enrollment) = if let Some(path) = previous.filter(|path| path.is_file()) {
+        let enrollment: Enrollment = network::read_json(&path)?;
+        let device = enrollment.request.device_id_for(&network_id)?;
+        if Some(&device) != claim.device.as_ref()
+            || enrollment.network != profile.snapshot().network
+            || enrollment.request.name != claim.name
         {
-            return Err("Saved enrollment does not match the prepared server identity".into());
+            return Err("Saved enrollment does not match the claimed server".into());
         }
-        saved
+        (device, enrollment)
     } else {
+        let action = match token {
+            Some(token) => PairingAction::Claim {
+                token: token.token.clone(),
+                network: network_id.clone(),
+                name: claim.name.clone(),
+                owner: own.clone(),
+            },
+            None => PairingAction::Resume,
+        };
+        let prepared = exchange(action).map_err(|error| format!("Could not claim server: {error}. Check the pairing address and retry with the original token. If the token expired before it was claimed, run the server installer again."))?;
+        let BootstrapResponse::Prepared { request, server } = prepared else {
+            return Err("Unexpected server preparation response".into());
+        };
+        request.verify()?;
+        server.validate()?;
+        let device = request.device_id_for(&network_id)?;
+        if request.kind != tako_network::DeviceKind::Server
+            || request.name != claim.name
+            || request.network_id.as_ref() != Some(&network_id)
+            || server.https_certificate_pem.is_none()
+        {
+            return Err(
+                "Prepared server identity does not match the claimed name or network".into(),
+            );
+        }
+        claim.device = Some(device.clone());
+        network::write_json(&claim_path, &claim, true)?;
         let now = network::now()?;
         let stage = if let Some(existing) = profile.snapshot().effective_members(now)?.get(&device)
         {
             if existing.request != request || existing.kind != MemberKind::Server(server.clone()) {
                 return Err("This server identity has a conflicting network membership".into());
             }
+            if !existing.independent_root || profile.snapshot().network.initial_admin != own {
+                return Err("This host has already been admitted. Resume pairing on the workstation that obtained its approval.".into());
+            }
             Stage::Admitted {
+                issuer: None,
                 snapshot: profile.snapshot().clone(),
             }
         } else if matches!(profile, Profile::Created { .. }) {
+            // Answer commits this host to the first-server path. Reserve the
+            // same host locally before the response can be lost.
+            if first.is_none() {
+                network::write_json(
+                    &first_path,
+                    &FirstServer {
+                        name: claim.name.clone(),
+                        token_hash: claim.token_hash.clone(),
+                    },
+                    false,
+                )?;
+            }
             let (challenge, pending) =
                 WgChallenge::begin(&request, network_id.clone(), now, now + 60)?;
-            let BootstrapResponse::Proof { proof } = ssh
-                .native_bootstrap(&BootstrapRequest::Answer {
-                    network: network_id.clone(),
-                    challenge,
-                })
-                .await?
+            let BootstrapResponse::Proof { proof } = exchange(PairingAction::Answer { challenge })?
             else {
                 return Err("Unexpected server key proof response".into());
             };
@@ -168,12 +351,13 @@ pub(super) async fn add(
                 },
             )?;
             snapshot.members.push(member);
-            Stage::Admitted { snapshot }
+            Stage::Admitted {
+                issuer: None,
+                snapshot,
+            }
         } else {
             Stage::Approval {
-                issuer: tokio::task::block_in_place(|| {
-                    network::client::available_server(&profile)
-                })?,
+                issuer: network::client::available_server(&profile)?,
                 grant: Box::new(ApproveRequest {
                     pending_id: RequestId::random()?,
                     request: request.clone(),
@@ -191,10 +375,23 @@ pub(super) async fn add(
             server,
             stage,
         };
-        network::write_json(&journal_path, &enrollment, false)?;
-        enrollment
+        let journal_path = directory.join(format!("{device}.json"));
+        if journal_path.try_exists()? {
+            let saved: Enrollment = network::read_json(&journal_path)?;
+            if saved.network != enrollment.network
+                || saved.request != enrollment.request
+                || saved.server != enrollment.server
+            {
+                return Err("Saved enrollment does not match the prepared server identity".into());
+            }
+            (device, saved)
+        } else {
+            network::write_json(&journal_path, &enrollment, false)?;
+            (device, enrollment)
+        }
     };
-    if let Stage::Approval { grant, .. } = &enrollment.stage {
+    let journal_path = directory.join(format!("{device}.json"));
+    if let Stage::Approval { issuer, grant } = &enrollment.stage {
         let effective = profile.snapshot().effective_members(network::now()?)?;
         if let Some(member) = effective.get(&device) {
             if member.request != enrollment.request
@@ -203,6 +400,7 @@ pub(super) async fn add(
                 return Err("Activated server does not match its saved enrollment".into());
             }
             enrollment.stage = Stage::Admitted {
+                issuer: Some(issuer.clone()),
                 snapshot: profile.snapshot().clone(),
             };
             network::write_json(&journal_path, &enrollment, true)?;
@@ -211,58 +409,72 @@ pub(super) async fn add(
             grant.pending_id = RequestId::random()?;
             grant.expires_at = network::now()? + 86400;
             enrollment.stage = Stage::Approval {
-                issuer: tokio::task::block_in_place(|| {
-                    network::client::available_server(&profile)
-                })?,
+                issuer: issuer.clone(),
                 grant,
             };
             network::write_json(&journal_path, &enrollment, true)?;
         }
     }
     if let Stage::Approval { issuer, grant } = &enrollment.stage {
-        let response = tokio::task::block_in_place(|| {
-            network::client::call(&profile, issuer, RpcRequest::Approve(grant.clone()))
-        })?;
+        let response = network::client::call(&profile, issuer, RpcRequest::Approve(grant.clone()))?;
         let RpcResponse::Pending(pending) = response else {
             return Err("Unexpected server approval response".into());
         };
         crate::commands::network::validate_pending_approval(&profile, issuer, grant, &pending)?;
-        let response = remote_call(
-            &ssh,
-            &profile,
-            issuer,
-            RpcRequest::Begin {
+        let relay = |action, expected_challenge: Option<&RequestId>| -> Result<RpcResponse> {
+            let BootstrapResponse::Signed { request } = exchange(action)? else {
+                return Err("Unexpected signed enrollment response".into());
+            };
+            let expected_command = match (&request.request, expected_challenge) {
+                (RpcRequest::Begin { pending_id }, None) => pending_id == &grant.pending_id,
+                (
+                    RpcRequest::Complete {
+                        pending_id,
+                        challenge_id,
+                        ..
+                    },
+                    Some(expected),
+                ) => pending_id == &grant.pending_id && challenge_id == expected,
+                _ => false,
+            };
+            if !expected_command
+                || request.network_id != network_id
+                || request.server_id != *issuer
+                || request.signer != device
+            {
+                return Err("Signed enrollment response changed its issuer or server".into());
+            }
+            let peers = network::server_members(&profile)?;
+            let member = peers
+                .get(issuer)
+                .ok_or("Enrollment issuer is no longer a server")?;
+            let MemberKind::Server(info) = &member.kind else {
+                unreachable!()
+            };
+            network::client::send(info, &request)
+        };
+        let response = relay(
+            PairingAction::Begin {
+                issuer: issuer.clone(),
                 pending_id: pending.pending_id.clone(),
             },
-        )
-        .await?;
+            None,
+        )?;
         let active = match response {
             RpcResponse::Active(active) => active,
             RpcResponse::Challenge {
                 challenge_id,
                 challenge,
             } => {
-                let BootstrapResponse::Proof { proof } = ssh
-                    .native_bootstrap(&BootstrapRequest::Answer {
-                        network: network_id.clone(),
-                        challenge,
-                    })
-                    .await?
-                else {
-                    return Err("Unexpected server key proof response".into());
-                };
-                match remote_call(
-                    &ssh,
-                    &profile,
-                    issuer,
-                    RpcRequest::Complete {
+                match relay(
+                    PairingAction::Complete {
+                        issuer: issuer.clone(),
                         pending_id: pending.pending_id,
-                        challenge_id,
-                        proof,
+                        challenge_id: challenge_id.clone(),
+                        challenge,
                     },
-                )
-                .await?
-                {
+                    Some(&challenge_id),
+                )? {
                     RpcResponse::Active(active) => active,
                     _ => return Err("Unexpected server activation response".into()),
                 }
@@ -273,76 +485,136 @@ pub(super) async fn add(
             return Err("Server activation response changed the enrollment identity".into());
         }
         enrollment.stage = Stage::Admitted {
+            issuer: Some(issuer.clone()),
             snapshot: active.snapshot,
         };
         network::write_json(&journal_path, &enrollment, true)?;
     }
-    let Stage::Admitted { snapshot } = &enrollment.stage else {
+    let Stage::Admitted {
+        issuer,
+        snapshot: admitted,
+    } = &enrollment.stage
+    else {
         unreachable!()
     };
-    let mut snapshot = snapshot.clone();
-    merge_known_records(&mut snapshot, profile.snapshot());
-    let members = snapshot.effective_members(network::now()?)?;
-    if !members.contains_key(&device) {
-        return Err(
-            "This server was revoked or its enrollment authority is no longer active".into(),
-        );
-    }
-    let trusted_servers: BTreeMap<_, _> = members
-        .into_iter()
-        .filter_map(|(id, member)| {
-            if let MemberKind::Server(info) = &member.kind {
-                Some((id, info.clone()))
-            } else {
-                None
+    let (snapshot, attestation) = match issuer {
+        Some(issuer) => {
+            let binding = pairing::binding(&resume)?;
+            let command = RpcRequest::AttestPairing {
+                device: device.clone(),
+                binding: binding.clone(),
+            };
+            let response = network::client::call(&profile, issuer, command).map_err(|error| {
+                format!("{} was admitted. Check that its issuing server is online and upgraded to support pairing attestations, then run `tako network server add --network {} --name {} --resume`: {error}", claim.name, alias.alias, claim.name)
+            })?;
+            let RpcResponse::PairingAttested {
+                snapshot,
+                signature,
+            } = response
+            else {
+                return Err("Unexpected pairing attestation response".into());
+            };
+            for known in [profile.snapshot(), admitted] {
+                if snapshot.network != known.network
+                    || !known
+                        .members
+                        .iter()
+                        .all(|member| snapshot.members.contains(member))
+                    || !known
+                        .revocations
+                        .iter()
+                        .all(|revocation| snapshot.revocations.contains(revocation))
+                {
+                    return Err("The issuing server has not synchronized this network's membership and revocations. Retry pairing with --resume after synchronization.".into());
+                }
             }
-        })
-        .collect();
-    let active = Profile::Active {
-        profile: NetworkPublicProfile {
-            request: profile.request().clone(),
-            trusted_servers,
-            snapshot: snapshot.clone(),
-        },
+            signature.verify(issuer, &device, &binding, &snapshot, network::now()?)?;
+            (snapshot, Some(signature))
+        }
+        None => (admitted.clone(), None),
     };
-    let BootstrapResponse::Installed {
-        network: installed,
-        device: installed_device,
-    } = ssh
-        .native_bootstrap(&BootstrapRequest::Install { snapshot })
-        .await?
-    else {
-        return Err("Unexpected server installation response".into());
-    };
-    if installed != network_id || installed_device != device {
-        return Err("Installed server identity does not match the approved server".into());
+    let member_matches = snapshot
+        .effective_members(network::now()?)?
+        .get(&device)
+        .is_some_and(|member| {
+            member.request == enrollment.request
+                && member.kind == MemberKind::Server(enrollment.server.clone())
+                && member.permissions.is_full()
+        });
+    if !member_matches {
+        return Err("The issuing authority did not admit the prepared server".into());
     }
-    ssh.start_native_tako_server(ports, network_id.address(&enrollment.request.wg_public_key))
-        .await?;
-    network::save_profile(&active)?;
-    if let Err(error) = tokio::task::block_in_place(|| network::state::pull(&alias, None)) {
-        output::hint(&format!(
-            "Server enrolled; refresh network state with `tako network sync`: {error}"
-        ));
-    }
-    network::server_access::save(&alias, &device, host, key)?;
-    if let Ok(mut history) = crate::config::CliHistoryToml::load() {
-        history.record_server_prompt_values(
-            &format!("{operator}@{host}"),
-            enrollment.request.name.as_str(),
-            ssh_port,
-        );
-        if let Err(error) = history.save() {
-            tracing::debug!("Could not save server prompt history: {error}");
+    let active = active_profile(&profile, &enrollment, &device, &snapshot)?;
+    let keys =
+        tako_network::LocalDeviceKeys::load(&network::keys_path(&profile.request().request_id)?)?;
+    let signature = pairing::sign_install(&keys, &resume, &snapshot)?;
+    match exchange(PairingAction::Install {
+        snapshot,
+        signature,
+        attestation,
+    }) {
+        Ok(BootstrapResponse::Installed {
+            network,
+            device: installed,
+        }) if network == network_id && installed == device => (),
+        Ok(_) => return Err("Installed server identity does not match the approved server".into()),
+        Err(error) => {
+            // A committed install hands the port to the normal network service.
+            // Ask that exact server with our new profile before reporting failure.
+            if wait_ready(&active, &device).is_err() {
+                return Err(format!("{} is admitted to {}. Could not confirm installation ({error}). Check the server services and HTTPS endpoint, then run `tako network server add --network {} --name {} --resume` on this workstation.", claim.name, alias.alias, alias.alias, claim.name).into());
+            }
         }
     }
+    network::save_profile(&active)?;
+    // The membership and its endpoint are durable before retiring the resume secret.
+    claim.resume = None;
+    network::write_json(&claim_path, &claim, true)?;
+    report_ready(alias, &active, &device, &claim.name)
+}
+
+fn wait_ready(profile: &Profile, device: &DeviceId) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        match network::client::check_server_ready(profile, device) {
+            Ok(()) => return Ok(()),
+            Err(error) if Instant::now() >= deadline => return Err(error),
+            Err(_) => std::thread::sleep(Duration::from_secs(1)),
+        }
+    }
+}
+
+fn report_ready(
+    alias: &LocalNetwork,
+    profile: &Profile,
+    device: &DeviceId,
+    name: &DeviceName,
+) -> Result<()> {
+    if !profile
+        .snapshot()
+        .effective_members(network::now()?)?
+        .contains_key(device)
+    {
+        return Err(format!("{name} was paired with {}, but its membership is no longer active. Check the network's revocations with `tako network status --network {}`.", alias.alias, alias.alias).into());
+    }
+    output::hint(&format!("Checking readiness of {name} on {}", alias.alias));
+    wait_ready(profile, device).map_err(|error| format!(
+        "{name} is paired with {} but is not ready ({error}). Check tako-network-agent and tako-server on the host and its advertised HTTPS port, then run `tako network server add --network {} --name {name} --resume`.",
+        alias.alias, alias.alias
+    ))?;
+    if let Err(error) = network::state::pull(alias, None) {
+        output::hint(&format!(
+            "Refresh network state with `tako network sync --network {}`: {error}",
+            alias.alias
+        ));
+    }
     output::success(&format!(
-        "Added {} to {}",
-        enrollment.request.name, alias.alias
+        "Paired {name} with {}. Server is ready.",
+        alias.alias
     ));
     if output::is_json() {
         output::json_result(
-            serde_json::json!({"network": alias.alias, "id": network_id, "server": device, "name": enrollment.request.name}),
+            serde_json::json!({"network": alias.alias, "id": profile.snapshot().network.id, "server": device, "name": name, "ready": true}),
         )?;
     }
     Ok(())
@@ -352,55 +624,63 @@ fn server_permissions() -> Permissions {
     Permissions::Full
 }
 
-async fn remote_call(
-    ssh: &SshClient,
+fn active_profile(
     profile: &Profile,
-    issuer: &DeviceId,
-    command: RpcRequest,
-) -> Result<RpcResponse> {
-    let member = network::server_members(profile)?
-        .remove(issuer)
-        .ok_or("Enrollment issuer is no longer a server")?;
-    let MemberKind::Server(info) = member.kind else {
-        unreachable!()
-    };
-    let BootstrapResponse::Signed { request } = ssh
-        .native_bootstrap(&BootstrapRequest::Sign {
-            network: profile.snapshot().network.id.clone(),
-            server: issuer.clone(),
-            request: command,
-        })
-        .await?
-    else {
-        return Err("Unexpected signed enrollment response".into());
-    };
-    tokio::task::block_in_place(|| network::client::send(&info, &request))
-}
-
-fn merge_known_records(snapshot: &mut RegistrySnapshot, known: &RegistrySnapshot) {
-    for member in &known.members {
-        if !snapshot.members.contains(member) {
-            snapshot.members.push(member.clone());
-        }
+    enrollment: &Enrollment,
+    device: &DeviceId,
+    snapshot: &RegistrySnapshot,
+) -> Result<Profile> {
+    let active = network::client::active_from_snapshot(profile, snapshot.clone())?;
+    let members = active.snapshot().effective_members(network::now()?)?;
+    if members.get(device).is_none_or(|member| {
+        member.request != enrollment.request
+            || member.kind != MemberKind::Server(enrollment.server.clone())
+            || !member.permissions.is_full()
+    }) {
+        return Err(
+            "This server was revoked or its enrollment authority is no longer active".into(),
+        );
     }
-    for revocation in &known.revocations {
-        if !snapshot.revocations.contains(revocation) {
-            snapshot.revocations.push(revocation.clone());
-        }
-    }
+    Ok(active)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::validate_wireguard_port;
+    use super::*;
 
     #[test]
-    fn wireguard_endpoint_accepts_udp_443_and_rejects_reserved_ports() {
-        for port in [443, 1024, 51820, 65535] {
-            assert!(validate_wireguard_port(port).is_ok(), "{port}");
-        }
-        for port in [0, 22, 80, 1023, 8787] {
-            assert!(validate_wireguard_port(port).is_err(), "{port}");
-        }
+    fn interrupted_first_admission_can_only_resume_its_original_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().canonicalize().unwrap();
+        let owner: DeviceId = "11".repeat(32).parse().unwrap();
+        let token = PairingToken {
+            endpoint: "server.example:443".into(),
+            pin: KeyFingerprint::of_bytes(b"host"),
+            token: InvitationToken::random().unwrap(),
+        };
+        let name: DeviceName = "edge".parse().unwrap();
+        let (_, claim) = load_claim(&directory, name.clone(), &owner, Some(&token), None).unwrap();
+        let first = FirstServer {
+            name: name.clone(),
+            token_hash: claim.token_hash.clone(),
+        };
+        let (_, resumed) =
+            load_claim(&directory, name.clone(), &owner, None, Some(&first)).unwrap();
+        assert!(resumed.resume == claim.resume);
+        let another = PairingToken {
+            token: InvitationToken::random().unwrap(),
+            ..token
+        };
+        assert!(load_claim(&directory, name, &owner, Some(&another), Some(&first)).is_err());
+        assert!(
+            load_claim(
+                &directory,
+                "other".parse().unwrap(),
+                &owner,
+                None,
+                Some(&first)
+            )
+            .is_err()
+        );
     }
 }

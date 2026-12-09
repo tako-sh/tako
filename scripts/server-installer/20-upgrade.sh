@@ -206,6 +206,10 @@ case "$action" in
     esac
     # Stopping the agent withdraws every peer and network SSH key first.
     if command -v systemctl >/dev/null 2>&1; then
+      if [ -f /etc/systemd/system/tako-pairing.service ]; then
+        systemctl disable --now tako-pairing-complete.path tako-pairing.service
+        systemctl stop tako-pairing-complete.service
+      fi
       systemctl stop tako-server tako-server-standby
       systemctl disable tako-server tako-server-standby 2>/dev/null || true
       if [ -f /etc/systemd/system/tako-network-agent.service ]; then
@@ -214,6 +218,7 @@ case "$action" in
     fi
     if [ "$action" = implode ]; then
       rm -f /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service /etc/systemd/system/tako-network-agent.service
+      rm -f /etc/systemd/system/tako-pairing.service /etc/systemd/system/tako-pairing-complete.path /etc/systemd/system/tako-pairing-complete.service
       rm -rf /etc/systemd/system/tako-server.service.d
       if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
     fi

@@ -260,7 +260,7 @@ pub(super) fn format_environment_not_found_error(env: &str, available: &[String]
 
 pub(super) fn format_server_not_found_error(server_name: &str) -> String {
     format!(
-        "Server '{}' not found in enrolled network membership. Run 'tako network server add --name {} <host>'.",
+        "Server '{}' not found in enrolled network membership. Run 'tako network server add --name {}'.",
         server_name, server_name
     )
 }
@@ -299,7 +299,7 @@ pub(super) fn format_server_target_metadata_error(
     }
 
     format!(
-        "Deploy target metadata check failed: {}. Remove and add each affected server again (`tako network server remove <name>` then `tako network server add --name <name> <host>`). Deploy does not probe server targets.",
+        "Deploy target metadata check failed: {}. Remove and add each affected server again (`tako network server remove <name>` then `tako network server add --name <name>`). Deploy does not probe server targets.",
         details.join("; ")
     )
 }

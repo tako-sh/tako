@@ -5,37 +5,13 @@ use tako_core::{Command, Response, ServerRuntimeInfo};
 use super::*;
 
 const MANAGEMENT_AUTH_KEYS_PATH: &str = "/opt/tako/management-authorized-keys";
+#[cfg(test)]
 pub(super) const INSTALL_SERVER_SCRIPT: &str =
     include_str!("../../../../scripts/install-tako-server.sh");
-const INSTALL_ENV_PASSTHROUGH: &[&str] = &[
-    "TAKO_SERVER_URL",
-    "TAKO_DOWNLOAD_BASE_URL",
-    "TAKO_ALLOW_INSECURE_DOWNLOAD_BASE",
-    "TAKO_REPO_OWNER",
-    "TAKO_REPO_NAME",
-    "TAKO_RELEASE_TAG",
-    "TAKO_HTTP_PORT",
-    "TAKO_HTTPS_PORT",
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ServerInstallPorts {
-    pub http_port: u16,
-    pub https_port: u16,
-}
-
 impl SshClient {
     pub async fn tako_restart(&self) -> SshResult<()> {
         self.exec_checked(&Self::tako_restart_command()).await?;
         Ok(())
-    }
-
-    pub fn run_with_root_or_sudo(shell_script: &str) -> String {
-        let escaped = shell_script.replace('\'', "'\\''");
-        format!(
-            "if [ \"$(id -u)\" -eq 0 ]; then sh -c '{0}'; elif command -v sudo >/dev/null 2>&1; then if sudo -n --preserve-env=GH_TOKEN,GITHUB_TOKEN true >/dev/null 2>&1; then sudo --preserve-env=GH_TOKEN,GITHUB_TOKEN sh -c '{0}'; else sudo sh -c '{0}'; fi; else echo \"error: this operation requires root privileges (run as root or install/configure sudo)\" >&2; exit 1; fi",
-            escaped
-        )
     }
 
     pub fn run_as_root(command: &str) -> String {
@@ -322,31 +298,6 @@ impl SshClient {
     }
 }
 
-pub(super) fn install_server_env(public_key: &str, ports: Option<ServerInstallPorts>) -> String {
-    let mut assignments = vec![
-        format!("TAKO_SSH_PUBKEY={}", shell_quote(public_key)),
-        "TAKO_RESTART_SERVICE='0'".to_string(),
-    ];
-    for key in INSTALL_ENV_PASSTHROUGH {
-        if let Ok(value) = std::env::var(key)
-            && !value.is_empty()
-        {
-            assignments.push(format!("{key}={}", shell_quote(&value)));
-        }
-    }
-    if let Some(ports) = ports {
-        assignments.push(format!(
-            "TAKO_HTTP_PORT={}",
-            shell_quote(&ports.http_port.to_string())
-        ));
-        assignments.push(format!(
-            "TAKO_HTTPS_PORT={}",
-            shell_quote(&ports.https_port.to_string())
-        ));
-    }
-    assignments.join(" ")
-}
-
 fn parse_ok_unit_response(response_str: String) -> SshResult<()> {
     let response: Response =
         serde_json::from_str(&response_str).map_err(|e| SshError::CommandFailed(e.to_string()))?;
@@ -364,45 +315,5 @@ fn parse_ok_data_response<T: serde::de::DeserializeOwned>(response_str: String) 
             serde_json::from_value(data).map_err(|e| SshError::CommandFailed(e.to_string()))
         }
         Response::Error { message, .. } => Err(SshError::CommandFailed(message)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn install_server_env_includes_authenticated_public_key() {
-        let env = install_server_env("ssh-ed25519 AAAA test@example", None);
-
-        assert!(env.contains("TAKO_SSH_PUBKEY='ssh-ed25519 AAAA test@example'"));
-    }
-
-    #[test]
-    fn install_server_env_passes_release_tag_override() {
-        let previous = std::env::var("TAKO_RELEASE_TAG").ok();
-        unsafe { std::env::set_var("TAKO_RELEASE_TAG", "v0.0.0-test") };
-
-        let env = install_server_env("ssh-ed25519 AAAA", None);
-
-        assert!(env.contains("TAKO_RELEASE_TAG='v0.0.0-test'"));
-        match previous {
-            Some(value) => unsafe { std::env::set_var("TAKO_RELEASE_TAG", value) },
-            None => unsafe { std::env::remove_var("TAKO_RELEASE_TAG") },
-        }
-    }
-
-    #[test]
-    fn install_server_env_includes_public_ports_when_provided() {
-        let env = install_server_env(
-            "ssh-ed25519 AAAA",
-            Some(ServerInstallPorts {
-                http_port: 8080,
-                https_port: 8443,
-            }),
-        );
-
-        assert!(env.contains("TAKO_HTTP_PORT='8080'"));
-        assert!(env.contains("TAKO_HTTPS_PORT='8443'"));
     }
 }

@@ -41,15 +41,29 @@ After first-time local setup, agents should inspect `tako dev list --json` befor
 
 ## Remote setup
 
-Create a native network and enroll a supported Linux server:
+Open a terminal on the Linux server and run the **On your server** command from the [landing page](https://tako.sh/).
+
+![Workstation and server install commands with individual Copy buttons](/assets/install-commands.png)
+
+```bash
+curl -fsSL https://tako.sh/install-server.sh | sudo sh
+```
+
+When the installer shows **ONE-TIME SERVER PAIRING TOKEN**, copy the entire token. It expires in 10 minutes. On your workstation, create your network and add the server.
 
 ```bash
 tako network create production
-tako network server add admin@203.0.113.10 --network production --name edge-a --wireguard-endpoint 203.0.113.10:51820
-tako network list
+tako network server add --network production --name edge
 ```
 
-Replace the example IP with your server's reachable IP. Bootstrap uses administrator SSH; subsequent management uses pinned HTTPS with this device's keys. Allow HTTPS and the configured WireGuard UDP port on the server. No external network account or workstation TUN interface is required for deployment. See [Native networks](/networks/) for firewall requirements, device enrollment, and scoped sandbox access.
+Paste the token at the prompt. The CLI checks the server’s certificate pin, admits the server, and checks readiness. Verify the connection with a synchronization and a status request.
+
+```bash
+tako network sync production
+tako status --network production --json
+```
+
+Allow inbound HTTPS (TCP 443 by default) and WireGuard (UDP 51820 by default) on your server and provider firewall. If the server is behind NAT, configure the reachable endpoints when running the installer. See [Server setup](/servers/#server-setup).
 
 For an existing external VPN setup, follow the [native re-enrollment steps](/servers/#choose-the-vpn-provider).
 

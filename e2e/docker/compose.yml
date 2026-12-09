@@ -1,5 +1,6 @@
 services:
   server-ubuntu:
+    hostname: server-ubuntu
     privileged: true
     cgroup: private
     stop_signal: SIGRTMIN+3
@@ -16,6 +17,7 @@ services:
         APT_MIRROR: ${APT_MIRROR:-}
       dockerfile: e2e/docker/server/ubuntu.Dockerfile
     volumes:
+      - e2e_pair_ubuntu:/run/e2e-pair
       - e2e_ssh_keys:/opt/e2e/keys:ro
       - ${E2E_BIN_DIR:-.e2e-bin}:/opt/e2e/bin:ro
       - ../../scripts/install-tako-server.sh:/opt/e2e/install-server.sh:ro
@@ -24,6 +26,7 @@ services:
       - ./server/entrypoint.sh:/usr/local/bin/tako-e2e-entrypoint.sh:ro
       - ./server/verify-compose-inputs.sh:/opt/e2e/verify-compose-inputs.sh:ro
   server-alma:
+    hostname: server-alma
     privileged: true
     cgroup: private
     stop_signal: SIGRTMIN+3
@@ -39,6 +42,7 @@ services:
         NO_PROXY: ${NO_PROXY:-}
       dockerfile: e2e/docker/server/alma.Dockerfile
     volumes:
+      - e2e_pair_alma:/run/e2e-pair
       - e2e_ssh_keys:/opt/e2e/keys:ro
       - ${E2E_BIN_DIR:-.e2e-bin}:/opt/e2e/bin:ro
       - ../../scripts/install-tako-server.sh:/opt/e2e/install-server.sh:ro
@@ -64,6 +68,8 @@ services:
       - server-ubuntu
       - server-alma
     volumes:
+      - e2e_pair_ubuntu:/run/e2e-pair/server-ubuntu:ro
+      - e2e_pair_alma:/run/e2e-pair/server-alma:ro
       - ../..:/workspace:ro
       - ./runner/run-e2e.sh:/usr/local/bin/run-e2e.sh:ro
       - e2e_ssh_keys:/opt/e2e/keys
@@ -72,3 +78,5 @@ services:
 
 volumes:
   e2e_ssh_keys:
+  e2e_pair_ubuntu:
+  e2e_pair_alma:

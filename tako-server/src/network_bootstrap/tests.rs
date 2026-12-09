@@ -187,6 +187,157 @@ fn prepare_answer_sign_install_and_retry_preserve_identity() {
 }
 
 #[test]
+fn pairing_installs_only_the_claim_owners_exact_first_snapshot_and_survives_a_lost_reply() {
+    use tako_network::{
+        Approval, MemberKind,
+        invitation::InvitationToken,
+        pairing::{PairingAction, PairingRequest, sign_install},
+    };
+    let f = Fixture::new();
+    let owner_keys = LocalDeviceKeys::generate().unwrap();
+    let owner = owner_keys
+        .device_id(&f.network, DeviceKind::Laptop)
+        .unwrap();
+    let token = InvitationToken::random().unwrap();
+    let resume = InvitationToken::random().unwrap();
+    let data = Directory::open(&f.data, true).unwrap();
+    data.write(
+        "pairing-state.json",
+        &serde_json::to_vec(&serde_json::json!({
+            "version":0, "token_hash":token.hash().unwrap(), "expires_at":now()+60,
+            "host":{"wireguard_endpoint":"192.0.2.10:51820","https_port":443,"ssh_port":22},
+            "claim":null
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let call = |action| {
+        crate::pairing::handle(
+            &f.data,
+            PairingRequest {
+                resume: resume.clone(),
+                action,
+            },
+            now(),
+            |req| f.call(req),
+        )
+    };
+    let BootstrapResponse::Prepared { request, server } = call(PairingAction::Claim {
+        token,
+        owner: owner.clone(),
+        network: f.network.clone(),
+        name: "edge".parse().unwrap(),
+    })
+    .unwrap() else {
+        panic!("expected prepared server")
+    };
+    let device = request.device_id_for(&f.network).unwrap();
+    let mut snapshot = RegistrySnapshot {
+        network: NetworkDescriptor {
+            name: "production".parse().unwrap(),
+            id: f.network.clone(),
+            initial_admin: owner.clone(),
+        },
+        members: vec![],
+        revocations: vec![],
+        acks: vec![],
+    };
+    let laptop = owner_keys
+        .enrollment_request(
+            Some(f.network.clone()),
+            DeviceKind::Laptop,
+            "operator".parse().unwrap(),
+        )
+        .unwrap();
+    let (challenge, pending) =
+        WgChallenge::begin(&laptop, f.network.clone(), now(), now() + 60).unwrap();
+    let proof = owner_keys
+        .answer_challenge(&challenge, &laptop, now())
+        .unwrap();
+    let member = snapshot
+        .approve(
+            pending.verify(&proof, now()).unwrap(),
+            Approval {
+                kind: MemberKind::Laptop,
+                permissions: Permissions::Full,
+                approved_by: None,
+                independent_root: false,
+                created_at: now(),
+                expires_at: None,
+                client: Some("operator".parse().unwrap()),
+            },
+        )
+        .unwrap();
+    snapshot.members.push(member);
+    let (challenge, pending) =
+        WgChallenge::begin(&request, f.network.clone(), now(), now() + 60).unwrap();
+    let BootstrapResponse::Proof { proof } = call(PairingAction::Answer { challenge }).unwrap()
+    else {
+        panic!("expected host proof")
+    };
+    let member = snapshot
+        .approve_independent_root(
+            pending.verify(&proof, now()).unwrap(),
+            Approval {
+                kind: MemberKind::Server(server),
+                permissions: Permissions::Full,
+                approved_by: None,
+                independent_root: true,
+                created_at: now(),
+                expires_at: None,
+                client: None,
+            },
+        )
+        .unwrap();
+    snapshot.members.push(member);
+    // Client access alone cannot mint records in the supplied bootstrap. Even a
+    // copied public admin identity needs a claim-specific hybrid signature.
+    let sign = |keys: &LocalDeviceKeys, snapshot: &RegistrySnapshot| PairingAction::Install {
+        snapshot: snapshot.clone(),
+        signature: sign_install(keys, &resume, snapshot).unwrap(),
+        attestation: None,
+    };
+    assert!(call(sign(&LocalDeviceKeys::generate().unwrap(), &snapshot)).is_err());
+    assert!(!data.exists(NODE_CONFIG_FILE).unwrap());
+    assert!(
+        call(PairingAction::Begin {
+            issuer: owner,
+            pending_id: tako_network::RequestId::random().unwrap()
+        })
+        .is_err()
+    );
+    // Simulate loss between the durable commit and receipt by the workstation.
+    drop(call(sign(&owner_keys, &snapshot)).unwrap());
+    let committed = NodeConfig::load(&f.data).unwrap();
+    assert_eq!(committed.server_id, device);
+    assert_eq!(committed.bootstrap, snapshot);
+    assert_eq!(
+        call(sign(&owner_keys, &snapshot)).err(),
+        Some(hyper::StatusCode::GONE)
+    );
+    assert_eq!(
+        NodeConfig::load(&f.data).unwrap().bootstrap.members.len(),
+        2
+    );
+}
+
+#[test]
+fn interrupted_private_preparation_stage_is_rebuilt_before_publishing() {
+    let f = Fixture::new();
+    let networks = f.data.join("networks");
+    let stage = networks.join(format!("pairing-stage-{}", f.network));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&stage)
+        .unwrap();
+    fs::write(stage.join("prepare-started"), b"1\n").unwrap();
+    let (request, _) = f.prepare();
+    assert!(!stage.exists());
+    assert_eq!(f.prepare().0, request);
+}
+
+#[test]
 fn mandatory_proxy_protocol_is_rejected_before_identity_creation() {
     let f = Fixture::new();
     fs::write(
@@ -237,7 +388,10 @@ fn install_rejects_invalid_members_without_creating_config_or_token() {
                 member.independent_root = false;
                 member.approved_by = Some("ab".repeat(32).parse().unwrap());
             }
-            9 => member.permissions = tako_network::Permissions::Deploy(["app/prod".parse().unwrap()].into()),
+            9 => {
+                member.permissions =
+                    tako_network::Permissions::Deploy(["app/prod".parse().unwrap()].into())
+            }
             10 => {
                 member.request = LocalDeviceKeys::generate()
                     .unwrap()

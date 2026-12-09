@@ -265,7 +265,7 @@ describe("servers add --dry-run", () => {
       ).exitCode,
     ).toBe(0);
     const { screen, exitCode } = await run(
-      ["--dry-run", "network", "server", "add", "fake.server.com", "--name", "test-srv"],
+      ["--dry-run", "network", "server", "add", "--name", "test-srv"],
       {
         cwd: tempDir,
         env: { HOME: tempDir, TAKO_HOME: takoHome },
@@ -276,7 +276,7 @@ describe("servers add --dry-run", () => {
     expect(screen).toContain("⏭");
     expect(screen).toContain("test-srv");
     expect(screen).toContain("dry run");
-    expect(screen).toContain("fake.server.com");
+    expect(screen).toContain("fleet");
   });
 });
 
@@ -291,7 +291,7 @@ describe("--dry-run --ci", () => {
       ).exitCode,
     ).toBe(0);
     const { term, exitCode } = await run(
-      ["--dry-run", "--ci", "network", "server", "add", "fake.server.com", "--name", "test-srv"],
+      ["--dry-run", "--ci", "network", "server", "add", "--name", "test-srv"],
       {
         cwd: tempDir,
         env: { HOME: tempDir, TAKO_HOME: takoHome },

@@ -33,7 +33,7 @@ A shell takes a different path. An administrator can approve a laptop for SSH, a
 
 | Operation | Connection | What to verify |
 | --- | --- | --- |
-| Enroll the first server | Administrator SSH to the Linux host | The expected server identity and endpoint enter membership |
+| Enroll the first server | Installer token over pinned HTTPS | The expected server identity and endpoint enter membership |
 | Deploy, read logs, inspect releases | Signed requests over pinned HTTPS, normally TCP 443 | The intended device can operate on the expected app and environment |
 | Open a private shell | SSH over WireGuard, normally UDP 51820 on the outside | The intended VPS answers using its enrolled host key |
 | Exchange private traffic between servers | WireGuard between reachable server endpoints | Each peer can reach the advertised address and UDP port |
@@ -42,12 +42,11 @@ A shell takes a different path. An administrator can approve a laptop for SSH, a
 
 Enroll the machines that need to communicate privately in the same network. Each app chooses its deployment hosts in its own production configuration. A shop can run on `east` and `west` while a billing app runs on a third server. They can still call each other over the private network. Omitting the server list deploys that app to every trusted server member.
 
-On the administrator's workstation, choose a short local alias such as `shop`. In this example the VPS has a reachable public IP, `203.0.113.10` stands in for that address, and `ubuntu` is its administrator SSH user. Allow direct HTTPS to the server from the machines that manage it and inbound UDP on the WireGuard endpoint from its peers. On a hosted VPS, check both the provider firewall and Linux's input rules.
+On the administrator's workstation, choose a short local alias such as `shop`. Install Tako on the VPS and copy the one-time pairing token. Allow direct HTTPS to the server from the machines that manage it and inbound UDP on the WireGuard endpoint from its peers. On a hosted VPS, check both the provider firewall and Linux's input rules.
 
 ```bash
 tako network create shop
-tako servers add ubuntu@203.0.113.10 --name east --network shop \
-  --wireguard-endpoint 203.0.113.10:51820
+tako network server add --name east --network shop
 tako network status shop --json
 ```
 

@@ -177,7 +177,26 @@ except (OSError, ValueError, network.Rejected):
 EOF
   chown root:root /usr/local/libexec/tako/network-authorized-keys
   chmod 0755 /usr/local/libexec/tako/network-authorized-keys
-  python3 -I - <<'SSH_POLICY_PY'
+  # The distro may defer host key generation until sshd first starts. The
+  # membership proof needs the host's own key even when public SSH is closed.
+  if is_enabled "$TAKO_RESTART_SERVICE"; then
+    host_key=/etc/ssh/ssh_host_ed25519_key
+    if [ ! -e "$host_key" ]; then
+      if [ -e "$host_key.pub" ]; then
+        echo 'error: Ed25519 SSH host private key is missing; restore the host key before pairing' >&2
+        return 1
+      fi
+      ssh-keygen -q -t ed25519 -N '' -f "$host_key"
+    elif [ ! -e "$host_key.pub" ]; then
+      ssh-keygen -y -f "$host_key" > "$host_key.pub"
+    fi
+  fi
+  validation_key=""
+  if [ "$SERVICE_MANAGER" = none ] && [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
+    validation_key="$tmp_extract/sshd-validation"
+    ssh-keygen -q -t ed25519 -N '' -f "$validation_key"
+  fi
+  TAKO_SSH_VALIDATION_KEY="$validation_key" python3 -I - <<'SSH_POLICY_PY'
 import glob
 import os
 from pathlib import Path
@@ -287,7 +306,10 @@ def replace(path, text, mode):
 try:
     replace(policy_path, policy, policy_mode)
     replace(config_path, updated, config_mode)
-    result = subprocess.run(['/usr/sbin/sshd', '-t'], capture_output=True)
+    command = ['/usr/sbin/sshd', '-t']
+    if validation_key := os.environ.get('TAKO_SSH_VALIDATION_KEY'):
+        command.extend(['-h', validation_key])
+    result = subprocess.run(command, capture_output=True)
     if result.returncode:
         raise RuntimeError('sshd validation failed')
 except Exception:

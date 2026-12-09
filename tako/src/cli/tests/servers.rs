@@ -1,135 +1,64 @@
 use super::*;
 
 #[test]
-fn servers_add_rejects_removed_provider_flags() {
-    for value in ["tailscale", "netbird"] {
+fn server_pairing_uses_a_protected_prompt_or_explicit_stdin() {
+    for from_stdin in [false, true] {
+        let mut args = vec![
+            "tako",
+            "network",
+            "server",
+            "add",
+            "--network",
+            "production",
+            "--name",
+            "edge",
+        ];
+        if from_stdin {
+            args.push("--token-stdin");
+        }
+        let cli = Cli::try_parse_from(args).unwrap();
+        let Some(Commands::Network(commands::network::NetworkCommands::Server(
+            server::ServerCommands::Add {
+                name, token_stdin, ..
+            },
+        ))) = cli.command
+        else {
+            panic!("expected server add")
+        };
+        assert_eq!(name.unwrap().as_str(), "edge");
+        assert_eq!(cli.network_flag.as_deref(), Some("production"));
+        assert_eq!(token_stdin, from_stdin);
+    }
+    for unexpected in [
+        "example.com",
+        "admin@example.com",
+        "placeholder-token",
+        "--vpn",
+        "--ssh-key",
+    ] {
+        assert!(Cli::try_parse_from(["tako", "network", "server", "add", unexpected]).is_err());
+    }
+}
+
+#[test]
+fn host_maintenance_accepts_explicit_ssh_settings() {
+    for operation in ["reload", "upgrade", "remove"] {
         assert!(
             Cli::try_parse_from([
                 "tako",
                 "network",
                 "server",
-                "add",
+                operation,
+                "edge",
+                "--ssh-host",
                 "edge.internal",
-                "--vpn",
-                value
+                "--ssh-port",
+                "2222",
+                "--ssh-key",
+                "/keys/maintenance"
             ])
-            .is_err()
+            .is_ok()
         );
-    }
-}
-
-#[test]
-fn servers_add_accepts_native_endpoint_with_automatic_network_selection() {
-    let cli = Cli::try_parse_from([
-        "tako",
-        "network",
-        "server",
-        "add",
-        "admin@edge.internal",
-        "--wireguard-endpoint",
-        "192.0.2.1:51820",
-    ])
-    .unwrap();
-    let Commands::Network(commands::network::NetworkCommands::Server(
-        server::ServerCommands::Add {
-            wireguard_endpoint, ..
-        },
-    )) = cli.command.unwrap()
-    else {
-        panic!("expected add")
-    };
-    assert!(cli.network_flag.is_none());
-    assert_eq!(wireguard_endpoint.unwrap().port(), 51820);
-}
-
-#[test]
-fn servers_add_defaults_to_tako_user() {
-    let cli = Cli::try_parse_from(["tako", "network", "server", "add", "example.com"]).unwrap();
-    let Commands::Network(commands::network::NetworkCommands::Server(
-        server::ServerCommands::Add { host, .. },
-    )) = cli.command.expect("command")
-    else {
-        panic!("expected Servers::Add");
-    };
-    assert_eq!(host.as_deref(), Some("example.com"));
-}
-
-#[test]
-fn servers_add_without_host_parses_for_wizard() {
-    let cli = Cli::try_parse_from(["tako", "network", "server", "add"]).unwrap();
-    let Commands::Network(commands::network::NetworkCommands::Server(
-        server::ServerCommands::Add { host, .. },
-    )) = cli.command.expect("command")
-    else {
-        panic!("expected Servers::Add");
-    };
-    assert!(host.is_none());
-}
-
-#[test]
-fn servers_add_accepts_admin_user_host_shorthand() {
-    let cli =
-        Cli::try_parse_from(["tako", "network", "server", "add", "ubuntu@example.com"]).unwrap();
-    let Commands::Network(commands::network::NetworkCommands::Server(
-        server::ServerCommands::Add { host, .. },
-    )) = cli.command.expect("command")
-    else {
-        panic!("expected Servers::Add");
-    };
-    assert_eq!(host.as_deref(), Some("ubuntu@example.com"));
-}
-
-#[test]
-fn servers_add_rejects_admin_user_flag() {
-    let result = Cli::try_parse_from([
-        "tako",
-        "network",
-        "server",
-        "add",
-        "example.com",
-        "--name",
-        "prod",
-        "--install",
-        "--admin-user",
-        "ubuntu",
-    ]);
-
-    assert!(result.is_err());
-}
-
-#[test]
-fn servers_add_install_conflicts_with_no_test() {
-    let res = Cli::try_parse_from([
-        "tako",
-        "network",
-        "server",
-        "add",
-        "example.com",
-        "--name",
-        "prod",
-        "--install",
-        "--no-test",
-    ]);
-    assert!(res.is_err());
-}
-
-#[test]
-fn servers_add_rejects_user_flag() {
-    let res = Cli::try_parse_from([
-        "tako",
-        "network",
-        "server",
-        "add",
-        "example.com",
-        "--user",
-        "root",
-    ]);
-    match res {
-        Ok(_) => panic!("expected parse failure"),
-        Err(err) => assert!(
-            err.to_string().contains("unexpected argument '--user'"),
-            "unexpected error: {err}"
-        ),
     }
 }
 

@@ -7,13 +7,27 @@ use tako_network::{BootstrapRequest, BootstrapResponse, MAX_BOOTSTRAP_BYTES};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+#[cfg(unix)]
+pub(crate) fn preflight(data_dir: &Path) -> Result<()> {
+    let host = unix::Host::production();
+    unix::validate_ingress(data_dir)?;
+    unix::read_host_key(&host)?;
+    unix::verify_binary(&host)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn local(data_dir: &Path, request: BootstrapRequest) -> Result<BootstrapResponse> {
+    unix::handle(data_dir, request, &unix::Host::production())
+}
+
 pub fn run(data_dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         exchange(
             std::io::stdin().lock(),
             std::io::stdout().lock(),
-            |request| unix::handle(data_dir, request, &unix::Host::production()),
+            |request| local(data_dir, request),
         )
     }
     #[cfg(not(unix))]
@@ -124,15 +138,35 @@ mod unix {
                     Err(error) => return Err(error.into()),
                 }
                 Directory::open(&networks, true)?;
-                let identity = ServerIdentity::prepare(
-                    networks.join(network.to_string()),
-                    network,
-                    name,
-                    wireguard_endpoint,
-                    read_host_key(host)?,
-                    ssh_port,
-                    https_port,
-                )?;
+                let destination = networks.join(network.to_string());
+                let host_key = read_host_key(host)?;
+                let prepare = |at: &Path| {
+                    ServerIdentity::prepare(
+                        at,
+                        network.clone(),
+                        name.clone(),
+                        wireguard_endpoint,
+                        host_key.clone(),
+                        ssh_port,
+                        https_port,
+                    )
+                };
+                // The bootstrap lock serializes publishers. No public keys leave
+                // the host until the complete private directory has been renamed
+                // and its parent synced. An abandoned stage was never announced.
+                let identity = if destination.try_exists()? {
+                    prepare(&destination)?
+                } else {
+                    let stage = networks.join(format!("pairing-stage-{network}"));
+                    if stage.try_exists()? {
+                        Directory::open(&stage, true)?;
+                        fs::remove_dir_all(&stage)?;
+                    }
+                    prepare(&stage)?;
+                    fs::rename(&stage, &destination)?;
+                    File::open(&networks)?.sync_all()?;
+                    ServerIdentity::load(&destination)?
+                };
                 Ok(BootstrapResponse::Prepared {
                     request: identity.request().clone(),
                     server: identity.server_info().clone(),
@@ -165,7 +199,7 @@ mod unix {
         }
     }
 
-    fn validate_ingress(data_dir: &Path) -> Result<()> {
+    pub(super) fn validate_ingress(data_dir: &Path) -> Result<()> {
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -320,7 +354,7 @@ mod unix {
             .to_owned())
     }
 
-    fn read_host_key(host: &Host<'_>) -> Result<SshPublicKey> {
+    pub(super) fn read_host_key(host: &Host<'_>) -> Result<SshPublicKey> {
         let mut bytes = Vec::new();
         trusted_file(host.host_key, host.owner)?
             .take(4097)
@@ -338,7 +372,7 @@ mod unix {
         Ok(format!("{algorithm} {key}").parse()?)
     }
 
-    fn verify_binary(host: &Host<'_>) -> Result<String> {
+    pub(super) fn verify_binary(host: &Host<'_>) -> Result<String> {
         let mut bytes = Vec::new();
         trusted_file(host.receipt, host.owner)?
             .take(66)

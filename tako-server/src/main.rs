@@ -40,6 +40,8 @@ mod native_proxy;
 mod native_services;
 mod network_bootstrap;
 mod operations;
+#[cfg(unix)]
+mod pairing;
 mod paths;
 mod process_output;
 mod protocol_compatibility;

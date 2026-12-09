@@ -173,6 +173,10 @@ pub enum RpcRequest {
         proof: WgProof,
     },
     Snapshot,
+    AttestPairing {
+        device: DeviceId,
+        binding: crate::KeyFingerprint,
+    },
     PullRecords {
         scope: Option<AppEnv>,
     },
@@ -194,6 +198,7 @@ impl RpcRequest {
             Self::Begin { .. } => "/v0/network/begin",
             Self::Complete { .. } => "/v0/network/complete",
             Self::Snapshot => "/v0/network/snapshot",
+            Self::AttestPairing { .. } => "/v0/network/pairing/attest",
             Self::PullRecords { .. } => "/v0/network/records/pull",
             Self::PublishRecord(_) => "/v0/network/records/publish",
             Self::Revoke { .. } => "/v0/network/revoke",
@@ -304,6 +309,10 @@ pub enum RpcResponse {
     },
     Active(NetworkPublicProfile),
     Snapshot(RegistrySnapshot),
+    PairingAttested {
+        snapshot: RegistrySnapshot,
+        signature: crate::pairing::Attestation,
+    },
     Records(crate::shared::SharedSnapshot),
     RecordPublished(crate::shared::RecordReceipt),
     Revoked(Revocation),

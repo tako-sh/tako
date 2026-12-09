@@ -281,6 +281,7 @@ fn test_update_server() {
             "la".to_string(),
             ServerEntry {
                 native: None,
+                enrolled_ssh_host_key: None,
                 host: "1.2.3.4".to_string(),
                 port: 22,
                 http_port: 80,
@@ -296,6 +297,7 @@ fn test_update_server() {
             "la",
             ServerEntry {
                 native: None,
+                enrolled_ssh_host_key: None,
                 host: "5.6.7.8".to_string(),
                 port: 2222,
                 http_port: 8080,

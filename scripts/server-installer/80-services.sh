@@ -68,11 +68,27 @@ EOF
 if [ "$SERVICE_MANAGER" = "systemd" ]; then
   install_systemd_service_unit
   install_systemd_standby_unit
+  install_systemd_pairing_units
+  sha256sum /usr/local/bin/tako-server /usr/local/libexec/tako/corrosion \
+    /usr/local/libexec/tako/tako-network-helper.py /usr/local/libexec/tako/complete-pairing \
+    /etc/systemd/system/tako-pairing.service /etc/systemd/system/tako-pairing-complete.service \
+    /etc/systemd/system/tako-pairing-complete.path > /usr/local/libexec/tako/installed-pairing.sha256
 fi
 
 if [ "$SERVICE_MANAGER" = "systemd" ]; then
   systemctl daemon-reload
-  if is_enabled "$TAKO_RESTART_SERVICE"; then
+  if is_enabled "$TAKO_RESTART_SERVICE" && [ ! -e "$TAKO_HOME/native-network.json" ] && [ ! -L "$TAKO_HOME/native-network.json" ]; then
+    if can_handoff_pairing_token; then
+      systemctl enable --now tako-pairing-complete.path
+      systemctl enable tako-pairing.service
+      systemctl restart tako-pairing.service
+      echo "OK installed tako-server on this machine"
+      issue_pairing_token
+      exit 0
+    fi
+    echo 'OK installed tako-server. Run this installer in a terminal to pair, or set TAKO_PAIRING_TOKEN_FILE for a protected handoff.'
+  elif is_enabled "$TAKO_RESTART_SERVICE"; then
+    echo 'This server is already enrolled. Using its existing network membership.'
     systemctl enable tako-server
     if systemctl is-active --quiet tako-server; then
       # Restart also replaces children started under the previous security policy.
@@ -95,7 +111,7 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
       echo "OK refreshed tako-server service without restarting"
     else
       echo "OK installed tako-server service (not started)"
-      echo 'Run `tako network server add <host>` from your workstation to start and verify it.'
+      echo 'Run this installer on each deployed machine to pair it.'
     fi
   fi
 else

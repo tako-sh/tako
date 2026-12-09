@@ -1,0 +1,30 @@
+---
+import CopyButton from "../CopyButton.astro";
+
+interface Props {
+  location: "hero" | "cta";
+}
+
+const { location } = Astro.props;
+const installs = [
+  { machine: "workstation", command: "curl -fsSL https://tako.sh/install.sh | sh" },
+  { machine: "server", command: "curl -fsSL https://tako.sh/install-server.sh | sudo sh" },
+];
+---
+
+<div class={`${location}-commands`}>
+  {installs.map(({ machine, command }) => (
+    <>
+      <p class="command-label">On your {machine}</p>
+      <div class="command-row" data-home-command>
+        <code class="command-text"><span class="prompt" aria-hidden="true">$ </span><span data-copy-content>{command}</span></code>
+        <CopyButton ariaLabel={`Copy ${machine} install command`} title={`Copy ${machine} install command`} />
+      </div>
+    </>
+  ))}
+  <p class="command-label">Or ask Codex, Claude, or another agent</p>
+  <div class="command-row" data-home-command>
+    <span class="command-text" data-copy-content>Move this project to tako.sh.</span>
+    <CopyButton variant="agent" ariaLabel="Copy agent prompt" title="Copy agent prompt" />
+  </div>
+</div>

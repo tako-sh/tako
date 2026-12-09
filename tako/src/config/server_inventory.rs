@@ -68,6 +68,10 @@ pub struct ServerEntry {
     #[serde(skip)]
     pub(crate) native: Option<crate::management_http::NativeTarget>,
 
+    /// Host key supplied by authenticated native network membership.
+    #[serde(skip)]
+    pub(crate) enrolled_ssh_host_key: Option<tako_network::SshPublicKey>,
+
     /// Server hostname or IP address
     pub host: String,
 
@@ -108,6 +112,7 @@ impl Default for ServerEntry {
     fn default() -> Self {
         Self {
             native: None,
+            enrolled_ssh_host_key: None,
             host: String::new(),
             port: default_ssh_port(),
             http_port: default_http_port(),

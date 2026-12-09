@@ -3,13 +3,10 @@
 mod auth;
 mod exec;
 mod filesystem;
-mod native;
 mod tako;
 
 #[cfg(test)]
 mod maintenance_tests;
-
-pub use tako::ServerInstallPorts;
 
 use super::error::{SshError, SshResult};
 use russh::Disconnect;
@@ -28,6 +25,7 @@ const TAKO_SERVER_SERVICE_HELPER: &str = "/usr/local/bin/tako-server-service";
 pub struct SshConfig {
     /// Remote hostname or IP
     pub host: String,
+    enrolled_host_key: Option<tako_network::SshPublicKey>,
     /// Remote SSH user
     pub user: String,
     /// SSH port (default 22)
@@ -68,13 +66,17 @@ impl SshConfig {
 
     /// Create config from a configured server, including its pinned SSH key.
     pub fn from_entry(entry: &crate::config::ServerEntry) -> Self {
-        Self::from_server(&entry.host, entry.port).with_key_path(entry.key_path.as_deref())
+        Self {
+            enrolled_host_key: entry.enrolled_ssh_host_key.clone(),
+            ..Self::from_server(&entry.host, entry.port).with_key_path(entry.key_path.as_deref())
+        }
     }
 
     /// Create config for a specific SSH user.
     pub fn for_user(host: &str, port: u16, user: &str) -> Self {
         Self {
             host: host.to_string(),
+            enrolled_host_key: None,
             user: user.to_string(),
             port,
             timeout: Duration::from_secs(30),
@@ -149,6 +151,7 @@ pub struct SshHandler {
     host: String,
     /// Expected host port
     port: u16,
+    enrolled_host_key: Option<tako_network::SshPublicKey>,
     /// Path to known_hosts file
     known_hosts_path: PathBuf,
 }
@@ -165,8 +168,23 @@ impl Handler for SshHandler {
         let known_hosts_path = self.known_hosts_path.clone();
         let known_hosts_display = known_hosts_path.display().to_string();
         let key = server_public_key.public_key();
-        let verification = check_known_hosts_path(&host, port, &key, &known_hosts_path)
-            .map_err(|error| error.to_string());
+        let verification = if let Some(expected) = &self.enrolled_host_key {
+            key.to_openssh()
+                .map_err(|error| error.to_string())
+                .and_then(|presented| {
+                    if presented == expected.as_str() {
+                        Ok(true)
+                    } else {
+                        Err(
+                            "presented SSH key differs from the enrolled server's Ed25519 host key"
+                                .into(),
+                        )
+                    }
+                })
+        } else {
+            check_known_hosts_path(&host, port, &key, &known_hosts_path)
+                .map_err(|error| error.to_string())
+        };
 
         async move {
             match verification {
@@ -228,7 +246,7 @@ impl SshClient {
             "SSH connect to {}@{}:{}",
             self.config.user, self.config.host, self.config.port
         ));
-        let ssh_config = Config {
+        let mut ssh_config = Config {
             preferred: russh::Preferred {
                 kex: std::borrow::Cow::Borrowed(&[
                     russh::kex::MLKEM768X25519_SHA256,
@@ -243,14 +261,19 @@ impl SshClient {
             ..Default::default()
         };
 
+        if self.config.enrolled_host_key.is_some() {
+            ssh_config.preferred.key =
+                std::borrow::Cow::Borrowed(&[russh::keys::Algorithm::Ed25519]);
+        }
         let known_hosts_path = self.config.known_hosts_file();
         let handler = SshHandler {
             host: self.config.host.clone(),
             port: self.config.port,
-            known_hosts_path: known_hosts_path.clone(),
+            known_hosts_path,
+            enrolled_host_key: self.config.enrolled_host_key.clone(),
         };
 
-        let addr = format!("{}:{}", self.config.host, self.config.port);
+        let addr = (self.config.host.trim_matches(['[', ']']), self.config.port);
 
         let mut handle = tokio::time::timeout(self.config.timeout, async {
             client::connect(Arc::new(ssh_config), addr, handler).await
@@ -306,11 +329,6 @@ impl Drop for SshClient {
     fn drop(&mut self) {
         // Connection will be closed when handle is dropped
     }
-}
-
-/// Shell-safe single-quoting for interpolating values into remote commands.
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
