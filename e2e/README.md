@@ -59,9 +59,9 @@ Server containers run systemd with privileged access and private cgroup namespac
 
 Each test host also runs its own Docker Engine for Compose releases. The executor's Docker socket is not mounted into the test hosts. `E2E_PROXY_CA` optionally supplies a CA bundle for build and runtime downloads; in managed cloud sessions it defaults to `CODEX_PROXY_CERT`. Build trust is mounted through BuildKit secrets, with certificate verification enabled.
 
-The staged JavaScript fixtures receive the runner's proxy and CA settings as explicit production variables so isolated dependency installs can access the registry. The committed fixtures are unchanged.
+The runner uses its proxy and CA settings to install JavaScript build dependencies. The Bun fixture blocks external egress on both target hosts before deploying and checks secret initialization, the actual executable path, restart, scale-from-zero, failed hook and readiness rollouts, a missing helper, rollback, and a single hook invocation across both hosts.
 
-The AlmaLinux image includes libvips and freezes DNF metadata after installing system dependencies. Enrollment runs the real installer against those installed packages; app dependency installs and runtime downloads continue to use the network.
+The AlmaLinux image includes libvips and freezes DNF metadata after installing system dependencies. Enrollment runs the real installer against those packages. Container fixtures still use the network to obtain their images and in-container dependencies.
 
 The Bun + Redis example checks first deployment, service status, logs, code updates, server restart, explicit rollback, and recovery after a failed HTTP health check. The Redis counter must increase across every transition. `just test e2e` includes this example after the native fixtures.
 

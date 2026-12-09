@@ -756,6 +756,21 @@ run_bun_executable_lifecycle_checks() {
   printf '%s\n' first > "$input"
 }
 
+run_go_executable_rollback_check() {
+  local host=$1 route=$2 first_release=$3
+  local headers="$TMP_ROOT/go-headers" body="$TMP_ROOT/go-body"
+  local source="$PROJECT_DIR/main.go" backup="$TMP_ROOT/go-main.go"
+  cp "$source" "$backup"
+  sed -i 's/Tako Go app/Tako Go updated/' "$source"
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  [[ "$(fetch_route_path "$host" "$route" / "$headers" "$body")" == 200 ]]
+  require_file_contains "$body" 'Tako Go updated' 'Go executable update'
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" releases rollback "$first_release" --env production --yes
+  [[ "$(fetch_route_path "$host" "$route" / "$headers" "$body")" == 200 ]]
+  require_file_contains "$body" 'Tako Go app' 'Go executable rollback'
+  mv "$backup" "$source"
+}
+
 run_compose_lifecycle_checks() {
   local server_host=$1 route_host=$2 first_release=$3
   local body="$TMP_ROOT/compose-body.json" headers="$TMP_ROOT/compose-headers"
@@ -1006,6 +1021,21 @@ run_universal_http_checks() {
     fi
   fi
 
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/nextjs" || "$FIXTURE_REL" == "e2e/fixtures/javascript/tanstack-start" ]]; then
+    local framework_asset
+    if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/nextjs" ]]; then
+      require_file_contains "$root_body" 'Tako Next app' 'Next.js SSR'
+      framework_asset=$(grep -oE '/_next/static/[^"<>[:space:]]+\.(js|css)' "$root_body" | sed -n '1p')
+    else
+      require_file_contains "$root_body" 'Tako app' 'TanStack Start SSR'
+      framework_asset=$(grep -oE '/assets/[^"<>[:space:]]+\.(js|css)' "$root_body" | sed -n '1p')
+      ssh_exec "$server_host" "test -f '$release_app_dir/dist/client$framework_asset'"
+    fi
+    local framework_body="$TMP_ROOT/framework-asset"
+    [[ "$(fetch_route_path "$server_host" "$route_host" "$framework_asset" "$TMP_ROOT/framework-headers" "$framework_body")" == 200 ]]
+    test -s "$framework_body"
+  fi
+
   if (( compiled_checked == 0 )); then
     compiled_release_path=$(ssh_exec "$server_host" "cd '$release_app_dir' && { find static -type f \\( -name '*.js' -o -name '*.mjs' -o -name '*.css' \\) 2>/dev/null; find assets -type f \\( -name '*.js' -o -name '*.mjs' -o -name '*.css' \\) 2>/dev/null; } | head -n 1 | sed 's#^#/#'" || true)
     compiled_release_path=$(echo "$compiled_release_path" | tr -d '\r' | head -n 1)
@@ -1230,6 +1260,9 @@ for entry in "${SERVERS[@]}"; do
   run_secret_checks "$server" "$ROUTE_HOST"
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
     run_bun_executable_lifecycle_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION" "$APP_RELEASE_DIR"
+  fi
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/go/basic" ]]; then
+    run_go_executable_rollback_check "$server" "$ROUTE_HOST" "$CURRENT_VERSION"
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/node" ]]; then
     run_local_storage_checks "$server" "$ROUTE_HOST"
