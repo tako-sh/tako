@@ -5,3 +5,6 @@ preset = "nextjs"
 
 [envs.production]
 route = "nextjs-e2e.example.com"
+
+[envs.production.channels]
+db = "channel-replay"

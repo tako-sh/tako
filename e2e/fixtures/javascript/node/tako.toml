@@ -5,3 +5,6 @@ container = "Dockerfile"
 [envs.production]
 route = "node-e2e.example.com"
 storages = { uploads = "local" }
+
+[envs.production.channels]
+db = "channel-replay"
