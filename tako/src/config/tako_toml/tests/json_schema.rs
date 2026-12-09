@@ -121,6 +121,14 @@ fn tako_toml_json_schema_rejects_common_mistakes_the_parser_rejects() {
         ("invalid app name", format!("name = \"My App\"\n{route}")),
         ("unknown runtime", format!("runtime = \"python\"\n{route}")),
         (
+            "removed package manager key",
+            format!("package_manager = \"bun\"\n{route}"),
+        ),
+        (
+            "version-qualified runtime",
+            format!("runtime = \"bun@1.4.4\"\n{route}"),
+        ),
+        (
             "both route and routes",
             "[envs.production]\nroute = \"a.example.com\"\nroutes = [\"b.example.com\"]\n"
                 .to_string(),

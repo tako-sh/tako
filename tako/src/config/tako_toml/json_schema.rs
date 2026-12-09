@@ -108,14 +108,9 @@ pub(super) fn generate() -> Value {
         "schemas": merge(string_array("External `tako-schema.json` files or HTTP(S) URLs. File paths are relative to `tako.toml`. `tako gen` compiles them into native types."), json!({ "default": [] })),
         "runtime": {
             "type": "string",
-            "pattern": "^\\s*(bun|node|go)\\s*(@[\\s\\S]*)?$",
-            "description": "Build and development adapter. Native JavaScript builds use `bun@1.4.4`. Node production deploys through a container or Compose.",
-            "examples": ["bun", "node", "go", "bun@1.4.4"],
-        },
-        "package_manager": {
-            "type": "string",
-            "description": "JS package manager override: `bun`, `npm`, `pnpm`, or `yarn`. Detected from `package.json` or lockfiles when omitted.",
-            "examples": ["bun", "npm", "pnpm", "yarn"],
+            "pattern": "^\\s*(bun|node|go)\\s*$",
+            "description": "Build and development adapter. Use `bun`, `node`, or `go` without a version suffix. Node production deploys through a container or Compose.",
+            "examples": ["bun", "node", "go"],
         },
         "preset": {
             "type": "string",

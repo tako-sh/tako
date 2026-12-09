@@ -2,20 +2,6 @@ use super::*;
 use crate::config::ServerEntry;
 
 #[test]
-fn format_runtime_summary_omits_empty_version() {
-    assert_eq!(format_runtime_summary("bun", None), "Runtime: bun");
-    assert_eq!(format_runtime_summary("bun", Some("")), "Runtime: bun");
-}
-
-#[test]
-fn format_runtime_summary_includes_version_when_present() {
-    assert_eq!(
-        format_runtime_summary("bun", Some("1.3.9")),
-        "Runtime: bun (1.3.9)"
-    );
-}
-
-#[test]
 fn format_servers_summary_joins_server_names() {
     let names = vec!["a".to_string(), "b".to_string()];
     assert_eq!(format_servers_summary(&names), "Servers: a, b");

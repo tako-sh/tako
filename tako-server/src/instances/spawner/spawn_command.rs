@@ -68,25 +68,6 @@ pub(super) fn app_child_parent_death_signal() -> Option<i32> {
     }
 }
 
-/// Resolve a binary name against the app's PATH env, falling back to the bare name.
-fn resolve_binary_from_env(binary: &str, env: &HashMap<String, String>) -> String {
-    // Already absolute — use as-is
-    if binary.starts_with('/') {
-        return binary.to_string();
-    }
-    // Search the app's PATH
-    if let Some(path_var) = env.get("PATH") {
-        for dir in path_var.split(':') {
-            let candidate = Path::new(dir).join(binary);
-            if candidate.is_file() {
-                return candidate.to_string_lossy().to_string();
-            }
-        }
-    }
-    // Fallback to bare name (Command::new will search process PATH)
-    binary.to_string()
-}
-
 /// Create the bootstrap pipe on fd 3: the child reads a JSON envelope
 /// `{"token": ..., "secrets": {...}, "storages": {...}, "databases": {...}}`
 /// and closes the fd.
@@ -119,9 +100,7 @@ fn build_child_command(
     secrets_fd: Option<RawFd>,
     readiness_fd: Option<RawFd>,
 ) -> std::io::Result<Command> {
-    // Resolve the binary using the app's env PATH (not the server's PATH).
-    let binary = resolve_binary_from_env(&config.command[0], env);
-    let mut child_cmd = Command::new(&binary);
+    let mut child_cmd = Command::new(&config.command[0]);
     child_cmd.args(&config.command[1..]);
 
     child_cmd.current_dir(&config.path).env_clear();

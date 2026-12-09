@@ -36,6 +36,9 @@ pub(in crate::commands::deploy) fn needs_workflows<'a>(
     if adapter == BuildAdapter::Go {
         return project_dir.join("cmd/worker/main.go").is_file();
     }
+    if adapter == BuildAdapter::Unknown && !tako_config.start.is_empty() {
+        return false;
+    }
     let workflows_dir =
         crate::build::js::js_app_root_dir(project_dir, tako_config.js_app_root()).join("workflows");
     match std::fs::read_dir(workflows_dir) {

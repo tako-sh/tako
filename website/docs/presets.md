@@ -5,7 +5,7 @@ description: "Learn how Tako presets provide framework-specific defaults for ent
 
 Presets are framework manifests. They provide default runtime entrypoints, static asset roots, and development commands so most projects do not need to spell those out in `tako.toml`.
 
-Presets describe framework defaults. Configure deployment settings such as routes, servers, build commands, and release hooks in `tako.toml`. Runtime plugins provide development commands, package-manager behavior, and base defaults.
+Configure routes, servers, build commands, and release hooks in `tako.toml`.
 
 ## Resolution
 
@@ -58,7 +58,7 @@ Preset `main` is used only when `tako.toml main` and the runtime manifest main f
 
 Preset `assets` are merged with top-level `assets` and copied into deployed `public/` after build. Later asset roots overwrite earlier ones.
 
-Preset `dev` is used by `tako dev` unless a command is passed on the CLI or top-level `dev` overrides it. Production build and install still come from `[build]`, `[[build_stages]]`, or the runtime plugin defaults.
+Preset `dev` is used by `tako dev` unless a command is passed on the CLI or top-level `dev` overrides it. Set production build commands in `[build]` or `[[build_stages]]`. Bun runs the project’s build script when present, and Go builds the executable by default.
 
 ## Creating Presets
 

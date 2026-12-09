@@ -73,7 +73,7 @@ impl TakoToml {
             }
             if BuildAdapter::from_id(trimmed).is_none() {
                 return Err(ConfigError::Validation(
-                    "runtime must be one of: bun, node, go".to_string(),
+                    "runtime must be one of: bun, node, go (without a version suffix)".to_string(),
                 ));
             }
         }
@@ -125,13 +125,6 @@ impl TakoToml {
         if let Some(container) = &self.container {
             validate_relative_file(container, "container")?;
             validate_container_release_config(self)?;
-        }
-        if let Some(version) = &self.runtime_version_pin
-            && version.trim().is_empty()
-        {
-            return Err(ConfigError::Validation(
-                "runtime version cannot be empty".to_string(),
-            ));
         }
         for asset_path in &self.assets {
             validate_asset_path(asset_path)?;
@@ -464,7 +457,6 @@ pub(super) const TOP_LEVEL_KEYS: &[&str] = &[
     "image",
     "compose",
     "container_options",
-    "package_manager",
     "preset",
     "dev",
     "start",

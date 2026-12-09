@@ -1,7 +1,7 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { TakoTerminal, run } from "../helpers/terminal";
 import { seedPresets } from "../helpers/presets";
-import { mkdtemp, writeFile, rm, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -47,19 +47,37 @@ describe("tako init --ci", () => {
     expect(toml.match(/^#:schema /gm)).toHaveLength(1);
   });
 
-  test("detects Bun from bun.lock without pinning the local version", async () => {
-    await writeFile(join(tempDir, "package.json"), JSON.stringify({ name: "bun-app" }));
+  test("detects Bun from bun.lock without running it or configuring a package manager", async () => {
+    const packagePath = join(tempDir, "package.json");
+    const packageJson = JSON.stringify({ name: "bun-app", packageManager: "pnpm@11.0.0" });
+    await writeFile(packagePath, packageJson);
     await writeFile(join(tempDir, "bun.lock"), "");
+    const tools = join(tempDir, "bin");
+    const marker = join(tempDir, "bun-invoked");
+    await mkdir(tools);
+    await writeFile(
+      join(tools, "bun"),
+      '#!/bin/sh\nprintf "%s\n" "$*" > "$TAKO_TEST_BUN_MARKER"\n',
+      { mode: 0o755 },
+    );
 
     const takoHome = join(tempDir, ".tako");
     const { exitCode } = await run(["--ci", "init"], {
       cwd: tempDir,
-      env: { HOME: tempDir, TAKO_HOME: takoHome },
+      env: {
+        HOME: tempDir,
+        TAKO_HOME: takoHome,
+        PATH: `${tools}:${process.env["PATH"] ?? ""}`,
+        TAKO_TEST_BUN_MARKER: marker,
+      },
     });
 
     expect(exitCode).toBe(0);
     const toml = await readFile(join(tempDir, "tako.toml"), "utf-8");
     expect(toml).toMatch(/^runtime = "bun"$/m);
+    expect(toml).not.toContain("package_manager");
+    expect(await Bun.file(marker).exists()).toBe(false);
+    expect(await readFile(packagePath, "utf-8")).toBe(packageJson);
   });
 
   test("leaves an existing tako.toml that does not parse untouched", async () => {

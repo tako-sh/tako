@@ -69,6 +69,8 @@ route = "app.example.com"
 servers = ["prod"]
 ```
 
+For a registry image, the release archive contains `app.json` and any local `public/` files served by the proxy. The server pulls the image by its configured reference.
+
 The image must listen on `0.0.0.0` at the configured port. SDK mode defaults to `true`, port to `3000`, health path to `/status`, and data path to `/tako/data`. Plain mode accepts HTTP 2xx or 3xx from the configured path without an internal token. Set `health_host = "app.example.com"` for applications that restrict allowed Host headers. Only names listed in `secret_env` receive secret environment values; SDK mode continues to read secrets through the bootstrap envelope.
 
 `user` uses Podman's `keep-id` mapping so the container UID/GID can write the service-owned data directory without changing its host ownership. Omitting it preserves the image's default user; images with a non-root USER may need the explicit mapping. `command = ["argument", "..."]` overrides the image command, and `entrypoint = "/path/to/program"` overrides its entrypoint.

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::build::{BuildAdapter, PresetDefinition, js::NATIVE_BUN_VERSION};
+use crate::build::{BuildAdapter, PresetDefinition};
 use crate::config::{DEFAULT_JS_APP_ROOT, TAKO_TOML_SCHEMA_DIRECTIVE};
 
 pub(super) fn parse_csv_list(value: &str) -> Vec<String> {
@@ -88,65 +88,12 @@ pub(super) fn preset_default_main(
     }
 }
 
-pub(super) fn detect_local_runtime_version(runtime: &str) -> Option<String> {
-    let mut child = std::process::Command::new(runtime)
-        .arg("--version")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(_) => return None,
-        }
-    }
-
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let version = raw
-        .lines()
-        .find(|line| !line.trim().is_empty())?
-        .trim()
-        .trim_start_matches(|c: char| !c.is_ascii_digit())
-        .trim();
-    if version.is_empty() {
-        return None;
-    }
-    Some(version.to_string())
-}
-
-pub(super) fn sdk_install_command(runtime: BuildAdapter, project_dir: &Path) -> Option<String> {
-    let ctx = tako_runtime::PluginContext {
-        project_dir,
-        package_manager: None,
-    };
-    let def = tako_runtime::runtime_def_for(runtime.id(), Some(&ctx))?;
-    let add_cmd = def.package_manager.add?;
-    Some(add_cmd.replace("{package}", "tako.sh"))
-}
-
 pub(super) struct TemplateParams<'a> {
     pub(super) app_name: &'a str,
     pub(super) app_root: Option<&'a str>,
     pub(super) main: Option<&'a str>,
     pub(super) production_route: &'a str,
     pub(super) runtime: Option<&'a str>,
-    pub(super) runtime_version: Option<&'a str>,
-    pub(super) package_manager: Option<&'a str>,
     pub(super) preset_ref: Option<&'a str>,
     pub(super) assets: &'a [String],
     pub(super) excludes: &'a [String],
@@ -159,8 +106,6 @@ pub(super) fn generate_template(params: &TemplateParams<'_>) -> String {
         main,
         production_route,
         runtime,
-        runtime_version,
-        package_manager,
         preset_ref,
         assets,
         excludes,
@@ -191,17 +136,9 @@ app_root = "{}"
         "# Entrypoint comes from the selected preset default `main`.\n# main = \"index.ts\""
             .to_string()
     };
-    let runtime_line = match (runtime, runtime_version) {
-        (Some("bun"), _) => r#"runtime = "bun""#.to_string(),
-        (Some(runtime), Some(version)) => format!("runtime = \"{}@{}\"", runtime, version),
-        (Some(runtime), None) => format!("runtime = \"{}\"", runtime),
-        (None, Some(version)) => format!("# runtime = \"bun@{}\"", version),
-        (None, None) => format!("# runtime = \"bun@{NATIVE_BUN_VERSION}\""),
-    };
-    let package_manager_line = if let Some(pm) = package_manager {
-        format!("package_manager = \"{}\"", pm)
-    } else {
-        "# package_manager = \"npm\"".to_string()
+    let runtime_line = match runtime {
+        Some(runtime) => format!("runtime = \"{runtime}\""),
+        None => r#"# runtime = "bun""#.to_string(),
     };
     let preset_example = match runtime {
         Some("bun") => "tanstack-start",
@@ -248,10 +185,9 @@ name = "{app_name}"
 {app_root_block}
 {main_line}
 
-# Build and development adapter. Native JavaScript builds require Bun {NATIVE_BUN_VERSION}.
+# Build and development adapter. Native JavaScript builds use Bun from the builder's PATH.
 # For Node production, set container = "Dockerfile" or configure Compose.
 {runtime_line}
-{package_manager_line}
 
 # App preset (provides main + assets defaults).
 {preset_line}
@@ -259,8 +195,8 @@ name = "{app_name}"
 
 # Build configuration.
 {build_header}
-# run = "bun run build"
-# install = "bun install"
+# run = "./scripts/build"
+# install = "./scripts/install-build-dependencies"
 # include = ["dist/**", ".output/**"]
 {exclude_line}
 
@@ -268,8 +204,8 @@ name = "{app_name}"
 # [[build_stages]]
 # name = "frontend-assets"
 # cwd = "frontend"
-# install = "bun install"
-# run = "bun run build"
+# install = "./scripts/install-build-dependencies"
+# run = "./scripts/build"
 
 # Global environment variables applied to every environment.
 # [vars]

@@ -202,15 +202,6 @@ pub(super) fn format_partial_failure_error(failed_servers: usize) -> String {
     format!("{} server(s) failed", failed_servers)
 }
 
-pub(super) fn format_runtime_summary(runtime_name: &str, version: Option<&str>) -> String {
-    match version.map(str::trim) {
-        Some(version) if !version.is_empty() => {
-            format!("Runtime: {} ({})", runtime_name, version)
-        }
-        _ => format!("Runtime: {}", runtime_name),
-    }
-}
-
 pub(super) fn format_entry_point_summary(entry_point: &Path) -> String {
     format!("Entry point: {}", entry_point.display())
 }

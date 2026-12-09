@@ -68,6 +68,7 @@ jobs:
     environment: production
     steps:
       - uses: actions/checkout@v4
+      # For a native Bun app, set up the project toolchain and install dependencies here.
       - run: curl -fsSL https://tako.sh/install.sh | sh
       - run: ~/.local/bin/tako deploy --env production --ci
         env:
@@ -85,9 +86,9 @@ Build precedence:
 3. Runtime default
 4. No-op
 
-The builder copies the project and its workspace into a temporary directory under `.tako/`. For Bun it installs from the project lockfile, including build dependencies, generates SDK types, runs the selected build, and compiles its server entry. For Go it builds a Linux executable with CGO disabled by default. A custom build can provide an executable with `start = ["bin/app", "--serve"]`. Build commands receive the selected Linux target in `TAKO_BUILD_TARGET`.
+The builder runs native build commands in an isolated temporary workspace. It caches finished archives in `.tako/artifacts/`. For Bun, install your dependencies before deploying, using the same command you use locally or in CI. Tako uses the prepared workspace to generate SDK types, run the selected build, and compile the server entry. For Go it builds a Linux executable with CGO disabled by default. A custom build can provide an executable with `start = ["bin/app", "--serve"]`. Build commands receive the selected Linux target in `TAKO_BUILD_TARGET`.
 
-A native archive contains `app.json`, the executable files for its configured roles, and declared runtime files. Use `assets = ["dist/client"]` to serve files from `public/` and keep them available at their original path. Set `include = ["migrations/**"]` in `[build]` for private files the executable opens by path. This also works with `[[build_stages]]`. Ship regular files with their executable permissions. The archive excludes `.git/`, `.tako/`, `.env*`, and `node_modules/`.
+The CLI uploads a native archive containing `app.json`, executables for the configured roles, public assets, and private files selected with `build.include`. Source files and build dependencies stay on the builder unless a source file is explicitly selected as a runtime file. Use `assets = ["dist/client"]` to serve files from `public/` and keep them available at their original path. Set `include = ["migrations/**"]` in `[build]` for private files the executable opens by path. This also works with `[[build_stages]]`. Ship regular files with their executable permissions. The archive excludes `.git/`, `.tako/`, `.env*`, and `node_modules/`.
 
 Native network servers accept compressed artifacts up to 512 MiB. The upload deadline is five minutes plus six seconds per MiB, rounded up. A 102 MiB upload has 15 minutes and 12 seconds to finish. An upload that stops sending data for 30 seconds times out.
 
@@ -95,7 +96,7 @@ Release IDs retain the source revision or content hash and add a fingerprint for
 
 ## Native Releases
 
-Native releases run packaged executables directly. The production host needs Tako and the documented Linux system libraries. Bun 1.4.4 runs on the builder and travels inside its executable. Updating Bun for a deployed app requires rebuilding and redeploying it.
+Native releases run packaged executables directly. The production host needs Tako and the documented Linux system libraries. The builder compiles with its installed Bun and records that version in the release. The executable includes the Bun runtime. Updating Bun for a deployed app requires rebuilding and redeploying it.
 
 | Project                         | Native targets                                                                             |
 | ------------------------------- | ------------------------------------------------------------------------------------------ |
@@ -148,9 +149,9 @@ For a native rolling update, each server starts the replacement instances while 
 
 Draining an old instance waits up to 30 seconds for its in-flight requests to finish, including streaming responses such as server-sent events, so a finite stream like a token-by-token answer completes before the instance stops. Upgraded WebSocket connections do not hold the drain: once the other requests finish, Tako sends the instance `SIGTERM` and stops it, which closes those sockets, so clients should reconnect; new connections reach the replacement instances. On `SIGTERM` the JavaScript SDK stops accepting connections and lets in-flight requests and streams finish for up to 8 seconds, then closes what remains abruptly, so clients see an error rather than a truncated response that looks complete. Plain fetch handlers cannot accept WebSocket upgrades. Go and Rust apps that serve WebSockets can close them with code `1012` (service restart) on `SIGTERM`; clients should treat it as a signal to reconnect. The process is killed if it has not exited after a grace period (15 seconds for native processes, 10 seconds for containers by default); connections still open then are reset. For long-lived subscriptions, use Tako [channels](/channels/) and [presence](/presence/): their connections terminate at `tako-server` rather than at an app instance, so app deploys do not close them.
 
-Each server retains the original uploaded archive byte-for-byte, alongside release metadata. The active release also has an extracted working directory with installed dependencies. Deployment and rollback temporarily keep both the current and candidate working directories.
+Each server retains the original uploaded archive byte-for-byte, alongside release metadata. For a native release, the active working directory holds the packaged executables and declared files. Deployment and rollback temporarily keep both the current and candidate working directories.
 
-After finalize, inactive working directories are removed once no HTTP instances, draining workflow workers, or Compose containers reference them. Deferred cleanup runs every minute and waits while a standby or server upgrade may still use an older release. A candidate being prepared stays extracted until it is finalized or cleaned up. Dependency-manager caches and container images have separate lifecycles.
+After finalize, inactive working directories are removed once no HTTP instances, draining workflow workers, or Compose containers reference them. Deferred cleanup runs every minute and waits while a standby or server upgrade may still use an older release. A candidate being prepared stays extracted until it is finalized or cleaned up. Container images have a separate lifecycle.
 
 Cleanup moves a directory out of the reusable release path before deleting its contents, so an interruption cannot leave a partially deleted release that a later rollback reuses. Cold-start recovery sweeps abandoned extraction, upload, and deletion staging directories.
 

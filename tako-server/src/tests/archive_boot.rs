@@ -151,12 +151,11 @@ async fn release_upload_lifecycle_extracts_and_finalizes_release() {
             .is_ok()
     );
 
-    // Server-side installs must disappear with the retired working directory,
-    // and must never be folded into the retained upload.
-    std::fs::create_dir_all(Path::new(&stored_plan.path).join("node_modules/large")).unwrap();
+    // A running app can create files in its release. Rollback must restore the original upload.
+    std::fs::create_dir_all(Path::new(&stored_plan.path).join("scratch/cache")).unwrap();
     std::fs::write(
-        Path::new(&stored_plan.path).join("node_modules/large/index.js"),
-        "installed",
+        Path::new(&stored_plan.path).join("scratch/cache/results"),
+        "generated",
     )
     .unwrap();
     let second = state
@@ -209,7 +208,7 @@ async fn release_upload_lifecycle_extracts_and_finalizes_release() {
     assert!(!restored.upload_required);
     assert!(restored.preparation_required);
     assert!(Path::new(&restored.path).join("app.json").is_file());
-    assert!(!Path::new(&restored.path).join("node_modules").exists());
+    assert!(!Path::new(&restored.path).join("scratch").exists());
     // A candidate staged between RPCs must survive periodic cleanup.
     state
         .compact_app_releases("my-app/production")
@@ -521,7 +520,7 @@ fn release_finalization_and_compaction_use_the_blocking_pool() {
         });
         let old = temp.path().join("apps").join(app).join("releases/v1");
         for periodic in [false, true] {
-            std::fs::create_dir_all(old.join("node_modules")).unwrap();
+            std::fs::create_dir_all(old.join("scratch")).unwrap();
             let (release_worker, wait) = std::sync::mpsc::channel();
             let blocker = tokio::task::spawn_blocking(move || wait.recv().unwrap());
             let cleanup = async {
@@ -606,7 +605,7 @@ async fn directory_only_releases_are_not_history_or_rollback_targets() {
 }
 
 #[tokio::test]
-async fn failed_rollback_preserves_preexisting_dependencies_and_preparation_state() {
+async fn failed_rollback_preserves_existing_working_files_and_preparation_state() {
     let temp = TempDir::new().unwrap();
     let state = ServerState::new(
         temp.path().to_path_buf(),
@@ -625,9 +624,9 @@ async fn failed_rollback_preserves_preexisting_dependencies_and_preparation_stat
         .store_uploaded_release_artifact(app, "v1", &upload)
         .unwrap();
     assert!(state.finalize_release(app, "v1").await.is_ok());
-    let dependency = Path::new(&old.path).join("node_modules/prepared");
-    std::fs::create_dir_all(dependency.parent().unwrap()).unwrap();
-    std::fs::write(&dependency, "installed before rollback").unwrap();
+    let working_file = Path::new(&old.path).join("scratch/results");
+    std::fs::create_dir_all(working_file.parent().unwrap()).unwrap();
+    std::fs::write(&working_file, "created before rollback").unwrap();
     state.app_manager.register_app(AppConfig {
         name: "my-app".into(),
         environment: "production".into(),
@@ -647,8 +646,8 @@ async fn failed_rollback_preserves_preexisting_dependencies_and_preparation_stat
         };
         assert!(message.contains("no routes"), "{message}");
         assert_eq!(
-            std::fs::read_to_string(&dependency).unwrap(),
-            "installed before rollback"
+            std::fs::read_to_string(&working_file).unwrap(),
+            "created before rollback"
         );
         assert_eq!(pending.exists(), was_pending);
     }

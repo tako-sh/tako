@@ -595,11 +595,6 @@
       "pattern": "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$",
       "type": "string"
     },
-    "package_manager": {
-      "description": "JS package manager override: `bun`, `npm`, `pnpm`, or `yarn`. Detected from `package.json` or lockfiles when omitted.",
-      "examples": ["bun", "npm", "pnpm", "yarn"],
-      "type": "string"
-    },
     "preset": {
       "description": "Runtime-local preset alias such as `vite`, `tanstack-start`, or `nextjs`. Provides `main` and `assets` defaults.",
       "examples": ["vite", "tanstack-start", "nextjs"],
@@ -611,9 +606,9 @@
       "type": "string"
     },
     "runtime": {
-      "description": "Build and development adapter. Native JavaScript builds use `bun@1.4.4`. Node production deploys through a container or Compose.",
-      "examples": ["bun", "node", "go", "bun@1.4.4"],
-      "pattern": "^\\s*(bun|node|go)\\s*(@[\\s\\S]*)?$",
+      "description": "Build and development adapter. Use `bun`, `node`, or `go` without a version suffix. Node production deploys through a container or Compose.",
+      "examples": ["bun", "node", "go"],
+      "pattern": "^\\s*(bun|node|go)\\s*$",
       "type": "string"
     },
     "schemas": {

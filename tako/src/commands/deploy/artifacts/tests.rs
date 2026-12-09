@@ -1,8 +1,6 @@
 use super::super::cache::artifact_cache_paths;
 use super::local_build::summarize_build_stages;
-use super::packaging::{
-    build_container_target_artifacts, merge_assets_locally, package_target_artifact,
-};
+use super::packaging::{build_container_target_artifacts, package_target_artifact};
 use super::*;
 use crate::build::{BuildExecutor, BuildPreset};
 use crate::commands::deploy::format::format_build_stages_summary_for_output;
@@ -58,7 +56,7 @@ fn build_artifact_exclude_patterns_collects_from_stages() {
             exclude: vec!["tmp/**".to_string()],
         },
     ];
-    let excludes = build_artifact_exclude_patterns(&BuildPreset::default(), &config);
+    let excludes = build_artifact_exclude_patterns(&config);
     assert_eq!(
         excludes,
         vec!["apps/web/**/*.map".to_string(), "tmp/**".to_string()]
@@ -111,7 +109,7 @@ fn resolve_build_stages_prefers_config_stages() {
         run: "bun run build".to_string(),
         exclude: Vec::new(),
     }];
-    let resolved = resolve_build_stages(&build, &stages, &BuildPreset::default(), Some("fallback"));
+    let resolved = resolve_build_stages(&build, &stages, Some("fallback"));
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].name.as_deref(), Some("app"));
     assert_eq!(resolved[0].run, "bun run build");
@@ -125,7 +123,7 @@ fn resolve_build_stages_uses_build_run_when_stages_empty() {
         cwd: Some("server".to_string()),
         ..Default::default()
     };
-    let resolved = resolve_build_stages(&build, &[], &BuildPreset::default(), Some("fallback"));
+    let resolved = resolve_build_stages(&build, &[], Some("fallback"));
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].run, "make build");
     assert_eq!(resolved[0].install.as_deref(), Some("make deps"));
@@ -137,7 +135,6 @@ fn resolve_build_stages_falls_back_to_runtime_default() {
     let resolved = resolve_build_stages(
         &crate::config::BuildConfig::default(),
         &[],
-        &BuildPreset::default(),
         Some("bun run --if-present build"),
     );
     assert_eq!(resolved.len(), 1);
@@ -147,12 +144,7 @@ fn resolve_build_stages_falls_back_to_runtime_default() {
 
 #[test]
 fn resolve_build_stages_returns_empty_when_nothing_configured() {
-    let resolved = resolve_build_stages(
-        &crate::config::BuildConfig::default(),
-        &[],
-        &BuildPreset::default(),
-        None,
-    );
+    let resolved = resolve_build_stages(&crate::config::BuildConfig::default(), &[], None);
     assert!(resolved.is_empty());
 }
 
@@ -202,9 +194,35 @@ fn run_local_build_executes_custom_stages_in_order() {
         },
     ];
 
-    run_local_build(&workspace, &workspace, &workspace, &stages, &[]).unwrap();
+    run_local_build(&workspace, &workspace, &workspace, &stages, &[], || {
+        use std::io::Write;
+        let mut log = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(workspace.join("order.log"))
+            .map_err(|error| error.to_string())?;
+        writeln!(log, "prepare").map_err(|error| error.to_string())
+    })
+    .unwrap();
     let order = std::fs::read_to_string(workspace.join("order.log")).unwrap();
-    assert_eq!(order, "stage-1-run\nstage-2-install\nstage-2-run\n");
+    assert_eq!(
+        order,
+        "prepare\nstage-1-run\nstage-2-install\nprepare\nstage-2-run\n"
+    );
+}
+
+#[test]
+fn build_install_can_prepare_dependencies_before_the_default_build() {
+    let config = crate::config::BuildConfig {
+        install: Some("prepare-project-dependencies".to_owned()),
+        ..Default::default()
+    };
+    let stages = resolve_build_stages(&config, &[], Some("bun run build"));
+    assert_eq!(
+        stages[0].install.as_deref(),
+        Some("prepare-project-dependencies")
+    );
+    assert_eq!(stages[0].run, "bun run build");
 }
 
 #[test]
@@ -220,7 +238,8 @@ fn run_local_build_errors_when_stage_working_dir_is_missing() {
         exclude: Vec::new(),
     }];
 
-    let err = run_local_build(&workspace, &workspace, &workspace, &stages, &[]).unwrap_err();
+    let err =
+        run_local_build(&workspace, &workspace, &workspace, &stages, &[], || Ok(())).unwrap_err();
     assert!(err.contains("Stage 1"));
     assert!(err.contains("working directory"));
 }
@@ -238,7 +257,7 @@ fn run_local_build_defaults_cwd_to_app_dir() {
         run: "touch marker.txt".to_string(),
         exclude: Vec::new(),
     }];
-    run_local_build(&workspace, &workspace, &app_dir, &stages, &[]).unwrap();
+    run_local_build(&workspace, &workspace, &app_dir, &stages, &[], || Ok(())).unwrap();
     assert!(app_dir.join("marker.txt").exists());
     assert!(!workspace.join("marker.txt").exists());
 }
@@ -258,7 +277,7 @@ fn run_local_build_stage_cwd_relative_to_app_dir() {
         run: "touch built.txt".to_string(),
         exclude: Vec::new(),
     }];
-    run_local_build(&workspace, &workspace, &app_dir, &stages, &[]).unwrap();
+    run_local_build(&workspace, &workspace, &app_dir, &stages, &[], || Ok(())).unwrap();
     assert!(sdk_dir.join("built.txt").exists());
 }
 
@@ -275,7 +294,8 @@ fn run_local_build_stage_cwd_rejects_workspace_escape() {
         run: "true".to_string(),
         exclude: Vec::new(),
     }];
-    let err = run_local_build(&workspace, &workspace, &app_dir, &stages, &[]).unwrap_err();
+    let err =
+        run_local_build(&workspace, &workspace, &app_dir, &stages, &[], || Ok(())).unwrap_err();
     assert!(err.contains("must not escape the project root"));
 }
 
@@ -297,51 +317,40 @@ fn run_local_build_stage_cwd_rejects_symlink_escape() {
         exclude: Vec::new(),
     }];
 
-    let err = run_local_build(&workspace, &workspace, &app_dir, &stages, &[]).unwrap_err();
+    let err =
+        run_local_build(&workspace, &workspace, &app_dir, &stages, &[], || Ok(())).unwrap_err();
     assert!(err.contains("must stay under the project root"));
-}
-
-#[test]
-fn merge_assets_locally_merges_into_public_and_overwrites_last_write() {
-    let temp = TempDir::new().unwrap();
-    let workspace = temp.path().join("workspace");
-    std::fs::create_dir_all(workspace.join("dist/client")).unwrap();
-    std::fs::create_dir_all(workspace.join("assets/shared")).unwrap();
-    std::fs::write(workspace.join("dist/client/logo.txt"), "dist").unwrap();
-    std::fs::write(workspace.join("assets/shared/logo.txt"), "shared").unwrap();
-
-    merge_assets_locally(
-        &workspace,
-        &["dist/client".to_string(), "assets/shared".to_string()],
-    )
-    .unwrap();
-
-    let merged = std::fs::read_to_string(workspace.join("public/logo.txt")).unwrap();
-    assert_eq!(merged, "shared");
-}
-
-#[test]
-fn merge_assets_locally_fails_when_asset_root_is_missing() {
-    let temp = TempDir::new().unwrap();
-    let workspace = temp.path().join("workspace");
-    std::fs::create_dir_all(&workspace).unwrap();
-
-    let err = merge_assets_locally(&workspace, &["missing".to_string()]).unwrap_err();
-    assert!(err.contains("not found after build"));
 }
 
 #[test]
 fn build_container_target_artifacts_packages_source_and_manifest() {
     let temp = TempDir::new().unwrap();
-    let source = temp.path().join("source");
+    let repo = temp.path().join("repo");
+    let source = repo.join("apps/frontend");
     std::fs::create_dir_all(source.join("src")).unwrap();
     std::fs::write(source.join("Dockerfile"), "FROM scratch\n").unwrap();
+    std::fs::write(source.join(".dockerignore"), "dist\n").unwrap();
     std::fs::write(source.join("src/app.js"), "console.log('ok');\n").unwrap();
     std::fs::write(source.join(".env.production"), "SECRET=hidden\n").unwrap();
 
+    std::fs::write(repo.join("sibling-project.txt"), "private repository file").unwrap();
     let cache_dir = temp.path().join("cache");
     std::fs::create_dir_all(&cache_dir).unwrap();
-    let manifest = br#"{"release_kind":"container","runtime":"container","main":"","container_file":"Dockerfile","container_options":{"port":3000}}"#;
+    let mut manifest = build_container_deploy_archive_manifest(
+        "web",
+        "production",
+        "v1",
+        "Dockerfile",
+        0,
+        None,
+        None,
+        None,
+        HashMap::new(),
+        Default::default(),
+        "apps/frontend".into(),
+        None,
+        None,
+    );
     let groups = vec![ArtifactBuildGroup {
         build_target_label: "linux-x86_64-glibc".to_string(),
         cache_target_label: "container".to_string(),
@@ -355,7 +364,7 @@ fn build_container_target_artifacts_packages_source_and_manifest() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let artifacts = runtime
         .block_on(build_container_target_artifacts(
-            &source, &source, &cache_dir, manifest, "v1", &groups, None,
+            &source, &repo, &cache_dir, &manifest, "v1", &groups, None,
         ))
         .unwrap();
 
@@ -368,15 +377,52 @@ fn build_container_target_artifacts_packages_source_and_manifest() {
     let unpacked = temp.path().join("unpacked");
     BuildExecutor::extract_archive(artifacts.get("linux-x86_64-glibc").unwrap(), &unpacked)
         .unwrap();
-    assert!(unpacked.join("Dockerfile").exists());
-    assert!(unpacked.join("src/app.js").exists());
+    let context = unpacked.join("apps/frontend");
+    assert!(!unpacked.join("sibling-project.txt").exists());
+    assert!(context.join("Dockerfile").exists());
+    assert!(context.join(".dockerignore").is_file());
+    assert!(context.join("src/app.js").exists());
     assert!(unpacked.join("app.json").exists());
-    assert!(!unpacked.join(".env.production").exists());
+    assert!(!context.join(".env.production").exists());
 
     let manifest_raw = std::fs::read_to_string(unpacked.join("app.json")).unwrap();
-    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
-    assert_eq!(manifest["release_kind"], "container");
-    assert_eq!(manifest["container_file"], "Dockerfile");
+    let archived: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    assert_eq!(archived["release_kind"], "container");
+    assert_eq!(archived["container_file"], "Dockerfile");
+
+    manifest.container_image = Some("registry.example/web:v1".into());
+    manifest.container_file = None;
+    manifest.app_dir.clear();
+    for has_public in [false, true] {
+        if has_public {
+            std::fs::create_dir(source.join("public")).unwrap();
+            std::fs::write(source.join("public/brand.txt"), "logo").unwrap();
+        }
+        let artifacts = runtime
+            .block_on(build_container_target_artifacts(
+                &source, &repo, &cache_dir, &manifest, "v2", &groups, None,
+            ))
+            .unwrap();
+        let release = TempDir::new().unwrap();
+        BuildExecutor::extract_archive(&artifacts["linux-x86_64-glibc"], release.path()).unwrap();
+        let mut entries = std::fs::read_dir(release.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        entries.sort();
+        let expected = if has_public {
+            vec!["app.json", "public"]
+        } else {
+            vec!["app.json"]
+        };
+        assert_eq!(entries, expected);
+        if has_public {
+            assert_eq!(
+                std::fs::read_to_string(release.path().join("public/brand.txt")).unwrap(),
+                "logo"
+            );
+        }
+    }
 }
 
 #[test]
@@ -390,16 +436,8 @@ fn package_target_artifact_packages_workspace_root_contents() {
     let cache_dir = temp.path().join("cache");
     std::fs::create_dir_all(&cache_dir).unwrap();
     let cache_paths = artifact_cache_paths(&cache_dir, "v1", Some("linux-aarch64-glibc"));
-    let archive_size = package_target_artifact(
-        &workspace,
-        &workspace,
-        &[],
-        &["**/*".to_string()],
-        &[],
-        &cache_paths,
-        "linux-aarch64-glibc",
-    )
-    .unwrap();
+    let archive_size =
+        package_target_artifact(&workspace, &cache_paths, "linux-aarch64-glibc").unwrap();
     assert!(archive_size > 0);
 
     let unpacked = temp.path().join("unpacked");
@@ -407,30 +445,6 @@ fn package_target_artifact_packages_workspace_root_contents() {
 
     assert!(unpacked.join("index.ts").exists());
     assert!(unpacked.join("app.json").exists());
-}
-
-#[test]
-fn package_target_artifact_for_bun_does_not_require_entrypoint_sources() {
-    let temp = TempDir::new().unwrap();
-    let workspace = temp.path().join("workspace");
-    std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(workspace.join("index.ts"), "console.log('ok');").unwrap();
-    std::fs::write(workspace.join("app.json"), r#"{"main":"index.ts"}"#).unwrap();
-
-    let cache_dir = temp.path().join("cache");
-    std::fs::create_dir_all(&cache_dir).unwrap();
-    let cache_paths = artifact_cache_paths(&cache_dir, "v1", Some("linux-aarch64-glibc"));
-    let archive_size = package_target_artifact(
-        &workspace,
-        &workspace,
-        &[],
-        &["**/*".to_string()],
-        &[],
-        &cache_paths,
-        "linux-aarch64-glibc",
-    )
-    .unwrap();
-    assert!(archive_size > 0);
 }
 
 #[test]
@@ -448,16 +462,8 @@ fn package_target_artifact_preserves_workspace_protocol_dependencies() {
     let cache_dir = temp.path().join("cache");
     std::fs::create_dir_all(&cache_dir).unwrap();
     let cache_paths = artifact_cache_paths(&cache_dir, "v1", Some("linux-aarch64-glibc"));
-    let archive_size = package_target_artifact(
-        &workspace,
-        &workspace,
-        &[],
-        &["**/*".to_string()],
-        &["**/node_modules/**".to_string()],
-        &cache_paths,
-        "linux-aarch64-glibc",
-    )
-    .unwrap();
+    let archive_size =
+        package_target_artifact(&workspace, &cache_paths, "linux-aarch64-glibc").unwrap();
     assert!(archive_size > 0);
 
     let unpacked = temp.path().join("unpacked");
@@ -471,34 +477,6 @@ fn package_target_artifact_preserves_workspace_protocol_dependencies() {
             .and_then(|value| value.as_str()),
         Some("workspace:*")
     );
-}
-
-#[test]
-fn package_target_artifact_does_not_validate_workspace_protocol_dependencies() {
-    let temp = TempDir::new().unwrap();
-    let workspace = temp.path().join("workspace");
-    std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(
-        workspace.join("package.json"),
-        r#"{"name":"web","dependencies":{"missing-pkg":"workspace:*"}}"#,
-    )
-    .unwrap();
-    std::fs::write(workspace.join("src.ts"), "export default {};\n").unwrap();
-
-    let cache_dir = temp.path().join("cache");
-    std::fs::create_dir_all(&cache_dir).unwrap();
-    let cache_paths = artifact_cache_paths(&cache_dir, "v1", Some("linux-aarch64-glibc"));
-    let archive_size = package_target_artifact(
-        &workspace,
-        &workspace,
-        &[],
-        &["**/*".to_string()],
-        &[],
-        &cache_paths,
-        "linux-aarch64-glibc",
-    )
-    .unwrap();
-    assert!(archive_size > 0);
 }
 
 #[test]
@@ -579,10 +557,13 @@ mod server_manifest;
 #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
 fn prepare_build_phase_packages_native_artifact_with_start_without_runtime() {
     let project = TempDir::new().unwrap();
+    let external = TempDir::new().unwrap();
+    let executable = external.path().join("release-binary");
+    std::fs::copy("/bin/true", &executable).unwrap();
     let mut tako_config = TakoToml {
         start: vec!["./app".to_string()],
         build: crate::config::BuildConfig {
-            run: Some("cp /bin/true app".to_string()),
+            run: Some(format!("cp '{}' app", executable.display())),
             ..Default::default()
         },
         ..Default::default()
@@ -642,8 +623,9 @@ fn prepare_build_phase_packages_native_artifact_with_start_without_runtime() {
     assert!(manifest.get("runtime_version").is_none());
     assert!(unpacked.join("app").is_file());
 
-    // Releasing unchanged source with a new description must not return the old cached manifest.
+    // The configured build reads an external file, so changing it must produce a new release.
     std::fs::remove_dir_all(&unpacked).unwrap();
+    std::fs::copy("/bin/false", &executable).unwrap();
     let updated = build(Some("Fix reconnect handling".to_string())).unwrap();
     let updated_archive = updated
         .artifacts_by_target
@@ -653,8 +635,12 @@ fn prepare_build_phase_packages_native_artifact_with_start_without_runtime() {
     BuildExecutor::extract_archive(updated_archive, &updated_dir).unwrap();
     let updated_manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(updated_dir.join("app.json")).unwrap()).unwrap();
-    assert_eq!(updated_manifest["version"], manifest["version"]);
+    assert_ne!(updated_manifest["version"], manifest["version"]);
     assert_eq!(updated_manifest["description"], "Fix reconnect handling");
+    assert_eq!(
+        std::fs::read(updated_dir.join("app")).unwrap(),
+        std::fs::read(&executable).unwrap()
+    );
 }
 
 #[test]
@@ -712,6 +698,23 @@ ssl="cloudflare"
     assert_eq!(bindings.ssl.provider, config.get_ssl_provider("production"));
     assert!(bindings.ssl.cloudflare_api_token.is_none());
     assert!(bindings.storages.is_empty());
+}
+
+#[test]
+fn native_compiler_identity_uses_the_installed_bun_version() {
+    let project = TempDir::new().unwrap();
+    let Ok(version) = std::process::Command::new("bun")
+        .arg("--version")
+        .current_dir(project.path())
+        .output()
+    else {
+        return;
+    };
+    assert!(version.status.success());
+    let version = std::str::from_utf8(&version.stdout).unwrap().trim();
+    let identity = native::compiler_identity(BuildAdapter::Bun, project.path()).unwrap();
+    assert_eq!(identity.bun_version.as_deref(), Some(version));
+    assert!(identity.fingerprint.starts_with(&format!("Bun {version} ")));
 }
 
 #[test]
@@ -889,7 +892,7 @@ workers = 1
 
 #[test]
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-#[ignore = "requires Bun 1.4.4, the built JavaScript SDK, and its dependencies"]
+#[ignore = "requires a Bun standalone compiler, the built JavaScript SDK, and its dependencies"]
 fn native_bun_archive_loads_all_roles_with_server_code() {
     use crate::commands::deploy::manifest::DeployArchiveManifest;
 
@@ -923,7 +926,7 @@ export default defineWorkflow('mail', { worker: 'mail', handler: async () => 'se
     .unwrap();
     assert!(
         std::process::Command::new("bun")
-            .args(["install", "--lockfile-only", "--prefer-offline"])
+            .args(["install", "--prefer-offline"])
             .current_dir(root)
             .status()
             .unwrap()
@@ -946,23 +949,26 @@ export default defineWorkflow('mail', { worker: 'mail', handler: async () => 'se
         },
     )];
     let groups = super::super::task_tree::build_artifact_target_groups(&servers, false);
-    let result = tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(prepare_build_phase(
-            root.into(),
-            root.into(),
-            root.into(),
-            "bun-e2e".into(),
-            "production".into(),
-            config,
-            "bun".into(),
-            BuildAdapter::Bun,
-            servers,
-            groups,
-            None,
-            None,
-        ))
-        .unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let build = |config| {
+        runtime
+            .block_on(prepare_build_phase(
+                root.into(),
+                root.into(),
+                root.into(),
+                "bun-e2e".into(),
+                "production".into(),
+                config,
+                "bun".into(),
+                BuildAdapter::Bun,
+                servers.clone(),
+                groups.clone(),
+                None,
+                None,
+            ))
+            .unwrap()
+    };
+    let result = build(config.clone());
     let unpacked = TempDir::new().unwrap();
     BuildExecutor::extract_archive(&result.artifacts_by_target[target.label()], unpacked.path())
         .unwrap();
@@ -975,6 +981,20 @@ export default defineWorkflow('mail', { worker: 'mail', handler: async () => 'se
     assert_eq!(sdk.language, "javascript");
     assert!(!sdk.version.is_empty());
     let release = manifest.native().unwrap();
+    let compiler_version = std::process::Command::new("bun")
+        .arg("--version")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(compiler_version.status.success());
+    assert_eq!(
+        release.bun_version.as_deref(),
+        Some(
+            std::str::from_utf8(&compiler_version.stdout)
+                .unwrap()
+                .trim()
+        )
+    );
     let hook = release.hook.as_ref().unwrap();
     let mail = &release.workers["mail"].command;
     assert_eq!(release.http.executable, "bin/app");
@@ -992,4 +1012,25 @@ export default defineWorkflow('mail', { worker: 'mail', handler: async () => 'se
     ] {
         assert!(!unpacked.path().join(build_input).exists(), "{build_input}");
     }
+
+    config.start = vec!["bin/app".into()];
+    config.build.run = Some("mkdir -p bin && cp /bin/true bin/app".into());
+    config.workflows.groups.get_mut("mail").unwrap().run = None;
+    let custom_http = build(config);
+    let unpacked = TempDir::new().unwrap();
+    BuildExecutor::extract_archive(
+        &custom_http.artifacts_by_target[target.label()],
+        unpacked.path(),
+    )
+    .unwrap();
+    let manifest = server_manifest::load_release_manifest(unpacked.path()).unwrap();
+    manifest.validate_native(unpacked.path()).unwrap();
+    let release = manifest.native().unwrap();
+    assert_eq!(release.http.executable, "bin/app");
+    assert_eq!(
+        std::fs::read(unpacked.path().join("bin/app")).unwrap(),
+        std::fs::read("/bin/true").unwrap()
+    );
+    assert_eq!(release.hook.as_ref().unwrap().executable, "bin/tako-bun");
+    assert_eq!(release.workers["mail"].command.executable, "bin/tako-bun");
 }

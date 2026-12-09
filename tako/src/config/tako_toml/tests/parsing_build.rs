@@ -262,7 +262,7 @@ exclude = ["../secret/**"]
 }
 
 #[test]
-fn test_build_include_mutually_exclusive_with_stages() {
+fn test_build_include_applies_with_stages() {
     let toml = r#"
 [build]
 include = ["dist/**"]
@@ -270,21 +270,9 @@ include = ["dist/**"]
 [[build_stages]]
 run = "bun run build"
 "#;
-    let err = TakoToml::parse(toml).unwrap_err();
-    assert!(err.to_string().contains("per-stage exclude"));
-}
-
-#[test]
-fn test_build_exclude_mutually_exclusive_with_stages() {
-    let toml = r#"
-[build]
-exclude = ["**/*.map"]
-
-[[build_stages]]
-run = "bun run build"
-"#;
-    let err = TakoToml::parse(toml).unwrap_err();
-    assert!(err.to_string().contains("per-stage exclude"));
+    let config = TakoToml::parse(toml).unwrap();
+    assert_eq!(config.build.include, ["dist/**"]);
+    assert_eq!(config.build_stages[0].run, "bun run build");
 }
 
 #[test]
@@ -372,26 +360,6 @@ runtime = "node"
 "#;
     let config = TakoToml::parse(toml).unwrap();
     assert_eq!(config.runtime, Some("node".to_string()));
-    assert_eq!(config.runtime_version_pin, None);
-}
-
-#[test]
-fn test_parse_runtime_with_version_pin() {
-    let toml = r#"
-runtime = "bun@1.2.3"
-"#;
-    let config = TakoToml::parse(toml).unwrap();
-    assert_eq!(config.runtime, Some("bun".to_string()));
-    assert_eq!(config.runtime_version_pin, Some("1.2.3".to_string()));
-}
-
-#[test]
-fn test_parse_runtime_version_pin_defaults_to_none() {
-    let toml = r#"
-runtime = "bun"
-"#;
-    let config = TakoToml::parse(toml).unwrap();
-    assert!(config.runtime_version_pin.is_none());
 }
 
 #[test]

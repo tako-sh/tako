@@ -8,8 +8,7 @@ use std::path::Path;
 const DATA_DIR_MODE: u32 = 0o710;
 
 /// Create the tako data directory (idempotent) and set its permissions
-/// so per-app sandbox users can traverse into release and runtime
-/// subdirectories. See [`DATA_DIR_MODE`] for rationale.
+/// so app identities can traverse to their releases and data.
 #[cfg(unix)]
 pub(crate) fn prepare_data_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;

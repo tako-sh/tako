@@ -204,6 +204,56 @@ fn resolve_effective_build_adapter_prefers_runtime_override() {
 }
 
 #[test]
+fn explicit_start_ignores_frontend_tooling_and_ancestor_bun_lock() {
+    let temp = TempDir::new().unwrap();
+    let project = temp.path().join("apps/native");
+    let workflows = project.join("src/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(project.join("package.json"), r#"{"name":"asset-tooling"}"#).unwrap();
+    std::fs::write(workflows.join("frontend.ts"), "export default {};").unwrap();
+    let mut config = TakoToml {
+        start: vec!["bin/app".into(), "--serve".into()],
+        ..Default::default()
+    };
+
+    let adapter = |config: &TakoToml| {
+        let preset = resolve_build_preset_ref(&project, config).unwrap();
+        resolve_effective_build_adapter(&project, config, &preset).unwrap()
+    };
+
+    assert_eq!(adapter(&config), BuildAdapter::Unknown);
+    std::fs::write(temp.path().join("bun.lock"), "").unwrap();
+    assert_eq!(adapter(&config), BuildAdapter::Unknown);
+    assert!(!project_needs_workflows(&project, &config));
+
+    config.workflows.base.run = Some(vec!["bin/worker".into()]);
+    assert!(project_needs_workflows(&project, &config));
+}
+
+#[test]
+fn explicit_start_preserves_a_configured_runtime_or_preset() {
+    let temp = TempDir::new().unwrap();
+    std::fs::write(
+        temp.path().join("package.json"),
+        r#"{"name":"asset-tooling"}"#,
+    )
+    .unwrap();
+    let mut config = TakoToml {
+        start: vec!["bin/app".into()],
+        preset: Some("bun".into()),
+        ..Default::default()
+    };
+    let adapter = |config: &TakoToml| {
+        let preset = resolve_build_preset_ref(temp.path(), config).unwrap();
+        resolve_effective_build_adapter(temp.path(), config, &preset).unwrap()
+    };
+
+    assert_eq!(adapter(&config), BuildAdapter::Bun);
+    config.runtime = Some("go".into());
+    assert_eq!(adapter(&config), BuildAdapter::Go);
+}
+
+#[test]
 fn resolve_deploy_environment_rejects_development() {
     let config = TakoToml::default();
 

@@ -9,8 +9,8 @@ use crate::output;
 use super::generated::write_init_generated_file;
 use super::project::ensure_project_gitignore_ignores_state;
 use super::scaffold::{
-    TemplateParams, detect_js_app_root, detect_local_runtime_version, generate_template,
-    infer_default_main_entrypoint, preset_default_main, sanitize_route, sdk_install_command,
+    TemplateParams, detect_js_app_root, generate_template, infer_default_main_entrypoint,
+    preset_default_main, sanitize_route,
 };
 
 pub(super) fn run_non_interactive(
@@ -48,7 +48,6 @@ pub(super) fn run_non_interactive(
         .and_then(|c| c.envs.get("production").and_then(|e| e.route.clone()))
         .unwrap_or_else(|| format!("{}.example.com", app_name.trim()));
 
-    let runtime_version = detect_local_runtime_version(adapter.version_probe_tool());
     let app_root = if adapter.preset_group() == PresetGroup::Js {
         Some(
             existing
@@ -59,22 +58,12 @@ pub(super) fn run_non_interactive(
         None
     };
 
-    let detected_pm = tako_runtime::detect_package_manager(project_dir);
-    let pm_for_toml = detected_pm.map(|pm| pm.id().to_string()).filter(|pm_id| {
-        let default_pm = tako_runtime::plugin_for_id(adapter.id())
-            .map(|p| p.default_runtime_def().package_manager.id)
-            .unwrap_or_default();
-        *pm_id != default_pm
-    });
-
     let template = generate_template(&TemplateParams {
         app_name: app_name.trim(),
         app_root: app_root.as_deref(),
         main: main.as_deref().map(str::trim),
         production_route: &sanitize_route(&production_route),
         runtime: Some(adapter.id()),
-        runtime_version: runtime_version.as_deref(),
-        package_manager: pm_for_toml.as_deref(),
         preset_ref: None,
         assets: &[],
         excludes: &[],
@@ -90,10 +79,6 @@ pub(super) fn run_non_interactive(
         output::success(&format!("Created tako.toml and {generated_file}"));
     } else {
         output::success("Created tako.toml");
-    }
-
-    if let Some(cmd) = sdk_install_command(adapter, project_dir) {
-        output::info(&format!("Install the SDK: {}", output::strong(&cmd)));
     }
 
     Ok(())

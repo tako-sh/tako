@@ -249,6 +249,23 @@ pub(super) fn resolve_build_adapter(
         });
     }
 
+    if !tako_config.start.is_empty() {
+        // An explicit start is a packaged executable. Unrelated workspace
+        // tools should not select an adapter for its release.
+        let Some(preset) = tako_config
+            .preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(BuildAdapter::Unknown);
+        };
+        let inferred = infer_adapter_from_preset_reference(preset);
+        if inferred != BuildAdapter::Unknown {
+            return Ok(inferred);
+        }
+    }
+
     Ok(crate::build::detect_build_adapter(project_dir))
 }
 

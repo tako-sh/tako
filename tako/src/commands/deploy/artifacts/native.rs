@@ -1,22 +1,39 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use tako_core::native_release::{NativeCommand, NativeRelease, NativeTarget, NativeWorker};
 
 use crate::build::BuildAdapter;
-use crate::build::js::{self, NATIVE_BUN_VERSION};
+use crate::build::js;
 use crate::config::TakoToml;
 
 use super::super::manifest::normalize_main_path;
 
 const BUN_FLAGS: &[&str] = &[
     "--compile",
+    "--no-install",
     "--no-compile-autoload-dotenv",
     "--no-compile-autoload-bunfig",
 ];
 const BUN_EXECUTABLE: &str = "bin/app";
+const BUN_HELPER_EXECUTABLE: &str = "bin/tako-bun";
 const DEFAULT_WORKER: &str = "default";
+
+pub(super) fn build_tempdir(source_root: &Path, prefix: &str) -> Result<tempfile::TempDir, String> {
+    let directory = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .map_err(|error| error.to_string())?;
+    let absolute = |path: &Path| path.canonicalize().map_err(|error| error.to_string());
+    if absolute(directory.path())?.starts_with(absolute(source_root)?) {
+        return Err(
+            "Set TMPDIR to a directory outside the source workspace before building.".into(),
+        );
+    }
+    Ok(directory)
+}
 
 pub(super) fn go_build_flags() -> String {
     // The build tree excludes .git. Release identity comes from the manifest.
@@ -26,109 +43,49 @@ pub(super) fn go_build_flags() -> String {
     )
 }
 
+pub(super) struct CompilerIdentity {
+    pub fingerprint: String,
+    pub bun_version: Option<String>,
+}
+
 pub(super) fn compiler_identity(
     runtime: BuildAdapter,
-    pinned: Option<&str>,
-    workspace: &Path,
-) -> Result<String, String> {
-    match runtime {
+    app: &Path,
+) -> Result<CompilerIdentity, String> {
+    let mut bun_version = None;
+    let fingerprint = match runtime {
         BuildAdapter::Bun => {
-            if let Some(pinned) = pinned
-                && pinned != NATIVE_BUN_VERSION
-            {
-                return Err(format!(
-                    "Native compilation requires Bun {NATIVE_BUN_VERSION}. Set runtime = \"bun@{NATIVE_BUN_VERSION}\", or deploy with Docker to use Bun {pinned}."
-                ));
-            }
-            let mut cmd = Command::new("bun");
-            cmd.arg("--version").current_dir(workspace);
-            let output = run(&mut cmd, &format!("Check builder Bun {NATIVE_BUN_VERSION}"))?;
-            if output.trim() != NATIVE_BUN_VERSION {
-                return Err(format!(
-                    "Native compilation requires Bun {NATIVE_BUN_VERSION} on the builder, found {}. Install Bun {NATIVE_BUN_VERSION} or deploy with Docker.",
-                    output.trim()
-                ));
-            }
-            Ok(format!("Bun {NATIVE_BUN_VERSION} {}", BUN_FLAGS.join(" ")))
+            let version = bun_compiler_version(app)?;
+            let fingerprint = format!(
+                "Bun {version} {} (HTTP {BUN_EXECUTABLE}, helper {BUN_HELPER_EXECUTABLE})",
+                BUN_FLAGS.join(" ")
+            );
+            bun_version = Some(version);
+            fingerprint
         }
         BuildAdapter::Go => {
             let mut cmd = Command::new("go");
-            cmd.arg("version").current_dir(workspace);
-            run(&mut cmd, "Check builder Go")
-                .map(|version| format!("{} {}", version.trim(), go_build_flags().trim()))
+            cmd.arg("version").current_dir(app);
+            let version = run(&mut cmd, "Check builder Go")?;
+            format!("{} {}", version.trim(), go_build_flags().trim())
         }
-        _ => Ok("packaged native executable".into()),
-    }
-}
-
-fn manager_name(package_manager: Option<&str>) -> &str {
-    package_manager
-        .map(|name| name.split('@').next().unwrap_or(name))
-        .unwrap_or("bun")
-}
-
-pub(super) fn package_manager_identity(
-    app: &Path,
-    package_manager: Option<&str>,
-) -> Result<String, String> {
-    let manager = manager_name(package_manager);
-    let mut version = Command::new(manager);
-    version.arg("--version").current_dir(app);
-    let actual = run(&mut version, &format!("Check builder {manager}"))?;
-    if let Some((_, pinned)) = package_manager.and_then(|manager| manager.split_once('@'))
-        && !pinned.is_empty()
-        && actual.trim() != pinned.split('+').next().unwrap_or(pinned)
-    {
-        return Err(format!(
-            "The package_manager setting requires {manager} {pinned} on the builder, found {}",
-            actual.trim()
-        ));
-    }
-    Ok(actual.trim().to_owned())
-}
-
-pub(super) fn install_js_dependencies(
-    workspace: &Path,
-    app: &Path,
-    package_manager: Option<&str>,
-) -> Result<(), String> {
-    let manager = manager_name(package_manager);
-    let (locks, args): (&[&str], &[&str]) = match manager {
-        "bun" => (
-            &["bun.lock", "bun.lockb"],
-            &["install", "--frozen-lockfile"],
-        ),
-        "npm" => (&["package-lock.json"], &["ci", "--include=dev"]),
-        "pnpm" => (
-            &["pnpm-lock.yaml"],
-            &["install", "--frozen-lockfile", "--prod=false"],
-        ),
-        "yarn" => (&["yarn.lock"], &["install", "--immutable"]),
-        _ => return Err(format!("Unsupported builder package_manager '{manager}'")),
+        _ => "packaged native executable".into(),
     };
-    let root = app.ancestors().take_while(|path| path.starts_with(workspace))
-        .find(|path| locks.iter().any(|name| path.join(name).is_file()))
-        .ok_or_else(|| format!(
-            "Native Bun builds require a {manager} lockfile ({}). Generate and commit it in the project or workspace root.",
-            locks.join(" or ")
-        ))?;
-    let actual = package_manager_identity(root, package_manager)?;
+    Ok(CompilerIdentity {
+        fingerprint,
+        bun_version,
+    })
+}
 
-    let classic_yarn = ["install", "--frozen-lockfile", "--production=false"];
-    let mut install = Command::new(manager);
-    install
-        .args(if manager == "yarn" && actual.starts_with("1.") {
-            &classic_yarn
-        } else {
-            args
-        })
-        .current_dir(&root)
-        .env_remove("NODE_ENV");
-    run(
-        &mut install,
-        &format!("Install locked builder dependencies with {manager}"),
-    )?;
-    Ok(())
+fn bun_compiler_version(app: &Path) -> Result<String, String> {
+    let mut cmd = Command::new("bun");
+    cmd.arg("--version").current_dir(app);
+    let output = run(&mut cmd, "Check builder Bun")?;
+    let version = output.trim();
+    if version.is_empty() {
+        return Err("Builder Bun did not report a version".to_string());
+    }
+    Ok(version.to_owned())
 }
 
 fn run(command: &mut Command, context: &str) -> Result<String, String> {
@@ -208,23 +165,39 @@ pub(super) fn generate_js(
     env: &str,
     secret_names: &[String],
 ) -> Result<(), String> {
-    js::write_release_declarations(app, config, env, secret_names)
-        .map_err(|error| format!("Generate Tako declarations in the build workspace: {error}"))?;
+    js::write_release_declarations(app, config, env, secret_names).map_err(|error| {
+        format!(
+            "Generate Tako declarations in the build workspace: {error}\nPrepare the project dependencies before deploying."
+        )
+    })?;
     Ok(())
 }
 
 fn compile_bun(
     app: &Path,
+    expected_version: &str,
     target: NativeTarget,
+    executable: &str,
     main: Option<&str>,
     hook: Option<&str>,
     modules: &BunModules,
 ) -> Result<(), String> {
-    let entry = ".tako/release.ts";
-    if app.join(BUN_EXECUTABLE).exists() {
+    // A version-manager shim can resolve a different executable in the build workspace.
+    let actual_version = bun_compiler_version(app)?;
+    if actual_version != expected_version {
         return Err(format!(
-            "{BUN_EXECUTABLE} is reserved for the compiled Tako executable"
+            "Builder Bun changed from {expected_version} to {actual_version} in the build workspace. Use the same Bun version in the project and build workspace."
         ));
+    }
+    let executable_path = app.join(executable);
+    match std::fs::symlink_metadata(&executable_path) {
+        Ok(_) => {
+            return Err(format!(
+                "{executable} is reserved for the compiled Tako executable"
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
     }
     let app_entry = main
         .map(|main| format!("app: {},", import_loader(main)))
@@ -242,39 +215,62 @@ fn compile_bun(
         modules.workflows.join(", "),
         modules.network_handlers.join(", "),
     );
-    // Keep the generated entry beside the app so literal imports resolve like
-    // regular project modules. The entry is never included in the release.
-    std::fs::create_dir_all(app.join(".tako")).map_err(|error| error.to_string())?;
-    std::fs::create_dir_all(app.join("bin")).map_err(|error| error.to_string())?;
-    std::fs::write(app.join(entry), entry_source).map_err(|error| error.to_string())?;
+    // The generated entry stays one directory below the app so literal imports resolve
+    // like ordinary project modules. The temporary files stay out of the release.
+    let temporary = tempfile::Builder::new()
+        .prefix(".tako-compile-")
+        .tempdir_in(app)
+        .map_err(|error| error.to_string())?;
+    let entry = temporary.path().join("release.ts");
+    let metafile = temporary.path().join("release-metafile.json");
+    let compiled = temporary.path().join("app");
+    std::fs::write(&entry, entry_source).map_err(|error| error.to_string())?;
 
+    let mut metafile_arg = OsString::from("--metafile=");
+    metafile_arg.push(&metafile);
+    let mut outfile_arg = OsString::from("--outfile=");
+    outfile_arg.push(&compiled);
     let mut cmd = Command::new("bun");
     cmd.arg("build")
         .args(BUN_FLAGS)
         .arg(format!("--target={}", target.bun_target()))
-        .arg("--metafile=.tako/release-metafile.json")
-        .arg(format!("--outfile={BUN_EXECUTABLE}"))
+        .arg(metafile_arg)
+        .arg(outfile_arg)
         .arg(entry)
         .current_dir(app);
     run(
         &mut cmd,
         &format!(
-            "Compile Tako executable for {}. For unsupported dependencies or framework output, deploy with Docker",
+            "Compile Tako executable for {}. Prepare the project dependencies before deploying. For unsupported dependencies or framework output, deploy with Docker",
             target.label()
         ),
     )?;
-    let metadata: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(app.join(".tako/release-metafile.json"))
-            .map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| format!("Read Bun compile metadata: {error}"))?;
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(metafile).map_err(|error| error.to_string())?)
+            .map_err(|error| format!("Read Bun compile metadata: {error}"))?;
     if metadata["inputs"]
         .as_object()
         .is_some_and(|inputs| inputs.keys().any(|path| path.ends_with(".node")))
     {
         return Err("Native Bun compilation found a native addon. Use Docker to build and package it for the target ABI.".into());
     }
-    Ok(())
+    publish_bun_executable(&compiled, app, executable)
+}
+
+fn publish_bun_executable(compiled: &Path, app: &Path, executable: &str) -> Result<(), String> {
+    let bin = app.join("bin");
+    if let Err(error) = std::fs::create_dir(&bin)
+        && (error.kind() != std::io::ErrorKind::AlreadyExists
+            || !std::fs::symlink_metadata(&bin).is_ok_and(|metadata| metadata.is_dir()))
+    {
+        return Err(format!(
+            "Create local executable directory '{}': {error}",
+            bin.display()
+        ));
+    }
+    // Hard-linking within the workspace publishes without replacing an existing file or link.
+    std::fs::hard_link(compiled, app.join(executable))
+        .map_err(|error| format!("Publish compiled Tako executable '{executable}': {error}"))
 }
 
 #[derive(Default)]
@@ -320,6 +316,7 @@ pub(super) fn release_roles(
     config: &TakoToml,
     env: &str,
     runtime: BuildAdapter,
+    bun_version: Option<&str>,
     main: &str,
     target: NativeTarget,
     worker_configurations: &[Option<&str>],
@@ -335,6 +332,11 @@ pub(super) fn release_roles(
     let mut compiled_main = None;
     let mut compiled_hook = None;
     let compile_http = runtime == BuildAdapter::Bun && config.start.is_empty();
+    let bun_executable = if compile_http {
+        BUN_EXECUTABLE
+    } else {
+        BUN_HELPER_EXECUTABLE
+    };
     if compile_http && !main.is_empty() {
         if app.join(main).is_file() {
             compiled_main = Some(main);
@@ -354,18 +356,23 @@ pub(super) fn release_roles(
             return Err(format!("Release hook module '{path}' missing after build"));
         }
         compiled_hook = Some(path);
-        *program = BUN_EXECUTABLE.to_owned();
+        *program = bun_executable.to_owned();
     }
-    let uses_bun = compile_http || compiled_hook.is_some() || !modules.workflows.is_empty();
-    if uses_bun {
+    let bun_version = if compile_http || compiled_hook.is_some() || !modules.workflows.is_empty() {
+        let version = bun_version.ok_or("Missing builder Bun version")?;
         compile_bun(
             app,
+            version,
             target,
+            bun_executable,
             compiled_main,
             compiled_hook.as_deref(),
             &modules,
         )?;
-    }
+        Some(version.to_owned())
+    } else {
+        None
+    };
 
     let http = if !config.start.is_empty() {
         role_command(app_dir, &config.start, "start")?
@@ -388,7 +395,7 @@ pub(super) fn release_roles(
                 .into_iter()
                 .map(|lane| lane.name),
         );
-        Some(BUN_EXECUTABLE)
+        Some(bun_executable)
     } else if runtime == BuildAdapter::Go && app.join("cmd/worker/main.go").is_file() {
         groups.insert(DEFAULT_WORKER.to_string());
         Some("worker")
@@ -438,7 +445,7 @@ pub(super) fn release_roles(
     let release = NativeRelease {
         target,
         http,
-        bun_version: uses_bun.then(|| NATIVE_BUN_VERSION.into()),
+        bun_version,
         workers,
         server_workers,
         hook,
@@ -459,4 +466,63 @@ pub(super) fn executable_paths(release: &NativeRelease) -> BTreeSet<PathBuf> {
         .chain(release.hook.iter())
         .map(|command| PathBuf::from(&command.executable))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bun_helper_does_not_replace_user_executables() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path();
+        let compiled = app.join("compiled");
+        std::fs::write(&compiled, "compiled Bun helper").unwrap();
+
+        std::fs::create_dir(app.join("bin")).unwrap();
+        std::fs::write(app.join(BUN_EXECUTABLE), "custom HTTP executable").unwrap();
+        publish_bun_executable(&compiled, app, BUN_HELPER_EXECUTABLE).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(app.join(BUN_EXECUTABLE)).unwrap(),
+            "custom HTTP executable"
+        );
+        assert_eq!(
+            std::fs::read_to_string(app.join(BUN_HELPER_EXECUTABLE)).unwrap(),
+            "compiled Bun helper"
+        );
+
+        let replacement = app.join("replacement");
+        std::fs::write(&replacement, "different compiler output").unwrap();
+        assert!(publish_bun_executable(&replacement, app, BUN_HELPER_EXECUTABLE).is_err());
+        assert_eq!(
+            std::fs::read_to_string(app.join(BUN_HELPER_EXECUTABLE)).unwrap(),
+            "compiled Bun helper"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bun_helper_cannot_be_published_through_an_external_bin_link() {
+        let app = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let compiled = app.path().join("compiled");
+        std::fs::write(&compiled, "compiled Bun helper").unwrap();
+        std::os::unix::fs::symlink(outside.path(), app.path().join("bin")).unwrap();
+
+        assert!(publish_bun_executable(&compiled, app.path(), BUN_HELPER_EXECUTABLE).is_err());
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn native_build_directory_is_outside_the_project() {
+        let source = tempfile::tempdir().unwrap();
+        let build = build_tempdir(source.path(), "native-isolation-test-").unwrap();
+        assert!(
+            !build
+                .path()
+                .canonicalize()
+                .unwrap()
+                .starts_with(source.path().canonicalize().unwrap())
+        );
+    }
 }

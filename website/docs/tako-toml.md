@@ -39,20 +39,19 @@ App names are DNS-compatible. They use lowercase letters, numbers, and hyphens, 
 
 ## Top-Level Fields
 
-| Field             | Type     | Purpose                                                                                                                                                                                                                                                                                     |
-| ----------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`            | string   | Stable app identity. Must be DNS-friendly lowercase letters, numbers, and hyphens.                                                                                                                                                                                                          |
-| `runtime`         | string   | Build and development adapter. Native Bun uses `bun@1.4.4`. Node production uses a container or Compose.                                                                                                                                                                                    |
-| `package_manager` | string   | Builder and development package manager override: `bun`, `npm`, `pnpm`, or `yarn`.                                                                                                                                                                                                          |
-| `preset`          | string   | Runtime-local preset alias such as `vite`, `tanstack-start`, or `nextjs`.                                                                                                                                                                                                                   |
-| `main`            | string   | Entrypoint override. Native releases require a file path relative to the app directory.                                                                                                                                                                                                     |
-| `app_root`        | string   | JS channels, presence, stores, and workflows root, relative to `tako.toml`. Defaults to `src`; use `.` for root-level files.                                                                                                                                                                |
-| `schemas`         | string[] | External `tako-schema.json` files or HTTP(S) URLs. File paths are relative to `tako.toml` and may refer to sibling apps with `..`. Defaults to `[]`. `tako gen` compiles them into native types. Remote sources are pinned in `tako-schema.lock`; refresh with `tako gen --update-schemas`. |
-| `dev`             | array    | Custom `tako dev` command. Overrides preset and runtime defaults unless a CLI command is passed.                                                                                                                                                                                            |
-| `start`           | array    | Native deploy start command for prebuilt artifacts.                                                                                                                                                                                                                                         |
-| `assets`          | array    | Additional asset directories merged into deployed `public/`.                                                                                                                                                                                                                                |
-| `container`       | string   | Container file path for container releases.                                                                                                                                                                                                                                                 |
-| `release`         | string   | One-shot command run on the leader server before rolling update.                                                                                                                                                                                                                            |
+| Field       | Type     | Purpose                                                                                                                                                                                                                                                                                     |
+| ----------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`      | string   | Stable app identity. Must be DNS-friendly lowercase letters, numbers, and hyphens.                                                                                                                                                                                                          |
+| `runtime`   | string   | Build and development adapter. Use `bun`, `node`, or `go` without a version suffix. Node production uses a container or Compose.                                                                                                                                                            |
+| `preset`    | string   | Runtime-local preset alias such as `vite`, `tanstack-start`, or `nextjs`.                                                                                                                                                                                                                   |
+| `main`      | string   | Entrypoint override. Native releases require a file path relative to the app directory.                                                                                                                                                                                                     |
+| `app_root`  | string   | JS channels, presence, stores, and workflows root, relative to `tako.toml`. Defaults to `src`; use `.` for root-level files.                                                                                                                                                                |
+| `schemas`   | string[] | External `tako-schema.json` files or HTTP(S) URLs. File paths are relative to `tako.toml` and may refer to sibling apps with `..`. Defaults to `[]`. `tako gen` compiles them into native types. Remote sources are pinned in `tako-schema.lock`; refresh with `tako gen --update-schemas`. |
+| `dev`       | array    | Custom `tako dev` command. Overrides preset and runtime defaults unless a CLI command is passed.                                                                                                                                                                                            |
+| `start`     | array    | Native deploy start command for prebuilt artifacts.                                                                                                                                                                                                                                         |
+| `assets`    | array    | Additional asset directories merged into deployed `public/`.                                                                                                                                                                                                                                |
+| `container` | string   | Container file path for container releases.                                                                                                                                                                                                                                                 |
+| `release`   | string   | One-shot command run on the leader server before rolling update.                                                                                                                                                                                                                            |
 
 `image = "registry/name:tag"` selects a prebuilt container image. `container`, `image`, and `[compose]` are mutually exclusive.
 
@@ -152,6 +151,8 @@ run = "bun run build"
 Use `[build]` for a simple build or `[[build_stages]]` for multiple stages. Build stage precedence is `[[build_stages]]`, then `[build]`, then the runtime default. JS defaults run the runtime lane's build script when present. Go defaults build `app`, and also `worker` when `cmd/worker/main.go` exists.
 
 Set `[build].include` in either build mode to package private runtime files such as `migrations/**`. Include globs are relative to the project root and apply after all stages run. With `[[build_stages]]`, set commands and exclusions on the individual stages. Each stage accepts `name`, `cwd`, `install`, `run`, and `exclude`, and requires a non-empty `run`.
+
+Install JavaScript dependencies in the workspace before deploying. Use an explicit `install` command in the build or stage when it needs a separate dependency setup.
 
 Simple `[build].cwd` must stay inside the project. Multi-stage `cwd` can use `..` for monorepos but cannot escape the source workspace.
 
@@ -309,8 +310,7 @@ Workflow runs live in a hosted database that every server of the environment sha
 
 ```toml
 name = "my-app"
-runtime = "bun@1.4.4"
-package_manager = "bun"
+runtime = "bun"
 preset = "tanstack-start"
 app_root = "src"
 release = "migrations/run.ts"

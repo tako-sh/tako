@@ -210,13 +210,20 @@ fn collect_source_archive_files(
 ) -> Result<Vec<(PathBuf, PathBuf)>, BuildError> {
     let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut walker = ignore::WalkBuilder::new(source_root);
+    let walk_root = source_root.to_path_buf();
     walker
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
         .parents(true)
-        .require_git(false);
+        .require_git(false)
+        .filter_entry(move |entry| {
+            entry
+                .path()
+                .strip_prefix(&walk_root)
+                .is_ok_and(|relative| !should_force_exclude_from_source_archive(relative, native))
+        });
 
     for entry in walker.build() {
         let entry = entry.map_err(|e| BuildError::ArchiveError(e.to_string()))?;
@@ -236,10 +243,6 @@ fn collect_source_archive_files(
                 e
             ))
         })?;
-
-        if should_force_exclude_from_source_archive(relative_path, native) {
-            continue;
-        }
 
         files.push((path.to_path_buf(), relative_path.to_path_buf()));
     }

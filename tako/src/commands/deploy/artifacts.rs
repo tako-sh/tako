@@ -1,6 +1,7 @@
 mod local_build;
 mod native;
 mod packaging;
+mod prebuilt;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -11,9 +12,7 @@ use crate::output;
 
 use super::BuildPhaseResult;
 use super::cache::cleanup_local_artifact_cache;
-use super::format::{
-    format_entry_point_summary, format_runtime_summary, format_server_targets_summary,
-};
+use super::format::{format_entry_point_summary, format_server_targets_summary};
 use super::manifest::{
     build_container_deploy_archive_manifest, build_deploy_archive_manifest, detect_release_sdk,
     resolve_deploy_main, resolve_deploy_version, resolve_git_commit_message,
@@ -22,7 +21,7 @@ use super::task_tree::{ArtifactBuildGroup, DeployTaskTreeController};
 
 pub(super) const LOCAL_ARTIFACT_CACHE_KEEP_TARGET_ARTIFACTS: usize = 90;
 
-use local_build::{copy_dir_contents, resolve_build_stages, run_local_build};
+use local_build::{resolve_build_stages, run_local_build};
 
 use packaging::{build_container_target_artifacts, build_target_artifacts};
 
@@ -89,7 +88,13 @@ pub(super) async fn prepare_build_phase(
             }
         }
     }
-    let version = resolve_deploy_version(&executor, &source_root).map_err(|e| e.to_string())?;
+    let is_prebuilt = prebuilt::is_prebuilt(runtime_adapter, &tako_config);
+    let version = if is_prebuilt {
+        // The prebuilt release derives its version from the selected output.
+        String::new()
+    } else {
+        resolve_deploy_version(&executor, &source_root).map_err(|e| e.to_string())?
+    };
     let git_commit_message = resolve_git_commit_message(&source_root);
     let git_dirty = executor.is_git_dirty().ok();
     tracing::debug!("Version: {}", version);
@@ -121,6 +126,10 @@ pub(super) async fn prepare_build_phase(
         );
         manifest.container_file = tako_config.container.clone();
         manifest.container_image = tako_config.image.clone();
+        if manifest.container_image.is_some() {
+            // A registry image has no build context. Its optional public files live at the archive root.
+            manifest.app_dir.clear();
+        }
         manifest.container_options = tako_config.container_options.clone();
         manifest.sdk = container_release_sdk(&tako_config, &eff_app_dir, &source_root);
         if let Some(compose) = &tako_config.compose {
@@ -135,12 +144,11 @@ pub(super) async fn prepare_build_phase(
             ssl: deploy_ssl,
         } = deployment_bindings(&tako_config, &env)?;
 
-        let app_json_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
         let artifacts_by_target = build_container_target_artifacts(
             &project_dir,
             &source_root,
             &cache_dir,
-            &app_json_bytes,
+            &manifest,
             &version,
             &build_groups,
             task_tree.clone(),
@@ -193,20 +201,11 @@ pub(super) async fn prepare_build_phase(
         preset
     };
 
-    let plugin_ctx = tako_runtime::PluginContext {
-        project_dir: &eff_app_dir,
-        package_manager: tako_config.package_manager.as_deref(),
-    };
     if explicit_start.is_none() {
-        crate::build::apply_adapter_base_runtime_defaults(
-            &mut build_preset,
-            runtime_adapter,
-            Some(&plugin_ctx),
-        )
-        .map_err(|e| e.to_string())?;
+        crate::build::apply_adapter_base_runtime_defaults(&mut build_preset, runtime_adapter)
+            .map_err(|error| error.to_string())?;
     }
     tracing::debug!("Build preset: {}", build_preset.name);
-    tracing::debug!("{}", format_runtime_summary(&build_preset.name, None));
 
     let manifest_main = if let Some(start) = &explicit_start {
         start[0].clone()
@@ -236,20 +235,6 @@ pub(super) async fn prepare_build_phase(
         .strip_prefix(&source_root)
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    let runtime_proj_root =
-        tako_runtime::find_runtime_project_root(runtime_adapter.id(), &project_dir);
-    let deploy_pm = tako_config
-        .package_manager
-        .clone()
-        .or_else(|| tako_runtime::read_package_manager_spec(&eff_app_dir))
-        .or_else(|| tako_runtime::read_package_manager_spec(&runtime_proj_root))
-        .or_else(|| {
-            tako_runtime::detect_package_manager(&eff_app_dir).map(|pm| pm.id().to_string())
-        })
-        .or_else(|| {
-            tako_runtime::detect_package_manager(&runtime_proj_root).map(|pm| pm.id().to_string())
-        });
-
     let mut runtime_env_vars = HashMap::new();
     if runtime_adapter.preset_group() == PresetGroup::Js {
         runtime_env_vars.insert(
@@ -282,39 +267,22 @@ pub(super) async fn prepare_build_phase(
     let runtime_default_build = if explicit_start.is_some() {
         None
     } else {
-        tako_runtime::runtime_def_for(runtime_adapter.id(), Some(&plugin_ctx))
+        tako_runtime::runtime_def_for(runtime_adapter.id(), Some(&eff_app_dir))
             .and_then(|def| def.preset.build)
     };
     let resolved_stages = resolve_build_stages(
         &tako_config.build,
         &tako_config.build_stages,
-        &build_preset,
         runtime_default_build.as_deref(),
     );
 
-    let exclude_patterns = build_artifact_exclude_patterns(&build_preset, &tako_config);
+    let exclude_patterns = build_artifact_exclude_patterns(&tako_config);
     let asset_roots = build_asset_roots(&build_preset, &tako_config)?;
 
     if let Some(server_targets_summary) = format_server_targets_summary(&server_targets, false) {
         tracing::debug!("{}", server_targets_summary);
     }
 
-    let compiler = native::compiler_identity(
-        runtime_adapter,
-        tako_config.runtime_version_pin.as_deref(),
-        &eff_app_dir,
-    )?;
-    let source_hash = executor
-        .compute_native_source_hash(&source_root)
-        .map_err(|error| error.to_string())?;
-    let package_manager_version = if runtime_adapter == BuildAdapter::Bun {
-        Some(native::package_manager_identity(
-            &runtime_proj_root,
-            deploy_pm.as_deref(),
-        )?)
-    } else {
-        None
-    };
     // A target needs the default worker table only if it serves a host without overrides.
     let server_workflow_targets = server_targets
         .iter()
@@ -328,6 +296,70 @@ pub(super) async fn prepare_build_phase(
             (target.label(), override_name)
         })
         .collect::<BTreeSet<_>>();
+    if is_prebuilt {
+        let (version, artifacts_by_target) = prebuilt::package_prebuilt(
+            &executor,
+            &source_root,
+            &eff_app_dir,
+            &cache_dir,
+            &mut manifest,
+            &tako_config,
+            &env,
+            &build_groups,
+            &server_workflow_targets,
+            &exclude_patterns,
+            &asset_roots,
+            task_tree.as_ref(),
+        )?;
+        drop(build_phase_timer);
+        if let Some(phase) = phase {
+            phase.finish("Built");
+        }
+        return Ok(BuildPhaseResult {
+            version,
+            manifest_main,
+            deploy_storages,
+            deploy_ssl,
+            use_unified_target_process: false,
+            artifacts_by_target,
+        });
+    }
+
+    let compiler = native::compiler_identity(runtime_adapter, &eff_app_dir)?;
+    let bun_snapshot = if runtime_adapter == BuildAdapter::Bun {
+        let snapshot = native::build_tempdir(&source_root, "tako-bun-inputs-")?;
+        let workspace = snapshot.path().join("workspace");
+        crate::build::create_workdir(&source_root, &workspace)
+            .map_err(|error| format!("Snapshot Bun build source: {error}"))?;
+        let dependencies = crate::build::BunDependencies::read(&source_root, &workspace)
+            .map_err(|error| format!("Fingerprint prepared Bun dependencies: {error}"))?;
+        Some((snapshot, workspace, dependencies))
+    } else {
+        None
+    };
+    let source_hash = executor
+        .compute_native_source_hash(
+            bun_snapshot
+                .as_ref()
+                .map_or(source_root.as_path(), |(_, workspace, _)| workspace),
+        )
+        .map_err(|error| error.to_string())?;
+
+    // User-provided shell stages can read inputs outside the build workspace.
+    let has_custom_build = !tako_config.build_stages.is_empty()
+        || [&tako_config.build.run, &tako_config.build.install]
+            .into_iter()
+            .flatten()
+            .any(|command| !command.trim().is_empty());
+    let build_invocation = has_custom_build
+        .then(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos().to_string())
+        })
+        .transpose()
+        .map_err(|error| error.to_string())?;
+
     let secret_names = if runtime_adapter == BuildAdapter::Bun {
         crate::build::secret_names(&project_dir, Some(&tako_config), Some(&env))
             .map_err(|error| error.to_string())?
@@ -337,7 +369,7 @@ pub(super) async fn prepare_build_phase(
     let mut identity = serde_json::to_value(&(
         "native executable release",
         source_hash,
-        &compiler,
+        &compiler.fingerprint,
         &manifest_main,
         &manifest.sdk,
         &resolved_stages,
@@ -345,8 +377,10 @@ pub(super) async fn prepare_build_phase(
         &exclude_patterns,
         &tako_config,
         &env,
-        &deploy_pm,
-        &package_manager_version,
+        bun_snapshot
+            .as_ref()
+            .map(|(_, _, dependencies)| &dependencies.fingerprint),
+        &build_invocation,
         &server_workflow_targets,
         &secret_names,
     ))
@@ -360,15 +394,19 @@ pub(super) async fn prepare_build_phase(
     manifest
         .env_vars
         .insert("TAKO_BUILD".into(), version.clone());
-    tracing::debug!("Executable build {version} with {}", compiler.trim());
+    tracing::debug!("Executable build {version} with {}", compiler.fingerprint);
 
     let artifacts_by_target = build_target_artifacts(
         &project_dir,
         &source_root,
+        bun_snapshot
+            .as_ref()
+            .map(|(_, workspace, dependencies)| (workspace.as_path(), dependencies)),
         &cache_dir,
         &mut manifest,
         &version,
         runtime_adapter,
+        compiler.bun_version.as_deref(),
         &manifest_main,
         &tako_config,
         &env,
@@ -378,7 +416,6 @@ pub(super) async fn prepare_build_phase(
         &resolved_stages,
         &exclude_patterns,
         &asset_roots,
-        deploy_pm.as_deref(),
         task_tree.clone(),
     )
     .await?;
@@ -446,10 +483,7 @@ pub(super) fn resolve_configured_workflow_run(
     }
 }
 
-pub(super) fn build_artifact_exclude_patterns(
-    _preset: &BuildPreset,
-    config: &TakoToml,
-) -> Vec<String> {
+pub(super) fn build_artifact_exclude_patterns(config: &TakoToml) -> Vec<String> {
     if !config.build_stages.is_empty() {
         let mut patterns = Vec::new();
         for stage in &config.build_stages {

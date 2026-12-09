@@ -3,16 +3,6 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 
 fn deploy_chat_app(server: &TestServer) {
-    // Reuse the installed test runtime; channel tests must not depend on downloads.
-    let bun = Command::new("which").arg("bun").output().unwrap();
-    assert!(bun.status.success());
-    let runtime_dir = server.data_dir().join("runtimes/bun/test");
-    fs::create_dir_all(&runtime_dir).unwrap();
-    std::os::unix::fs::symlink(
-        String::from_utf8(bun.stdout).unwrap().trim(),
-        runtime_dir.join("bun"),
-    )
-    .unwrap();
     let app_id = "chat-app/production";
     let app_dir = server
         .data_dir()

@@ -821,19 +821,45 @@ run_cli_post_deploy_checks() {
   require_file_contains "$logs_log" '"source":"e2e"' "tako logs --json"
 }
 
+verify_bun_release_layout() {
+  local host=$1 release_root=$2
+  local manifest app_dir release_dir executable unexpected
+  manifest=$(ssh_exec "$host" "cat '$release_root/app.json'") || return
+  app_dir=$(jq -r '.app_dir // empty' <<< "$manifest") || return
+  release_dir="$release_root${app_dir:+/$app_dir}"
+  executable=$(jq -er '.native.http.executable' <<< "$manifest") || return
+  if ! ssh_exec "$host" "
+    test -x '$release_root/$executable' &&
+    test -f '$release_dir/migrations/input.txt' &&
+    test ! -e '$release_dir/index.ts' &&
+    test ! -e '$release_dir/migrations/run.ts' &&
+    test ! -e '$release_dir/package.json' &&
+    test ! -e '$release_root/package.json' &&
+    test ! -e '$release_root/bun.lock' &&
+    test ! -e '$release_root/sdk/javascript' &&
+    test ! -e '$release_root/e2e/fixtures/javascript/unrequested-sibling'
+  "; then
+    echo "Invalid native Bun release layout: $release_root" >&2
+    return 1
+  fi
+  unexpected=$(ssh_exec "$host" "find '$release_root' \( -name node_modules -o -name .git -o -name .tako -o -name tako-sdk.tgz -o -name repository-only.txt -o -name sibling-only.txt \) -print -quit") || return
+  if [[ -n "$unexpected" ]]; then
+    echo "Unexpected packaged file: $unexpected" >&2
+    return 1
+  fi
+  printf '%s\n' "$release_dir"
+}
+
 run_bun_executable_lifecycle_checks() {
-  local host=$1 route=$2 first_release=$3 release_dir=$4
+  local host=$1 route=$2 first_release=$3 release_root=$4
+  local release_dir
+  release_dir=$(verify_bun_release_layout "$host" "$release_root")
   local body="$TMP_ROOT/native-release-body" headers="$TMP_ROOT/native-release-headers"
   local input="$PROJECT_DIR/migrations/input.txt"
   local failure_log="$TMP_ROOT/native-release-failure.log"
   local config_backup="$TMP_ROOT/native-tako.toml"
 
   ssh_exec "$host" "
-    test -x '$release_dir/bin/app' &&
-    test -f '$release_dir/migrations/input.txt' &&
-    test ! -e '$release_dir/node_modules' &&
-    test ! -e '$release_dir/index.ts' &&
-    test ! -e '$release_dir/migrations/run.ts' &&
     for tool in bun node npm pnpm yarn go; do
       if command -v \"\$tool\" >/dev/null; then exit 1; fi
     done
@@ -1097,7 +1123,7 @@ run_archive_rollback_checks() {
   local server_host=$1 route_host=$2 first_release=$3
   local root="/opt/tako/apps/$APP_NAME/production"
   local archive="$root/archives/$first_release/release.tar.zst"
-  local original_hash second_release executable
+  local original_hash second_release release_dir
   original_hash=$(ssh_exec "$server_host" "sha256sum '$archive'")
   cp "$PROJECT_DIR/index.ts" "$TMP_ROOT/archive-original-index.ts"
   printf '\n// Archive retention E2E release.\n' >> "$PROJECT_DIR/index.ts"
@@ -1110,17 +1136,15 @@ run_archive_rollback_checks() {
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$first_release" ]]
   ssh_exec "$server_host" "test ! -e '$root/releases/$second_release' && test -f '$root/releases/$first_release/app.json'"
-  executable=$(ssh_exec "$server_host" "cat '$root/releases/$first_release/app.json'" | jq -er '.native.http.executable')
-  ssh_exec "$server_host" "test -x '$root/releases/$first_release/$executable'"
+  release_dir=$(verify_bun_release_layout "$server_host" "$root/releases/$first_release")
   [[ "$(ssh_exec "$server_host" "sha256sum '$archive'")" == "$original_hash" ]]
-  run_universal_http_checks "$server_host" "$route_host" "$root/releases/$first_release"
+  run_universal_http_checks "$server_host" "$route_host" "$release_dir"
 
   # Reusing the compacted release must restore its executable without reuploading.
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
   [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$second_release" ]]
-  executable=$(ssh_exec "$server_host" "cat '$root/releases/$second_release/app.json'" | jq -er '.native.http.executable')
-  ssh_exec "$server_host" "test -x '$root/releases/$second_release/$executable'"
-  run_universal_http_checks "$server_host" "$route_host" "$root/releases/$second_release"
+  release_dir=$(verify_bun_release_layout "$server_host" "$root/releases/$second_release")
+  run_universal_http_checks "$server_host" "$route_host" "$release_dir"
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   mv "$TMP_ROOT/archive-original-index.ts" "$PROJECT_DIR/index.ts"
 }
@@ -1419,6 +1443,14 @@ ACTIVE_SERVERS+=("server-alma:gnu")
 mkdir -p "$(dirname "$PROJECT_DIR")"
 cp -R "$FIXTURE_DIR" "$PROJECT_DIR"
 
+if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
+  sibling_dir="$(dirname "$PROJECT_DIR")/unrequested-sibling"
+  mkdir -p "$sibling_dir"
+  printf '%s\n' '{"name":"unrequested-sibling","private":true}' > "$sibling_dir/package.json"
+  printf '%s\n' 'repository input only' > "$JS_WORKSPACE_DIR/repository-only.txt"
+  printf '%s\n' 'neighbor project input only' > "$sibling_dir/sibling-only.txt"
+fi
+
 if [[ -f "$PROJECT_DIR/go.mod" ]]; then
   # ── Go fixture setup ─────────────────────────────────────────────
   # Go fixtures use the SDK, which registers channels at runtime, so a
@@ -1578,7 +1610,7 @@ for entry in "${SERVERS[@]}"; do
   run_secret_checks "$server" "$ROUTE_HOST"
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
     post_route_json "$server" "$ROUTE_HOST" /cache '{}' "Server-owned cache"
-    run_bun_executable_lifecycle_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION" "$APP_RELEASE_DIR"
+    run_bun_executable_lifecycle_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION" "$CURRENT_LINK"
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/go/basic" ]]; then
     run_go_executable_rollback_check "$server" "$ROUTE_HOST" "$CURRENT_VERSION"

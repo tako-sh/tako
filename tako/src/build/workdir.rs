@@ -2,6 +2,9 @@ use std::path::{Component, Path};
 
 use super::BuildError;
 
+mod dependencies;
+pub use dependencies::BunDependencies;
+
 /// Copy the project tree from `source_root` to `workdir`, respecting .gitignore.
 /// Force-excludes `.git/`, `.tako/`, `.env*`, and `node_modules/`.
 pub fn create_workdir(source_root: &Path, workdir: &Path) -> Result<(), BuildError> {
@@ -11,13 +14,20 @@ pub fn create_workdir(source_root: &Path, workdir: &Path) -> Result<(), BuildErr
     std::fs::create_dir_all(workdir)?;
 
     let mut walker = ignore::WalkBuilder::new(source_root);
+    let walk_root = source_root.to_path_buf();
     walker
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
         .parents(true)
-        .require_git(false);
+        .require_git(false)
+        .filter_entry(move |entry| {
+            entry
+                .path()
+                .strip_prefix(&walk_root)
+                .is_ok_and(|relative| !should_force_exclude(relative))
+        });
 
     for entry in walker.build() {
         let entry = entry.map_err(|e| BuildError::ArchiveError(e.to_string()))?;
@@ -34,10 +44,6 @@ pub fn create_workdir(source_root: &Path, workdir: &Path) -> Result<(), BuildErr
             continue;
         }
 
-        if should_force_exclude(relative) {
-            continue;
-        }
-
         let dest = workdir.join(relative);
         if let Some(ft) = entry.file_type() {
             if ft.is_dir() {
@@ -48,61 +54,6 @@ pub fn create_workdir(source_root: &Path, workdir: &Path) -> Result<(), BuildErr
                 }
                 std::fs::copy(path, &dest)?;
             }
-        }
-    }
-
-    Ok(())
-}
-
-/// Symlink `node_modules/` directories from the original tree into the workdir.
-/// Only symlinks `node_modules/` directories that have a sibling `package.json`.
-pub fn symlink_node_modules(source_root: &Path, workdir: &Path) -> Result<(), BuildError> {
-    symlink_node_modules_recursive(source_root, source_root, workdir)
-}
-
-fn symlink_node_modules_recursive(
-    current: &Path,
-    source_root: &Path,
-    workdir: &Path,
-) -> Result<(), BuildError> {
-    let entries = match std::fs::read_dir(current) {
-        Ok(entries) => entries,
-        Err(_) => return Ok(()),
-    };
-
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let file_name = entry.file_name();
-        let file_type = entry.file_type()?;
-
-        if file_name == "node_modules" && file_type.is_dir() {
-            // Only symlink if sibling package.json exists
-            if current.join("package.json").is_file() {
-                let relative = current.strip_prefix(source_root).map_err(|e| {
-                    BuildError::ArchiveError(format!("Failed to compute relative path: {}", e))
-                })?;
-                let link_path = workdir.join(relative).join("node_modules");
-                if !link_path.exists() {
-                    if let Some(parent) = link_path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(&path, &link_path)?;
-                    #[cfg(windows)]
-                    std::os::windows::fs::symlink_dir(&path, &link_path)?;
-                }
-            }
-            // Don't recurse into node_modules
-            continue;
-        }
-
-        if file_name == ".git" || file_name == ".tako" {
-            continue;
-        }
-
-        if file_type.is_dir() {
-            symlink_node_modules_recursive(&path, source_root, workdir)?;
         }
     }
 
@@ -180,97 +131,22 @@ mod tests {
     }
 
     #[test]
-    fn symlink_node_modules_creates_symlinks_with_package_json() {
+    fn creates_isolated_workdir_inside_project_without_gitignore() {
         let temp = TempDir::new().unwrap();
-        let root = setup_project(&temp);
-        let workdir = temp.path().join("workdir");
-        fs::create_dir_all(&workdir).unwrap();
+        let project = temp.path();
+        let workdir = project.join(".tako/build");
+        fs::create_dir_all(project.join(".tako/state")).unwrap();
+        fs::create_dir_all(project.join("node_modules/some-pkg")).unwrap();
+        fs::write(project.join("index.ts"), "export {};").unwrap();
+        fs::write(project.join(".tako/state/hidden"), "").unwrap();
+        fs::write(project.join("node_modules/some-pkg/index.js"), "").unwrap();
 
-        symlink_node_modules(&root, &workdir).unwrap();
-
-        let link = workdir.join("node_modules");
-        assert!(link.exists());
-        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
-        // Symlink target should be the original node_modules
-        let target = fs::read_link(&link).unwrap();
-        assert_eq!(target, root.join("node_modules"));
-    }
-
-    #[test]
-    fn symlink_node_modules_skips_without_package_json() {
-        let temp = TempDir::new().unwrap();
-        let root = temp.path().join("project");
-        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
-        fs::write(root.join("node_modules/pkg/index.js"), "ok").unwrap();
-        // No package.json at root
-        let workdir = temp.path().join("workdir");
-        fs::create_dir_all(&workdir).unwrap();
-
-        symlink_node_modules(&root, &workdir).unwrap();
-
-        assert!(!workdir.join("node_modules").exists());
-    }
-
-    #[test]
-    fn symlink_node_modules_handles_nested_packages() {
-        let temp = TempDir::new().unwrap();
-        let root = temp.path().join("project");
-        // Root-level
-        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
-        fs::write(root.join("package.json"), "{}").unwrap();
-        fs::write(root.join("node_modules/pkg/index.js"), "ok").unwrap();
-        // Nested package
-        fs::create_dir_all(root.join("packages/web/node_modules/web-pkg")).unwrap();
-        fs::write(root.join("packages/web/package.json"), "{}").unwrap();
-        fs::write(
-            root.join("packages/web/node_modules/web-pkg/index.js"),
-            "ok",
-        )
-        .unwrap();
-
-        let workdir = temp.path().join("workdir");
-        fs::create_dir_all(&workdir).unwrap();
-
-        symlink_node_modules(&root, &workdir).unwrap();
-
-        assert!(
-            workdir
-                .join("node_modules")
-                .symlink_metadata()
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert!(
-            workdir
-                .join("packages/web/node_modules")
-                .symlink_metadata()
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlink_node_modules_does_not_recurse_into_directory_symlink() {
-        use std::os::unix::fs as unix_fs;
-
-        let temp = TempDir::new().unwrap();
-        let root = temp.path().join("project");
-        let outside = temp.path().join("outside");
-        let workdir = temp.path().join("workdir");
-
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(outside.join("node_modules/pkg")).unwrap();
-        fs::write(outside.join("package.json"), "{}").unwrap();
-        fs::write(outside.join("node_modules/pkg/index.js"), "ok").unwrap();
-        unix_fs::symlink(&outside, root.join("linked")).unwrap();
-        fs::create_dir_all(&workdir).unwrap();
-
-        symlink_node_modules(&root, &workdir).unwrap();
-
-        assert!(!workdir.join("linked/node_modules").exists());
+        create_workdir(project, &workdir).unwrap();
+        let files = fs::read_dir(&workdir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(files, ["index.ts"]);
     }
 
     #[test]

@@ -48,7 +48,7 @@ Network commands take the network as an argument or with `--network`, else use t
 tako init
 ```
 
-Creates `tako.toml`, updates `.gitignore` so `.tako/` stays ignored, detects runtime and preset, asks for app name and production route, and installs the SDK package for JS and Go projects. If the production route is a wildcard route, init can collect and encrypt the Cloudflare credential required for Let's Encrypt DNS-01. Interactive init then offers coding agent setup with a default of yes; non-interactive init leaves agent settings alone.
+Creates `tako.toml`, updates `.gitignore` so `.tako/` stays ignored, detects runtime and preset, and asks for the app name and production route. Install project dependencies, including the SDK, separately. If the production route is a wildcard route, init can collect and encrypt the Cloudflare credential required for Let's Encrypt DNS-01. Interactive init then offers coding agent setup with a default of yes; non-interactive init leaves agent settings alone.
 
 ```bash
 tako generate

@@ -1,7 +1,7 @@
 //! Detect which Tako SDK an app depends on, and at what version.
 //!
-//! Detection only reads files the app already has: installed packages and
-//! lockfiles for JavaScript, `go.mod` for Go, and `Cargo.lock` for Rust.
+//! Detection only reads files the app already has: package manifests and the
+//! installed SDK for JavaScript, `go.mod` for Go, and `Cargo.lock` for Rust.
 //! Nothing is executed, and a missing or unreadable file means "unknown".
 
 use std::path::Path;
@@ -94,12 +94,9 @@ fn detect_js(dirs: &[&Path]) -> Option<AppSdk> {
     if !dirs.iter().any(|dir| package_json_declares_sdk(dir)) {
         return None;
     }
-    // Prefer the package the builder installed. The lockfile can identify the
-    // SDK before the build stages its own dependency tree.
     let version = dirs
         .iter()
-        .find_map(|dir| package_json_version(&dir.join("node_modules").join(JS_PACKAGE)))
-        .or_else(|| dirs.iter().find_map(|dir| locked_js_version(dir)))?;
+        .find_map(|dir| package_json_version(&dir.join("node_modules").join(JS_PACKAGE)))?;
     Some(AppSdk {
         language: "javascript",
         name: JS_PACKAGE.to_string(),
@@ -134,93 +131,6 @@ fn package_json_version(package_dir: &Path) -> Option<String> {
     let package = read_json(&package_dir.join("package.json"))?;
     let version = package.get("version")?.as_str()?.trim();
     (!version.is_empty()).then(|| version.to_string())
-}
-
-fn locked_js_version(dir: &Path) -> Option<String> {
-    let read = |file: &str| std::fs::read_to_string(dir.join(file)).ok();
-    if let Some(lock) = read("bun.lock") {
-        return bun_lock_version(&lock, dir);
-    }
-    if let Some(lock) = read("package-lock.json") {
-        return package_lock_version(&lock);
-    }
-    if let Some(lock) = read("pnpm-lock.yaml") {
-        return pnpm_lock_version(&lock);
-    }
-    read("yarn.lock").and_then(|lock| yarn_lock_version(&lock))
-}
-
-fn looks_like_version(value: &str) -> bool {
-    value.starts_with(|c: char| c.is_ascii_digit())
-}
-
-/// `"tako.sh": ["tako.sh@1.2.3", ...]`, or `tako.sh@workspace:<dir>` for a
-/// workspace member whose own `package.json` holds the version.
-fn bun_lock_version(lock: &str, lock_dir: &Path) -> Option<String> {
-    let key = format!("\"{JS_PACKAGE}\":");
-    let spec_prefix = format!("\"{JS_PACKAGE}@");
-    lock.match_indices(&key).find_map(|(index, _)| {
-        let entry = lock[index + key.len()..].trim_start().strip_prefix('[')?;
-        let spec = entry.trim_start().strip_prefix(&spec_prefix)?;
-        let spec = &spec[..spec.find('"')?];
-        match spec.strip_prefix("workspace:") {
-            Some(member) => package_json_version(&lock_dir.join(member)),
-            None => looks_like_version(spec).then(|| spec.to_string()),
-        }
-    })
-}
-
-fn package_lock_version(lock: &str) -> Option<String> {
-    let lock: serde_json::Value = serde_json::from_str(lock).ok()?;
-    let version = |entry: &serde_json::Value| {
-        Some(entry.get("version")?.as_str()?.to_string()).filter(|v| looks_like_version(v))
-    };
-    if let Some(packages) = lock.get("packages") {
-        let entry = packages.get(format!("node_modules/{JS_PACKAGE}"))?;
-        // A workspace member is a link to the entry that carries the version.
-        let linked = entry
-            .get("resolved")
-            .and_then(|resolved| resolved.as_str())
-            .filter(|_| entry.get("link").and_then(|link| link.as_bool()) == Some(true))
-            .and_then(|resolved| packages.get(resolved));
-        return version(linked.unwrap_or(entry));
-    }
-    version(lock.get("dependencies")?.get(JS_PACKAGE)?)
-}
-
-/// Package keys look like `tako.sh@1.2.3:`, `/tako.sh@1.2.3(peer@1.0.0):`, or
-/// `/tako.sh/1.2.3:` depending on the lockfile version.
-fn pnpm_lock_version(lock: &str) -> Option<String> {
-    lock.lines().find_map(|line| {
-        let key = line.trim().trim_start_matches(['\'', '"']);
-        let key = key.strip_prefix('/').unwrap_or(key);
-        let rest = key.strip_prefix(JS_PACKAGE)?;
-        let rest = rest.strip_prefix('@').or_else(|| rest.strip_prefix('/'))?;
-        let end = rest.find(['(', ':', '_', '\'', '"'])?;
-        looks_like_version(rest).then(|| rest[..end].to_string())
-    })
-}
-
-/// Classic entries read `version "1.2.3"`; Berry entries read `version: 1.2.3`.
-fn yarn_lock_version(lock: &str) -> Option<String> {
-    let mut in_entry = false;
-    for line in lock.lines() {
-        if !line.starts_with(char::is_whitespace) {
-            let header = line.trim_start_matches('"');
-            in_entry = header
-                .strip_prefix(JS_PACKAGE)
-                .is_some_and(|rest| rest.starts_with('@'));
-            continue;
-        }
-        if !in_entry {
-            continue;
-        }
-        if let Some(value) = line.trim().strip_prefix("version") {
-            let version = value.trim_start_matches(':').trim().trim_matches('"');
-            return looks_like_version(version).then(|| version.to_string());
-        }
-    }
-    None
 }
 
 // ── Go ─────────────────────────────────────────────────────────────
@@ -423,101 +333,16 @@ mod tests {
     }
 
     #[test]
-    fn js_falls_back_to_each_lockfile_format() {
-        for (file, content, expected) in [
-            (
-                "bun.lock",
-                "{\n  \"lockfileVersion\": 1,\n  \"workspaces\": {\n    \"\": { \"dependencies\": { \"tako.sh\": \"^1.4.0\" } },\n  },\n  \"packages\": {\n    \"tako.sh\": [\"tako.sh@1.4.3\", \"\", {}, \"sha512-abc\"],\n  }\n}\n",
-                "1.4.3",
-            ),
-            (
-                "package-lock.json",
-                r#"{"lockfileVersion":3,"packages":{"":{"dependencies":{"tako.sh":"^1.4.0"}},"node_modules/tako.sh":{"version":"1.4.4","resolved":"https://registry.npmjs.org/tako.sh/-/tako.sh-1.4.4.tgz"}}}"#,
-                "1.4.4",
-            ),
-            (
-                "package-lock.json",
-                r#"{"lockfileVersion":1,"dependencies":{"tako.sh":{"version":"1.4.5"}}}"#,
-                "1.4.5",
-            ),
-            (
-                "pnpm-lock.yaml",
-                "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies:\n      tako.sh:\n        specifier: ^1.4.0\n        version: 1.4.6\n\npackages:\n\n  tako.sh@1.4.6:\n    resolution: {integrity: sha512-abc}\n",
-                "1.4.6",
-            ),
-            (
-                "pnpm-lock.yaml",
-                "lockfileVersion: '6.0'\n\npackages:\n\n  /tako.sh@1.4.7(react@19.0.0):\n    resolution: {integrity: sha512-abc}\n",
-                "1.4.7",
-            ),
-            (
-                "yarn.lock",
-                "# yarn lockfile v1\n\nreact@^19.0.0:\n  version \"19.0.0\"\n\ntako.sh@^1.4.0:\n  version \"1.4.8\"\n  resolved \"https://registry.yarnpkg.com/tako.sh/-/tako.sh-1.4.8.tgz\"\n",
-                "1.4.8",
-            ),
-            (
-                "yarn.lock",
-                "__metadata:\n  version: 8\n\n\"tako.sh@npm:^1.4.0\":\n  version: 1.4.9\n  resolution: \"tako.sh@npm:1.4.9\"\n",
-                "1.4.9",
-            ),
-        ] {
-            let temp = TempDir::new().unwrap();
-            write(temp.path(), "package.json", APP_PACKAGE_JSON);
-            write(temp.path(), file, content);
-            assert_eq!(
-                detect_app_sdk("node", temp.path(), temp.path()),
-                sdk("javascript", "tako.sh", expected),
-                "{file}"
-            );
-        }
-    }
-
-    #[test]
-    fn js_lockfiles_follow_workspace_members_to_their_own_version() {
+    fn js_declaration_counts_as_usage_without_an_installed_version() {
         let temp = TempDir::new().unwrap();
-        let app = temp.path().join("apps/web");
-        write(
-            &app,
-            "package.json",
-            r#"{"dependencies":{"tako.sh":"workspace:*"}}"#,
-        );
-        write(
-            temp.path(),
-            "sdk/javascript/package.json",
-            r#"{"name":"tako.sh","version":"0.0.0"}"#,
-        );
-        write(
-            temp.path(),
-            "bun.lock",
-            "{\n  \"packages\": {\n    \"tako.sh\": [\"tako.sh@workspace:sdk/javascript\"],\n  }\n}\n",
-        );
-        assert_eq!(
-            detect_app_sdk("bun", &app, temp.path()),
-            sdk("javascript", "tako.sh", "0.0.0")
-        );
-
-        fs::remove_file(temp.path().join("bun.lock")).unwrap();
+        write(temp.path(), "package.json", APP_PACKAGE_JSON);
         write(
             temp.path(),
             "package-lock.json",
-            r#"{"packages":{"node_modules/tako.sh":{"resolved":"sdk/javascript","link":true},"sdk/javascript":{"name":"tako.sh","version":"0.0.1"}}}"#,
+            r#"{"packages":{"node_modules/tako.sh":{"version":"1.4.0"}}}"#,
         );
-        assert_eq!(
-            detect_app_sdk("bun", &app, temp.path()),
-            sdk("javascript", "tako.sh", "0.0.1")
-        );
-    }
 
-    #[test]
-    fn js_without_an_installed_or_locked_version_is_unknown() {
-        let temp = TempDir::new().unwrap();
-        write(temp.path(), "package.json", APP_PACKAGE_JSON);
-        assert_eq!(detect_app_sdk("bun", temp.path(), temp.path()), None);
-        write(
-            temp.path(),
-            "bun.lock",
-            "{ \"packages\": { \"tako.sh\": [\"tako.sh@github:tako-sh/tako#abc\"] } }",
-        );
+        assert!(app_uses_sdk("bun", temp.path(), temp.path()));
         assert_eq!(detect_app_sdk("bun", temp.path(), temp.path()), None);
     }
 

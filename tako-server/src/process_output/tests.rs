@@ -93,7 +93,7 @@ async fn cancellation_is_scoped_to_the_preparation_future() {
 
 #[tokio::test]
 #[cfg(target_os = "linux")]
-async fn drain_kills_nested_package_manager_processes_in_the_owned_group() {
+async fn drain_kills_descendants_in_the_preparation_process_group() {
     let dir = tempfile::tempdir().unwrap();
     let mut command = Command::new("sh");
     command

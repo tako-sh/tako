@@ -102,11 +102,7 @@ pub(super) async fn prepare(
         let (mut build_preset, _) = crate::build::load_dev_build_preset(&preset_ref)
             .await
             .map_err(|e| format!("Failed to resolve build preset '{}': {}", preset_ref, e))?;
-        let plugin_ctx = tako_runtime::PluginContext {
-            project_dir: &eff_app_dir,
-            package_manager: cfg.package_manager.as_deref(),
-        };
-        apply_adapter_base_runtime_defaults(&mut build_preset, runtime_adapter, Some(&plugin_ctx))
+        apply_adapter_base_runtime_defaults(&mut build_preset, runtime_adapter)
             .map_err(|e| format!("Failed to apply runtime defaults to preset: {}", e))?;
         let main = crate::commands::deploy::resolve_deploy_main(
             &eff_app_dir,

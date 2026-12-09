@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use crate::build::BuildPreset;
 use crate::config::{BuildConfig, BuildStage};
 use crate::output;
 
@@ -11,34 +10,38 @@ use super::super::format::format_stage_label;
 /// Precedence (first non-empty wins):
 ///   1. config `[[build_stages]]`
 ///   2. config `[build]` (normalized to a single-element stage list)
-///   3. preset-declared stages (not yet supported; placeholder for future)
-///   4. runtime default (single stage using the runtime's package-manager build command)
+///   3. runtime default
 pub(super) fn resolve_build_stages(
     build_config: &BuildConfig,
     config_stages: &[BuildStage],
-    _preset: &BuildPreset,
     runtime_default: Option<&str>,
 ) -> Vec<BuildStage> {
     if !config_stages.is_empty() {
         return config_stages.to_vec();
     }
 
-    if let Some(run) = build_config
+    let run = build_config
         .run
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    let install = build_config
+        .install
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let runtime_default = runtime_default.map(str::trim).filter(|s| !s.is_empty());
+    if run.is_some() || install.is_some() {
         return vec![BuildStage {
             name: None,
             cwd: build_config.cwd.clone(),
-            install: build_config.install.clone(),
-            run: run.to_string(),
+            install: install.map(str::to_owned),
+            run: run.or(runtime_default).unwrap_or("true").to_string(),
             exclude: Vec::new(),
         }];
     }
 
-    if let Some(run) = runtime_default.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(run) = runtime_default {
         return vec![BuildStage {
             name: Some("default".to_string()),
             cwd: None,
@@ -57,6 +60,7 @@ pub(super) fn run_local_build(
     original_app_dir: &Path,
     stages: &[BuildStage],
     extra_envs: &[(&str, &str)],
+    mut prepare: impl FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
     if !workspace.is_dir() {
         return Err(format!(
@@ -66,7 +70,7 @@ pub(super) fn run_local_build(
     }
 
     if stages.is_empty() {
-        return Ok(());
+        return prepare();
     }
 
     let app_dir_value = workspace.to_string_lossy().to_string();
@@ -93,6 +97,7 @@ pub(super) fn run_local_build(
             Err(format!("{stage_label} {phase} command failed: {detail}"))
         };
 
+    let mut needs_prepare = true;
     for (index, stage) in stages.iter().enumerate() {
         let stage_label = format_stage_label(index + 1, stage.name.as_deref());
         let stage_cwd = resolve_stage_working_dir_for_local_build(
@@ -110,6 +115,11 @@ pub(super) fn run_local_build(
         {
             let _t = output::timed(&format!("{stage_label} install: {install}"));
             run_shell(&stage_cwd, install, "install", &stage_label)?;
+            needs_prepare = true;
+        }
+        if needs_prepare {
+            prepare()?;
+            needs_prepare = false;
         }
         let run_command = stage.run.trim();
         if run_command.is_empty() {
@@ -185,32 +195,4 @@ fn resolve_stage_working_dir_for_local_build(
         format!("{stage_label} working directory '{working_dir}' must stay under the project root")
     })?;
     Ok(workspace.join(relative))
-}
-
-pub(super) fn copy_dir_contents(src: &Path, dst: &Path) -> Result<(), String> {
-    for entry in
-        std::fs::read_dir(src).map_err(|e| format!("Failed to read {}: {e}", src.display()))?
-    {
-        let entry =
-            entry.map_err(|e| format!("Failed to read dir entry in {}: {e}", src.display()))?;
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        let file_type = entry
-            .file_type()
-            .map_err(|e| format!("Failed to inspect {}: {e}", path.display()))?;
-        if file_type.is_dir() {
-            std::fs::create_dir_all(&target)
-                .map_err(|e| format!("Failed to create {}: {e}", target.display()))?;
-            copy_dir_contents(&path, &target)?;
-        } else if file_type.is_file() {
-            std::fs::copy(&path, &target).map_err(|e| {
-                format!(
-                    "Failed to copy {} to {}: {e}",
-                    path.display(),
-                    target.display()
-                )
-            })?;
-        }
-    }
-    Ok(())
 }

@@ -12,8 +12,6 @@ pub(crate) use typegen_path::{
 mod network;
 mod typegen_path;
 
-pub(crate) const NATIVE_BUN_VERSION: &str = "1.4.4";
-
 const TAKO_DTS_HEADER: &str = r#"/* prettier-ignore-start */
 /* eslint-disable */
 /* oxlint-disable */
@@ -447,7 +445,7 @@ pub fn write_tako_declarations_with_config(
         project_dir,
         adapter,
         config.js_app_root(),
-        &|| Command::new("bun"),
+        &bun_codegen_command,
         Some(config),
         environment,
         false,
@@ -461,9 +459,12 @@ pub fn write_tako_declarations_for_adapter_and_app_root(
     adapter: BuildAdapter,
     app_root: &str,
 ) -> std::io::Result<bool> {
-    write_tako_declarations_with_codegen_command(project_dir, adapter, app_root, &|| {
-        Command::new("bun")
-    })
+    write_tako_declarations_with_codegen_command(
+        project_dir,
+        adapter,
+        app_root,
+        &bun_codegen_command,
+    )
     .map(|result| result.wrote_declarations || result.wrote_contracts)
 }
 
@@ -678,6 +679,12 @@ fn generate_channel_types_with_command(
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+fn bun_codegen_command() -> Command {
+    let mut command = Command::new("bun");
+    command.arg("--no-install");
+    command
+}
+
 fn sdk_codegen_command(
     project_dir: &Path,
     codegen_command: &impl Fn() -> Command,
@@ -705,10 +712,9 @@ fn sdk_tool_path(project_dir: &Path, tool: &str) -> std::io::Result<PathBuf> {
         .map(|dir| dir.join("node_modules/tako.sh/package.json"))
         .find(|path| path.is_file())
     else {
-        return Err(std::io::Error::other(format!(
-            "Tako JavaScript SDK is not installed. Run `{}`.",
-            sdk_update_command(project_dir)
-        )));
+        return Err(std::io::Error::other(
+            "Tako JavaScript SDK is not installed. Add `tako.sh` to the project and install its dependencies.",
+        ));
     };
     let package: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
     let package_dir = fs::canonicalize(manifest.with_file_name(""))?;
@@ -733,20 +739,8 @@ fn sdk_tool_path(project_dir: &Path, tool: &str) -> std::io::Result<PathBuf> {
     }
     let installed = package["version"].as_str().unwrap_or("unknown");
     Err(std::io::Error::other(format!(
-        "Tako JavaScript SDK ({installed}) is incomplete or incompatible with this CLI. Reinstall it with `{}`.",
-        sdk_update_command(project_dir)
+        "Tako JavaScript SDK ({installed}) is incomplete or incompatible with this CLI. Reinstall a compatible version of `tako.sh`."
     )))
-}
-
-fn sdk_update_command(project_dir: &Path) -> String {
-    let context = tako_runtime::PluginContext {
-        project_dir,
-        package_manager: None,
-    };
-    tako_runtime::runtime_def_for(detect_build_adapter(project_dir).id(), Some(&context))
-        .and_then(|runtime| runtime.package_manager.add)
-        .map(|add| add.replace("{package}", "tako.sh@latest"))
-        .unwrap_or_else(|| "bun add tako.sh@latest".into())
 }
 
 fn generate_store_types_with_command(
@@ -802,10 +796,12 @@ pub fn write_generated_files_for_adapter_and_app_root(
     app_root: &str,
 ) -> std::io::Result<JsGeneratedFilesResult> {
     let wrote_scaffolds = ensure_js_definition_scaffolds(project_dir, app_root)?;
-    let mut result =
-        write_tako_declarations_with_codegen_command(project_dir, adapter, app_root, &|| {
-            Command::new("bun")
-        })?;
+    let mut result = write_tako_declarations_with_codegen_command(
+        project_dir,
+        adapter,
+        app_root,
+        &bun_codegen_command,
+    )?;
     result.wrote_scaffolds = wrote_scaffolds;
     Ok(result)
 }
@@ -822,7 +818,7 @@ pub fn write_generated_files_with_schemas(
         project_dir,
         adapter,
         config.js_app_root(),
-        &|| Command::new("bun"),
+        &bun_codegen_command,
         Some(config),
         environment,
         update,
@@ -842,7 +838,7 @@ pub(crate) fn write_release_declarations(
         project_dir,
         BuildAdapter::Bun,
         config.js_app_root(),
-        &|| Command::new("bun"),
+        &bun_codegen_command,
         Some(config),
         Some(environment),
         false,

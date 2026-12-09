@@ -33,15 +33,6 @@ pub struct TakoToml {
     #[serde(default)]
     pub container_options: tako_core::container::ContainerOptions,
 
-    /// Pinned runtime version parsed from `runtime = "<id>@<version>"`.
-    /// Native Bun builds require the supported compiler version.
-    #[serde(default, skip)]
-    pub runtime_version_pin: Option<String>,
-
-    /// Package manager override (e.g. "npm", "pnpm", "yarn", "bun").
-    /// Auto-detected from package.json `packageManager` field or lockfiles if omitted.
-    pub package_manager: Option<String>,
-
     /// App preset reference (e.g. "tanstack-start"). Provides `main` and `assets` defaults.
     pub preset: Option<String>,
 

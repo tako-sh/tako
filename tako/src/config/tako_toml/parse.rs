@@ -78,7 +78,7 @@ impl TakoToml {
         let name = parse_optional_string(&raw, "name")?;
         let schemas = parse_string_array(&raw, "schemas")?.unwrap_or_default();
         let main = parse_optional_string(&raw, "main")?;
-        let (runtime, runtime_version_pin) = parse_runtime_spec(&raw)?;
+        let runtime = parse_optional_string(&raw, "runtime")?.map(|value| value.trim().to_owned());
         let container = parse_optional_string(&raw, "container")?;
         let image = parse_optional_string(&raw, "image")?;
         if raw
@@ -100,7 +100,6 @@ impl TakoToml {
             .map(|value| value.clone().try_into())
             .transpose()?
             .unwrap_or_default();
-        let package_manager = parse_optional_string(&raw, "package_manager")?;
         let preset = parse_optional_string(&raw, "preset")?;
         let dev = parse_string_array(&raw, "dev")?.unwrap_or_default();
         let start = raw
@@ -127,8 +126,6 @@ impl TakoToml {
             image,
             compose,
             container_options,
-            runtime_version_pin,
-            package_manager,
             preset,
             dev,
             start,
@@ -457,28 +454,6 @@ fn parse_optional_string(raw: &toml::Value, key: &str) -> Result<Option<String>>
         .as_str()
         .map(|s| Some(s.to_string()))
         .ok_or_else(|| ConfigError::Validation(format!("'{}' must be a string", key)))
-}
-
-fn parse_runtime_spec(raw: &toml::Value) -> Result<(Option<String>, Option<String>)> {
-    let Some(runtime) = parse_optional_string(raw, "runtime")? else {
-        return Ok((None, None));
-    };
-    let trimmed = runtime.trim();
-    if trimmed.is_empty() {
-        return Ok((Some(String::new()), None));
-    }
-
-    let Some((id, version)) = trimmed.split_once('@') else {
-        return Ok((Some(trimmed.to_string()), None));
-    };
-    let id = id.trim();
-    let version = version.trim();
-    if version.is_empty() {
-        return Err(ConfigError::Validation(
-            "runtime version cannot be empty".to_string(),
-        ));
-    }
-    Ok((Some(id.to_string()), Some(version.to_string())))
 }
 
 fn parse_build_stages(raw: &toml::Value) -> Result<Vec<BuildStage>> {
