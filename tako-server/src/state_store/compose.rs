@@ -1,8 +1,9 @@
-use super::{SqliteStateStore, StateStoreError, app_registry::upsert_app_on, encryption};
+use super::schema::{PENDING, REVISIONS, TOKENS};
+use super::{StateStore, StateStoreError, app_registry::upsert_app_on, encryption};
 use crate::instances::AppConfig;
-use rusqlite::OptionalExtension;
+use redb::{ReadableDatabase, ReadableTable};
 
-impl SqliteStateStore {
+impl StateStore {
     /// The schedule revision of the app's committed release, replaced when a
     /// failed deployment restores that release's runtime.
     pub(crate) fn set_workflow_schedule_revision(
@@ -10,26 +11,18 @@ impl SqliteStateStore {
         app: &str,
         revision: i64,
     ) -> Result<(), StateStoreError> {
-        self.lock_conn()?.execute(
-            "INSERT INTO app_schedule_revisions (app, revision) VALUES (?1, ?2)
-             ON CONFLICT (app) DO UPDATE SET revision = excluded.revision",
-            (app, revision),
-        )?;
-        Ok(())
+        self.write(|tx| {
+            tx.open_table(REVISIONS)?.insert(app, revision)?;
+            Ok(())
+        })
     }
 
     pub(crate) fn workflow_schedule_revision(
         &self,
         app: &str,
     ) -> Result<Option<i64>, StateStoreError> {
-        Ok(self
-            .lock_conn()?
-            .query_row(
-                "SELECT revision FROM app_schedule_revisions WHERE app = ?1",
-                [app],
-                |row| row.get(0),
-            )
-            .optional()?)
+        let tx = self.db.begin_read()?;
+        Ok(tx.open_table(REVISIONS)?.get(app)?.map(|v| v.value()))
     }
 
     pub(crate) fn begin_compose_deployment(
@@ -37,29 +30,30 @@ impl SqliteStateStore {
         app: &str,
         project: &str,
     ) -> Result<(), StateStoreError> {
-        self.lock_conn()?.execute(
-            "INSERT INTO app_compose_pending (app, project) VALUES (?1, ?2)
-             ON CONFLICT(app) DO UPDATE SET project = excluded.project;",
-            (app, project),
-        )?;
-        Ok(())
+        self.write(|tx| {
+            tx.open_table(PENDING)?.insert(app, project)?;
+            Ok(())
+        })
     }
 
     pub(crate) fn pending_compose_deployments(
         &self,
     ) -> Result<Vec<(String, String)>, StateStoreError> {
-        let conn = self.lock_conn()?;
-        let mut statement =
-            conn.prepare("SELECT app, project FROM app_compose_pending ORDER BY app;")?;
-        Ok(statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?)
+        let tx = self.db.begin_read()?;
+        tx.open_table(PENDING)?
+            .iter()?
+            .map(|entry| {
+                let (app, project) = entry?;
+                Ok((app.value().to_owned(), project.value().to_owned()))
+            })
+            .collect()
     }
 
     pub(crate) fn clear_compose_deployment(&self, app: &str) -> Result<(), StateStoreError> {
-        self.lock_conn()?
-            .execute("DELETE FROM app_compose_pending WHERE app = ?1;", [app])?;
-        Ok(())
+        self.write(|tx| {
+            tx.open_table(PENDING)?.remove(app)?;
+            Ok(())
+        })
     }
 
     /// The deployment's single durable commit point. Until this commits,
@@ -78,19 +72,19 @@ impl SqliteStateStore {
         };
         let blobs = [
             (
-                "app_secrets",
+                super::schema::SECRETS,
                 Some(encode(serde_json::json!(config.secrets))?),
             ),
             (
-                "app_storages",
+                super::schema::STORAGES,
                 Some(encode(serde_json::json!(config.storages))?),
             ),
             (
-                "app_databases",
+                super::schema::BINDINGS,
                 Some(encode(serde_json::json!(config.databases))?),
             ),
             (
-                "app_ssl",
+                super::schema::SSL,
                 ssl.map(|value| encode(serde_json::json!(value)))
                     .transpose()?,
             ),
@@ -103,32 +97,35 @@ impl SqliteStateStore {
             .map(|token| encryption::encrypt_blob(&self.encryption_key, token.as_bytes()))
             .transpose()?;
         let app = config.deployment_id();
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        upsert_app_on(&tx, config, routes)?;
-        tx.execute("DELETE FROM app_schedule_revisions WHERE app = ?1", [&app])?;
-        if let Some(revision) = schedule_revision {
-            tx.execute(
-                "INSERT INTO app_schedule_revisions (app, revision) VALUES (?1, ?2)",
-                (&app, revision),
-            )?;
-        }
-        for (table, blob) in blobs {
-            match blob {
-                Some(bytes) => {
-                    tx.execute(&format!("INSERT INTO {table} (app, encrypted_data) VALUES (?1, ?2) ON CONFLICT(app) DO UPDATE SET encrypted_data = excluded.encrypted_data;"), (&app, bytes))?;
+        self.write_app(|tx| {
+            upsert_app_on(tx, config, routes)?;
+            let mut revisions = tx.open_table(REVISIONS)?;
+            match schedule_revision {
+                Some(revision) => {
+                    revisions.insert(app.as_str(), revision)?;
                 }
                 None => {
-                    tx.execute(&format!("DELETE FROM {table} WHERE app = ?1;"), [&app])?;
+                    revisions.remove(app.as_str())?;
                 }
             }
-        }
-        if let Some(bytes) = compose_token {
-            tx.execute("INSERT INTO app_compose_tokens (app, encrypted_data) VALUES (?1, ?2) ON CONFLICT(app) DO UPDATE SET encrypted_data = excluded.encrypted_data;", (&app, bytes))?;
-        }
-        tx.execute("DELETE FROM app_compose_pending WHERE app = ?1;", [&app])?;
-        tx.commit()?;
-        Ok(())
+            for (table, blob) in blobs {
+                let mut table = tx.open_table(table)?;
+                match blob {
+                    Some(bytes) => {
+                        table.insert(app.as_str(), bytes.as_slice())?;
+                    }
+                    None => {
+                        table.remove(app.as_str())?;
+                    }
+                }
+            }
+            if let Some(bytes) = compose_token {
+                tx.open_table(TOKENS)?
+                    .insert(app.as_str(), bytes.as_slice())?;
+            }
+            tx.open_table(PENDING)?.remove(app.as_str())?;
+            Ok(())
+        })
     }
 }
 
@@ -140,8 +137,8 @@ mod tests {
     fn compose_token_commits_encrypted_survives_restarts_and_is_deleted_with_the_app() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
-        let store = SqliteStateStore::new(path.clone(), [7; 32]);
-        store.init().unwrap();
+        let store = StateStore::open(path.clone(), [7; 32]).unwrap();
+
         let mut config = AppConfig {
             name: "app".into(),
             environment: "production".into(),
@@ -149,26 +146,28 @@ mod tests {
             compose_token: Some("group-token-value".into()),
             ..Default::default()
         };
-        let commit = |store: &SqliteStateStore, config: &AppConfig| {
+        let commit = |store: &StateStore, config: &AppConfig| {
             store.commit_deployment(config, &[], None, None).unwrap()
         };
         commit(&store, &config);
-        let raw: Vec<u8> = store
-            .lock_conn()
+        let raw = store
+            .db
+            .begin_read()
             .unwrap()
-            .query_row(
-                "SELECT encrypted_data FROM app_compose_tokens WHERE app = 'app/production'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+            .open_table(TOKENS)
+            .unwrap()
+            .get("app/production")
+            .unwrap()
+            .unwrap()
+            .value()
+            .to_vec();
         assert!(!raw.windows(17).any(|w| w == b"group-token-value"));
         // A release without SDK services keeps the group's token.
         config.compose_token = None;
         config.version = "v2".into();
         commit(&store, &config);
-        let reopened = SqliteStateStore::new(path, [7; 32]);
-        reopened.init().unwrap();
+        let reopened = StateStore::open(path, [7; 32]).unwrap();
+
         assert_eq!(
             reopened
                 .get_compose_token("app/production")
@@ -183,8 +182,8 @@ mod tests {
     #[test]
     fn release_routes_credentials_and_pending_marker_commit_atomically() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStateStore::new(dir.path().join("state.db"), [7; 32]);
-        store.init().unwrap();
+        let store = StateStore::open(dir.path().join("state.db"), [7; 32]).unwrap();
+
         let mut config = AppConfig {
             name: "app".into(),
             environment: "production".into(),
@@ -207,9 +206,8 @@ mod tests {
         config.stopped = true;
         config.compose_stopped.clear();
         config.secrets.insert("TOKEN".into(), "next".into());
-        // A late SQL failure must roll back the app row, routes, and every secret
-        // write, leaving the marker for recovery.
-        store.lock_conn().unwrap().execute_batch("CREATE TRIGGER fail_commit BEFORE DELETE ON app_compose_pending BEGIN SELECT RAISE(ABORT, 'injected commit failure'); END;").unwrap();
+        // Abort after the app, routes, credentials and marker have all been written.
+        store.fail_app_commits(true);
         assert!(
             store
                 .commit_deployment(&config, &["new.example".into()], None, Some(2),)
@@ -231,11 +229,7 @@ mod tests {
             "previous"
         );
         assert_eq!(store.pending_compose_deployments().unwrap().len(), 1);
-        store
-            .lock_conn()
-            .unwrap()
-            .execute_batch("DROP TRIGGER fail_commit;")
-            .unwrap();
+        store.fail_app_commits(false);
         store
             .commit_deployment(&config, &["new.example".into()], None, Some(2))
             .unwrap();
@@ -272,8 +266,8 @@ mod tests {
     fn reopen_preserves_apps_without_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
-        let store = SqliteStateStore::new(path.clone(), [7; 32]);
-        store.init().unwrap();
+        let store = StateStore::open(path.clone(), [7; 32]).unwrap();
+
         let config = AppConfig {
             name: "app".into(),
             environment: "production".into(),
@@ -282,8 +276,8 @@ mod tests {
         };
         store.upsert_app(&config, &["old.example".into()]).unwrap();
         drop(store);
-        let store = SqliteStateStore::new(path, [7; 32]);
-        store.init().unwrap();
+        let store = StateStore::open(path, [7; 32]).unwrap();
+
         let apps = store.load_apps().unwrap();
         assert_eq!(apps[0].config.version, "v1");
         assert_eq!(apps[0].routes, ["old.example"]);

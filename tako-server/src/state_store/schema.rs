@@ -1,153 +1,52 @@
-use super::{STATE_SCHEMA_VERSION, SqliteStateStore, StateStoreError};
+use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
-impl SqliteStateStore {
-    pub fn init(&self) -> Result<(), StateStoreError> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| StateStoreError::Sqlite(format!("create db parent: {e}")))?;
-        }
+use super::{STATE_SCHEMA_VERSION, StateStoreError};
 
-        let mut conn = self.lock_conn()?;
-        let version: i32 =
-            conn.query_row("PRAGMA user_version;", [], |row| row.get::<_, i64>(0))? as i32;
+pub(super) type BlobTable = TableDefinition<'static, &'static str, &'static [u8]>;
+pub(super) const SECRETS: BlobTable = TableDefinition::new("app_secrets");
+pub(super) const TOKENS: BlobTable = TableDefinition::new("app_compose_tokens");
+pub(super) const STORAGES: BlobTable = TableDefinition::new("app_storages");
+pub(super) const BINDINGS: BlobTable = TableDefinition::new("app_databases");
+pub(super) const SSL: BlobTable = TableDefinition::new("app_ssl");
+pub(super) const GRANTS: BlobTable = TableDefinition::new("database_grants");
 
-        if version != STATE_SCHEMA_VERSION {
-            return Err(StateStoreError::UnsupportedSchemaVersion { found: version });
-        }
+pub(super) const FORMAT: TableDefinition<(), i32> = TableDefinition::new("format");
+pub(super) const APPS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("apps");
+pub(super) const ROUTING: TableDefinition<(&str, &str), &str> =
+    TableDefinition::new("release_routing");
+pub(super) const DATABASES: TableDefinition<&str, (&str, u64, &str, &[u8])> =
+    TableDefinition::new("databases");
+pub(super) const REVISIONS: TableDefinition<&str, i64> = TableDefinition::new("schedule_revisions");
+pub(super) const PENDING: TableDefinition<&str, &str> = TableDefinition::new("compose_pending");
+pub(super) const MODE: TableDefinition<(), &str> = TableDefinition::new("server_mode");
+pub(super) const LOCK: TableDefinition<(), (&str, i64)> = TableDefinition::new("upgrade_lock");
+pub(super) const DRAIN: TableDefinition<(), (bool, u64)> = TableDefinition::new("drain");
 
-        initialize_schema(&mut conn)
+pub(super) fn validate(tx: &ReadTransaction) -> Result<(), StateStoreError> {
+    let format = tx.open_table(FORMAT)?;
+    let version = format
+        .get(())?
+        .ok_or_else(|| StateStoreError::InvalidData("missing server state format".into()))?;
+    if version.value() != STATE_SCHEMA_VERSION {
+        return Err(StateStoreError::UnsupportedSchemaVersion {
+            found: version.value(),
+        });
     }
-}
-
-fn initialize_schema(conn: &mut rusqlite::Connection) -> Result<(), StateStoreError> {
-    let tx = conn.unchecked_transaction()?;
-    ensure_schema_objects(&tx)?;
-    ensure_default_rows(&tx)?;
-    tx.execute_batch(&format!("PRAGMA user_version = {STATE_SCHEMA_VERSION};"))?;
-    tx.commit()?;
     Ok(())
 }
 
-fn ensure_schema_objects(conn: &rusqlite::Connection) -> Result<(), StateStoreError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS apps (
-            name TEXT NOT NULL,
-            environment TEXT NOT NULL,
-            version TEXT NOT NULL,
-            min_instances INTEGER NOT NULL,
-            max_instances INTEGER NOT NULL,
-            source_ip TEXT NOT NULL DEFAULT 'auto',
-            PRIMARY KEY (name, environment)
-        );
-
-        CREATE TABLE IF NOT EXISTS app_routes (
-            name TEXT NOT NULL,
-            environment TEXT NOT NULL,
-            route TEXT NOT NULL,
-            PRIMARY KEY (name, environment, route),
-            FOREIGN KEY(name, environment) REFERENCES apps(name, environment) ON DELETE CASCADE
-        );
-
-        CREATE TABLE IF NOT EXISTS server_state (
-            id INTEGER PRIMARY KEY CHECK(id = 1),
-            server_mode TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS upgrade_lock (
-            id INTEGER PRIMARY KEY CHECK(id = 1),
-            owner TEXT NOT NULL,
-            acquired_at_unix_secs INTEGER NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS server_drain (
-            id INTEGER PRIMARY KEY CHECK(id = 1),
-            requested INTEGER NOT NULL CHECK(requested IN (0, 1)),
-            deadline_unix_ms INTEGER NOT NULL DEFAULT 0 CHECK(deadline_unix_ms >= 0)
-        );
-
-        CREATE TABLE IF NOT EXISTS app_secrets (
-            app TEXT NOT NULL PRIMARY KEY,
-            encrypted_data BLOB NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS app_compose_tokens (
-            app TEXT NOT NULL PRIMARY KEY,
-            encrypted_data BLOB NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS app_schedule_revisions (
-            app TEXT PRIMARY KEY,
-            revision INTEGER NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS app_storages (
-            app TEXT NOT NULL PRIMARY KEY,
-            encrypted_data BLOB NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS app_ssl (
-            app TEXT NOT NULL PRIMARY KEY,
-            encrypted_data BLOB NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS app_release_routing (
-            app TEXT NOT NULL,
-            version TEXT NOT NULL,
-            routing TEXT NOT NULL,
-            PRIMARY KEY (app, version)
-        );
-
-        CREATE TABLE IF NOT EXISTS app_compose_scales (
-            app TEXT NOT NULL,
-            service TEXT NOT NULL,
-            replicas INTEGER NOT NULL CHECK (replicas BETWEEN 0 AND 128),
-            PRIMARY KEY (app, service)
-        );
-
-        CREATE TABLE IF NOT EXISTS app_lifecycle (
-            app TEXT NOT NULL PRIMARY KEY,
-            stopped INTEGER NOT NULL CHECK (stopped IN (0, 1)),
-            compose_stopped TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS app_compose_pending (
-            app TEXT NOT NULL PRIMARY KEY,
-            project TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS databases (
-            name TEXT NOT NULL PRIMARY KEY,
-            generation TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            encrypted_data BLOB NOT NULL,
-            engine TEXT NOT NULL DEFAULT 'sqlite'
-        );
-
-        CREATE TABLE IF NOT EXISTS app_databases (
-            app TEXT NOT NULL PRIMARY KEY,
-            encrypted_data BLOB NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS database_grants (
-            app TEXT NOT NULL PRIMARY KEY,
-            encrypted_data BLOB NOT NULL
-        );",
-    )?;
-    Ok(())
-}
-
-fn ensure_default_rows(conn: &rusqlite::Connection) -> Result<(), StateStoreError> {
-    conn.execute(
-        "INSERT INTO server_drain (id, requested) VALUES (1, 0)
-         ON CONFLICT(id) DO NOTHING;",
-        [],
-    )?;
-    conn.execute(
-        "INSERT INTO server_state (id, server_mode)
-         VALUES (1, 'normal')
-         ON CONFLICT(id) DO NOTHING;",
-        [],
-    )?;
-
+pub(super) fn initialize(tx: &WriteTransaction) -> Result<(), StateStoreError> {
+    tx.open_table(FORMAT)?.insert((), STATE_SCHEMA_VERSION)?;
+    tx.open_table(APPS)?;
+    tx.open_table(ROUTING)?;
+    tx.open_table(DATABASES)?;
+    tx.open_table(REVISIONS)?;
+    tx.open_table(PENDING)?;
+    tx.open_table(LOCK)?;
+    tx.open_table(MODE)?.insert((), "normal")?;
+    tx.open_table(DRAIN)?.insert((), (false, 0))?;
+    for table in [SECRETS, TOKENS, STORAGES, BINDINGS, SSL, GRANTS] {
+        tx.open_table(table)?;
+    }
     Ok(())
 }

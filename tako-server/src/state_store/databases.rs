@@ -4,10 +4,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use rusqlite::OptionalExtension;
+use super::schema::{BINDINGS, BlobTable, DATABASES, GRANTS};
+use redb::{ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 
-use super::{SqliteStateStore, StateStoreError, encryption};
+use super::{StateStore, StateStoreError, encryption};
 
 /// Secret settings of a hosted database.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,47 +74,51 @@ fn parse_engine(name: &str) -> Result<tako_core::DatabaseEngine, StateStoreError
     }
 }
 
-impl SqliteStateStore {
+impl StateStore {
     pub(crate) fn create_database(&self, database: &StoredDatabase) -> Result<(), StateStoreError> {
         let encrypted = self.encrypt_json(&database.secrets)?;
-        self.lock_conn()?.execute(
-            "INSERT INTO databases (name, generation, created_at, encrypted_data, engine) VALUES (?1, ?2, ?3, ?4, ?5)",
-            (
-                &database.name,
-                &database.generation,
-                database.created_at_unix_secs as i64,
-                encrypted,
-                engine_name(database.engine),
-            ),
-        )?;
-        Ok(())
+        self.write(|tx| {
+            let mut rows = tx.open_table(DATABASES)?;
+            let previous = rows.insert(
+                database.name.as_str(),
+                (
+                    database.generation.as_str(),
+                    database.created_at_unix_secs,
+                    engine_name(database.engine),
+                    encrypted.as_slice(),
+                ),
+            )?;
+            if previous.is_some() {
+                return Err(StateStoreError::InvalidData(format!(
+                    "database {} already exists",
+                    database.name
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn stored_database(
+        &self,
+        name: &str,
+        (generation, created_at_unix_secs, engine, encrypted): (&str, u64, &str, &[u8]),
+    ) -> Result<StoredDatabase, StateStoreError> {
+        Ok(StoredDatabase {
+            name: name.into(),
+            generation: generation.into(),
+            created_at_unix_secs,
+            engine: parse_engine(engine)?,
+            secrets: self.decrypt_json(encrypted)?,
+        })
     }
 
     pub(crate) fn list_databases(&self) -> Result<Vec<StoredDatabase>, StateStoreError> {
-        let conn = self.lock_conn()?;
-        let mut statement = conn.prepare(
-            "SELECT name, generation, created_at, encrypted_data, engine FROM databases ORDER BY name",
-        )?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows.into_iter()
-            .map(|(name, generation, created_at, encrypted, engine)| {
-                Ok(StoredDatabase {
-                    name,
-                    engine: parse_engine(&engine)?,
-                    generation,
-                    created_at_unix_secs: created_at.max(0) as u64,
-                    secrets: self.decrypt_json(&encrypted)?,
-                })
+        let tx = self.db.begin_read()?;
+        tx.open_table(DATABASES)?
+            .iter()?
+            .map(|entry| {
+                let (name, row) = entry?;
+                self.stored_database(name.value(), row.value())
             })
             .collect()
     }
@@ -122,31 +127,11 @@ impl SqliteStateStore {
         &self,
         name: &str,
     ) -> Result<Option<StoredDatabase>, StateStoreError> {
-        let row = self
-            .lock_conn()?
-            .query_row(
-                "SELECT generation, created_at, encrypted_data, engine FROM databases WHERE name = ?1",
-                [name],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .optional()?;
-        row.map(|(generation, created_at, encrypted, engine)| {
-            Ok(StoredDatabase {
-                name: name.to_owned(),
-                engine: parse_engine(&engine)?,
-                generation,
-                created_at_unix_secs: created_at.max(0) as u64,
-                secrets: self.decrypt_json(&encrypted)?,
-            })
-        })
-        .transpose()
+        let tx = self.db.begin_read()?;
+        tx.open_table(DATABASES)?
+            .get(name)?
+            .map(|row| self.stored_database(name, row.value()))
+            .transpose()
     }
 
     pub(crate) fn set_database_secrets(
@@ -155,29 +140,41 @@ impl SqliteStateStore {
         secrets: &DatabaseSecrets,
     ) -> Result<(), StateStoreError> {
         let encrypted = self.encrypt_json(secrets)?;
-        let changed = self.lock_conn()?.execute(
-            "UPDATE databases SET encrypted_data = ?2 WHERE name = ?1",
-            (name, encrypted),
-        )?;
-        if changed == 0 {
-            return Err(StateStoreError::InvalidData(format!(
-                "database {name} is not hosted on this server"
-            )));
-        }
-        Ok(())
+        self.write(|tx| {
+            let mut rows = tx.open_table(DATABASES)?;
+            let old = rows.get(name)?.ok_or_else(|| {
+                StateStoreError::InvalidData(format!(
+                    "database {name} is not hosted on this server"
+                ))
+            })?;
+            let (generation, created, engine, _) = old.value();
+            let (generation, engine) = (generation.to_owned(), engine.to_owned());
+            drop(old);
+            rows.insert(
+                name,
+                (
+                    generation.as_str(),
+                    created,
+                    engine.as_str(),
+                    encrypted.as_slice(),
+                ),
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn delete_database(&self, name: &str) -> Result<(), StateStoreError> {
-        self.lock_conn()?
-            .execute("DELETE FROM databases WHERE name = ?1", [name])?;
-        Ok(())
+        self.write(|tx| {
+            tx.open_table(DATABASES)?.remove(name)?;
+            Ok(())
+        })
     }
 
     pub(crate) fn get_app_databases(
         &self,
         app: &str,
     ) -> Result<HashMap<String, AppDatabase>, StateStoreError> {
-        match self.get_encrypted_row("app_databases", app)? {
+        match self.get_encrypted_row(super::schema::BINDINGS, app)? {
             Some(json) => serde_json::from_slice(&json).map_err(|e| {
                 StateStoreError::InvalidData(format!("deserialize database bindings: {e}"))
             }),
@@ -205,55 +202,49 @@ impl SqliteStateStore {
         app: &str,
         databases: &BTreeSet<String>,
     ) -> Result<Option<String>, StateStoreError> {
-        if databases.is_empty() {
-            self.lock_conn()?
-                .execute("DELETE FROM database_grants WHERE app = ?1", [app])?;
-            return Ok(None);
-        }
-        let key = match self.all_database_grants()?.remove(app) {
-            Some(existing) => existing.key,
-            None => tako_db::generate_token(),
-        };
-        let encrypted = self.encrypt_json(&DatabaseGrant {
-            databases: databases.clone(),
-            key: key.clone(),
-        })?;
-        self.lock_conn()?.execute(
-            "INSERT INTO database_grants (app, encrypted_data) VALUES (?1, ?2) ON CONFLICT(app) DO UPDATE SET encrypted_data = excluded.encrypted_data",
-            (app, encrypted),
-        )?;
-        Ok(Some(key))
+        self.write(|tx| {
+            let mut grants = tx.open_table(GRANTS)?;
+            if databases.is_empty() {
+                grants.remove(app)?;
+                return Ok(None);
+            }
+            let key = match grants.get(app)? {
+                Some(bytes) => self.decrypt_json::<DatabaseGrant>(bytes.value())?.key,
+                None => tako_db::generate_token(),
+            };
+            let encrypted = self.encrypt_json(&DatabaseGrant {
+                databases: databases.clone(),
+                key: key.clone(),
+            })?;
+            grants.insert(app, encrypted.as_slice())?;
+            Ok(Some(key))
+        })
     }
 
-    /// Remote grants of every app environment.
     pub(crate) fn all_database_grants(
         &self,
     ) -> Result<BTreeMap<String, DatabaseGrant>, StateStoreError> {
-        self.all_database_rows("SELECT app, encrypted_data FROM database_grants")
+        self.all_database_rows(GRANTS)
     }
 
     /// Includes committed releases that could not be started on this boot.
     pub(crate) fn all_app_databases(
         &self,
     ) -> Result<BTreeMap<String, HashMap<String, AppDatabase>>, StateStoreError> {
-        self.all_database_rows("SELECT app, encrypted_data FROM app_databases")
+        self.all_database_rows(BINDINGS)
     }
 
     fn all_database_rows<T: serde::de::DeserializeOwned>(
         &self,
-        sql: &str,
+        table: BlobTable,
     ) -> Result<BTreeMap<String, T>, StateStoreError> {
-        let rows = {
-            let conn = self.lock_conn()?;
-            let mut statement = conn.prepare(sql)?;
-            statement
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        rows.into_iter()
-            .map(|(app, encrypted)| Ok((app, self.decrypt_json(&encrypted)?)))
+        let tx = self.db.begin_read()?;
+        tx.open_table(table)?
+            .iter()?
+            .map(|entry| {
+                let (app, bytes) = entry?;
+                Ok((app.value().to_owned(), self.decrypt_json(bytes.value())?))
+            })
             .collect()
     }
 
@@ -276,10 +267,10 @@ impl SqliteStateStore {
 mod tests {
     use super::*;
 
-    fn store() -> (tempfile::TempDir, SqliteStateStore) {
+    fn store() -> (tempfile::TempDir, StateStore) {
         let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStateStore::new(dir.path().join("state.db"), [3; 32]);
-        store.init().unwrap();
+        let store = StateStore::open(dir.path().join("state.db"), [3; 32]).unwrap();
+
         (dir, store)
     }
 
@@ -323,11 +314,18 @@ mod tests {
             .set_database_secrets(&database.name, &secrets)
             .unwrap();
         assert_eq!(store.list_databases().unwrap()[0].secrets, secrets);
-        let raw: Vec<u8> = store
-            .lock_conn()
+        let raw = store
+            .db
+            .begin_read()
             .unwrap()
-            .query_row("SELECT encrypted_data FROM databases", [], |row| row.get(0))
-            .unwrap();
+            .open_table(DATABASES)
+            .unwrap()
+            .get(database.name.as_str())
+            .unwrap()
+            .unwrap()
+            .value()
+            .3
+            .to_vec();
         assert!(!String::from_utf8_lossy(&raw).contains("a2V5"));
         let kv = StoredDatabase {
             name: "sessions".into(),

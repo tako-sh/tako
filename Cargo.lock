@@ -7778,6 +7778,7 @@ dependencies = [
  "pingora-proxy",
  "prometheus",
  "rcgen",
+ "redb",
  "reqwest",
  "rusqlite",
  "rustix 1.1.4",

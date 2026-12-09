@@ -186,8 +186,7 @@ fn a_normal_start_only_sweeps_while_no_other_server_serves_the_data() {
     use crate::operations::RecoveryMode;
     let tmp = tempfile::tempdir().unwrap();
     let store =
-        crate::state_store::SqliteStateStore::new(tmp.path().join("state.sqlite"), [7u8; 32]);
-    store.init().unwrap();
+        crate::state_store::StateStore::open(tmp.path().join("state.redb"), [7u8; 32]).unwrap();
 
     let standby = store.try_drain_activity(false).unwrap();
     assert!(standby.is_some(), "a serving process holds a shared lease");

@@ -1,127 +1,86 @@
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::{
+    StateStore, StateStoreError,
+    schema::{LOCK, MODE},
+};
+use redb::{ReadTransaction, ReadableDatabase, ReadableTable};
 use tako_core::UpgradeMode;
 
-use super::{SqliteStateStore, StateStoreError};
+fn mode(tx: &ReadTransaction) -> Result<UpgradeMode, StateStoreError> {
+    let table = tx.open_table(MODE)?;
+    match table.get(())?.as_ref().map(|v| v.value()) {
+        Some("normal") => Ok(UpgradeMode::Normal),
+        Some("upgrading") => Ok(UpgradeMode::Upgrading),
+        other => Err(StateStoreError::InvalidData(format!(
+            "invalid server mode: {other:?}"
+        ))),
+    }
+}
 
-impl SqliteStateStore {
+/// Observe mode and ownership in one snapshot without opening a writable store.
+pub(crate) fn promotion_allowed(path: &Path) -> Result<bool, StateStoreError> {
+    let tx = super::read_only(path)?.begin_read()?;
+    super::schema::validate(&tx)?;
+    Ok(mode(&tx)? == UpgradeMode::Normal && tx.open_table(LOCK)?.get(())?.is_none())
+}
+
+impl StateStore {
     pub fn set_server_mode(&self, mode: UpgradeMode) -> Result<(), StateStoreError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE server_state SET server_mode = ?1 WHERE id = 1;",
-            (server_mode_to_str(mode),),
-        )?;
-        Ok(())
+        let value = match mode {
+            UpgradeMode::Normal => "normal",
+            UpgradeMode::Upgrading => "upgrading",
+        };
+        self.write(|tx| {
+            tx.open_table(MODE)?.insert((), value)?;
+            Ok(())
+        })
     }
 
     pub fn server_mode(&self) -> Result<UpgradeMode, StateStoreError> {
-        let conn = self.lock_conn()?;
-        let mode_str = match conn.query_row(
-            "SELECT server_mode FROM server_state WHERE id = 1;",
-            [],
-            |row| row.get::<_, String>(0),
-        ) {
-            Ok(mode) => Some(mode),
-            Err(rusqlite::Error::QueryReturnedNoRows) => None,
-            Err(e) => return Err(e.into()),
-        };
-
-        match mode_str {
-            Some(s) => server_mode_from_str(&s),
-            None => Ok(UpgradeMode::Normal),
-        }
+        mode(&self.db.begin_read()?)
     }
 
-    /// Stale lock threshold: locks older than this are force-acquired.
-    pub(crate) const UPGRADE_LOCK_STALE_SECS: i64 = 600; // 10 minutes
+    pub(crate) const UPGRADE_LOCK_STALE_SECS: i64 = 600;
 
     pub fn try_acquire_upgrade_lock(&self, owner: &str) -> Result<bool, StateStoreError> {
-        let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
-        let existing = match tx.query_row(
-            "SELECT owner, acquired_at_unix_secs FROM upgrade_lock WHERE id = 1;",
-            [],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-        ) {
-            Ok(row) => Some(row),
-            Err(rusqlite::Error::QueryReturnedNoRows) => None,
-            Err(e) => return Err(e.into()),
-        };
-        let now: i64 =
-            tx.query_row("SELECT CAST(strftime('%s','now') AS INTEGER);", [], |row| {
-                row.get(0)
-            })?;
-
-        let acquired = match &existing {
-            Some((existing_owner, _)) if existing_owner == owner => true,
-            Some((_, acquired_at)) if now - acquired_at > Self::UPGRADE_LOCK_STALE_SECS => {
-                tx.execute(
-                    "UPDATE upgrade_lock SET owner = ?1, acquired_at_unix_secs = ?2 WHERE id = 1;",
-                    (owner, now),
-                )?;
-                true
+        self.write(|tx| {
+            let mut lock = tx.open_table(LOCK)?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| StateStoreError::InvalidData(e.to_string()))?
+                .as_secs() as i64;
+            if let Some(row) = lock.get(())? {
+                let (current, acquired) = row.value();
+                if current == owner {
+                    return Ok(true);
+                }
+                if now.saturating_sub(acquired) <= Self::UPGRADE_LOCK_STALE_SECS {
+                    return Ok(false);
+                }
             }
-            Some(_) => false,
-            None => {
-                tx.execute(
-                    "INSERT INTO upgrade_lock (id, owner, acquired_at_unix_secs)
-                     VALUES (1, ?1, CAST(strftime('%s','now') AS INTEGER));",
-                    (owner,),
-                )?;
-                true
-            }
-        };
-        tx.commit()?;
-        Ok(acquired)
+            lock.insert((), (owner, now))?;
+            Ok(true)
+        })
     }
 
     pub fn release_upgrade_lock(&self, owner: &str) -> Result<bool, StateStoreError> {
-        let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
-        let existing =
-            match tx.query_row("SELECT owner FROM upgrade_lock WHERE id = 1;", [], |row| {
-                row.get::<_, String>(0)
-            }) {
-                Ok(owner) => Some(owner),
-                Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                Err(e) => return Err(e.into()),
-            };
-
-        let released = match existing {
-            Some(existing) if existing == owner => {
-                tx.execute("DELETE FROM upgrade_lock WHERE id = 1;", [])?;
-                true
+        self.write(|tx| {
+            let mut lock = tx.open_table(LOCK)?;
+            if !lock.get(())?.is_some_and(|v| v.value().0 == owner) {
+                return Ok(false);
             }
-            _ => false,
-        };
-        tx.commit()?;
-        Ok(released)
+            lock.remove(())?;
+            Ok(true)
+        })
     }
 
     pub fn upgrade_lock_owner(&self) -> Result<Option<String>, StateStoreError> {
-        let conn = self.lock_conn()?;
-        match conn.query_row("SELECT owner FROM upgrade_lock WHERE id = 1;", [], |row| {
-            row.get(0)
-        }) {
-            Ok(owner) => Ok(Some(owner)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-}
-
-fn server_mode_to_str(mode: UpgradeMode) -> &'static str {
-    match mode {
-        UpgradeMode::Normal => "normal",
-        UpgradeMode::Upgrading => "upgrading",
-    }
-}
-
-fn server_mode_from_str(value: &str) -> Result<UpgradeMode, StateStoreError> {
-    match value {
-        "normal" => Ok(UpgradeMode::Normal),
-        "upgrading" => Ok(UpgradeMode::Upgrading),
-        other => Err(StateStoreError::InvalidData(format!(
-            "unknown server_mode value: {}",
-            other
-        ))),
+        let tx = self.db.begin_read()?;
+        Ok(tx
+            .open_table(LOCK)?
+            .get(())?
+            .map(|v| v.value().0.to_owned()))
     }
 }

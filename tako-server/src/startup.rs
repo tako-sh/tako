@@ -256,7 +256,7 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         // state with its last error until a deploy or start fixes it.
         state.restore_from_state_store().await
     }) {
-        tracing::error!("Failed to restore server state from SQLite: {}", e);
+        tracing::error!("Failed to restore server state: {}", e);
         return Err(e.into());
     }
     let native_services = native_config
