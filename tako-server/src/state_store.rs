@@ -1,6 +1,7 @@
 use std::fs::{OpenOptions, Permissions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use redb::{Database, ReadableDatabase, ReadableTable, WriteTransaction, backends::FileBackend};
 use schema::BlobTable;
@@ -26,6 +27,7 @@ pub use device_key::load_or_create_device_key;
 
 pub(crate) const STATE_FILE: &str = "state.redb";
 const STATE_SCHEMA_VERSION: i32 = 0;
+const WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct PersistedApp {
@@ -102,6 +104,26 @@ fn read_only(path: &Path) -> Result<redb::ReadOnlyDatabase, StateStoreError> {
     Ok(builder().open_read_only_with_backend(FileBackend::new(file))?)
 }
 
+fn begin_write(db: &Database) -> Result<WriteTransaction, StateStoreError> {
+    let deadline = Instant::now() + WRITE_LOCK_TIMEOUT;
+    let mut delay = Duration::from_millis(1);
+    loop {
+        match db.try_begin_write() {
+            Err(redb::TransactionError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(StateStoreError::Storage(
+                        "timed out waiting for the server state writer".into(),
+                    ));
+                }
+                std::thread::sleep(delay.min(remaining));
+                delay = (delay * 2).min(Duration::from_millis(50));
+            }
+            result => return Ok(result?),
+        }
+    }
+}
+
 impl StateStore {
     pub fn open(path: PathBuf, encryption_key: [u8; 32]) -> Result<Self, StateStoreError> {
         if let Some(parent) = path.parent() {
@@ -118,7 +140,7 @@ impl StateStore {
         file.set_permissions(Permissions::from_mode(0o600))?;
         let db = builder().create_with_backend(FileBackend::new(file))?;
         // Serialize first initialization across independently starting servers.
-        let tx = db.begin_write()?;
+        let tx = begin_write(&db)?;
         if tx.list_tables()?.next().is_none() {
             schema::initialize(&tx)?;
             tx.commit()?;
@@ -139,7 +161,7 @@ impl StateStore {
         &self,
         f: impl FnOnce(&WriteTransaction) -> Result<T, StateStoreError>,
     ) -> Result<T, StateStoreError> {
-        let tx = self.db.begin_write()?;
+        let tx = begin_write(&self.db)?;
         let value = f(&tx)?;
         tx.commit()?;
         Ok(value)

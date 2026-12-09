@@ -46,13 +46,26 @@ scope, pool bounds and tests. This does not enable TLS handshake offloading.
 - Public HTTP/HTTPS: `--http-port` and `--https-port` (defaults: `80` and `443`)
 - Remote management: pinned HTTPS on the configured HTTPS port; private HTTP `9844` on the native network address
 - Data root: `/opt/tako`
-- Server state: `/opt/tako/state.redb`, shared by the primary and standby. On first startup this file starts empty. Existing `state.sqlite` data requires a manual migration.
+- Server state: `/opt/tako/state.redb`, shared by the primary and standby.
 - Server identity: `/opt/tako/identity.key`, `/opt/tako/identity.pub`
 - Remote management keys: `/opt/tako/management-authorized-keys`
 - App releases: `/opt/tako/apps/<app>/<env>/releases/<version>/`
 - App data: `/opt/tako/apps/<app>/<env>/data/app/` and `/opt/tako/apps/<app>/<env>/data/tako/`
 - Image source cache: in-memory, scoped to each app release.
 - Image transform cache: system temp directory, usually `/tmp/tako-image-cache`.
+
+### First upgrade from `state.sqlite`
+
+Use a cold restart for this upgrade. During a hot reload, the old primary writes
+its upgrade lock to `state.sqlite`, and the new binary looks for it in `state.redb`.
+
+1. Stop the standby first to prevent promotion, then stop the primary.
+2. Install the new binary. To retain registrations, routes, credentials and grants,
+   migrate the existing state manually while both processes are stopped. To start
+   fresh, leave `state.redb` absent. The new binary creates it on startup and
+   leaves `state.sqlite` available for manual migration.
+3. Start the primary normally, then start the standby. Subsequent upgrades between
+   versions that share this redb format can use the usual hot reload.
 
 ## Run and Test
 

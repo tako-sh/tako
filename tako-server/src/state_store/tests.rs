@@ -51,6 +51,32 @@ fn temp_store() -> (TempDir, StateStore) {
 }
 
 #[test]
+fn drain_write_times_out_while_another_store_holds_the_writer() {
+    let (_dir, primary) = temp_store();
+    let standby = StateStore::open(primary.path.clone(), TEST_KEY).unwrap();
+    let held = primary.db.begin_write().unwrap();
+    std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::channel();
+        let standby = &standby;
+        scope.spawn(move || {
+            let start = Instant::now();
+            let result = standby.request_drain_until(1234);
+            send.send((result, start.elapsed())).unwrap();
+        });
+        let attempt = receive.recv_timeout(WRITE_LOCK_TIMEOUT + Duration::from_secs(10));
+        drop(held);
+        let (result, elapsed) = attempt.expect("drain must return while the writer is still held");
+        assert!(
+            matches!(result, Err(StateStoreError::Storage(message)) if message.contains("timed out"))
+        );
+        assert!(elapsed >= WRITE_LOCK_TIMEOUT);
+    });
+    assert!(!primary.drain_requested().unwrap());
+    standby.request_drain_until(1234).unwrap();
+    assert_eq!(primary.drain_deadline_unix_ms().unwrap(), 1234);
+}
+
+#[test]
 fn state_database_is_private_to_service_user() {
     use std::os::unix::fs::PermissionsExt;
     let (_temp, store) = temp_store();
