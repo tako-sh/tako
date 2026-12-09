@@ -707,12 +707,26 @@ case "$action" in
     if command -v systemctl >/dev/null 2>&1; then
       systemctl stop tako-server tako-server-standby
       systemctl disable tako-server tako-server-standby 2>/dev/null || true
+      if [ -f /etc/systemd/system/tako-podman-runtime.service ]; then
+        systemctl stop tako-podman-runtime.service
+      fi
+      linger_owner=/usr/local/libexec/tako/podman-linger-owner
+      if [ -f "$linger_owner" ] && [ "$(cat "$linger_owner")" = "$tako_user" ]; then
+        if loginctl disable-linger "$tako_user"; then
+          rm -f "$linger_owner"
+        else
+          echo "warning: could not disable lingering for $tako_user" >&2
+        fi
+      fi
       if [ -f /etc/systemd/system/tako-network-agent.service ]; then
         systemctl disable --now tako-network-agent.service
       fi
     fi
     if [ "$action" = implode ]; then
-      rm -f /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service /etc/systemd/system/tako-network-agent.service
+      rm -f /etc/systemd/system/tako-server.service \
+        /etc/systemd/system/tako-server-standby.service \
+        /etc/systemd/system/tako-network-agent.service \
+        /etc/systemd/system/tako-podman-runtime.service
       rm -rf /etc/systemd/system/tako-server.service.d
       if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
     fi
@@ -1969,13 +1983,45 @@ maybe_prompt_server_name() {
 maybe_prompt_server_name
 
 configure_public_ports
+install_systemd_podman_runtime_unit() {
+  tako_uid="$(id -u "$TAKO_USER")"
+  # Keep the service account's runtime directory across its last SSH logout.
+  # The reset helper must only undo linger enabled by this installer.
+  if need_cmd loginctl && [ "$(loginctl show-user --property=Linger --value "$TAKO_USER" 2>/dev/null || true)" != yes ]; then
+    if loginctl enable-linger "$TAKO_USER"; then
+      printf '%s\n' "$TAKO_USER" > /usr/local/libexec/tako/podman-linger-owner
+      chmod 0644 /usr/local/libexec/tako/podman-linger-owner
+    else
+      echo "warning: could not enable lingering for rootless Podman user $TAKO_USER" >&2
+    fi
+  fi
+  cat > /etc/systemd/system/tako-podman-runtime.service <<EOF
+[Unit]
+Description=Tako Rootless Podman Namespace
+Wants=user-runtime-dir@$tako_uid.service
+After=user-runtime-dir@$tako_uid.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=$TAKO_USER
+Group=$TAKO_USER
+SupplementaryGroups=tako-app
+TimeoutStartSec=15s
+# Keep Podman's pause process alive for CLI calls from the capability-bounded server.
+ExecStart=podman unshare /bin/true
+EOF
+  chmod 0644 /etc/systemd/system/tako-podman-runtime.service
+}
+
 
 install_systemd_service_unit() {
   mkdir -p /etc/systemd/system
   cat > /etc/systemd/system/tako-server.service <<EOF
 [Unit]
 Description=Tako Server
-After=network.target
+After=network.target tako-podman-runtime.service
+Wants=tako-podman-runtime.service
 $TAKO_NETWORK_UNIT_ARGS
 
 [Service]
@@ -2009,7 +2055,8 @@ install_systemd_standby_unit() {
   cat > /etc/systemd/system/tako-server-standby.service <<EOF
 [Unit]
 Description=Tako Server Standby
-After=network.target
+After=network.target tako-podman-runtime.service
+Wants=tako-podman-runtime.service
 $TAKO_NETWORK_UNIT_ARGS
 
 [Service]
@@ -2037,6 +2084,7 @@ EOF
 }
 
 if [ "$SERVICE_MANAGER" = "systemd" ]; then
+  install_systemd_podman_runtime_unit
   install_systemd_service_unit
   install_systemd_standby_unit
 fi

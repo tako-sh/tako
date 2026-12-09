@@ -39,6 +39,10 @@ services:
         NO_PROXY: ${NO_PROXY:-}
       dockerfile: e2e/docker/server/alma.Dockerfile
     volumes:
+      # Podman and Buildah require non-overlay backing storage on nested AlmaLinux.
+      - /home
+      - /opt/tako
+      - /var/tmp
       - e2e_ssh_keys:/opt/e2e/keys:ro
       - ${E2E_BIN_DIR:-.e2e-bin}:/opt/e2e/bin:ro
       - ../../scripts/install-tako-server.sh:/opt/e2e/install-server.sh:ro

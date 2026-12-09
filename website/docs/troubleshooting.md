@@ -100,7 +100,9 @@ For JS frameworks, make sure your preset matches the build output. TanStack Star
 
 ## Container Release Does Not Start
 
-Container releases require Podman on the target server. `tako network server add --network <network>` installs it, and server upgrade installs it when missing.
+Container releases require rootless Podman on the target server. `tako network server add --network <network>` installs it, and server upgrade installs it when missing. The `tako-podman-runtime.service` unit initializes the rootless namespace used by the server.
+
+If Podman reports insufficient UIDs or GIDs, check `getsubids tako` and `getsubids -g tako` on the host. For an existing Tako service account without mappings, assign unused subordinate UID and GID ranges using your distribution's account tools, then restart `tako-podman-runtime.service`. Use the configured service account name if it differs from `tako`.
 
 The container must:
 
