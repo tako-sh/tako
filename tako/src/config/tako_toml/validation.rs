@@ -105,13 +105,13 @@ impl TakoToml {
             }
         }
         if let Some(image) = &self.image {
-            if self.container.is_some()
-                || image.is_empty()
-                || image.starts_with('-')
-                || image.chars().any(char::is_whitespace)
-            {
-                return Err(ConfigError::Validation("image must be a nonempty image reference and cannot be combined with container".into()));
+            if self.container.is_some() {
+                return Err(ConfigError::Validation(
+                    "image cannot be combined with container".into(),
+                ));
             }
+            tako_core::container::validate_registry_image(image)
+                .map_err(ConfigError::Validation)?;
             validate_container_release_config(self)?;
         }
         if self.container.is_none()

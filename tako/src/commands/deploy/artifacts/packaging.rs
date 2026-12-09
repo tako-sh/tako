@@ -318,14 +318,8 @@ pub(super) fn package_target_artifact(
         format_size(artifact_size)
     );
 
-    if let Err(error) = persist_cached_artifact(&artifact_temp_path, cache_paths, artifact_size) {
-        let _ = std::fs::remove_file(&artifact_temp_path);
-        let _ = std::fs::remove_file(&cache_paths.metadata_path);
-        return Err(format!(
-            "Failed to persist cached artifact for {}: {}",
-            target_label, error
-        ));
-    }
-
+    persist_cached_artifact(artifact_temp_path, cache_paths, artifact_size).map_err(|error| {
+        format!("Failed to persist cached artifact for {target_label}: {error}")
+    })?;
     Ok(artifact_size)
 }

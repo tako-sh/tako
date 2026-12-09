@@ -150,13 +150,6 @@ pub(super) async fn build_container_target_artifacts(
                 tree.cancel_pending_build_children(&label);
             }
         })?;
-        if size > tako_core::MAX_RELEASE_ARTIFACT_BYTES {
-            return Err(format!(
-                "Container release is {}. The upload limit is {}. Publish large images to a registry and reference them by digest.",
-                format_size(size),
-                format_size(tako_core::MAX_RELEASE_ARTIFACT_BYTES)
-            ));
-        }
         for target in &group.target_labels {
             artifacts.insert(target.clone(), cache.artifact_path.clone());
         }

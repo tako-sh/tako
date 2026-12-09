@@ -110,7 +110,7 @@ pub(crate) fn load_release_manifest(release_dir: &Path) -> Result<ReleaseManifes
                     tako_compose::image_bundle::validate_image_id(id)?;
                 }
                 (None, Some(reference)) => {
-                    crate::container_runtime::validate_registry_image(reference)?;
+                    tako_core::container::validate_registry_image(reference)?;
                 }
                 _ => {
                     return Err(

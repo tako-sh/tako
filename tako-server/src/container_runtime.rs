@@ -7,7 +7,7 @@ use std::process::ExitStatus;
 use crate::release::{TAKO_APP_DATA_DIR_ENV, TAKO_SHARED_DATA_DIR_ENV};
 use tako_core::StorageBinding;
 use tako_core::bootstrap::{TAKO_BOOTSTRAP_DATA_ENV, envelope_string};
-use tako_core::container::ContainerOptions;
+use tako_core::container::{ContainerOptions, validate_registry_image};
 use tokio::process::Command as TokioCommand;
 
 use crate::app_command::ReleaseManifest;
@@ -105,20 +105,6 @@ pub(crate) async fn prepare_release_image(
     tako_compose::image_bundle::validate_image_id(&id)?;
     run_image_command(engine, &["tag", "--", &id, &tag]).await?;
     Ok(())
-}
-
-pub(crate) fn validate_registry_image(reference: &str) -> Result<&str, String> {
-    let name = reference.strip_prefix("docker://").unwrap_or(reference);
-    if name.is_empty()
-        || name.starts_with(['-', '/', '.'])
-        || name
-            .chars()
-            .any(|character| character.is_whitespace() || character.is_control())
-        || name.contains("://")
-    {
-        return Err("Invalid container registry image reference".into());
-    }
-    Ok(name)
 }
 
 fn is_pinned_registry_reference(reference: &str) -> bool {
