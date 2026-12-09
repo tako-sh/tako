@@ -1,5 +1,8 @@
-export default async function fetch(request: Request) {
+async function fetch(request: Request) {
   const url = new URL(request.url);
+  if (url.pathname === "/release-check") {
+    return new Response(await Bun.file("migrations/input.txt").text());
+  }
   if (url.pathname === "/") {
     return new Response("<!doctype html><html><body><h1>Tako app</h1></body></html>", {
       headers: {
@@ -10,3 +13,10 @@ export default async function fetch(request: Request) {
 
   return new Response("Not Found", { status: 404 });
 }
+
+export default Object.assign(fetch, {
+  async ready() {
+    const input = await Bun.file("migrations/input.txt").text();
+    if (input.trim() === "fail-ready") throw new Error("fixture readiness failed");
+  },
+});

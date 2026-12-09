@@ -12,7 +12,12 @@ sources:
 
 # Tako SDK (`tako.sh`)
 
-Runtime SDK for JavaScript/TypeScript apps deployed with Tako.
+Runtime SDK for JavaScript/TypeScript apps deployed with Tako. Native Bun
+releases bundle the HTTP app, discovered channels, stores, workflows, and any
+configured JavaScript hook in a Linux executable. The SDK initializes bindings
+before loading the selected role. Declare files read by path in `[build]`
+`include` and served asset directories in `assets`. Use Docker or Compose for
+Node.js.
 
 > **CRITICAL**: The `tako.sh` package is **required** — it provides the entrypoint binaries that tako-server launches to run your app. Tako v0 uses plain ES modules everywhere — no `Tako` global. Runtime state (env, secrets, logger, build info) is accessed through the `tako` object from `tako.sh`; channels and workflows are imported from their own files.
 
@@ -243,7 +248,7 @@ On `next build`, the adapter:
 
 The generated wrapper prefers `.next/standalone/server.js` when it exists. Otherwise it falls back to `next start`.
 
-Point your Tako deploy `main` at `.next/tako-entry.mjs`, or use the `nextjs` preset so that default is provided for you.
+In a Node.js container, launch `.next/tako-entry.mjs` through the SDK’s `node-server.mjs` entrypoint. Use the `nextjs` preset for local development.
 
 ### Enabling runtime operations inside Next.js routes
 

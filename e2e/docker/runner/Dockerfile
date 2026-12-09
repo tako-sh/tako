@@ -27,7 +27,7 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
     export APT_CONFIG=/tmp/e2e-apt.conf; \
     trap 'rm -f /tmp/e2e-apt.conf' EXIT; \
   fi; \
-  curl -fsSL https://bun.sh/install | bash \
+  curl -fsSL https://bun.sh/install | bash -s -- bun-v1.4.4 \
   && ln -s "${BUN_INSTALL}/bin/bun" /usr/local/bin/bun
 
 # Node.js + pnpm (for node fixtures)

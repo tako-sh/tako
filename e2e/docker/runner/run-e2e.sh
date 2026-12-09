@@ -663,6 +663,62 @@ run_cli_post_deploy_checks() {
   require_file_contains "$logs_log" '"source":"e2e"' "tako logs --json"
 }
 
+run_bun_executable_lifecycle_checks() {
+  local host=$1 route=$2 first_release=$3 release_dir=$4
+  local body="$TMP_ROOT/native-release-body" headers="$TMP_ROOT/native-release-headers"
+  local input="$PROJECT_DIR/migrations/input.txt"
+  local failure_log="$TMP_ROOT/native-release-failure.log"
+
+  ssh_exec "$host" "
+    test -x '$release_dir/bin/app' &&
+    test -f '$release_dir/migrations/input.txt' &&
+    test ! -e '$release_dir/node_modules' &&
+    test ! -e '$release_dir/index.ts' &&
+    test ! -e '$release_dir/migrations/run.ts' &&
+    for tool in bun node npm pnpm yarn go; do
+      if command -v \"\$tool\" >/dev/null; then exit 1; fi
+    done
+  "
+  assert_release_response() {
+    local expected=$1 status
+    for _ in $(seq 1 40); do
+      status=$(fetch_route_path "$host" "$route" /release-check "$headers" "$body" || true)
+      if [[ "$status" == 200 && "$(cat "$body")" == "$expected" ]]; then
+        return
+      fi
+      sleep 0.25
+    done
+    echo "Expected native release response '$expected', got HTTP $status" >&2
+    return 1
+  }
+  deploy_native_release() {
+    HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  }
+
+  assert_release_response first
+  start_tako_server "$host"
+  assert_release_response first
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 0 --env production
+  assert_release_response first
+
+  for failure in fail-hook fail-ready; do
+    printf '%s\n' "$failure" > "$input"
+    if deploy_native_release >"$failure_log" 2>&1; then
+      echo "Expected a native rollout failure for $failure" >&2
+      return 1
+    fi
+    assert_release_response first
+    [[ "$(basename "$(resolve_current_release_link "$host")")" == "$first_release" ]]
+  done
+
+  printf '%s\n' second > "$input"
+  deploy_native_release
+  assert_release_response second
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" releases rollback "$first_release" --env production --yes
+  assert_release_response first
+  printf '%s\n' first > "$input"
+}
+
 run_compose_lifecycle_checks() {
   local server_host=$1 route_host=$2 first_release=$3
   local body="$TMP_ROOT/compose-body.json" headers="$TMP_ROOT/compose-headers"
@@ -1026,7 +1082,7 @@ if [[ -f "$PROJECT_DIR/go.mod" ]]; then
 else
   # ── JS fixture setup ─────────────────────────────────────────────
   # Stage a minimal JS monorepo copy so Bun workspace/catalog references resolve
-  # like local dev, without rewriting dependency declarations.
+  # like local dev before packaging the SDK used by the fixture.
   jq --arg fixture_rel "$FIXTURE_REL" '
     .workspaces.packages = ["sdk/javascript", $fixture_rel]
   ' "$WORKSPACE/package.json" > "$JS_WORKSPACE_DIR/package.json"
@@ -1037,7 +1093,7 @@ else
   cp -R "$WORKSPACE/sdk/javascript" "$JS_WORKSPACE_DIR/sdk/javascript"
   rm -rf "$JS_WORKSPACE_DIR/sdk/javascript/node_modules" "$PROJECT_DIR/node_modules"
   # Ensure deploy uses this staged JS workspace as source root so Bun workspace
-  # dependencies (for example tako.sh = workspace:*) resolve on remote installs.
+  # dependencies (for example tako.sh = workspace:*) resolve on the builder.
   (cd "$JS_WORKSPACE_DIR" && git init -q)
 fi
 
@@ -1046,28 +1102,6 @@ if [[ -f "$PROJECT_DIR/package.json" ]]; then
     echo "bun is required in the e2e runner image to build JS fixtures" >&2
     exit 1
   fi
-
-  # Production installs deliberately do not inherit the service environment.
-  # Supply this disposable runner's network settings as explicit fixture vars.
-  # Keep the committed fixture and the production environment boundary intact.
-  bun - "$PROJECT_DIR/tako.toml" <<'JS'
-import { readFileSync, writeFileSync } from "node:fs";
-const path = process.argv[2];
-let source = readFileSync(path, "utf8");
-const config = Bun.TOML.parse(source);
-const keys = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
-  "SSL_CERT_FILE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "BUN_CONFIG_MAX_HTTP_REQUESTS"];
-const entries = keys
-  .filter(key => process.env[key] && config.vars?.production?.[key] === undefined)
-  .map(key => `${key} = ${JSON.stringify(process.env[key])}`).join("\n");
-if (entries) {
-  const section = /^\[vars\.production\][^\n]*$/m;
-  source = section.test(source)
-    ? source.replace(section, header => `${header}\n${entries}`)
-    : `${source}\n[vars.production]\n${entries}\n`;
-  writeFileSync(path, source);
-}
-JS
 
   (cd "$JS_WORKSPACE_DIR" && bun_install)
   (cd "$JS_WORKSPACE_DIR/sdk/javascript" && bun run build)
@@ -1151,6 +1185,9 @@ for entry in "${SERVERS[@]}"; do
 
   run_universal_http_checks "$server" "$ROUTE_HOST" "$APP_RELEASE_DIR"
   run_secret_checks "$server" "$ROUTE_HOST"
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
+    run_bun_executable_lifecycle_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION" "$APP_RELEASE_DIR"
+  fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/node" ]]; then
     run_local_storage_checks "$server" "$ROUTE_HOST"
   fi

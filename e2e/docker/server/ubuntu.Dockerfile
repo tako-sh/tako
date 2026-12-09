@@ -25,7 +25,6 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
         iptables \
         libvips42 \
         netcat-openbsd \
-        npm \
         sudo \
         systemd systemd-sysv systemd-resolved dbus iproute2 wireguard-tools \
         xz-utils \

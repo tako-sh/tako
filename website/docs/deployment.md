@@ -38,7 +38,7 @@ Use `tako --config release.toml deploy --env production` for an alternate config
 
 When `--env` is omitted, deploy targets `production`. In an interactive terminal, an implicit production deploy asks for confirmation — but only if `tako.toml` declares more than one deployable environment (`development` doesn't count). With a single environment, there's nothing the deploy could have implicitly missed, so it proceeds without asking. Passing `--env production`, `--yes`, or `-y` also skips the prompt by making the target explicit.
 
-The CLI, server, and release artifact must use the same protocol version. Tako checks before parallel deployment starts and again on each server before dependency preparation, release commands, workflow synchronization, or app startup. A mismatch fails the deploy without starting those workloads. `--force` attempts the incompatible deploy but does not skip validation or readiness checks; unlike `--yes`, it does not control confirmation prompts.
+The CLI, server, and release artifact must use the same protocol version. Tako checks before parallel deployment starts and again on each server before artifact validation, release hooks, workflow synchronization, or app startup. A mismatch fails the deploy without starting those workloads. `--force` attempts the incompatible deploy but does not skip validation or readiness checks; unlike `--yes`, it does not control confirmation prompts.
 
 Inspect a mismatch before choosing to force it. For automation, select the environment explicitly and use `--yes` only when the deployment is already authorized.
 
@@ -53,23 +53,29 @@ Build precedence:
 3. Runtime default
 4. No-op
 
-Tako copies the source root into `.tako/build`, respects `.gitignore`, symlinks `node_modules` from the original tree for JS builds, omits source symlinks, runs build commands, merges assets into `public/`, verifies the resolved `main`, and archives the result without `node_modules`.
+The builder copies the project and its workspace into a temporary directory under `.tako/`. For Bun it installs from the project lockfile, including build dependencies, generates SDK types, runs the selected build, and compiles its server entry. For Go it builds a Linux executable with CGO disabled by default. A custom build can provide an executable with `start = ["bin/app", "--serve"]`. Build commands receive the selected Linux target in `TAKO_BUILD_TARGET`.
 
-The final native artifact includes regular files only; build-created symlinks are omitted too. Do not depend on linked files being deployed. This differs from app data backups, which preserve symlinks.
+A native archive contains `app.json`, the executable files for its configured roles, and declared runtime files. Use `assets = ["dist/client"]` to serve files from `public/` and keep them available at their original path. Use `[build] include = ["migrations/**"]` for files the executable opens by path. Ship regular files with their executable permissions. The archive excludes `.git/`, `.tako/`, `.env*`, and `node_modules/`.
 
-Native network servers accept compressed artifacts up to 512 MiB. The upload deadline is five minutes plus six seconds per MiB, rounded up. A 102 MiB upload has 15 minutes and 12 seconds to finish. An upload that stops sending data for 30 seconds times out. Transfer errors include the number of bytes received and the declared size.
+Native network servers accept compressed artifacts up to 512 MiB. The upload deadline is five minutes plus six seconds per MiB, rounded up. A 102 MiB upload has 15 minutes and 12 seconds to finish. An upload that stops sending data for 30 seconds times out.
 
-Always-excluded paths: `.git/`, `.tako/`, `.env*`, and `node_modules/`.
-
-Version names are based on git state: clean commit hash, dirty commit plus content hash, or `nogit_<hash>` when no git commit is available.
+Release IDs retain the source revision or content hash and add a fingerprint for the native build. Tako builds one artifact per compatible target and reuses it across hosts with that target.
 
 ## Native Releases
 
-Native releases use runtime plugins or explicit `start` commands. JS runtimes run through SDK entrypoint wrappers. Go binaries run directly. Explicit `start` commands skip runtime defaults and runtime version probing.
+Native releases run packaged executables directly. The production host needs Tako and the documented Linux system libraries. Bun 1.4.4 runs on the builder and travels inside its executable. Updating Bun for a deployed app requires rebuilding and redeploying it.
 
-Runtime download or version resolution failures abort release preparation. Runtimes without a download definition use the server's PATH. Production dependency installation must succeed before the new release starts; dependency directories are not included in the uploaded archive.
+| Project | Native targets |
+| --- | --- |
+| Bun fetch app and SDK workflows | Linux x86-64 with SSE4.2, or Linux ARM64. Both require glibc 2.28 or later. |
+| Go with CGO disabled | Linux x86-64 or ARM64 on supported Tako hosts. |
+| Custom executable | Supply a matching Linux ELF executable and its required runtime libraries for each target. |
 
-Native HTTP instances bind `127.0.0.1` on an OS-assigned port and signal readiness through fd 4. Secrets, storage bindings, and the internal health token arrive through fd 3.
+Use Docker or Compose for Node.js, including Next.js, and for apps whose native addons, external commands, or framework output need files or runtimes outside the Bun bundle. For generated framework output, set the server entry with `main` and verify HTTP and asset delivery from the resulting archive before using it in production.
+
+Upgrade the CLI, server, and SDK together. Rebuild every native release when upgrading to the executable format. Rollback selects an earlier executable release built with the new format.
+
+Native HTTP instances bind the assigned loopback interface and an OS-assigned port. They signal readiness through fd 4. Secrets, storage bindings, and the internal health token arrive through fd 3.
 
 ## Compose Releases
 
@@ -92,17 +98,15 @@ A configured workflow `run` starts a separate container process from the same im
 ## Release Commands
 
 ```toml
-release = "bun run db:migrate"
+release = 'migrations/run.ts "release argument"'
 
 [envs.staging]
 release = ""
 ```
 
-The release command runs once on the leader server after extract and production install but before rolling update. Followers wait for the leader result. If the command fails, times out, or exits by signal, deploy aborts on every server and leaves the old release serving.
+For a Bun app, a JavaScript hook module default-exports a function. The builder includes it in the same executable and passes the configured arguments to the function. Other native hooks use an artifact-relative executable, for example `release = "bin/migrate --apply"`. Shell quoting groups words into literal arguments. Shell expansion and pipelines belong in a custom build or inside the application.
 
-The command runs with the same env as new HTTP instances, plus freshly decrypted secrets as env vars. The hard timeout is 10 minutes.
-
-Release commands, production installs, and container builds retain the last 64 KiB of each output stream for diagnostics. Output is drained throughout execution, including when a command writes binary data.
+The leader runs the packaged hook once per deployment after all target servers prepare their artifacts. A failed or timed-out hook aborts activation. Native hooks receive secrets and storage bindings on fd 3. The working directory follows the app root. The timeout is ten minutes and Tako retains the last 64 KiB of each output stream for diagnostics.
 
 ## Rolling Updates
 

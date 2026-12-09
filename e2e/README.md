@@ -91,17 +91,12 @@ docker run --rm --privileged --cgroupns=private \
 
 The additional ignored `tako-spawn` test `service_child_joins_cgroup_before_dropping_all_authority` requires root and `TAKO_TEST_CGROUP` pointing at a writable test cgroup in a private namespace. It checks migration from a non-root service identity with only SETUID/SETGID capabilities, followed by execution as the app identity without capabilities.
 
-To also verify Bun dependency hardlinks, mount a Linux Bun binary matching the container architecture:
+Verify the standalone Bun SDK bootstraps using Bun 1.4.4 on Linux:
 
-```bash
-docker run --rm --privileged --cgroupns=private \
-  --volume "$PWD:/workspace:ro" \
-  --volume /absolute/path/to/linux-bun:/proof/bun:ro \
-  tako-e2e-server-ubuntu \
-  sh /workspace/e2e/docker/server/verify-release-dependencies.sh
+```sh
+bun run --filter tako.sh build
+python3 e2e/verify-bun-executable.py
 ```
-
-This checks install, reprovisioning, dependency replacement, service access, and rejection of hardlinked manifests and service-owned files.
 
 Cargo registry and Git caches use the Docker volumes `tako-e2e-cargo-registry` and `tako-e2e-cargo-git`. Build outputs use `target/e2e-linux-glibc`; runnable binaries are copied to `.e2e-bin` (override with `E2E_BIN_DIR`).
 

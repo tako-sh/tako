@@ -23,7 +23,7 @@ curl -fsSL https://tako.sh/install-server.sh | sudo env TAKO_RESTART_SERVICE=0 s
 
 The installer creates the `tako` service user, the shared `tako-app` group, `/opt/tako`, `/var/run/tako`, service files, maintenance helpers, restricted sudoers policy, public HTTP/HTTPS listeners, local metrics, libvips runtime support, and native WireGuard networking and signed, pinned HTTPS management.
 
-On Linux, each app/environment runs as a separate Unix identity. Apps can write their own release files and data, including dependencies, while the service protects the release manifest and control directories. The internal socket checks the connecting Unix identity against the requested app. Image decoding runs under a separate unprivileged account with bounded resources.
+On Linux, each app/environment runs as a separate Unix identity. Apps can write their own release files and data while the service protects the release manifest and control directories. Native executable releases start without language runtimes or package managers installed on the server. The internal socket checks the connecting Unix identity against the requested app. Image decoding runs under a separate unprivileged account with bounded resources.
 
 Production isolation requires cgroup v2 with CPU, memory, and process controllers. Each app is limited to 2 GiB of memory, two CPUs, and 512 processes. Missing identity provisioning or resource enforcement stops app startup. The installer restarts an existing service so children launched under an older policy are replaced. If you use `TAKO_RESTART_SERVICE=0` when upgrading, restart the service before relying on the updated isolation policy.
 

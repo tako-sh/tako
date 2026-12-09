@@ -406,7 +406,6 @@
         "run": {
           "description": "Command that runs this workflow worker group, for runtimes that need\none. Container releases translate it to an entrypoint override, while\nnative releases run it directly.",
           "items": {
-            "pattern": "\\S",
             "type": "string"
           },
           "minItems": 1,
@@ -536,7 +535,7 @@
       "description": "Public image optimizer allowlists. Each array replaces its default and must be non-empty."
     },
     "main": {
-      "description": "Runtime entrypoint override. May be a file path or module specifier.",
+      "description": "Project-relative source entry for Bun or executable path for Go and other native builds.",
       "pattern": "\\S",
       "type": "string"
     },
@@ -557,12 +556,12 @@
       "type": "string"
     },
     "release": {
-      "description": "One-shot command run on the leader server before the rolling update, such as `bun run db:migrate`. Can be overridden per environment.",
+      "description": "One-shot release hook run on the leader before activation. Native releases use a packaged executable or a Bun hook module, followed by arguments. Can be overridden per environment.",
       "type": "string"
     },
     "runtime": {
-      "description": "Runtime adapter, optionally pinned with `@version`, such as `bun@1.2.3`, `node`, or `go`.",
-      "examples": ["bun", "node", "go", "bun@1.2.3"],
+      "description": "Build and development adapter. Native JavaScript builds use `bun@1.4.4`. Node production deploys through a container or Compose.",
+      "examples": ["bun", "node", "go", "bun@1.4.4"],
       "pattern": "^\\s*(bun|node|go)\\s*(@[\\s\\S]*)?$",
       "type": "string"
     },
@@ -591,9 +590,8 @@
       "type": "object"
     },
     "start": {
-      "description": "Native deploy start command for prebuilt artifacts. An exact `{main}` argument is replaced with the resolved entrypoint.",
+      "description": "Native HTTP command. The first item is a path to a packaged executable relative to the project. Remaining items are literal arguments.",
       "items": {
-        "pattern": "\\S",
         "type": "string"
       },
       "minItems": 1,

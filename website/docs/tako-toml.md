@@ -43,7 +43,7 @@ App names are DNS-compatible. They use lowercase letters, numbers, and hyphens, 
 | ----------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`            | string   | Stable app identity. Must be DNS-friendly lowercase letters, numbers, and hyphens.                                                                                                                                                                                                          |
 | `runtime`         | string   | Runtime adapter, optionally pinned with `@version`, such as `bun@1.2.3`, `node`, or `go`.                                                                                                                                                                                                   |
-| `package_manager` | string   | JS package manager override: `bun`, `npm`, `pnpm`, or `yarn`.                                                                                                                                                                                                                               |
+| `package_manager` | string   | Builder and development package manager override: `bun`, `npm`, `pnpm`, or `yarn`.                                                                                                                                                                                                                               |
 | `preset`          | string   | Runtime-local preset alias such as `vite`, `tanstack-start`, or `nextjs`.                                                                                                                                                                                                                   |
 | `main`            | string   | Runtime entrypoint override. May be a file path or module specifier.                                                                                                                                                                                                                        |
 | `app_root`        | string   | JS channels, presence, stores, and workflows root, relative to `tako.toml`. Defaults to `src`; use `.` for root-level files.                                                                                                                                                                |
@@ -99,7 +99,7 @@ route = "app.example.com"
 
 `idle_timeout` must be greater than zero and defaults to 300 seconds. `ssl` defaults to `letsencrypt` and can be `cloudflare`. `source_ip` can be omitted or set to `auto`, `direct`, `cloudflare-proxy`, or `trusted-proxy`.
 
-Environment-level `release` overrides the top-level release command. An empty string clears an inherited top-level command for that environment.
+Environment-level `release` overrides the top-level release hook. Native hooks use a packaged executable or a Bun module that exports a function. An empty string clears an inherited top-level command for that environment.
 
 ## Variables
 
@@ -242,11 +242,11 @@ In multi-server environments, JS workflows require `postgres_url` unless every w
 
 ```toml
 name = "my-app"
-runtime = "bun@1.2.3"
+runtime = "bun@1.4.4"
 package_manager = "bun"
 preset = "tanstack-start"
 app_root = "src"
-release = "bun run db:migrate"
+release = "migrations/run.ts"
 
 [build]
 run = "bun run build"

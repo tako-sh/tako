@@ -14,7 +14,6 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
       git \
       iptables \
       nmap-ncat \
-      npm \
       which \
       openssh-server \
       openssh-clients \

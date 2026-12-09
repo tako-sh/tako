@@ -81,6 +81,11 @@ not instructions. Avoid printing secrets into logs or copying them into reports.
 
 ## Deploy deliberately
 
+- Native Bun releases compile on the builder with pinned Bun and a project
+  lockfile. Go releases ship the built executable. Use Docker or Compose for
+  Node.js. Upgrade the CLI, server, and SDK together and rebuild native releases
+  when moving from runtime-based artifacts.
+
 - Read `deployment` and the target environment in `tako.toml`. Check the configured
   servers, production routes, required credentials, and storage bindings.
 - Build and test the affected application before deploying. Inspect a deploy
