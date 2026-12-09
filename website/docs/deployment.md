@@ -97,11 +97,11 @@ Release IDs retain the source revision or content hash and add a fingerprint for
 
 Native releases run packaged executables directly. The production host needs Tako and the documented Linux system libraries. Bun 1.4.4 runs on the builder and travels inside its executable. Updating Bun for a deployed app requires rebuilding and redeploying it.
 
-| Project | Native targets |
-| --- | --- |
-| Bun fetch app and SDK workflows | Linux x86-64 with SSE4.2, or Linux ARM64. Both require glibc 2.28 or later. |
-| Go with CGO disabled | Linux x86-64 or ARM64 on supported Tako hosts. |
-| Custom executable | Supply a matching Linux ELF executable and its required runtime libraries for each target. |
+| Project                         | Native targets                                                                             |
+| ------------------------------- | ------------------------------------------------------------------------------------------ |
+| Bun fetch app and SDK workflows | Linux x86-64 with SSE4.2, or Linux ARM64. Both require glibc 2.28 or later.                |
+| Go with CGO disabled            | Linux x86-64 or ARM64 on supported Tako hosts.                                             |
+| Custom executable               | Supply a matching Linux ELF executable and its required runtime libraries for each target. |
 
 Use Docker or Compose for Node.js, including Next.js, and for apps whose native addons, external commands, or framework output need files or runtimes outside the Bun bundle. For generated framework output, set the server entry with `main` and verify HTTP and asset delivery from the resulting archive before using it in production.
 

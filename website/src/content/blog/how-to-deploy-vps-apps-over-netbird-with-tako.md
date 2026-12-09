@@ -34,11 +34,11 @@ netbird status -d
 
 Keep that private hostname separate from the app's public domain:
 
-| Address | Example | Purpose |
-| --- | --- | --- |
-| Server's NetBird hostname | `my-server.netbird.cloud` | SSH and Tako management from your workstation |
-| Public app hostname | `app.example.com` | HTTPS requests from visitors |
-| Local inventory name | `prod` | Reference to the server in your app configuration |
+| Address                   | Example                   | Purpose                                           |
+| ------------------------- | ------------------------- | ------------------------------------------------- |
+| Server's NetBird hostname | `my-server.netbird.cloud` | SSH and Tako management from your workstation     |
+| Public app hostname       | `app.example.com`         | HTTPS requests from visitors                      |
+| Local inventory name      | `prod`                    | Reference to the server in your app configuration |
 
 In [NetBird access policies](https://docs.netbird.io/manage/access-control), allow the workstation peer or its operator group to reach the VPS peer on TCP `9844` and the server's SSH port, normally TCP `22`. Ensure the host firewall permits those connections over the VPN too. This tutorial uses the host's ordinary SSH service and your SSH keys over NetBird.
 
@@ -147,13 +147,13 @@ Use an actual application endpoint if `/` isn't meaningful. Confirm the certific
 
 If a check fails, follow the boundary that failed:
 
-| Symptom | First check |
-| --- | --- |
-| VPN provider is unavailable | Run `netbird status` on both machines; confirm their agents are connected. |
-| Hostname fails verification | Compare its resolved destination with the server's actual NetBird address. |
-| SSH setup fails | Check the administrator, SSH key, SSH port, access policy, and host firewall. |
-| Management is unreachable | Check private TCP `9844`, the selected provider, and the running Tako service. |
-| Public HTTPS fails | Check public DNS, listener reachability, certificate setup, and app logs. |
+| Symptom                     | First check                                                                    |
+| --------------------------- | ------------------------------------------------------------------------------ |
+| VPN provider is unavailable | Run `netbird status` on both machines; confirm their agents are connected.     |
+| Hostname fails verification | Compare its resolved destination with the server's actual NetBird address.     |
+| SSH setup fails             | Check the administrator, SSH key, SSH port, access policy, and host firewall.  |
+| Management is unreachable   | Check private TCP `9844`, the selected provider, and the running Tako service. |
+| Public HTTPS fails          | Check public DNS, listener reachability, certificate setup, and app logs.      |
 
 Repairs and upgrades preserve the inventory's VPN choice. Keep administrator SSH access available for recovery, and use the [server maintenance guide](/docs/servers/#server-maintenance) when the service itself needs attention.
 

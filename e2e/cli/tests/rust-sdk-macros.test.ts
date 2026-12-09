@@ -128,10 +128,7 @@ test.skipIf(!cargo || !Bun.which("sh"))(
         join(rustConsumer, "tako.toml"),
         'name = "rust-consumer"\nschemas = ["../users/tako-schema.json"]\n',
       );
-      must(
-        command(rustConsumer, [binary, "--ci", "gen"], env),
-        "Rust consumer tako gen",
-      );
+      must(command(rustConsumer, [binary, "--ci", "gen"], env), "Rust consumer tako gen");
       const rustImports = readFileSync(join(rustConsumer, "tako_imports.rs"), "utf8");
       expect(rustImports).toContain("USERS_LOOKUP_HANDLER_ADDRESS");
       expect(rustImports).toContain("UsersLookupHandlerInput");
@@ -200,10 +197,7 @@ test.skipIf(!cargo || !Bun.which("sh"))(
         join(renamedCrate, "tako.toml"),
         'name = "renamed"\ncontainer = "Dockerfile"\n',
       );
-      writeFileSync(
-        join(renamedCrate, "package.json"),
-        '{"name":"renamed"}\n',
-      );
+      writeFileSync(join(renamedCrate, "package.json"), '{"name":"renamed"}\n');
       writeFileSync(
         join(renamedCrate, "src/lib.rs"),
         `type HandlerResult = std::io::Result<Vec<String>>;\ntype AppResult<T> = std::io::Result<T>;\n\n#[runtime::handler("alias")]\npub async fn r#match(input: String) -> HandlerResult {\n    Ok(vec![input])\n}\n\n#[runtime::handler("alias2")]\npub async fn generic(input: String) -> AppResult<String> {\n    Ok(input)\n}\n\n#[runtime::handler("alias3")]\npub async fn opaque(input: String) -> Result<String, impl std::error::Error> {\n    Ok::<_, std::io::Error>(input)\n}\n\npub mod aliases {\n    type Result = std::io::Result<String>;\n\n    #[runtime::handler("alias4")]\n    pub async fn aliased(input: String) -> Result {\n        Ok(input)\n    }\n}\n`,
@@ -232,19 +226,14 @@ test.skipIf(!cargo || !Bun.which("sh"))(
         command(renamedCrate, [cargo!, "build", "--quiet", "--bins"], env),
         "renamed tako dependency and Result alias",
       );
-      must(
-        command(renamedCrate, [binary, "--ci", "gen"], env),
-        "renamed tako gen",
-      );
+      must(command(renamedCrate, [binary, "--ci", "gen"], env), "renamed tako gen");
       const renamedSchema = JSON.parse(
         readFileSync(join(renamedCrate, "tako-schema.json"), "utf8"),
       );
       expect(renamedSchema["x-tako"]["app"]).toBe("renamed");
       expect(renamedSchema["x-tako"]["primitives"][0]["name"]).toBe("alias");
       expect(renamedSchema["x-tako"]["primitives"][0]["result"]["type"]).toBe("array");
-      expect(renamedSchema["x-tako"]["primitives"][0]["result"]["items"]["type"]).toBe(
-        "string",
-      );
+      expect(renamedSchema["x-tako"]["primitives"][0]["result"]["items"]["type"]).toBe("string");
 
       const failure = command(entry, [cargo!, "run", "--quiet", "--bin", "fails"], {
         ...env,

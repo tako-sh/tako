@@ -22,7 +22,7 @@ Supported built-in JavaScript aliases are:
 | ---------------- | ------------------------------------------------------------------------------------------ |
 | `vite`           | `dev = ["vite", "dev"]`                                                                    |
 | `tanstack-start` | `main = "dist/server/tako-entry.mjs"`, `assets = ["dist/client"]`, `dev = ["vite", "dev"]` |
-| `nextjs`         | `dev = ["next", "dev"]`. Production uses the generated entry inside a Node.js container.                                   |
+| `nextjs`         | `dev = ["next", "dev"]`. Production uses the generated entry inside a Node.js container.   |
 
 Go currently has a base runtime preset rather than framework-specific entries. Rust apps typically use an explicit native `start` command or container release flow.
 

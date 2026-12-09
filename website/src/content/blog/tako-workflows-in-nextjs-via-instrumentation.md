@@ -79,10 +79,12 @@ import { call, channel, workflow } from "tako.sh";
 
 const user = await call("users.lookup", { id: "user-123" });
 const runId = await workflow("mail.send-email").enqueue({
-  to: "reader@example.com", subject: "Welcome",
+  to: "reader@example.com",
+  subject: "Welcome",
 });
 await channel("mail.delivery").publish({
-  type: "sent", data: { messageId: "msg-123" },
+  type: "sent",
+  data: { messageId: "msg-123" },
 });
 ```
 

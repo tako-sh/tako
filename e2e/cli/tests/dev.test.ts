@@ -266,11 +266,7 @@ describe.skipIf(SKIP)("tako dev fixtures", () => {
       expect(build.exitCode, `${build.stdout.toString()}\n${build.stderr.toString()}`).toBe(0);
 
       dev = Bun.spawn(
-        [
-          "sh",
-          "-c",
-          `exec "${TAKO_BIN}" dev --ci -- cargo run --bin users > "${lf}" 2>&1`,
-        ],
+        ["sh", "-c", `exec "${TAKO_BIN}" dev --ci -- cargo run --bin users > "${lf}" 2>&1`],
         { cwd: pd, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" },
       );
       const devUrl = await waitForDevUrl(lf);

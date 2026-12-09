@@ -83,7 +83,6 @@ executable. `server_info.bun_executable_target` reports the Bun standalone
 target the server can run. The x86-64 builder uses the SSE4.2 baseline and
 both Bun targets require glibc 2.28 or later.
 
-
 The deploy database plan uses one home per network database name, not per app target. A full client may create missing declared SQL or replay databases when exactly one trusted server belongs to the network. Creation publishes a directory record and generation-specific backup key before the release uses the database. Existing records keep their home. With multiple servers, a missing database requires explicit administrator placement; a deploy-only identity cannot create one, choose a different home, or issue a grant. Planning in `deploy --dry-run` reads cached membership and database records, without provisioning or contacting the home. Successful deploy output reports each database actually created once, with name and server.
 
 Release upload plans report `upload_required` and `preparation_required` independently. Reusing a retained archive can skip upload while still requiring `PrepareRelease` to restore production dependencies and container preparation before deployment.

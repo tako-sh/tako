@@ -6,7 +6,21 @@ publish = false
 
 [features]
 default = ["http"]
-http = ["dep:futures-util", "dep:hmac", "dep:hex", "dep:http", "dep:serde_json", "dep:percent-encoding", "dep:pingora-core", "dep:pingora-proxy", "dep:pingora-http", "dep:tracing", "dep:cap-std", "dep:tempfile", "dep:libc"]
+http = [
+  "dep:futures-util",
+  "dep:hmac",
+  "dep:hex",
+  "dep:http",
+  "dep:serde_json",
+  "dep:percent-encoding",
+  "dep:pingora-core",
+  "dep:pingora-proxy",
+  "dep:pingora-http",
+  "dep:tracing",
+  "dep:cap-std",
+  "dep:tempfile",
+  "dep:libc",
+]
 
 [dependencies]
 tako-core = { path = "../tako-core" }
@@ -19,8 +33,12 @@ http = { version = "1", optional = true }
 serde_json = { workspace = true, optional = true }
 url = "2"
 percent-encoding = { version = "2", optional = true }
-pingora-core = { version = "0.9", default-features = false, features = ["openssl"], optional = true }
-pingora-proxy = { version = "0.9", default-features = false, features = ["openssl"], optional = true }
+pingora-core = { version = "0.9", default-features = false, features = [
+  "openssl",
+], optional = true }
+pingora-proxy = { version = "0.9", default-features = false, features = [
+  "openssl",
+], optional = true }
 pingora-http = { version = "0.9", optional = true }
 tracing = { version = "0.1", optional = true }
 cap-std = { version = "4.0.3", optional = true }

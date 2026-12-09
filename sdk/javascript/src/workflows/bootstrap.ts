@@ -27,7 +27,12 @@ import {
 } from "../tako/socket";
 import { setWorkflowRuntime } from "./define";
 import type { ModuleLoader } from "../tako/module-loaders";
-import { DEFAULT_WORKER_GROUP, discoverWorkflows, loadWorkflows, workflowWorkerGroup } from "./discovery";
+import {
+  DEFAULT_WORKER_GROUP,
+  discoverWorkflows,
+  loadWorkflows,
+  workflowWorkerGroup,
+} from "./discovery";
 import { workflowsEngine } from "./engine";
 import { WorkflowsClient } from "./rpc-client";
 import { resolveAppRootDir } from "../tako/app-root";

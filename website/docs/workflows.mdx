@@ -89,11 +89,11 @@ The payload type flows into `.enqueue(payload)`, so callers get normal TypeScrip
 
 Useful definition options include:
 
-| Option     | Meaning                                                                            |
-| ---------- | ---------------------------------------------------------------------------------- |
-| `retries`  | Retries after the first run attempt. The default is `2`, for three total attempts. |
-| `backoff`  | Run-level retry timing with optional `base` and `max` values in milliseconds.      |
-| `worker`   | JavaScript worker group; omitted means the default lane.                           |
+| Option     | Meaning                                                                                             |
+| ---------- | --------------------------------------------------------------------------------------------------- |
+| `retries`  | Retries after the first run attempt. The default is `2`, for three total attempts.                  |
+| `backoff`  | Run-level retry timing with optional `base` and `max` values in milliseconds.                       |
+| `worker`   | JavaScript worker group; omitted means the default lane.                                            |
 | `schedule` | Five-field Unix cron in UTC. `"0 9 * * 1-5"` runs at 09:00 Monday through Friday. Sunday is 0 or 7. |
 
 ## Enqueue A Run

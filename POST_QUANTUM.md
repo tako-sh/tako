@@ -6,16 +6,16 @@ Its release verifier requires both classical and post-quantum signatures.
 
 ## Cryptographic choices
 
-| Surface | Algorithms and enforcement |
-| --- | --- |
-| Private management HTTPS | TLS 1.3 with X25519MLKEM768, pinned ML-DSA-65 CA and leaf, AES-256-GCM or ChaCha20-Poly1305; no classical exchange, TLS 1.2, resumption or early data |
-| Enrollment, RPCs, service leases, channels and invocation proofs | Both Ed25519 and ML-DSA-65 signatures over the same namespace-bound transcript |
-| Secret-key envelopes | HPKE X-Wing (X25519 + ML-KEM-768), HKDF-SHA256 and AES-256-GCM, bound to the recipient and operation |
-| Server mesh, `tako connect`, rootless `tako ssh` | Standard WireGuard with independent random 256-bit preshared keys delivered through the authenticated PQ control channel |
-| Corrosion gossip and replication | Restricted to private WireGuard addresses and current keyed server peers; its separate TLS layer runs inside this transport |
-| Release archives | Both RSA-3072/SHA-256 and independent ML-DSA-65 signatures over named SHA-256 checksums, verified before extraction |
-| Secret values and backups at rest | AES-256-GCM |
-| SSH session key exchange | `mlkem768x25519-sha256`; native SSH additionally runs inside the keyed WireGuard transport |
+| Surface                                                          | Algorithms and enforcement                                                                                                                            |
+| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Private management HTTPS                                         | TLS 1.3 with X25519MLKEM768, pinned ML-DSA-65 CA and leaf, AES-256-GCM or ChaCha20-Poly1305; no classical exchange, TLS 1.2, resumption or early data |
+| Enrollment, RPCs, service leases, channels and invocation proofs | Both Ed25519 and ML-DSA-65 signatures over the same namespace-bound transcript                                                                        |
+| Secret-key envelopes                                             | HPKE X-Wing (X25519 + ML-KEM-768), HKDF-SHA256 and AES-256-GCM, bound to the recipient and operation                                                  |
+| Server mesh, `tako connect`, rootless `tako ssh`                 | Standard WireGuard with independent random 256-bit preshared keys delivered through the authenticated PQ control channel                              |
+| Corrosion gossip and replication                                 | Restricted to private WireGuard addresses and current keyed server peers; its separate TLS layer runs inside this transport                           |
+| Release archives                                                 | Both RSA-3072/SHA-256 and independent ML-DSA-65 signatures over named SHA-256 checksums, verified before extraction                                   |
+| Secret values and backups at rest                                | AES-256-GCM                                                                                                                                           |
+| SSH session key exchange                                         | `mlkem768x25519-sha256`; native SSH additionally runs inside the keyed WireGuard transport                                                            |
 
 ML-KEM-768 and ML-DSA-65 provide a practical middle parameter set. The implementation
 uses AWS-LC, Rustls, OpenSSL, HPKE, OpenSSH/russh, and standard WireGuard. It does not

@@ -181,11 +181,11 @@ Confirm the certificate, greeting, and `ok` response. A healthy rollout checks s
 
 Keep these container boundaries in mind as the app grows:
 
-| Concern | This deployment |
-| --- | --- |
-| HTTP listener | SDK binds `0.0.0.0:3000` inside the container. |
-| Public HTTPS | Tako terminates TLS and routes traffic to healthy instances. |
-| Private values | SDK reads container bootstrap from `TAKO_BOOTSTRAP_DATA`. |
+| Concern          | This deployment                                                                                                                         |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| HTTP listener    | SDK binds `0.0.0.0:3000` inside the container.                                                                                          |
+| Public HTTPS     | Tako terminates TLS and routes traffic to healthy instances.                                                                            |
+| Private values   | SDK reads container bootstrap from `TAKO_BOOTSTRAP_DATA`.                                                                               |
 | Persistent files | Tako mounts the app data directory at `/tako/data` by default and exposes it through `TAKO_DATA_DIR`; instances on one server share it. |
 
 The [deployment guide](/docs/deployment/) covers rolling updates, and [Operations](/docs/operations/) covers logs and release inspection. Start with these two routes, verify one real deploy, then bring the rest of your Axum application along with the same SDK serving call and image build.

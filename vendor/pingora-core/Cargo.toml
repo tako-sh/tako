@@ -25,55 +25,24 @@ description = """
 Pingora's APIs and traits for the core network protocols.
 """
 readme = false
-keywords = [
-    "async",
-    "http",
-    "network",
-    "pingora",
-]
-categories = [
-    "asynchronous",
-    "network-programming",
-]
+keywords = ["async", "http", "network", "pingora"]
+categories = ["asynchronous", "network-programming"]
 license = "Apache-2.0"
 repository = "https://github.com/cloudflare/pingora"
 
 [features]
 any_tls = []
-boringssl = [
-    "pingora-boringssl",
-    "openssl_derived",
-]
+boringssl = ["pingora-boringssl", "openssl_derived"]
 connection_filter = []
 default = []
 dial9 = ["pingora-runtime/dial9"]
-dial9-cpu-profiling = [
-    "dial9",
-    "pingora-runtime/dial9-cpu-profiling",
-]
-dial9-worker-s3 = [
-    "dial9",
-    "pingora-runtime/dial9-worker-s3",
-]
-openssl = [
-    "pingora-openssl",
-    "openssl_derived",
-]
+dial9-cpu-profiling = ["dial9", "pingora-runtime/dial9-cpu-profiling"]
+dial9-worker-s3 = ["dial9", "pingora-runtime/dial9-worker-s3"]
+openssl = ["pingora-openssl", "openssl_derived"]
 openssl_derived = ["any_tls"]
 patched_http1 = ["pingora-http/patched_http1"]
-rustls = [
-    "pingora-rustls",
-    "any_tls",
-    "dep:x509-parser",
-    "ouroboros",
-]
-s2n = [
-    "pingora-s2n",
-    "any_tls",
-    "dep:x509-parser",
-    "ouroboros",
-    "lru",
-]
+rustls = ["pingora-rustls", "any_tls", "dep:x509-parser", "ouroboros"]
+s2n = ["pingora-s2n", "any_tls", "dep:x509-parser", "ouroboros", "lru"]
 sentry = ["dep:sentry"]
 
 [lib]
@@ -213,13 +182,7 @@ version = "1"
 
 [dependencies.sentry]
 version = "0.36"
-features = [
-    "backtrace",
-    "contexts",
-    "panic",
-    "reqwest",
-    "rustls",
-]
+features = ["backtrace", "contexts", "panic", "reqwest", "rustls"]
 optional = true
 default-features = false
 
@@ -246,11 +209,7 @@ version = "0.26.2"
 
 [dependencies.tokio]
 version = "1"
-features = [
-    "net",
-    "rt-multi-thread",
-    "signal",
-]
+features = ["net", "rt-multi-thread", "signal"]
 
 [dependencies.tokio-stream]
 version = "0.1"
@@ -284,26 +243,15 @@ version = "0.1"
 
 [dev-dependencies.hyper]
 version = "1"
-features = [
-    "client",
-    "http1",
-    "http2",
-]
+features = ["client", "http1", "http2"]
 
 [dev-dependencies.hyper-util]
 version = "0.1"
-features = [
-    "client-legacy",
-    "http1",
-    "http2",
-]
+features = ["client-legacy", "http1", "http2"]
 
 [dev-dependencies.reqwest]
 version = "0.12"
-features = [
-    "rustls-tls",
-    "http2",
-]
+features = ["rustls-tls", "http2"]
 default-features = false
 
 [dev-dependencies.rstest]
@@ -311,11 +259,7 @@ version = "0.23.0"
 
 [dev-dependencies.rustls]
 version = "0.23"
-features = [
-    "logging",
-    "std",
-    "tls12",
-]
+features = ["logging", "std", "tls12"]
 default-features = false
 
 [dev-dependencies.tokio-stream]
@@ -330,12 +274,7 @@ version = "0.5"
 
 [target."cfg(unix)".dependencies.nix]
 version = "~0.31.1"
-features = [
-    "socket",
-    "net",
-    "fs",
-    "uio",
-]
+features = ["socket", "net", "fs", "uio"]
 
 [target."cfg(unix)".dev-dependencies.hyperlocal]
 version = "0.9"

@@ -11,7 +11,10 @@ export function startBunServer(options?: EntrypointOptions): void {
   installConsoleBridge("app");
   const bootstrap = readViaBootstrapEnv();
   initBootstrapFromFd(() => bootstrap ?? readViaInheritedFd());
-  const { run, host, port, setDraining } = createEntrypoint({ ...options, containerHttp: bootstrap !== null });
+  const { run, host, port, setDraining } = createEntrypoint({
+    ...options,
+    containerHttp: bootstrap !== null,
+  });
 
   let server: ReturnType<typeof Bun.serve> | undefined;
 

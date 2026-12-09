@@ -17,11 +17,13 @@ export interface ChannelBootstrapOptions {
    * @defaultValue "src"
    */
   appRoot?: string;
-  modules?: {
-    channels: readonly ModuleLoader[];
-    presence: readonly ModuleLoader[];
-    stores: readonly ModuleLoader[];
-  } | undefined;
+  modules?:
+    | {
+        channels: readonly ModuleLoader[];
+        presence: readonly ModuleLoader[];
+        stores: readonly ModuleLoader[];
+      }
+    | undefined;
 }
 
 /** Result returned by {@link bootstrapChannels}. */

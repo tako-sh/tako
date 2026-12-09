@@ -13,7 +13,14 @@ serde_json.workspace = true
 thiserror.workspace = true
 openssl.workspace = true
 aws-lc-rs = "1.18"
-hpke = { version = "0.15.2", default-features = false, features = ["alloc", "getrandom", "aes", "x25519", "mlkem", "hkdfsha2"] }
+hpke = { version = "0.15.2", default-features = false, features = [
+  "alloc",
+  "getrandom",
+  "aes",
+  "x25519",
+  "mlkem",
+  "hkdfsha2",
+] }
 rustls = { version = "0.23.46", features = ["prefer-post-quantum"] }
 aes-gcm = { version = "0.11", features = ["zeroize"] }
 getrandom = "0.4"

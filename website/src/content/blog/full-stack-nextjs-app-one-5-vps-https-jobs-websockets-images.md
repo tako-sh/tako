@@ -62,14 +62,14 @@ formats = ["webp"]
 
 `app_root = "."` is useful for root-level Next projects where `channels/`, `workflows/`, `instrumentation.ts`, and `tako.d.ts` live next to `next.config.ts`. If you keep backend definitions under `src/`, leave the default alone.
 
-| Piece                 | Where it lives                     | What Tako does with it                                        |
-| --------------------- | ---------------------------------- | ------------------------------------------------------------- |
-| Next server           | `.next/tako-entry.mjs`             | Starts the standalone server or `next start`                  |
-| Public/static assets  | `public/` and Next build output    | Serves matching files directly after route match              |
-| Image optimizer       | `/_tako/image`                     | Validates sources, transforms with libvips, caches variants   |
+| Piece                 | Where it lives                     | What Tako does with it                                                                                              |
+| --------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| Next server           | `.next/tako-entry.mjs`             | Starts the standalone server or `next start`                                                                        |
+| Public/static assets  | `public/` and Next build output    | Serves matching files directly after route match                                                                    |
+| Image optimizer       | `/_tako/image`                     | Validates sources, transforms with libvips, caches variants                                                         |
 | Durable channels      | `<app_root>/channels/*.ts`         | Shared WS at `/_tako/channels/ws`; dedicated WS at `/_tako/channels/ws/<name>`; SSE at `/_tako/channels/sse/<name>` |
-| Durable workflows     | `<app_root>/workflows/*.ts`        | Runs jobs in supervised worker processes with persisted state |
-| Routes, TLS, rollouts | `[envs.production]` in `tako.toml` | Maps hostnames, manages certificates, and rolls new instances |
+| Durable workflows     | `<app_root>/workflows/*.ts`        | Runs jobs in supervised worker processes with persisted state                                                       |
+| Routes, TLS, rollouts | `[envs.production]` in `tako.toml` | Maps hostnames, manages certificates, and rolls new instances                                                       |
 
 ## Add jobs, WebSockets, and images
 

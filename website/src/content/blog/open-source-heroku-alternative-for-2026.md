@@ -34,16 +34,16 @@ Any "Heroku alternative" is, implicitly, a re-implementation of that table.
 
 Tako is a CLI deploy tool with a Rust [Pingora-based proxy](/blog/pingora-vs-caddy-vs-traefik/) that runs on a Linux box with SSH. It explicitly targets Heroku-shaped DX, but rebuilds each piece around native processes instead of containers.
 
-| Heroku primitive       | Tako equivalent                                                                                                                                                                                    |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Buildpacks             | [Presets](/docs/presets/) + runtime auto-detection (Bun, Node, Go) — no Docker in the loop                                                                                                         |
-| `git push heroku main` | `tako deploy` — build locally, ship via SFTP, rolling update                                                                                                                                       |
+| Heroku primitive       | Tako equivalent                                                                                                                                                                                                                  |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Buildpacks             | [Presets](/docs/presets/) + runtime auto-detection (Bun, Node, Go) — no Docker in the loop                                                                                                                                       |
+| `git push heroku main` | `tako deploy` — build locally, ship via SFTP, rolling update                                                                                                                                                                     |
 | Add-ons                | App-owned integrations via [secrets](/docs/secrets/) and `TAKO_DATA_DIR`, plus built-in [channels](/docs/channels/), [workflows](/docs/workflows/), [images](/docs/images/), and [network primitives](/docs/network-primitives/) |
-| Release phase          | [`release` field in tako.toml](/blog/the-release-command-database-migrations-during-deploy/) — runs on the leader server, blocks rollout on failure                                                |
-| Review apps            | `[envs.preview]` environments with their own `route`, `servers`, and `release`                                                                                                                     |
-| Pipelines              | Multiple `[envs.<name>]` blocks promoted by re-deploying with `--env`                                                                                                                              |
-| Eco dynos              | [Scale-to-zero on by default](/blog/scale-to-zero-without-containers/) — idle timeout, cold start, queue up to 1000 waiters                                                                        |
-| `heroku run`           | `tako logs`, `tako secrets`, SSH for one-off shell                                                                                                                                                 |
+| Release phase          | [`release` field in tako.toml](/blog/the-release-command-database-migrations-during-deploy/) — runs on the leader server, blocks rollout on failure                                                                              |
+| Review apps            | `[envs.preview]` environments with their own `route`, `servers`, and `release`                                                                                                                                                   |
+| Pipelines              | Multiple `[envs.<name>]` blocks promoted by re-deploying with `--env`                                                                                                                                                            |
+| Eco dynos              | [Scale-to-zero on by default](/blog/scale-to-zero-without-containers/) — idle timeout, cold start, queue up to 1000 waiters                                                                                                      |
+| `heroku run`           | `tako logs`, `tako secrets`, SSH for one-off shell                                                                                                                                                                               |
 
 A single [`tako.toml`](/docs/tako-toml/) ties it together — preview, staging, production, with their own routes, secrets, and release commands:
 
