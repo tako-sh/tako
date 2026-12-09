@@ -1197,7 +1197,7 @@ start_tako_server() {
 
 enroll_tako_server() {
   local host=$1
-  local token_file="/run/e2e-pair/$host/token"
+  local token_file="/var/lib/e2e-pair/$host/token"
   local deadline=$((SECONDS + 420))
   until [[ -s "$token_file" ]]; do
     if (( SECONDS >= deadline )); then

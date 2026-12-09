@@ -1774,7 +1774,7 @@ if [ -z "$tmp_bin" ]; then
   exit 1
 fi
 
-if ! cmp -s "$tmp_bin" /usr/local/bin/tako-server; then
+if ! need_cmd cmp || ! cmp -s "$tmp_bin" /usr/local/bin/tako-server; then
   install -m 0755 "$tmp_bin" /usr/local/bin/tako-server.new
   mv -f /usr/local/bin/tako-server.new /usr/local/bin/tako-server
 fi

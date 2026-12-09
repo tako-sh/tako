@@ -177,7 +177,7 @@ After=network.target
 Type=oneshot
 EnvironmentFile=/etc/tako-e2e.env
 Environment=TAKO_SERVER_URL=file:///opt/e2e-tako-server.tar.zst
-Environment=TAKO_PAIRING_TOKEN_FILE=/run/e2e-pair/token
+Environment=TAKO_PAIRING_TOKEN_FILE=/var/lib/e2e-pair/token
 Environment=TAKO_PAIRING_ENDPOINT=%H:8443
 Environment=TAKO_HTTP_PORT=8080
 Environment=TAKO_HTTPS_PORT=8443
