@@ -268,7 +268,7 @@ pub(super) fn handle(
     path: &Path,
     request: PairingRequest,
     clock: u64,
-    bootstrap: impl Fn(BootstrapRequest) -> Result<BootstrapResponse>,
+    bootstrap: impl Fn(BootstrapRequest, &dyn Fn() -> Result<()>) -> Result<BootstrapResponse>,
 ) -> std::result::Result<BootstrapResponse, hyper::StatusCode> {
     use hyper::StatusCode as Status;
     let directory = Directory::open(path, false).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
@@ -308,11 +308,9 @@ pub(super) fn handle(
             } else if clock >= grant.expires_at {
                 return Err(Status::FORBIDDEN);
             }
-            // A host preflight failure consumes nothing. The lock spans
-            // preparation and the durable claim, before sending the response.
-            let prepared = bootstrap(grant.host.prepare(network.clone(), name.clone()))
-                .map_err(|_| Status::UNPROCESSABLE_ENTITY)?;
-            if grant.claim.is_none() {
+            let prepare = grant.host.prepare(network.clone(), name.clone());
+            let new_claim = grant.claim.is_none();
+            if new_claim {
                 grant.claim = Some(Claim {
                     network,
                     name,
@@ -320,9 +318,19 @@ pub(super) fn handle(
                     resume_hash,
                     admission: Admission::Undecided,
                 });
-                persist(&directory, &grant)?;
             }
-            return Ok(prepared);
+            // Validate and stage the host identity first. Reserve the claim
+            // before publishing that identity so a retry needs only its resume secret.
+            let failure_status = std::cell::Cell::new(Status::UNPROCESSABLE_ENTITY);
+            return bootstrap(prepare, &|| {
+                // From here on, failures are host storage or publication errors.
+                failure_status.set(Status::INTERNAL_SERVER_ERROR);
+                if new_claim {
+                    persist(&directory, &grant)?;
+                }
+                Ok(())
+            })
+            .map_err(|_| failure_status.get());
         }
         action => {
             let claim = grant.claim.as_mut().ok_or(Status::FORBIDDEN)?;
@@ -334,7 +342,7 @@ pub(super) fn handle(
                         && !matches!(claim.admission, Admission::Online { .. }) =>
                 {
                     claim.admission = Admission::First;
-                    persist(&directory, &grant)?;
+                    persist(&directory, &grant).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
                     BootstrapRequest::Answer { network, challenge }
                 }
                 PairingAction::Begin { issuer, pending_id } => {
@@ -349,7 +357,7 @@ pub(super) fn handle(
                         issuer: issuer.clone(),
                         pending_id: pending_id.clone(),
                     };
-                    persist(&directory, &grant)?;
+                    persist(&directory, &grant).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
                     BootstrapRequest::Sign {
                         network,
                         server: issuer,
@@ -364,10 +372,13 @@ pub(super) fn handle(
                 } if challenge.network_id == network
                     && matches!(&claim.admission, Admission::Online { issuer: i, pending_id: p } if i == &issuer && p == &pending_id) =>
                 {
-                    let BootstrapResponse::Proof { proof } = bootstrap(BootstrapRequest::Answer {
-                        network: network.clone(),
-                        challenge,
-                    })
+                    let BootstrapResponse::Proof { proof } = bootstrap(
+                        BootstrapRequest::Answer {
+                            network: network.clone(),
+                            challenge,
+                        },
+                        &|| Ok(()),
+                    )
                     .map_err(|_| Status::BAD_REQUEST)?
                     else {
                         return Err(Status::INTERNAL_SERVER_ERROR);
@@ -395,7 +406,7 @@ pub(super) fn handle(
                         clock,
                     )
                     .map_err(|_| Status::FORBIDDEN)?;
-                    let identity = tako_network::ServerIdentity::load(
+                    let identity = tako_network::ServerIdentity::renew(
                         path.join("networks").join(network.to_string()),
                     )
                     .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
@@ -424,7 +435,7 @@ pub(super) fn handle(
             }
         }
     };
-    bootstrap(action).map_err(|_| Status::UNPROCESSABLE_ENTITY)
+    bootstrap(action, &|| Ok(())).map_err(|_| Status::UNPROCESSABLE_ENTITY)
 }
 
 fn first_snapshot(
@@ -448,9 +459,7 @@ fn first_snapshot(
         })
 }
 
-fn persist(directory: &Directory, grant: &Grant) -> std::result::Result<(), hyper::StatusCode> {
-    let bytes = serde_json::to_vec(grant).map_err(|_| hyper::StatusCode::INTERNAL_SERVER_ERROR)?;
-    directory
-        .write(STATE, &bytes)
-        .map_err(|_| hyper::StatusCode::INTERNAL_SERVER_ERROR)
+fn persist(directory: &Directory, grant: &Grant) -> Result<()> {
+    directory.write(STATE, &serde_json::to_vec(grant)?)?;
+    Ok(())
 }

@@ -192,22 +192,35 @@ pub(super) async fn upgrade_servers(
         }
     }
 
-    let total = results.len();
-    let failures = results.iter().filter(|(_, r)| r.is_err()).count();
+    finish_upgrades(&results, task_tree.as_ref())
+}
 
-    if failures > 0 {
-        let succeeded = total - failures;
-        if let Some(tree) = &task_tree {
-            tree.set_error_summary(format!("Upgraded {succeeded}/{total} servers"));
+fn finish_upgrades(
+    results: &[(String, Result<(), String>)],
+    tree: Option<&UpgradeTaskTreeController>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let failures: Vec<_> = results
+        .iter()
+        .filter_map(|(name, result)| {
+            result
+                .as_ref()
+                .err()
+                .map(|error| format!("{name}: {error}"))
+        })
+        .collect();
+    if !failures.is_empty() {
+        let total = results.len();
+        let succeeded = total - failures.len();
+        let summary = format!("Upgraded {succeeded}/{total} servers");
+        if let Some(tree) = tree {
+            tree.set_error_summary(summary);
             tree.finalize();
-        }
-        if output::is_pretty() {
             return Err(output::silent_exit_error().into());
         }
-        return Err(format!("Upgraded {succeeded}/{total} servers").into());
+        return Err(format!("{summary}\n{}", failures.join("\n")).into());
     }
 
-    if let Some(tree) = &task_tree {
+    if let Some(tree) = tree {
         tree.finalize();
     }
     Ok(())

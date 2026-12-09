@@ -62,7 +62,7 @@ impl Fixture {
                 action,
             },
             clock,
-            |req| {
+            |req, reserve_claim| {
                 match req {
                     BootstrapRequest::Prepare {
                         wireguard_endpoint,
@@ -72,6 +72,7 @@ impl Fixture {
                     } => {
                         assert_eq!(wireguard_endpoint.port(), 10443);
                         assert_eq!((https_port, ssh_port), (9443, 2200));
+                        reserve_claim()?;
                     }
                     BootstrapRequest::Sign {
                         request: RpcRequest::Begin { .. },

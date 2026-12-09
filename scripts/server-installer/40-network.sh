@@ -177,19 +177,8 @@ except (OSError, ValueError, network.Rejected):
 EOF
   chown root:root /usr/local/libexec/tako/network-authorized-keys
   chmod 0755 /usr/local/libexec/tako/network-authorized-keys
-  # The distro may defer host key generation until sshd first starts. The
-  # membership proof needs the host's own key even when public SSH is closed.
   if is_enabled "$TAKO_RESTART_SERVICE"; then
-    host_key=/etc/ssh/ssh_host_ed25519_key
-    if [ ! -e "$host_key" ]; then
-      if [ -e "$host_key.pub" ]; then
-        echo 'error: Ed25519 SSH host private key is missing; restore the host key before pairing' >&2
-        return 1
-      fi
-      ssh-keygen -q -t ed25519 -N '' -f "$host_key"
-    elif [ ! -e "$host_key.pub" ]; then
-      ssh-keygen -y -f "$host_key" > "$host_key.pub"
-    fi
+    ensure_pairing_host_key /etc/ssh/ssh_host_ed25519_key
   fi
   validation_key=""
   if [ "$SERVICE_MANAGER" = none ] && [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then

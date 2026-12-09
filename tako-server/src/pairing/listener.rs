@@ -103,7 +103,7 @@ async fn respond(
             &path,
             request,
             now().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-            |request| crate::network_bootstrap::local(&path, request),
+            |request, reserve_claim| crate::network_bootstrap::local(&path, request, reserve_claim),
         )?;
         let bytes = serde_json::to_vec(&response).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         if bytes.len() > MAX_BOOTSTRAP_BYTES {

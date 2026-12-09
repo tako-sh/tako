@@ -108,9 +108,14 @@ any server identity leaves the host. A workstation saves its resume secret
 before sending the claim. Concurrent holders of the installer token cannot
 change that binding. The server answers a key-possession challenge and, for
 an online issuer, signs only Begin and Complete messages for its enrollment.
-For a new network the initial snapshot is limited to its creator and this server.\nFor an active network the host locks to the issuer it signed Begin for. The\nissuer attests its own current registry and the admitted server using both\nidentity keys. The host verifies that attestation, its time and its claim binding\nbefore it accepts records for replication. The workstation signs the snapshot and the claim binding with both its enrolled
-Ed25519 and ML-DSA-65 keys. Installation checks the effective full member,
-network, server keys and ports before persisting `native-network.json`.
+For a new network the initial snapshot is limited to its creator and this server.
+For an active network the host locks to the issuer it signed Begin for. The
+issuer attests its own current registry and the admitted server using both
+identity keys. The host verifies that attestation, its time and its claim binding
+before it accepts records for replication. The workstation signs the snapshot
+and the claim binding with both its enrolled Ed25519 and ML-DSA-65 keys.
+Installation checks the effective full member, network, server keys and ports
+before persisting `native-network.json`.
 This file closes the pairing exchange and triggers normal service activation,
 including after a reboot. The Corrosion credential `bootstrap-api-token`
 stays local and has an independent lifetime.

@@ -40,7 +40,7 @@ enum Stage {
     },
 }
 
-/// Written before the first network request. Losing a claim response cannot
+/// Written before the first request to the pairing host. Losing a claim response cannot
 /// lose the capability needed to resume it. The installer secret is never saved.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -115,10 +115,13 @@ struct FirstServer {
 fn load_claim(
     directory: &Path,
     name: DeviceName,
-    owner: &DeviceId,
+    profile: &Profile,
     token: Option<&PairingToken>,
     first: Option<&FirstServer>,
 ) -> Result<(PathBuf, Claim, bool)> {
+    let owner = profile
+        .request()
+        .device_id_for(&profile.snapshot().network.id)?;
     let prefix = format!(
         "claim-{}-",
         KeyFingerprint::of_bytes(name.as_str().as_bytes())
@@ -152,7 +155,6 @@ fn load_claim(
                 device: None,
                 resume: Some(InvitationToken::random()?),
             };
-            network::write_json(&path, &claim, false)?;
             created = true;
             claim
         };
@@ -189,6 +191,19 @@ fn load_claim(
         // same host cannot be the winner after its prepared identity was saved.
         pending.retain(|(_, c)| c.device.is_some() || !prepared_pins.contains(&c.pin));
         let mut matching = if pending.is_empty() {
+            if finished.len() > 1 {
+                // A revoked server can be replaced by a new host with the same name.
+                let members = profile.snapshot().effective_members(network::now()?)?;
+                finished.retain(|(_, claim)| {
+                    claim
+                        .device
+                        .as_ref()
+                        .is_some_and(|id| members.contains_key(id))
+                });
+                if finished.len() != 1 {
+                    return Err(format!("Several completed pairings for {name} exist, and the saved network membership does not identify a single active host. Run server add with the original token to select one.").into());
+                }
+            }
             finished
         } else {
             pending
@@ -199,10 +214,38 @@ fn load_claim(
             _ => return Err(format!("Several pairing attempts for {name} exist. Run server add with the original token to select one.").into()),
         }
     };
-    if claim.version != 0 || claim.owner != *owner || claim.name != name {
+    if claim.version != 0 || claim.owner != owner || claim.name != name {
         return Err("Saved pairing does not match this workstation or server name".into());
     }
     Ok((path, claim, created))
+}
+
+fn check_server_name(snapshot: &RegistrySnapshot, claim: &Claim, fresh: bool) -> Result<()> {
+    let taken = snapshot
+        .effective_members(network::now()?)?
+        .values()
+        .any(|member| {
+            matches!(member.kind, MemberKind::Server(_))
+                && Some(&member.device_id) != claim.device.as_ref()
+                && member
+                    .request
+                    .name
+                    .as_str()
+                    .eq_ignore_ascii_case(claim.name.as_str())
+        });
+    if taken {
+        let recovery = if fresh {
+            "Choose another --name and pair again with the same token."
+        } else {
+            "The host may already be bound to this name. Once the name is available, run server add with --resume on this workstation."
+        };
+        return Err(format!(
+            "Server name '{}' is already in use in this network. {recovery}",
+            claim.name
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) -> Result<()> {
@@ -218,7 +261,6 @@ fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) 
     })?;
     let profile = network::load_profile(alias)?;
     let network_id = profile.snapshot().network.id.clone();
-    let own = profile.request().device_id_for(&network_id)?;
     let first_path = directory.join("first-server.json");
     let first = if matches!(profile, Profile::Created { .. }) && first_path.try_exists()? {
         Some(network::read_json::<FirstServer>(&first_path)?)
@@ -226,7 +268,8 @@ fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) 
         None
     };
     let (claim_path, mut claim, fresh_claim) =
-        load_claim(&directory, name, &own, token, first.as_ref())?;
+        load_claim(&directory, name, &profile, token, first.as_ref())?;
+    let own = claim.owner.clone();
     if claim.resume.is_none() {
         let device = claim.device.as_ref().ok_or("Invalid pairing receipt")?;
         output::hint(&format!(
@@ -260,6 +303,11 @@ fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) 
     };
     if !profile.snapshot().is_full(&own, network::now()?)? {
         return Err("Full access is required to add a server".into());
+    }
+    check_server_name(profile.snapshot(), &claim, fresh_claim)?;
+    if fresh_claim {
+        // Persist the recovery capability immediately before the first host request.
+        network::write_json(&claim_path, &claim, false)?;
     }
     let resume = claim.resume.clone().ok_or("Missing pairing capability")?;
     let exchange = |action| {
@@ -446,6 +494,8 @@ fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) 
             return Err("Unexpected server approval response".into());
         };
         crate::commands::network::validate_pending_approval(&profile, issuer, grant, &pending)?;
+        // A concurrent admission may have taken this DNS name since our local refresh.
+        check_server_name(&pending.snapshot, &claim, false)?;
         let relay = |action, expected_challenge: Option<&RequestId>| -> Result<RpcResponse> {
             let BootstrapResponse::Signed { request } = exchange(action)? else {
                 return Err("Unexpected signed enrollment response".into());
@@ -476,7 +526,10 @@ fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) 
             let MemberKind::Server(info) = &member.kind else {
                 unreachable!()
             };
-            network::client::send(info, &request)
+            network::client::send(info, &request).map_err(|error| format!(
+                "The issuing server could not confirm enrollment ({error}). Retry with `tako network server add --network {} --name {} --resume` to check its current membership.",
+                alias.alias, claim.name
+            ).into())
         };
         let response = relay(
             PairingAction::Begin {
@@ -674,29 +727,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resume_uses_the_confirmed_claim_for_a_host_after_token_rotation() {
+    fn resume_selects_pending_claims_and_the_unique_active_receipt() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().canonicalize().unwrap();
-        let owner = "11".repeat(32).parse().unwrap();
-        let device: DeviceId = "22".repeat(32).parse().unwrap();
-        let name: DeviceName = "edge".parse().unwrap();
+        let fixture = network::tests::fixture();
+        let device = fixture.server;
+        let name: DeviceName = "server".parse().unwrap();
         let token = PairingToken {
             endpoint: "host.example:443".into(),
             pin: KeyFingerprint::of_bytes(b"host"),
             token: InvitationToken::random().unwrap(),
         };
-        let load =
-            |token: Option<&PairingToken>| load_claim(&dir, name.clone(), &owner, token, None);
-        load(Some(&token)).unwrap();
+        let load = |token: Option<&PairingToken>| {
+            load_claim(&dir, name.clone(), &fixture.profile, token, None)
+        };
+        let (old_path, old_claim, _) = load(Some(&token)).unwrap();
+        network::write_json(&old_path, &old_claim, false).unwrap();
         let rotated = PairingToken {
             token: InvitationToken::random().unwrap(),
             ..token.clone()
         };
         let (path, mut accepted, _) = load(Some(&rotated)).unwrap();
         accepted.device = Some(device.clone());
-        network::write_json(&path, &accepted, true).unwrap();
+        network::write_json(&path, &accepted, false).unwrap();
         assert_eq!(load(None).unwrap().0, path);
-        accepted.resume = None;
+        let resume = accepted.resume.take();
         network::write_json(&path, &accepted, true).unwrap();
         assert_eq!(load(None).unwrap().0, path);
 
@@ -706,44 +761,72 @@ mod tests {
             ..token
         };
         let (other_path, mut other_claim, _) = load(Some(&other)).unwrap();
+        network::write_json(&other_path, &other_claim, false).unwrap();
         // A new host may have accepted its request without returning Prepared.
         assert_eq!(load(None).unwrap().0, other_path);
+        // Membership cannot identify the correct host for two incomplete claims.
+        accepted.resume = resume;
+        network::write_json(&path, &accepted, true).unwrap();
+        assert!(load(None).is_err());
+        accepted.resume = None;
+        network::write_json(&path, &accepted, true).unwrap();
         other_claim.device = Some("33".repeat(32).parse().unwrap());
         other_claim.resume = None;
         network::write_json(&other_path, &other_claim, true).unwrap();
-        assert!(load(None).is_err()); // Two real receipts share this server name.
+        assert_eq!(load(None).unwrap().0, path); // Only the first device is active.
+        assert!(check_server_name(fixture.profile.snapshot(), &accepted, false).is_ok());
+        let collision =
+            check_server_name(fixture.profile.snapshot(), &other_claim, false).unwrap_err();
+        assert!(collision.to_string().contains("Once the name is available"));
+        let mut profile = fixture.profile;
+        let Profile::Active { profile: active } = &mut profile else {
+            unreachable!()
+        };
+        let snapshot = &mut active.snapshot;
+        let revocation = snapshot
+            .plan_revocation(
+                tako_network::RevocationId::random().unwrap(),
+                &snapshot.network.initial_admin,
+                &device,
+                network::now().unwrap(),
+            )
+            .unwrap();
+        snapshot.revocations.push(revocation);
+        assert!(load_claim(&dir, name, &profile, None, None).is_err());
+        assert!(check_server_name(profile.snapshot(), &other_claim, true).is_ok());
     }
 
     #[test]
     fn interrupted_first_admission_can_only_resume_its_original_host() {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path().canonicalize().unwrap();
-        let owner: DeviceId = "11".repeat(32).parse().unwrap();
+        let profile = network::tests::fixture().profile;
         let token = PairingToken {
             endpoint: "server.example:443".into(),
             pin: KeyFingerprint::of_bytes(b"host"),
             token: InvitationToken::random().unwrap(),
         };
         let name: DeviceName = "edge".parse().unwrap();
-        let (_, claim, _) =
-            load_claim(&directory, name.clone(), &owner, Some(&token), None).unwrap();
+        let (path, claim, _) =
+            load_claim(&directory, name.clone(), &profile, Some(&token), None).unwrap();
+        network::write_json(&path, &claim, false).unwrap();
         let first = FirstServer {
             name: name.clone(),
             token_hash: claim.token_hash.clone(),
         };
         let (_, resumed, _) =
-            load_claim(&directory, name.clone(), &owner, None, Some(&first)).unwrap();
+            load_claim(&directory, name.clone(), &profile, None, Some(&first)).unwrap();
         assert!(resumed.resume == claim.resume);
         let another = PairingToken {
             token: InvitationToken::random().unwrap(),
             ..token
         };
-        assert!(load_claim(&directory, name, &owner, Some(&another), Some(&first)).is_err());
+        assert!(load_claim(&directory, name, &profile, Some(&another), Some(&first)).is_err());
         assert!(
             load_claim(
                 &directory,
                 "other".parse().unwrap(),
-                &owner,
+                &profile,
                 None,
                 Some(&first)
             )

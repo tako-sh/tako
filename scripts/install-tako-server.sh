@@ -474,6 +474,53 @@ configure_public_ports() {
   echo "OK public ports: HTTP $TAKO_HTTP_PORT, HTTPS $TAKO_HTTPS_PORT"
 }
 
+# The membership proof needs a public host key readable by the service user,
+# including on machines where sshd has never started.
+ensure_pairing_host_key() (
+  host_key="$1"
+  key_owner="$(command id -u)"
+  for key_file in "$host_key" "$host_key.pub"; do
+    if [ -e "$key_file" ] || [ -L "$key_file" ]; then
+      if [ -z "$(find "$key_file" -prune -type f -uid "$key_owner" ! -perm -020 ! -perm -002 -print)" ]; then
+        echo "error: unsafe SSH host key file: $key_file" >&2
+        exit 1
+      fi
+    fi
+  done
+  if [ ! -f "$host_key" ] && [ -e "$host_key.pub" ]; then
+    echo 'error: Ed25519 SSH host private key is missing; restore the host key before pairing' >&2
+    exit 1
+  fi
+  # Stage next to the destination. Neither a failed derivation nor an
+  # interrupted write can publish an incomplete key.
+  stage="$(mktemp -d "${host_key}.XXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+  trap 'exit 1' HUP INT TERM
+  if [ ! -e "$host_key" ]; then
+    ssh-keygen -q -t ed25519 -N '' -f "$stage/key"
+    # Install the private key exclusively. Never replace an existing host identity.
+    ln "$stage/key" "$host_key"
+  else
+    ssh-keygen -y -P '' -f "$host_key" > "$stage/key.pub"
+  fi
+  read -r key_type key_blob comment < "$stage/key.pub"
+  if [ "$key_type" != ssh-ed25519 ]; then
+    echo 'error: the SSH host private key for pairing must be Ed25519' >&2
+    exit 1
+  fi
+  # Keep an existing public key and its optional comment only when it is safe
+  # for the service to read and actually matches the host's private key.
+  if [ -s "$host_key.pub" ] && [ -n "$(find "$host_key.pub" -prune -links 1 -perm -004 -print)" ] &&
+      awk -v kind="$key_type" -v blob="$key_blob" '
+        NR == 1 { matches = ($1 == kind && $2 == blob) }
+        END { exit !(NR == 1 && matches) }
+      ' "$host_key.pub"; then
+    exit 0
+  fi
+  chmod 0644 "$stage/key.pub"
+  mv -f "$stage/key.pub" "$host_key.pub"
+)
+
 install_systemd_pairing_units() {
   cat > /etc/systemd/system/tako-pairing.service <<EOF
 [Unit]
@@ -624,6 +671,7 @@ can_rotate_installed_token() {
 if [ -e "$TAKO_HOME/native-network.json" ] || [ -L "$TAKO_HOME/native-network.json" ]; then
   echo 'This server already has a network enrollment. Reinstall preserves it.'
 elif can_rotate_installed_token; then
+  ensure_pairing_host_key /etc/ssh/ssh_host_ed25519_key
   configure_public_ports
   echo 'OK verified installed Tako components'
   issue_pairing_token
@@ -943,6 +991,20 @@ if [ "$SERVICE_MANAGER" = none ] && ! is_enabled "$TAKO_RESTART_SERVICE"; then
   done
 fi
 
+# Register cleanup before any package manager can generate keys. A failed
+# offline install must leave the same key inventory for its next attempt.
+tmp_payload=''
+tmp_extract=''
+cleanup_install() {
+  for key in $image_generated_keys; do
+    rm -f "$key" "$key.pub"
+  done
+  if [ -n "$tmp_payload" ]; then rm -f "$tmp_payload"; fi
+  if [ -n "$tmp_extract" ]; then rm -rf "$tmp_extract"; fi
+}
+trap cleanup_install EXIT
+trap 'exit 1' HUP INT TERM
+
 validate_ssh_pubkey() {
   is_valid_ssh_public_key() {
     key_line="$1"
@@ -1152,19 +1214,8 @@ except (OSError, ValueError, network.Rejected):
 EOF
   chown root:root /usr/local/libexec/tako/network-authorized-keys
   chmod 0755 /usr/local/libexec/tako/network-authorized-keys
-  # The distro may defer host key generation until sshd first starts. The
-  # membership proof needs the host's own key even when public SSH is closed.
   if is_enabled "$TAKO_RESTART_SERVICE"; then
-    host_key=/etc/ssh/ssh_host_ed25519_key
-    if [ ! -e "$host_key" ]; then
-      if [ -e "$host_key.pub" ]; then
-        echo 'error: Ed25519 SSH host private key is missing; restore the host key before pairing' >&2
-        return 1
-      fi
-      ssh-keygen -q -t ed25519 -N '' -f "$host_key"
-    elif [ ! -e "$host_key.pub" ]; then
-      ssh-keygen -y -f "$host_key" > "$host_key.pub"
-    fi
+    ensure_pairing_host_key /etc/ssh/ssh_host_ed25519_key
   fi
   validation_key=""
   if [ "$SERVICE_MANAGER" = none ] && [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
@@ -1746,7 +1797,6 @@ sha_url="${download_url}.sha256"
 
 tmp_payload="$(mktemp)"
 tmp_extract="$(mktemp -d)"
-trap 'rm -f "$tmp_payload"; rm -rf "$tmp_extract"' EXIT
 
 echo "Downloading tako-server: $download_url"
 download_file "$download_url" "$tmp_payload"
@@ -1839,9 +1889,6 @@ chmod 0700 "$socket_dir"
 echo "OK prepared data and socket directories"
 
 install_native_network
-for key in $image_generated_keys; do
-  rm -f "$key" "$key.pub"
-done
 configure_management_http
 
 validate_ssh_pubkey

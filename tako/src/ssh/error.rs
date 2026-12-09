@@ -55,7 +55,7 @@ impl From<russh::Error> for SshError {
             }
         ) {
             return SshError::Protocol(format!(
-                "{e}. Enable an Ed25519 or ECDSA host key in sshd and verify it in known_hosts"
+                "{e}. Enable the expected SSH host key in sshd. Enrolled Tako servers require their pinned Ed25519 host key"
             ));
         }
         SshError::Protocol(e.to_string())

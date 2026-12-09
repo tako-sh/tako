@@ -1646,6 +1646,97 @@ fn clear_leaves_other_pending_publications_queued() {
     assert_eq!(pending[0]["mutation"]["address"]["name"], "ssl.cloudflare");
 }
 
+#[test]
+fn occupied_server_name_is_rejected_before_contacting_the_pairing_host() {
+    use openssl::ssl::{SslAcceptor, SslFiletype, SslMethod};
+    use tako_network::invitation::InvitationToken;
+    use tako_network::pairing::{PairingAction, PairingRequest, PairingToken};
+
+    let api = ApiServer::new(); // Active server "edge" in network "fleet".
+    let project = api.project("duplicate-server");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let identity = ServerIdentity::load(api.directory.path().join("server-identity")).unwrap();
+    let paths = identity.tls_paths();
+    let cert = openssl::x509::X509::from_pem(&fs::read(&paths.fullchain).unwrap()).unwrap();
+    let token = PairingToken {
+        endpoint: listener.local_addr().unwrap().to_string(),
+        pin: KeyFingerprint::of_bytes(&cert.to_der().unwrap()),
+        token: InvitationToken::random().unwrap(),
+    };
+    let encoded = token.encode().unwrap();
+    let add = |name: &str| {
+        api.run(
+            &api.owner_home,
+            &project,
+            &[
+                "network",
+                "server",
+                "add",
+                "--network",
+                "fleet",
+                "--name",
+                name,
+                "--token-stdin",
+            ],
+            Some(&encoded),
+        )
+    };
+
+    let rejected = add("EDGE");
+    assert!(!rejected.status.success());
+    assert!(
+        stderr_str(&rejected).contains("already in use"),
+        "{}",
+        stderr_str(&rejected)
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    // The original token arrives in a Claim for the replacement name. Stop at
+    // that point; the host's one-shot credential is the state under test.
+    let mut tls = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+    tls.set_private_key_file(&paths.private_key, SslFiletype::PEM)
+        .unwrap();
+    tls.set_certificate_chain_file(&paths.fullchain).unwrap();
+    let worker = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => panic!("pairing listener: {e}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut stream = tls.build().accept(socket).unwrap();
+        let (_, body) = read_post(&mut stream, MAX_BOOTSTRAP_BYTES);
+        let request: PairingRequest = serde_json::from_slice(&body).unwrap();
+        assert!(
+            matches!(request.action, PairingAction::Claim {token: value, name, ..} if token.token == value && name.as_str() == "second")
+        );
+        stream.write_all(b"HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    let retry = add("second");
+    assert!(!retry.status.success());
+    assert!(
+        stderr_str(&retry).contains("server refused the pairing exchange"),
+        "{}",
+        stderr_str(&retry)
+    );
+    worker.join().unwrap();
+}
+
 // A real CLI process is killed after the host commits its snapshot and before
 // the Install response. On retry only the normal authenticated HTTPS API exists.
 #[test]

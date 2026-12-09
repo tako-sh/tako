@@ -30,6 +30,20 @@ if [ "$SERVICE_MANAGER" = none ] && ! is_enabled "$TAKO_RESTART_SERVICE"; then
   done
 fi
 
+# Register cleanup before any package manager can generate keys. A failed
+# offline install must leave the same key inventory for its next attempt.
+tmp_payload=''
+tmp_extract=''
+cleanup_install() {
+  for key in $image_generated_keys; do
+    rm -f "$key" "$key.pub"
+  done
+  if [ -n "$tmp_payload" ]; then rm -f "$tmp_payload"; fi
+  if [ -n "$tmp_extract" ]; then rm -rf "$tmp_extract"; fi
+}
+trap cleanup_install EXIT
+trap 'exit 1' HUP INT TERM
+
 validate_ssh_pubkey() {
   is_valid_ssh_public_key() {
     key_line="$1"

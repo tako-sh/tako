@@ -2,7 +2,10 @@ use super::*;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use tako_network::{
     BootstrapRequest, DeviceId, EnrollmentRequest, LocalDeviceKeys, Member, NetworkDescriptor,
-    Permissions, ServerInfo, WgChallenge, api::RpcRequest,
+    Permissions, ServerInfo, WgChallenge,
+    api::RpcRequest,
+    invitation::InvitationToken,
+    pairing::{PairingAction, PairingRequest},
 };
 
 struct Fixture {
@@ -68,7 +71,7 @@ impl Fixture {
     }
 
     fn call(&self, request: BootstrapRequest) -> Result<BootstrapResponse> {
-        handle(&self.data, request, &self.host())
+        handle(&self.data, request, &self.host(), &|| Ok(()))
     }
 
     fn prepare(&self) -> (EnrollmentRequest, ServerInfo) {
@@ -103,6 +106,21 @@ impl Fixture {
             revocations: vec![],
             acks: vec![],
         }
+    }
+
+    fn seed_pairing_grant(&self, token: &InvitationToken) -> Directory {
+        let data = Directory::open(&self.data, true).unwrap();
+        data.write(
+            "pairing-state.json",
+            &serde_json::to_vec(&serde_json::json!({
+                "version":0, "token_hash":token.hash().unwrap(), "expires_at":now()+60,
+                "host":{"wireguard_endpoint":"192.0.2.10:51820","https_port":443,"ssh_port":22},
+                "claim":null
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        data
     }
 
     fn network_dir(&self) -> PathBuf {
@@ -187,12 +205,81 @@ fn prepare_answer_sign_install_and_retry_preserve_identity() {
 }
 
 #[test]
-fn pairing_installs_only_the_claim_owners_exact_first_snapshot_and_survives_a_lost_reply() {
-    use tako_network::{
-        Approval, MemberKind,
-        invitation::InvitationToken,
-        pairing::{PairingAction, PairingRequest, sign_install},
+fn pairing_resumes_after_a_crash_between_claim_reservation_and_identity_publication() {
+    use hyper::StatusCode;
+    let f = Fixture::new();
+    let token = InvitationToken::random().unwrap();
+    let resume = InvitationToken::random().unwrap();
+    f.seed_pairing_grant(&token);
+    let owner = LocalDeviceKeys::generate()
+        .unwrap()
+        .device_id(&f.network, DeviceKind::Laptop)
+        .unwrap();
+    let claim = || PairingAction::Claim {
+        token: token.clone(),
+        owner: owner.clone(),
+        network: f.network.clone(),
+        name: "edge".parse().unwrap(),
     };
+    let send = |action, interrupt| {
+        crate::pairing::handle(
+            &f.data,
+            PairingRequest {
+                resume: resume.clone(),
+                action,
+            },
+            now(),
+            |request, reserve_claim| {
+                handle(&f.data, request, &f.host(), &|| {
+                    reserve_claim()?;
+                    if interrupt {
+                        return Err("interrupted before identity publication".into());
+                    }
+                    Ok(())
+                })
+            },
+        )
+    };
+
+    let good_key = fs::read(&f.host_key).unwrap();
+    fs::write(&f.host_key, b"invalid host key").unwrap();
+    assert_eq!(
+        send(claim(), false).err(),
+        Some(StatusCode::UNPROCESSABLE_ENTITY)
+    );
+    assert_eq!(
+        send(PairingAction::Resume, false).err(),
+        Some(StatusCode::FORBIDDEN)
+    );
+    fs::write(&f.host_key, good_key).unwrap();
+
+    assert_eq!(
+        send(claim(), true).err(),
+        Some(StatusCode::INTERNAL_SERVER_ERROR)
+    );
+    assert!(!f.network_dir().exists());
+    let stage = f
+        .data
+        .join("networks")
+        .join(format!("pairing-stage-{}", f.network));
+    assert!(stage.is_dir());
+
+    let BootstrapResponse::Prepared { request, .. } = send(PairingAction::Resume, false).unwrap()
+    else {
+        panic!("expected prepared server after resuming");
+    };
+    assert_eq!(request.name.as_str(), "edge");
+    assert!(f.network_dir().is_dir());
+    assert!(!stage.exists());
+    assert_eq!(
+        ServerIdentity::load(&f.network_dir()).unwrap().request(),
+        &request
+    );
+}
+
+#[test]
+fn pairing_installs_only_the_claim_owners_exact_first_snapshot_and_survives_a_lost_reply() {
+    use tako_network::{Approval, MemberKind, pairing::sign_install};
     let f = Fixture::new();
     let owner_keys = LocalDeviceKeys::generate().unwrap();
     let owner = owner_keys
@@ -200,17 +287,7 @@ fn pairing_installs_only_the_claim_owners_exact_first_snapshot_and_survives_a_lo
         .unwrap();
     let token = InvitationToken::random().unwrap();
     let resume = InvitationToken::random().unwrap();
-    let data = Directory::open(&f.data, true).unwrap();
-    data.write(
-        "pairing-state.json",
-        &serde_json::to_vec(&serde_json::json!({
-            "version":0, "token_hash":token.hash().unwrap(), "expires_at":now()+60,
-            "host":{"wireguard_endpoint":"192.0.2.10:51820","https_port":443,"ssh_port":22},
-            "claim":null
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    let data = f.seed_pairing_grant(&token);
     let call = |action| {
         crate::pairing::handle(
             &f.data,
@@ -219,7 +296,7 @@ fn pairing_installs_only_the_claim_owners_exact_first_snapshot_and_survives_a_lo
                 action,
             },
             now(),
-            |req| f.call(req),
+            |req, reserve_claim| handle(&f.data, req, &f.host(), reserve_claim),
         )
     };
     let BootstrapResponse::Prepared { request, server } = call(PairingAction::Claim {
@@ -306,8 +383,26 @@ fn pairing_installs_only_the_claim_owners_exact_first_snapshot_and_survives_a_lo
         })
         .is_err()
     );
+    // Installation must also recover a pending TLS leaf renewal from an
+    // earlier attempt. The prepared device identity and pins remain identical.
+    let dir = Directory::open(&f.network_dir(), true).unwrap();
+    let leaf_update = |name| {
+        let bytes = dir.read(name, 64 * 1024).unwrap();
+        let pem = std::str::from_utf8(&bytes).unwrap();
+        serde_json::json!({"previous_pem": pem, "replacement_pem": pem})
+    };
+    let metadata = dir.read("identity-prepared.json", 64 * 1024).unwrap();
+    let journal = serde_json::json!({
+        "version": 0,
+        "prepared_digest": tako_network::KeyFingerprint::of_bytes(&metadata),
+        "https": leaf_update("https-leaf.pem"),
+        "gossip": leaf_update("gossip-leaf.pem"),
+    });
+    dir.write("leaf-renewal.json", &serde_json::to_vec(&journal).unwrap())
+        .unwrap();
     // Simulate loss between the durable commit and receipt by the workstation.
     drop(call(sign(&owner_keys, &snapshot)).unwrap());
+    assert!(!dir.exists("leaf-renewal.json").unwrap());
     let committed = NodeConfig::load(&f.data).unwrap();
     assert_eq!(committed.server_id, device);
     assert_eq!(committed.bootstrap, snapshot);
@@ -540,7 +635,7 @@ fn prepare_refuses_unsafe_paths_and_changed_public_configuration() {
     assert_eq!(f.prepare().0, request);
     let alias = f.data.with_extension("alias");
     symlink(&f.data, &alias).unwrap();
-    assert!(handle(&alias, f.prepare_request(), &f.host()).is_err());
+    assert!(handle(&alias, f.prepare_request(), &f.host(), &|| Ok(())).is_err());
     fs::set_permissions(f.network_dir(), fs::Permissions::from_mode(0o755)).unwrap();
     assert!(f.call(f.prepare_request()).is_err());
     assert!(

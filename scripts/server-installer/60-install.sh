@@ -136,7 +136,6 @@ sha_url="${download_url}.sha256"
 
 tmp_payload="$(mktemp)"
 tmp_extract="$(mktemp -d)"
-trap 'rm -f "$tmp_payload"; rm -rf "$tmp_extract"' EXIT
 
 echo "Downloading tako-server: $download_url"
 download_file "$download_url" "$tmp_payload"
@@ -229,9 +228,6 @@ chmod 0700 "$socket_dir"
 echo "OK prepared data and socket directories"
 
 install_native_network
-for key in $image_generated_keys; do
-  rm -f "$key" "$key.pub"
-done
 configure_management_http
 
 validate_ssh_pubkey

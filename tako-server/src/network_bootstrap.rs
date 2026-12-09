@@ -17,8 +17,12 @@ pub(crate) fn preflight(data_dir: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn local(data_dir: &Path, request: BootstrapRequest) -> Result<BootstrapResponse> {
-    unix::handle(data_dir, request, &unix::Host::production())
+pub(crate) fn local(
+    data_dir: &Path,
+    request: BootstrapRequest,
+    reserve_claim: &dyn Fn() -> Result<()>,
+) -> Result<BootstrapResponse> {
+    unix::handle(data_dir, request, &unix::Host::production(), reserve_claim)
 }
 
 pub fn run(data_dir: &Path) -> Result<()> {
@@ -27,7 +31,7 @@ pub fn run(data_dir: &Path) -> Result<()> {
         exchange(
             std::io::stdin().lock(),
             std::io::stdout().lock(),
-            |request| local(data_dir, request),
+            |request| local(data_dir, request, &|| Ok(())),
         )
     }
     #[cfg(not(unix))]
@@ -104,6 +108,7 @@ mod unix {
         data_dir: &Path,
         request: BootstrapRequest,
         host: &Host<'_>,
+        reserve_claim: &dyn Fn() -> Result<()>,
     ) -> Result<BootstrapResponse> {
         let data = Directory::open(data_dir, false)?;
         if fs::symlink_metadata(data_dir)?.uid() != unsafe { libc::geteuid() } {
@@ -155,7 +160,9 @@ mod unix {
                 // the host until the complete private directory has been renamed
                 // and its parent synced. An abandoned stage was never announced.
                 let identity = if destination.try_exists()? {
-                    prepare(&destination)?
+                    let identity = prepare(&destination)?;
+                    reserve_claim()?;
+                    identity
                 } else {
                     let stage = networks.join(format!("pairing-stage-{network}"));
                     if stage.try_exists()? {
@@ -163,6 +170,9 @@ mod unix {
                         fs::remove_dir_all(&stage)?;
                     }
                     prepare(&stage)?;
+                    // A crash after this reservation can be resumed even when
+                    // the complete private stage has not been published yet.
+                    reserve_claim()?;
                     fs::rename(&stage, &destination)?;
                     File::open(&networks)?.sync_all()?;
                     ServerIdentity::load(&destination)?
