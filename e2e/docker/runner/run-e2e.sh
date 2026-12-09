@@ -722,6 +722,13 @@ run_bun_executable_lifecycle_checks() {
 
   assert_release_response first
   ssh_admin "$host" "sudo find /proc -maxdepth 2 -path '/proc/[0-9]*/exe' -lname '$release_dir/bin/app' -print -quit | grep -q ."
+  local logs="$TMP_ROOT/native-instance-logs.json"
+  for _ in $(seq 1 20); do
+    HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" logs --env production --json --days 1 > "$logs"
+    if grep -Fq 'native Bun fixture ready' "$logs"; then break; fi
+    sleep 0.25
+  done
+  require_file_contains "$logs" 'native Bun fixture ready' 'native executable startup log'
   start_tako_server "$host"
   assert_release_response first
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 0 --env production

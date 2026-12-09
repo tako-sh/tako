@@ -111,29 +111,6 @@ fn apply_release_runtime_to_config_sets_container_launch() {
     assert!(config.command.is_empty());
 }
 
-struct EnvGuard {
-    name: &'static str,
-    previous: Option<std::ffi::OsString>,
-}
-
-impl EnvGuard {
-    fn set(name: &'static str, value: &str) -> Self {
-        let previous = std::env::var_os(name);
-        unsafe { std::env::set_var(name, value) };
-        Self { name, previous }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        if let Some(value) = self.previous.take() {
-            unsafe { std::env::set_var(self.name, value) };
-        } else {
-            unsafe { std::env::remove_var(self.name) };
-        }
-    }
-}
-
 #[test]
 fn release_manifest_metadata_preserves_custom_description_and_source() {
     let temp = TempDir::new().unwrap();
