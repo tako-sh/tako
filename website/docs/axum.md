@@ -36,6 +36,8 @@ Keep existing routes and middleware on the router. The SDK binds from Tako's `HO
 
 For custom Axum server loops, wrap the router with `tako::axum::router` and use the SDK listener. `std_listener` and `listener` alone report readiness but do not install HTTP status handling. Use `tako::axum::serve(app).await` when the application owns the Tokio runtime but not the server loop. See the [Rust SDK skill](https://tako.sh/.well-known/agent-skills/tako-sdk-rust/SKILL.md) for those APIs and [Presence](/presence/) / [Stores](/stores/) for native backend registries.
 
+For other Rust HTTP servers, call `tako::internal_http::dispatch(request, registry).await` before routing. Pass `None` for internal status probes or `Some(&handlers)` for both status and direct network calls. Send the response from `Dispatch::Handled`. Route the original request from `Dispatch::PassThrough` with its extensions and unread body. The [Hyper example](https://github.com/tako-sh/tako/blob/master/sdk/rust/examples/hyper.rs) uses this API with an application-owned accept loop and graceful shutdown.
+
 ## Direct network handlers
 
 Put the public name on the handler declaration and keep the function callable

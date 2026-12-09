@@ -119,7 +119,7 @@ successful output keep separate deserialization and serialization contracts.
 The manual `Application::handler::<I, O>()` exporter remains available.
 
 Tako delivers direct calls as authenticated `POST /network` requests to the
-internal app host. The Axum adapter accepts the `call` operation, dispatches the
+internal app host. The HTTP dispatcher accepts the `call` operation, dispatches the
 registered descriptor once, and returns `{status:"ok",data}`. Inputs that fail
 to deserialize return `400` with `code: "invalid_request"`; unknown handlers
 return `404`; application failures return a private `500` without the error
@@ -235,8 +235,27 @@ registrations are not discovered by the JS directory preflight. See the
 
 ## Custom Servers
 
-For frameworks that own the server loop, use `tako::std_listener()` or
-`tako::listener().await` with the `tokio` feature. These helpers only bind and report readiness; they do not install HTTP status handling. For a custom Axum server loop, wrap the router with `tako::axum::router(app)`. Other frameworks must authenticate the internal status request and echo the token on a successful response.
+Use `tako::std_listener()` or, with the `tokio` feature, `tako::listener().await`
+to bind the listener and report readiness. The application owns the accept loop
+and shutdown. In a custom Axum loop, wrap the app with `tako::axum::router` or
+`router_with_handlers`.
+
+Other servers can call `tako::internal_http::dispatch(request, registry).await`
+before application routing. Pass `None` for internal `/status` only, or
+`Some(&handlers)` to also serve internal `/network` using the same registry as
+the schema exporter. Send a `Dispatch::Handled(response)` directly.
+`Dispatch::PassThrough(request)` gives the application its original request,
+including extensions and an unread body.
+
+Run the [Hyper example](examples/hyper.rs) from the repository root with Axum disabled:
+
+```sh
+cargo run -p tako --no-default-features --features tokio --example hyper
+```
+
+The example prints its bound address. A public request to `/status` returns
+`Application route: /status`. Under Tako, an authenticated internal probe at
+the same path returns the SDK health response.
 
 Run the SDK tests from the repository root with `cargo test -p tako --all-features`.
 
