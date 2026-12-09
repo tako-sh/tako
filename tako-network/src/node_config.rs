@@ -198,6 +198,16 @@ pub mod protected {
     };
     use zeroize::Zeroizing;
 
+    pub struct FileLock(File);
+
+    impl Drop for FileLock {
+        fn drop(&mut self) {
+            // A concurrent fork can retain the open file description until exec.
+            // Release ownership when the critical section ends in this process.
+            let _ = self.0.unlock();
+        }
+    }
+
     pub struct Directory(File, u32);
     impl Directory {
         pub fn open(path: &Path, private: bool) -> Result<Self> {
@@ -249,7 +259,7 @@ pub mod protected {
         }
         /// Atomically open/create a lock without replacing its inode. All
         /// contenders must lock this same file; atomic rename is unsafe here.
-        pub fn lock(&self, name: &str) -> Result<File> {
+        pub fn lock(&self, name: &str) -> Result<FileLock> {
             validate_filename(name)?;
             let fd = fs::openat(
                 &self.0,
@@ -272,7 +282,7 @@ pub mod protected {
             }
             file.try_lock()
                 .map_err(|_| invalid("agent lock", "already held by another process"))?;
-            Ok(file)
+            Ok(FileLock(file))
         }
         pub fn open_file(&self, name: &str) -> Result<File> {
             validate_filename(name)?;
@@ -336,6 +346,22 @@ pub mod protected {
             let _ = fs::unlinkat(&self.0, &temporary, AtFlags::empty());
             result
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn releasing_a_lock_allows_another_owner_while_a_duplicate_is_open() {
+        let temp = crate::private_tempdir();
+        let dir = Directory::open(temp.path(), true).unwrap();
+        let held = dir.lock("pairing.lock").unwrap();
+        // A fork inherits the same open file description until the child execs.
+        let inherited = held.0.try_clone().unwrap();
+        assert!(dir.lock("pairing.lock").is_err());
+        drop(held);
+        let next = dir.lock("pairing.lock").unwrap();
+        drop(inherited);
+        assert!(dir.lock("pairing.lock").is_err());
+        drop(next);
     }
 }
 

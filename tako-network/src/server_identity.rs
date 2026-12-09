@@ -461,6 +461,18 @@ fn https_key() -> Result<PKey<Private>> {
     )?)
 }
 
+/// Independent, host-local TLS identity used before a network is selected.
+pub fn pairing_certificate() -> Result<(Vec<u8>, Zeroizing<Vec<u8>>)> {
+    let key = https_key()?;
+    let mut leaf = certificate(&key, "Tako host pairing", 3650)?;
+    leaf.append_extension(KeyUsage::new().critical().digital_signature().build()?)?;
+    leaf.sign(&key, MessageDigest::null())?;
+    Ok((
+        leaf.build().to_der()?,
+        Zeroizing::new(key.private_key_to_pkcs8()?),
+    ))
+}
+
 fn signature_digest(gossip: bool) -> MessageDigest {
     // Corrosion's separate TLS implementation still uses ECDSA. Native HTTPS
     // uses pure ML-DSA; passing SHA-256 here would select the wrong algorithm.

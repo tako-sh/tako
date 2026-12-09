@@ -313,6 +313,7 @@ pub(super) async fn restart_server(
     name: &str,
     network: Option<&str>,
     force: bool,
+    options: &super::MaintenanceSsh,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::ssh::{SshClient, SshConfig};
 
@@ -321,12 +322,14 @@ pub(super) async fn restart_server(
     let networks = crate::config::LocalNetworks::load()?;
     let name =
         &crate::commands::helpers::resolve_server_selector(&networks, &servers, name, network)?;
-    let server = servers
+    let mut server = servers
         .get(name)
+        .cloned()
         .ok_or_else(|| format!("Server '{}' not found.", name))?;
 
     let _scope = output::scope(name).entered();
-    let ssh_config = SshConfig::from_entry(server);
+    options.apply(&mut server);
+    let ssh_config = SshConfig::from_entry(&server);
     let mut ssh = SshClient::new(ssh_config);
     let _t = output::timed("SSH connected");
     output::with_spinner_async(&format!("Connecting to {name}"), "Connected", ssh.connect())

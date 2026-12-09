@@ -113,21 +113,7 @@ impl ServerInfo {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let ip = self.wireguard_endpoint.ip().to_canonical();
-        if ip.is_unspecified()
-            || ip.is_loopback()
-            || ip.is_multicast()
-            || matches!(ip, std::net::IpAddr::V4(ip) if ip.is_broadcast())
-            || matches!(self.wireguard_endpoint, SocketAddr::V6(address) if address.scope_id() != 0 || address.flowinfo() != 0)
-            || self.wireguard_endpoint.port() == 0
-            || self.ssh_port == 0
-            || self.https_port == 0
-        {
-            return Err(invalid(
-                "server endpoint",
-                "expected a unicast endpoint and nonzero ports",
-            ));
-        }
+        Self::validate_endpoint(self.wireguard_endpoint, self.ssh_port, self.https_port)?;
         let derived_spki = self.https_spki_fingerprint()?;
         if self
             .https_spki_sha256
@@ -138,6 +124,24 @@ impl ServerInfo {
         }
         if let Some(pem) = &self.corrosion_ca_certificate_pem {
             parse_certificate(pem, "Corrosion CA certificate")?;
+        }
+        Ok(())
+    }
+    pub fn validate_endpoint(endpoint: SocketAddr, ssh_port: u16, https_port: u16) -> Result<()> {
+        let ip = endpoint.ip().to_canonical();
+        if ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_multicast()
+            || matches!(ip, std::net::IpAddr::V4(ip) if ip.is_broadcast())
+            || matches!(endpoint, SocketAddr::V6(address) if address.scope_id() != 0 || address.flowinfo() != 0)
+            || endpoint.port() == 0
+            || ssh_port == 0
+            || https_port == 0
+        {
+            return Err(invalid(
+                "server endpoint",
+                "expected a unicast endpoint and nonzero ports",
+            ));
         }
         Ok(())
     }

@@ -90,6 +90,36 @@ The Unix transports use newline-delimited JSON. `tako-socket` caps one frame at 
 
 Management-only commands are rejected on the internal socket. Runtime-only commands are rejected on the management socket. Both paths share `tako_core::Command` so message shapes cannot drift between duplicate enums.
 
+## Installing and pairing a server
+
+An unpaired Linux host exposes only `GET /v0/pairing` (readiness) and
+`POST /v0/pairing` on its bootstrap listener. The installer-issued
+`tako-pair-0.` envelope carries a DNS or IP authority, a SHA-256 fingerprint
+of the host's ML-DSA-65 TLS certificate and a random 256-bit token. The
+workstation verifies the leaf pin and the TLS 1.3 CertificateVerify signature
+with X25519MLKEM768 key exchange before sending the token. Redirects, proxies,
+session resumption and early data are disabled. The management HTTPS and
+WireGuard ports in the prepared membership can differ from the bootstrap endpoint.
+
+The installer atomically replaces the digest of an unclaimed token, which expires
+in ten minutes. A claim records the network, name, workstation device and
+digest of a separately generated 256-bit resume secret. It is durable before
+any server identity leaves the host. A workstation saves its resume secret
+before sending the claim. Concurrent holders of the installer token cannot
+change that binding. The server answers a key-possession challenge and, for
+an online issuer, signs only Begin and Complete messages for its enrollment.
+For a new network the initial snapshot is limited to its creator and this server.
+For an active network the host locks to the issuer it signed Begin for. The
+issuer attests its own current registry and the admitted server using both
+identity keys. The host verifies that attestation, its time and its claim binding
+before it accepts records for replication. The workstation signs the snapshot
+and the claim binding with both its enrolled Ed25519 and ML-DSA-65 keys.
+Installation checks the effective full member, network, server keys and ports
+before persisting `native-network.json`.
+This file closes the pairing exchange and triggers normal service activation,
+including after a reboot. The Corrosion credential `bootstrap-api-token`
+stays local and has an independent lifetime.
+
 ## Internal socket error replies
 
 Every reply is `tako_core::Response`: `{"status":"ok","data":...}` or `{"status":"error","message":"...","code":"..."}`. `message` is free text for logs and is not a contract. `code` is present only where an SDK or app must branch; a reply without it is unclassified, and management replies never carry one. Readers treat a code they do not know as unclassified. Codes are the entry names of the `socket` scope in `errkit.json` (generated into `tako-core/src/error_codes.rs`, named by `tako_core::ErrorCode::name`):

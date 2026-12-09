@@ -119,6 +119,7 @@ pub(super) async fn upgrade_servers(
     name: Option<&str>,
     network: Option<&str>,
     force: bool,
+    options: &super::MaintenanceSsh,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let servers = crate::commands::helpers::load_management_servers(None).await?;
     if servers.is_empty() {
@@ -145,6 +146,10 @@ pub(super) async fn upgrade_servers(
         names
     };
 
+    if names.len() > 1 && (options.ssh_host.is_some() || options.ssh_port.is_some()) {
+        return Err("Choose one server when overriding its SSH host or port".into());
+    }
+
     // Resolve the real latest version from GitHub. The CLI's own version is
     // only authoritative on release builds; dev builds report bare "0.0.0".
     let latest_version = crate::commands::upgrade::version::fetch_latest_version()
@@ -160,10 +165,11 @@ pub(super) async fn upgrade_servers(
 
     let mut handles = Vec::new();
     for server_name in &names {
-        let server = servers
+        let mut server = servers
             .get(server_name)
             .ok_or_else(|| format!("Server '{}' not found.", server_name))?
             .clone();
+        options.apply(&mut server);
         let name = server_name.clone();
         let latest = latest_version.clone();
         let tree = task_tree.clone();
@@ -186,22 +192,35 @@ pub(super) async fn upgrade_servers(
         }
     }
 
-    let total = results.len();
-    let failures = results.iter().filter(|(_, r)| r.is_err()).count();
+    finish_upgrades(&results, task_tree.as_ref())
+}
 
-    if failures > 0 {
-        let succeeded = total - failures;
-        if let Some(tree) = &task_tree {
-            tree.set_error_summary(format!("Upgraded {succeeded}/{total} servers"));
+fn finish_upgrades(
+    results: &[(String, Result<(), String>)],
+    tree: Option<&UpgradeTaskTreeController>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let failures: Vec<_> = results
+        .iter()
+        .filter_map(|(name, result)| {
+            result
+                .as_ref()
+                .err()
+                .map(|error| format!("{name}: {error}"))
+        })
+        .collect();
+    if !failures.is_empty() {
+        let total = results.len();
+        let succeeded = total - failures.len();
+        let summary = format!("Upgraded {succeeded}/{total} servers");
+        if let Some(tree) = tree {
+            tree.set_error_summary(summary);
             tree.finalize();
-        }
-        if output::is_pretty() {
             return Err(output::silent_exit_error().into());
         }
-        return Err(format!("Upgraded {succeeded}/{total} servers").into());
+        return Err(format!("{summary}\n{}", failures.join("\n")).into());
     }
 
-    if let Some(tree) = &task_tree {
+    if let Some(tree) = tree {
         tree.finalize();
     }
     Ok(())

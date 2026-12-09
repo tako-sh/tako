@@ -24,7 +24,16 @@ impl InvitationToken {
         let mut bytes = Zeroizing::new([0; 32]);
         getrandom::fill(bytes.as_mut())
             .map_err(|_| crate::error::invalid("randomness", "OS entropy unavailable"))?;
-        Ok(Self(Zeroizing::new(hex::encode(bytes.as_slice()))))
+        Ok(Self::from_bytes(&bytes))
+    }
+    pub(crate) fn from_bytes(bytes: &[u8; 32]) -> Self {
+        Self(Zeroizing::new(hex::encode(bytes)))
+    }
+    pub(crate) fn secret_bytes(&self) -> RuntimeResult<Zeroizing<[u8; 32]>> {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(self.0.as_bytes(), bytes.as_mut())
+            .map_err(|_| RuntimeError::Authentication)?;
+        Ok(bytes)
     }
     pub fn hash(&self) -> RuntimeResult<String> {
         if self.0.len() != 64

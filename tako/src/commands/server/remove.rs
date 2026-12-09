@@ -25,6 +25,7 @@ pub(super) async fn remove_server(
     network: Option<&str>,
     removal: Removal,
     assume_yes: bool,
+    options: &super::MaintenanceSsh,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let servers = crate::commands::helpers::load_management_servers(None).await?;
     if servers.is_empty() {
@@ -51,7 +52,7 @@ pub(super) async fn remove_server(
             output::select("Select server to remove", None, options)?
         }
     };
-    let server = servers
+    let mut server = servers
         .get(&server_name)
         .ok_or_else(|| format!("Server '{server_name}' not found."))?
         .clone();
@@ -152,6 +153,7 @@ pub(super) async fn remove_server(
         }
     }
 
+    options.apply(&mut server);
     remove_remote_with(
         &server,
         removal,

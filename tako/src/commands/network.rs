@@ -231,7 +231,7 @@ fn create(name: &str, alias: Option<&str>) -> Result<()> {
         serde_json::to_value(&local)?,
     )?;
     output::hint(&format!(
-        "Add a server with `tako network server add <admin@host> --network {}`.",
+        "Add a server with `tako network server add --network {}`.",
         local.alias
     ));
     Ok(())

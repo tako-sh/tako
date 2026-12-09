@@ -91,6 +91,21 @@ fn send_checked(
     super::read_bounded_json(response)
 }
 
+/// Read a signed snapshot from this specific server after it has applied its state.
+pub(crate) fn check_server_ready(profile: &Profile, server: &DeviceId) -> Result<()> {
+    match call_checked(profile, server, RpcRequest::Snapshot, true)? {
+        RpcResponse::Snapshot(snapshot)
+            if snapshot.network == profile.snapshot().network
+                && snapshot
+                    .effective_members(super::now()?)?
+                    .contains_key(server) =>
+        {
+            Ok(())
+        }
+        _ => Err("The server did not return its active network membership".into()),
+    }
+}
+
 pub(crate) fn available_server(profile: &Profile) -> Result<DeviceId> {
     let mut last_error = None;
     for server in trusted_servers(profile)?.keys() {
@@ -228,7 +243,10 @@ fn accept_activation(
     active_from_snapshot(profile, active.snapshot().clone())
 }
 
-fn active_from_snapshot(profile: &Profile, mut snapshot: RegistrySnapshot) -> Result<Profile> {
+pub(crate) fn active_from_snapshot(
+    profile: &Profile,
+    mut snapshot: RegistrySnapshot,
+) -> Result<Profile> {
     super::merge_snapshot(&mut snapshot, profile.snapshot())?;
     let servers = super::server_members_from_snapshot(&snapshot)?;
     Ok(Profile::Active {

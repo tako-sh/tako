@@ -42,7 +42,7 @@ jobs:
         run: |
           # The Azure mirror next to GitHub's runners; archive.ubuntu.com
           # can be too slow for the fixture's packages within the timeout.
-          docker build --build-arg APT_MIRROR=http://azure.archive.ubuntu.com/ubuntu \
+          docker build --target installed --build-arg APT_MIRROR=http://azure.archive.ubuntu.com/ubuntu \
             -f e2e/docker/server/${{ matrix.os }}.Dockerfile -t tako-host-fixture .
           if ! docker run --rm --privileged tako-host-fixture sh -ec '
             su -s /bin/sh tako -c "sudo -n -l"

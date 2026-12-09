@@ -1,4 +1,19 @@
 use super::*;
+
+#[test]
+fn upgrades_without_a_task_tree_report_the_failed_target_and_cause() {
+    let results = [
+        (
+            "production/edge".to_owned(),
+            Err("SSH key was not accepted".to_owned()),
+        ),
+        ("production/worker".to_owned(), Ok(())),
+    ];
+    let error = finish_upgrades(&results, None).unwrap_err().to_string();
+    assert!(error.contains("Upgraded 1/2 servers"));
+    assert!(error.contains("production/edge: SSH key was not accepted"));
+    assert!(!error.contains("worker"));
+}
 use base64::Engine;
 
 #[test]

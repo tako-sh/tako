@@ -431,7 +431,7 @@ fn resolve_deploy_servers_errors_with_hint_when_no_global_servers_exist() {
 
     let err = resolve_deploy_server_names(&config, &servers, "production").unwrap_err();
     assert!(err.contains("No servers have been added"));
-    assert!(err.contains("tako network server add <host>"));
+    assert!(err.contains("tako network server add"));
 }
 
 #[test]
