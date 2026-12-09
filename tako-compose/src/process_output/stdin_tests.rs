@@ -66,6 +66,9 @@ async fn model_stdin_write_failure_kills_and_reaps_before_returning() {
 #[tokio::test]
 #[cfg(target_os = "linux")]
 async fn blocked_model_stdin_observes_drain_and_cleans_group_before_unlocking() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let directory = tempfile::tempdir().unwrap();
     let child = command("sh -c 'echo $$ > descendant; exec sleep 30' & wait")
         .current_dir(directory.path())
