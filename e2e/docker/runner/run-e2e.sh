@@ -91,6 +91,26 @@ ssh_exec() {
   HOME="$HOME_DIR" ssh "${SSH_OPTS[@]}" "tako@$host" "$@"
 }
 
+ssh_admin() {
+  local host=$1
+  shift
+  HOME="$HOME_DIR" ssh "${SSH_OPTS[@]}" "e2e-admin@$host" "$@"
+}
+
+block_native_fixture_egress() {
+  ssh_admin "$1" 'sudo sh -s' <<'SH'
+set -eu
+interface=$(ip -o -4 route show default | awk 'NR == 1 { for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }')
+subnet=$(ip -o -4 route show dev "$interface" proto kernel scope link | awk 'NR == 1 {print $1}')
+test -n "$subnet"
+# Keep the disposable Docker bridge and the Tako WireGuard interface reachable.
+iptables -I OUTPUT -o "$interface" ! -d "$subnet" -j REJECT
+if ip -6 route show default dev "$interface" | grep -q .; then
+  ip6tables -I OUTPUT -o "$interface" -j REJECT
+fi
+SH
+}
+
 scp_to() {
   local source=$1
   local host=$2
@@ -342,6 +362,9 @@ fixture_has_secrets_for_env() {
 }
 
 seed_fixture_secrets() {
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
+    printf '%s' 'available-at-import' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secrets set FIXTURE_BINDING --env production
+  fi
   if [[ "$FIXTURE_REL" == examples/go/* ]]; then
     for name in API_KEY DATABASE_URL EXAMPLE_SECRET; do
       printf '%s' 'tako-example-secret' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secrets set "$name" --env production
@@ -669,6 +692,7 @@ run_bun_executable_lifecycle_checks() {
   local body="$TMP_ROOT/native-release-body" headers="$TMP_ROOT/native-release-headers"
   local input="$PROJECT_DIR/migrations/input.txt"
   local failure_log="$TMP_ROOT/native-release-failure.log"
+  local config_backup="$TMP_ROOT/native-tako.toml"
 
   ssh_exec "$host" "
     test -x '$release_dir/bin/app' &&
@@ -697,6 +721,7 @@ run_bun_executable_lifecycle_checks() {
   }
 
   assert_release_response first
+  ssh_admin "$host" "sudo find /proc -maxdepth 2 -path '/proc/[0-9]*/exe' -lname '$release_dir/bin/app' -print -quit | grep -q ."
   start_tako_server "$host"
   assert_release_response first
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 0 --env production
@@ -711,6 +736,17 @@ run_bun_executable_lifecycle_checks() {
     assert_release_response first
     [[ "$(basename "$(resolve_current_release_link "$host")")" == "$first_release" ]]
   done
+
+  cp "$PROJECT_DIR/tako.toml" "$config_backup"
+  sed -i 's|^release = .*|release = "bin/missing-helper"|' "$PROJECT_DIR/tako.toml"
+  if deploy_native_release >"$failure_log" 2>&1; then
+    echo 'Expected deployment to fail when the hook helper is missing' >&2
+    return 1
+  fi
+  require_file_contains "$failure_log" 'bin/missing-helper' 'missing native hook helper'
+  mv "$config_backup" "$PROJECT_DIR/tako.toml"
+  assert_release_response first
+  [[ "$(basename "$(resolve_current_release_link "$host")")" == "$first_release" ]]
 
   printf '%s\n' second > "$input"
   deploy_native_release
@@ -1144,6 +1180,12 @@ if [[ -z "$APP_NAME" ]]; then
 fi
 
 seed_fixture_secrets
+
+if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
+  for entry in "${SERVERS[@]}"; do
+    block_native_fixture_egress "${entry%%:*}"
+  done
+fi
 
 for entry in "${SERVERS[@]}"; do
   server="${entry%%:*}"

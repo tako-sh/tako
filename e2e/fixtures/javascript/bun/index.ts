@@ -1,5 +1,12 @@
+import { tako } from "tako.sh";
+
+const fixtureBinding = tako.secrets.FIXTURE_BINDING;
+
 async function fetch(request: Request) {
   const url = new URL(request.url);
+  if (url.pathname === "/api/secret") {
+    return Response.json({ has_secret: fixtureBinding === "available-at-import" });
+  }
   if (url.pathname === "/hook-check") {
     return new Response(await Bun.file(`${process.env.TAKO_DATA_DIR}/migration.txt`).text());
   }
@@ -19,6 +26,7 @@ async function fetch(request: Request) {
 
 export default Object.assign(fetch, {
   async ready() {
+    if (fixtureBinding !== "available-at-import") throw new Error("missing fixture binding");
     const input = await Bun.file("migrations/input.txt").text();
     if (input.trim() === "fail-ready") throw new Error("fixture readiness failed");
   },
