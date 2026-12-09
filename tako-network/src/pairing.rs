@@ -322,10 +322,16 @@ pub fn exchange(
     }
     let response = connection(pin)?.post(endpoint_url(endpoint)?)
         .header("Content-Type", "application/json").body(bytes).send()
-        .map_err(|_| RuntimeError::Invalid("could not reach the pinned pairing endpoint; check the address, certificate pin, and TCP port"))?;
+        .map_err(|error| {
+            if error.is_connect() {
+                RuntimeError::PairingRequestNotApplied("could not reach the pinned pairing endpoint; check the address, certificate pin, and TCP port")
+            } else {
+                RuntimeError::Invalid("could not confirm the response from the pinned pairing endpoint")
+            }
+        })?;
     if !response.status().is_success() {
         return Err(match response.status().as_u16() {
-            403 => RuntimeError::Invalid(
+            403 => RuntimeError::PairingRequestNotApplied(
                 "pairing credential expired, rotated, or claimed by another workstation",
             ),
             409 => RuntimeError::Conflict("another enrollment or installer is in progress"),

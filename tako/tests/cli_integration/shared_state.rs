@@ -1717,7 +1717,7 @@ fn first_pairing_recovers_a_lost_install_response_without_a_token_or_issuer() {
         // The wrong pin aborts TLS before any HTTP request is sent.
         assert!(accept().is_err());
         let mut capability = None;
-        for _ in 0..3 {
+        for _ in 0..5 {
             let mut connection = accept().unwrap();
             let (headers, bytes) = read_post(&mut connection, MAX_BOOTSTRAP_BYTES);
             assert!(headers.starts_with("POST /v0/pairing "));
@@ -1729,11 +1729,21 @@ fn first_pairing_recovers_a_lost_install_response_without_a_token_or_issuer() {
                     name,
                     owner: claimant,
                 } => {
-                    assert!(token == expected && capability.is_none());
+                    if token != expected {
+                        connection.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        continue;
+                    }
+                    assert!(capability.is_none());
                     assert_eq!(claimant, owner);
                     assert_eq!(Some(network), identity.request().network_id);
                     assert_eq!(name, identity.request().name);
                     capability = Some(request.resume);
+                    // Drop the first valid Claim response after the host bound the
+                    // resume capability. No device ID has reached the CLI yet.
+                    continue;
+                }
+                PairingAction::Resume => {
+                    assert!(Some(request.resume) == capability);
                     BootstrapResponse::Prepared {
                         request: identity.request().clone(),
                         server: identity.server_info().clone(),
@@ -1790,16 +1800,21 @@ fn first_pairing_recovers_a_lost_install_response_without_a_token_or_issuer() {
         pin: KeyFingerprint::of_bytes(b"wrong host"),
         ..token.clone()
     };
-    // A separate workstation state avoids mixing the deliberately bad pin into
-    // the actual claimant's journal.
-    let wrong_home = api.directory.path().join("wrong-home");
-    let create = api.run(&wrong_home, &project, &["network", "create", "fleet"], None);
-    assert!(create.status.success(), "{}", stderr_str(&create));
     let wrong_encoded = wrong.encode().unwrap();
-    let rejected = api.run(&wrong_home, &project, &args, Some(&wrong_encoded));
+    let rejected = api.run(home, &project, &args, Some(&wrong_encoded));
     assert!(!rejected.status.success());
     assert!(stderr_str(&rejected).contains("pinned pairing endpoint"));
     assert!(!stderr_str(&rejected).contains(wrong_encoded.as_str()));
+
+    let expired = PairingToken {
+        token: InvitationToken::random().unwrap(),
+        ..token.clone()
+    };
+    let rejected = api.run(home, &project, &args, Some(&expired.encode().unwrap()));
+    assert!(!rejected.status.success());
+    assert!(stderr_str(&rejected).contains("pairing credential expired"));
+    let interrupted = api.run(home, &project, &args, Some(&token.encode().unwrap()));
+    assert!(!interrupted.status.success());
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_tako"));
     command
@@ -1808,18 +1823,12 @@ fn first_pairing_recovers_a_lost_install_response_without_a_token_or_issuer() {
         .env("HOME", &project)
         .current_dir(&project)
         .args(["--ci", "--json"])
-        .args(args)
-        .stdin(Stdio::piped())
+        .args(["network", "server", "add", "--name", "edge", "--resume"])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     apply_coverage_env(&mut command);
     let mut child = command.spawn().unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(token.encode().unwrap().as_bytes())
-        .unwrap();
     if signal.recv_timeout(Duration::from_secs(20)).is_err() {
         let _ = child.kill();
         let output = child.wait_with_output().unwrap();

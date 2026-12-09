@@ -118,7 +118,7 @@ fn load_claim(
     owner: &DeviceId,
     token: Option<&PairingToken>,
     first: Option<&FirstServer>,
-) -> Result<(PathBuf, Claim)> {
+) -> Result<(PathBuf, Claim, bool)> {
     let prefix = format!(
         "claim-{}-",
         KeyFingerprint::of_bytes(name.as_str().as_bytes())
@@ -136,6 +136,7 @@ fn load_claim(
     {
         return Err(format!("The first server {} already has a pending admission. Finish it on this workstation with `tako network server add --name {} --resume`.", first.name, first.name).into());
     }
+    let mut created = false;
     let (path, claim): (_, Claim) = if let (Some(token), Some(token_hash)) = (token, token_hash) {
         let path = directory.join(format!("{prefix}{token_hash}.json"));
         let claim: Claim = if path.try_exists()? {
@@ -152,6 +153,7 @@ fn load_claim(
                 resume: Some(InvitationToken::random()?),
             };
             network::write_json(&path, &claim, false)?;
+            created = true;
             claim
         };
         if claim.pin != token.pin || claim.endpoint != token.endpoint {
@@ -167,18 +169,25 @@ fn load_claim(
     } else {
         let mut pending = Vec::new();
         let mut finished = Vec::new();
+        let mut prepared_pins = std::collections::BTreeSet::new();
         for entry in directory.read_dir()? {
             let entry = entry?;
             if !entry.file_name().to_string_lossy().starts_with(&prefix) {
                 continue;
             }
             let claim: Claim = network::read_json(&entry.path())?;
+            if claim.device.is_some() {
+                prepared_pins.insert(claim.pin.clone());
+            }
             if claim.resume.is_some() {
                 pending.push((entry.path(), claim));
             } else {
                 finished.push((entry.path(), claim));
             }
         }
+        // One host accepts exactly one claim. An unconfirmed attempt for the
+        // same host cannot be the winner after its prepared identity was saved.
+        pending.retain(|(_, c)| c.device.is_some() || !prepared_pins.contains(&c.pin));
         let mut matching = if pending.is_empty() {
             finished
         } else {
@@ -193,7 +202,7 @@ fn load_claim(
     if claim.version != 0 || claim.owner != *owner || claim.name != name {
         return Err("Saved pairing does not match this workstation or server name".into());
     }
-    Ok((path, claim))
+    Ok((path, claim, created))
 }
 
 fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) -> Result<()> {
@@ -216,7 +225,8 @@ fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) 
     } else {
         None
     };
-    let (claim_path, mut claim) = load_claim(&directory, name, &own, token, first.as_ref())?;
+    let (claim_path, mut claim, fresh_claim) =
+        load_claim(&directory, name, &own, token, first.as_ref())?;
     if claim.resume.is_none() {
         let device = claim.device.as_ref().ok_or("Invalid pairing receipt")?;
         output::hint(&format!(
@@ -252,15 +262,15 @@ fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) 
         return Err("Full access is required to add a server".into());
     }
     let resume = claim.resume.clone().ok_or("Missing pairing capability")?;
-    let exchange = |action| -> Result<BootstrapResponse> {
-        Ok(pairing::exchange(
+    let exchange = |action| {
+        pairing::exchange(
             &claim.endpoint,
             &claim.pin,
             &PairingRequest {
                 resume: resume.clone(),
                 action,
             },
-        )?)
+        )
     };
     let previous = claim
         .device
@@ -286,7 +296,22 @@ fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) 
             },
             None => PairingAction::Resume,
         };
-        let prepared = exchange(action).map_err(|error| format!("Could not claim server: {error}. Check the pairing address and retry with the original token. If the token expired before it was claimed, run the server installer again."))?;
+        let prepared = match exchange(action) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // A failed connection or an explicit refusal before this first Claim
+                // was applied leaves no binding. Keep every uncertain receipt.
+                if fresh_claim
+                    && matches!(
+                        error,
+                        tako_network::api::RuntimeError::PairingRequestNotApplied(_)
+                    )
+                {
+                    std::fs::remove_file(&claim_path)?;
+                }
+                return Err(format!("Could not claim server: {error}. Check the pairing address and retry with the original token. If the token expired before it was claimed, run the server installer again.").into());
+            }
+        };
         let BootstrapResponse::Prepared { request, server } = prepared else {
             return Err("Unexpected server preparation response".into());
         };
@@ -649,6 +674,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resume_uses_the_confirmed_claim_for_a_host_after_token_rotation() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let owner = "11".repeat(32).parse().unwrap();
+        let device: DeviceId = "22".repeat(32).parse().unwrap();
+        let name: DeviceName = "edge".parse().unwrap();
+        let token = PairingToken {
+            endpoint: "host.example:443".into(),
+            pin: KeyFingerprint::of_bytes(b"host"),
+            token: InvitationToken::random().unwrap(),
+        };
+        let load =
+            |token: Option<&PairingToken>| load_claim(&dir, name.clone(), &owner, token, None);
+        load(Some(&token)).unwrap();
+        let rotated = PairingToken {
+            token: InvitationToken::random().unwrap(),
+            ..token.clone()
+        };
+        let (path, mut accepted, _) = load(Some(&rotated)).unwrap();
+        accepted.device = Some(device.clone());
+        network::write_json(&path, &accepted, true).unwrap();
+        assert_eq!(load(None).unwrap().0, path);
+        accepted.resume = None;
+        network::write_json(&path, &accepted, true).unwrap();
+        assert_eq!(load(None).unwrap().0, path);
+
+        let other = PairingToken {
+            pin: KeyFingerprint::of_bytes(b"other host"),
+            token: InvitationToken::random().unwrap(),
+            ..token
+        };
+        let (other_path, mut other_claim, _) = load(Some(&other)).unwrap();
+        // A new host may have accepted its request without returning Prepared.
+        assert_eq!(load(None).unwrap().0, other_path);
+        other_claim.device = Some("33".repeat(32).parse().unwrap());
+        other_claim.resume = None;
+        network::write_json(&other_path, &other_claim, true).unwrap();
+        assert!(load(None).is_err()); // Two real receipts share this server name.
+    }
+
+    #[test]
     fn interrupted_first_admission_can_only_resume_its_original_host() {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path().canonicalize().unwrap();
@@ -659,12 +725,13 @@ mod tests {
             token: InvitationToken::random().unwrap(),
         };
         let name: DeviceName = "edge".parse().unwrap();
-        let (_, claim) = load_claim(&directory, name.clone(), &owner, Some(&token), None).unwrap();
+        let (_, claim, _) =
+            load_claim(&directory, name.clone(), &owner, Some(&token), None).unwrap();
         let first = FirstServer {
             name: name.clone(),
             token_hash: claim.token_hash.clone(),
         };
-        let (_, resumed) =
+        let (_, resumed, _) =
             load_claim(&directory, name.clone(), &owner, None, Some(&first)).unwrap();
         assert!(resumed.resume == claim.resume);
         let another = PairingToken {

@@ -35,6 +35,8 @@ pub enum RuntimeError {
     Capacity(&'static str),
     #[error("conflicting immutable record: {0}")]
     Conflict(&'static str),
+    #[error("{0}")]
+    PairingRequestNotApplied(&'static str),
     #[error("pending enrollment unavailable or expired")]
     PendingUnavailable,
     #[error("WireGuard challenge unavailable or expired")]
