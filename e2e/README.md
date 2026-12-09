@@ -96,7 +96,11 @@ Verify the standalone Bun SDK bootstraps using Bun 1.4.4 on Linux:
 ```sh
 bun run --filter tako.sh build
 python3 e2e/verify-bun-executable.py
+cargo test --locked -p tako-cli --bin tako native_bun_archive_loads_all_roles_with_server_code -- --ignored
 ```
+
+The Rust test builds a native archive with the CLI builder and validates its
+three executable roles with the server's manifest reader.
 
 Cargo registry and Git caches use the Docker volumes `tako-e2e-cargo-registry` and `tako-e2e-cargo-git`. Build outputs use `target/e2e-linux-glibc`; runnable binaries are copied to `.e2e-bin` (override with `E2E_BIN_DIR`).
 

@@ -16,7 +16,7 @@ use super::super::format::{
     format_artifact_ready_message, format_path_relative_to, format_prepare_artifact_message,
     format_size,
 };
-use super::super::manifest::DeployArchiveManifest;
+use super::super::manifest::{DeployArchiveManifest, detect_release_sdk};
 use super::super::task_tree::{ArtifactBuildGroup, DeployTaskTreeController};
 use super::native::{executable_paths, generate_js, install_js_dependencies, release_roles};
 use super::{copy_dir_contents, run_local_build};
@@ -91,6 +91,7 @@ pub(super) async fn build_target_artifacts(
                 let app = workspace.join(&manifest.app_dir);
                 if runtime == BuildAdapter::Bun {
                     install_js_dependencies(&workspace, &app, package_manager)?;
+                    manifest.sdk = detect_release_sdk(runtime.id(), &app, &workspace);
                     generate_js(&app, config, env, &manifest.secret_names)?;
                 }
                 let go_env = match (runtime, target) {

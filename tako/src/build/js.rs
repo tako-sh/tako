@@ -451,17 +451,20 @@ fn write_tako_declarations_with_network_options(
     let env_names = read_env_names(project_dir);
     let var_names = read_var_names(project_dir);
     let path = resolve_declaration_path(project_dir);
+    let use_locked_sdk = packaged_secret_names.is_some();
     let mut channel_types = generate_channel_types_with_command(
         project_dir,
         app_root,
         path.parent().unwrap_or(project_dir),
         codegen_command,
+        use_locked_sdk,
     )?;
     let store_types = generate_store_types_with_command(
         project_dir,
         app_root,
         path.parent().unwrap_or(project_dir),
         codegen_command,
+        use_locked_sdk,
     )?;
     channel_types.push_str(&store_types);
     let network = if adapter.preset_group() == super::PresetGroup::Js {
@@ -472,6 +475,7 @@ fn write_tako_declarations_with_network_options(
             codegen_command,
             config,
             update,
+            use_locked_sdk,
         )?
     } else {
         None
@@ -536,20 +540,23 @@ fn generate_channel_types_with_command(
     app_root: &str,
     declaration_dir: &Path,
     codegen_command: &impl Fn() -> Command,
+    use_locked_sdk: bool,
 ) -> std::io::Result<String> {
     let channels_dir = js_app_root_dir(project_dir, app_root).join("channels");
     if !channels_dir.is_dir() {
         return Ok(String::new());
     }
 
-    let output =
-        match channel_codegen_command(project_dir, &channels_dir, declaration_dir, codegen_command)
-            .output()
-        {
-            Ok(output) => output,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
-            Err(err) => return Err(err),
-        };
+    let output = sdk_codegen_command(codegen_command, "gen-channel-types", use_locked_sdk)
+        .arg(&channels_dir)
+        .arg(declaration_dir)
+        .current_dir(project_dir)
+        .output();
+    let output = match output {
+        Ok(output) => output,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(err) => return Err(err),
+    };
     if !output.status.success() {
         return Err(std::io::Error::other(format!(
             "channel generation failed: {}",
@@ -559,33 +566,21 @@ fn generate_channel_types_with_command(
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-fn channel_codegen_command(
-    project_dir: &Path,
-    channels_dir: &Path,
-    declaration_dir: &Path,
+fn sdk_codegen_command(
     codegen_command: &impl Fn() -> Command,
+    generator: &str,
+    use_locked_sdk: bool,
 ) -> Command {
     let repo_script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("tako crate lives under repo root")
-        .join("sdk/javascript/bin/gen-channel-types.ts");
-    if repo_script.is_file() {
-        let mut command = codegen_command();
-        command
-            .arg(repo_script)
-            .arg(channels_dir)
-            .arg(declaration_dir);
-        command.current_dir(project_dir);
-        return command;
-    }
-
+        .join(format!("sdk/javascript/bin/{generator}.ts"));
     let mut command = codegen_command();
-    command
-        .arg("run")
-        .arg("tako-sh-gen-channel-types")
-        .arg(channels_dir)
-        .arg(declaration_dir);
-    command.current_dir(project_dir);
+    if !use_locked_sdk && repo_script.is_file() {
+        command.arg(repo_script);
+    } else {
+        command.arg("run").arg(format!("tako-sh-{generator}"));
+    }
     command
 }
 
@@ -594,26 +589,18 @@ fn generate_store_types_with_command(
     app_root: &str,
     declaration_dir: &Path,
     codegen_command: &impl Fn() -> Command,
+    use_locked_sdk: bool,
 ) -> std::io::Result<String> {
     let stores_dir = js_app_root_dir(project_dir, app_root).join("stores");
     if !stores_dir.is_dir() {
         return Ok(String::new());
     }
-    let repo_script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("tako crate lives under repo root")
-        .join("sdk/javascript/bin/gen-store-types.ts");
-    let mut command = codegen_command();
-    if repo_script.is_file() {
-        command.arg(repo_script);
-    } else {
-        command.arg("run").arg("tako-sh-gen-store-types");
-    }
-    command
+    let output = sdk_codegen_command(codegen_command, "gen-store-types", use_locked_sdk)
         .arg(&stores_dir)
         .arg(declaration_dir)
-        .current_dir(project_dir);
-    let output = match command.output() {
+        .current_dir(project_dir)
+        .output();
+    let output = match output {
         Ok(output) => output,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
         Err(err) => return Err(err),

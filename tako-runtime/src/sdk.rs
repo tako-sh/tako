@@ -65,8 +65,8 @@ fn detect_js(dirs: &[&Path]) -> Option<AppSdk> {
     if !dirs.iter().any(|dir| package_json_declares_sdk(dir)) {
         return None;
     }
-    // The installed package is what a local build bundles. Without it, the
-    // lockfile says what a production install on the server resolves.
+    // Prefer the package the builder installed. The lockfile can identify the
+    // SDK before the build stages its own dependency tree.
     let version = dirs
         .iter()
         .find_map(|dir| package_json_version(&dir.join("node_modules").join(JS_PACKAGE)))

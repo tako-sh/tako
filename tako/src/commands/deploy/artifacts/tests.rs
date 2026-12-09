@@ -6,6 +6,7 @@ use super::packaging::{
 use super::*;
 use crate::build::{BuildExecutor, BuildPreset};
 use crate::commands::deploy::format::format_build_stages_summary_for_output;
+use crate::commands::deploy::manifest::DeployArchiveManifest;
 use tempfile::TempDir;
 
 #[test]
@@ -892,5 +893,112 @@ workers = 1
                     .contains("incompatible")
             );
         }
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[ignore = "requires Bun 1.4.4, the built JavaScript SDK, and its dependencies"]
+fn native_bun_archive_loads_all_roles_with_server_code() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let sdk = repo.join("sdk/javascript");
+    assert!(sdk.join("dist/entrypoints/bun-release.mjs").is_file());
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    crate::build::create_workdir(&repo.join("e2e/fixtures/javascript/bun"), root).unwrap();
+    assert!(
+        std::process::Command::new("tar")
+            .args(["-C", sdk.to_str().unwrap(), "--transform=s,^,package/,"])
+            .arg("-czf")
+            .arg(root.join("tako-sdk.tgz"))
+            .args(["package.json", "dist"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"bun-e2e","private":true,"type":"module","dependencies":{"tako.sh":"file:tako-sdk.tgz"}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("src/workflows")).unwrap();
+    std::fs::write(
+        root.join("src/workflows/mail.ts"),
+        r#"import { defineWorkflow } from 'tako.sh';
+export default defineWorkflow('mail', { worker: 'mail', handler: async () => 'sent' });"#,
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("bun")
+            .args(["install", "--lockfile-only", "--prefer-offline"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut config =
+        TakoToml::parse(&std::fs::read_to_string(root.join("tako.toml")).unwrap()).unwrap();
+    config
+        .workflows
+        .groups
+        .entry("mail".into())
+        .or_default()
+        .run = Some(vec!["bin/app".into(), "mail argument".into()]);
+    let target = tako_core::native_release::NativeTarget::host().unwrap();
+    let servers = vec![(
+        "local".into(),
+        crate::config::ServerTarget {
+            arch: std::env::consts::ARCH.into(),
+            libc: "glibc".into(),
+        },
+    )];
+    let groups = super::super::task_tree::build_artifact_target_groups(&servers, false);
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(prepare_build_phase(
+            root.into(),
+            root.into(),
+            root.into(),
+            "bun-e2e".into(),
+            "production".into(),
+            config,
+            crate::config::SecretsStore::default(),
+            true,
+            "bun".into(),
+            BuildAdapter::Bun,
+            servers,
+            groups,
+            None,
+            None,
+        ))
+        .unwrap();
+    let unpacked = TempDir::new().unwrap();
+    BuildExecutor::extract_archive(&result.artifacts_by_target[target.label()], unpacked.path())
+        .unwrap();
+    let manifest = server_manifest::load_release_manifest(unpacked.path()).unwrap();
+    manifest.validate_native(unpacked.path()).unwrap();
+    let builder_manifest: DeployArchiveManifest =
+        serde_json::from_slice(&std::fs::read(unpacked.path().join("app.json")).unwrap()).unwrap();
+    let sdk = builder_manifest.sdk.unwrap();
+    assert_eq!(sdk.name, "tako.sh");
+    assert_eq!(sdk.language, "javascript");
+    assert!(!sdk.version.is_empty());
+    let release = manifest.native().unwrap();
+    let hook = release.hook.as_ref().unwrap();
+    let mail = &release.workers["mail"].command;
+    assert_eq!(release.http.executable, "bin/app");
+    assert_eq!(hook.executable, "bin/app");
+    assert_eq!(hook.args, ["argument with spaces"]);
+    assert_eq!(mail.executable, "bin/app");
+    assert_eq!(mail.args, ["mail argument"]);
+    assert!(unpacked.path().join("migrations/input.txt").is_file());
+    for build_input in [
+        "index.ts",
+        "src",
+        "node_modules",
+        "tako-sdk.tgz",
+        "bun.lock",
+    ] {
+        assert!(!unpacked.path().join(build_input).exists(), "{build_input}");
     }
 }
