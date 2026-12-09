@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr};
 use thiserror::Error;
 
 pub(crate) const IDENTITY_KEY_FILE: &str = "identity.key";
@@ -67,12 +68,11 @@ fn create_private_key(path: &Path) -> Result<ssh_key::PrivateKey, IdentityError>
         source,
     })?;
 
-    let mut key =
-        ssh_key::PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
-            .map_err(|error| IdentityError::Invalid {
-                path: path.to_path_buf(),
-                message: error.to_string(),
-            })?;
+    let mut key = ssh_key::PrivateKey::random(&mut UnwrapErr(SysRng), ssh_key::Algorithm::Ed25519)
+        .map_err(|error| IdentityError::Invalid {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?;
     key.set_comment("tako-server identity");
 
     let encoded =

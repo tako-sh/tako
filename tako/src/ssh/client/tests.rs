@@ -704,7 +704,8 @@ async fn explicit_key_path_is_used_exclusively() {
             .expect("chmod key file");
     };
 
-    let accepted_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key");
+    let accepted_key =
+        PrivateKey::random(&mut rand::rng(), Algorithm::Rsa { hash: None }).expect("RSA key");
     let rejected_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key");
 
     let key_dir = TempDir::new().expect("temp key dir");
@@ -749,7 +750,7 @@ async fn explicit_key_path_is_used_exclusively() {
 
     // A rejected explicit key fails even when the default key would be accepted.
     let default_keys_dir = TempDir::new().expect("temp keys dir");
-    write_key(&default_keys_dir.path().join("id_ed25519"), &accepted_key);
+    write_key(&default_keys_dir.path().join("id_rsa"), &accepted_key);
     let mut ssh = SshClient::new(config_with_key(&default_keys_dir, &rejected_path));
     let err = tokio::time::timeout(Duration::from_secs(10), ssh.connect())
         .await
