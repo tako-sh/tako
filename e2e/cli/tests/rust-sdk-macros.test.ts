@@ -15,6 +15,7 @@ import ts from "typescript";
 const repo = resolve(import.meta.dirname, "../../..");
 const binary = process.env["TAKO_BIN"] ?? join(repo, "target/debug/tako");
 const cargo = Bun.which("cargo");
+const bash = Bun.which("bash");
 
 type Result = { code: number; stdout: string; stderr: string };
 
@@ -53,25 +54,7 @@ function executable(output: string, name: string): string {
   return found!;
 }
 
-async function waitForStatus(port: number): Promise<Response> {
-  const deadline = Date.now() + 10_000;
-  let last: unknown;
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/status`, {
-        headers: { host: "users.tako", "x-tako-internal-token": "secret" },
-      });
-      if (response.status === 200) return response;
-      last = `${response.status} ${await response.text()}`;
-    } catch (error) {
-      last = String(error);
-    }
-    await Bun.sleep(50);
-  }
-  throw new Error(`server never became ready: ${String(last)}`);
-}
-
-test.skipIf(!cargo || !Bun.which("sh"))(
+test.skipIf(!cargo || !bash)(
   "Rust handlers dispatch, export schemas, and keep their public name across a rename",
   async () => {
     const root = mkdtempSync(join(tmpdir(), "tako-rust-sdk-"));
@@ -83,7 +66,6 @@ test.skipIf(!cargo || !Bun.which("sh"))(
       TAKO_HOME: join(root, ".tako-home"),
     };
     let server: ReturnType<typeof Bun.spawn> | undefined;
-    let readinessDirectory: string | undefined;
     try {
       cpSync(join(repo, "e2e/fixtures/rust/users/app"), app, { recursive: true });
       const manifestPath = join(app, "Cargo.toml");
@@ -299,19 +281,39 @@ test.skipIf(!cargo || !Bun.which("sh"))(
       );
       must(build, "build users binary");
       const usersBinary = executable(build.stdout, "users");
-      const port = 39_000 + Math.floor(Math.random() * 1_000);
-      readinessDirectory = mkdtempSync(join(tmpdir(), "tako-readiness-"));
-      const bootstrapPath = join(readinessDirectory, "bootstrap");
-      const launcher = `boot="$1"; json="$2"; bin="$3"; mkfifo "$boot"; (printf '%s' "$json" > "$boot") & exec 3<"$boot"; rm -f "$boot"; exec 4>/dev/null; exec "$bin"`;
-      server = Bun.spawn(
-        ["sh", "-c", launcher, "sh", bootstrapPath, '{"token":"secret","secrets":{}}', usersBinary],
+      // Bash creates anonymous pipes for the SDK's inherited descriptors.
+      // Forward one readiness line because macOS Bash can keep its pipe open across exec.
+      const launcher = `exec 3< <(printf '%s' "$1") 4> >(IFS= read -r port && printf '%s\\n' "$port") >&2
+exec "$2"`;
+      const child = Bun.spawn(
+        [bash!, "-ec", launcher, "bash", '{"token":"secret","secrets":{}}', usersBinary],
         {
-          env: { ...process.env, HOST: "127.0.0.1", PORT: String(port) },
+          env: { ...process.env, HOST: "127.0.0.1", PORT: "0" },
           stdout: "pipe",
           stderr: "pipe",
         },
       );
-      const status = await waitForStatus(port);
+      server = child;
+      const stderr = new Response(child.stderr).text();
+      const startupTimeout = setTimeout(() => child.kill("SIGKILL"), 10_000);
+      let readiness: string;
+      try {
+        readiness = await new Response(child.stdout).text();
+      } finally {
+        clearTimeout(startupTimeout);
+      }
+      const port = Number(readiness.trim());
+      if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+        child.kill("SIGKILL");
+        throw new Error(
+          `Rust fixture did not report a valid readiness port (exit ${await child.exited}, output ${JSON.stringify(readiness)})\n${await stderr}`,
+        );
+      }
+      const status = await fetch(`http://127.0.0.1:${port}/status`, {
+        headers: { host: "users.tako", "x-tako-internal-token": "secret" },
+        signal: AbortSignal.timeout(10_000),
+      });
+      expect(status.status).toBe(200);
       expect(status.headers.get("x-tako-internal-token")).toBe("secret");
       expect(await status.json()).toMatchObject({ status: "healthy" });
 
@@ -407,7 +409,6 @@ test.skipIf(!cargo || !Bun.which("sh"))(
         server.kill("SIGKILL");
         await server.exited;
       }
-      if (readinessDirectory) rmSync(readinessDirectory, { recursive: true, force: true });
       rmSync(root, { recursive: true, force: true });
     }
   },
