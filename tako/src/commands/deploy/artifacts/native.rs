@@ -173,7 +173,7 @@ fn definition_loaders(app: &Path, root: &Path, kind: &str) -> Result<Vec<String>
         let file_type = entry
             .file_type()
             .map_err(|error| format!("Read {kind}/{name}: {error}"))?;
-        if file_type.is_dir() && kind != "workflows" {
+        if file_type.is_dir() && !matches!(kind, "workflows" | "network-handlers") {
             return Err(format!("Nested {kind} directory '{name}' is not supported"));
         }
         if !file_type.is_file()
@@ -235,11 +235,12 @@ fn compile_bun(
         .map(|hook| format!("hook: {},", import_loader(hook)))
         .unwrap_or_default();
     let entry_source = format!(
-        "import {{ startBunRelease }} from 'tako.sh/bun-release';\nawait startBunRelease({{\n  {app_entry}\n  {hook_entry}\n  modules: {{ channels: [{}], presence: [{}], stores: [{}] }},\n  workflows: [{}],\n}});\n",
+        "import {{ startBunRelease }} from 'tako.sh/bun-release';\nawait startBunRelease({{\n  {app_entry}\n  {hook_entry}\n  modules: {{ channels: [{}], presence: [{}], stores: [{}] }},\n  workflows: [{}],\n  networkHandlers: [{}],\n}});\n",
         modules.channels.join(", "),
         modules.presence.join(", "),
         modules.stores.join(", "),
         modules.workflows.join(", "),
+        modules.network_handlers.join(", "),
     );
     // Keep the generated entry beside the app so literal imports resolve like
     // regular project modules. The entry is never included in the release.
@@ -282,6 +283,7 @@ struct BunModules {
     presence: Vec<String>,
     stores: Vec<String>,
     workflows: Vec<String>,
+    network_handlers: Vec<String>,
 }
 
 impl BunModules {
@@ -292,6 +294,7 @@ impl BunModules {
             presence: definition_loaders(app, root, "presence")?,
             stores: definition_loaders(app, root, "stores")?,
             workflows: definition_loaders(app, root, "workflows")?,
+            network_handlers: definition_loaders(app, root, "network-handlers")?,
         })
     }
 }
@@ -441,9 +444,16 @@ pub(super) fn release_roles(
     Ok(release)
 }
 
-pub(super) fn executable_paths(release: &NativeRelease) -> impl Iterator<Item = PathBuf> + '_ {
+pub(super) fn executable_paths(release: &NativeRelease) -> BTreeSet<PathBuf> {
     std::iter::once(&release.http)
         .chain(release.workers.values().map(|worker| &worker.command))
+        .chain(
+            release
+                .server_workers
+                .values()
+                .flat_map(|workers| workers.values().map(|worker| &worker.command)),
+        )
         .chain(release.hook.iter())
         .map(|command| PathBuf::from(&command.executable))
+        .collect()
 }

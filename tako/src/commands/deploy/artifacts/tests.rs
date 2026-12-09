@@ -802,16 +802,21 @@ fn native_go_archive_uses_a_real_executable_for_each_target() {
     std::fs::create_dir(root.join("migrations")).unwrap();
     std::fs::write(root.join("migrations/init.sql"), "SELECT 1;").unwrap();
     std::fs::write(root.join(".env"), "secret=must-not-ship").unwrap();
-    let config = TakoToml {
-        start: vec!["bin/app".into(), "argument with spaces".into(), "".into()],
-        release: Some("bin/app hook".into()),
-        build: crate::config::BuildConfig {
-            run: Some("mkdir -p bin && go build -o bin/app .".into()),
-            include: vec!["migrations/**".into()],
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let config = TakoToml::parse(
+        r#"
+start = ["bin/app", "argument with spaces", ""]
+release = "bin/app hook"
+
+[build]
+run = "mkdir -p bin && go build -o bin/app . && cp bin/app bin/mail-worker"
+include = ["migrations/**"]
+
+[servers.host-0.workflows.mail]
+run = ["bin/mail-worker", "mail", "literal argument"]
+workers = 1
+"#,
+    )
+    .unwrap();
     let targets = [
         (NativeTarget::LinuxX86_64Glibc, "x86_64"),
         (NativeTarget::LinuxAarch64Glibc, "aarch64"),
@@ -862,6 +867,10 @@ fn native_go_archive_uses_a_real_executable_for_each_target() {
         assert_eq!(native.target, target);
         assert_eq!(native.http.args, ["argument with spaces", ""]);
         assert_eq!(native.hook.as_ref().unwrap().args, ["hook"]);
+        let mail = &native.workers_for_server(Some("host-0"))["mail"];
+        assert_eq!(mail.command.executable, "bin/mail-worker");
+        assert_eq!(mail.command.args, ["mail", "literal argument"]);
+        assert!(native.workers_for_server(Some("host-1")).is_empty());
         native.validate(unpacked.path()).unwrap();
         assert!(unpacked.path().join("migrations/init.sql").is_file());
         assert!(!unpacked.path().join("main.go").exists());

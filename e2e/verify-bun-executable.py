@@ -33,12 +33,18 @@ import { tako } from "tako.sh";
 const seen = tako.secrets.PROOF;
 export default (argument: string) => Bun.write("hook-result", seen + ":" + argument);
 """)
+    (src / "lookup.ts").write_text("""
+import { tako } from "tako.sh";
+const seen = tako.secrets.PROOF;
+export default (input: string) => seen + ":" + input;
+""")
     (src / "entry.ts").write_text("""
 import { startBunRelease } from "tako.sh/bun-release";
 await startBunRelease({
   app: () => import("./http.ts"),
   modules: {channels: [], presence: [], stores: []},
   workflows: [{file: "job.ts", load: () => import("./job.ts")}],
+  networkHandlers: [{file: "lookup.ts", load: () => import("./lookup.ts")}],
   hook: () => import("./hook.ts"),
 });
 """)
@@ -72,6 +78,12 @@ await startBunRelease({
         req = urllib.request.Request(url + "/status", headers={"Host":"proof.tako","x-tako-internal-token":"proof-token"})
         status = json.load(urllib.request.urlopen(req))
         assert status["status"] == "healthy" and status["instance_id"] == "proof-instance", status
+        req = urllib.request.Request(
+            url + "/network",
+            data=json.dumps({"name": "lookup", "request": {"operation": "call", "input": "network"}}).encode(),
+            headers={"Host": "proof.tako", "x-tako-internal-token": "proof-token"},
+        )
+        assert json.load(urllib.request.urlopen(req)) == {"status": "ok", "data": "binding:network"}
     finally:
         os.close(ready)
         child.terminate()
@@ -111,4 +123,4 @@ await startBunRelease({
     os.close(fd)
     assert child.wait(timeout=15) == 0
     assert (release / "hook-result").read_text() == "binding:a b; $literal"
-    print("Standalone HTTP, authenticated health, workflow, hook, bootstrap binding, and declared asset passed.")
+    print("Standalone HTTP, authenticated health, network handler, workflow, hook, binding, and declared asset passed.")

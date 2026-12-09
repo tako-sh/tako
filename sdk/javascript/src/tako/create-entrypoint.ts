@@ -17,6 +17,7 @@ import { bootstrapChannels, type ChannelBootstrapOptions } from "../channels/boo
 import type { ChannelRegistry } from "../channels";
 import type { StoreRegistry } from "../stores/registry";
 import { initServerRuntime } from "./init";
+import type { NetworkInvocationModules } from "../network-endpoint";
 import type { FetchFunction, ReadyableFetchHandler, TakoStatus } from "../types";
 
 /** Exported for tests and for runtime entrypoints that want the default impl. */
@@ -57,6 +58,7 @@ export interface EntrypointOptions {
   app?: () => Promise<{ default?: unknown }>;
   containerHttp?: boolean;
   modules?: ChannelBootstrapOptions["modules"];
+  networkModules?: NetworkInvocationModules;
 }
 
 export function createEntrypoint(options: EntrypointOptions = {}) {
@@ -163,7 +165,13 @@ export function createEntrypoint(options: EntrypointOptions = {}) {
     }
 
     const handleRequest = async (request: Request): Promise<Response> => {
-      const takoResponse = await handleTakoEndpoint(request, getStatus(), channels, stores);
+      const takoResponse = await handleTakoEndpoint(
+        request,
+        getStatus(),
+        channels,
+        stores,
+        options.networkModules,
+      );
       if (takoResponse) {
         return takoResponse;
       }

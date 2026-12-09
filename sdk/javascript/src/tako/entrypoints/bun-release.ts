@@ -7,6 +7,7 @@ import type { ModuleLoader } from "../module-loaders";
 
 export interface BunReleaseOptions extends EntrypointOptions {
   workflows: readonly ModuleLoader[];
+  networkHandlers: readonly ModuleLoader[];
   hook?: () => Promise<{ default?: unknown }>;
 }
 
@@ -14,7 +15,10 @@ export interface BunReleaseOptions extends EntrypointOptions {
 export async function startBunRelease(options: BunReleaseOptions): Promise<void> {
   switch (process.env["TAKO_RELEASE_ROLE"]) {
     case "http":
-      startBunServer(options);
+      startBunServer({
+        ...options,
+        networkModules: { handlers: options.networkHandlers, workflows: options.workflows },
+      });
       return;
     case "worker":
       await startBunWorker({ modules: options.workflows });
