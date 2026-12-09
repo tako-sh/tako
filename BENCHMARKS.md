@@ -60,3 +60,16 @@ the packaged client assets. The Bun fixture also passed the HTTP, health,
 hook, and declared-file checks under QEMU ARM64 with an ARM64 glibc 2.41
 sysroot. These local measurements leave network upload timing and production
 rollout timing unmeasured.
+
+| Fixture | Verification completed |
+| --- | --- |
+| Bun | The CLI-built x86-64 archive passed the server's manifest validation for HTTP, a named worker, and the hook. A standalone run exercised HTTP, authenticated health, a network handler, worker completion, the hook, and declared files. The ARM64 executable ran under QEMU. |
+| TanStack Start | The built server entry ran as an x86-64 standalone executable with client assets in a clean directory. |
+| Go | CLI-built archives for Linux x86-64 and ARM64 passed executable validation. The x86-64 binary ran locally, and the server rejected the ARM64 manifest on the x86-64 host. |
+| Next.js | The built fixture and Node 24 SDK entrypoint served dynamic SSR, a compiled asset, a public file, and authenticated health locally. |
+
+The full Linux rollout suite requires a host kernel with WireGuard. In the
+verification environment, `ip link add ... type wireguard` in a privileged
+container returned `Operation not supported`. Clean-host enrollment, the full
+rollout and rollback tests, and container and Compose deployments remain
+unverified end to end.
