@@ -322,6 +322,7 @@ pub(super) fn release_roles(
     runtime: BuildAdapter,
     main: &str,
     target: NativeTarget,
+    worker_overrides: &[&str],
 ) -> Result<NativeRelease, String> {
     let mut hook = super::super::resolve_release_command(config, env)
         .map(|command| shlex::split(&command).ok_or("Invalid quoting in release command"))
@@ -425,12 +426,9 @@ pub(super) fn release_roles(
         }).collect::<Result<BTreeMap<_, _>, String>>()
     };
     let workers = workers_for("")?;
-    let server_workers = config
-        .servers
-        .per_server
+    let server_workers = worker_overrides
         .iter()
-        .filter(|(_, server)| server.workflows.is_some())
-        .map(|(name, _)| workers_for(name).map(|workers| (name.clone(), workers)))
+        .map(|&name| workers_for(name).map(|workers| (name.to_owned(), workers)))
         .collect::<Result<BTreeMap<_, _>, String>>()?;
     let release = NativeRelease {
         target,

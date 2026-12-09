@@ -18,7 +18,7 @@ pub(super) struct ArtifactBuildGroup {
     pub(super) display_target_label: Option<String>,
 }
 
-pub(super) const UNIFIED_JS_CACHE_TARGET_LABEL: &str = "shared-local-js";
+pub(super) const SHARED_CONTAINER_CACHE_TARGET_LABEL: &str = "shared-container";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LocalArtifactCacheCleanupSummary {
@@ -651,7 +651,7 @@ pub(super) fn build_artifact_target_groups(
         let build_target_label = unique_targets[0].clone();
         return vec![ArtifactBuildGroup {
             build_target_label,
-            cache_target_label: UNIFIED_JS_CACHE_TARGET_LABEL.to_string(),
+            cache_target_label: SHARED_CONTAINER_CACHE_TARGET_LABEL.to_string(),
             target_labels: unique_targets,
             display_target_label: None,
         }];

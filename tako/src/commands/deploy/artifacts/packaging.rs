@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use tako_core::native_release::{NativeRelease, NativeTarget};
@@ -33,6 +33,7 @@ pub(super) async fn build_target_artifacts(
     config: &TakoToml,
     env: &str,
     target_groups: &[ArtifactBuildGroup],
+    server_workflow_targets: &BTreeMap<&str, String>,
     stages: &[BuildStage],
     excludes: &[String],
     assets: &[String],
@@ -116,6 +117,10 @@ pub(super) async fn build_target_artifacts(
                     envs.push(("GOFLAGS", go_flags.as_str()));
                 }
                 run_local_build(&workspace, source_root, project_dir, stages, &envs)?;
+                let worker_overrides = server_workflow_targets
+                    .iter()
+                    .filter_map(|(&name, worker_target)| (worker_target == label).then_some(name))
+                    .collect::<Vec<_>>();
                 let native = release_roles(
                     &workspace,
                     &app,
@@ -125,6 +130,7 @@ pub(super) async fn build_target_artifacts(
                     runtime,
                     main,
                     target,
+                    &worker_overrides,
                 )?;
                 manifest.native = Some(native);
                 if let Some(tree) = &task_tree {

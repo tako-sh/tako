@@ -2,7 +2,7 @@ mod local_build;
 mod native;
 mod packaging;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use crate::build::{BuildAdapter, BuildExecutor, BuildPreset, PresetGroup};
@@ -379,6 +379,17 @@ pub(super) async fn prepare_build_phase(
     } else {
         None
     };
+    let server_workflow_targets = server_targets
+        .iter()
+        .filter(|(name, _)| {
+            tako_config
+                .servers
+                .per_server
+                .get(name)
+                .is_some_and(|server| server.workflows.is_some())
+        })
+        .map(|(name, target)| (name.as_str(), target.label()))
+        .collect::<BTreeMap<_, _>>();
     let mut identity = serde_json::to_value(&(
         "native executable contract 1",
         source_hash,
@@ -392,6 +403,7 @@ pub(super) async fn prepare_build_phase(
         &env,
         &deploy_pm,
         &package_manager_version,
+        &server_workflow_targets,
     ))
     .map_err(|error| error.to_string())?;
     identity.sort_all_objects();
@@ -416,6 +428,7 @@ pub(super) async fn prepare_build_phase(
         &tako_config,
         &env,
         &build_groups,
+        &server_workflow_targets,
         &resolved_stages,
         &exclude_patterns,
         &asset_roots,

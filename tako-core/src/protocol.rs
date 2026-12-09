@@ -89,9 +89,8 @@ pub enum Command {
     /// Query protocol version and supported capabilities.
     Hello { protocol_version: u32 },
 
-    /// Download runtime and install production dependencies for a release.
-    /// Called before `Deploy` so that the deploy step only does app registration
-    /// and instance startup, keeping it fast.
+    /// Validate a native executable release or prepare its container image.
+    /// Called before `Deploy`, which registers the app and starts its instances.
     PrepareRelease {
         app: String,
         path: String,

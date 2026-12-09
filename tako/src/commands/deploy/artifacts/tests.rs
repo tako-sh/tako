@@ -809,11 +809,15 @@ start = ["bin/app", "argument with spaces", ""]
 release = "bin/app hook"
 
 [build]
-run = "mkdir -p bin && go build -o bin/app . && cp bin/app bin/mail-worker"
+run = "mkdir -p bin && go build -o bin/app . && cp bin/app bin/mail-worker-$GOARCH"
 include = ["migrations/**"]
 
 [servers.host-0.workflows.mail]
-run = ["bin/mail-worker", "mail", "literal argument"]
+run = ["bin/mail-worker-amd64", "mail", "literal argument"]
+workers = 1
+
+[servers.host-1.workflows.mail]
+run = ["bin/mail-worker-arm64", "mail", "literal argument"]
 workers = 1
 "#,
     )
@@ -856,7 +860,7 @@ workers = 1
         ))
         .unwrap();
 
-    for (target, _) in targets {
+    for (index, (target, _)) in targets.into_iter().enumerate() {
         let unpacked = TempDir::new().unwrap();
         BuildExecutor::extract_archive(
             &result.artifacts_by_target[target.label()],
@@ -868,10 +872,18 @@ workers = 1
         assert_eq!(native.target, target);
         assert_eq!(native.http.args, ["argument with spaces", ""]);
         assert_eq!(native.hook.as_ref().unwrap().args, ["hook"]);
-        let mail = &native.workers_for_server(Some("host-0"))["mail"];
-        assert_eq!(mail.command.executable, "bin/mail-worker");
+        let host = format!("host-{index}");
+        let other_host = format!("host-{}", 1 - index);
+        let mail = &native.workers_for_server(Some(&host))["mail"];
+        let (helper, other_helper) = if target == NativeTarget::LinuxX86_64Glibc {
+            ("bin/mail-worker-amd64", "bin/mail-worker-arm64")
+        } else {
+            ("bin/mail-worker-arm64", "bin/mail-worker-amd64")
+        };
+        assert_eq!(mail.command.executable, helper);
         assert_eq!(mail.command.args, ["mail", "literal argument"]);
-        assert!(native.workers_for_server(Some("host-1")).is_empty());
+        assert!(native.workers_for_server(Some(&other_host)).is_empty());
+        assert!(!unpacked.path().join(other_helper).exists());
         native.validate(unpacked.path()).unwrap();
         assert!(unpacked.path().join("migrations/init.sql").is_file());
         assert!(!unpacked.path().join("main.go").exists());
