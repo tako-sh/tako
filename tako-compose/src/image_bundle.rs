@@ -59,6 +59,52 @@ pub fn validate_image_id(id: &str) -> Result<&str, String> {
     Ok(digest)
 }
 
+/// Build on the deploy client's selected builder. Loading a single-platform
+/// result also works with Docker's classic image store, which cannot export a
+/// Docker tar directly from the default Buildx driver.
+pub async fn build_dockerfile(
+    context: &Path,
+    file: &str,
+    platform: &str,
+    staging: &Path,
+) -> Result<String, String> {
+    let attempt = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let tag = format!(
+        "tako-build:{}",
+        crate::digest(&attempt.path().to_string_lossy())
+    );
+    let mut build = Command::new("docker");
+    build
+        .current_dir(context)
+        .args([
+            "buildx",
+            "build",
+            "--platform",
+            platform,
+            "--provenance=false",
+            "--load",
+            "--tag",
+            &tag,
+            "--file",
+            file,
+            ".",
+        ])
+        .process_group(0)
+        .kill_on_drop(true);
+    let result = async {
+        crate::engine_output(build, Duration::from_secs(1800))
+            .await
+            .map_err(|error| format!("Build Dockerfile for {platform}: {error}"))?;
+        let id = local_image_id(&tag).await?;
+        export_image_by_id(&id, platform, staging).await
+    }
+    .await;
+    let mut remove = crate::docker_command(true);
+    remove.args(["image", "rm", "--", &tag]);
+    let _ = crate::engine_output(remove, Duration::from_secs(30)).await;
+    result
+}
+
 /// Resolve a local Docker reference to its storage ID, which can name an image
 /// index. The platform-specific config ID is determined when exporting.
 pub async fn local_image_id(reference: &str) -> Result<String, String> {
@@ -97,7 +143,8 @@ pub async fn export_image_by_id(
 }
 
 /// Stage one platform-specific Docker image archive and return its config ID.
-pub fn stage_archive(input: &Path, platform: &str, staging: &Path) -> Result<String, String> {
+#[cfg(test)]
+fn stage_archive(input: &Path, platform: &str, staging: &Path) -> Result<String, String> {
     let source = File::open(input).map_err(archive_error)?;
     stage_archive_inner(&source, platform, staging, None)
 }

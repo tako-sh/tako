@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use sha2::{Digest, Sha256};
 
@@ -81,8 +79,15 @@ pub(super) async fn build_container_target_artifacts(
                 )
                 .await?;
             } else if let Some(file) = &config.container {
-                target.container_image_id =
-                    Some(build_dockerfile(&context, file, platform, stage.path()).await?);
+                target.container_image_id = Some(
+                    tako_compose::image_bundle::build_dockerfile(
+                        &context,
+                        file,
+                        platform,
+                        stage.path(),
+                    )
+                    .await?,
+                );
             }
             // Archives carry regular files. A standalone image with no runtime
             // files runs at the existing release root.
@@ -169,55 +174,4 @@ pub(super) async fn build_container_target_artifacts(
         );
     }
     Ok((version, artifacts))
-}
-
-async fn build_dockerfile(
-    context: &Path,
-    file: &str,
-    platform: &str,
-    staging: &Path,
-) -> Result<String, String> {
-    let archive = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
-    let mut log = tempfile::tempfile().map_err(|e| e.to_string())?;
-    let mut command = tokio::process::Command::new("docker");
-    command
-        .current_dir(context)
-        .args([
-            "buildx",
-            "build",
-            "--platform",
-            platform,
-            "--provenance=false",
-            "--output",
-            "type=docker,dest=-",
-            "--file",
-            file,
-            ".",
-        ])
-        .stdin(Stdio::null())
-        .stdout(archive.reopen().map_err(|e| e.to_string())?)
-        .stderr(log.try_clone().map_err(|e| e.to_string())?)
-        .kill_on_drop(true);
-    let status = command
-        .status()
-        .await
-        .map_err(|e| format!("Run Docker Buildx on the deploy machine: {e}"))?;
-    if !status.success() {
-        let size = log.metadata().map_err(|e| e.to_string())?.len();
-        log.seek(SeekFrom::Start(size.saturating_sub(8192)))
-            .map_err(|e| e.to_string())?;
-        let mut tail = Vec::new();
-        log.read_to_end(&mut tail).map_err(|e| e.to_string())?;
-        return Err(format!(
-            "Docker build failed for {platform} ({status}): {}",
-            String::from_utf8_lossy(&tail).trim()
-        ));
-    }
-    let platform = platform.to_owned();
-    let staging = staging.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        tako_compose::image_bundle::stage_archive(archive.path(), &platform, &staging)
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
