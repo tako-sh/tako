@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 import { handleTakoEndpoint } from "./endpoints";
 import { normalizeFetchResponse } from "./fetch-response";
 import { writeViaInheritedFd } from "./readiness";
-import { bootstrapChannels } from "../channels/bootstrap";
+import { bootstrapChannels, type ChannelBootstrapOptions } from "../channels/bootstrap";
 import type { ChannelRegistry } from "../channels";
 import type { StoreRegistry } from "../stores/registry";
 import { initServerRuntime } from "./init";
@@ -53,10 +53,16 @@ function statusAppName(): string {
   return appName || "app";
 }
 
-export function createEntrypoint() {
+export interface EntrypointOptions {
+  app?: () => Promise<{ default?: unknown }>;
+  modules?: ChannelBootstrapOptions["modules"];
+}
+
+export function createEntrypoint(options: EntrypointOptions = {}) {
   const signalReadyPort = (port: number): void => writeViaInheritedFd(4, port);
 
   const parsed = parseArgs(process.argv);
+  const appLabel = options.app ? "compiled app" : parsed.main;
   const port = parseInt(process.env["PORT"] || "3000", 10);
   const host = process.env["HOST"] || "127.0.0.1";
 
@@ -68,7 +74,7 @@ export function createEntrypoint() {
       status: currentStatus,
       app: statusAppName(),
       version: process.env["TAKO_BUILD"] || "unknown",
-      instance_id: parsed.instance,
+      instance_id: process.env["TAKO_INSTANCE_ID"] ?? parsed.instance,
       pid: process.pid,
       uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
     };
@@ -83,7 +89,7 @@ export function createEntrypoint() {
       handleRequest: (request: Request) => Promise<Response>,
     ) => number | void | Promise<number | void>,
   ): Promise<void> {
-    if (!parsed.main) {
+    if (!options.app && !parsed.main) {
       console.error("Usage: <runtime> entrypoint <main> [--instance <id>]");
       process.exit(1);
     }
@@ -93,7 +99,7 @@ export function createEntrypoint() {
     let channels: ChannelRegistry;
     let stores: StoreRegistry;
     try {
-      const result = await bootstrapChannels({ appDir: process.cwd() });
+      const result = await bootstrapChannels({ appDir: process.cwd(), modules: options.modules });
       channels = result.registry;
       stores = result.stores;
     } catch (err) {
@@ -110,7 +116,9 @@ export function createEntrypoint() {
       // which lives under `node_modules/tako.sh/dist/`.
       const mainPath = isAbsolute(parsed.main) ? parsed.main : resolve(process.cwd(), parsed.main);
       const mainUrl = pathToFileURL(mainPath).href;
-      const module = (await import(/* @vite-ignore */ mainUrl)) as { default?: unknown };
+      const module = options.app
+        ? await options.app()
+        : ((await import(/* @vite-ignore */ mainUrl)) as { default?: unknown });
       const defaultExport = module.default;
       if (typeof defaultExport === "function") {
         const readyable = defaultExport as ReadyableFetchHandler;
@@ -133,7 +141,7 @@ export function createEntrypoint() {
         throw new Error("App must export a default fetch function or { fetch } object.");
       }
     } catch (err) {
-      console.error(`Failed to import app from ${parsed.main}:`, err);
+      console.error(`Failed to import app from ${appLabel}:`, err);
       process.exit(1);
     }
 
@@ -141,7 +149,7 @@ export function createEntrypoint() {
       try {
         await userReady();
       } catch (err) {
-        console.error(`Failed to initialize app readiness from ${parsed.main}:`, err);
+        console.error(`Failed to initialize app readiness from ${appLabel}:`, err);
         process.exit(1);
       }
     }

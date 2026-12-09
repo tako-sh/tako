@@ -1,3 +1,4 @@
+import type { ModuleLoader } from "../tako/module-loaders";
 import { readdir, stat } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { join, parse } from "node:path";
@@ -15,8 +16,7 @@ export async function discoverChannels(dir: string): Promise<DiscoveredChannel[]
   if (!(await dirExists(dir))) return [];
 
   const entries = await readdir(dir, { withFileTypes: true });
-  const found: DiscoveredChannel[] = [];
-  const seenNames = new Map<string, string>();
+  const files: ModuleLoader[] = [];
 
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     if (entry.isDirectory()) {
@@ -30,7 +30,17 @@ export async function discoverChannels(dir: string): Promise<DiscoveredChannel[]
     if (parsed.name.startsWith(".") || parsed.name.startsWith("_")) continue;
 
     const url = pathToFileURL(join(dir, entry.name)).href;
-    const mod = (await import(/* @vite-ignore */ url)) as Record<string, unknown>;
+    files.push({ file: entry.name, load: () => import(/* @vite-ignore */ url) });
+  }
+  return loadChannels(files);
+}
+
+export async function loadChannels(entries: readonly ModuleLoader[]): Promise<DiscoveredChannel[]> {
+  const found: DiscoveredChannel[] = [];
+  const seenNames = new Map<string, string>();
+  for (const { file, load } of entries) {
+    const parsed = parse(file);
+    const mod = await load();
     const defaultExport = mod["default"];
 
     const definition: ChannelDefinition | undefined = isChannelExport(defaultExport)
@@ -41,15 +51,15 @@ export async function discoverChannels(dir: string): Promise<DiscoveredChannel[]
 
     if (!definition) {
       throw new Error(
-        `channel '${parsed.name}' (${entry.name}) must default-export a defineChannel() result`,
+        `channel '${parsed.name}' (${file}) must default-export a defineChannel() result`,
       );
     }
     if (seenNames.has(definition.channel)) {
       throw new Error(
-        `duplicate channel '${definition.channel}' in ${entry.name} (already declared by ${seenNames.get(definition.channel)})`,
+        `duplicate channel '${definition.channel}' in ${file} (already declared by ${seenNames.get(definition.channel)})`,
       );
     }
-    seenNames.set(definition.channel, entry.name);
+    seenNames.set(definition.channel, file);
 
     found.push({ name: definition.channel, fileStem: parsed.name, definition });
   }

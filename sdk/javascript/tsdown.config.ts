@@ -29,6 +29,7 @@ export default defineConfig([
       "gen-channel-types": "bin/gen-channel-types.ts",
       "gen-network-types": "bin/gen-network-types.ts",
       "gen-store-types": "bin/gen-store-types.ts",
+      "entrypoints/bun-release": "src/tako/entrypoints/bun-release.ts",
       "entrypoints/bun-server": "src/tako/entrypoints/bun-server.ts",
       "entrypoints/node-server": "src/tako/entrypoints/node-server.ts",
       "entrypoints/bun-worker": "src/tako/entrypoints/bun-worker.ts",

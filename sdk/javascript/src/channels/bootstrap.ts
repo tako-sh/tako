@@ -1,8 +1,9 @@
 import { join } from "node:path";
-import { discoverChannels } from "./discovery";
+import type { ModuleLoader } from "../tako/module-loaders";
+import { discoverChannels, loadChannels } from "./discovery";
 import { ChannelRegistry } from "../channels";
 import { resolveAppRootDir } from "../tako/app-root";
-import { discoverStores } from "../stores/discovery";
+import { discoverStores, loadStores } from "../stores/discovery";
 import { StoreRegistry } from "../stores/registry";
 
 const CHANNELS_DIRNAME = "channels";
@@ -16,6 +17,11 @@ export interface ChannelBootstrapOptions {
    * @defaultValue "src"
    */
   appRoot?: string;
+  modules?: {
+    channels: readonly ModuleLoader[];
+    presence: readonly ModuleLoader[];
+    stores: readonly ModuleLoader[];
+  } | undefined;
 }
 
 /** Result returned by {@link bootstrapChannels}. */
@@ -38,18 +44,23 @@ export async function bootstrapChannels(
   opts: ChannelBootstrapOptions,
 ): Promise<ChannelBootstrapResult> {
   const dir = join(resolveAppRootDir(opts.appDir, opts.appRoot), CHANNELS_DIRNAME);
-  const found = [
-    ...(await discoverChannels(dir)),
-    ...(await discoverChannels(join(resolveAppRootDir(opts.appDir, opts.appRoot), "presence"))),
-  ];
+  const found = opts.modules
+    ? [
+        ...(await loadChannels(opts.modules.channels)),
+        ...(await loadChannels(opts.modules.presence)),
+      ]
+    : [
+        ...(await discoverChannels(dir)),
+        ...(await discoverChannels(join(resolveAppRootDir(opts.appDir, opts.appRoot), "presence"))),
+      ];
   const registry = new ChannelRegistry();
   for (const { name, definition } of found) {
     registry.register(name, definition);
   }
   const stores = new StoreRegistry();
-  const discoveredStores = await discoverStores(
-    join(resolveAppRootDir(opts.appDir, opts.appRoot), "stores"),
-  );
+  const discoveredStores = opts.modules
+    ? await loadStores(opts.modules.stores)
+    : await discoverStores(join(resolveAppRootDir(opts.appDir, opts.appRoot), "stores"));
   for (const { store } of discoveredStores) {
     stores.register(store);
     registry.register(store.definition.channel, store.definition);

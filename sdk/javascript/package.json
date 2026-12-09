@@ -60,6 +60,10 @@
       "types": "./dist/nextjs.d.mts",
       "import": "./dist/nextjs.mjs"
     },
+    "./bun-release": {
+      "types": "./dist/entrypoints/bun-release.d.mts",
+      "import": "./dist/entrypoints/bun-release.mjs"
+    },
     "./internal": {
       "types": "./dist/internal.d.mts",
       "import": "./dist/internal.mjs"

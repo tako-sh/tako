@@ -243,12 +243,12 @@ test("readiness signal writes the bound port to a pipe fd instead of stdout", as
 
 test("bun-server entrypoint bootstraps from fd 3 before creating the entrypoint", async () => {
   const source = await readFile(
-    path.join(import.meta.dir, "..", "src", "tako", "entrypoints", "bun-server.ts"),
+    path.join(import.meta.dir, "..", "src", "tako", "bun-server.ts"),
     "utf8",
   );
 
   const bootstrapCall = source.indexOf("initBootstrapFromFd(readBootstrapData);");
-  const createCall = source.indexOf("createEntrypoint();");
+  const createCall = source.indexOf("createEntrypoint(", source.indexOf("const { run"));
 
   expect(bootstrapCall).toBeGreaterThanOrEqual(0);
   expect(createCall).toBeGreaterThanOrEqual(0);
@@ -258,14 +258,14 @@ test("bun-server entrypoint bootstraps from fd 3 before creating the entrypoint"
 test("production HTTP entrypoints install fatal error logging before boot", async () => {
   for (const entrypoint of ["bun-server.ts", "node-server.ts"]) {
     const source = await readFile(
-      path.join(import.meta.dir, "..", "src", "tako", "entrypoints", entrypoint),
+      path.join(import.meta.dir, "..", "src", "tako", entrypoint === "bun-server.ts" ? entrypoint : "entrypoints/" + entrypoint),
       "utf8",
     );
 
     const stdioCall = source.indexOf('installStdioBridge("app");');
     const errorCall = source.indexOf('installErrorHooks("app");');
     const consoleCall = source.indexOf('installConsoleBridge("app");');
-    const createCall = source.indexOf("createEntrypoint();");
+    const createCall = source.indexOf("createEntrypoint(", source.indexOf("const { run"));
 
     expect(stdioCall, entrypoint).toBeGreaterThanOrEqual(0);
     expect(errorCall, entrypoint).toBeGreaterThanOrEqual(0);
