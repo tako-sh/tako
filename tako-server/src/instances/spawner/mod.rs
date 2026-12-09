@@ -10,8 +10,7 @@ use super::{App, AppConfig, AppLaunch, Instance, InstanceError, InstanceEvent, I
 use health_probe::probe_endpoint_tcp;
 use readiness::{startup_timeout_detail, wait_for_ready};
 use spawn_command::{
-    build_container_env, build_instance_args, build_instance_env, spawn_child_process,
-    spawn_container_process,
+    build_container_env, build_instance_env, spawn_child_process, spawn_container_process,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -85,7 +84,6 @@ impl Spawner {
         );
 
         let env = build_instance_env(config, &instance, self.internal_socket.as_deref());
-        let extra_args = build_instance_args(&instance);
 
         #[cfg(unix)]
         let isolation = crate::isolation::app_process_isolation(&self.data_dir, &app_name)
@@ -94,7 +92,7 @@ impl Spawner {
         let (child, readiness_fd, bootstrap) = spawn_child_process(
             config,
             &env,
-            &extra_args,
+            &[],
             #[cfg(unix)]
             isolation,
             instance.internal_token(),

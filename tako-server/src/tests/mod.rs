@@ -28,7 +28,7 @@ fn empty_challenge_tokens() -> ChallengeTokens {
     Arc::new(parking_lot::RwLock::new(HashMap::new()))
 }
 
-fn write_release_manifest(
+pub(crate) fn write_release_manifest(
     release_dir: &Path,
     runtime: &str,
     main: &str,
@@ -49,32 +49,59 @@ fn write_release_manifest(
 
 fn write_release_manifest_with_app_dir(
     release_dir: &Path,
-    runtime: &str,
+    _runtime: &str,
     main: &str,
     start: &[&str],
-    install: Option<&str>,
+    _install: Option<&str>,
     idle_timeout: u32,
     app_dir: &str,
 ) {
+    let app = release_dir.join(app_dir);
+    std::fs::create_dir_all(&app).unwrap();
+    let mut args = Vec::new();
+    let program = if let Some((program, configured_args)) = start.split_first() {
+        args.extend(configured_args.iter().map(|arg| {
+            if *arg == "{main}" {
+                app.join(main).to_string_lossy().to_string()
+            } else {
+                arg.to_string()
+            }
+        }));
+        if *program == "python3" {
+            args.splice(
+                0..0,
+                ["-c".into(), "exec python3 \"$@\"".into(), "fixture".into()],
+            );
+            "/bin/sh"
+        } else {
+            program
+        }
+    } else {
+        "/bin/false"
+    };
+    let executable = app.join("fixture-http");
+    std::fs::copy(program, &executable).unwrap();
     let mut manifest = serde_json::json!({
         "protocol_version": tako_core::PROTOCOL_VERSION,
-        "runtime": runtime,
-        "main": main,
+        "release_kind": "native",
+        "native": {
+            "target": tako_core::native_release::NativeTarget::host().unwrap(),
+            "http": {
+                "executable": executable.strip_prefix(release_dir).unwrap(),
+                "args": args,
+            }
+        },
         "idle_timeout": idle_timeout,
         "app_dir": app_dir,
     });
-    if !start.is_empty() {
-        manifest["start"] =
-            serde_json::Value::Array(start.iter().map(|value| (*value).into()).collect());
+    let worker = app.join("fixture-worker");
+    if worker.is_file() {
+        manifest["native"]["workers"]["default"] = serde_json::json!({
+            "command": { "executable": worker.strip_prefix(release_dir).unwrap(), "args": ["600"] },
+            "workers": 0, "concurrency": 10,
+        });
     }
-    if let Some(install) = install {
-        manifest["install"] = install.into();
-    }
-    std::fs::write(
-        release_dir.join("app.json"),
-        serde_json::to_vec_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(release_dir.join("app.json"), manifest.to_string()).unwrap();
 }
 
 fn write_js_workflow_scaffold(release_dir: &Path) {
@@ -82,18 +109,16 @@ fn write_js_workflow_scaffold(release_dir: &Path) {
 }
 
 fn write_js_workflow_scaffold_at(release_dir: &Path, app_dir: &str) {
-    let app_path = if app_dir.is_empty() {
-        release_dir.to_path_buf()
-    } else {
-        release_dir.join(app_dir)
-    };
-    std::fs::create_dir_all(app_path.join("src").join("workflows")).unwrap();
-    std::fs::create_dir_all(app_path.join("node_modules/tako.sh/dist/entrypoints")).unwrap();
-    std::fs::write(
-        app_path.join("node_modules/tako.sh/dist/entrypoints/bun-worker.mjs"),
-        "export default {};",
-    )
-    .unwrap();
+    let app_path = release_dir.join(app_dir);
+    std::fs::create_dir_all(&app_path).unwrap();
+    std::fs::copy("/bin/sleep", app_path.join("fixture-worker")).unwrap();
+}
+
+pub(crate) fn mutate_release_manifest(release_dir: &Path, mutate: impl FnOnce(&mut Value)) {
+    let manifest = release_dir.join("app.json");
+    let mut value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    mutate(&mut value);
+    std::fs::write(manifest, value.to_string()).unwrap();
 }
 
 fn socket_ready(path: &Path) -> bool {

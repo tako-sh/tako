@@ -101,6 +101,7 @@ pub(super) fn common_https_port_for_servers(
     ports.all(|port| port == first).then_some(first)
 }
 
+#[cfg(test)]
 pub(super) fn format_build_stages_summary_for_output(
     stage_summary: &[String],
     target_label: Option<&str>,
@@ -111,6 +112,7 @@ pub(super) fn format_build_stages_summary_for_output(
     Some(format_build_stages_summary(stage_summary, target_label))
 }
 
+#[cfg(test)]
 pub(super) fn format_build_stages_summary(
     stage_summary: &[String],
     target_label: Option<&str>,
@@ -121,72 +123,10 @@ pub(super) fn format_build_stages_summary(
     }
 }
 
-pub(super) fn format_runtime_probe_message(target_label: Option<&str>) -> String {
-    match target_label {
-        Some(label) => format!("Resolving runtime version for {}", label),
-        None => "Resolving runtime version".to_string(),
-    }
-}
-
-pub(super) fn format_runtime_probe_success(target_label: Option<&str>) -> String {
-    match target_label {
-        Some(label) => format!("Runtime version resolved for {}", label),
-        None => "Runtime version resolved".to_string(),
-    }
-}
-
-pub(super) fn format_build_artifact_message(target_label: Option<&str>) -> String {
-    match target_label {
-        Some(label) => format!("Building artifact for {}", label),
-        None => "Building artifact".to_string(),
-    }
-}
-
-pub(super) fn format_build_artifact_success(target_label: Option<&str>) -> String {
-    match target_label {
-        Some(label) => format!("Artifact built for {}", label),
-        None => "Artifact built".to_string(),
-    }
-}
-
-pub(super) fn format_build_completed_message(target_label: Option<&str>) -> String {
-    match target_label {
-        Some(label) => format!("Built for {}", label),
-        None => "Built".to_string(),
-    }
-}
-
 pub(super) fn format_prepare_artifact_message(target_label: Option<&str>) -> String {
     match target_label {
         Some(label) => format!("Preparing artifact for {}", label),
         None => "Preparing artifact".to_string(),
-    }
-}
-
-pub(super) fn format_prepare_artifact_success(target_label: Option<&str>) -> String {
-    match target_label {
-        Some(label) => format!("Artifact prepared for {}", label),
-        None => "Artifact prepared".to_string(),
-    }
-}
-
-pub(super) fn format_artifact_cache_hit_message_for_output(target_label: Option<&str>) -> String {
-    match target_label {
-        Some(label) => format!("Artifact cache hit for {}", label),
-        None => "Artifact cache hit".to_string(),
-    }
-}
-
-pub(super) fn format_artifact_cache_invalid_message(
-    target_label: Option<&str>,
-    error: &str,
-) -> String {
-    match target_label {
-        Some(label) => format!(
-            "Artifact cache entry for {} is invalid ({}); rebuilding.",
-            label, error
-        ),
-        None => format!("Artifact cache entry is invalid ({}); rebuilding.", error),
     }
 }
 
@@ -201,13 +141,6 @@ pub(super) fn format_artifact_ready_message(
             label, artifact_path, artifact_size
         ),
         None => format!("Artifact ready: {} ({})", artifact_path, artifact_size),
-    }
-}
-
-pub(super) fn format_artifact_ready_message_for_output(target_label: Option<&str>) -> String {
-    match target_label {
-        Some(label) => format!("Artifact ready for {}", label),
-        None => "Artifact ready".to_string(),
     }
 }
 
@@ -340,31 +273,12 @@ pub(super) fn format_server_targets_summary(
     Some(format!("Server targets: {}", labels.join(", ")))
 }
 
-pub(super) fn should_use_unified_js_target_process(runtime_tool: &str) -> bool {
-    matches!(runtime_tool, "bun" | "node")
-}
-
 pub(super) fn shorten_commit(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
 pub(super) fn should_use_per_server_spinners(server_count: usize, interactive: bool) -> bool {
     interactive && server_count == 1
-}
-
-pub(super) fn should_use_local_build_spinners(interactive: bool) -> bool {
-    interactive
-}
-
-pub(super) fn format_bun_lockfile_preflight_error(detail: &str) -> String {
-    let normalized = detail.trim();
-    if normalized.contains("lockfile had changes, but lockfile is frozen") {
-        return "Bun lockfile check failed: package manifests and the Bun lockfile are out of sync. Run `bun install`, commit bun.lock/bun.lockb, then re-run `tako deploy`.".to_string();
-    }
-    if normalized.is_empty() {
-        return "Bun lockfile check failed with no output.".to_string();
-    }
-    format!("Bun lockfile check failed: {}", normalized)
 }
 
 pub(super) fn format_stage_label(stage_number: usize, stage_name: Option<&str>) -> String {

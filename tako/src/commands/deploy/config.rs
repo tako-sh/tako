@@ -8,8 +8,8 @@ use crate::config::{SecretsStore, ServerInventory, ServerTarget, TakoToml};
 use crate::output;
 
 use super::format::{
-    format_bun_lockfile_preflight_error, format_environment_not_found_error,
-    format_no_global_servers_error, format_no_servers_for_env_error, format_server_mapping_option,
+    format_environment_not_found_error, format_no_global_servers_error,
+    format_no_servers_for_env_error, format_server_mapping_option,
     format_server_target_metadata_error,
 };
 
@@ -213,12 +213,21 @@ pub(super) fn persist_server_env_mapping(
 pub(super) async fn refresh_native_build_targets(
     servers: &mut ServerInventory,
     server_names: &[String],
+    require_bun: bool,
 ) -> Result<(), String> {
     let mut tasks = tokio::task::JoinSet::new();
     for name in server_names {
-        let Some(server) = servers.get(name).filter(|server| server.native.is_some()) else {
+        let Some(server) = servers.get(name) else {
             continue;
         };
+        if server.native.is_none() {
+            if require_bun {
+                return Err(format!(
+                    "{name}: Cannot verify the Bun executable target. Upgrade Tako on this server before deploying."
+                ));
+            }
+            continue;
+        }
         let target = server.management_target();
         let name = name.clone();
         tasks.spawn(async move {
@@ -234,7 +243,14 @@ pub(super) async fn refresh_native_build_targets(
                 "native server build target",
             )
             .map_err(|error| format!("{name}: {error}"))?;
-            let target = ServerTarget::normalized(&info.arch, &info.libc)?;
+            let target = ServerTarget::normalized(&info.arch, &info.libc).map_err(|error| format!("{name}: {error}"))?;
+            if require_bun {
+                let expected = tako_core::native_release::NativeTarget::from_linux(&target.arch, &target.libc)
+                    .ok_or_else(|| format!("{name}: Unsupported Bun target {}", target.label()))?;
+                if info.bun_executable_target.as_deref() != Some(expected.bun_target()) {
+                    return Err(format!("{name}: Bun target {} is unavailable. Upgrade Tako and verify the glibc and CPU requirements, or deploy with Docker.", expected.bun_target()));
+                }
+            }
             Ok::<_, String>((name, target, info.http_port))
         });
     }
@@ -336,35 +352,6 @@ pub(super) fn resolve_build_preset_ref(
         return qualify_runtime_local_preset_ref(runtime, preset_ref);
     }
     Ok(runtime.default_preset().to_string())
-}
-
-pub(super) fn should_run_bun_lockfile_preflight(runtime_adapter: BuildAdapter) -> bool {
-    runtime_adapter == BuildAdapter::Bun
-}
-
-pub(super) fn has_bun_lockfile(workspace_root: &Path) -> bool {
-    workspace_root.join("bun.lock").is_file() || workspace_root.join("bun.lockb").is_file()
-}
-
-pub(super) fn run_bun_lockfile_preflight(workspace_root: &Path) -> Result<bool, String> {
-    if !has_bun_lockfile(workspace_root) {
-        return Ok(false);
-    }
-
-    let output = std::process::Command::new("sh")
-        .args(["-lc", "bun install --frozen-lockfile --lockfile-only"])
-        .current_dir(workspace_root)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("Failed to run Bun lockfile check: {e}"))?;
-    if output.status.success() {
-        return Ok(true);
-    }
-
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let detail = if stderr.is_empty() { stdout } else { stderr };
-    Err(format_bun_lockfile_preflight_error(&detail))
 }
 
 /// Recheck the fixed release snapshot after publication has merged concurrent

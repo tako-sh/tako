@@ -40,6 +40,7 @@ pub struct WorkerLane {
     pub name: String,
     pub workers: u32,
     pub concurrency: u32,
+    pub command: Option<Vec<OsString>>,
 }
 
 /// Static configuration for a single app's workers.
@@ -53,7 +54,7 @@ pub struct WorkerSpec {
     pub concurrency: u32,
     /// Idle-exit timeout for scale-to-zero workers (ms). `0` = never exit.
     pub idle_timeout_ms: u64,
-    /// Program + args. E.g. `["bun", "/path/to/tako-worker.mjs"]`.
+    /// Default program and arguments for lanes without a command override.
     pub command: Vec<OsString>,
     /// Working directory for the worker process.
     pub cwd: PathBuf,
@@ -87,6 +88,7 @@ impl WorkerSpec {
                 name: "default".into(),
                 workers: self.workers,
                 concurrency: self.concurrency,
+                command: None,
             }]
         } else {
             self.lanes.clone()
@@ -446,7 +448,7 @@ impl WorkerSupervisor {
         state: &mut State,
         lane: &WorkerLane,
     ) -> Result<(), SupervisorError> {
-        let mut iter = self.spec.command.iter();
+        let mut iter = lane.command.as_ref().unwrap_or(&self.spec.command).iter();
         let program = iter.next().ok_or(SupervisorError::EmptyCommand)?;
         let args: Vec<&OsString> = iter.collect();
 
@@ -466,7 +468,7 @@ impl WorkerSupervisor {
             })
             .stdin(Stdio::null())
             .env_clear();
-        // Preserve PATH (needed to find `bun`/`node`/etc.) + inherit HOME.
+        // Preserve PATH and HOME for application code and development workers.
         for key in ["PATH", "HOME"] {
             if let Ok(v) = std::env::var(key) {
                 cmd.env(key, v);
@@ -627,6 +629,7 @@ pub fn workflow_lanes_from_dir(
             name,
             workers,
             concurrency,
+            command: None,
         })
         .collect()
 }

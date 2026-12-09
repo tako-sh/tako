@@ -22,22 +22,6 @@ fn deploy_chat_app(server: &TestServer) {
         .join("releases")
         .join("v1");
     fs::create_dir_all(&app_dir).unwrap();
-    fs::create_dir_all(app_dir.join("node_modules/tako.sh/dist/entrypoints")).unwrap();
-    fs::write(
-        app_dir.join("package.json"),
-        r#"{"name":"chat-app","scripts":{"dev":"bun run index.ts"}}"#,
-    )
-    .unwrap();
-    fs::write(
-        app_dir.join("node_modules/tako.sh/dist/entrypoints/bun-server.mjs"),
-        "await import(process.argv[2]);",
-    )
-    .unwrap();
-    fs::write(
-            app_dir.join("app.json"),
-            r#"{"protocol_version":0,"runtime":"bun","runtime_version":"test","main":"index.ts","idle_timeout":300,"install":"true","start":["bun","{main}"]}"#,
-        )
-        .unwrap();
     fs::write(
         app_dir.join("index.ts"),
         r#"
@@ -135,6 +119,7 @@ closeSync(4);
 "#,
     )
     .unwrap();
+    crate::support::package_bun_fixture(&app_dir, "index.ts", 300);
 
     let deploy_cmd = serde_json::json!({
         "command": "deploy",

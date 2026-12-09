@@ -1,14 +1,10 @@
-use crate::app_command::{ReleaseKind, command_from_manifest, load_release_manifest, safe_subdir};
+use crate::app_command::{ReleaseKind, load_release_manifest};
 use crate::container_runtime::{build_release_image, image_tag_for_manifest};
 use crate::instances::{AppConfig, AppLaunch};
 use crate::socket::{AppState, BuildStatus, InstanceState, InstanceStatus};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
 use std::time::Duration;
-#[cfg(unix)]
-use tako_spawn::ProcessIsolation;
-use tokio::process::Command as TokioCommand;
 
 pub(crate) const TAKO_APP_DATA_DIR_ENV: &str = "TAKO_DATA_DIR";
 pub(crate) const TAKO_SHARED_DATA_DIR_ENV: &str = "TAKO_SHARED_DATA_DIR";
@@ -202,7 +198,6 @@ pub(crate) fn release_app_path(data_dir: &Path, config: &AppConfig) -> PathBuf {
 pub(crate) fn apply_release_runtime_to_config(
     config: &mut AppConfig,
     release_path: PathBuf,
-    runtime_bin: Option<&str>,
 ) -> Result<(), String> {
     let manifest = load_release_manifest(&release_path)?;
     if config.compose.is_some() && manifest.release_kind != ReleaseKind::Compose {
@@ -244,14 +239,15 @@ pub(crate) fn apply_release_runtime_to_config(
             port: manifest.container_options.port,
         };
     } else {
-        config.command = command_from_manifest(&manifest, &release_path, runtime_bin)?;
+        manifest.validate_native(&release_path)?;
+        let native = manifest.native()?;
+        config.command = native.http.resolve(&release_path, native.target)?;
         config.launch = AppLaunch::Native;
     }
+    config.path = manifest.working_dir(&release_path)?;
     config.env_vars = manifest.env_vars;
     config.images = manifest.images;
     config.idle_timeout = Duration::from_secs(u64::from(manifest.idle_timeout));
-    config.path = safe_subdir(&release_path, &manifest.app_dir)
-        .map_err(|e| format!("Invalid app_dir in manifest: {e}"))?;
     Ok(())
 }
 
@@ -290,224 +286,18 @@ fn derive_build_state(instances: &[InstanceStatus]) -> AppState {
     AppState::Stopped
 }
 
-#[cfg(unix)]
-fn install_release_process_isolation(cmd: &mut TokioCommand, isolation: Option<ProcessIsolation>) {
-    let Some(isolation) = isolation else {
-        return;
-    };
-    unsafe {
-        cmd.pre_exec(move || tako_spawn::install_process_isolation(&isolation));
-    }
-}
-
 pub(crate) async fn prepare_release_runtime(
     release_dir: &Path,
     env: &HashMap<String, String>,
-    data_dir: &Path,
-    #[cfg(unix)] isolation: Option<ProcessIsolation>,
-) -> Result<Option<String>, String> {
+) -> Result<(), String> {
     crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
     let manifest = load_release_manifest(release_dir)?;
-    if manifest.release_kind == ReleaseKind::Compose {
-        crate::compose_runtime::prepare(release_dir, &manifest, env).await?;
-        return Ok(None);
-    }
-    if manifest.release_kind == ReleaseKind::Container {
-        build_release_image(release_dir, &manifest).await?;
-        return Ok(None);
-    }
-
-    let runtime = &manifest.runtime;
-    if manifest.start.is_some() {
-        return Ok(None);
-    }
-    if runtime.trim().is_empty() {
-        return Err(format!(
-            "deploy manifest {} has empty runtime field",
-            release_dir.join("app.json").display()
-        ));
-    }
-
-    if manifest.runtime_version.is_none() {
-        tracing::warn!(runtime = %runtime, "Could not detect runtime version; using latest. Pin a version with runtime_version in tako.toml");
-    }
-    let runtime_bin = crate::version_manager::install_and_resolve(
-        runtime,
-        manifest.runtime_version.as_deref(),
-        data_dir,
-    )
-    .await?;
-
-    let mut install_env = env.clone();
-    let mut path_dirs: Vec<String> = Vec::new();
-    if let Some(ref bin) = runtime_bin
-        && let Some(bin_dir) = Path::new(bin).parent()
-    {
-        path_dirs.push(bin_dir.display().to_string());
-    }
-
-    if let Some(ref pm) = manifest.package_manager
-        && pm != runtime
-    {
-        let pm_bin = crate::version_manager::install_and_resolve(
-            pm,
-            manifest.package_manager_version.as_deref(),
-            data_dir,
-        )
-        .await?;
-        if let Some(ref bin) = pm_bin
-            && let Some(bin_dir) = Path::new(bin).parent()
-        {
-            path_dirs.push(bin_dir.display().to_string());
-        }
-    }
-
-    if !path_dirs.is_empty() {
-        let current_path =
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
-        path_dirs.push(current_path);
-        install_env.insert("PATH".to_string(), path_dirs.join(":"));
-    }
-
-    let app_dir = safe_subdir(release_dir, &manifest.app_dir)
-        .map_err(|e| format!("Invalid app_dir in manifest: {e}"))?;
-    let install_dir = safe_subdir(release_dir, &manifest.install_dir)
-        .map_err(|e| format!("Invalid install_dir in manifest: {e}"))?;
-    let ctx = tako_runtime::PluginContext {
-        project_dir: &app_dir,
-        package_manager: manifest.package_manager.as_deref(),
-    };
-    if let Some(def) = tako_runtime::runtime_def_for(runtime, Some(&ctx))
-        && let Some(install_cmd) = &def.package_manager.install
-    {
-        tracing::info!(runtime = %runtime, install_dir = %install_dir.display(), "Running production install: {}", install_cmd);
-        let output = run_production_install_command(
-            install_cmd.as_str(),
-            &install_dir,
-            &install_env,
-            #[cfg(unix)]
-            isolation.clone(),
-        )
-        .await?;
-        if !output.status.success() {
-            return Err(format_process_failure(
-                "production install",
-                output.status,
-                &output.stdout,
-                &output.stderr,
-            ));
-        }
-    }
-
-    Ok(runtime_bin)
-}
-
-async fn run_production_install_command(
-    install_cmd: &str,
-    install_dir: &Path,
-    install_env: &HashMap<String, String>,
-    #[cfg(unix)] isolation: Option<ProcessIsolation>,
-) -> Result<std::process::Output, String> {
-    crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
-    let mut cmd = TokioCommand::new("sh");
-    #[cfg(unix)]
-    cmd.process_group(0);
-    cmd.args(["-c", install_cmd])
-        .current_dir(install_dir)
-        .env_clear();
-    for key in ["PATH", "HOME"] {
-        if let Ok(value) = std::env::var(key) {
-            cmd.env(key, value);
-        }
-    }
-    cmd.envs(install_env);
-    #[cfg(unix)]
-    install_release_process_isolation(&mut cmd, isolation);
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to run production install: {e}"))?;
-    let output =
-        crate::process_output::capture(child, Some(crate::process_output::PREPARATION_TIMEOUT))
+    match manifest.release_kind {
+        ReleaseKind::Native => manifest.validate_native(release_dir),
+        ReleaseKind::Container => build_release_image(release_dir, &manifest)
             .await
-            .map_err(|e| format!("Failed to run production install: {e}"))?;
-    Ok(std::process::Output {
-        status: output
-            .status
-            .ok_or("Production install timed out after 600 seconds")?,
-        stdout: output.stdout,
-        stderr: output.stderr,
-    })
-}
-
-pub(crate) async fn resolve_release_runtime_bin(
-    release_dir: &Path,
-    data_dir: &Path,
-) -> Result<Option<String>, String> {
-    crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
-    let manifest = load_release_manifest(release_dir)?;
-    if manifest.release_kind != ReleaseKind::Native {
-        return Ok(None);
-    }
-
-    let runtime = &manifest.runtime;
-    if manifest.start.is_some() {
-        return Ok(None);
-    }
-    if runtime.trim().is_empty() {
-        return Err(format!(
-            "deploy manifest {} has empty runtime field",
-            release_dir.join("app.json").display()
-        ));
-    }
-
-    let runtime_bin = crate::version_manager::install_and_resolve(
-        runtime,
-        manifest.runtime_version.as_deref(),
-        data_dir,
-    )
-    .await?;
-
-    Ok(runtime_bin)
-}
-
-fn format_process_failure(
-    context: &str,
-    status: ExitStatus,
-    stdout: &[u8],
-    stderr: &[u8],
-) -> String {
-    let status_text = match status.code() {
-        Some(code) => format!("exit code {code}"),
-        None => "terminated by signal".to_string(),
-    };
-
-    let stderr_text = String::from_utf8_lossy(stderr).trim().to_string();
-    let stdout_text = String::from_utf8_lossy(stdout).trim().to_string();
-    let detail = if !stderr_text.is_empty() {
-        stderr_text
-    } else {
-        stdout_text
-    };
-
-    if detail.is_empty() {
-        return format!("{context} ({status_text})");
-    }
-
-    let preview: String = detail
-        .chars()
-        .rev()
-        .take(400)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    if detail.chars().count() > 400 {
-        format!("{context} ({status_text}): ...{preview}")
-    } else {
-        format!("{context} ({status_text}): {preview}")
+            .map(|_| ()),
+        ReleaseKind::Compose => crate::compose_runtime::prepare(release_dir, &manifest, env).await,
     }
 }
 

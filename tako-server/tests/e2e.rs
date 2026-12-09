@@ -6,6 +6,8 @@
 //! - host/path routing (when `TAKO_E2E=1` and Bun is available)
 //! - rolling deploy path (when `TAKO_E2E=1` and Bun is available)
 
+mod support;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -274,27 +276,8 @@ impl E2EEnvironment {
             .join("releases")
             .join(version);
         fs::create_dir_all(&app_dir).unwrap();
-        fs::create_dir_all(app_dir.join("node_modules/tako.sh/dist/entrypoints")).unwrap();
-
-        fs::write(
-            app_dir.join("package.json"),
-            format!(
-                r#"{{"name":"{}","scripts":{{"dev":"bun run index.ts"}}}}"#,
-                app
-            ),
-        )
-        .unwrap();
-        fs::write(
-            app_dir.join("node_modules/tako.sh/dist/entrypoints/bun-server.mjs"),
-            "await import(process.argv[2]);",
-        )
-        .unwrap();
-        fs::write(
-            app_dir.join("app.json"),
-            r#"{"protocol_version":0,"runtime":"bun","main":"index.ts","idle_timeout":300,"install":"true","start":["bun","{main}"]}"#,
-        )
-        .unwrap();
         fs::write(app_dir.join("index.ts"), code).unwrap();
+        support::package_bun_fixture(&app_dir, "index.ts", 300);
         app_dir
     }
 

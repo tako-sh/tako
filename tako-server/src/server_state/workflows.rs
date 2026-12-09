@@ -14,19 +14,11 @@ impl ServerState {
     /// worker runtime follows the current release and its current secrets. If a
     /// new release drops the configured workflows directory, any previously
     /// managed worker is drained and removed.
-    pub(crate) async fn sync_app_workflows(
-        &self,
-        app_name: &str,
-        release_path: &std::path::Path,
-        runtime_bin_path: Option<&str>,
-    ) {
+    pub(crate) async fn sync_app_workflows(&self, app_name: &str, release_path: &std::path::Path) {
         if self.is_draining() {
             return;
         }
-        if let Err(error) = self
-            .try_sync_app_workflows(app_name, release_path, runtime_bin_path)
-            .await
-        {
+        if let Err(error) = self.try_sync_app_workflows(app_name, release_path).await {
             tracing::warn!(app = app_name, %error, "Failed to synchronize workflows");
         }
     }
@@ -35,7 +27,6 @@ impl ServerState {
         &self,
         app_name: &str,
         release_path: &std::path::Path,
-        runtime_bin_path: Option<&str>,
     ) -> Result<(), StateStoreError> {
         let secrets = self.state_store.get_secrets(app_name)?;
         let storages = self.state_store.get_storages(app_name)?;
@@ -44,7 +35,6 @@ impl ServerState {
             .prepare_app_workflows(
                 app_name,
                 release_path,
-                runtime_bin_path,
                 WorkflowBindings {
                     secrets: &secrets,
                     storages: &storages,
@@ -68,7 +58,6 @@ impl ServerState {
         &self,
         app_name: &str,
         release_path: &std::path::Path,
-        runtime_bin_path: Option<&str>,
         bindings: WorkflowBindings<'_>,
         activation: ScheduleActivation,
     ) -> Result<Option<PreparedWorkflow>, StateStoreError> {
@@ -79,7 +68,7 @@ impl ServerState {
                 return Err(StateStoreError::InvalidData(e.to_string()));
             }
         };
-        let app_path = match crate::app_command::safe_subdir(release_path, &manifest.app_dir) {
+        let app_path = match manifest.working_dir(release_path) {
             Ok(path) => path,
             Err(e) => {
                 tracing::warn!(app = app_name, error = %e, "Skipping workflow engine: invalid app_dir in manifest");
@@ -117,8 +106,9 @@ impl ServerState {
         worker_env.insert("TAKO_BUILD".into(), build.to_string());
         inject_app_data_dir_env(&mut worker_env, &data_paths);
 
-        let worker_command = match manifest.runtime.as_str() {
-            "container" => {
+        let mut workflow_lanes = Vec::new();
+        let worker_command = match manifest.release_kind {
+            crate::app_command::ReleaseKind::Container => {
                 let Some(run) = manifest.workflow_run.as_deref() else {
                     return Ok(None);
                 };
@@ -176,81 +166,40 @@ impl ServerState {
                     .chain(args.into_iter().map(std::ffi::OsString::from))
                     .collect()
             }
-            "go" => {
-                let Some(worker_main) = manifest.workflow_worker_main.as_deref() else {
-                    return Ok(None);
-                };
-                let worker_bin = app_path.join(worker_main);
-                if !worker_bin.exists() {
-                    tracing::warn!(
-                        app = app_name,
-                        path = %worker_bin.display(),
-                        "Skipping workflow engine: Go worker binary not found in release"
-                    );
-                    return Err(StateStoreError::InvalidData(
-                        "Go worker binary not found in release".into(),
-                    ));
-                }
-                match runtime_bin_path {
-                    Some(bin) => vec![std::ffi::OsString::from(bin), worker_bin.into()],
-                    None => vec![worker_bin.into()],
-                }
-            }
-            _ => {
-                let js_app_root = worker_env
-                    .get("TAKO_APP_ROOT")
-                    .map(String::as_str)
-                    .filter(|root| !root.trim().is_empty())
-                    .unwrap_or("src");
-                let workflows_dir = if js_app_root == "." {
-                    app_path.join("workflows")
-                } else {
-                    app_path.join(js_app_root).join("workflows")
-                };
-                if !workflows_dir.is_dir() {
+            crate::app_command::ReleaseKind::Native => {
+                let native = manifest.native().map_err(StateStoreError::InvalidData)?;
+                let workers = native.workers_for_server(self.runtime.server_name.as_deref());
+                if workers.is_empty() {
                     return Ok(None);
                 }
-
-                let worker_entry = app_path
-                    .join("node_modules")
-                    .join("tako.sh")
-                    .join("dist")
-                    .join("entrypoints")
-                    .join("bun-worker.mjs");
-                if !worker_entry.exists() {
-                    tracing::warn!(
-                        app = app_name,
-                        path = %worker_entry.display(),
-                        "Skipping workflow engine: worker entrypoint not found in release"
-                    );
-                    return Err(StateStoreError::InvalidData(
-                        "worker entrypoint not found in release".into(),
-                    ));
+                manifest
+                    .validate_native(release_path)
+                    .map_err(StateStoreError::InvalidData)?;
+                worker_env.remove("TAKO_BOOTSTRAP_DATA");
+                worker_env.insert(
+                    tako_core::native_release::TAKO_RELEASE_ROLE.into(),
+                    "worker".into(),
+                );
+                for (name, worker) in workers {
+                    let command = worker
+                        .command
+                        .resolve(release_path, native.target)
+                        .map_err(StateStoreError::InvalidData)?
+                        .into_iter()
+                        .map(std::ffi::OsString::from)
+                        .collect();
+                    workflow_lanes.push(tako_workflows::WorkerLane {
+                        name: name.clone(),
+                        workers: worker.workers,
+                        concurrency: worker.concurrency,
+                        command: Some(command),
+                    });
                 }
-
-                let runtime_bin = runtime_bin_path
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| std::path::PathBuf::from("bun"));
-                vec![runtime_bin.into(), worker_entry.into()]
+                Vec::new()
             }
+            crate::app_command::ReleaseKind::Compose => return Ok(None),
         };
-        let workflow_lanes = match manifest.runtime.as_str() {
-            "go" | "container" => Vec::new(),
-            _ => {
-                let js_app_root = worker_env
-                    .get("TAKO_APP_ROOT")
-                    .map(String::as_str)
-                    .filter(|root| !root.trim().is_empty())
-                    .unwrap_or("src");
-                let workflows_dir = if js_app_root == "." {
-                    app_path.join("workflows")
-                } else {
-                    app_path.join(js_app_root).join("workflows")
-                };
-                crate::workflows::workflow_lanes_from_dir(&workflows_dir, 0, 500)
-            }
-        };
-        let isolation = if manifest.runtime == "container" {
+        let isolation = if manifest.release_kind == crate::app_command::ReleaseKind::Container {
             None
         } else {
             match crate::isolation::app_process_isolation(&self.runtime.data_dir, app_name) {

@@ -536,7 +536,7 @@ async fn successful_deploy_resets_the_backoff() {
             path.join("app.json"),
             serde_json::to_vec(&serde_json::json!({
                 "protocol_version": tako_core::PROTOCOL_VERSION,
-                "runtime": "node",
+                "release_kind": "container",
                 "main": "index.js",
                 "idle_timeout": 300,
                 "app_dir": "",
@@ -572,11 +572,7 @@ async fn successful_deploy_resets_the_backoff() {
 
     // A failed deploy keeps the history of the release that keeps running.
     let broken = release("v2");
-    std::fs::write(
-        broken.join("app.json"),
-        r#"{"protocol_version":0,"runtime":"node","main":"index.js","idle_timeout":300,"start":["/bin/sh","-c","exit 1"]}"#,
-    )
-    .unwrap();
+    crate::tests::write_release_manifest(&broken, "native", "", &["/bin/false"], None, 300);
     let response = state.handle_command(deploy("v2", broken)).await;
     assert!(!response.is_ok());
     assert!(app.recovery_status().is_some());
@@ -740,7 +736,7 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
         release_dir.join("app.json"),
         serde_json::to_vec(&serde_json::json!({
             "protocol_version": tako_core::PROTOCOL_VERSION,
-            "runtime": "node",
+            "release_kind": "container",
             "main": "index.js",
             "idle_timeout": 300,
             "app_dir": "",
@@ -754,9 +750,10 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
             &name,
             "v1",
             &release_path,
-            "true",
+            Some("true"),
             HashMap::new(),
             HashMap::new(),
+            None,
             false,
         )
     };

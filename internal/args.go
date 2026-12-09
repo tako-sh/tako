@@ -45,6 +45,9 @@ func ParseConfigFrom(args []string, getenv func(string) string, bootstrap *Boots
 		}
 	}
 
+	if instance := getenv("TAKO_INSTANCE_ID"); instance != "" {
+		cfg.InstanceID = instance
+	}
 	cfg.Version = getenv("TAKO_BUILD")
 	cfg.AppName = getenv("TAKO_APP_NAME")
 	if host := getenv("HOST"); host != "" {

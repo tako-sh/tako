@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::app::require_app_name_from_config_path;
-use crate::build::{BuildAdapter, PresetGroup, js};
+use crate::build::BuildAdapter;
 use crate::commands::project_context;
 use crate::config::{SecretsStore, ServerEntry, ServerInventory, ServerTarget, TakoToml};
 use crate::output;
@@ -29,15 +29,13 @@ use config::{
     confirm_production_deploy, has_multiple_deploy_targets, required_env_routes,
     resolve_build_preset_ref, resolve_deploy_environment, resolve_deploy_server_names,
     resolve_deploy_server_names_with_setup, resolve_deploy_server_targets,
-    resolve_effective_build_adapter, run_bun_lockfile_preflight, should_run_bun_lockfile_preflight,
-    validate_runtime_state_storage_for_deploy,
+    resolve_effective_build_adapter, validate_runtime_state_storage_for_deploy,
 };
 use format::{
     common_https_port_for_servers, format_build_plan_target_label, format_parallel_deploy_step,
     format_partial_failure_error, format_preflight_complete_message, format_server_deploy_failure,
     format_server_deploy_success, format_server_not_found_error, format_server_targets_summary,
     format_servers_summary, print_deploy_summary_with_https_port, should_use_per_server_spinners,
-    should_use_unified_js_target_process,
 };
 use preflight::run_server_preflight_checks;
 #[cfg(test)]
@@ -68,14 +66,15 @@ struct DeployConfig {
     main: String,
     use_unified_target_process: bool,
 
-    /// Resolved release command (None when no release step). Sent only
-    /// to the leader server; followers wait on the result.
+    /// Configured release command, used to schedule the leader hook.
     release_command: Option<String>,
+    configure_bindings: bool,
 
     /// Server name that runs the release command. Always
     /// `target_servers.first()` — kept here so per-server code can
     /// compare without re-deriving.
     leader_server: String,
+    server_count: usize,
 }
 
 #[derive(Clone)]
@@ -142,9 +141,12 @@ impl DeployConfig {
             app: self.app_name.clone(),
             version: self.version.clone(),
             path: release_dir.to_string(),
-            command_line: command_line.clone(),
+            command_line: self
+                .use_unified_target_process
+                .then(|| command_line.clone()),
             vars: HashMap::new(),
             secrets: self.secrets.clone(),
+            storages: self.configure_bindings.then(|| self.storages.clone()),
             force: self.force,
         })
     }
@@ -238,22 +240,21 @@ async fn run_async(
 
     let source_root = source_bundle_root(&project_dir, preflight_runtime_adapter.id());
 
-    if !output::is_dry_run() && preflight_runtime_adapter.preset_group() == PresetGroup::Js {
-        js::write_generated_files_with_schemas(
-            &project_dir,
-            preflight_runtime_adapter,
-            &tako_config,
-            Some(&env),
-            false,
-        )?;
+    if !is_container_release
+        && tako_config
+            .preset
+            .as_deref()
+            .is_some_and(|preset| preset.split('@').next() == Some("nextjs"))
+    {
+        return Err("The nextjs preset requires a Node.js image for deployment. Set container = \"Dockerfile\" or configure Compose.".into());
     }
-
-    if !output::is_dry_run() && should_run_bun_lockfile_preflight(preflight_runtime_adapter) {
-        output::with_spinner_silent("Checking Bun lockfile", || {
-            let _t = output::timed("Bun lockfile check");
-            run_bun_lockfile_preflight(&source_root)
-        })
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    if !is_container_release && preflight_runtime_adapter == BuildAdapter::Node {
+        let setting = if tako_config.runtime.is_some() {
+            "runtime = \"node\""
+        } else {
+            "Detected Node.js"
+        };
+        return Err(format!("{setting} cannot produce a native release. Set container = \"Dockerfile\" or configure Compose, or port to Bun and set runtime = \"bun\".").into());
     }
 
     // Skip confirmation when the target is unambiguous: the user passed
@@ -352,7 +353,12 @@ async fn run_async(
         return Ok(());
     }
 
-    config::refresh_native_build_targets(&mut servers, &server_names).await?;
+    config::refresh_native_build_targets(
+        &mut servers,
+        &server_names,
+        preflight_runtime_adapter == BuildAdapter::Bun,
+    )
+    .await?;
     let server_targets = resolve_deploy_server_targets(&servers, &server_names)
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     tracing::debug!("{}", format_servers_summary(&server_names));
@@ -388,14 +394,13 @@ async fn run_async(
         }
     }
 
-    let use_unified_js_target_process = is_container_release
-        || should_use_unified_js_target_process(preflight_runtime_adapter.id());
+    let use_unified_target_process = is_container_release;
     if let Some(server_targets_summary) =
-        format_server_targets_summary(&server_targets, use_unified_js_target_process)
+        format_server_targets_summary(&server_targets, use_unified_target_process)
     {
         tracing::debug!("{}", server_targets_summary);
     }
-    let build_groups = build_artifact_target_groups(&server_targets, use_unified_js_target_process);
+    let build_groups = build_artifact_target_groups(&server_targets, use_unified_target_process);
 
     // Check the secrets key now, before starting the task tree, so missing-key
     // errors are shown against a clean terminal instead of being overpainted by
@@ -549,7 +554,7 @@ async fn run_async(
         deploy_storages,
         deploy_ssl,
         deploy_backup,
-        use_unified_target_process: use_unified_js_target_process,
+        use_unified_target_process,
         artifacts_by_target,
     } = build_result.expect("build result should be present");
 
@@ -575,9 +580,11 @@ async fn run_async(
         force,
         secrets_hash,
         main: manifest_main,
-        use_unified_target_process: use_unified_js_target_process,
+        use_unified_target_process,
         release_command,
+        configure_bindings,
         leader_server,
+        server_count: server_names.len(),
     });
     let target_by_server: HashMap<String, ServerTarget> = server_targets.into_iter().collect();
 
@@ -621,6 +628,8 @@ async fn run_async(
         (None, None)
     };
     let leader_server_name = deploy_config.leader_server.clone();
+    let (prepared_tx, prepared_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut prepared_rx = Some(prepared_rx);
 
     // Spawn parallel deploy tasks
     let mut handles = Vec::new();
@@ -640,6 +649,14 @@ async fn run_async(
             None
         };
 
+        let preparation = if deploy_config.release_command.is_none() {
+            None
+        } else if is_leader {
+            prepared_rx.take().map(remote::ReleasePreparation::Leader)
+        } else {
+            Some(remote::ReleasePreparation::Follower(prepared_tx.clone()))
+        };
+
         let span = output::scope(&server_name);
         let handle = tokio::spawn(
             async move {
@@ -653,6 +670,7 @@ async fn run_async(
                     task_tree,
                     release_tx_for_task,
                     release_rx_for_task,
+                    preparation,
                 )
                 .await;
                 (server_name, server, result)
@@ -661,6 +679,8 @@ async fn run_async(
         );
         handles.push(handle);
     }
+
+    drop(prepared_tx);
 
     // Collect results
     let mut errors = Vec::new();

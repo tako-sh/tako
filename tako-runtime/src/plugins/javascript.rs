@@ -2,9 +2,8 @@ use std::path::{Path, PathBuf};
 
 use crate::plugin::{PluginContext, RuntimePlugin};
 use crate::types::{
-    DownloadDef, EntrypointDef, EnvsDef, ExtractDef, LocalEvalDef, LocalRunDef, LocalScriptDef,
-    ManifestMainDef, PackageManagerDef, PackageManagerDevDef, PresetDef, RuntimeDef, ServerDef,
-    SymlinkDef, VersionSourceDef,
+    EntrypointDef, EnvsDef, LocalEvalDef, LocalRunDef, LocalScriptDef, ManifestMainDef,
+    PackageManagerDef, PackageManagerDevDef, PresetDef, RuntimeDef,
 };
 
 // ── Shared JS constants ────────────────────────────────────────────
@@ -173,24 +172,6 @@ fn resolve_pm(ctx: &PluginContext, default: PackageManager) -> PackageManager {
 
 // ── Package manager → commands ─────────────────────────────────────
 
-fn pm_install_production(pm: &PackageManager) -> String {
-    match pm {
-        PackageManager::Bun => "bun install --production".to_string(),
-        PackageManager::Npm => {
-            "npm ci --omit=dev 2>/dev/null || npm install --omit=dev".to_string()
-        }
-        PackageManager::Pnpm => {
-            // npm ships with node (full distribution extracted). Install pnpm if needed.
-            "(command -v pnpm >/dev/null 2>&1 || npm install -g pnpm) && pnpm install --prod"
-                .to_string()
-        }
-        PackageManager::Yarn => {
-            "(command -v yarn >/dev/null 2>&1 || npm install -g yarn) && yarn install --production"
-                .to_string()
-        }
-    }
-}
-
 fn pm_install_dev(pm: &PackageManager) -> String {
     match pm {
         PackageManager::Bun => "bun install".to_string(),
@@ -322,7 +303,6 @@ fn build_package_manager_def(pm: &PackageManager) -> PackageManagerDef {
         name: None,
         lockfiles: pm_lockfiles(pm),
         add: Some(pm_add_command(pm)),
-        install: Some(pm_install_production(pm)),
         development: Some(PackageManagerDevDef {
             install: Some(pm_install_dev(pm)),
         }),
@@ -330,54 +310,6 @@ fn build_package_manager_def(pm: &PackageManager) -> PackageManagerDef {
 }
 
 // ── Download config (hardcoded) ─────────────────────────────────────
-
-fn download_def_for(id: &str) -> Option<DownloadDef> {
-    use std::collections::HashMap;
-
-    match id {
-        "bun" => Some(DownloadDef {
-            version_source: Some(VersionSourceDef {
-                source_type: "github_releases".into(),
-                repo: Some("oven-sh/bun".into()),
-                tag_prefix: Some("bun-v".into()),
-            }),
-            url: Some("https://github.com/oven-sh/bun/releases/download/bun-v{version}/bun-{os}-{arch}.zip".into()),
-            format: Some("zip".into()),
-            checksum_url: Some("https://github.com/oven-sh/bun/releases/download/bun-v{version}/SHASUMS256.txt".into()),
-            checksum_format: Some("shasums".into()),
-            os_map: HashMap::from([("macos".into(), "darwin".into()), ("linux".into(), "linux".into())]),
-            arch_map: HashMap::from([("x64".into(), "x64".into()), ("arm64".into(), "aarch64".into())]),
-            extract: Some(ExtractDef {
-                binary: Some("bun-{os}-{arch}/bun".into()),
-                strip_components: Some(0),
-                all: false,
-                symlinks: vec![SymlinkDef { name: "bunx".into(), target: "./bun".into() }],
-            }),
-        }),
-        "node" => Some(DownloadDef {
-            version_source: Some(VersionSourceDef {
-                source_type: "github_releases".into(),
-                repo: Some("nodejs/node".into()),
-                tag_prefix: Some("v".into()),
-            }),
-            url: Some("https://nodejs.org/dist/v{version}/node-v{version}-{os}-{arch}.tar.gz".into()),
-            format: Some("tar.gz".into()),
-            checksum_url: Some("https://nodejs.org/dist/v{version}/SHASUMS256.txt".into()),
-            checksum_format: Some("shasums".into()),
-            os_map: HashMap::from([("macos".into(), "darwin".into()), ("linux".into(), "linux".into())]),
-            arch_map: HashMap::from([("x64".into(), "x64".into()), ("arm64".into(), "arm64".into())]),
-            extract: Some(ExtractDef {
-                binary: Some("bin/node".into()),
-                // Extract the full node distribution (bin/node, bin/npm, lib/node_modules/...)
-                // so npm and corepack are available for installing package managers.
-                strip_components: Some(1),
-                all: true,
-                symlinks: vec![],
-            }),
-        }),
-        _ => None,
-    }
-}
 
 // ── Bun Plugin ─────────────────────────────────────────────────────
 
@@ -406,27 +338,11 @@ impl BunPlugin {
                 main: Some("src/index.ts".to_string()),
                 dev: js_dev_command_bun(),
                 watch: vec![],
-                start: vec![
-                    "{bin}".to_string(),
-                    "run".to_string(),
-                    "node_modules/tako.sh/dist/entrypoints/bun-server.mjs".to_string(),
-                    "{main}".to_string(),
-                ],
                 build: Some(pm_build_command(pm)),
-            },
-            server: ServerDef {
-                entrypoint_path: None,
-                launch_args: vec![
-                    "{bin}".to_string(),
-                    "run".to_string(),
-                    "node_modules/tako.sh/dist/entrypoints/bun-server.mjs".to_string(),
-                    "{main}".to_string(),
-                ],
             },
             envs,
             package_manager: build_package_manager_def(pm),
             local_run: bun_local_run(),
-            download: download_def_for("bun"),
         }
     }
 }
@@ -472,27 +388,11 @@ impl NodePlugin {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
-                start: vec![
-                    "{bin}".to_string(),
-                    "--experimental-strip-types".to_string(),
-                    "node_modules/tako.sh/dist/entrypoints/node-server.mjs".to_string(),
-                    "{main}".to_string(),
-                ],
                 build: Some(pm_build_command(pm)),
-            },
-            server: ServerDef {
-                entrypoint_path: None,
-                launch_args: vec![
-                    "{bin}".to_string(),
-                    "--experimental-strip-types".to_string(),
-                    "node_modules/tako.sh/dist/entrypoints/node-server.mjs".to_string(),
-                    "{main}".to_string(),
-                ],
             },
             envs: js_production_envs(),
             package_manager: build_package_manager_def(pm),
             local_run: node_local_run(),
-            download: download_def_for("node"),
         }
     }
 }
@@ -520,24 +420,6 @@ impl RuntimePlugin for NodePlugin {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    #[cfg(unix)]
-    fn production_install_reports_package_manager_failure() {
-        use std::os::unix::fs::PermissionsExt;
-        for pm in [super::PackageManager::Pnpm, super::PackageManager::Yarn] {
-            let dir = tempfile::tempdir().unwrap();
-            let bin = dir.path().join(pm.id());
-            std::fs::write(&bin, "#!/bin/sh\necho install-failed >&2\nexit 23\n").unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let output = std::process::Command::new("/bin/sh")
-                .args(["-c", &super::pm_install_production(&pm)])
-                .env("PATH", dir.path())
-                .output()
-                .unwrap();
-            assert_eq!(output.status.code(), Some(23));
-            assert!(String::from_utf8_lossy(&output.stderr).contains("install-failed"));
-        }
-    }
     use super::*;
 
     fn default_ctx(dir: &Path) -> PluginContext<'_> {
@@ -552,8 +434,11 @@ mod tests {
         let def = BunPlugin.default_runtime_def();
         assert_eq!(def.package_manager.id, "bun");
         assert_eq!(
-            def.package_manager.install.as_deref(),
-            Some("bun install --production")
+            def.package_manager
+                .development
+                .as_ref()
+                .and_then(|dev| dev.install.as_deref()),
+            Some("bun install")
         );
     }
 
@@ -561,7 +446,12 @@ mod tests {
     fn node_plugin_default_uses_pnpm() {
         let def = NodePlugin.default_runtime_def();
         assert_eq!(def.package_manager.id, "pnpm");
-        let install = def.package_manager.install.as_deref().unwrap();
+        let install = def
+            .package_manager
+            .development
+            .as_ref()
+            .and_then(|dev| dev.install.as_deref())
+            .unwrap();
         assert!(install.contains("pnpm"), "install should mention pnpm");
     }
 
@@ -717,26 +607,6 @@ mod tests {
     }
 
     #[test]
-    fn all_plugins_have_download_def() {
-        assert!(BunPlugin.default_runtime_def().download.is_some());
-        assert!(NodePlugin.default_runtime_def().download.is_some());
-    }
-
-    #[test]
-    fn all_plugins_have_main_placeholder_in_launch_args() {
-        for def in [
-            BunPlugin.default_runtime_def(),
-            NodePlugin.default_runtime_def(),
-        ] {
-            assert!(
-                def.server.launch_args.contains(&"{main}".to_string()),
-                "plugin {} launch_args should contain {{main}}",
-                def.id
-            );
-        }
-    }
-
-    #[test]
     fn runtime_def_for_uses_plugin() {
         // runtime_def_for(id, None) should return the plugin's default_runtime_def
         for id in ["bun", "node"] {
@@ -745,12 +615,10 @@ mod tests {
             let plugin_def = plugin.default_runtime_def();
 
             assert_eq!(def.id, plugin_def.id, "{id}: id");
-            assert_eq!(def.preset.start, plugin_def.preset.start, "{id}: start");
             assert_eq!(
                 def.package_manager.id, plugin_def.package_manager.id,
                 "{id}: pm"
             );
-            assert!(def.download.is_some(), "{id}: download from TOML");
         }
     }
 }

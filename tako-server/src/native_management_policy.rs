@@ -255,9 +255,26 @@ pub(crate) fn authorize_command(
                 }
             }
         }
-        Command::RunRelease { version, path, .. } => {
+        Command::RunRelease {
+            version,
+            path,
+            storages,
+            ..
+        } => {
             validate_version_path(context.data_dir, &releases, version)?;
             validate_release_path(context.data_dir, scope, path)?;
+            if !permissions.server_admin {
+                let provisioned = provisioned_app(context, scope)?;
+                if storages
+                    .as_ref()
+                    .is_some_and(|value| value != provisioned.storages)
+                {
+                    return Err(Denial(
+                        "Release hook cannot change provisioned storage bindings.",
+                    ));
+                }
+                validate_local_storages(context.data_dir, scope, provisioned.storages)?;
+            }
         }
         Command::PrepareReleaseUpload { version, .. }
         | Command::CleanupPreparedDeploy { version, .. }

@@ -39,6 +39,76 @@ pub fn create_workdir_archive(
     include_patterns: &[String],
     exclude_patterns: &[String],
 ) -> Result<u64, BuildError> {
+    let files = workdir_files(workdir, include_patterns, exclude_patterns)?;
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let file = std::fs::File::create(output_path)?;
+    let encoder = zstd::stream::write::Encoder::new(file, 3).map_err(|e| {
+        BuildError::ArchiveError(format!("Failed to initialize zstd encoder: {}", e))
+    })?;
+    let mut archive = tar::Builder::new(encoder);
+    archive.follow_symlinks(false);
+    // The upload protocol accepts regular files, including binaries with filesystem holes.
+    archive.sparse(false);
+
+    for (full_path, relative_path) in files {
+        archive
+            .append_path_with_name(&full_path, &relative_path)
+            .map_err(|e| {
+                BuildError::ArchiveError(format!("Failed to add {}: {}", full_path.display(), e))
+            })?;
+    }
+
+    let encoder = archive
+        .into_inner()
+        .map_err(|e| BuildError::ArchiveError(format!("Failed to finish archive: {}", e)))?;
+    encoder
+        .finish()
+        .map_err(|e| BuildError::ArchiveError(format!("Failed to compress: {}", e)))?;
+
+    let metadata = std::fs::metadata(output_path)?;
+    Ok(metadata.len())
+}
+
+pub fn copy_build_files(
+    source: &Path,
+    destination: &Path,
+    include_patterns: &[String],
+    exclude_patterns: &[String],
+) -> Result<(), BuildError> {
+    for (file, relative) in workdir_files(source, include_patterns, exclude_patterns)? {
+        if relative.components().any(|component| {
+            matches!(
+                component.as_os_str().to_str(),
+                Some(
+                    "bun.lock"
+                        | "bun.lockb"
+                        | "yarn.lock"
+                        | "pnpm-lock.yaml"
+                        | "package-lock.json"
+                        | ".npmrc"
+                        | "tako.toml"
+                )
+            )
+        }) {
+            continue;
+        }
+        let target = destination.join(relative);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(file, target)?;
+    }
+    Ok(())
+}
+
+fn workdir_files(
+    workdir: &Path,
+    include_patterns: &[String],
+    exclude_patterns: &[String],
+) -> Result<Vec<(PathBuf, PathBuf)>, BuildError> {
     let includes = compile_patterns(workdir, include_patterns, "include")?;
     let excludes = compile_patterns(workdir, exclude_patterns, "exclude")?;
 
@@ -103,36 +173,7 @@ pub fn create_workdir_archive(
 
     files.sort_by(|a, b| a.1.cmp(&b.1));
 
-    if let Some(parent) = output_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let file = std::fs::File::create(output_path)?;
-    let encoder = zstd::stream::write::Encoder::new(file, 3).map_err(|e| {
-        BuildError::ArchiveError(format!("Failed to initialize zstd encoder: {}", e))
-    })?;
-    let mut archive = tar::Builder::new(encoder);
-    archive.follow_symlinks(false);
-    // The upload protocol accepts regular files, including binaries with filesystem holes.
-    archive.sparse(false);
-
-    for (full_path, relative_path) in files {
-        archive
-            .append_path_with_name(&full_path, &relative_path)
-            .map_err(|e| {
-                BuildError::ArchiveError(format!("Failed to add {}: {}", full_path.display(), e))
-            })?;
-    }
-
-    let encoder = archive
-        .into_inner()
-        .map_err(|e| BuildError::ArchiveError(format!("Failed to finish archive: {}", e)))?;
-    encoder
-        .finish()
-        .map_err(|e| BuildError::ArchiveError(format!("Failed to compress: {}", e)))?;
-
-    let metadata = std::fs::metadata(output_path)?;
-    Ok(metadata.len())
+    Ok(files)
 }
 
 fn should_workdir_force_exclude(relative_path: &Path) -> bool {

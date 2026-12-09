@@ -34,7 +34,7 @@ async fn sync_app_workflows_restarts_existing_entry_and_stops_removed_workflows(
         300,
     );
 
-    state.sync_app_workflows(app_id, &release_v1, None).await;
+    state.sync_app_workflows(app_id, &release_v1).await;
     let first = state
         .workflows
         .supervisor_for(app_id)
@@ -57,7 +57,7 @@ async fn sync_app_workflows_restarts_existing_entry_and_stops_removed_workflows(
         300,
     );
 
-    state.sync_app_workflows(app_id, &release_v2, None).await;
+    state.sync_app_workflows(app_id, &release_v2).await;
     let second = state
         .workflows
         .supervisor_for(app_id)
@@ -84,7 +84,7 @@ async fn sync_app_workflows_restarts_existing_entry_and_stops_removed_workflows(
         300,
     );
 
-    state.sync_app_workflows(app_id, &release_v3, None).await;
+    state.sync_app_workflows(app_id, &release_v3).await;
     for _ in 0..20 {
         if !state.workflows.has(app_id) {
             return;
@@ -92,63 +92,6 @@ async fn sync_app_workflows_restarts_existing_entry_and_stops_removed_workflows(
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     panic!("deploying a release without workflows/ should retire the old workflow runtime");
-}
-
-#[tokio::test]
-async fn sync_app_workflows_uses_manifest_app_root() {
-    let temp = TempDir::new().unwrap();
-    let cert_manager = Arc::new(CertManager::new(CertManagerConfig {
-        cert_dir: temp.path().join("certs"),
-        ..Default::default()
-    }));
-    let state = ServerState::new(
-        temp.path().to_path_buf(),
-        cert_manager,
-        None,
-        empty_challenge_tokens(),
-    )
-    .unwrap();
-
-    for (index, (app_root, workflows_dir)) in [(".", "workflows"), ("app", "app/workflows")]
-        .into_iter()
-        .enumerate()
-    {
-        let app_id = format!("workflow-app-{index}/production");
-        let release = temp
-            .path()
-            .join("apps")
-            .join(format!("workflow-app-{index}"))
-            .join("production")
-            .join("releases")
-            .join("v1");
-        std::fs::create_dir_all(release.join(workflows_dir)).unwrap();
-        std::fs::create_dir_all(release.join("node_modules/tako.sh/dist/entrypoints")).unwrap();
-        std::fs::write(
-            release.join("node_modules/tako.sh/dist/entrypoints/bun-worker.mjs"),
-            "export default {};",
-        )
-        .unwrap();
-        std::fs::write(
-            release.join("app.json"),
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "protocol_version": tako_core::PROTOCOL_VERSION,
-                "runtime": "bun",
-                "main": "index.js",
-                "idle_timeout": 300,
-                "env_vars": {
-                    "TAKO_APP_ROOT": app_root
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        state.sync_app_workflows(&app_id, &release, None).await;
-        assert!(
-            state.workflows.has(&app_id),
-            "release with TAKO_APP_ROOT={app_root:?} should register workflows"
-        );
-    }
 }
 
 #[tokio::test]
@@ -187,7 +130,7 @@ async fn sync_app_workflows_respects_manifest_app_dir_for_workspace_layouts() {
         app_dir,
     );
 
-    state.sync_app_workflows(app_id, &release, None).await;
+    state.sync_app_workflows(app_id, &release).await;
     assert!(
         state.workflows.has(app_id),
         "workspace-layout deploys should register workflows using manifest.app_dir"
@@ -219,34 +162,23 @@ async fn sync_app_workflows_injects_release_env_and_app_data_dir_into_worker() {
         .join("v1");
     write_js_workflow_scaffold(&release);
     let env_capture = temp.path().join("worker-env.txt");
-    let worker_entry = release.join("node_modules/tako.sh/dist/entrypoints/bun-worker.mjs");
+    let worker_entry = release.join("worker.sh");
     std::fs::write(
         &worker_entry,
         format!(
             "cat <&3 >/dev/null\nprintf '%s\\n' \"$TAKO_BUILD|$CUSTOM_ENV|$TAKO_DATA_DIR|$TAKO_APP_NAME\" > {}\n",
             env_capture.display()
         ),
-    )
-    .unwrap();
-    std::fs::write(
-        release.join("app.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "protocol_version": tako_core::PROTOCOL_VERSION,
-            "runtime": "bun",
-            "main": "index.js",
-            "idle_timeout": 300,
-            "env_vars": {
-                "TAKO_BUILD": "v1",
-                "CUSTOM_ENV": "worker-visible"
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    state
-        .sync_app_workflows(app_id, &release, Some("/bin/sh"))
-        .await;
+    ).unwrap();
+    std::fs::copy("/bin/sh", release.join("fixture-worker")).unwrap();
+    write_release_manifest(&release, "native", "", &["/bin/true"], None, 300);
+    mutate_release_manifest(&release, |manifest| {
+        manifest["native"]["workers"]["default"]["command"]["args"] =
+            serde_json::json!(["worker.sh"]);
+        manifest["env_vars"] =
+            serde_json::json!({"TAKO_BUILD": "v1", "CUSTOM_ENV": "worker-visible"});
+    });
+    state.sync_app_workflows(app_id, &release).await;
     let supervisor = state
         .workflows
         .supervisor_for(app_id)
@@ -306,30 +238,13 @@ async fn sync_app_workflows_registers_go_worker_binary_from_manifest() {
         .join("releases")
         .join("v1");
     std::fs::create_dir_all(&release).unwrap();
-    std::fs::write(release.join("worker"), "cat <&3 >/dev/null\nsleep 600\n").unwrap();
-    std::fs::write(
-        release.join("app.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "protocol_version": tako_core::PROTOCOL_VERSION,
-            "runtime": "go",
-            "main": "app",
-            "workflow_worker_main": "worker",
-            "idle_timeout": 300,
-            "env_vars": {
-                "TAKO_BUILD": "v1"
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    state
-        .sync_app_workflows(app_id, &release, Some("/bin/sh"))
-        .await;
+    write_js_workflow_scaffold(&release);
+    write_release_manifest(&release, "go", "", &["/bin/true"], None, 300);
+    state.sync_app_workflows(app_id, &release).await;
 
     assert!(
         state.workflows.has(app_id),
-        "Go releases with workflow_worker_main should register a worker supervisor"
+        "A packaged worker should register a worker supervisor"
     );
 }
 
@@ -382,7 +297,7 @@ async fn update_secrets_restarts_workflows_even_without_http_instances() {
         ..Default::default()
     });
     state.load_balancer.register_app(app.clone());
-    state.sync_app_workflows(app_id, &release_dir, None).await;
+    state.sync_app_workflows(app_id, &release_dir).await;
 
     let first = state
         .workflows

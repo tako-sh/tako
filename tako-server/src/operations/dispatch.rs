@@ -143,6 +143,7 @@ impl crate::ServerState {
                 command_line,
                 vars,
                 secrets,
+                storages,
                 force,
             } => {
                 if let Err(msg) = validate_app_name(&app) {
@@ -151,7 +152,7 @@ impl crate::ServerState {
                 if let Err(msg) = validate_release_version(&version) {
                     return Response::error(msg);
                 }
-                self.run_release(&app, &version, &path, &command_line, vars, secrets, force)
+                self.run_release(&app, &version, &path, command_line.as_deref(), vars, secrets, storages, force)
                     .await
             }
             Command::Deploy {

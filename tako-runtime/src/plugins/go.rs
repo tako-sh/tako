@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::plugin::{PluginContext, RuntimePlugin};
 use crate::types::{
     EntrypointDef, EnvsDef, LocalRunDef, LocalScriptDef, PackageManagerDef, PackageManagerDevDef,
-    PresetDef, RuntimeDef, ServerDef,
+    PresetDef, RuntimeDef,
 };
 
 // ── Go Plugin ──────────────────────────────────────────────────────
@@ -33,12 +33,7 @@ impl GoPlugin {
                     "go.mod".to_string(),
                     "go.sum".to_string(),
                 ],
-                start: vec!["{main}".to_string()],
                 build: Some(build.to_string()),
-            },
-            server: ServerDef {
-                entrypoint_path: None,
-                launch_args: vec!["{main}".to_string()],
             },
             envs: EnvsDef::default(),
             package_manager: PackageManagerDef {
@@ -46,7 +41,6 @@ impl GoPlugin {
                 name: Some("Go Modules".to_string()),
                 lockfiles: vec!["go.sum".to_string()],
                 add: Some("go get {package}".to_string()),
-                install: None,
                 development: Some(PackageManagerDevDef {
                     install: Some("go mod download".to_string()),
                 }),
@@ -58,7 +52,6 @@ impl GoPlugin {
                 }],
                 eval: None,
             },
-            download: None,
         }
     }
 }
@@ -130,25 +123,6 @@ mod tests {
     }
 
     #[test]
-    fn go_plugin_has_no_download_def() {
-        let def = GoPlugin.default_runtime_def();
-        assert!(
-            def.download.is_none(),
-            "Go needs no server-side runtime download"
-        );
-    }
-
-    #[test]
-    fn go_plugin_launch_args_uses_main_only() {
-        let def = GoPlugin.default_runtime_def();
-        assert_eq!(def.server.launch_args, vec!["{main}"]);
-        assert!(
-            !def.server.launch_args.contains(&"{bin}".to_string()),
-            "Go binary runs directly, no {{bin}} placeholder"
-        );
-    }
-
-    #[test]
     fn go_plugin_watch_patterns() {
         let def = GoPlugin.default_runtime_def();
         assert!(def.preset.watch.contains(&"**/*.go".to_string()));
@@ -170,15 +144,6 @@ mod tests {
         assert_eq!(script_rule.extensions, vec!["go"]);
         assert_eq!(script_rule.command, vec!["go", "run", "{script}"]);
         assert!(def.local_run.eval.is_none());
-    }
-
-    #[test]
-    fn go_plugin_no_production_install() {
-        let def = GoPlugin.default_runtime_def();
-        assert!(
-            def.package_manager.install.is_none(),
-            "Go binary is self-contained, no production install needed"
-        );
     }
 
     #[test]

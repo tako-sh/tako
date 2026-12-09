@@ -1,4 +1,4 @@
-use crate::app_command::env_vars_from_release_dir;
+use crate::app_command::{ReleaseKind, load_release_manifest};
 use crate::release::{
     app_release_root, current_release_version, directory_modified_unix_secs,
     ensure_app_runtime_data_dirs, inject_app_data_dir_env, prepare_release_runtime,
@@ -30,6 +30,16 @@ impl crate::ServerState {
             crate::protocol_compatibility::validate_release_protocol(&release_path, force)
         {
             return Response::error(error);
+        }
+
+        match load_release_manifest(&release_path) {
+            Ok(manifest) if manifest.release_kind == ReleaseKind::Native => {
+                if let Err(error) = manifest.validate_native(&release_path) {
+                    return Response::error(error);
+                }
+            }
+            Ok(_) => {}
+            Err(error) => return Response::error(error),
         }
 
         if let Err(error) = self.validate_deploy_ssl_binding(&routes, &ssl).await {
@@ -76,13 +86,15 @@ impl crate::ServerState {
             return Response::error(error);
         }
 
-        let env_vars = match env_vars_from_release_dir(&release_path) {
-            Ok(vars) => vars,
+        let manifest = match load_release_manifest(&release_path) {
+            Ok(manifest) => manifest,
             Err(error) => return Response::error(format!("Invalid app release: {}", error)),
         };
 
-        let mut release_env = env_vars;
-        release_env.extend(secrets);
+        let mut release_env = manifest.env_vars;
+        if manifest.release_kind != ReleaseKind::Native {
+            release_env.extend(secrets);
+        }
         let data_paths = match ensure_app_runtime_data_dirs(&self.runtime.data_dir, app_name) {
             Ok(paths) => paths,
             Err(error) => return Response::error(format!("Release preparation failed: {error}")),
@@ -97,23 +109,9 @@ impl crate::ServerState {
         }
         inject_app_data_dir_env(&mut release_env, &data_paths);
 
-        let isolation =
-            match crate::isolation::app_process_isolation(&self.runtime.data_dir, app_name) {
-                Ok(isolation) => isolation,
-                Err(error) => {
-                    return Response::error(format!("Release preparation failed: {error}"));
-                }
-            };
-
         match crate::process_output::during_preparation(
             self.drain_flag(),
-            prepare_release_runtime(
-                &release_path,
-                &release_env,
-                &self.runtime.data_dir,
-                #[cfg(unix)]
-                Some(isolation),
-            ),
+            prepare_release_runtime(&release_path, &release_env),
         )
         .await
         {
@@ -128,16 +126,14 @@ impl crate::ServerState {
         app_name: &str,
         version: &str,
         path: &str,
-        command_line: &str,
+        command_line: Option<&str>,
         vars: HashMap<String, String>,
         secrets: HashMap<String, String>,
+        storages: Option<HashMap<String, tako_core::StorageBinding>>,
         force: bool,
     ) -> Response {
         use crate::release_command;
 
-        if command_line.trim().is_empty() {
-            return Response::error("Release command is empty".to_string());
-        }
         let release_path =
             match validate_release_path_for_app(&self.runtime.data_dir, app_name, path) {
                 Ok(value) => value,
@@ -162,8 +158,8 @@ impl crate::ServerState {
             return response;
         }
 
-        let env_vars = match env_vars_from_release_dir(&release_path) {
-            Ok(vars) => vars,
+        let manifest = match load_release_manifest(&release_path) {
+            Ok(manifest) => manifest,
             Err(error) => return Response::error(format!("Invalid app release: {}", error)),
         };
         let data_paths = match ensure_app_runtime_data_dirs(&self.runtime.data_dir, app_name) {
@@ -181,11 +177,14 @@ impl crate::ServerState {
             return Response::error(format!("Failed to prepare app isolation: {error}"));
         }
 
-        let mut env = env_vars;
+        if release_path.file_name().and_then(|name| name.to_str()) != Some(version) {
+            return Response::error("Release version does not match the release directory");
+        }
+
+        let mut env = manifest.env_vars.clone();
         env.extend(vars);
         inject_app_data_dir_env(&mut env, &data_paths);
         env.insert("TAKO_BUILD".to_string(), version.to_string());
-        env.extend(secrets);
         if let Ok(path) = std::env::var("PATH") {
             env.entry("PATH".to_string()).or_insert(path);
         }
@@ -196,18 +195,55 @@ impl crate::ServerState {
                 Err(error) => return Response::error(format!("Release command failed: {error}")),
             };
 
-        match crate::process_output::during_preparation(
-            self.drain_flag(),
-            release_command::run(
-                command_line,
-                &release_path,
-                &env,
-                #[cfg(unix)]
-                Some(isolation),
-            ),
-        )
-        .await
-        {
+        let outcome = async {
+            if manifest.release_kind != ReleaseKind::Native {
+                let command_line = command_line
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or("Release command is empty")?;
+                env.extend(secrets);
+                return release_command::run(
+                    command_line,
+                    &release_path,
+                    &env,
+                    #[cfg(unix)]
+                    Some(isolation),
+                )
+                .await;
+            }
+            if command_line.is_some() {
+                return Err("Native release hooks must be packaged in app.json. Rebuild with the current Tako CLI.".into());
+            }
+            manifest.validate_native(&release_path)?;
+            let native = manifest.native()?;
+            let hook = native
+                .hook
+                .as_ref()
+                .ok_or("Native release has no packaged release hook")?;
+            let command = hook.resolve(&release_path, native.target)?;
+            let cwd = manifest.working_dir(&release_path)?;
+            let storages = match storages {
+                Some(storages) => storages,
+                None => self
+                    .state_store
+                    .get_storages(app_name)
+                    .map_err(|error| error.to_string())?,
+            };
+            env.remove("TAKO_BOOTSTRAP_DATA");
+            env.insert(
+                tako_core::native_release::TAKO_RELEASE_ROLE.into(),
+                "hook".into(),
+            );
+            env.insert("TAKO_APP_NAME".into(), app_name.into());
+            env.insert(
+                "TAKO_INTERNAL_SOCKET".into(),
+                self.workflows.socket_path().display().to_string(),
+            );
+            let payload =
+                tako_core::bootstrap::envelope_bytes(&nanoid::nanoid!(32), &secrets, &storages);
+            release_command::run_executable(&command, &cwd, &env, payload, isolation).await
+        };
+
+        match crate::process_output::during_preparation(self.drain_flag(), outcome).await {
             Err(spawn_err) => Response::error(format!("Release command failed: {spawn_err}")),
             Ok(outcome) if outcome.succeeded() => Response::ok(serde_json::json!({
                 "status": "released",

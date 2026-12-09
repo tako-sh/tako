@@ -1,10 +1,8 @@
-pub mod download;
 pub mod plugin;
 pub mod plugins;
 mod sdk;
 mod types;
 
-pub use download::{DownloadManager, resolve_latest_version};
 pub use plugin::{PluginContext, RuntimePlugin, plugin_for_id, runtime_def_for};
 pub use plugins::javascript::{
     detect_package_manager, find_js_project_root, read_package_manager_spec,
@@ -25,9 +23,8 @@ pub fn find_runtime_project_root(
     }
 }
 pub use types::{
-    DownloadDef, EntrypointDef, EnvsDef, ExtractDef, LocalEvalDef, LocalRunDef, LocalScriptDef,
-    ManifestMainDef, PackageManagerDef, PresetDef, RuntimeDef, ServerDef, SymlinkDef,
-    VersionSourceDef,
+    EntrypointDef, EnvsDef, LocalEvalDef, LocalRunDef, LocalScriptDef, ManifestMainDef,
+    PackageManagerDef, PresetDef, RuntimeDef,
 };
 
 /// Known runtime IDs.
@@ -58,7 +55,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing runtime for {runtime}"));
             assert_eq!(def.package_manager.id, package_manager);
             assert!(def.package_manager.add.is_some());
-            assert!(def.package_manager.install.is_some());
+            assert!(def.package_manager.development.is_some());
         }
     }
 }

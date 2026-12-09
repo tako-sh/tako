@@ -107,8 +107,8 @@ pub(super) fn generate() -> Value {
         "runtime": {
             "type": "string",
             "pattern": "^\\s*(bun|node|go)\\s*(@[\\s\\S]*)?$",
-            "description": "Runtime adapter, optionally pinned with `@version`, such as `bun@1.2.3`, `node`, or `go`.",
-            "examples": ["bun", "node", "go", "bun@1.2.3"],
+            "description": "Build and development adapter. Native JavaScript builds use `bun@1.4.4`. Node production deploys through a container or Compose.",
+            "examples": ["bun", "node", "go", "bun@1.4.4"],
         },
         "package_manager": {
             "type": "string",
@@ -124,7 +124,7 @@ pub(super) fn generate() -> Value {
         "main": {
             "type": "string",
             "pattern": NON_BLANK_PATTERN,
-            "description": "Runtime entrypoint override. May be a file path or module specifier.",
+            "description": "Project-relative source entry for Bun or executable path for Go and other native builds.",
         },
         "app_root": {
             "type": "string",
@@ -134,9 +134,9 @@ pub(super) fn generate() -> Value {
         "dev": string_array("Custom `tako dev` command, such as `[\"vite\", \"dev\"]`. Overrides preset and runtime defaults unless a CLI command is passed."),
         "start": {
             "type": "array",
-            "items": { "type": "string", "pattern": NON_BLANK_PATTERN },
+            "items": { "type": "string" },
             "minItems": 1,
-            "description": "Native deploy start command for prebuilt artifacts. An exact `{main}` argument is replaced with the resolved entrypoint.",
+            "description": "Native HTTP command. The first item is a path to a packaged executable relative to the project. Remaining items are literal arguments.",
         },
         "assets": string_array("Additional asset directories merged into deployed `public/`, relative to the project root."),
         "container": {
@@ -151,7 +151,7 @@ pub(super) fn generate() -> Value {
         "container_options": merge(container_options, json!({ "description": "Container release options. Require `container` or `image`." })),
         "release": {
             "type": "string",
-            "description": "One-shot command run on the leader server before the rolling update, such as `bun run db:migrate`. Can be overridden per environment.",
+            "description": "One-shot release hook run on the leader before activation. Native releases use a packaged executable or a Bun hook module, followed by arguments. Can be overridden per environment.",
         },
         "build": merge(build, json!({ "description": "Simple build. Cannot be combined with `[[build_stages]]` when `run`, `include`, or `exclude` is set." })),
         "build_stages": {

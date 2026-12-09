@@ -23,11 +23,14 @@ async fn scale_command_persists_zero_instances_across_restore() {
         .join("releases")
         .join("v1");
     std::fs::create_dir_all(&release_dir).unwrap();
-    std::fs::write(
-        release_dir.join("app.json"),
-        r#"{"protocol_version":0,"runtime":"node","main":"index.js","idle_timeout":300,"start":["/bin/sh","-lc","sleep 600"]}"#,
-    )
-    .unwrap();
+    write_release_manifest(
+        &release_dir,
+        "native",
+        "",
+        &["/bin/sh", "-c", "sleep 600"],
+        None,
+        300,
+    );
 
     let app = state_a.app_manager.register_app(AppConfig {
         name: "my-app/production".to_string(),
@@ -110,11 +113,14 @@ async fn deploy_preserves_scaled_instance_count() {
         .join("releases")
         .join("v1");
     std::fs::create_dir_all(&current_release).unwrap();
-    std::fs::write(
-        current_release.join("app.json"),
-        r#"{"protocol_version":0,"runtime":"node","main":"index.js","idle_timeout":300,"start":["/bin/sh","-lc","sleep 600"]}"#,
-    )
-    .unwrap();
+    write_release_manifest(
+        &current_release,
+        "native",
+        "",
+        &["/bin/sh", "-c", "sleep 600"],
+        None,
+        300,
+    );
 
     let app = state.app_manager.register_app(AppConfig {
         name: "my-app/production".to_string(),
@@ -149,11 +155,14 @@ async fn deploy_preserves_scaled_instance_count() {
         .join("releases")
         .join("v2");
     std::fs::create_dir_all(&broken_release).unwrap();
-    std::fs::write(
-        broken_release.join("app.json"),
-        r#"{"protocol_version":0,"runtime":"node","main":"index.js","idle_timeout":300,"start":["/bin/sh","-lc","exit 1"]}"#,
-    )
-    .unwrap();
+    write_release_manifest(
+        &broken_release,
+        "native",
+        "",
+        &["/bin/sh", "-c", "exit 1"],
+        None,
+        300,
+    );
 
     let response = state
         .handle_command(Command::Deploy {
@@ -326,11 +335,14 @@ async fn deploy_on_demand_validates_startup_and_fails_for_unhealthy_build() {
         .join("releases")
         .join("v1");
     std::fs::create_dir_all(&release_dir).unwrap();
-    std::fs::write(
-        release_dir.join("app.json"),
-        r#"{"protocol_version":0,"runtime":"node","main":"index.js","idle_timeout":300,"install":"true","start":["/bin/sh","-lc","exit 1"]}"#,
-    )
-    .unwrap();
+    write_release_manifest(
+        &release_dir,
+        "native",
+        "",
+        &["/bin/sh", "-c", "exit 1"],
+        None,
+        300,
+    );
 
     let response = state
         .handle_command(Command::Deploy {
@@ -386,101 +398,37 @@ async fn deploy_on_demand_keeps_one_warm_instance_after_successful_deploy() {
 
     let fake_bin_dir = temp.path().join("bin");
     std::fs::create_dir_all(&fake_bin_dir).unwrap();
-    let fake_bun = fake_bin_dir.join("bun");
-    let fake_server_py = temp.path().join("server.py");
+    let release_dir = temp.path().join("apps/warm-app/releases/v1");
+    std::fs::create_dir_all(&release_dir).unwrap();
     std::fs::write(
-        &fake_server_py,
-        r#"import json
-import os
+        release_dir.join("http.py"),
+        r#"import json, os
 from http.server import BaseHTTPRequestHandler, HTTPServer
-
-port = int(os.environ.get("PORT") or "0")
-with os.fdopen(3, "r") as _bootstrap_fd:
-    _bootstrap = json.load(_bootstrap_fd)
-internal_token = _bootstrap.get("token") or ""
-if not port or not internal_token:
-raise SystemExit("PORT and fd 3 bootstrap token are required")
-
+with os.fdopen(3) as pipe:
+    token = json.load(pipe)["token"]
 class Handler(BaseHTTPRequestHandler):
-def do_GET(self):
-    if self.path == "/status" and (self.headers.get("Host") or "").split(":")[0].lower() == "tako":
-        if self.headers.get("X-Tako-Internal-Token") != internal_token:
-            self.send_response(403)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"error":"forbidden"}')
-            return
+    def do_GET(self):
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("X-Tako-Internal-Token", internal_token)
+        self.send_header("X-Tako-Internal-Token", token)
         self.end_headers()
         self.wfile.write(b'{"status":"ok"}')
-        return
-    self.send_response(404)
-    self.end_headers()
-
-def log_message(self, format, *args):
-    return
-
-HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    def log_message(self, *args):
+        pass
+server = HTTPServer(("127.0.0.1", 0), Handler)
+with os.fdopen(4, "w") as ready:
+    print(server.server_port, file=ready)
+server.serve_forever()
 "#,
     )
     .unwrap();
-    std::fs::write(
-        &fake_bun,
-        format!(
-            "#!/bin/sh\ncase \"$1\" in install) exit 0;; esac\nexec python3 {}\n",
-            fake_server_py.display()
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = std::fs::metadata(&fake_bun).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_bun, permissions).unwrap();
-    }
-
-    let release_dir = temp
-        .path()
-        .join("apps")
-        .join("warm-app")
-        .join("releases")
-        .join("v1");
-    std::fs::create_dir_all(&release_dir).unwrap();
-    std::fs::write(
-        release_dir.join("package.json"),
-        r#"{"name":"warm-app","scripts":{"dev":"bun run index.ts"}}"#,
-    )
-    .unwrap();
-    std::fs::write(release_dir.join("index.ts"), "export default {};\n").unwrap();
-    std::fs::create_dir_all(release_dir.join("node_modules/tako.sh/dist/entrypoints")).unwrap();
-    std::fs::write(
-        release_dir.join("node_modules/tako.sh/dist/entrypoints/bun-server.mjs"),
-        "export default {};",
-    )
-    .unwrap();
-    // Include PATH in the manifest env_vars so that the spawned instance
-    // can find the fake bun binary.  Also set runtime_bin to the absolute
-    // path so resolve_runtime_binary picks it up directly.
-    let path_with_fake = format!(
-        "{}:{}",
-        fake_bin_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
+    write_release_manifest(
+        &release_dir,
+        "native",
+        "http.py",
+        &["python3", "{main}"],
+        None,
+        300,
     );
-    std::fs::write(
-        release_dir.join("app.json"),
-        serde_json::json!({
-            "protocol_version": tako_core::PROTOCOL_VERSION,
-            "runtime": "bun",
-            "main": "index.ts",
-            "idle_timeout": 300,
-            "env_vars": { "PATH": &path_with_fake }
-        })
-        .to_string(),
-    )
-    .unwrap();
 
     let app = state.app_manager.register_app(AppConfig {
         name: "warm-app".to_string(),

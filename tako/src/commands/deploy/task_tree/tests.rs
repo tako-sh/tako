@@ -207,7 +207,6 @@ fn deploy_task_tree_cache_hit_appends_completed_cached_artifact_step() {
     let controller =
         DeployTaskTreeController::new(&["prod-a".to_string()], &[sample_shared_build_group()]);
 
-    controller.succeed_build_step("shared target", "probe-runtime", Some("bun 1.2.3".into()));
     controller.skip_build_step("shared target", "build-artifact", "skipped");
     controller.skip_build_step("shared target", "package-artifact", "skipped");
     controller.append_cached_artifact_step("shared target", Some("72 MB".to_string()));

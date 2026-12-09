@@ -206,8 +206,7 @@ impl crate::ServerState {
         crate::runtime_events::update_instance_count_metric(&app_name, &app);
         let release_path =
             crate::release::app_release_root(&self.runtime.data_dir, &app_name, &config.version);
-        self.sync_app_workflows(&app_name, &release_path, None)
-            .await;
+        self.sync_app_workflows(&app_name, &release_path).await;
         Response::ok(serde_json::json!({
             "status":"deployed", "app":app_name, "version":config.version,
             "new_app":previous.is_none(), "updates":updates, "cleanup_error":cleanup_error,

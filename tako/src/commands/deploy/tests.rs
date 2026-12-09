@@ -21,7 +21,9 @@ fn release_command_payload_includes_deploy_secrets() {
         secrets_hash: String::new(),
         main: "index.ts".to_string(),
         use_unified_target_process: false,
-        release_command: Some("bun run migrate".to_string()),
+        release_command: Some("migrations/run.ts".to_string()),
+        configure_bindings: true,
+        server_count: 1,
         leader_server: "prod".to_string(),
     };
 
@@ -41,7 +43,7 @@ fn release_command_payload_includes_deploy_secrets() {
     assert_eq!(app, "my-app/production");
     assert_eq!(version, "v1");
     assert_eq!(path, "/opt/tako/apps/my-app/production/releases/v1");
-    assert_eq!(command_line, "bun run migrate");
+    assert_eq!(command_line, None);
     assert!(force);
     assert_eq!(
         secrets.get("DATABASE_URL").map(String::as_str),

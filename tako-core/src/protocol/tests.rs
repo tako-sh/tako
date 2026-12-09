@@ -915,11 +915,12 @@ fn parses_run_release_command() {
             vars,
             secrets,
             force,
+            ..
         } => {
             assert_eq!(app, "my-app");
             assert_eq!(version, "abc1234");
             assert!(path.contains("releases"));
-            assert_eq!(command_line, "bun run db:migrate");
+            assert_eq!(command_line.as_deref(), Some("bun run db:migrate"));
             assert_eq!(vars.get("NODE_ENV").map(String::as_str), Some("production"));
             assert_eq!(
                 secrets.get("DATABASE_URL").map(String::as_str),
@@ -936,6 +937,7 @@ fn test_server_runtime_info_pid_roundtrip() {
     let info = ServerRuntimeInfo {
         pid: 42,
         arch: "x86_64".into(),
+        bun_executable_target: None,
         libc: "glibc".into(),
         mode: UpgradeMode::Normal,
         process_started_at_unix_secs: Some(1_778_220_000),

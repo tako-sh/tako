@@ -195,7 +195,7 @@ app_root = "{}"
         (Some(runtime), Some(version)) => format!("runtime = \"{}@{}\"", runtime, version),
         (Some(runtime), None) => format!("runtime = \"{}\"", runtime),
         (None, Some(version)) => format!("# runtime = \"bun@{}\"", version),
-        (None, None) => "# runtime = \"bun@1.0.0\"".to_string(),
+        (None, None) => "# runtime = \"bun@1.4.4\"".to_string(),
     };
     let package_manager_line = if let Some(pm) = package_manager {
         format!("package_manager = \"{}\"", pm)
@@ -247,7 +247,8 @@ name = "{app_name}"
 {app_root_block}
 {main_line}
 
-# Build runtime and optional @version pin for runtime/build lifecycle defaults.
+# Build and development adapter. Native JavaScript uses Bun.
+# For Node production, set container = "Dockerfile" or configure Compose.
 {runtime_line}
 {package_manager_line}
 

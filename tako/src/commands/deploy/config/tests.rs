@@ -223,26 +223,6 @@ fn resolve_effective_build_adapter_prefers_runtime_override() {
 }
 
 #[test]
-fn has_bun_lockfile_detects_both_supported_lockfiles() {
-    let temp = TempDir::new().unwrap();
-    assert!(!has_bun_lockfile(temp.path()));
-
-    std::fs::write(temp.path().join("bun.lock"), "").unwrap();
-    assert!(has_bun_lockfile(temp.path()));
-
-    std::fs::remove_file(temp.path().join("bun.lock")).unwrap();
-    std::fs::write(temp.path().join("bun.lockb"), "").unwrap();
-    assert!(has_bun_lockfile(temp.path()));
-}
-
-#[test]
-fn run_bun_lockfile_preflight_skips_when_lockfile_is_missing() {
-    let temp = TempDir::new().unwrap();
-    let checked = run_bun_lockfile_preflight(temp.path()).unwrap();
-    assert!(!checked);
-}
-
-#[test]
 fn resolve_deploy_environment_rejects_development() {
     let config = TakoToml::default();
 
@@ -628,9 +608,4 @@ fn resolve_deploy_server_targets_rejects_invalid_values() {
     let err = resolve_deploy_server_targets(&servers, &["prod-1".to_string()]).unwrap_err();
     assert!(err.contains("invalid targets"));
     assert!(err.contains("sparc"));
-}
-
-#[test]
-fn should_run_bun_lockfile_preflight_runs_for_bun_runtime() {
-    assert!(should_run_bun_lockfile_preflight(BuildAdapter::Bun));
 }

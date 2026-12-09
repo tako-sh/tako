@@ -211,7 +211,7 @@ pub enum Commands {
         yes: bool,
     },
 
-    /// Deploy to an environment
+    /// Build and deploy an executable, container, or Compose release
     Deploy {
         /// Release description (defaults to the commit subject or source snapshot)
         #[arg(long, value_parser = parse_release_description)]

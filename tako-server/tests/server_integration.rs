@@ -5,6 +5,8 @@
 //! - Reload command handling
 //! - Health endpoint availability
 
+mod support;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};

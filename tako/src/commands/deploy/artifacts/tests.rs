@@ -1,10 +1,7 @@
 use super::super::cache::artifact_cache_paths;
+use super::local_build::summarize_build_stages;
 use super::packaging::{
     build_container_target_artifacts, merge_assets_locally, package_target_artifact,
-};
-use super::runtime_version::{
-    extract_semver_from_version_output, save_package_manager_version_to_manifest,
-    save_runtime_version_to_manifest,
 };
 use super::*;
 use crate::build::{BuildExecutor, BuildPreset};
@@ -126,28 +123,6 @@ fn should_report_artifact_include_patterns_shows_custom_patterns() {
         "dist/**".to_string(),
         ".output/**".to_string()
     ]));
-}
-
-#[test]
-fn resolve_go_workflow_worker_main_detects_conventional_worker() {
-    let temp = TempDir::new().unwrap();
-    std::fs::create_dir_all(temp.path().join("cmd/worker")).unwrap();
-    std::fs::write(temp.path().join("cmd/worker/main.go"), "package main").unwrap();
-
-    assert_eq!(
-        resolve_workflow_worker_main(temp.path(), crate::build::BuildAdapter::Go).as_deref(),
-        Some("worker")
-    );
-}
-
-#[test]
-fn resolve_go_workflow_worker_main_ignores_projects_without_worker() {
-    let temp = TempDir::new().unwrap();
-
-    assert_eq!(
-        resolve_workflow_worker_main(temp.path(), crate::build::BuildAdapter::Go),
-        None
-    );
 }
 
 #[test]
@@ -416,147 +391,6 @@ fn merge_assets_locally_fails_when_asset_root_is_missing() {
 }
 
 #[test]
-fn restore_local_build_caches_copies_workspace_and_app_scoped_directories() {
-    let temp = TempDir::new().unwrap();
-    let cache_root = temp.path().join("cache");
-    let workspace = temp.path().join("workspace");
-    let app_dir = workspace.join("apps/web");
-
-    std::fs::create_dir_all(cache_root.join(".turbo")).unwrap();
-    std::fs::create_dir_all(cache_root.join(".next/cache")).unwrap();
-    std::fs::create_dir_all(&app_dir).unwrap();
-    std::fs::write(cache_root.join(".turbo/state.json"), "workspace-cache").unwrap();
-    std::fs::write(cache_root.join(".next/cache/fetch-cache"), "app-cache").unwrap();
-
-    let restored =
-        restore_local_build_caches(&cache_root, &workspace, &app_dir, BuildAdapter::Node).unwrap();
-
-    assert_eq!(restored, 2);
-    assert_eq!(
-        std::fs::read_to_string(workspace.join(".turbo/state.json")).unwrap(),
-        "workspace-cache"
-    );
-    assert_eq!(
-        std::fs::read_to_string(app_dir.join(".next/cache/fetch-cache")).unwrap(),
-        "app-cache"
-    );
-}
-
-#[test]
-fn persist_local_build_caches_overwrites_stale_entries() {
-    let temp = TempDir::new().unwrap();
-    let cache_root = temp.path().join("cache");
-    let workspace = temp.path().join("workspace");
-    let app_dir = workspace.join("apps/web");
-
-    std::fs::create_dir_all(cache_root.join(".turbo")).unwrap();
-    std::fs::create_dir_all(cache_root.join(".next/cache")).unwrap();
-    std::fs::create_dir_all(workspace.join(".turbo")).unwrap();
-    std::fs::create_dir_all(app_dir.join(".next/cache")).unwrap();
-    std::fs::write(cache_root.join(".turbo/stale.txt"), "stale").unwrap();
-    std::fs::write(cache_root.join(".next/cache/stale.txt"), "stale").unwrap();
-    std::fs::write(workspace.join(".turbo/state.json"), "fresh-workspace").unwrap();
-    std::fs::write(app_dir.join(".next/cache/fetch-cache"), "fresh-app").unwrap();
-
-    let persisted =
-        persist_local_build_caches(&cache_root, &workspace, &app_dir, BuildAdapter::Node).unwrap();
-
-    assert_eq!(persisted, 2);
-    assert_eq!(
-        std::fs::read_to_string(cache_root.join(".turbo/state.json")).unwrap(),
-        "fresh-workspace"
-    );
-    assert_eq!(
-        std::fs::read_to_string(cache_root.join(".next/cache/fetch-cache")).unwrap(),
-        "fresh-app"
-    );
-    assert!(!cache_root.join(".turbo/stale.txt").exists());
-    assert!(!cache_root.join(".next/cache/stale.txt").exists());
-}
-
-#[test]
-fn persist_local_build_caches_removes_entries_when_build_did_not_recreate_them() {
-    let temp = TempDir::new().unwrap();
-    let cache_root = temp.path().join("cache");
-    let workspace = temp.path().join("workspace");
-    let app_dir = workspace.join("apps/web");
-
-    std::fs::create_dir_all(cache_root.join(".turbo")).unwrap();
-    std::fs::create_dir_all(cache_root.join(".next/cache")).unwrap();
-    std::fs::create_dir_all(&app_dir).unwrap();
-    std::fs::write(cache_root.join(".turbo/stale.txt"), "stale").unwrap();
-    std::fs::write(cache_root.join(".next/cache/stale.txt"), "stale").unwrap();
-
-    let persisted =
-        persist_local_build_caches(&cache_root, &workspace, &app_dir, BuildAdapter::Node).unwrap();
-
-    assert_eq!(persisted, 0);
-    assert!(!cache_root.join(".turbo").exists());
-    assert!(!cache_root.join(".next/cache").exists());
-}
-
-#[test]
-fn local_build_cache_root_sanitizes_target_labels() {
-    let temp = TempDir::new().unwrap();
-    let root = local_build_cache_root(temp.path(), "linux/arm64 (shared)");
-    assert!(root.ends_with(".tako/tmp/build-caches/linux_arm64__shared_"));
-}
-
-#[test]
-fn save_runtime_version_to_manifest_writes_version_to_app_json() {
-    let temp = TempDir::new().unwrap();
-    let workspace = temp.path().join("workspace");
-    std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(
-        workspace.join("app.json"),
-        r#"{"runtime":"bun","main":"index.ts","idle_timeout":300}"#,
-    )
-    .unwrap();
-
-    save_runtime_version_to_manifest(&workspace, "1.3.9").unwrap();
-
-    let manifest_raw = std::fs::read_to_string(workspace.join("app.json")).unwrap();
-    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
-    assert_eq!(manifest["runtime_version"], "1.3.9");
-    assert_eq!(manifest["runtime"], "bun");
-}
-
-#[test]
-fn save_package_manager_version_to_manifest_writes_version_to_app_json() {
-    let temp = TempDir::new().unwrap();
-    let workspace = temp.path().join("workspace");
-    std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(
-        workspace.join("app.json"),
-        r#"{"runtime":"node","main":"index.ts","idle_timeout":300,"package_manager":"bun"}"#,
-    )
-    .unwrap();
-
-    save_package_manager_version_to_manifest(&workspace, "1.3.11").unwrap();
-
-    let manifest_raw = std::fs::read_to_string(workspace.join("app.json")).unwrap();
-    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
-    assert_eq!(manifest["package_manager_version"], "1.3.11");
-    assert_eq!(manifest["package_manager"], "bun");
-}
-
-#[test]
-fn extract_semver_from_version_output_handles_common_formats() {
-    assert_eq!(
-        extract_semver_from_version_output("bun 1.3.11"),
-        Some("1.3.11".to_string())
-    );
-    assert_eq!(
-        extract_semver_from_version_output("node v22.7.0"),
-        Some("22.7.0".to_string())
-    );
-    assert_eq!(
-        extract_semver_from_version_output("v22.12.0"),
-        Some("22.12.0".to_string())
-    );
-}
-
-#[test]
 fn build_container_target_artifacts_packages_source_and_manifest() {
     let temp = TempDir::new().unwrap();
     let source = temp.path().join("source");
@@ -798,13 +632,19 @@ fn prepare_build_phase_packages_container_release_without_native_entrypoint() {
     assert!(manifest["workflow_retention_ms"].is_null());
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "../../../../../tako-server/src/app_command.rs"]
+#[allow(dead_code)]
+mod server_manifest;
+
 #[test]
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
 fn prepare_build_phase_packages_native_artifact_with_start_without_runtime() {
     let project = TempDir::new().unwrap();
     let mut tako_config = TakoToml {
         start: vec!["./app".to_string()],
         build: crate::config::BuildConfig {
-            run: Some("printf '#!/bin/sh\\n' > app".to_string()),
+            run: Some("cp /bin/true app".to_string()),
             ..Default::default()
         },
         ..Default::default()
@@ -844,19 +684,24 @@ fn prepare_build_phase_packages_native_artifact_with_start_without_runtime() {
     let result = build(None);
     let build_phase = result.unwrap();
 
-    assert_eq!(build_phase.manifest_main, "");
+    assert_eq!(build_phase.manifest_main, "./app");
     let archive = build_phase
         .artifacts_by_target
         .get("linux-x86_64-glibc")
         .unwrap();
     let unpacked = project.path().join("unpacked-native");
     BuildExecutor::extract_archive(archive, &unpacked).unwrap();
+    let parsed_by_server = server_manifest::load_release_manifest(&unpacked).unwrap();
+    parsed_by_server.validate_native(&unpacked).unwrap();
     let manifest_raw = std::fs::read_to_string(unpacked.join("app.json")).unwrap();
     let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
     assert_eq!(manifest["description"], "Local source snapshot");
-    assert_eq!(manifest["runtime"], "unknown");
-    assert_eq!(manifest["main"], "");
-    assert_eq!(manifest["start"], serde_json::json!(["./app"]));
+    assert_eq!(manifest["release_kind"], "native");
+    assert_eq!(
+        manifest["native"]["http"],
+        serde_json::json!({"executable":"app","args":[]})
+    );
+    assert_eq!(manifest["native"]["target"], "linux-x86_64-glibc");
     assert_eq!(manifest["workflow_retention_ms"], 3_600_000);
     assert!(manifest.get("runtime_version").is_none());
     assert!(unpacked.join("app").is_file());
@@ -874,74 +719,6 @@ fn prepare_build_phase_packages_native_artifact_with_start_without_runtime() {
         serde_json::from_slice(&std::fs::read(updated_dir.join("app.json")).unwrap()).unwrap();
     assert_eq!(updated_manifest["version"], manifest["version"]);
     assert_eq!(updated_manifest["description"], "Fix reconnect handling");
-}
-
-#[test]
-fn prepare_build_phase_does_not_leave_unused_tmp_paths() {
-    let _lock = crate::paths::test_tako_home_env_lock();
-    let previous = std::env::var_os("TAKO_HOME");
-    let home = TempDir::new().unwrap();
-    let project = TempDir::new().unwrap();
-    unsafe {
-        std::env::set_var("TAKO_HOME", home.path());
-    }
-
-    std::fs::write(project.path().join("package.json"), r#"{"name":"app"}"#).unwrap();
-    std::fs::write(project.path().join("index.ts"), "export default {};\n").unwrap();
-
-    let repo = "tako-sh/tako";
-    let path = "presets/javascript.toml";
-    let branch_sha = "d0ff9bec5b3d42a874b1bff544249b3a4c530d9f";
-    let manifest = r#"
-[vite]
-dev = ["vite", "dev"]
-"#;
-    crate::build::preset_cache::write_cached(repo, branch_sha, path, manifest).unwrap();
-
-    let mut tako_config = TakoToml::default();
-    tako_config.build.run = Some("true".to_string());
-
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let result = runtime.block_on(prepare_build_phase(
-        project.path().to_path_buf(),
-        project.path().to_path_buf(),
-        project.path().to_path_buf(),
-        "app".to_string(),
-        "production".to_string(),
-        tako_config,
-        crate::config::SecretsStore::default(),
-        true,
-        format!("javascript/vite@{branch_sha}"),
-        BuildAdapter::Node,
-        vec![(
-            "local".to_string(),
-            crate::config::ServerTarget {
-                arch: "x86_64".to_string(),
-                libc: "glibc".to_string(),
-            },
-        )],
-        vec![ArtifactBuildGroup {
-            build_target_label: "linux-x86_64-glibc".to_string(),
-            cache_target_label: "linux-x86_64-glibc".to_string(),
-            target_labels: vec!["linux-x86_64-glibc".to_string()],
-            display_target_label: None,
-        }],
-        None,
-        None,
-    ));
-
-    match previous {
-        Some(value) => unsafe { std::env::set_var("TAKO_HOME", value) },
-        None => unsafe { std::env::remove_var("TAKO_HOME") },
-    }
-
-    let build_phase = result.unwrap();
-    assert!(
-        build_phase
-            .artifacts_by_target
-            .contains_key("linux-x86_64-glibc")
-    );
-    assert!(!project.path().join(".tako/tmp").exists());
 }
 
 #[test]
@@ -1000,4 +777,111 @@ ssl="cloudflare"
     assert!(bindings.ssl.cloudflare_api_token.is_none());
     assert!(bindings.runtime_credentials.is_empty() && bindings.storages.is_empty());
     assert!(bindings.backup.is_none());
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn native_go_archive_uses_a_real_executable_for_each_target() {
+    use tako_core::native_release::NativeTarget;
+
+    if !std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        return;
+    }
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    std::fs::write(
+        root.join("go.mod"),
+        "module native-release-test\n\ngo 1.22\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("main.go"), "package main\nfunc main() {}\n").unwrap();
+    std::fs::create_dir(root.join("migrations")).unwrap();
+    std::fs::write(root.join("migrations/init.sql"), "SELECT 1;").unwrap();
+    std::fs::write(root.join(".env"), "secret=must-not-ship").unwrap();
+    let config = TakoToml {
+        start: vec!["bin/app".into(), "argument with spaces".into(), "".into()],
+        release: Some("bin/app hook".into()),
+        build: crate::config::BuildConfig {
+            run: Some("mkdir -p bin && go build -o bin/app .".into()),
+            include: vec!["migrations/**".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let targets = [
+        (NativeTarget::LinuxX86_64Glibc, "x86_64"),
+        (NativeTarget::LinuxAarch64Glibc, "aarch64"),
+    ];
+    let servers = targets
+        .iter()
+        .enumerate()
+        .map(|(index, (_, arch))| {
+            (
+                format!("host-{index}"),
+                crate::config::ServerTarget {
+                    arch: (*arch).into(),
+                    libc: "glibc".into(),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let groups = super::super::task_tree::build_artifact_target_groups(&servers, false);
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(prepare_build_phase(
+            root.into(),
+            root.into(),
+            root.into(),
+            "test-app".into(),
+            "production".into(),
+            config,
+            crate::config::SecretsStore::default(),
+            true,
+            "go".into(),
+            BuildAdapter::Go,
+            servers,
+            groups,
+            None,
+            None,
+        ))
+        .unwrap();
+
+    for (target, _) in targets {
+        let unpacked = TempDir::new().unwrap();
+        BuildExecutor::extract_archive(
+            &result.artifacts_by_target[target.label()],
+            unpacked.path(),
+        )
+        .unwrap();
+        let manifest = server_manifest::load_release_manifest(unpacked.path()).unwrap();
+        let native = manifest.native().unwrap();
+        assert_eq!(native.target, target);
+        assert_eq!(native.http.args, ["argument with spaces", ""]);
+        assert_eq!(native.hook.as_ref().unwrap().args, ["hook"]);
+        native.validate(unpacked.path()).unwrap();
+        assert!(unpacked.path().join("migrations/init.sql").is_file());
+        assert!(!unpacked.path().join("main.go").exists());
+        assert!(!unpacked.path().join("go.mod").exists());
+        assert!(!unpacked.path().join(".env").exists());
+        if NativeTarget::host() == Some(target) {
+            manifest.validate_native(unpacked.path()).unwrap();
+            assert!(
+                std::process::Command::new(unpacked.path().join("bin/app"))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        } else {
+            assert!(
+                manifest
+                    .validate_native(unpacked.path())
+                    .unwrap_err()
+                    .contains("incompatible")
+            );
+        }
+    }
 }

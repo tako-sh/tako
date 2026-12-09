@@ -399,6 +399,7 @@ pub fn write_tako_declarations_with_config(
         Some(config),
         environment,
         false,
+        None,
     )
     .map(|result| result.wrote_declarations || result.wrote_contracts)
 }
@@ -428,6 +429,7 @@ fn write_tako_declarations_with_codegen_command(
         None,
         None,
         false,
+        None,
     )
 }
 
@@ -439,8 +441,12 @@ fn write_tako_declarations_with_network_options(
     config: Option<&TakoToml>,
     environment: Option<&str>,
     update: bool,
+    packaged_secret_names: Option<&[String]>,
 ) -> std::io::Result<JsGeneratedFilesResult> {
-    let secret_names = read_secret_names(project_dir, config, environment);
+    let secret_names = packaged_secret_names.map_or_else(
+        || read_secret_names(project_dir, config, environment),
+        <[String]>::to_vec,
+    );
     let storage_names = read_storage_names(project_dir);
     let env_names = read_env_names(project_dir);
     let var_names = read_var_names(project_dir);
@@ -663,9 +669,29 @@ pub fn write_generated_files_with_schemas(
         Some(config),
         environment,
         update,
+        None,
     )?;
     result.wrote_scaffolds = wrote_scaffolds;
     Ok(result)
+}
+
+pub(crate) fn write_release_declarations(
+    project_dir: &Path,
+    config: &TakoToml,
+    environment: &str,
+    secret_names: &[String],
+) -> std::io::Result<()> {
+    write_tako_declarations_with_network_options(
+        project_dir,
+        BuildAdapter::Bun,
+        config.js_app_root(),
+        &|| Command::new("bun"),
+        Some(config),
+        Some(environment),
+        false,
+        Some(secret_names),
+    )?;
+    Ok(())
 }
 
 pub(crate) fn js_app_root_dir(project_dir: &Path, app_root: &str) -> PathBuf {

@@ -88,22 +88,39 @@ pub struct NativeRelease {
     pub bun_version: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workers: BTreeMap<String, NativeWorker>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub server_workers: BTreeMap<String, BTreeMap<String, NativeWorker>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook: Option<NativeCommand>,
 }
 
 impl NativeRelease {
+    pub fn workers_for_server(&self, server: Option<&str>) -> &BTreeMap<String, NativeWorker> {
+        server
+            .and_then(|server| self.server_workers.get(server))
+            .unwrap_or(&self.workers)
+    }
+
     pub fn validate(&self, root: &Path) -> Result<(), String> {
-        self.http.resolve(root, self.target).map_err(|e| format!("HTTP executable: {e}"))?;
-        for (group, worker) in &self.workers {
+        self.http
+            .resolve(root, self.target)
+            .map_err(|e| format!("HTTP executable: {e}"))?;
+        for (group, worker) in self
+            .workers
+            .iter()
+            .chain(self.server_workers.values().flatten())
+        {
             if group.is_empty() || group.contains('\0') || worker.concurrency == 0 {
                 return Err(format!("Invalid native workflow group '{group}'"));
             }
-            worker.command.resolve(root, self.target)
+            worker
+                .command
+                .resolve(root, self.target)
                 .map_err(|e| format!("Workflow group '{group}' executable: {e}"))?;
         }
         if let Some(hook) = &self.hook {
-            hook.resolve(root, self.target).map_err(|e| format!("Release hook executable: {e}"))?;
+            hook.resolve(root, self.target)
+                .map_err(|e| format!("Release hook executable: {e}"))?;
         }
         Ok(())
     }
@@ -117,19 +134,28 @@ impl NativeCommand {
         let resolved = resolve_release_path(root, &self.executable)?;
         validate_executable(&resolved, target)?;
         let program = resolved.to_str().ok_or("Executable path must be UTF-8")?;
-        Ok(std::iter::once(program.to_owned()).chain(self.args.iter().cloned()).collect())
+        Ok(std::iter::once(program.to_owned())
+            .chain(self.args.iter().cloned())
+            .collect())
     }
 }
 
 pub fn resolve_release_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
     let path = Path::new(relative);
-    if path.components().any(|component| {
-        !matches!(component, Component::Normal(_) | Component::CurDir)
-    }) {
-        return Err(format!("'{relative}' must be relative to the release root and cannot contain '..'"));
+    if path
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(format!(
+            "'{relative}' must be relative to the release root and cannot contain '..'"
+        ));
     }
-    let root = root.canonicalize().map_err(|e| format!("Invalid release root: {e}"))?;
-    let resolved = root.join(path).canonicalize()
+    let root = root
+        .canonicalize()
+        .map_err(|e| format!("Invalid release root: {e}"))?;
+    let resolved = root
+        .join(path)
+        .canonicalize()
         .map_err(|e| format!("Cannot resolve '{relative}' in release: {e}"))?;
     if !resolved.starts_with(&root) {
         return Err(format!("'{relative}' escapes the release directory"));
@@ -158,10 +184,13 @@ pub fn validate_executable(path: &Path, target: NativeTarget) -> Result<(), Stri
 
 fn validate_elf(file: &mut File, len: u64, target: NativeTarget) -> Result<(), String> {
     let mut header = [0u8; 64];
-    file.read_exact(&mut header)
-        .map_err(|_| "expected a 64-bit Linux ELF executable, scripts require a host interpreter")?;
+    file.read_exact(&mut header).map_err(
+        |_| "expected a 64-bit Linux ELF executable, scripts require a host interpreter",
+    )?;
     if header[..7] != *b"\x7fELF\x02\x01\x01" || !matches!(header[7], 0 | 3) {
-        return Err("expected a 64-bit Linux ELF executable, scripts require a host interpreter".into());
+        return Err(
+            "expected a 64-bit Linux ELF executable, scripts require a host interpreter".into(),
+        );
     }
     let u16_at = |offset| u16::from_le_bytes(header[offset..offset + 2].try_into().unwrap());
     let u64_at = |offset| u64::from_le_bytes(header[offset..offset + 8].try_into().unwrap());
@@ -171,8 +200,13 @@ fn validate_elf(file: &mut File, len: u64, target: NativeTarget) -> Result<(), S
     let start = u64_at(32);
     let entry_size = u64::from(u16_at(54));
     let count = u64::from(u16_at(56));
-    if start < 64 || entry_size != 56 || count == 0 || count == 65535
-        || start.checked_add(entry_size * count).is_none_or(|end| end > len)
+    if start < 64
+        || entry_size != 56
+        || count == 0
+        || count == 65535
+        || start
+            .checked_add(entry_size * count)
+            .is_none_or(|end| end > len)
     {
         return Err("invalid ELF program headers".into());
     }
@@ -195,7 +229,8 @@ fn validate_elf(file: &mut File, len: u64, target: NativeTarget) -> Result<(), S
                 return Err(format!("ELF must use the {} loader", target.label()));
             }
             let mut interp = vec![0; size as usize];
-            file.seek(SeekFrom::Start(offset)).and_then(|_| file.read_exact(&mut interp))
+            file.seek(SeekFrom::Start(offset))
+                .and_then(|_| file.read_exact(&mut interp))
                 .map_err(|error| error.to_string())?;
             if interp.last() != Some(&0) || &interp[..interp.len() - 1] != expected {
                 return Err(format!("ELF must use the {} loader", target.label()));

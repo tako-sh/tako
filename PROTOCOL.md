@@ -17,7 +17,39 @@ Tako has one active protocol version. The CLI, server, and every deploy artifact
 
 Deploy artifacts may also record the Tako SDK the app is built against as `sdk` in `app.json`: `{ "language", "name", "version" }`, where `language` is `javascript`, `go`, or `rust`. The CLI reads it from the app's dependency files at deploy time: the installed or locked `tako.sh` package, the `tako.sh` requirement in `go.mod` (`(devel)` when a `replace` points at a local directory, or the replacement module and version), or the `tako` crate in `Cargo.lock`. It is omitted when no SDK is found, including prebuilt images, Compose projects, and containers with `container_options.sdk = false`. The server reports it in `list_releases` and never gates on it.
 
-Normal deploys check the CLI/server protocol before parallel deployment starts. After upload, the server checks the artifact again before preparing dependencies, running a release command, synchronizing workflows, or starting app processes. `--force` bypasses only these version gates so an operator can attempt an incompatible deploy; normal validation and readiness checks still apply.
+Normal deploys check the CLI/server protocol before parallel deployment starts. After upload, the server checks the artifact again before validating native executables, preparing container images, running a release hook, synchronizing workflows, or starting app processes. `--force` bypasses only these version gates so an operator can attempt an incompatible deploy; normal validation and readiness checks still apply.
+
+### Native executable releases
+
+A native archive declares `release_kind = "native"` and a required `native`
+object in `app.json`. The object contains a Linux target
+(`linux-x86_64-glibc` or `linux-aarch64-glibc`) and the HTTP command. It can
+also contain a `workers` object keyed by group name and a `hook` command.
+Each command has an archive-relative `executable` and a literal `args` array.
+Each worker group adds `workers` and `concurrency` to its `command`. The optional `server_workers` object supplies replacement group tables keyed by server name. For example,
+a compiled Bun release can point every role at `bin/app`.
+
+The archive root contains `app.json`. The optional `app_dir`, relative to
+the archive root, sets the working directory for every role. Executables
+retain their mode and must resolve inside the archive. Native preparation
+checks the target and every configured executable before the release leader
+runs its hook. Legacy runtime-based native manifests require a rebuild,
+including when the deploy request uses `--force`.
+
+The server injects `TAKO_RELEASE_ROLE` as `http`, `worker`, or `hook` and
+sets `TAKO_INSTANCE_ID` for HTTP. The worker group still comes from
+`TAKO_WORKFLOW_WORKER`. These values are independent of command arguments.
+The bootstrap envelope on fd 3 contains secrets and storage bindings. HTTP
+uses fd 4 for the bound port and authenticates internal health requests as
+before. The native `run_release` management request selects the manifest's
+hook without sending a command line. Container and Compose requests retain
+their existing command and image handling.
+
+The optional `native.bun_version` records the compiler shipped in the
+executable. `server_info.bun_executable_target` reports the Bun standalone
+target the server can run. The x86-64 builder uses the SSE4.2 baseline and
+both Bun targets require glibc 2.28 or later.
+
 
 `PrepareRelease` carries the current deployment's secrets for preparation, including Compose interpolation on a first deploy. Preparation does not replace persisted app secrets; activation persists them after preparation succeeds.
 

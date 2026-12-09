@@ -7,7 +7,7 @@ use tako_core::{
 
 use crate::release::{
     app_runtime_data_paths, ensure_app_runtime_data_dirs, release_app_path,
-    requested_deployment_identity, resolve_release_runtime_bin,
+    requested_deployment_identity,
 };
 use object_store::{ObjectStore, path::Path as ObjectPath, signer::Signer};
 use std::sync::Arc;
@@ -622,19 +622,7 @@ impl crate::ServerState {
         let data_root = app_runtime_data_paths(&self.runtime.data_dir, app).root;
         let extract_dir = extract_dir.to_path_buf();
         let release_path = release_app_path(&self.runtime.data_dir, &config);
-        let runtime_bin_path = resolve_release_runtime_bin(&release_path, &self.runtime.data_dir)
-            .await
-            .ok()
-            .flatten();
-        let restart = || {
-            self.restart_after_restore(
-                app,
-                &app_ref,
-                &config,
-                &release_path,
-                runtime_bin_path.as_deref(),
-            )
-        };
+        let restart = || self.restart_after_restore(app, &app_ref, &config, &release_path);
         let _lifecycle = app_ref.lifecycle_gate.write().await;
         self.cold_start.mark_failed(app, "restoring_backup");
         // Workflow workers, including those of a replaced release still
@@ -813,14 +801,13 @@ impl crate::ServerState {
         app_ref: &std::sync::Arc<crate::instances::App>,
         config: &crate::instances::AppConfig,
         release_path: &std::path::Path,
-        runtime_bin_path: Option<&str>,
     ) -> Result<(), String> {
         // Also repairs ownership and modes of restored files for the app user.
         ensure_app_runtime_data_dirs(&self.runtime.data_dir, app)?;
         if self.is_draining() {
             return Err("Server began draining during restore".to_string());
         }
-        self.try_sync_app_workflows(app, release_path, runtime_bin_path)
+        self.try_sync_app_workflows(app, release_path)
             .await
             .map_err(|error| format!("Restart workflows after restore: {error}"))?;
         if config.min_instances > 0 {

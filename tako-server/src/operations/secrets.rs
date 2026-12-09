@@ -1,5 +1,5 @@
 use crate::instances::{RollingUpdateConfig, RollingUpdater, target_new_instances_for_build};
-use crate::release::{release_app_path, resolve_release_runtime_bin};
+use crate::release::release_app_path;
 use crate::socket::{AppState, Response};
 use std::collections::HashMap;
 
@@ -74,13 +74,7 @@ impl crate::ServerState {
             self.persist_app_state(app_name).await;
 
             let release_path = release_app_path(&self.runtime.data_dir, &config);
-            let runtime_bin_path =
-                resolve_release_runtime_bin(&release_path, &self.runtime.data_dir)
-                    .await
-                    .ok()
-                    .flatten();
-            self.sync_app_workflows(app_name, &release_path, runtime_bin_path.as_deref())
-                .await;
+            self.sync_app_workflows(app_name, &release_path).await;
 
             if !app.get_instances().is_empty() {
                 let previous_state = app.state();

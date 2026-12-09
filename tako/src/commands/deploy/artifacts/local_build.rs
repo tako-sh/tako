@@ -1,10 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use crate::build::{BuildAdapter, BuildPreset, PresetGroup};
+use crate::build::BuildPreset;
 use crate::config::{BuildConfig, BuildStage};
 use crate::output;
 
-use super::super::cache::sanitize_cache_label;
 use super::super::format::format_stage_label;
 
 /// Resolve the stage list to execute for a target build.
@@ -52,118 +51,6 @@ pub(super) fn resolve_build_stages(
     Vec::new()
 }
 
-pub(super) const LOCAL_BUILD_CACHE_RELATIVE_DIR: &str = ".tako/tmp/build-caches";
-
-#[derive(Clone, Copy)]
-enum LocalBuildCacheScope {
-    Workspace,
-    App,
-}
-
-#[derive(Clone, Copy)]
-struct LocalBuildCacheSpec {
-    relative_path: &'static str,
-    scope: LocalBuildCacheScope,
-}
-
-const JS_LOCAL_BUILD_CACHE_SPECS: &[LocalBuildCacheSpec] = &[
-    LocalBuildCacheSpec {
-        relative_path: ".turbo",
-        scope: LocalBuildCacheScope::Workspace,
-    },
-    LocalBuildCacheSpec {
-        relative_path: ".next/cache",
-        scope: LocalBuildCacheScope::App,
-    },
-];
-
-fn local_build_cache_specs(runtime_adapter: BuildAdapter) -> &'static [LocalBuildCacheSpec] {
-    if runtime_adapter.preset_group() == PresetGroup::Js {
-        JS_LOCAL_BUILD_CACHE_SPECS
-    } else {
-        &[]
-    }
-}
-
-pub(super) fn local_build_cache_root(project_dir: &Path, cache_target_label: &str) -> PathBuf {
-    project_dir
-        .join(LOCAL_BUILD_CACHE_RELATIVE_DIR)
-        .join(sanitize_cache_label(cache_target_label))
-}
-
-pub(super) fn restore_local_build_caches(
-    cache_root: &Path,
-    workspace_root: &Path,
-    app_dir: &Path,
-    runtime_adapter: BuildAdapter,
-) -> Result<usize, String> {
-    let mut restored = 0usize;
-    for spec in local_build_cache_specs(runtime_adapter) {
-        let source = cache_root.join(spec.relative_path);
-        if !source.is_dir() {
-            continue;
-        }
-        let destination = local_build_cache_destination(spec, workspace_root, app_dir);
-        replace_directory_from_cache(&source, &destination)?;
-        restored += 1;
-    }
-    Ok(restored)
-}
-
-pub(super) fn persist_local_build_caches(
-    cache_root: &Path,
-    workspace_root: &Path,
-    app_dir: &Path,
-    runtime_adapter: BuildAdapter,
-) -> Result<usize, String> {
-    let mut persisted = 0usize;
-    for spec in local_build_cache_specs(runtime_adapter) {
-        let source = local_build_cache_destination(spec, workspace_root, app_dir);
-        let destination = cache_root.join(spec.relative_path);
-        if !source.is_dir() {
-            remove_path_if_exists(&destination)?;
-            continue;
-        }
-        replace_directory_from_cache(&source, &destination)?;
-        persisted += 1;
-    }
-    Ok(persisted)
-}
-
-fn local_build_cache_destination(
-    spec: &LocalBuildCacheSpec,
-    workspace_root: &Path,
-    app_dir: &Path,
-) -> PathBuf {
-    match spec.scope {
-        LocalBuildCacheScope::Workspace => workspace_root.join(spec.relative_path),
-        LocalBuildCacheScope::App => app_dir.join(spec.relative_path),
-    }
-}
-
-fn replace_directory_from_cache(source: &Path, destination: &Path) -> Result<(), String> {
-    remove_path_if_exists(destination)?;
-    std::fs::create_dir_all(destination)
-        .map_err(|e| format!("Failed to create {}: {e}", destination.display()))?;
-    copy_dir_contents(source, destination)
-}
-
-fn remove_path_if_exists(path: &Path) -> Result<(), String> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("Failed to stat {}: {error}", path.display())),
-    };
-
-    if metadata.file_type().is_symlink() || metadata.is_file() {
-        std::fs::remove_file(path)
-            .map_err(|e| format!("Failed to remove {}: {e}", path.display()))?;
-        return Ok(());
-    }
-
-    std::fs::remove_dir_all(path).map_err(|e| format!("Failed to remove {}: {e}", path.display()))
-}
-
 pub(super) fn run_local_build(
     workspace: &Path,
     original_source_root: &Path,
@@ -187,7 +74,7 @@ pub(super) fn run_local_build(
     let run_shell =
         |cwd: &Path, command: &str, phase: &str, stage_label: &str| -> Result<(), String> {
             let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-lc", command])
+            cmd.args(["-c", command])
                 .current_dir(cwd)
                 .env("TAKO_APP_DIR", &app_dir_value);
             for (key, value) in extra_envs {
@@ -236,6 +123,7 @@ pub(super) fn run_local_build(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn summarize_build_stages(custom_stages: &[BuildStage]) -> Vec<String> {
     let mut labels = Vec::new();
     for (stage_number, stage) in custom_stages.iter().enumerate() {

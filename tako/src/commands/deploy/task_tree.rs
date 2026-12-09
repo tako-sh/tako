@@ -64,10 +64,6 @@ impl DeployTaskTreeController {
                     TaskItemState::pending(build_target_task_id(&label), label.clone())
                         .with_children(vec![
                             boxed_task(
-                                build_task_step_id(&label, "probe-runtime"),
-                                "Probe runtime",
-                            ),
-                            boxed_task(
                                 build_task_step_id(&label, "build-artifact"),
                                 "Build artifact",
                             ),

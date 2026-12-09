@@ -1,6 +1,6 @@
 mod local_build;
+mod native;
 mod packaging;
-mod runtime_version;
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -13,7 +13,6 @@ use super::BuildPhaseResult;
 use super::cache::cleanup_local_artifact_cache;
 use super::format::{
     format_entry_point_summary, format_runtime_summary, format_server_targets_summary,
-    should_use_unified_js_target_process,
 };
 use super::manifest::{
     build_container_deploy_archive_manifest, build_deploy_archive_manifest, decrypt_deploy_secrets,
@@ -23,10 +22,8 @@ use super::task_tree::{ArtifactBuildGroup, DeployTaskTreeController};
 
 pub(super) const LOCAL_ARTIFACT_CACHE_KEEP_TARGET_ARTIFACTS: usize = 90;
 
-use local_build::{
-    copy_dir_contents, resolve_build_stages, run_local_build, summarize_build_stages,
-};
-use local_build::{local_build_cache_root, persist_local_build_caches, restore_local_build_caches};
+use local_build::{copy_dir_contents, resolve_build_stages, run_local_build};
+
 use packaging::{build_container_target_artifacts, build_target_artifacts};
 
 #[derive(Default)]
@@ -171,7 +168,6 @@ pub(super) async fn prepare_build_phase(
                 return Err("Compose deployments require exactly one target server".into());
             }
             manifest.release_kind = super::manifest::DeployReleaseKind::Compose;
-            manifest.runtime = "compose".into();
             manifest.compose = Some(compose.clone());
         }
         let deploy_secrets = decrypt_deploy_secrets(&env, &secrets, Some(&project_dir))
@@ -264,11 +260,17 @@ pub(super) async fn prepare_build_phase(
     }
     tracing::debug!("Build preset: {}", build_preset.name);
     tracing::debug!("{}", format_runtime_summary(&build_preset.name, None));
-    let runtime_tool = runtime_adapter.id().to_string();
-    warn_when_using_runtime_start_fallback(&tako_config, &runtime_tool, task_tree.is_some());
 
-    let manifest_main = if explicit_start.is_some() {
-        String::new()
+    let manifest_main = if let Some(start) = &explicit_start {
+        start[0].clone()
+    } else if runtime_adapter == BuildAdapter::Go && tako_config.main.is_none() {
+        build_preset.main.clone().unwrap_or_else(|| "app".into())
+    } else if runtime_adapter == BuildAdapter::Bun
+        && tako_config.preset.is_some()
+        && tako_config.main.is_none()
+        && let Some(main) = &build_preset.main
+    {
+        super::manifest::normalize_main_path(main, "build preset")?
     } else {
         resolve_deploy_main(
             &eff_app_dir,
@@ -277,7 +279,6 @@ pub(super) async fn prepare_build_phase(
             build_preset.main.as_deref(),
         )?
     };
-    let workflow_worker_main = resolve_workflow_worker_main(&eff_app_dir, runtime_adapter);
     tracing::debug!(
         "{}",
         format_entry_point_summary(&eff_app_dir.join(&manifest_main),)
@@ -290,15 +291,11 @@ pub(super) async fn prepare_build_phase(
         .unwrap_or_default();
     let runtime_proj_root =
         tako_runtime::find_runtime_project_root(runtime_adapter.id(), &project_dir);
-    let install_dir = runtime_proj_root
-        .strip_prefix(&source_root)
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-
     let deploy_pm = tako_config
         .package_manager
         .clone()
         .or_else(|| tako_runtime::read_package_manager_spec(&eff_app_dir))
+        .or_else(|| tako_runtime::read_package_manager_spec(&runtime_proj_root))
         .or_else(|| {
             tako_runtime::detect_package_manager(&eff_app_dir).map(|pm| pm.id().to_string())
         })
@@ -319,12 +316,8 @@ pub(super) async fn prepare_build_phase(
         &env,
         &version,
         runtime_adapter.id(),
-        &manifest_main,
-        explicit_start,
-        workflow_worker_main,
         tako_config.workflows.retention_ms,
         env_idle_timeout,
-        deploy_pm,
         git_commit_message.clone(),
         git_dirty,
         description.as_deref(),
@@ -333,7 +326,6 @@ pub(super) async fn prepare_build_phase(
         secrets.get_env(&env),
         tako_config.images.clone(),
         app_dir,
-        install_dir,
     );
     manifest.sdk = detect_release_sdk(runtime_adapter.id(), &eff_app_dir, &source_root);
     let deploy_secrets =
@@ -351,9 +343,7 @@ pub(super) async fn prepare_build_phase(
         configure_bindings,
     )?;
 
-    let app_json_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-
-    let runtime_default_build = if manifest.start.is_some() {
+    let runtime_default_build = if explicit_start.is_some() {
         None
     } else {
         tako_runtime::runtime_def_for(runtime_adapter.id(), Some(&plugin_ctx))
@@ -366,31 +356,70 @@ pub(super) async fn prepare_build_phase(
         runtime_default_build.as_deref(),
     );
 
-    let include_patterns = build_artifact_include_patterns(&tako_config);
     let exclude_patterns = build_artifact_exclude_patterns(&build_preset, &tako_config);
     let asset_roots = build_asset_roots(&build_preset, &tako_config)?;
 
-    if let Some(server_targets_summary) = format_server_targets_summary(
-        &server_targets,
-        should_use_unified_js_target_process(&runtime_tool),
-    ) {
+    if let Some(server_targets_summary) = format_server_targets_summary(&server_targets, false) {
         tracing::debug!("{}", server_targets_summary);
     }
+
+    let compiler = native::compiler_identity(
+        runtime_adapter,
+        tako_config.runtime_version_pin.as_deref(),
+        &eff_app_dir,
+    )?;
+    let source_hash = executor
+        .compute_source_hash(&source_root)
+        .map_err(|error| error.to_string())?;
+    let package_manager_version = if runtime_adapter == BuildAdapter::Bun {
+        Some(native::package_manager_identity(
+            &runtime_proj_root,
+            deploy_pm.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let mut identity = serde_json::to_value(&(
+        "native executable contract 1",
+        source_hash,
+        &compiler,
+        &manifest_main,
+        &manifest.sdk,
+        &resolved_stages,
+        &asset_roots,
+        &exclude_patterns,
+        &tako_config,
+        &env,
+        &deploy_pm,
+        &package_manager_version,
+    ))
+    .map_err(|error| error.to_string())?;
+    identity.sort_all_objects();
+    let identity = serde_json::to_vec(&identity).map_err(|error| error.to_string())?;
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(identity));
+    let version = format!("{version}-native-{}", &hash[..12]);
+    manifest.version.clone_from(&version);
+    manifest
+        .env_vars
+        .insert("TAKO_BUILD".into(), version.clone());
+    tracing::debug!("Executable build {version} with {}", compiler.trim());
 
     let artifacts_by_target = build_target_artifacts(
         &project_dir,
         &source_root,
         &cache_dir,
-        &app_json_bytes,
+        &mut manifest,
         &version,
-        &runtime_tool,
+        runtime_adapter,
+        &manifest_main,
+        &tako_config,
+        &env,
         &build_groups,
         &resolved_stages,
-        &include_patterns,
         &exclude_patterns,
         &asset_roots,
-        tako_config.runtime_version_pin.as_deref(),
-        manifest.package_manager.as_deref(),
+        deploy_pm.as_deref(),
         task_tree.clone(),
     )
     .await?;
@@ -402,13 +431,17 @@ pub(super) async fn prepare_build_phase(
 
     Ok(BuildPhaseResult {
         version,
-        manifest_main,
+        manifest_main: if runtime_adapter == BuildAdapter::Bun && explicit_start.is_none() {
+            "bin/app".into()
+        } else {
+            manifest_main
+        },
         deploy_secrets,
         deploy_runtime_credentials,
         deploy_storages,
         deploy_ssl,
         deploy_backup,
-        use_unified_target_process: should_use_unified_js_target_process(&runtime_tool),
+        use_unified_target_process: false,
         artifacts_by_target,
     })
 }
@@ -435,36 +468,6 @@ fn explicit_start_command(config: &TakoToml) -> Option<Vec<String>> {
     }
 }
 
-fn warn_when_using_runtime_start_fallback(
-    config: &TakoToml,
-    runtime_tool: &str,
-    task_tree_active: bool,
-) {
-    if !config.start.is_empty() {
-        return;
-    }
-
-    let message = format!(
-        "No start command set; using {runtime_tool} runtime defaults. Set `start` to run a built artifact directly."
-    );
-    tracing::warn!("{message}");
-    if !task_tree_active {
-        output::warning(&message);
-    }
-}
-
-pub(super) fn resolve_workflow_worker_main(
-    project_dir: &Path,
-    runtime_adapter: BuildAdapter,
-) -> Option<String> {
-    match runtime_adapter {
-        BuildAdapter::Go if project_dir.join("cmd/worker/main.go").is_file() => {
-            Some("worker".to_string())
-        }
-        _ => None,
-    }
-}
-
 pub(super) fn resolve_configured_workflow_run(
     config: &TakoToml,
 ) -> Result<Option<Vec<String>>, String> {
@@ -487,6 +490,7 @@ pub(super) fn resolve_configured_workflow_run(
     }
 }
 
+#[cfg(test)]
 pub(super) fn build_artifact_include_patterns(config: &TakoToml) -> Vec<String> {
     // Stage `include` patterns are additive — they specify build outputs to
     // keep alongside the app's own files, not an exclusive filter.  The workdir

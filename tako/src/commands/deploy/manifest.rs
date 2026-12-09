@@ -7,17 +7,13 @@ use crate::config::{EncryptedSecretValue, SecretsStore, TakoToml};
 #[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub(super) struct DeployArchiveManifest {
     pub(super) protocol_version: u32,
-    #[serde(default, skip_serializing_if = "DeployReleaseKind::is_native")]
+    #[serde(default)]
     pub(super) release_kind: DeployReleaseKind,
     pub(super) app_name: String,
     pub(super) environment: String,
     pub(super) version: String,
-    pub(super) runtime: String,
-    pub(super) main: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) start: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) workflow_worker_main: Option<String>,
+    pub(super) native: Option<tako_core::native_release::NativeRelease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) workflow_run: Option<Vec<String>>,
     #[serde(default = "default_workflow_retention_ms")]
@@ -28,10 +24,6 @@ pub(super) struct DeployArchiveManifest {
     #[serde(default)]
     pub(super) images: tako_images::ImagesConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) package_manager: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) package_manager_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) commit_message: Option<String>,
     pub(super) description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,11 +32,6 @@ pub(super) struct DeployArchiveManifest {
     /// Empty string means the app is at the archive root (single-app projects).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) app_dir: String,
-    /// Path from the archive root to the directory where deps should be installed.
-    /// This is the runtime project root (where the lockfile lives).
-    /// Empty string means install at the archive root.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub(super) install_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) container_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,12 +57,6 @@ pub(super) enum DeployReleaseKind {
     Native,
     Container,
     Compose,
-}
-
-impl DeployReleaseKind {
-    fn is_native(&self) -> bool {
-        matches!(self, Self::Native)
-    }
 }
 
 pub(super) fn resolve_deploy_version(
@@ -217,6 +198,15 @@ pub(crate) fn resolve_deploy_main(
         return Ok(normalized);
     }
 
+    if runtime_adapter == BuildAdapter::Bun
+        && project_dir
+            .join(tako_config.js_app_root())
+            .join("workflows")
+            .is_dir()
+    {
+        return Ok(String::new());
+    }
+
     Err("No deploy entrypoint configured. Set `main` in tako.toml or preset `main`.".to_string())
 }
 
@@ -226,12 +216,8 @@ pub(super) fn build_deploy_archive_manifest(
     environment: &str,
     version: &str,
     runtime_name: &str,
-    main: &str,
-    start: Option<Vec<String>>,
-    workflow_worker_main: Option<String>,
     workflow_retention_ms: Option<i64>,
     idle_timeout: u32,
-    package_manager: Option<String>,
     commit_message: Option<String>,
     git_dirty: Option<bool>,
     description: Option<&str>,
@@ -240,7 +226,6 @@ pub(super) fn build_deploy_archive_manifest(
     env_secrets: Option<&HashMap<String, EncryptedSecretValue>>,
     images: tako_images::ImagesConfig,
     app_dir: String,
-    install_dir: String,
 ) -> DeployArchiveManifest {
     let mut secret_names = env_secrets
         .map(|map| map.keys().cloned().collect::<Vec<_>>())
@@ -259,23 +244,17 @@ pub(super) fn build_deploy_archive_manifest(
         app_name: app_name.to_string(),
         environment: environment.to_string(),
         version: version.to_string(),
-        runtime: runtime_name.to_string(),
-        main: main.to_string(),
-        start,
-        workflow_worker_main,
+        native: None,
         workflow_run: None,
         workflow_retention_ms,
         idle_timeout,
         env_vars,
         secret_names,
         images,
-        package_manager,
-        package_manager_version: None,
         description: resolve_release_description(description, commit_message.as_deref(), git_dirty),
         commit_message,
         git_dirty,
         app_dir,
-        install_dir,
         container_file: None,
         container_image: None,
         compose: None,
@@ -316,23 +295,17 @@ pub(super) fn build_container_deploy_archive_manifest(
         app_name: app_name.to_string(),
         environment: environment.to_string(),
         version: version.to_string(),
-        runtime: "container".to_string(),
-        main: String::new(),
-        start: None,
-        workflow_worker_main: None,
+        native: None,
         workflow_run,
         workflow_retention_ms,
         idle_timeout,
         env_vars,
         secret_names,
         images,
-        package_manager: None,
-        package_manager_version: None,
         description: resolve_release_description(description, commit_message.as_deref(), git_dirty),
         commit_message,
         git_dirty,
         app_dir,
-        install_dir: String::new(),
         container_file: Some(container_file.to_string()),
         container_image: None,
         compose: None,
@@ -464,12 +437,8 @@ mod tests {
             "production",
             "v123",
             "bun",
-            "server/index.ts",
-            None,
-            None,
             Some(tako_workflows::DEFAULT_RETENTION_MS),
             300,
-            Some("bun".to_string()),
             Some("feat: ship it".to_string()),
             Some(false),
             None,
@@ -478,7 +447,6 @@ mod tests {
             None,
             tako_images::ImagesConfig::default(),
             String::new(),
-            String::new(),
         );
         assert_eq!(manifest.protocol_version, tako_core::PROTOCOL_VERSION);
         assert_eq!(manifest.idle_timeout, 300);
@@ -486,7 +454,6 @@ mod tests {
             manifest.env_vars.get("TAKO_BUILD"),
             Some(&"v123".to_string())
         );
-        assert_eq!(manifest.package_manager, Some("bun".to_string()));
         assert_eq!(
             manifest.env_vars.get("ENV"),
             Some(&"production".to_string())
@@ -528,8 +495,6 @@ mod tests {
 
         assert_eq!(manifest.description, "Ship container update");
         assert_eq!(manifest.release_kind, DeployReleaseKind::Container);
-        assert_eq!(manifest.runtime, "container");
-        assert_eq!(manifest.main, "");
         assert_eq!(manifest.container_file.as_deref(), Some("Dockerfile"));
         assert_eq!(manifest.container_options.port, 3000);
         assert_eq!(manifest.app_dir, "apps/web");
@@ -632,12 +597,8 @@ mod tests {
             "staging",
             "v1",
             "bun",
-            "server/index.mjs",
-            None,
-            None,
             None,
             600,
-            None,
             None,
             Some(true),
             None,
@@ -646,16 +607,11 @@ mod tests {
             Some(&secrets),
             tako_images::ImagesConfig::default(),
             String::new(),
-            String::new(),
         );
 
         assert_eq!(manifest.app_name, "my-app");
         assert_eq!(manifest.environment, "staging");
         assert_eq!(manifest.version, "v1");
-        assert_eq!(manifest.runtime, "bun");
-        assert_eq!(manifest.main, "server/index.mjs");
-        assert_eq!(manifest.start, None);
-        assert_eq!(manifest.workflow_worker_main, None);
         assert!(serde_json::to_value(&manifest).unwrap()["workflow_retention_ms"].is_null());
         assert_eq!(manifest.idle_timeout, 600);
         assert_eq!(manifest.git_dirty, Some(true));
@@ -682,36 +638,6 @@ mod tests {
         assert_eq!(
             manifest.secret_names,
             vec!["API_KEY".to_string(), "DB_URL".to_string()]
-        );
-    }
-
-    #[test]
-    fn build_deploy_archive_manifest_includes_explicit_start_command() {
-        let manifest = build_deploy_archive_manifest(
-            "my-app",
-            "production",
-            "v1",
-            "bun",
-            "app",
-            Some(vec!["./app".to_string(), "--serve".to_string()]),
-            None,
-            Some(tako_workflows::DEFAULT_RETENTION_MS),
-            300,
-            None,
-            None,
-            None,
-            None,
-            HashMap::new(),
-            HashMap::new(),
-            None,
-            tako_images::ImagesConfig::default(),
-            String::new(),
-            String::new(),
-        );
-
-        assert_eq!(
-            manifest.start,
-            Some(vec!["./app".to_string(), "--serve".to_string()])
         );
     }
 

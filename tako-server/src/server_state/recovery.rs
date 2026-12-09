@@ -21,8 +21,7 @@ impl ServerState {
             let was_compose = if let Some(persisted) = existing {
                 let mut config = persisted.config.clone();
                 let release_path = release_app_path(&self.runtime.data_dir, &config);
-                if let Err(error) = apply_release_runtime_to_config(&mut config, release_path, None)
-                {
+                if let Err(error) = apply_release_runtime_to_config(&mut config, release_path) {
                     // Missing/corrupt release metadata cannot establish who
                     // owns these containers. Leave them and the recovery marker
                     // intact so a running committed release is not destroyed.
@@ -62,20 +61,7 @@ impl ServerState {
             let routes = persisted.routes.clone();
 
             let release_path = release_app_path(&self.runtime.data_dir, &config);
-            let runtime_bin_path =
-                match resolve_release_runtime_bin(&release_path, &self.runtime.data_dir).await {
-                    Ok(bin) => bin,
-                    Err(error) => {
-                        tracing::error!(app = %app_name, %error, "Failed to restore app runtime");
-                        errors.push(format!("{app_name}: {error}"));
-                        continue;
-                    }
-                };
-            if let Err(error) = apply_release_runtime_to_config(
-                &mut config,
-                release_path.clone(),
-                runtime_bin_path.as_deref(),
-            ) {
+            if let Err(error) = apply_release_runtime_to_config(&mut config, release_path.clone()) {
                 tracing::error!(app = %app_name, "Failed to restore app config: {}", error);
                 errors.push(format!("{app_name}: {error}"));
                 continue;
@@ -152,10 +138,7 @@ impl ServerState {
                 app.set_last_error(reason);
                 continue;
             }
-            if let Err(error) = self
-                .try_sync_app_workflows(&app_name, &release_path, runtime_bin_path.as_deref())
-                .await
-            {
+            if let Err(error) = self.try_sync_app_workflows(&app_name, &release_path).await {
                 errors.push(format!("{app_name}: {error}"));
             }
             if strict && !errors.is_empty() {

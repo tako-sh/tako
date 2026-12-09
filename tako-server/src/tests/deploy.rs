@@ -114,14 +114,14 @@ server.serve_forever()
     let manifest = release("v2").join("app.json");
     let original = std::fs::read_to_string(&manifest).unwrap();
     let mut metadata: Value = serde_json::from_str(&original).unwrap();
-    metadata["workflow_worker_main"] = serde_json::json!("missing-worker");
+    metadata["native"]["workers"]["default"] = serde_json::json!({"command":{"executable":"missing-worker","args":[]},"workers":0,"concurrency":1});
     std::fs::write(&manifest, metadata.to_string()).unwrap();
     let workflow_error = state.handle_command(deploy("v2")).await;
     assert!(
         workflow_error
             .error_message()
             .unwrap()
-            .contains("Go worker binary not found")
+            .contains("missing-worker")
     );
     assert_eq!(app.version(), "v1");
     std::fs::write(manifest, original).unwrap();
@@ -511,7 +511,7 @@ async fn failed_deploy_does_not_persist_ssl_credentials() {
         panic!("expected invalid release to be rejected");
     };
     // CodeQL[rust/cleartext-logging]: this isolated deploy fixture supplies no app secrets; assertions print test responses.
-    assert!(message.contains("empty main field"), "got: {message}");
+    assert!(message.contains("Deploy failed"), "got: {message}");
     assert_eq!(state.state_store.get_ssl(app_id).unwrap(), None);
 }
 
@@ -681,20 +681,6 @@ fn private_route_domains_prefer_self_signed_certs() {
 fn public_route_domains_do_not_prefer_self_signed_certs() {
     assert!(!should_use_self_signed_route_cert("api.example.com"));
     assert!(!should_use_self_signed_route_cert("example.com"));
-}
-
-#[test]
-fn bun_runtime_has_install_script() {
-    let runtime = tako_runtime::runtime_def_for("bun", None).unwrap();
-    let install = runtime.package_manager.install.as_deref().unwrap();
-    assert!(install.contains("bun install --production"));
-}
-
-#[test]
-fn node_runtime_uses_npm_install_script() {
-    let runtime = tako_runtime::runtime_def_for("node", None).unwrap();
-    let install = runtime.package_manager.install.as_deref().unwrap();
-    assert!(install.contains("npm"));
 }
 
 #[tokio::test]

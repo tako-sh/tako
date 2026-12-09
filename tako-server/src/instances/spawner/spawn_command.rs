@@ -13,7 +13,7 @@ use tokio::process::Command;
 
 pub(super) fn build_instance_env(
     config: &AppConfig,
-    _instance: &Instance,
+    instance: &Instance,
     internal_socket: Option<&Path>,
 ) -> HashMap<String, String> {
     let mut env = config.env_vars.clone();
@@ -29,6 +29,13 @@ pub(super) fn build_instance_env(
     }
     .apply(&mut env);
 
+    env.remove("TAKO_BOOTSTRAP_DATA");
+    env.insert("TAKO_INSTANCE_ID".to_string(), instance.id.clone());
+    env.insert(
+        tako_core::native_release::TAKO_RELEASE_ROLE.into(),
+        "http".into(),
+    );
+
     env.entry("NODE_ENV".to_string())
         .or_insert_with(|| "production".to_string());
 
@@ -36,6 +43,7 @@ pub(super) fn build_instance_env(
 }
 
 /// Build the extra CLI args for the entrypoint (internal protocol, not env vars).
+#[cfg(test)]
 pub(super) fn build_instance_args(instance: &Instance) -> Vec<String> {
     vec!["--instance".to_string(), instance.id.clone()]
 }

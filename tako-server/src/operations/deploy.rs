@@ -4,8 +4,8 @@ use crate::instances::{
 };
 use crate::release::{
     apply_release_runtime_to_config, ensure_app_runtime_data_dirs, inject_app_data_dir_env,
-    requested_deployment_identity, resolve_release_runtime_bin, validate_app_name,
-    validate_deploy_routes, validate_release_path_for_app, validate_release_version,
+    requested_deployment_identity, validate_app_name, validate_deploy_routes,
+    validate_release_path_for_app, validate_release_version,
 };
 use crate::socket::{AppState, Response};
 use std::collections::HashMap;
@@ -127,11 +127,6 @@ impl crate::ServerState {
                 Err(error) => return Response::error(format!("Failed to read storages: {error}")),
             }
         };
-        let runtime_bin_path =
-            match resolve_release_runtime_bin(&release_path, &self.runtime.data_dir).await {
-                Ok(bin) => bin,
-                Err(error) => return Response::error(format!("Invalid app release: {}", error)),
-            };
 
         #[cfg(unix)]
         {
@@ -167,11 +162,7 @@ impl crate::ServerState {
         );
         config.version = version.to_string();
         config.source_ip = source_ip;
-        if let Err(error) = apply_release_runtime_to_config(
-            &mut config,
-            release_path.clone(),
-            runtime_bin_path.as_deref(),
-        ) {
+        if let Err(error) = apply_release_runtime_to_config(&mut config, release_path.clone()) {
             return Response::error(format!("Invalid app release: {error}"));
         }
         if let Some(binding) = &backup {
@@ -211,7 +202,6 @@ impl crate::ServerState {
             .prepare_app_workflows(
                 app_name,
                 &release_path,
-                runtime_bin_path.as_deref(),
                 crate::server_state::WorkflowBindings {
                     secrets: &config.secrets,
                     storages: &config.storages,

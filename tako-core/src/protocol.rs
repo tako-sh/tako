@@ -142,17 +142,18 @@ pub enum Command {
         app: String,
         version: String,
         path: String,
-        /// Shell command line; runs as `sh -c "<command_line>"`.
-        command_line: String,
+        /// Native releases resolve their hook from app.json. Container and
+        /// Compose releases can supply their existing shell command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_line: Option<String>,
         /// Non-secret env vars (matches the env that HTTP instances receive).
         #[serde(default)]
         vars: HashMap<String, String>,
-        /// Decrypted secrets, injected as env vars for the duration of
-        /// this one-shot. Long-running app processes still receive secrets
-        /// via fd 3; release commands are short-lived and use env vars
-        /// instead.
+        /// Decrypted secrets for this invocation. Native hooks receive fd 3.
         #[serde(default)]
         secrets: HashMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        storages: Option<HashMap<String, crate::StorageBinding>>,
         #[serde(default)]
         force: bool,
     },
@@ -988,6 +989,9 @@ pub struct ServerRuntimeInfo {
     pub pid: u32,
     pub arch: String,
     pub libc: String,
+    /// Standalone Bun target this host can execute, when supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bun_executable_target: Option<String>,
     pub mode: UpgradeMode,
     #[serde(default)]
     pub process_started_at_unix_secs: Option<i64>,
