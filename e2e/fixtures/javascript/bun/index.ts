@@ -1,5 +1,8 @@
 async function fetch(request: Request) {
   const url = new URL(request.url);
+  if (url.pathname === "/hook-check") {
+    return new Response(await Bun.file(`${process.env.TAKO_DATA_DIR}/migration.txt`).text());
+  }
   if (url.pathname === "/release-check") {
     return new Response(await Bun.file("migrations/input.txt").text());
   }

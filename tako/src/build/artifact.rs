@@ -176,7 +176,7 @@ fn workdir_files(
     Ok(files)
 }
 
-fn should_workdir_force_exclude(relative_path: &Path) -> bool {
+pub(crate) fn should_workdir_force_exclude(relative_path: &Path) -> bool {
     let mut previous_component: Option<&str> = None;
     for component in relative_path.components() {
         if let Component::Normal(name) = component {

@@ -201,7 +201,8 @@ detect_app_name() {
 }
 
 bind_fixture_target() {
-  local config=$1 server=$2
+  local config=$1
+  shift
   # Change only the disposable fixture copy. The checked-in app config still
   # owns placement; enrolled membership supplies the selected server.
   bun -e '
@@ -209,9 +210,9 @@ bind_fixture_target() {
     const file = process.argv[1];
     let source = fs.readFileSync(file, "utf8");
     source = source.replace(/^(network|servers)\s*=.*$/gm, "");
-    source = source.replace(/^\[envs\.production\]$/m, `[envs.production]\nnetwork = "${process.argv[2]}"\nservers = ["${process.argv[3]}"]`);
+    source = source.replace(/^\[envs\.production\]$/m, `[envs.production]\nnetwork = "${process.argv[2]}"\nservers = ${JSON.stringify(process.argv.slice(3))}`);
     fs.writeFileSync(file, source);
-  ' "$config" "$NETWORK_ID" "$server"
+  ' "$config" "$NETWORK_ID" "$@"
 }
 
 require_file_contains() {
@@ -1205,6 +1206,24 @@ for entry in "${SERVERS[@]}"; do
 
   echo "=== $server passed ==="
 done
+
+if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" && "${#SERVERS[@]}" -gt 1 ]]; then
+  echo "Checking that a multi-server executable release runs its hook once"
+  multi_servers=()
+  for target in "${SERVERS[@]}"; do multi_servers+=("${target%%:*}"); done
+  bind_fixture_target "$PROJECT_DIR/tako.toml" "${multi_servers[@]}"
+  printf '%s\n' multi > "$PROJECT_DIR/migrations/input.txt"
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  hook_runs=0
+  for server in "${multi_servers[@]}"; do
+    status=$(fetch_route_path "$server" "$ROUTE_HOST" /release-check "$TMP_ROOT/multi-headers" "$TMP_ROOT/multi-body")
+    [[ "$status" == 200 && "$(cat "$TMP_ROOT/multi-body")" == multi ]]
+    status=$(fetch_route_path "$server" "$ROUTE_HOST" /hook-check "$TMP_ROOT/multi-headers" "$TMP_ROOT/multi-body")
+    [[ "$status" == 200 ]]
+    if [[ "$(cat "$TMP_ROOT/multi-body")" == multi ]]; then hook_runs=$((hook_runs + 1)); fi
+  done
+  [[ "$hook_runs" == 1 ]]
+fi
 
 if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/tanstack-start" ]]; then
   run_admin_recovery_checks

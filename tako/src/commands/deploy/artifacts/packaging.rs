@@ -188,6 +188,13 @@ fn stage_native_release(
         {
             continue;
         }
+        if crate::build::should_workdir_force_exclude(
+            Path::new(&manifest.app_dir).join(asset).as_path(),
+        ) {
+            return Err(format!(
+                "Asset directory '{asset}' is excluded from release archives"
+            ));
+        }
         let source = tako_core::native_release::resolve_release_path(&app, asset)?;
         if !source.is_dir() {
             return Err(format!(
@@ -208,6 +215,12 @@ fn stage_native_release(
         .as_ref()
         .ok_or("Missing native executable contract")?;
     for relative in executable_paths(native) {
+        if crate::build::should_workdir_force_exclude(&relative) {
+            return Err(format!(
+                "Executable '{}' is excluded from release archives",
+                relative.display()
+            ));
+        }
         let source = tako_core::native_release::resolve_release_path(
             workspace,
             relative.to_str().ok_or("Executable path must be UTF-8")?,
