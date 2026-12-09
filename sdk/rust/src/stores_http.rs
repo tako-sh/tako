@@ -64,7 +64,7 @@ async fn handle_realtime(
         .headers()
         .get(crate::INTERNAL_TOKEN_HEADER)
         .and_then(|value| value.to_str().ok());
-    if !token.is_some_and(|token| Some(token) == provided) {
+    if !crate::token_matches(token, provided) {
         return response(StatusCode::FORBIDDEN, json!({"error":"Forbidden"}), None);
     }
     match (request.method(), request.uri().path()) {

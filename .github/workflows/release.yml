@@ -342,9 +342,39 @@ jobs:
 
           short_sha="$(printf '%s' "$RELEASE_SHA" | cut -c1-7)"
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' sdk/rust/Cargo.toml | head -n1)"
+          macro_version="$(sed -n 's/^version = "\(.*\)"/\1/p' sdk/rust/macros/Cargo.toml | head -n1)"
+          if [ "$macro_version" != "$version" ]; then
+            echo "::error::tako ($version) and tako-macros ($macro_version) must share a version"
+            exit 1
+          fi
           echo "Publishing Rust SDK: $version (${short_sha})"
 
-          cargo publish -p tako --dry-run
+          # Validate the SDK package before any irreversible upload. The patch
+          # resolves the local macro without requiring a crates.io release yet.
+          cargo publish -p tako --dry-run --locked \
+            --config 'patch.crates-io.tako-macros.path="sdk/rust/macros"'
+
+          # Publish the proc-macro crate first so the SDK's registry dependency
+          # resolves. A retried release may already have published this version.
+          if curl -fsS -A 'tako-ci (https://github.com/tako-sh/tako)' "https://crates.io/api/v1/crates/tako-macros/$macro_version" > /dev/null; then
+            echo "tako-macros $macro_version is already published"
+          else
+            cargo publish -p tako-macros --dry-run
+            cargo publish -p tako-macros
+          fi
+
+          # The crates.io index can lag behind the macro upload.
+          for attempt in $(seq 1 30); do
+            if cargo publish -p tako --dry-run --locked; then
+              break
+            fi
+            if [ "$attempt" = 30 ]; then
+              echo "::error::tako $version still cannot resolve tako-macros $macro_version"
+              exit 1
+            fi
+            sleep 10
+          done
+
           cargo publish -p tako || {
             echo "::error::cargo publish failed. If this version already exists, run: just sdk-rust patch"
             exit 1

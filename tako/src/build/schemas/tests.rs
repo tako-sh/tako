@@ -92,3 +92,142 @@ fn recursive_aliases_need_a_nominal_boundary() {
             .contains("pub type MailSchemaNode = MailSchemaObject")
     );
 }
+
+#[test]
+fn tako_dependency_key_honors_a_cargo_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"users\"\n\n[dependencies]\nruntime = { package = \"tako\", path = \"../sdk/rust\" }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::build::schemas::native::tako_dependency_key(dir.path()),
+        "runtime"
+    );
+}
+
+#[test]
+fn tako_dependency_key_resolves_a_renamed_workspace_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\n\n[workspace.dependencies]\nruntime = { package = \"tako\", path = \"../sdk/rust\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"app\"\n\n[dependencies]\nruntime.workspace = true\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::build::schemas::native::tako_dependency_key(&app),
+        "runtime"
+    );
+}
+
+#[test]
+fn tako_dependency_key_defaults_to_the_package_name() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"users\"\n\n[dependencies]\ntako = \"0.2\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::build::schemas::native::tako_dependency_key(dir.path()),
+        "tako"
+    );
+    assert_eq!(
+        crate::build::schemas::native::tako_dependency_key(&dir.path().join("missing")),
+        "tako"
+    );
+}
+
+#[test]
+fn rust_native_project_requires_no_local_javascript_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"users\"\n",
+    )
+    .unwrap();
+    let config = crate::config::TakoToml {
+        container: Some("Dockerfile".to_string()),
+        ..Default::default()
+    };
+    std::fs::write(dir.path().join("package.json"), r#"{"name":"users"}"#).unwrap();
+    assert!(!crate::build::schemas::is_rust_native_project(
+        dir.path(),
+        &config
+    ));
+    std::fs::remove_file(dir.path().join("package.json")).unwrap();
+    assert!(crate::build::schemas::is_rust_native_project(
+        dir.path(),
+        &config
+    ));
+}
+
+#[test]
+fn explicit_rust_exporter_wins_over_a_local_javascript_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("examples")).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"users\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("package.json"), r#"{"name":"users"}"#).unwrap();
+    let config = crate::config::TakoToml {
+        container: Some("Dockerfile".to_string()),
+        ..Default::default()
+    };
+    assert!(!crate::build::schemas::has_rust_schema_exporter(
+        dir.path(),
+        &config
+    ));
+    std::fs::write(dir.path().join("examples/tako_schema.rs"), "fn main() {}\n").unwrap();
+    assert!(crate::build::schemas::has_rust_schema_exporter(
+        dir.path(),
+        &config
+    ));
+}
+
+#[test]
+fn tako_dependency_key_reads_target_specific_dependencies() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"users\"\n\n[target.'cfg(unix)'.dependencies]\nruntime = { package = \"tako\", path = \"../sdk/rust\" }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::build::schemas::native::tako_dependency_key(dir.path()),
+        "runtime"
+    );
+}
+
+#[test]
+fn tako_dependency_key_follows_an_explicit_workspace_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    let workspace = dir.path().join("cargo-workspace");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"../app\"]\n\n[workspace.dependencies]\nruntime = { package = \"tako\", path = \"../sdk/rust\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nworkspace = \"../cargo-workspace\"\n\n[dependencies]\nruntime.workspace = true\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::build::schemas::native::tako_dependency_key(&app),
+        "runtime"
+    );
+}

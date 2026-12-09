@@ -81,6 +81,20 @@ pub(super) async fn prepare(
             },
             String::new(),
         )
+    } else if uses_explicit_command_without_runtime_preset(
+        &eff_app_dir,
+        &cfg,
+        command_override.as_deref(),
+    )? {
+        let main = resolve_explicit_dev_main(&eff_app_dir, &cfg, command_override.as_deref())?;
+        (
+            crate::build::BuildAdapter::Unknown,
+            crate::build::BuildPreset {
+                name: "command".into(),
+                ..Default::default()
+            },
+            main,
+        )
     } else {
         let preset_ref = resolve_dev_preset_ref(&eff_app_dir, &cfg)?;
         let runtime_adapter = resolve_effective_dev_build_adapter(&eff_app_dir, &cfg, &preset_ref)

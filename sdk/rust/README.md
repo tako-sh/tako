@@ -4,24 +4,39 @@ Runtime helpers for Rust apps deployed with Tako.
 
 ## Axum
 
-Enable the `axum` feature and serve your router through Tako:
+Enable the `axum` and `schema` features and return your router from `#[tako::axum::main]`:
 
 ```toml
 [dependencies]
 axum = "0.8"
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
-tako = { version = "0.2.1", features = ["axum"] }
+tako = { version = "0.2.2", features = ["axum", "schema"] }
 ```
 
 ```rust
 use axum::{routing::get, Router};
 
-#[tokio::main]
-async fn main() -> std::io::Result<()> {
-    let app = Router::new().route("/", get(|| async { "Hello from Tako" }));
-    tako::axum::serve(app).await
+#[tako::axum::main]
+async fn main() -> Router {
+    Router::new().route("/", get(|| async { "Hello from Tako" }))
 }
 ```
+
+The app may also return `Result<Router, E>` so startup can use `?`. A startup
+error exits unsuccessfully before the SDK binds a listener or reports
+readiness. The generated entry point starts Tokio, awaits your function, and
+passes the router to `tako::axum::serve`.
+
+Rust has no default dev preset. Run the app with an explicit command so Tako
+supplies `HOST`, `PORT`, bootstrap, and readiness pipes:
+
+```bash
+tako dev -- cargo run
+```
+
+Set `dev = ["cargo", "run"]` in `tako.toml` to use plain `tako dev`.
 
 `tako::axum::serve` binds the listener, reports readiness when Tako provides
 fd 4, and handles Tako's internal `/status` probe.
@@ -29,6 +44,91 @@ All `serve*` helpers stop accepting connections on SIGTERM or SIGINT, wait for
 in-flight requests, then return so the application can finish its cleanup.
 Tako enforces the process's shutdown grace period. The `router*` and listener
 helpers leave signal handling to the application's own server loop.
+
+## Network handlers
+
+Declare a direct handler with `#[tako::handler("name")]`. The literal is the
+public primitive name, so renaming the Rust function does not change the
+`users.lookup` address. The function stays callable as an ordinary async
+function in tests. Put it in `src/handlers.rs`:
+
+```rust
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct LookupInput {
+    #[serde(rename = "userId")]
+    user_id: String,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+struct LookupOutput {
+    #[serde(rename = "displayName")]
+    display_name: String,
+}
+
+#[derive(Debug)]
+struct LookupError;
+
+#[tako::handler("lookup")]
+async fn lookup(input: LookupInput) -> Result<LookupOutput, LookupError> {
+    Ok(LookupOutput { display_name: format!("user:{}", input.user_id) })
+}
+```
+
+The macro keeps `lookup` and adds a typed descriptor `lookup_handler()` for one
+shared registration list. Define it in the library target so the binary and the
+schema example can both use it:
+
+```rust src/lib.rs
+mod handlers;
+
+pub fn handlers() -> Result<tako::handler::Registry, tako::handler::RegistryError> {
+    tako::handler::Registry::new([handlers::lookup_handler()])
+}
+```
+
+```rust src/main.rs
+use std::sync::Arc;
+use std::io;
+
+#[tako::axum::main]
+async fn main() -> Result<axum::Router, io::Error> {
+    let registry = Arc::new(users::handlers().map_err(io::Error::other)?);
+    let app = axum::Router::new().route("/", axum::routing::get(|| async { "users" }));
+    Ok(tako::axum::router_with_handlers(app, registry))
+}
+```
+
+Duplicate or invalid names fail while building the registry, before serving.
+Use the same `users::handlers()` from `examples/tako_schema.rs` to export the
+contract:
+
+```rust
+fn main() {
+    tako::schema::Application::new("users")
+        .handlers(&users::handlers().unwrap())
+        .print()
+        .unwrap();
+}
+```
+
+`tako gen` runs that example with the `schema` feature enabled on the `tako`
+dependency; derive `schemars::JsonSchema` on both DTOs. Serde attributes define the wire field names, and the input and
+successful output keep separate deserialization and serialization contracts.
+The manual `Application::handler::<I, O>()` exporter remains available.
+
+Tako delivers direct calls as authenticated `POST /network` requests to the
+internal app host. The Axum adapter accepts the `call` operation, dispatches the
+registered descriptor once, and returns `{status:"ok",data}`. Inputs that fail
+to deserialize return `400` with `code: "invalid_request"`; unknown handlers
+return `404`; application failures return a private `500` without the error
+value. Requests and responses are limited to 1 MiB, and direct calls are never
+retried. An application-owned public `/network` route keeps serving ordinary
+traffic. Compose the adapter with presence or stores by wrapping their router:
+`tako::axum::router_with_handlers(tako::axum::router_with_presence(app, presence), registry)`.
+For a custom server loop, use `router_with_handlers`; `serve_with_handlers`
+adds Tako's listener and shutdown behavior.
 
 ## Presence
 

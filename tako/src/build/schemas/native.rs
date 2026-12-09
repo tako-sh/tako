@@ -14,6 +14,151 @@ pub fn native_root(project: &Path, config: &TakoToml) -> PathBuf {
         .map_or_else(|| project.to_path_buf(), |cwd| project.join(cwd))
 }
 
+/// The key this Cargo project uses for the `tako` dependency.
+///
+/// `tako gen` enables `schema` on that dependency, so it must use the local
+/// dependency name when the crate is renamed.
+pub(super) fn tako_dependency_key(root: &Path) -> String {
+    let Some(manifest) = read_manifest(&root.join("Cargo.toml")) else {
+        return "tako".to_string();
+    };
+    if let Some(key) = direct_tako_dependency(&manifest) {
+        return key;
+    }
+    let workspace_keys = workspace_dependency_keys(&manifest);
+    if workspace_keys.is_empty() {
+        return "tako".to_string();
+    }
+    if let Some(workspace) = manifest
+        .get("package")
+        .and_then(|package| package.get("workspace"))
+        .and_then(toml::Value::as_str)
+    {
+        let workspace = Path::new(workspace);
+        let workspace = if workspace.is_absolute() {
+            workspace.to_path_buf()
+        } else {
+            root.join(workspace)
+        };
+        let manifest = if workspace.is_file() {
+            workspace
+        } else {
+            workspace.join("Cargo.toml")
+        };
+        if let Some(workspace) = read_manifest(&manifest)
+            && let Some(key) = workspace_tako_dependency(&workspace, &workspace_keys)
+        {
+            return key;
+        }
+        return "tako".to_string();
+    }
+    for directory in root.ancestors() {
+        let Some(ancestor) = read_manifest(&directory.join("Cargo.toml")) else {
+            continue;
+        };
+        if let Some(key) = workspace_tako_dependency(&ancestor, &workspace_keys) {
+            return key;
+        }
+        if ancestor.get("workspace").is_some() {
+            break;
+        }
+    }
+    "tako".to_string()
+}
+
+fn read_manifest(path: &Path) -> Option<toml::Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|contents| toml::from_str(&contents).ok())
+}
+
+fn dependency_tables(manifest: &toml::Value) -> Vec<&toml::Table> {
+    let mut tables = Vec::new();
+    for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(dependencies) = manifest.get(table).and_then(toml::Value::as_table) {
+            tables.push(dependencies);
+        }
+    }
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for target in targets.values().filter_map(toml::Value::as_table) {
+            for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(dependencies) = target.get(table).and_then(toml::Value::as_table) {
+                    tables.push(dependencies);
+                }
+            }
+        }
+    }
+    tables
+}
+
+fn direct_tako_dependency(manifest: &toml::Value) -> Option<String> {
+    for dependencies in dependency_tables(manifest) {
+        for (key, dependency) in dependencies {
+            if dependency.get("package").and_then(toml::Value::as_str) == Some("tako") {
+                return Some(key.clone());
+            }
+            if key == "tako" && dependency.get("package").is_none() {
+                return Some(key.clone());
+            }
+        }
+    }
+    None
+}
+
+fn workspace_dependency_keys(manifest: &toml::Value) -> Vec<String> {
+    let mut keys = Vec::new();
+    for dependencies in dependency_tables(manifest) {
+        for (key, dependency) in dependencies {
+            if dependency.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                keys.push(key.clone());
+            }
+        }
+    }
+    keys
+}
+
+fn workspace_tako_dependency(manifest: &toml::Value, keys: &[String]) -> Option<String> {
+    let dependencies = manifest.get("workspace")?.get("dependencies")?.as_table()?;
+    for key in keys {
+        let Some(dependency) = dependencies.get(key) else {
+            continue;
+        };
+        if dependency.get("package").and_then(toml::Value::as_str) == Some("tako")
+            || (key == "tako" && dependency.get("package").is_none())
+        {
+            return Some(key.clone());
+        }
+    }
+    None
+}
+
+/// A Cargo project that ships the explicit Rust schema exporter.
+///
+/// The exporter, not runtime detection, selects schema generation so mixed
+/// projects keep exporting their Rust contract.
+pub fn has_rust_schema_exporter(project: &Path, config: &TakoToml) -> bool {
+    let root = native_root(project, config);
+    config
+        .runtime
+        .as_deref()
+        .is_none_or(|runtime| runtime.trim().is_empty())
+        && root.join("Cargo.toml").is_file()
+        && root.join("examples/tako_schema.rs").is_file()
+}
+
+/// A Cargo project without a local JavaScript package. Ancestor workspace
+/// manifests must not make a Rust app look like a JavaScript app, while a
+/// local `package.json` keeps mixed projects on the JavaScript runtime.
+pub fn is_rust_native_project(project: &Path, config: &TakoToml) -> bool {
+    let root = native_root(project, config);
+    config
+        .runtime
+        .as_deref()
+        .is_none_or(|runtime| runtime.trim().is_empty())
+        && root.join("Cargo.toml").is_file()
+        && !root.join("package.json").is_file()
+}
+
 /// Native projects opt into exporting their API by providing the conventional
 /// schema entry point. Import generation never needs the producer's toolchain.
 pub fn generate_native(
@@ -69,14 +214,9 @@ pub fn generate_native(
     let schema = if exporter.is_file() {
         let mut command = if rust {
             let mut c = Command::new("cargo");
-            c.args([
-                "run",
-                "--quiet",
-                "--example",
-                "tako_schema",
-                "--features",
-                "tako/schema",
-            ]);
+            c.args(["run", "--quiet", "--example", "tako_schema"]);
+            c.arg("--features")
+                .arg(format!("{}/schema", tako_dependency_key(&root)));
             c
         } else {
             let mut c = Command::new("go");

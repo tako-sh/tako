@@ -10,6 +10,7 @@ if (!part || !["patch", "minor", "major"].includes(part)) {
 const bump = part as "patch" | "minor" | "major";
 
 const manifestPath = process.env.TAKO_RUST_SDK_MANIFEST ?? "sdk/rust/Cargo.toml";
+const macrosManifestPath = process.env.TAKO_RUST_MACROS_MANIFEST ?? "sdk/rust/macros/Cargo.toml";
 const lockPath = process.env.TAKO_CARGO_LOCK ?? "Cargo.lock";
 
 function nextVersion(version: string, part: "patch" | "minor" | "major"): string {
@@ -36,17 +37,21 @@ function nextVersion(version: string, part: "patch" | "minor" | "major"): string
   return `${major}.${minor}.${patch}`;
 }
 
-function updateManifest(path: string): { oldVersion: string; newVersion: string } {
+function manifestVersion(path: string): string {
+  const match = readFileSync(path, "utf8").match(
+    /^\[package\]\n(?:[^\n]*\n)*?^version = "([^"]+)"/m,
+  );
+  if (!match) {
+    throw new Error(`could not find [package] version in ${path}`);
+  }
+  return match[1]!;
+}
+
+function updateManifest(path: string, version: string) {
   const input = readFileSync(path, "utf8");
-  let oldVersion = "";
-  let newVersion = "";
   const output = input.replace(
     /(^\[package\]\n(?:[^\n]*\n)*?^version = ")([^"]+)(")/m,
-    (_full, prefix: string, currentVersion: string, suffix: string) => {
-      oldVersion = currentVersion;
-      newVersion = nextVersion(currentVersion, bump);
-      return `${prefix}${newVersion}${suffix}`;
-    },
+    `$1${version}$3`,
   );
 
   if (output === input) {
@@ -54,25 +59,47 @@ function updateManifest(path: string): { oldVersion: string; newVersion: string 
   }
 
   writeFileSync(path, output);
-  return { oldVersion, newVersion };
+}
+
+function updateMacroDependency(path: string, version: string) {
+  const input = readFileSync(path, "utf8");
+  const output = input.replace(/(tako-macros = \{ version = "=)[^"]+(")/, `$1${version}$2`);
+
+  if (output === input) {
+    throw new Error(`could not find the tako-macros dependency in ${path}`);
+  }
+
+  writeFileSync(path, output);
 }
 
 function updateLock(path: string, version: string) {
   const input = readFileSync(path, "utf8");
   const output = input.replace(
-    /(\[\[package\]\]\nname = "tako"\nversion = ")([^"]+)(")/,
+    /(\[\[package\]\]\nname = "tako(?:-macros)?"\nversion = ")([^"]+)(")/g,
     `$1${version}$3`,
   );
 
-  if (output === input) {
-    throw new Error(`could not find tako package version in ${path}`);
+  for (const name of ["tako", "tako-macros"]) {
+    if (
+      !new RegExp(`\\[\\[package\\]\\]\\nname = "${name}"\\nversion = "${version}"`).test(output)
+    ) {
+      throw new Error(`could not find ${name} version ${version} in ${path}`);
+    }
   }
 
   writeFileSync(path, output);
 }
 
 try {
-  const { oldVersion, newVersion } = updateManifest(manifestPath);
+  const oldVersion = manifestVersion(manifestPath);
+  const macrosVersion = manifestVersion(macrosManifestPath);
+  if (macrosVersion !== oldVersion) {
+    throw new Error(`tako and tako-macros must share a version: ${oldVersion} != ${macrosVersion}`);
+  }
+  const newVersion = nextVersion(oldVersion, bump);
+  updateManifest(manifestPath, newVersion);
+  updateManifest(macrosManifestPath, newVersion);
+  updateMacroDependency(manifestPath, newVersion);
   updateLock(lockPath, newVersion);
   console.log(`Rust SDK version: ${oldVersion} -> ${newVersion}`);
 } catch (error) {

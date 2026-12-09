@@ -190,10 +190,20 @@ jobs:
           cargo test --manifest-path vendor/pingora-core/Cargo.toml --locked --no-default-features --features openssl --lib protocols::
           cargo test --manifest-path vendor/pingora-core/Cargo.toml --locked --no-default-features --features openssl --lib listeners::
 
-      - name: Test and check Rust SDK package
+      - name: Test and check Rust SDK packages
         run: |
+          set -euo pipefail
+          cargo test -p tako-macros --locked
           cargo test -p tako --all-features --locked
-          cargo publish -p tako --dry-run --locked
+          cargo publish -p tako-macros --dry-run --locked
+          # Verify tako packages and compiles even when tako-macros is not on
+          # crates.io yet. The release job publishes the macro first.
+          cargo publish -p tako --dry-run --locked \
+            --config 'patch.crates-io.tako-macros.path="sdk/rust/macros"'
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' sdk/rust/Cargo.toml | head -n1)"
+          if curl -fsS -A 'tako-ci (https://github.com/tako-sh/tako)' "https://crates.io/api/v1/crates/tako-macros/$version" > /dev/null; then
+            cargo publish -p tako --dry-run --locked
+          fi
 
       - name: Run perf smoke tests
         run: cargo test -p tako-server --locked perf_smoke_
@@ -295,7 +305,8 @@ jobs:
       - name: Build network test fixture
         run: |
           rustup toolchain install stable --profile minimal
-          cargo +stable build -p tako-network --locked --example cli-fixture
+          rustup default stable
+          cargo build -p tako-network --locked --example cli-fixture
 
       - name: Add E2E bin to PATH
         run: echo "${{ github.workspace }}/.e2e-bin" >> "$GITHUB_PATH"
@@ -312,7 +323,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd e2e/cli
-          sudo --preserve-env=GITHUB_TOKEN env "PATH=$PATH" "TAKO_BIN=$TAKO_BIN" TAKO_DEV_E2E=1 TAKO_TELEMETRY=0 bun test tests/dev.test.ts
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          sudo --preserve-env=GITHUB_TOKEN env "PATH=$PATH" "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" "TAKO_BIN=$TAKO_BIN" TAKO_DEV_E2E=1 TAKO_TELEMETRY=0 bun test tests/dev.test.ts
 
   cli-macos:
     name: CLI Tests (macOS)
@@ -349,7 +362,8 @@ jobs:
       - name: Build network test fixture
         run: |
           rustup toolchain install stable --profile minimal
-          cargo +stable build -p tako-network --locked --example cli-fixture
+          rustup default stable
+          cargo build -p tako-network --locked --example cli-fixture
 
       - name: Add E2E bin to PATH
         run: echo "${{ github.workspace }}/.e2e-bin" >> "$GITHUB_PATH"
@@ -366,7 +380,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd e2e/cli
-          sudo --preserve-env=GITHUB_TOKEN env "PATH=$PATH" "TAKO_BIN=$TAKO_BIN" TAKO_DEV_E2E=1 TAKO_TELEMETRY=0 bun test tests/dev.test.ts
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          sudo --preserve-env=GITHUB_TOKEN env "PATH=$PATH" "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" "TAKO_BIN=$TAKO_BIN" TAKO_DEV_E2E=1 TAKO_TELEMETRY=0 bun test tests/dev.test.ts
 
   links:
     name: Links

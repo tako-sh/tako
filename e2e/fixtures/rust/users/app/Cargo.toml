@@ -1,0 +1,22 @@
+[package]
+name = "users"
+version = "0.0.0"
+edition = "2024"
+
+[workspace]
+
+[features]
+default = ["schema"]
+schema = ["tako/schema"]
+
+[dependencies]
+axum = "0.8"
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tako = { path = "../../../../../sdk/rust", features = ["axum"] }
+tokio = { version = "1", features = ["full"] }
+
+[[example]]
+name = "tako_schema"
+test = false
