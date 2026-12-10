@@ -22,13 +22,25 @@ install_podman_runtime() {
     echo "Installing Podman runtime"
     install_pkgs podman
   fi
-  # Debian and Ubuntu package the rootless mapping helpers separately.
-  if need_cmd apt-get && { ! need_cmd newuidmap || ! need_cmd newgidmap; }; then
-    install_pkgs uidmap
-  fi
   if ! need_cmd podman; then
     echo "error: podman not found after installing package" >&2
     exit 1
+  fi
+  if need_cmd apt-get; then
+    # Minimal Debian and Ubuntu installations can omit Podman's recommended packages.
+    set --
+    if ! need_cmd newuidmap || ! need_cmd newgidmap; then
+      set -- "$@" uidmap
+    fi
+    case "$(podman --version)" in
+      'podman version '[0-4].*)
+        if ! need_cmd slirp4netns; then set -- "$@" slirp4netns; fi
+        ;;
+      *)
+        if ! need_cmd pasta; then set -- "$@" passt; fi
+        ;;
+    esac
+    if [ "$#" -gt 0 ]; then install_pkgs "$@"; fi
   fi
 }
 

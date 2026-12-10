@@ -17,6 +17,8 @@ services:
         APT_MIRROR: ${APT_MIRROR:-}
       dockerfile: e2e/docker/server/ubuntu.Dockerfile
     volumes:
+      # Give Podman non-overlay backing storage inside the test host.
+      - /home
       - e2e_pair_ubuntu:/var/lib/e2e-pair
       - e2e_ssh_keys:/opt/e2e/keys:ro
       - ${E2E_BIN_DIR:-.e2e-bin}:/opt/e2e/bin:ro
