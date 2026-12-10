@@ -17,6 +17,8 @@ services:
         APT_MIRROR: ${APT_MIRROR:-}
       dockerfile: e2e/docker/server/ubuntu.Dockerfile
     volumes:
+      # Give Podman non-overlay backing storage inside the test host.
+      - /home
       - e2e_pair_ubuntu:/var/lib/e2e-pair
       - e2e_ssh_keys:/opt/e2e/keys:ro
       - ${E2E_BIN_DIR:-.e2e-bin}:/opt/e2e/bin:ro
@@ -42,6 +44,10 @@ services:
         NO_PROXY: ${NO_PROXY:-}
       dockerfile: e2e/docker/server/alma.Dockerfile
     volumes:
+      # Podman and Buildah require non-overlay backing storage on nested AlmaLinux.
+      - /home
+      - /opt/tako
+      - /var/tmp
       - e2e_pair_alma:/var/lib/e2e-pair
       - e2e_ssh_keys:/opt/e2e/keys:ro
       - ${E2E_BIN_DIR:-.e2e-bin}:/opt/e2e/bin:ro
@@ -50,9 +56,26 @@ services:
       - ./server/start-server.sh:/opt/e2e/start-server.sh:ro
       - ./server/entrypoint.sh:/usr/local/bin/tako-e2e-entrypoint.sh:ro
       - ./server/verify-compose-inputs.sh:/opt/e2e/verify-compose-inputs.sh:ro
+  image-builder:
+    image: docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679
+    privileged: true
+    entrypoint: [dockerd]
+    command: [--host=unix:///builder/docker.sock, --storage-driver=vfs]
+    environment:
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-}
+    volumes:
+      - build_socket:/builder
+    healthcheck:
+      test: [CMD, docker, --host=unix:///builder/docker.sock, info]
+      interval: 2s
+      timeout: 5s
+      retries: 60
   runner:
     environment:
       TAKO_TELEMETRY: "0"
+      DOCKER_HOST: unix:///builder/docker.sock
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: "${NO_PROXY:-},localhost,127.0.0.1,server-ubuntu,server-alma"
@@ -68,6 +91,7 @@ services:
       - server-ubuntu
       - server-alma
     volumes:
+      - build_socket:/builder
       - e2e_pair_ubuntu:/var/lib/e2e-pair/server-ubuntu:ro
       - e2e_pair_alma:/var/lib/e2e-pair/server-alma:ro
       - ../..:/workspace:ro
@@ -78,5 +102,6 @@ services:
 
 volumes:
   e2e_ssh_keys:
+  build_socket:
   e2e_pair_ubuntu:
   e2e_pair_alma:

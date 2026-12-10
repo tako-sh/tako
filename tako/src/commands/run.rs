@@ -90,14 +90,9 @@ pub fn run(
         ),
     );
 
-    let plugin_context = tako_runtime::PluginContext {
-        project_dir: &context.project_dir,
-        package_manager: config.package_manager.as_deref(),
-    };
-    let runtime_def = runtime.runtime_def_with_context(&plugin_context);
     let resolved_command = resolve_run_command(
         runtime,
-        runtime_def.as_ref(),
+        runtime.runtime_def().as_ref(),
         eval,
         &command,
         &context.project_dir,

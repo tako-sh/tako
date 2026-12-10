@@ -10,8 +10,7 @@ use super::{App, AppConfig, AppLaunch, Instance, InstanceError, InstanceEvent, I
 use health_probe::probe_endpoint_tcp;
 use readiness::{startup_timeout_detail, wait_for_ready};
 use spawn_command::{
-    build_container_env, build_instance_args, build_instance_env, spawn_child_process,
-    spawn_container_process,
+    build_container_env, build_instance_env, spawn_child_process, spawn_container_process,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -85,7 +84,6 @@ impl Spawner {
         );
 
         let env = build_instance_env(config, &instance, self.internal_socket.as_deref());
-        let extra_args = build_instance_args(&instance);
 
         #[cfg(unix)]
         let isolation = crate::isolation::app_process_isolation(&self.data_dir, &app_name)
@@ -94,7 +92,6 @@ impl Spawner {
         let (child, readiness_fd, bootstrap) = spawn_child_process(
             config,
             &env,
-            &extra_args,
             #[cfg(unix)]
             isolation,
             instance.internal_token(),
@@ -191,6 +188,14 @@ impl Spawner {
         container_port: u16,
     ) -> Result<(), InstanceError> {
         let app_name = config.deployment_id();
+        crate::container_runtime::ensure_release_image(
+            &self.data_dir,
+            &app_name,
+            &config.version,
+            &image,
+        )
+        .await
+        .map_err(|error| InstanceError::SpawnError(std::io::Error::other(error)))?;
         let instance_id = instance.id.clone();
         let host_port = allocate_loopback_port().map_err(InstanceError::SpawnError)?;
         let env = build_container_env(config, container_port);

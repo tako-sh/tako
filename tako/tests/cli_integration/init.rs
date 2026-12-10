@@ -201,14 +201,9 @@ fn test_init_with_bun_detection() {
         );
         let config = project_dir.join("tako.toml");
         let content = fs::read_to_string(&config).unwrap();
-        let expected = if installed {
-            "runtime = \"bun@1.2.3\""
-        } else {
-            "runtime = \"bun\""
-        };
         assert!(
-            content.contains(expected),
-            "expected {expected} in tako.toml: {content}"
+            content.lines().any(|line| line == "runtime = \"bun\""),
+            "expected an unpinned Bun runtime in tako.toml: {content}"
         );
         fs::remove_file(config).unwrap();
     }

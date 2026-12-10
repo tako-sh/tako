@@ -12,7 +12,12 @@ sources:
 
 # Tako SDK (`tako.sh`)
 
-Runtime SDK for JavaScript/TypeScript apps deployed with Tako.
+Runtime SDK for JavaScript/TypeScript apps deployed with Tako. Native Bun
+releases bundle the HTTP app, discovered channels, stores, workflows, and any
+configured JavaScript hook in a Linux executable. The SDK initializes bindings
+before loading the selected role. Declare files read by path in `[build]`
+`include` and served asset directories in `assets`. Use Docker or Compose for
+Node.js.
 
 > **CRITICAL**: The `tako.sh` package is **required** — it provides the entrypoint binaries that tako-server launches to run your app. Tako v0 uses plain ES modules everywhere — no `Tako` global. Runtime state (env, secrets, logger, build info) is accessed through the `tako` object from `tako.sh`; channels and workflows are imported from their own files.
 
@@ -325,7 +330,7 @@ On `next build`, the adapter:
 
 The generated wrapper prefers `.next/standalone/server.js` when it exists. Otherwise it falls back to `next start`.
 
-Point your Tako deploy `main` at `.next/tako-entry.mjs`, or use the `nextjs` preset so that default is provided for you.
+In a Node.js container, launch `.next/tako-entry.mjs` through the SDK’s `node-server.mjs` entrypoint. Use the `nextjs` preset for local development.
 
 ### Enabling runtime operations inside Next.js routes
 
@@ -887,25 +892,24 @@ Run-addressed signals are first-value-wins per event name (a step name holds one
 
 ### tako.toml configuration
 
-Production starts one scale-to-zero process per JavaScript worker group, selected by `worker: "name"`. Each process receives runtime concurrency (currently 500) and exits after 300 seconds idle. Worker counts, concurrency, and per-server overrides in `tako.toml` are parsed but not yet applied by production supervision.
+Native Bun releases supervise each worker group selected by `worker: "name"`. The default concurrency is 10 runs per process. With `workers = 0`, a worker starts on demand and exits after 300 seconds idle. A positive count sets how many worker processes to start.
 
 ```toml
-[workflows]                # parsed desired base settings
-workers = 1                # not applied by production supervision yet
+[workflows]
+workers = 0
 concurrency = 10
 
-[workflows.email]          # parsed desired group override
+[workflows.email]
 workers = 2
 
-[servers.lax.workflows]    # parsed desired server override
+[servers.lax.workflows]
 concurrency = 20
 
 [servers.lax.workflows.email]
 workers = 4
 ```
 
-- The current production lane starts when runnable work appears and exits after 300 seconds idle.
-- The precedence model is parsed and tested, but it is not connected to production worker supervision.
+Settings apply in order from app defaults to app group, server defaults, and server group. To use a different packaged executable, set `run` to the app-relative executable path followed by literal arguments. Container releases support one managed worker command. Compose uses its own worker services.
 
 ## Common Mistakes
 

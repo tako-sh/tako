@@ -218,18 +218,26 @@ fn withdrawal_stale_replay_expiry_and_revocation_remove_placements() {
     let (mut registry, keys, mut directory) = fixture();
     let app = "api/prod".parse().unwrap();
     let old = lease(&registry, &keys, &["api/prod"], 10);
-    directory.replace(&registry, &[old.clone()], 10).unwrap();
+    directory
+        .replace(&registry, std::slice::from_ref(&old), 10)
+        .unwrap();
     assert_eq!(directory.placements(&app, 10).len(), 1);
     let withdrawn = lease(&registry, &keys, &[], 11);
     directory.replace(&registry, &[withdrawn], 11).unwrap();
     assert!(directory.placements(&app, 11).is_empty());
-    directory.replace(&registry, &[old.clone()], 12).unwrap();
+    directory
+        .replace(&registry, std::slice::from_ref(&old), 12)
+        .unwrap();
     assert!(directory.placements(&app, 12).is_empty());
     let fresh = lease(&registry, &keys, &["api/prod"], 13);
-    directory.replace(&registry, &[fresh.clone()], 13).unwrap();
+    directory
+        .replace(&registry, std::slice::from_ref(&fresh), 13)
+        .unwrap();
     assert!(directory.placements(&app, 43).is_empty());
     registry.members[0].expires_at = Some(20);
-    directory.replace(&registry, &[fresh.clone()], 14).unwrap();
+    directory
+        .replace(&registry, std::slice::from_ref(&fresh), 14)
+        .unwrap();
     assert!(directory.placements(&app, 20).is_empty());
     registry.members[0].expires_at = None;
     let id = registry.members[0].device_id.clone();
@@ -254,7 +262,9 @@ fn fast_publisher_clock_places_at_once_without_outliving_the_signed_lifetime() {
     let server = registry.members[0].device_id.clone();
     // The publisher's clock runs ahead of this verifier's by the full tolerance.
     let ahead = lease(&registry, &keys, &["api/prod"], 10 + CLOCK_SKEW_SECONDS);
-    directory.replace(&registry, &[ahead.clone()], 10).unwrap();
+    directory
+        .replace(&registry, std::slice::from_ref(&ahead), 10)
+        .unwrap();
     let placements = directory.placements(&app, 10);
     assert_eq!(placements.len(), 1);
     assert!(placements[0].expires_at <= 10 + MAX_LEASE_SECONDS);
@@ -263,7 +273,9 @@ fn fast_publisher_clock_places_at_once_without_outliving_the_signed_lifetime() {
     let limit = Instant::now() + Duration::from_secs(MAX_LEASE_SECONDS);
     let first = directory.latest[&server].1;
     assert!(first <= limit);
-    directory.replace(&registry, &[ahead.clone()], 12).unwrap();
+    directory
+        .replace(&registry, std::slice::from_ref(&ahead), 12)
+        .unwrap();
     assert_eq!(directory.latest[&server].1, first);
     assert_eq!(directory.placements(&app, 12).len(), 1);
 
@@ -280,7 +292,9 @@ fn fast_publisher_clock_places_at_once_without_outliving_the_signed_lifetime() {
     // Beyond the tolerance the lease is ignored until the clocks agree.
     let (registry, keys, mut directory) = fixture();
     let far = lease(&registry, &keys, &["api/prod"], 11 + CLOCK_SKEW_SECONDS);
-    directory.replace(&registry, &[far.clone()], 10).unwrap();
+    directory
+        .replace(&registry, std::slice::from_ref(&far), 10)
+        .unwrap();
     assert!(directory.placements(&app, 10).is_empty());
     assert!(directory.latest.is_empty());
     directory.replace(&registry, &[far], 11).unwrap();

@@ -22,6 +22,7 @@ pub(super) fn generate(
     command: &impl Fn() -> Command,
     config: Option<&TakoToml>,
     update: bool,
+    use_locked_sdk: bool,
 ) -> std::io::Result<Option<GeneratedNetworkTypes>> {
     let root = js_app_root_dir(project, app_root);
     let declaration_dir = declarations.parent().unwrap_or(project);
@@ -73,16 +74,7 @@ pub(super) fn generate(
             resolved,
         }));
     }
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("sdk/javascript/bin/gen-network-types.ts");
-    let mut generator = command();
-    if source.is_file() {
-        generator.arg(source);
-    } else {
-        generator.arg(sdk_tool_path(project, "tako-gen-network-types")?);
-    }
+    let mut generator = sdk_codegen_command(project, command, "gen-network-types", use_locked_sdk)?;
     let mut process = generator
         .arg(&root)
         .arg(declaration_dir)

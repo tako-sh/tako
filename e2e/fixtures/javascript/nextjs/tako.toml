@@ -1,10 +1,10 @@
 name = "nextjs-e2e"
 runtime = "node"
-package_manager = "bun"
+container = "Dockerfile"
 preset = "nextjs"
-
-[build]
-run = "bun run build"
 
 [envs.production]
 route = "nextjs-e2e.example.com"
+
+[envs.production.channels]
+db = "channel-replay"

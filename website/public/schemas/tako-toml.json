@@ -30,7 +30,7 @@
         },
         "include": {
           "default": [],
-          "description": "Additional file globs to include in the deploy artifact.",
+          "description": "Project-relative file globs to include in the native archive after the build.",
           "items": {
             "type": "string"
           },
@@ -417,7 +417,6 @@
         "run": {
           "description": "Command that runs this workflow worker group, for runtimes that need\none. Container releases translate it to an entrypoint override, while\nnative releases run it directly.",
           "items": {
-            "pattern": "\\S",
             "type": "string"
           },
           "minItems": 1,
@@ -517,10 +516,10 @@
     },
     "build": {
       "$ref": "#/$defs/BuildConfig",
-      "description": "Simple build. Cannot be combined with `[[build_stages]]` when `run`, `include`, or `exclude` is set."
+      "description": "Simple build and native artifact settings. Use `include` with either build mode. When using `[[build_stages]]`, set `run` and `exclude` on the individual stages."
     },
     "build_stages": {
-      "description": "Multi-stage build, run in order. Mutually exclusive with `[build].run`.",
+      "description": "Multi-stage build, run in order. Use `[build].include` to add private runtime files to the native archive.",
       "items": {
         "$ref": "#/$defs/BuildStage"
       },
@@ -587,18 +586,13 @@
       "type": "object"
     },
     "main": {
-      "description": "Runtime entrypoint override. May be a file path or module specifier.",
+      "description": "Project-relative source entry for Bun or executable path for Go and other native builds.",
       "pattern": "\\S",
       "type": "string"
     },
     "name": {
       "description": "Stable app identity. Lowercase letters, numbers, and hyphens; starts with a lowercase letter, ends with a letter or number, at most 63 characters. If omitted, Tako derives the name from the config file's directory. Renaming creates a separate deployed app.",
       "pattern": "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$",
-      "type": "string"
-    },
-    "package_manager": {
-      "description": "JS package manager override: `bun`, `npm`, `pnpm`, or `yarn`. Detected from `package.json` or lockfiles when omitted.",
-      "examples": ["bun", "npm", "pnpm", "yarn"],
       "type": "string"
     },
     "preset": {
@@ -608,13 +602,13 @@
       "type": "string"
     },
     "release": {
-      "description": "One-shot command run on the leader server before the rolling update, such as `bun run db:migrate`. Can be overridden per environment.",
+      "description": "One-shot release hook run on the leader before activation. Native releases use a packaged executable or a Bun hook module, followed by arguments. Can be overridden per environment.",
       "type": "string"
     },
     "runtime": {
-      "description": "Runtime adapter, optionally pinned with `@version`, such as `bun@1.2.3`, `node`, or `go`.",
-      "examples": ["bun", "node", "go", "bun@1.2.3"],
-      "pattern": "^\\s*(bun|node|go)\\s*(@[\\s\\S]*)?$",
+      "description": "Build and development adapter. Use `bun`, `node`, or `go` without a version suffix. Node production deploys through a container or Compose.",
+      "examples": ["bun", "node", "go"],
+      "pattern": "^\\s*(bun|node|go)\\s*$",
       "type": "string"
     },
     "schemas": {
@@ -642,9 +636,8 @@
       "type": "object"
     },
     "start": {
-      "description": "Native deploy start command for prebuilt artifacts. An exact `{main}` argument is replaced with the resolved entrypoint.",
+      "description": "Native HTTP command. The first item is a path to a packaged executable relative to the project. Remaining items are literal arguments.",
       "items": {
-        "pattern": "\\S",
         "type": "string"
       },
       "minItems": 1,

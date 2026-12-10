@@ -62,10 +62,7 @@ impl crate::ServerState {
                     app_name,
                     &config.version,
                 );
-                let runtime_bin =
-                    crate::release::resolve_release_runtime_bin(&release, &self.runtime.data_dir)
-                        .await?;
-                self.try_sync_app_workflows(app_name, &release, runtime_bin.as_deref())
+                self.try_sync_app_workflows(app_name, &release)
                     .await
                     .map_err(|e| e.to_string())?;
                 self.state_store

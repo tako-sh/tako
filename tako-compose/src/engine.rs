@@ -271,13 +271,13 @@ async fn sdk_ready(port: u16, host: &str, token: &str) -> bool {
 }
 
 pub(crate) async fn stop_container(id: &str, development: bool) -> Result<(), String> {
-    if let Some(container) = inspect_container(id, development).await? {
-        if container.running() || container.state == "restarting" || container.state == "paused" {
-            let mut command = docker_command(development);
-            // Honor Compose stop_grace_period, recorded in the Docker config.
-            command.args(["container", "stop", id]);
-            engine_output(command, Duration::from_secs(300)).await?;
-        }
+    if let Some(container) = inspect_container(id, development).await?
+        && (container.running() || container.state == "restarting" || container.state == "paused")
+    {
+        let mut command = docker_command(development);
+        // Honor Compose stop_grace_period, recorded in the Docker config.
+        command.args(["container", "stop", id]);
+        engine_output(command, Duration::from_secs(300)).await?;
     }
     Ok(())
 }

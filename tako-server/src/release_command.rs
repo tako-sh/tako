@@ -1,9 +1,7 @@
 //! One-shot release command runner.
 //!
 //! Used by the deploy flow to run migrations / cache prep / etc. against
-//! the new release directory before any rolling update starts. Mirrors
-//! `tako-server::release::prepare_release_runtime` style: spawn
-//! `sh -c "<command>"` with merged env in `cwd = release_dir`.
+//! the new release directory before any rolling update starts.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -55,28 +53,83 @@ async fn run_with_timeout(
     timeout_duration: Duration,
     #[cfg(unix)] isolation: Option<ProcessIsolation>,
 ) -> Result<ReleaseCommandOutcome, String> {
-    crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
     let mut cmd = TokioCommand::new("sh");
+    cmd.args(["-c", command_line]);
+    run_command(
+        cmd,
+        cwd,
+        env,
+        timeout_duration,
+        #[cfg(unix)]
+        isolation,
+        #[cfg(unix)]
+        None,
+    )
+    .await
+}
+
+#[cfg(unix)]
+pub async fn run_executable(
+    command: &[String],
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    payload: Vec<u8>,
+    isolation: ProcessIsolation,
+) -> Result<ReleaseCommandOutcome, String> {
+    let (executable, args) = command.split_first().ok_or("Release command is empty")?;
+    let mut cmd = TokioCommand::new(executable);
+    cmd.args(args);
+    let (read, _writer) = tako_spawn::create_payload_pipe(payload)
+        .map_err(|error| format!("Could not create release hook bootstrap pipe: {error}"))?;
+    run_command(
+        cmd,
+        cwd,
+        env,
+        RELEASE_COMMAND_TIMEOUT,
+        Some(isolation),
+        Some(read),
+    )
+    .await
+}
+
+async fn run_command(
+    mut cmd: TokioCommand,
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    timeout_duration: Duration,
+    #[cfg(unix)] isolation: Option<ProcessIsolation>,
+    #[cfg(unix)] bootstrap: Option<std::os::fd::OwnedFd>,
+) -> Result<ReleaseCommandOutcome, String> {
+    crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
     #[cfg(unix)]
     cmd.process_group(0);
-    cmd.args(["-c", command_line])
-        .current_dir(cwd)
+    cmd.current_dir(cwd)
         .env_clear()
         .envs(env)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
-    if let Some(isolation) = isolation {
-        unsafe {
-            cmd.pre_exec(move || tako_spawn::install_process_isolation(&isolation));
-        }
+    unsafe {
+        use std::os::fd::AsRawFd;
+        let descriptor = bootstrap.as_ref().map(AsRawFd::as_raw_fd);
+        cmd.pre_exec(move || {
+            if let Some(fd) = descriptor {
+                tako_spawn::inherit_fd(fd, 3)?;
+            }
+            if let Some(isolation) = &isolation {
+                tako_spawn::install_process_isolation(isolation)?;
+            }
+            Ok(())
+        });
     }
 
     let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn release command: {e}"))?;
 
+    #[cfg(unix)]
+    drop(bootstrap);
     let output = crate::process_output::capture(child, Some(timeout_duration))
         .await
         .map_err(|e| format!("Failed to collect release command output: {e}"))?;

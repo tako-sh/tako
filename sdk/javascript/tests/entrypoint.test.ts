@@ -60,7 +60,7 @@ test("createEntrypoint awaits optional ready hook before starting server", async
     );
 
     process.chdir(rootDir);
-    process.argv = ["node", "entrypoint", entryModule, "--instance", "i-1"];
+    process.argv = ["node", "entrypoint", entryModule];
 
     const { run } = createEntrypoint();
     await run(async () => {
@@ -76,20 +76,21 @@ test("createEntrypoint awaits optional ready hook before starting server", async
   }
 });
 
-test("internal status uses TAKO_BUILD and instance arg for runtime identity", async () => {
+test("internal status uses TAKO_BUILD and TAKO_INSTANCE_ID for runtime identity", async () => {
   const rootDir = await mkdtemp(path.join(tmpdir(), "tako-status-"));
   const entryModule = path.join(rootDir, "entry.mjs");
   const { injectBootstrap } = await import("../src/tako/secrets");
 
   try {
     process.env["TAKO_BUILD"] = "build-123";
+    process.env["TAKO_INSTANCE_ID"] = "i-1";
     process.env["TAKO_APP_NAME"] = "entry-app/production";
     process.env["TAKO_INTERNAL_SOCKET"] = path.join(rootDir, "internal.sock");
     injectBootstrap({ token: "token-123", secrets: {} });
     await writeFile(entryModule, 'export default () => new Response("ok");\n', "utf8");
 
     process.chdir(rootDir);
-    process.argv = ["node", "entrypoint", entryModule, "--instance", "i-1"];
+    process.argv = ["node", "entrypoint", entryModule];
 
     const { run } = createEntrypoint();
     await run(async (handleRequest) => {
@@ -110,6 +111,7 @@ test("internal status uses TAKO_BUILD and instance arg for runtime identity", as
     });
   } finally {
     delete process.env["TAKO_BUILD"];
+    delete process.env["TAKO_INSTANCE_ID"];
     delete process.env["TAKO_APP_NAME"];
     delete process.env["TAKO_INTERNAL_SOCKET"];
     injectBootstrap({ token: null, secrets: {} });
@@ -136,7 +138,7 @@ test("normalizes framework response shims before returning to the runtime server
     );
 
     process.chdir(rootDir);
-    process.argv = ["node", "entrypoint", entryModule, "--instance", "i-1"];
+    process.argv = ["node", "entrypoint", entryModule];
 
     const { run } = createEntrypoint();
     await run(async (handleRequest) => {
@@ -168,7 +170,7 @@ test("resolves relative main against process.cwd(), not the SDK module URL", asy
   const originalCwd = process.cwd();
   try {
     process.chdir(appDir);
-    process.argv = ["node", "entrypoint", "dist/server/tako-entry.mjs", "--instance", "i-1"];
+    process.argv = ["node", "entrypoint", "dist/server/tako-entry.mjs"];
 
     const { run } = createEntrypoint();
     let started = false;
@@ -244,12 +246,12 @@ test("readiness signal writes the bound port to a pipe fd instead of stdout", as
 
 test("bun-server entrypoint bootstraps from fd 3 before creating the entrypoint", async () => {
   const source = await readFile(
-    path.join(import.meta.dir, "..", "src", "tako", "entrypoints", "bun-server.ts"),
+    path.join(import.meta.dir, "..", "src", "tako", "bun-server.ts"),
     "utf8",
   );
 
-  const bootstrapCall = source.indexOf("initBootstrapFromFd(readBootstrapData);");
-  const createCall = source.indexOf("createEntrypoint();");
+  const bootstrapCall = source.indexOf("initBootstrapFromFd(() =>");
+  const createCall = source.indexOf("createEntrypoint(", source.indexOf("const { run"));
 
   expect(bootstrapCall).toBeGreaterThanOrEqual(0);
   expect(createCall).toBeGreaterThanOrEqual(0);
@@ -259,14 +261,20 @@ test("bun-server entrypoint bootstraps from fd 3 before creating the entrypoint"
 test("production HTTP entrypoints install fatal error logging before boot", async () => {
   for (const entrypoint of ["bun-server.ts", "node-server.ts"]) {
     const source = await readFile(
-      path.join(import.meta.dir, "..", "src", "tako", "entrypoints", entrypoint),
+      path.join(
+        import.meta.dir,
+        "..",
+        "src",
+        "tako",
+        entrypoint === "bun-server.ts" ? entrypoint : "entrypoints/" + entrypoint,
+      ),
       "utf8",
     );
 
     const stdioCall = source.indexOf('installStdioBridge("app");');
     const errorCall = source.indexOf('installErrorHooks("app");');
     const consoleCall = source.indexOf('installConsoleBridge("app");');
-    const createCall = source.indexOf("createEntrypoint();");
+    const createCall = source.indexOf("createEntrypoint(", source.indexOf("const { run"));
 
     expect(stdioCall, entrypoint).toBeGreaterThanOrEqual(0);
     expect(errorCall, entrypoint).toBeGreaterThanOrEqual(0);

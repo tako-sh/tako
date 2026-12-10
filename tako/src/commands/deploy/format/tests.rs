@@ -2,30 +2,9 @@ use super::*;
 use crate::config::ServerEntry;
 
 #[test]
-fn format_runtime_summary_omits_empty_version() {
-    assert_eq!(format_runtime_summary("bun", None), "Runtime: bun");
-    assert_eq!(format_runtime_summary("bun", Some("")), "Runtime: bun");
-}
-
-#[test]
-fn format_runtime_summary_includes_version_when_present() {
-    assert_eq!(
-        format_runtime_summary("bun", Some("1.3.9")),
-        "Runtime: bun (1.3.9)"
-    );
-}
-
-#[test]
 fn format_servers_summary_joins_server_names() {
     let names = vec!["a".to_string(), "b".to_string()];
     assert_eq!(format_servers_summary(&names), "Servers: a, b");
-}
-
-#[test]
-fn should_use_unified_js_target_process_only_for_js_runtimes() {
-    assert!(should_use_unified_js_target_process("bun"));
-    assert!(should_use_unified_js_target_process("node"));
-    assert!(!should_use_unified_js_target_process("go"));
 }
 
 #[test]
@@ -143,23 +122,15 @@ fn deploy_summary_lines_support_non_url_primary_field() {
 }
 
 #[test]
-fn format_deploy_main_message_omits_target_for_unified_process() {
+fn format_deploy_main_message_records_the_artifact_target() {
     assert_eq!(
-        format_deploy_main_message("dist/server/tako-entry.mjs", "linux-aarch64-glibc", true),
-        "Deploy main: dist/server/tako-entry.mjs"
-    );
-    assert_eq!(
-        format_deploy_main_message("dist/server/tako-entry.mjs", "linux-aarch64-glibc", false),
+        format_deploy_main_message("dist/server/tako-entry.mjs", "linux-aarch64-glibc"),
         "Deploy main: dist/server/tako-entry.mjs (artifact target: linux-aarch64-glibc)"
     );
 }
 
 #[test]
 fn artifact_progress_helpers_render_build_and_packaging_steps() {
-    assert_eq!(
-        format_build_completed_message(Some("linux-aarch64-glibc")),
-        "Built for linux-aarch64-glibc"
-    );
     assert_eq!(
         format_prepare_artifact_message(Some("linux-aarch64-glibc")),
         "Preparing artifact for linux-aarch64-glibc"
@@ -168,8 +139,6 @@ fn artifact_progress_helpers_render_build_and_packaging_steps() {
 
 #[test]
 fn artifact_progress_helpers_render_shared_messages_without_target_label() {
-    assert_eq!(format_build_artifact_message(None), "Building artifact");
-    assert_eq!(format_build_completed_message(None), "Built");
     assert_eq!(format_prepare_artifact_message(None), "Preparing artifact");
 }
 
@@ -178,12 +147,6 @@ fn should_use_per_server_spinners_only_for_single_interactive_target() {
     assert!(should_use_per_server_spinners(1, true));
     assert!(!should_use_per_server_spinners(2, true));
     assert!(!should_use_per_server_spinners(1, false));
-}
-
-#[test]
-fn should_use_local_build_spinners_only_when_interactive() {
-    assert!(should_use_local_build_spinners(true));
-    assert!(!should_use_local_build_spinners(false));
 }
 
 #[test]
@@ -209,21 +172,6 @@ fn format_path_relative_to_falls_back_to_absolute_when_outside_project() {
     let project = Path::new("/repo/examples/javascript/bun");
     let outside = Path::new("/tmp/a.tar.zst");
     assert_eq!(format_path_relative_to(project, outside), "/tmp/a.tar.zst");
-}
-
-#[test]
-fn format_bun_lockfile_preflight_error_includes_fix_hint_for_frozen_lockfile_mismatch() {
-    let message =
-        format_bun_lockfile_preflight_error("error: lockfile had changes, but lockfile is frozen");
-    assert!(message.contains("Bun lockfile check failed"));
-    assert!(message.contains("Run `bun install`"));
-    assert!(message.contains("bun.lock"));
-}
-
-#[test]
-fn format_bun_lockfile_preflight_error_falls_back_to_raw_detail() {
-    let message = format_bun_lockfile_preflight_error("permission denied");
-    assert_eq!(message, "Bun lockfile check failed: permission denied");
 }
 
 #[test]

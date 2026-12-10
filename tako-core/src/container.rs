@@ -2,6 +2,21 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Validate a standalone container image and return its registry name.
+pub fn validate_registry_image(reference: &str) -> Result<&str, String> {
+    let name = reference.strip_prefix("docker://").unwrap_or(reference);
+    if name.is_empty()
+        || name.starts_with(['-', '/', '.'])
+        || name
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+        || name.contains("://")
+    {
+        return Err("Invalid container registry image reference".into());
+    }
+    Ok(name)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]

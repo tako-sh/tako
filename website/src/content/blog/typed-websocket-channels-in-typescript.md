@@ -58,7 +58,13 @@ The default transport is receive-only SSE. With `transport: "ws"`, the proxy sto
 For SSE requests, auth can ride in headers or cookies. Browser WebSockets cannot set arbitrary headers in their constructor. By default, the SDK opens `/_tako/channels/ws` once per origin, credential set, and transport configuration in a tab, then authorizes each topic with a subscription message:
 
 ```json
-{ "type": "subscribe", "id": "1", "channel": "presence", "query": "roomId=lobby", "token": "Bearer abc" }
+{
+  "type": "subscribe",
+  "id": "1",
+  "channel": "presence",
+  "query": "roomId=lobby",
+  "token": "Bearer abc"
+}
 ```
 
 The proxy maps the token to the channel's declared auth header, calls your app through `POST /channels/authorize`, and acknowledges the authorized subscription. The SDK manages subscription IDs, envelopes, and fragment assembly. Application code uses `connect({ authorization: token })` and `send({ type, data })`.

@@ -54,13 +54,13 @@ performance repository; do not append new tables above old benchmark charts.
 - Keep only useful history, but preserve failed, incomplete, and superseded
   evidence that explains a correction. Do not select only favorable repetitions.
 
-| Question | Workflow | Harness |
-| --- | --- | --- |
-| Refresh the whole public benchmark page and all five-proxy/feature results | `full-suite.yml` | `diagnostics/full-suite/` |
-| Fixed 64/32/16 KiB buffers, active/held connection memory | `memory.yml` | `diagnostics/full-memory/` |
-| Release empty L4 buffers while preserving 64 KiB reads; release completed HTTP/1 upload buffers | `buffers.yml` | `diagnostics/buffer-lifetime/` |
+| Question                                                                                          | Workflow             | Harness                           |
+| ------------------------------------------------------------------------------------------------- | -------------------- | --------------------------------- |
+| Refresh the whole public benchmark page and all five-proxy/feature results                        | `full-suite.yml`     | `diagnostics/full-suite/`         |
+| Fixed 64/32/16 KiB buffers, active/held connection memory                                         | `memory.yml`         | `diagnostics/full-memory/`        |
+| Release empty L4 buffers while preserving 64 KiB reads; release completed HTTP/1 upload buffers   | `buffers.yml`        | `diagnostics/buffer-lifetime/`    |
 | Production buffer implementation versus unchanged master, including longer small-response repeats | `buffer-release.yml` | `diagnostics/release-validation/` |
-| Handshake interference with established requests, after profiling finds evidence | `tls.yml` | `diagnostics/tls-offload/` |
+| Handshake interference with established requests, after profiling finds evidence                  | `tls.yml`            | `diagnostics/tls-offload/`        |
 
 All workflow paths are under `.github/workflows/` in the performance repository.
 
@@ -192,11 +192,11 @@ conclusion, expected cases, repetitions, and every case's `success` field.
 The fixed-buffer `memory.yml` matrix has four variants (Tako 64/32/16 KiB and Caddy), two
 opposite-order repetitions, and two modes: eight active and eight held cases.
 
-| Mode | Workload | Memory statistic | What it establishes |
-| --- | --- | --- | --- |
-| Active | 5,000 workers; 5 s warmup, 20 s nominal load; 13-byte responses over TLS HTTP/1.1 | Peak proxy-process PSS, including warmup and churn | Memory under this traffic and preliminary throughput/latency |
-| Held | 20,000 TLS connections; 21 verified requests each, at most 64 in flight; hold open 10 s | Median proxy-process PSS during the holding phase | Retained memory at a verified connection count, not maximum RPS |
-| Optional stress | 20,000 continuously active workers | Peak PSS plus errors, latency, and throughput | Saturation behavior; failures are not capacity wins |
+| Mode            | Workload                                                                                | Memory statistic                                   | What it establishes                                             |
+| --------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------- | --------------------------------------------------------------- |
+| Active          | 5,000 workers; 5 s warmup, 20 s nominal load; 13-byte responses over TLS HTTP/1.1       | Peak proxy-process PSS, including warmup and churn | Memory under this traffic and preliminary throughput/latency    |
+| Held            | 20,000 TLS connections; 21 verified requests each, at most 64 in flight; hold open 10 s | Median proxy-process PSS during the holding phase  | Retained memory at a verified connection count, not maximum RPS |
+| Optional stress | 20,000 continuously active workers                                                      | Peak PSS plus errors, latency, and throughput      | Saturation behavior; failures are not capacity wins             |
 
 The buffer-lifetime matrix uses a separate unchanged Tako binary and four
 comparators: idle-buffer release, completed-body release, both, and Caddy. Three

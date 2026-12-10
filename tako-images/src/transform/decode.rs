@@ -172,7 +172,9 @@ fn drop_alpha(raster: Raster) -> Result<Raster, ImageError> {
     }
     let data = raster
         .data
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
         .collect();
     Raster::new(raster.width, raster.height, Layout::Rgb, data)

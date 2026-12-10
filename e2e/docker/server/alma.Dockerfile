@@ -14,7 +14,6 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
       git \
       iptables \
       nmap-ncat \
-      npm \
       which \
       openssh-server \
       openssh-clients \
@@ -66,8 +65,7 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
 EXPOSE 22
 
 # The real installer checks already-installed system packages on every boot.
-# Freeze metadata for this disposable image so those checks are deterministic;
-# application dependencies and runtime downloads still use the normal network.
+# Freeze metadata for this disposable image so those checks are deterministic.
 RUN --mount=type=secret,id=proxy_ca,mode=0444 \
   set -eu; \
   cp /etc/dnf/dnf.conf /tmp/e2e-dnf.conf; \

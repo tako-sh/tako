@@ -4,10 +4,11 @@ import (
 	"testing"
 )
 
-func TestParseConfigFromArgsAndEnv(t *testing.T) {
-	args := []string{"--instance", "abcd1234"}
-	cfg := ParseConfigFrom(args, func(key string) string {
+func TestParseConfigFromEnvAndBootstrap(t *testing.T) {
+	cfg := ParseConfigFrom(func(key string) string {
 		switch key {
+		case "TAKO_INSTANCE_ID":
+			return "abcd1234"
 		case "TAKO_BUILD":
 			return "v1.0"
 		case "TAKO_APP_NAME":
@@ -32,7 +33,7 @@ func TestParseConfigFromArgsAndEnv(t *testing.T) {
 }
 
 func TestParseConfigPortAndHostFromEnv(t *testing.T) {
-	cfg := ParseConfigFrom(nil, func(key string) string {
+	cfg := ParseConfigFrom(func(key string) string {
 		switch key {
 		case "PORT":
 			return "8080"
@@ -52,7 +53,7 @@ func TestParseConfigPortAndHostFromEnv(t *testing.T) {
 }
 
 func TestParseConfigDefaults(t *testing.T) {
-	cfg := ParseConfigFrom(nil, func(string) string { return "" }, nil)
+	cfg := ParseConfigFrom(func(string) string { return "" }, nil)
 
 	if cfg.Port != "3000" {
 		t.Errorf("Port = %q, want %q", cfg.Port, "3000")
@@ -63,7 +64,7 @@ func TestParseConfigDefaults(t *testing.T) {
 }
 
 func TestParseConfigDevMode(t *testing.T) {
-	cfg := ParseConfigFrom(nil, func(string) string { return "" }, nil)
+	cfg := ParseConfigFrom(func(string) string { return "" }, nil)
 
 	if cfg.InstanceID != "" {
 		t.Errorf("InstanceID should be empty in dev mode, got %q", cfg.InstanceID)

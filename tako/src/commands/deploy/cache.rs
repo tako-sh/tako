@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
+
+use tempfile::{NamedTempFile, TempPath};
 
 use crate::build::compute_file_hash;
 
@@ -64,17 +66,33 @@ pub(super) fn artifact_cache_paths_for_manifest(
     artifact_cache_paths(cache_dir, &cache_key, target_label)
 }
 
-pub(super) fn artifact_cache_temp_path(final_path: &Path) -> Result<PathBuf, String> {
-    let file_name = final_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("Invalid cache artifact filename '{}'", final_path.display()))?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_name = format!("{}.tmp-{}-{}", file_name, std::process::id(), nanos);
-    Ok(final_path.with_file_name(tmp_name))
+pub(super) fn artifact_cache_temp_path(final_path: &Path) -> Result<TempPath, String> {
+    let parent = final_path
+        .parent()
+        .ok_or_else(|| format!("Missing cache directory for {}", final_path.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    NamedTempFile::new_in(parent)
+        .map(NamedTempFile::into_temp_path)
+        .map_err(|e| {
+            format!(
+                "Failed to create temporary file in {}: {e}",
+                parent.display()
+            )
+        })
+}
+
+fn check_release_size(size: u64) -> Result<(), String> {
+    use super::format::format_size;
+    let limit = tako_core::MAX_RELEASE_ARTIFACT_BYTES;
+    if size > limit {
+        return Err(format!(
+            "Release archive is {}. The upload limit is {}. Large container images can be published to a registry and referenced by digest.",
+            format_size(size),
+            format_size(limit)
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn cleanup_local_artifact_cache(
@@ -235,6 +253,7 @@ pub(super) fn load_valid_cached_artifact(
             )
         })?
         .len();
+    check_release_size(artifact_size)?;
     if artifact_size != metadata.artifact_size {
         return Err(format!(
             "cached artifact size mismatch (metadata {}, file {})",
@@ -259,16 +278,12 @@ pub(super) fn load_valid_cached_artifact(
 }
 
 pub(super) fn persist_cached_artifact(
-    artifact_temp_path: &Path,
+    artifact_temp_path: TempPath,
     paths: &ArtifactCachePaths,
     artifact_size: u64,
 ) -> Result<(), String> {
-    if let Some(parent) = paths.artifact_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
-    }
-
-    let artifact_sha = compute_file_hash(artifact_temp_path).map_err(|e| {
+    check_release_size(artifact_size)?;
+    let artifact_sha = compute_file_hash(&artifact_temp_path).map_err(|e| {
         format!(
             "Failed to hash built artifact {}: {e}",
             artifact_temp_path.display()
@@ -289,21 +304,22 @@ pub(super) fn persist_cached_artifact(
         )
     })?;
 
-    std::fs::rename(artifact_temp_path, &paths.artifact_path).map_err(|e| {
-        format!(
-            "Failed to move artifact {} to {}: {e}",
-            artifact_temp_path.display(),
-            paths.artifact_path.display()
-        )
-    })?;
-    if let Err(e) = std::fs::rename(&metadata_temp_path, &paths.metadata_path) {
-        let _ = std::fs::remove_file(&paths.artifact_path);
-        return Err(format!(
-            "Failed to move cache metadata {} to {}: {e}",
-            metadata_temp_path.display(),
-            paths.metadata_path.display()
-        ));
-    }
+    artifact_temp_path
+        .persist(&paths.artifact_path)
+        .map_err(|e| {
+            format!(
+                "Failed to publish artifact {}: {e}",
+                paths.artifact_path.display()
+            )
+        })?;
+    metadata_temp_path
+        .persist(&paths.metadata_path)
+        .map_err(|e| {
+            format!(
+                "Failed to publish cache metadata {}: {e}",
+                paths.metadata_path.display()
+            )
+        })?;
 
     Ok(())
 }
@@ -346,14 +362,31 @@ mod tests {
         std::fs::create_dir_all(&cache_dir).unwrap();
         let paths = artifact_cache_paths(&cache_dir, "abc123", None);
 
-        let artifact_tmp = cache_dir.join("artifact.tmp");
+        let artifact_tmp = artifact_cache_temp_path(&paths.artifact_path).unwrap();
         std::fs::write(&artifact_tmp, b"hello artifact").unwrap();
         let size = std::fs::metadata(&artifact_tmp).unwrap().len();
-        persist_cached_artifact(&artifact_tmp, &paths, size).unwrap();
+        persist_cached_artifact(artifact_tmp, &paths, size).unwrap();
 
         let verified = load_valid_cached_artifact(&paths).unwrap().unwrap();
         assert_eq!(verified.path, paths.artifact_path);
         assert_eq!(verified.size_bytes, size);
+    }
+
+    #[test]
+    fn oversized_archive_is_discarded_before_caching() {
+        let dir = TempDir::new().unwrap();
+        let paths = artifact_cache_paths(dir.path(), "large", None);
+        let archive = artifact_cache_temp_path(&paths.artifact_path).unwrap();
+        let size = tako_core::MAX_RELEASE_ARTIFACT_BYTES + 1;
+        std::fs::File::create(&archive)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+
+        let error = persist_cached_artifact(archive, &paths, size).unwrap_err();
+
+        assert!(error.contains("upload limit"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

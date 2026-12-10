@@ -13,6 +13,11 @@ type ReleaseCommandResult = Option<Result<(), String>>;
 type ReleaseCommandSender = tokio::sync::watch::Sender<ReleaseCommandResult>;
 type ReleaseCommandReceiver = tokio::sync::watch::Receiver<ReleaseCommandResult>;
 
+pub(super) enum ReleasePreparation {
+    Leader(tokio::sync::mpsc::UnboundedReceiver<()>),
+    Follower(tokio::sync::mpsc::UnboundedSender<()>),
+}
+
 pub(super) fn parse_existing_routes_response(
     response: Response,
 ) -> Result<Vec<(String, Vec<String>)>, String> {
@@ -511,6 +516,7 @@ pub(super) async fn deploy_to_server(
     task_tree: Option<DeployTaskTreeController>,
     release_tx: Option<ReleaseCommandSender>,
     release_rx: Option<ReleaseCommandReceiver>,
+    preparation: Option<ReleasePreparation>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _server_deploy_timer =
         output::timed(&format!("Server deploy ({target_label}:{})", server.host));
@@ -552,6 +558,25 @@ pub(super) async fn deploy_to_server(
         )
         .await?;
 
+        match preparation {
+            Some(ReleasePreparation::Leader(mut prepared)) => {
+                let mut count = 1;
+                while prepared.recv().await.is_some() {
+                    count += 1;
+                }
+                if count != config.server_count {
+                    return Err(
+                        "Release hook was skipped because a server could not prepare the release"
+                            .into(),
+                    );
+                }
+            }
+            Some(ReleasePreparation::Follower(prepared)) => {
+                let _ = prepared.send(());
+            }
+            None => {}
+        }
+
         run_release_command_step(
             config,
             &mut client,
@@ -565,11 +590,7 @@ pub(super) async fn deploy_to_server(
 
         tracing::debug!(
             "{}",
-            super::format::format_deploy_main_message(
-                &config.main,
-                target_label,
-                config.use_unified_target_process,
-            )
+            super::format::format_deploy_main_message(&config.main, target_label,)
         );
 
         release_start_attempted = true;

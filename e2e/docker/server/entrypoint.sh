@@ -10,12 +10,19 @@ fi
 # systemd owns only this disposable container's private cgroup namespace.
 test "$(cat /proc/1/cgroup)" = "0::/"
 
+# The AlmaLinux container image masks logind. Use a regular host's user
+# manager so rootless Podman can create systemd scopes for containers.
+if [ "$(readlink /etc/systemd/system/systemd-logind.service || true)" = /dev/null ]; then
+  systemctl --root=/ unmask systemd-logind.service
+fi
+
 if ! getent group tako >/dev/null 2>&1; then
   groupadd --system tako
 fi
 
 if ! id -u tako >/dev/null 2>&1; then
-  useradd --system --create-home --home-dir /home/tako --shell /bin/bash --gid tako tako
+  # The fixture creates this account before the installer can allocate its ranges.
+  useradd --system --add-subids-for-system --create-home --home-dir /home/tako --shell /bin/bash --gid tako tako
 fi
 # An unmatchable shadow entry keeps the account available for SSH public keys.
 usermod --password '*' tako

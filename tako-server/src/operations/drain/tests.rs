@@ -323,21 +323,14 @@ async fn drained_dispatch_rejects_new_work_but_allows_inspection_and_cleanup() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn resume_restores_persisted_idle_config_routes_and_secrets() {
     let (dir, state) = fixture();
     let app = app(&state, "idle");
     let config = app.config.read().clone();
     let release = dir.path().join("apps/idle/production/releases/v1");
-    std::fs::create_dir_all(&release).unwrap();
-    std::fs::write(
-        release.join("app.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "protocol_version":0,"runtime":"go","main":"app","start":["/bin/true"],"app_dir":"","idle_timeout":300
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    crate::tests::write_release_manifest(&release, "native", "", &["/bin/true"], None, 300);
     state
         .state_store
         .upsert_app(&config, &["idle.test".into()])

@@ -272,7 +272,7 @@ fn pairing_resumes_after_a_crash_between_claim_reservation_and_identity_publicat
     assert!(f.network_dir().is_dir());
     assert!(!stage.exists());
     assert_eq!(
-        ServerIdentity::load(&f.network_dir()).unwrap().request(),
+        ServerIdentity::load(f.network_dir()).unwrap().request(),
         &request
     );
 }

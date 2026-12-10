@@ -58,10 +58,9 @@ impl Live {
                     app,
                     publication: ChannelPublication::Event(event),
                 } = frame.value
+                    && let Err(error) = self.remote(&app, &event)
                 {
-                    if let Err(error) = self.remote(&app, &event) {
-                        tracing::warn!(%error, "discarding invalid ephemeral channel event");
-                    }
+                    tracing::warn!(%error, "discarding invalid ephemeral channel event");
                 }
             }
             _ => {}

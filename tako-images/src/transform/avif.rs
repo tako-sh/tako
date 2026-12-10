@@ -306,7 +306,13 @@ mod tests {
     }
 
     fn red(raster: &Raster) -> Vec<u8> {
-        raster.data.chunks_exact(3).map(|pixel| pixel[0]).collect()
+        raster
+            .data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|pixel| pixel[0])
+            .collect()
     }
 
     #[test]

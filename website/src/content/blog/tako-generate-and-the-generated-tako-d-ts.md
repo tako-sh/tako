@@ -47,14 +47,14 @@ Same shape on Bun and Node. No global install step, no kebab↔camel rule to rem
 
 [`tako generate`](/docs/cli/) scans your project and updates its local declarations:
 
-| Source                           | What `tako generate` emits                                                     |
-| -------------------------------- | ------------------------------------------------------------------------------ |
-| `.tako/secrets.json` (encrypted) | `interface TakoSecrets { readonly DATABASE_URL: string; ... }`                 |
-| `tako.toml` envs                 | <code>type Env = "development" \| "production" \| "staging"</code>             |
-| Channel files                    | `interface TakoChannels { ... }` metadata for discovered channel definitions   |
-| Workflow files                   | `interface TakoWorkflows { ... }` metadata for discovered workflow definitions |
-| Network handlers and schema imports | Typed `call`, `workflow`, and `channel` address registries |
-| User vars                        | `process.env` / `import.meta.env` declarations for user-defined variables      |
+| Source                              | What `tako generate` emits                                                     |
+| ----------------------------------- | ------------------------------------------------------------------------------ |
+| `.tako/secrets.json` (encrypted)    | `interface TakoSecrets { readonly DATABASE_URL: string; ... }`                 |
+| `tako.toml` envs                    | <code>type Env = "development" \| "production" \| "staging"</code>             |
+| Channel files                       | `interface TakoChannels { ... }` metadata for discovered channel definitions   |
+| Workflow files                      | `interface TakoWorkflows { ... }` metadata for discovered workflow definitions |
+| Network handlers and schema imports | Typed `call`, `workflow`, and `channel` address registries                     |
+| User vars                           | `process.env` / `import.meta.env` declarations for user-defined variables      |
 
 Secret names are plaintext in [`.tako/secrets.json`](/blog/secrets-without-env-files/) — the values aren't — so `tako generate` emits the type surface without ever touching your encryption key. When you add a secret with `tako secrets set`, `tako.d.ts` picks it up on the next `tako dev`, `tako deploy`, or `tako generate`.
 
@@ -80,10 +80,12 @@ import { call, channel, workflow } from "tako.sh";
 // These names and shapes come from the producer schemas.
 const user = await call("users.lookup", { id: "user-123" });
 const runId = await workflow("mail.send-email").enqueue({
-  to: "reader@example.com", subject: "Welcome",
+  to: "reader@example.com",
+  subject: "Welcome",
 });
 await channel("mail.delivery").publish({
-  type: "sent", data: { messageId: "msg-123" },
+  type: "sent",
+  data: { messageId: "msg-123" },
 });
 ```
 

@@ -2,13 +2,14 @@
 //! app-writable release. Only source text and image identities are persisted;
 //! interpolated environments remain in memory.
 use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
+use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::{ComposeRuntime, digest, write_private};
@@ -18,6 +19,9 @@ pub(crate) struct Prepared {
     // A single directory component allocated by tempfile under the private root.
     attempt: String,
     pub images: BTreeMap<String, String>,
+    // Only locally built services have config IDs recoverable from the release.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    bundled_images: BTreeMap<String, String>,
 }
 
 impl ComposeRuntime {
@@ -82,7 +86,7 @@ impl ComposeRuntime {
         yaml.apply_merge()
             .map_err(|_| "Invalid Compose YAML merge")?;
         let raw = serde_json::to_value(yaml).map_err(|_| "Invalid Compose YAML model")?;
-        crate::validation::validate_source(&raw, &source, &self.env)?;
+        crate::validation::validate_source(&raw, &source, Some(&self.env))?;
         write_private(
             &snapshot.path().join("compose.json"),
             &serde_json::to_vec(&raw).map_err(|e| e.to_string())?,
@@ -106,6 +110,7 @@ impl ComposeRuntime {
                 .ok_or("Invalid preparation directory")?
                 .into(),
             images,
+            bundled_images: self.bundled_images.clone(),
         };
         let root = self.preparation_root()?;
         let mut file = tempfile::NamedTempFile::new_in(&root).map_err(|e| e.to_string())?;
@@ -150,6 +155,7 @@ impl ComposeRuntime {
         }
         let mut runtime = self.clone();
         runtime.source = Some(root.join(&record.attempt).join("source"));
+        runtime.bundled_images = record.bundled_images;
         Ok((runtime, record.images))
     }
 }
@@ -246,36 +252,34 @@ fn copy_tree(
     }
     // Walk through directory descriptors. No path component can be exchanged
     // for a symlink between validation and opening a source file.
-    for entry in std::fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))
-        .map_err(|e| e.to_string())?
-    {
+    for entry in Dir::read_from(directory).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
         budget.entries = budget
             .entries
             .checked_sub(1)
             .ok_or("Compose source exceeds 100,000 entries")?;
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name();
-        // The server installs a shared log symlink at the release root. Logs
-        // are runtime output and never part of a production build input.
-        if depth == 0 && name == "logs" {
-            continue;
+        // Only the server's top-level logs symlink is exempt from the snapshot.
+        if depth == 0 && name.to_bytes() == b"logs" {
+            let stat = fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| e.to_string())?;
+            if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink {
+                continue;
+            }
         }
-        let name_c = CString::new(name.as_encoded_bytes()).map_err(|e| e.to_string())?;
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                name_c.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-            )
-        };
-        if fd < 0 {
-            return Err(
-                "Compose source files must be readable and must not contain symlinks".into(),
-            );
-        }
-        let file = unsafe { File::from_raw_fd(fd) };
+        let file = fs::openat(
+            directory,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|_| "Compose source files must be readable and must not contain symlinks")?;
         let metadata = file.metadata().map_err(|e| e.to_string())?;
-        let target = destination.join(name);
+        let target = destination.join(OsStr::from_bytes(name.to_bytes()));
         if metadata.is_dir() {
             create_source_directory(&target)?;
             copy_tree(&file, &target, budget, depth + 1)?;
@@ -336,30 +340,26 @@ fn open_directory(path: &Path) -> Result<File, String> {
             Component::Normal(name) => name,
             _ => return Err("Invalid Compose source directory".into()),
         };
-        let name = CString::new(name.as_encoded_bytes()).map_err(|e| e.to_string())?;
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-            )
-        };
-        if fd < 0 {
-            return Err("Compose source directory must not contain symlinks".into());
-        }
-        directory = unsafe { File::from_raw_fd(fd) };
+        directory = fs::openat(
+            &directory,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|_| "Compose source directory must not contain symlinks")?;
     }
     Ok(directory)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ComposeConfig;
     use std::collections::HashMap;
 
     fn fixture(yaml: &str) -> (tempfile::TempDir, ComposeRuntime) {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let release = directory.path().join("release");
         std::fs::create_dir(&release).unwrap();
         std::fs::create_dir(directory.path().join("data")).unwrap();
@@ -498,6 +498,17 @@ mod tests {
     }
 
     #[test]
+    fn captures_an_explicit_logs_mount() {
+        let (_dir, runtime) =
+            fixture("services: {web: {image: busybox, volumes: ['./logs:/input:ro']}}");
+        std::fs::create_dir(runtime.directory.join("logs")).unwrap();
+        std::fs::write(runtime.directory.join("logs/settings.txt"), "runtime input").unwrap();
+        let (capture, _snapshot) = runtime.snapshot().unwrap();
+        let path = capture.working_directory().join("logs/settings.txt");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "runtime input");
+    }
+
+    #[test]
     fn interrupted_private_input_removal_does_not_reuse_the_old_snapshot() {
         let (_dir, runtime) = fixture("services: {web: {image: busybox}}\n");
         let (_, snapshot) = runtime.snapshot().unwrap();
@@ -535,7 +546,8 @@ mod tests {
                 "symlink" => std::os::unix::fs::symlink(outside, &entry).unwrap(),
                 "hardlink" => std::fs::hard_link(outside, &entry).unwrap(),
                 _ => {
-                    let entry = CString::new(entry.as_os_str().as_encoded_bytes()).unwrap();
+                    let entry =
+                        std::ffi::CString::new(entry.as_os_str().as_encoded_bytes()).unwrap();
                     assert_eq!(unsafe { libc::mkfifo(entry.as_ptr(), 0o600) }, 0);
                 }
             }
@@ -544,6 +556,18 @@ mod tests {
                 "{kind} must not enter a privileged build context"
             );
         }
+    }
+
+    #[test]
+    fn image_only_source_rejects_builds_and_points_to_missing_runtime_inputs() {
+        let (_dir, runtime) = fixture("services: {web: {build: .}}");
+        let error = runtime.snapshot().err().unwrap();
+        assert!(error.contains("production releases require built images"));
+
+        let (_dir, runtime) = fixture("services: {web: {image: busybox, env_file: runtime.env}}");
+        let error = runtime.snapshot().err().unwrap();
+        assert!(error.contains("runtime.env"));
+        assert!(error.contains("[build].include"));
     }
 
     #[test]

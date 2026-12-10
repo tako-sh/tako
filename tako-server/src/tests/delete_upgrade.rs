@@ -262,6 +262,7 @@ async fn server_info_command_reports_runtime_config() {
         standby: false,
         metrics_port: Some(9898),
         server_name: Some("test-server".to_string()),
+        network_member_name: None,
         server_identity: Some("SHA256:testidentity".to_string()),
     };
     let state = ServerState::new_with_runtime(

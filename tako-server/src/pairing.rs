@@ -416,10 +416,7 @@ pub(super) fn handle(
                         .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
                     match (&claim.admission, &attestation) {
                         (Admission::First, None)
-                            if first_snapshot(&snapshot, &claim.owner, &device) =>
-                        {
-                            ()
-                        }
+                            if first_snapshot(&snapshot, &claim.owner, &device) => {}
                         (Admission::Online { issuer, .. }, Some(proof)) => {
                             let binding = tako_network::pairing::binding(&request.resume)
                                 .map_err(|_| Status::FORBIDDEN)?;

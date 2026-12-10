@@ -36,6 +36,9 @@ fn apply_coverage_env(cmd: &mut Command) {
 }
 
 pub fn bun_ok() -> bool {
+    if tako_core::native_release::NativeTarget::host().is_none() {
+        return false;
+    }
     Command::new("bun")
         .arg("--version")
         .stdout(Stdio::null())
@@ -392,46 +395,49 @@ signalReady(server.port);
     )
 }
 
-pub fn write_bun_app(app_dir: &Path, body: &str) {
-    fs::create_dir_all(app_dir.join("src")).unwrap();
-    fs::create_dir_all(app_dir.join("node_modules/tako.sh/dist/entrypoints")).unwrap();
-    fs::write(
-        app_dir.join("package.json"),
-        r#"{"name":"test-app","scripts":{"dev":"bun src/index.ts"}}"#,
-    )
-    .unwrap();
-    fs::write(
-        app_dir.join("node_modules/tako.sh/dist/entrypoints/bun-server.mjs"),
-        "await import(process.argv[2]);",
-    )
-    .unwrap();
+#[allow(dead_code)]
+pub fn package_bun_fixture(app_dir: &Path, main: &str, idle_timeout: u32) {
+    let target = tako_core::native_release::NativeTarget::host().expect("Linux fixture target");
+    let result = std::process::Command::new("bun")
+        .args([
+            "build",
+            "--compile",
+            "--no-compile-autoload-dotenv",
+            "--outfile=app",
+            main,
+        ])
+        .arg(format!("--target={}", target.bun_target()))
+        .current_dir(app_dir)
+        .output()
+        .expect("compile Bun fixture");
+    assert!(
+        result.status.success(),
+        "compile fixture: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    fs::remove_file(app_dir.join(main)).unwrap();
     fs::write(
         app_dir.join("app.json"),
-        r#"{"protocol_version":0,"runtime":"bun","main":"src/index.ts","idle_timeout":300,"install":"true","start":["bun","{main}"]}"#,
+        serde_json::json!({
+            "protocol_version": tako_core::PROTOCOL_VERSION,
+            "release_kind": "native",
+            "native": { "target": target, "http": {"executable": "app", "args": []} },
+            "idle_timeout": idle_timeout,
+        })
+        .to_string(),
     )
     .unwrap();
-    fs::write(app_dir.join("src/index.ts"), bun_app_source(body)).unwrap();
+}
+
+pub fn write_bun_app(app_dir: &Path, body: &str) {
+    fs::create_dir_all(app_dir).unwrap();
+    fs::write(app_dir.join("index.ts"), bun_app_source(body)).unwrap();
+    package_bun_fixture(app_dir, "index.ts", 300);
 }
 
 #[allow(dead_code)]
 pub fn write_second_instance_flapping_bun_app(app_dir: &Path, body: &str, marker_name: &str) {
     fs::create_dir_all(app_dir.join("src")).unwrap();
-    fs::create_dir_all(app_dir.join("node_modules/tako.sh/dist/entrypoints")).unwrap();
-    fs::write(
-        app_dir.join("package.json"),
-        r#"{"name":"test-app","scripts":{"dev":"bun src/index.ts"}}"#,
-    )
-    .unwrap();
-    fs::write(
-        app_dir.join("node_modules/tako.sh/dist/entrypoints/bun-server.mjs"),
-        "await import(process.argv[2]);",
-    )
-    .unwrap();
-    fs::write(
-        app_dir.join("app.json"),
-        r#"{"protocol_version":0,"runtime":"bun","main":"src/index.ts","idle_timeout":300,"install":"true","start":["bun","{main}"]}"#,
-    )
-    .unwrap();
     fs::write(
         app_dir.join("src/index.ts"),
         format!(
@@ -500,4 +506,5 @@ signalReady(server.port);
         ),
     )
     .unwrap();
+    package_bun_fixture(app_dir, "src/index.ts", 300);
 }

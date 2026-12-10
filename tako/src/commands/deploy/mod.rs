@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::app::require_app_name_from_config_path;
-use crate::build::{BuildAdapter, PresetGroup, js};
+use crate::build::BuildAdapter;
 use crate::commands::project_context;
 use crate::config::{SecretsStore, ServerEntry, ServerInventory, ServerTarget, TakoToml};
 use crate::output;
@@ -30,14 +30,13 @@ use config::{
     confirm_production_deploy, has_multiple_deploy_targets, required_env_routes,
     resolve_build_preset_ref, resolve_deploy_environment, resolve_deploy_server_names,
     resolve_deploy_server_names_with_setup, resolve_deploy_server_targets,
-    resolve_effective_build_adapter, run_bun_lockfile_preflight, should_run_bun_lockfile_preflight,
+    resolve_effective_build_adapter,
 };
 use format::{
     common_https_port_for_servers, format_build_plan_target_label, format_parallel_deploy_step,
     format_partial_failure_error, format_preflight_complete_message, format_server_deploy_failure,
     format_server_deploy_success, format_server_not_found_error, format_server_targets_summary,
     format_servers_summary, print_deploy_summary_with_https_port, should_use_per_server_spinners,
-    should_use_unified_js_target_process,
 };
 use preflight::run_server_preflight_checks;
 #[cfg(test)]
@@ -50,6 +49,14 @@ use task_tree::{
 
 pub(crate) use config::{project_needs_channel_replay, project_needs_workflows};
 pub(crate) use manifest::resolve_deploy_main;
+
+// Server placement uses inventory keys, while workflow overrides are keyed by member name.
+fn workflow_server_name<'a>(servers: &'a ServerInventory, key: &'a str) -> &'a str {
+    servers
+        .get(key)
+        .and_then(|server| server.native.as_ref())
+        .map_or(key, |target| target.server_name.as_str())
+}
 
 /// A deploy-only client cannot create a service's generated database.
 fn unprovisioned_service(service: databases::Service) -> String {
@@ -79,16 +86,17 @@ struct DeployConfig {
     workflows_database: Option<tako_core::DatabaseBinding>,
     force: bool,
     main: String,
-    use_unified_target_process: bool,
+    is_container_release: bool,
 
-    /// Resolved release command (None when no release step). Sent only
-    /// to the leader server; followers wait on the result.
+    /// Configured release command, used to schedule the leader hook.
     release_command: Option<String>,
+    configure_bindings: bool,
 
     /// Server name that runs the release command. Always
     /// `target_servers.first()` — kept here so per-server code can
     /// compare without re-deriving.
     leader_server: String,
+    server_count: usize,
 }
 
 #[derive(Clone)]
@@ -113,7 +121,6 @@ struct BuildPhaseResult {
     manifest_main: String,
     deploy_storages: HashMap<String, tako_core::StorageBinding>,
     deploy_ssl: tako_core::SslBinding,
-    use_unified_target_process: bool,
     artifacts_by_target: HashMap<String, PathBuf>,
 }
 
@@ -169,9 +176,10 @@ impl DeployConfig {
             app: self.app_name.clone(),
             version: self.version.clone(),
             path: release_dir.to_string(),
-            command_line: command_line.clone(),
+            command_line: self.is_container_release.then(|| command_line.clone()),
             vars: HashMap::new(),
             secrets_digest: self.secrets_digest.clone(),
+            storages: self.configure_bindings.then(|| self.storages.clone()),
             databases: self.databases.clone(),
             force: self.force,
         })
@@ -270,28 +278,21 @@ async fn run_async(
 
     let source_root = source_bundle_root(&project_dir, preflight_runtime_adapter.id());
 
-    // Code generation and the lockfile check run project code. A client
-    // identity's keys stay off disk while they do.
-    if !output::is_dry_run() && preflight_runtime_adapter.preset_group() == PresetGroup::Js {
-        crate::network::identity::without_keys(|| {
-            js::write_generated_files_with_schemas(
-                &project_dir,
-                preflight_runtime_adapter,
-                &tako_config,
-                Some(&env),
-                false,
-            )
-        })??;
+    if !is_container_release
+        && tako_config
+            .preset
+            .as_deref()
+            .is_some_and(|preset| preset.split('@').next() == Some("nextjs"))
+    {
+        return Err("The nextjs preset requires a Node.js image for deployment. Set container = \"Dockerfile\" or configure Compose.".into());
     }
-
-    if !output::is_dry_run() && should_run_bun_lockfile_preflight(preflight_runtime_adapter) {
-        crate::network::identity::without_keys(|| {
-            output::with_spinner_silent("Checking Bun lockfile", || {
-                let _t = output::timed("Bun lockfile check");
-                run_bun_lockfile_preflight(&source_root)
-            })
-        })?
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    if !is_container_release && preflight_runtime_adapter == BuildAdapter::Node {
+        let setting = if tako_config.runtime.is_some() {
+            "runtime = \"node\""
+        } else {
+            "Detected Node.js"
+        };
+        return Err(format!("{setting} cannot produce a native release. Set container = \"Dockerfile\" or configure Compose, or port to Bun and set runtime = \"bun\".").into());
     }
 
     // Skip confirmation when the target is unambiguous: the user passed
@@ -369,8 +370,14 @@ async fn run_async(
     let deployment_app_name = tako_core::deployment_app_id(&app_name, &env);
     let needs_replay =
         config::needs_channel_replay(&project_dir, &tako_config, preflight_runtime_adapter);
-    let needs_workflows =
-        config::needs_workflows(&project_dir, &tako_config, preflight_runtime_adapter);
+    let needs_workflows = config::needs_workflows(
+        &project_dir,
+        &tako_config,
+        preflight_runtime_adapter,
+        server_names
+            .iter()
+            .map(|name| workflow_server_name(&servers, name)),
+    );
     let environment = &tako_config.envs[&env];
     if (!environment.databases.is_empty() || !environment.kv.is_empty()) && is_container_release {
         return Err("Database and KV store bindings are available to native releases only; container and Compose releases cannot use them yet.".into());
@@ -459,7 +466,12 @@ async fn run_async(
         return Ok(());
     }
 
-    config::refresh_native_build_targets(&mut servers, &server_names).await?;
+    config::refresh_native_build_targets(
+        &mut servers,
+        &server_names,
+        preflight_runtime_adapter == BuildAdapter::Bun,
+    )
+    .await?;
     let server_targets = resolve_deploy_server_targets(&servers, &server_names)
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     tracing::debug!("{}", format_servers_summary(&server_names));
@@ -477,14 +489,13 @@ async fn run_async(
         }
     }
 
-    let use_unified_js_target_process = is_container_release
-        || should_use_unified_js_target_process(preflight_runtime_adapter.id());
+    let share_artifact = tako_config.image.is_some();
     if let Some(server_targets_summary) =
-        format_server_targets_summary(&server_targets, use_unified_js_target_process)
+        format_server_targets_summary(&server_targets, share_artifact)
     {
         tracing::debug!("{}", server_targets_summary);
     }
-    let build_groups = build_artifact_target_groups(&server_targets, use_unified_js_target_process);
+    let build_groups = build_artifact_target_groups(&server_targets, share_artifact);
 
     // Check the secrets key now, before starting the task tree, so missing-key
     // errors are shown against a clean terminal instead of being overpainted by
@@ -534,6 +545,15 @@ async fn run_async(
         force,
         deploy_task_tree.clone(),
     ));
+    let build_server_targets = server_targets
+        .iter()
+        .map(|(key, target)| {
+            (
+                workflow_server_name(&servers, key).to_owned(),
+                target.clone(),
+            )
+        })
+        .collect();
     let build = prepare_build_phase(
         project_dir.clone(),
         source_root.clone(),
@@ -543,7 +563,7 @@ async fn run_async(
         tako_config.clone(),
         preflight_preset_ref.clone(),
         preflight_runtime_adapter,
-        server_targets.clone(),
+        build_server_targets,
         build_groups.clone(),
         deploy_task_tree.clone(),
         description.map(str::to_owned),
@@ -657,7 +677,6 @@ async fn run_async(
         manifest_main,
         deploy_storages,
         deploy_ssl,
-        use_unified_target_process: use_unified_js_target_process,
         artifacts_by_target,
     } = build_result.expect("build result should be present");
 
@@ -750,9 +769,11 @@ async fn run_async(
             .map(|workflows| workflows.binding),
         force,
         main: manifest_main,
-        use_unified_target_process: use_unified_js_target_process,
+        is_container_release,
         release_command,
+        configure_bindings,
         leader_server,
+        server_count: server_names.len(),
     });
     let target_by_server: HashMap<String, ServerTarget> = server_targets.into_iter().collect();
 
@@ -796,6 +817,8 @@ async fn run_async(
         (None, None)
     };
     let leader_server_name = deploy_config.leader_server.clone();
+    let (prepared_tx, prepared_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut prepared_rx = Some(prepared_rx);
 
     // Spawn parallel deploy tasks
     let mut handles = Vec::new();
@@ -815,6 +838,14 @@ async fn run_async(
             None
         };
 
+        let preparation = if deploy_config.release_command.is_none() {
+            None
+        } else if is_leader {
+            prepared_rx.take().map(remote::ReleasePreparation::Leader)
+        } else {
+            Some(remote::ReleasePreparation::Follower(prepared_tx.clone()))
+        };
+
         let span = output::scope(&server_name);
         let handle = tokio::spawn(
             async move {
@@ -828,6 +859,7 @@ async fn run_async(
                     task_tree,
                     release_tx_for_task,
                     release_rx_for_task,
+                    preparation,
                 )
                 .await;
                 (server_name, server, result)
@@ -836,6 +868,8 @@ async fn run_async(
         );
         handles.push(handle);
     }
+
+    drop(prepared_tx);
 
     // Collect results
     let mut errors = Vec::new();

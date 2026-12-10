@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 pub(crate) fn validate_source(
     model: &Value,
     root: &Path,
-    env: &HashMap<String, String>,
+    env: Option<&HashMap<String, String>>,
 ) -> Result<(), String> {
     let object = model.as_object().ok_or("Compose must be an object")?;
     for key in object.keys() {
@@ -20,7 +20,7 @@ pub(crate) fn validate_source(
             return Err(format!("Compose {key} is not supported in production"));
         }
     }
-    validate_resources(model, true, Some(env))?;
+    validate_resources(model, true, env)?;
     for kind in ["configs", "secrets"] {
         for resource in model[kind].as_object().into_iter().flat_map(|v| v.values()) {
             if let Some(file) = resource.get("file") {
@@ -33,9 +33,7 @@ pub(crate) fn validate_source(
         .ok_or("Compose has no services")?
     {
         validate_service(name, service)?;
-        if let Some(build) = service.get("build") {
-            validate_build(build, root, true)?;
-        }
+        validate_image_only(name, service)?;
         if let Some(files) = service.get("env_file") {
             let files = files
                 .as_array()
@@ -203,17 +201,17 @@ pub(crate) fn validate_service(name: &str, service: &Value) -> Result<(), String
             ));
         }
     }
-    if let Some(options) = service.get("security_opt") {
-        if !options.as_array().is_some_and(|options| {
+    if let Some(options) = service.get("security_opt")
+        && !options.as_array().is_some_and(|options| {
             options.iter().all(|value| {
                 matches!(
                     value.as_str(),
                     Some("no-new-privileges" | "no-new-privileges:true" | "no-new-privileges=true")
                 )
             })
-        }) {
-            return Err("Compose security_opt supports no-new-privileges only".into());
-        }
+        })
+    {
+        return Err("Compose security_opt supports no-new-privileges only".into());
     }
     if let Some(logging) = service.get("logging") {
         if logging
@@ -266,10 +264,10 @@ pub(crate) fn validate_service(name: &str, service: &Value) -> Result<(), String
         }
     }
     for volume in service["volumes"].as_array().into_iter().flatten() {
-        if let Some(kind) = volume.get("type") {
-            if !matches!(kind.as_str(), Some("bind" | "volume" | "tmpfs")) {
-                return Err("Compose mounts support bind, volume, and tmpfs only".into());
-            }
+        if let Some(kind) = volume.get("type")
+            && !matches!(kind.as_str(), Some("bind" | "volume" | "tmpfs"))
+        {
+            return Err("Compose mounts support bind, volume, and tmpfs only".into());
         }
     }
     Ok(())
@@ -331,88 +329,23 @@ pub(crate) fn validate_resources(
             {
                 return Err(format!("Compose {kind} requires the {driver} driver"));
             }
-            if let Some(key) = resource["environment"].as_str() {
-                if env.is_some_and(|env| !env.contains_key(key)) {
-                    return Err(
-                        "Compose resource environment must reference an app variable or secret"
-                            .into(),
-                    );
-                }
+            if let Some(key) = resource["environment"].as_str()
+                && env.is_some_and(|env| !env.contains_key(key))
+            {
+                return Err(
+                    "Compose resource environment must reference an app variable or secret".into(),
+                );
             }
         }
     }
     Ok(())
 }
 
-pub(crate) fn validate_build(build: &Value, root: &Path, source: bool) -> Result<(), String> {
-    let context = if build.is_string() {
-        build.clone()
-    } else {
-        build
-            .get("context")
-            .cloned()
-            .unwrap_or(Value::String(".".into()))
-    };
-    let context = checked_path(&context, root, root, "build context", source)?;
-    if !context.is_dir() {
-        return Err("Compose build context must be a directory".into());
-    }
-    for key in build.as_object().into_iter().flat_map(|v| v.keys()) {
-        if !matches!(
-            key.as_str(),
-            "context"
-                | "dockerfile"
-                | "dockerfile_inline"
-                | "args"
-                | "target"
-                | "platforms"
-                | "no_cache"
-                | "pull"
-                | "labels"
-                | "additional_contexts"
-                | "secrets"
-                | "shm_size"
-        ) {
-            return Err(format!(
-                "Compose build.{key} is not supported in production"
-            ));
-        }
-    }
-    if let Some(file) = build.get("dockerfile") {
-        checked_path(file, &context, root, "Dockerfile", source)?;
-    } else if build.get("dockerfile_inline").is_none() {
-        checked_path(
-            &Value::String("Dockerfile".into()),
-            &context,
-            root,
-            "Dockerfile",
-            source,
-        )?;
-    }
-    let contexts = &build["additional_contexts"];
-    let values = if let Some(map) = contexts.as_object() {
-        map.values().cloned().collect::<Vec<_>>()
-    } else {
-        contexts
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|v| {
-                v.as_str()
-                    .and_then(|v| v.split_once('='))
-                    .map(|(_, path)| Value::String(path.into()))
-                    .unwrap_or(Value::Null)
-            })
-            .collect()
-    };
-    for value in values {
-        if value
-            .as_str()
-            .is_some_and(|v| v.starts_with("service:") && !v.contains('$'))
-        {
-            continue;
-        }
-        checked_path(&value, root, root, "additional build context", source)?;
+pub(crate) fn validate_image_only(name: &str, service: &Value) -> Result<(), String> {
+    if service.get("build").is_some() {
+        return Err(format!(
+            "Compose service '{name}': production releases require built images"
+        ));
     }
     Ok(())
 }
@@ -453,10 +386,15 @@ fn checked_path(
             "Compose {kind} must be a literal relative path inside the app directory"
         ));
     }
-    let path = base
-        .join(path)
-        .canonicalize()
-        .map_err(|_| format!("Cannot read Compose {kind}"))?;
+    let path = base.join(path).canonicalize().map_err(|_| {
+        if source {
+            format!(
+                "Cannot read Compose {kind} '{path}'. Include this runtime path in [build].include."
+            )
+        } else {
+            format!("Cannot read Compose {kind} '{path}'")
+        }
+    })?;
     if !path.starts_with(root.canonicalize().map_err(|e| e.to_string())?) {
         return Err(format!("Compose {kind} must stay inside the app directory"));
     }

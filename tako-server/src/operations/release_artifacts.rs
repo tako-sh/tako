@@ -59,17 +59,6 @@ impl crate::ServerState {
                         "Cannot remove release files referenced by running instances, workers, or Compose containers",
                     );
                 }
-                let release_path = paths.release_path.clone();
-                if let Err(error) =
-                    tokio::task::spawn_blocking(move || remove_release(&release_path))
-                        .await
-                        .unwrap_or_else(|error| Err(error.to_string()))
-                {
-                    return Response::error(format!(
-                        "Failed to remove release {}: {error}",
-                        paths.release_path.display()
-                    ));
-                }
                 // A failed redeploy must not destroy an earlier successful release.
                 let historical = match self.state_store.release_routing(app, version) {
                     Ok(value) => value.is_some(),
@@ -77,6 +66,22 @@ impl crate::ServerState {
                         return Response::error(format!("Failed to read release history: {error}"));
                     }
                 };
+                let release_path = paths.release_path.clone();
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    if historical {
+                        remove_expanded_release(&release_path)
+                    } else {
+                        remove_release(&release_path)
+                    }
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+                {
+                    return Response::error(format!(
+                        "Failed to remove release {}: {error}",
+                        paths.release_path.display()
+                    ));
+                }
                 if !historical && paths.archive_root.exists() {
                     if let Err(error) =
                         tokio::task::spawn_blocking(move || remove_directory(&paths.archive_root))
@@ -224,7 +229,7 @@ impl crate::ServerState {
                 .any(|used| used.starts_with(&paths.release_path))
             {
                 let release_path = paths.release_path.clone();
-                tokio::task::spawn_blocking(move || remove_release(&release_path))
+                tokio::task::spawn_blocking(move || remove_expanded_release(&release_path))
                     .await
                     .map_err(|error| error.to_string())??;
             }
@@ -242,10 +247,10 @@ impl crate::ServerState {
     ) -> Result<(), String> {
         let lock = self.get_deploy_lock(app).await;
         let _guard = lock.lock().await;
-        if let Some(current) = self.app_manager.get_app(app) {
-            if current.version() != version {
-                return Err("Cannot finalize a release that is not active".into());
-            }
+        if let Some(current) = self.app_manager.get_app(app)
+            && current.version() != version
+        {
+            return Err("Cannot finalize a release that is not active".into());
         }
         self.finalize_release_locked(app, version).await
     }
@@ -563,11 +568,6 @@ fn restore_release_artifact(paths: &ReleasePaths, active: bool) -> Result<(PathB
     if paths.release_path.is_dir() {
         return Ok((paths.release_path.clone(), pending && !active));
     }
-    // Interrupted compaction may have left private Compose inputs behind.
-    tako_compose::remove_release_preparations(
-        &paths.release_path,
-        &paths.app_root.join("data/app"),
-    )?;
     std::fs::create_dir_all(&paths.releases_root).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&paths.shared_logs).map_err(|e| e.to_string())?;
     let staged = tempfile::Builder::new()
@@ -675,7 +675,12 @@ fn compact_releases(
         {
             continue;
         }
-        remove_release(&path)?;
+        if metadata_root.join("release.tar.zst").is_file() {
+            // Keep immutable Compose source and image choices while the archive can be restored.
+            remove_expanded_release(&path)?;
+        } else {
+            remove_release(&path)?;
+        }
     }
     Ok(())
 }
@@ -747,21 +752,21 @@ fn remove_retained_release(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn remove_expanded_release(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        remove_directory(path)?;
+    }
+    Ok(())
+}
+
 fn remove_release(path: &Path) -> Result<(), String> {
     let app_root = path
         .parent()
         .and_then(Path::parent)
         .ok_or("Invalid release path")?;
-    let removed = path
-        .exists()
-        .then(|| stage_directory_removal(path))
-        .transpose()?
-        .map(tempfile::TempDir::keep);
+    // Keep the version discoverable for a retry if private input cleanup fails.
     tako_compose::remove_release_preparations(path, &app_root.join("data/app"))?;
-    if let Some(removed) = removed {
-        std::fs::remove_dir_all(removed).map_err(|error| error.to_string())?;
-    }
-    Ok(())
+    remove_expanded_release(path)
 }
 
 fn remove_directory(path: &Path) -> Result<(), String> {
@@ -896,6 +901,76 @@ mod tests {
             std::fs::read(archive_root.join("release.tar.zst")).unwrap(),
             b"original"
         );
+    }
+
+    #[tokio::test]
+    async fn compaction_preserves_compose_registry_pins_and_source_until_eviction() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = ReleasePaths {
+            app_root: temp.path().into(),
+            releases_root: temp.path().join("releases"),
+            release_path: temp.path().join("releases/old"),
+            archive_root: temp.path().join("archives/old"),
+            shared_logs: temp.path().join("logs"),
+        };
+        let app = paths.release_path.join("app");
+        let preparation_key =
+            hex::encode(Sha256::digest(format!("{}\ncompose.yaml", app.display())));
+        let prepared = paths.app_root.join("compose").join(&preparation_key[..24]);
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&paths.archive_root).unwrap();
+        std::fs::create_dir_all(prepared.join("prepared-test/source")).unwrap();
+        for directory in [prepared.parent().unwrap(), &prepared] {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let compose = b"services:\n  web:\n    image: example.invalid/web:mutable\n";
+        std::fs::write(app.join("compose.yaml"), compose).unwrap();
+        std::fs::write(
+            prepared.join("release.json"),
+            serde_json::to_vec(&app).unwrap(),
+        )
+        .unwrap();
+        let pin = prepared.join("current.json");
+        let record = br#"{"attempt":"prepared-test","images":{"web":"tako-compose/demo:previously-pulled-image"}}"#;
+        std::fs::write(&pin, record).unwrap();
+        let source = prepared.join("prepared-test/source/runtime.txt");
+        std::fs::write(&source, "retained mount").unwrap();
+        let archive = std::fs::File::create(paths.archive_root.join("release.tar.zst")).unwrap();
+        let mut archive = tar::Builder::new(zstd::stream::write::Encoder::new(archive, 1).unwrap());
+        archive
+            .append_path_with_name(app.join("compose.yaml"), "app/compose.yaml")
+            .unwrap();
+        archive.into_inner().unwrap().finish().unwrap();
+
+        compact_releases(&paths.releases_root, None, &Default::default()).unwrap();
+        assert!(!paths.release_path.exists());
+        restore_release_artifact(&paths, false).unwrap();
+        assert_eq!(std::fs::read(app.join("compose.yaml")).unwrap(), compose);
+        let runtime = tako_compose::ComposeRuntime::new(
+            app,
+            tako_core::compose::ComposeConfig {
+                file: "compose.yaml".into(),
+                services: Default::default(),
+            },
+            [(
+                "TAKO_DATA_DIR".into(),
+                paths.app_root.join("data/app").display().to_string(),
+            )]
+            .into(),
+        )
+        .unwrap();
+        // The registry is deliberately unreachable. The first preparation's
+        // image choice must remain authoritative when this release returns.
+        runtime.prepare(&paths.release_path).await.unwrap();
+        assert_eq!(std::fs::read(pin).unwrap(), record);
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "retained mount");
+
+        remove_retained_release(&paths.release_path).unwrap();
+        assert!(!paths.release_path.exists());
+        assert!(!paths.archive_root.exists());
+        assert!(!prepared.exists());
     }
 
     #[test]

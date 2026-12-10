@@ -6,13 +6,6 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub(super) struct ProjectDeployLock {
     _file: File,
-    path: PathBuf,
-}
-
-impl Drop for ProjectDeployLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
 }
 
 fn git_repo_root(project_dir: &Path) -> Option<PathBuf> {
@@ -61,7 +54,7 @@ pub(super) fn acquire_project_deploy_lock(project_dir: &Path) -> Result<ProjectD
     if rc == 0 {
         write_deploy_lock_pid(&mut file)
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-        return Ok(ProjectDeployLock { _file: file, path });
+        return Ok(ProjectDeployLock { _file: file });
     }
 
     let err = std::io::Error::last_os_error();

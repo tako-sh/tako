@@ -90,14 +90,12 @@ pub fn validate_tako_toml(config: &TakoToml) -> ValidationResult {
     // Check for environments without servers (development is exempt: servers are ignored there)
     for env_name in config.envs.keys() {
         let servers = config.get_servers_for_env(env_name);
-        if env_name == "development" {
-            if !servers.is_empty() {
-                result.warn(
-                    "Servers configured for 'development' are ignored; \
+        if env_name == "development" && !servers.is_empty() {
+            result.warn(
+                "Servers configured for 'development' are ignored; \
                      'development' is only used by 'tako dev'"
-                        .to_string(),
-                );
-            }
+                    .to_string(),
+            );
         }
     }
 

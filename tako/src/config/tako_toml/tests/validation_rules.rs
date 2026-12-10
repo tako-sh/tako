@@ -211,7 +211,7 @@ container = "Dockerfile"
 run = "bun run build"
 "#;
     let err = TakoToml::parse(build).unwrap_err();
-    assert!(err.to_string().contains("cannot use [build]"));
+    assert!(err.to_string().contains("support only build.include"));
 
     let build_stages = r#"
 container = "Dockerfile"
@@ -285,11 +285,10 @@ runtime = "python"
             .contains("runtime must be one of: bun, node, go")
     );
 
-    let empty_version = r#"
-runtime = "bun@"
-"#;
-    let err = TakoToml::parse(empty_version).unwrap_err();
-    assert!(err.to_string().contains("runtime version cannot be empty"));
+    for runtime in ["bun@1.4.4", "node@26", "go@1.26", "bun@"] {
+        let err = TakoToml::parse(&format!("runtime = {runtime:?}")).unwrap_err();
+        assert!(err.to_string().contains("without a version suffix"));
+    }
 }
 
 #[test]

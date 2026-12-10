@@ -230,18 +230,6 @@ pub(crate) fn is_active() -> bool {
         .is_some()
 }
 
-/// Run `project_code` with the active identity's key file off disk, so code
-/// from the project, such as a build script, cannot copy the identity's keys
-/// while it runs. Without an identity, this only runs `project_code`.
-pub(crate) fn without_keys<T>(project_code: impl FnOnce() -> T) -> Result<T> {
-    let suspended = suspend_keys()?;
-    let value = project_code();
-    if let Some(suspended) = suspended {
-        suspended.resume()?;
-    }
-    Ok(value)
-}
-
 /// Take the active identity's key file off disk until the returned guard
 /// resumes or drops. `None` when no identity is active.
 pub(crate) fn suspend_keys() -> Result<Option<SuspendedKeys>> {
@@ -488,7 +476,7 @@ mod tests {
 
         // Without an identity there is nothing to suspend.
         assert!(!is_active());
-        assert_eq!(without_keys(|| 7).unwrap(), 7);
+        assert!(suspend_keys().unwrap().is_none());
     }
 
     #[test]

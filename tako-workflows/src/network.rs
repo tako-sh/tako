@@ -30,15 +30,14 @@ pub async fn invoke_http(
             .await
             // Transport failures, not an answer: the caller may retry.
             .map_err(|_| SocketError::new(ErrorCode::Unavailable, "destination unavailable"))?;
-        if let Some(token) = token {
-            if response
+        if let Some(token) = token
+            && response
                 .headers()
                 .get("x-tako-internal-token")
                 .and_then(|v| v.to_str().ok())
                 != Some(token)
-            {
-                return Err("destination did not authenticate its response".into());
-            }
+        {
+            return Err("destination did not authenticate its response".into());
         }
         let mut body = Vec::new();
         while let Some(chunk) = response

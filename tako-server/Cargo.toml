@@ -18,7 +18,6 @@ tako-cache = { path = "../tako-cache" }
 tako-kv = { path = "../tako-kv" }
 tako-compose = { path = "../tako-compose" }
 tako-images = { path = "../tako-images" }
-tako-runtime = { path = "../tako-runtime" }
 tako-socket = { path = "../tako-socket" }
 tako-spawn = { path = "../tako-spawn" }
 tako-workflows = { path = "../tako-workflows" }

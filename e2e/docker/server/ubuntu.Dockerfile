@@ -33,9 +33,8 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
         git \
         iptables \
         netcat-openbsd \
-        npm \
         sudo \
-        systemd systemd-sysv systemd-resolved dbus iproute2 wireguard-tools nftables podman python3 \
+        systemd systemd-sysv systemd-resolved libpam-systemd dbus iproute2 wireguard-tools nftables podman python3 \
         xz-utils \
         zstd; then \
       rm -rf /var/lib/apt/lists/*; rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub; \

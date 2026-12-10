@@ -2,16 +2,23 @@ import { join } from "node:path";
 import { Value } from "@sinclair/typebox/value";
 import type { TSchema } from "@sinclair/typebox";
 import { Channel, definitionLifecycleConfig, type ChannelRegistry } from "./channels";
-import { discoverWorkflows } from "./workflows/discovery";
+import { discoverWorkflows, loadWorkflows } from "./workflows/discovery";
 import { WorkflowsClient } from "./workflows/rpc-client";
 import { resolveAppRootDir } from "./tako/app-root";
-import { discoverNetworkHandlers } from "./network/discovery";
+import { discoverNetworkHandlers, loadNetworkHandlers } from "./network/discovery";
 import { TakoError, type TakoErrorReason } from "./tako/error";
+import type { ModuleLoader } from "./tako/module-loaders";
+
+export interface NetworkInvocationModules {
+  handlers: readonly ModuleLoader[];
+  workflows: readonly ModuleLoader[];
+}
 
 /** Dispatch only declared primitives; no handler, transport, or lifecycle supplied by the caller. */
 export async function handleNetworkInvocation(
   request: Request,
   channels: ChannelRegistry,
+  modules?: NetworkInvocationModules,
 ): Promise<Response> {
   const reply = (body: unknown, status = 200) => Response.json(body, { status });
   // The caller's SDK branches on `code`, as on its own internal-socket replies.
@@ -29,9 +36,9 @@ export async function handleNetworkInvocation(
     }
     const call = input.request;
     if (call["operation"] === "call") {
-      const handlers = await discoverNetworkHandlers(
-        join(resolveAppRootDir(process.cwd()), "network-handlers"),
-      );
+      const handlers = modules
+        ? await loadNetworkHandlers(modules.handlers)
+        : await discoverNetworkHandlers(join(resolveAppRootDir(process.cwd()), "network-handlers"));
       const handler = handlers.get(input.name);
       if (!handler) return reject(404, "Unknown network handler");
       const data = await handler(call["input"]);
@@ -68,9 +75,9 @@ export async function handleNetworkInvocation(
       return reply({ status: "ok", data });
     }
     if (call["operation"] === "enqueue") {
-      const workflows = await discoverWorkflows(
-        join(resolveAppRootDir(process.cwd()), "workflows"),
-      );
+      const workflows = modules
+        ? await loadWorkflows(modules.workflows)
+        : await discoverWorkflows(join(resolveAppRootDir(process.cwd()), "workflows"));
       const definition = workflows.find(({ name }) => name === input.name);
       if (!definition) return reject(404, "Unknown workflow");
       const options = (call["opts"] ?? {}) as {

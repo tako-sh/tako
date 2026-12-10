@@ -9,14 +9,12 @@ pub(crate) use workflows::WorkflowBindings;
 
 use crate::container_runtime::{
     build_container_run_env, build_container_workflow_run_args, detect_container_engine,
-    image_tag_for_manifest,
+    release_image,
 };
 use crate::instances::{AppManager, clamp_instances_to_limit};
 use crate::lb::LoadBalancer;
 use crate::release::{apply_release_runtime_to_config, release_app_path};
-use crate::release::{
-    ensure_app_runtime_data_dirs, inject_app_data_dir_env, resolve_release_runtime_bin,
-};
+use crate::release::{ensure_app_runtime_data_dirs, inject_app_data_dir_env};
 use crate::routing::RouteTable;
 use crate::socket::{AppState, Response};
 use crate::state_store::{SqliteStateStore, StateStoreError, load_or_create_device_key};
@@ -44,6 +42,7 @@ pub struct ServerRuntimeConfig {
     pub(crate) standby: bool,
     pub(crate) metrics_port: Option<u16>,
     pub(crate) server_name: Option<String>,
+    pub(crate) network_member_name: Option<String>,
     pub(crate) server_identity: Option<String>,
 }
 
@@ -62,6 +61,7 @@ impl ServerRuntimeConfig {
             standby: false,
             metrics_port: Some(9898),
             server_name: None,
+            network_member_name: None,
             server_identity: None,
         }
     }
@@ -78,6 +78,7 @@ impl ServerRuntimeConfig {
                 "unsupported"
             }
             .into(),
+            bun_executable_target: crate::app_command::host_bun_target().map(str::to_owned),
             mode,
             process_started_at_unix_secs: self.process_started_at_unix_secs,
             socket: self.socket.clone(),
@@ -162,7 +163,6 @@ pub struct ServerState {
 pub(crate) struct WaitingWorkflows {
     pub(crate) version: String,
     pub(crate) release_path: std::path::PathBuf,
-    pub(crate) runtime_bin_path: Option<String>,
     /// The release replaces a failed deployment's runtime, whose schedules
     /// may have registered, so it takes a newer schedule revision.
     pub(crate) fresh_revision: bool,

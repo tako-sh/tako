@@ -428,14 +428,20 @@ async fn effective_env_sets_concurrency_and_idle_timeout() {
         lanes: Vec::new(),
         external: false,
     };
-    let env = spec.effective_env(&spec.resolved_lanes()[0]);
+    let [mut lane] = spec.resolved_lanes().try_into().unwrap();
+    let env = spec.effective_env(&lane);
     assert_eq!(
         env.get("TAKO_WORKER_CONCURRENCY").map(String::as_str),
         Some("7")
     );
     assert_eq!(
         env.get("TAKO_WORKER_IDLE_TIMEOUT_MS").map(String::as_str),
-        Some("12000")
+        Some("0")
+    );
+    lane.workers = 0;
+    assert_eq!(
+        spec.effective_env(&lane)["TAKO_WORKER_IDLE_TIMEOUT_MS"],
+        "12000"
     );
     assert_eq!(
         env.get("TAKO_WORKFLOW_WORKER").map(String::as_str),

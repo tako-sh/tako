@@ -5,6 +5,8 @@
 //! - Reload command handling
 //! - Health endpoint availability
 
+mod support;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -66,6 +68,9 @@ fn require_localhost_bind() -> bool {
 }
 
 fn bun_available() -> bool {
+    if tako_core::native_release::NativeTarget::host().is_none() {
+        return false;
+    }
     Command::new("bun")
         .arg("--version")
         .output()

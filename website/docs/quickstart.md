@@ -25,7 +25,9 @@ From an existing app directory, initialize the project:
 tako init
 ```
 
-`tako init` detects the runtime and preset, writes `tako.toml`, installs the SDK for JavaScript and Go projects, and updates `.gitignore` so `.tako/` stays local. It asks for an app name and production route, offers SSL credential setup for wildcard routes, and offers coding-agent setup. For Rust, use the [Rust SDK skill](https://tako.sh/.well-known/agent-skills/tako-sdk-rust/SKILL.md). Follow [Framework Integration](/framework-guides/) if your framework needs an adapter.
+`tako init` detects the runtime and preset, writes `tako.toml`, and updates `.gitignore` so `.tako/` stays local. It asks for an app name and production route, offers SSL credential setup for wildcard routes, and offers coding-agent setup. For Rust, use the [Rust SDK skill](https://tako.sh/.well-known/agent-skills/tako-sdk-rust/SKILL.md). Follow [Framework Integration](/framework-guides/) if your framework needs an adapter.
+
+Install the Tako SDK and other dependencies with your project toolchain before starting the app.
 
 Start local HTTPS development in a terminal:
 

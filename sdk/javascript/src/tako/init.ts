@@ -22,8 +22,10 @@ import { assertInternalSocketEnvConsistency, installChannelSocketPublisherFromEn
  * @internal Called by framework adapters and entrypoints before user code
  * invokes runtime helpers.
  */
-export function initServerRuntime(): void {
-  assertInternalSocketEnvConsistency();
+export function initServerRuntime(containerHttp = false): void {
+  if (!containerHttp || process.env["TAKO_INTERNAL_SOCKET"]) {
+    assertInternalSocketEnvConsistency();
+  }
   installChannelSocketPublisherFromEnv();
   setWorkflowRuntime({
     enqueue: (name, payload, opts) => workflowsEngine.enqueue(name, payload, opts),

@@ -792,14 +792,17 @@ fn sdk_tool_resolves_hoisted_package_without_bin_links_and_reports_sdk_repair() 
         .to_string();
     assert!(error.contains("SDK (0.0.0-9ae824f)"), "{error}");
     assert!(!error.contains("tako-gen-"), "{error}");
-    assert!(error.contains("tako.sh@latest"), "{error}");
+    assert!(
+        error.contains("Reinstall a compatible version of `tako.sh`"),
+        "{error}"
+    );
 
     let bare = TempDir::new().unwrap();
     let error = sdk_tool_path(bare.path(), "tako-gen-network-types")
         .unwrap_err()
         .to_string();
     assert!(error.contains("SDK is not installed"), "{error}");
-    assert!(error.contains("bun add tako.sh@latest"), "{error}");
+    assert!(error.contains("install its dependencies"), "{error}");
 }
 
 #[test]
@@ -816,7 +819,7 @@ fn sdk_tool_reports_missing_build_output_before_spawning_a_generator() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("Reinstall it with `bun add tako.sh@latest`"),
+        error.contains("Reinstall a compatible version of `tako.sh`"),
         "{error}"
     );
     assert!(!error.contains("tako-gen-"), "{error}");
@@ -831,6 +834,6 @@ fn sdk_tool_reports_missing_build_output_before_spawning_a_generator() {
         "{error}"
     );
     assert!(error.contains("run `bun run build`"), "{error}");
-    assert!(!error.contains("tako.sh@latest"), "{error}");
+    assert!(!error.contains("Reinstall"), "{error}");
     assert!(!error.contains("tako-gen-"), "{error}");
 }

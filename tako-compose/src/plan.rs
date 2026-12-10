@@ -59,9 +59,8 @@ impl Plan {
         let mut plans = BTreeMap::new();
         for (name, definition) in definitions.iter_mut() {
             validate_service(name, definition)?;
-            // Builds belong to preparation. Compare stable prepared image
-            // identities; the runtime pins creation to exact inspected IDs.
-            definition.as_object_mut().unwrap().remove("build");
+            // Compare stable prepared image identities. Runtime creation
+            // pins the exact inspected image ID.
             definition.as_object_mut().unwrap().remove("pull_policy");
             definition["ports"] = json!([]);
             let replicas = definition
@@ -167,6 +166,7 @@ impl Plan {
         }
         // Fingerprint only what affects this service's containers, including the
         // referenced resource definitions and file contents, never unrelated services.
+        let mut input_hashes = BTreeMap::new();
         for plan in plans.values_mut() {
             let mut definition = model["services"][&plan.name].clone();
             let object = definition.as_object_mut().unwrap();
@@ -198,9 +198,11 @@ impl Plan {
                     if let Some(file) = resource["file"].as_str() {
                         let relative = relative_input(file, runtime.working_directory())?;
                         identity[kind][&reference]["file"] = json!(relative);
-                        identity["files"][&relative] = json!(hash_project_file(
-                            Path::new(file),
-                            runtime.working_directory()
+                        identity["files"][&relative] = json!(mounted_input_hash(
+                            &mut input_hashes,
+                            &relative,
+                            file,
+                            runtime.working_directory(),
                         )?);
                     }
                 }
@@ -215,7 +217,12 @@ impl Plan {
                         .as_str()
                         .ok_or("Bind mount has no source")?;
                     let relative = relative_input(path, runtime.working_directory())?;
-                    let contents = hash_project_file(Path::new(path), runtime.working_directory())?;
+                    let contents = mounted_input_hash(
+                        &mut input_hashes,
+                        &relative,
+                        path,
+                        runtime.working_directory(),
+                    )?;
                     volume["source"] = json!(relative);
                     // Store the content identity on this mount, not in the
                     // actual Compose model used to create containers.
@@ -467,6 +474,20 @@ fn parse_duration(value: &Value) -> Result<Duration, String> {
         return Err("update_config.monitor must be between 0s and 2m".into());
     }
     Ok(Duration::from_secs_f64(seconds))
+}
+
+fn mounted_input_hash<'a>(
+    cache: &'a mut BTreeMap<String, String>,
+    relative: &str,
+    path: &str,
+    directory: &Path,
+) -> Result<&'a str, String> {
+    match cache.entry(relative.to_owned()) {
+        std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            Ok(entry.insert(hash_project_file(Path::new(path), directory)?))
+        }
+    }
 }
 
 fn hash_project_file(path: &Path, directory: &Path) -> Result<String, String> {

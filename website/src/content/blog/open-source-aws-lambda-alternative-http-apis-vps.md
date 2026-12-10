@@ -30,15 +30,15 @@ That is a complete Tako app. The interface is the same [fetch handler pattern](/
 
 The difference is where the handler lives. Lambda runs inside AWS's managed execution environment. Tako runs as a normal OS process on your server, behind Tako's Pingora proxy.
 
-| Concern       | AWS Lambda HTTP API                                       | Tako on a VPS                                                                                                |
-| ------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| HTTP entry    | Function URL or API Gateway                               | Route in [`tako.toml`](/docs/tako-toml/)                                                                     |
-| App shape     | Function handler receiving an event                       | Web-standard fetch handler or Go `http.Handler`                                                              |
-| Runtime       | AWS managed runtime environment                           | Native Bun, Node, or Go process                                                                              |
-| Billing unit  | Requests plus duration and configured memory              | The VPS bill you already chose                                                                               |
-| State         | Invocation model; use external services for durable state | Normal process plus [`TAKO_DATA_DIR`](/docs/storage/) for app-owned files |
-| Scale-to-zero | Built into the Lambda model                               | Opt in with [`tako scale 0`](/docs/cli/)                                                                     |
-| Deployment    | Zip/image plus AWS config/IaC                             | Build locally, upload artifact, rolling update via [`tako deploy`](/docs/deployment/)                        |
+| Concern       | AWS Lambda HTTP API                                       | Tako on a VPS                                                                         |
+| ------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| HTTP entry    | Function URL or API Gateway                               | Route in [`tako.toml`](/docs/tako-toml/)                                              |
+| App shape     | Function handler receiving an event                       | Web-standard fetch handler or Go `http.Handler`                                       |
+| Runtime       | AWS managed runtime environment                           | Native Bun, Node, or Go process                                                       |
+| Billing unit  | Requests plus duration and configured memory              | The VPS bill you already chose                                                        |
+| State         | Invocation model; use external services for durable state | Normal process plus [`TAKO_DATA_DIR`](/docs/storage/) for app-owned files             |
+| Scale-to-zero | Built into the Lambda model                               | Opt in with [`tako scale 0`](/docs/cli/)                                              |
+| Deployment    | Zip/image plus AWS config/IaC                             | Build locally, upload artifact, rolling update via [`tako deploy`](/docs/deployment/) |
 
 This is not "Lambda is bad." Lambda is very good at being Lambda. The trade is different: managed event compute versus owned-process HTTP hosting.
 

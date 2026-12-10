@@ -7265,6 +7265,7 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "sha2 0.11.0",
+ "shlex 2.0.1",
  "smoltcp",
  "ssh-key",
  "sysinfo",
@@ -7301,15 +7302,20 @@ dependencies = [
 name = "tako-compose"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "hex",
+ "ignore",
  "libc",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.11.0",
  "tako-core",
+ "tar",
  "tempfile",
  "tokio",
+ "zstd 0.14.0",
 ]
 
 [[package]]
@@ -7438,16 +7444,8 @@ dependencies = [
 name = "tako-runtime"
 version = "0.0.0"
 dependencies = [
- "flate2",
- "hex",
- "reqwest",
- "serde",
  "serde_json",
- "sha2 0.11.0",
- "tar",
  "tempfile",
- "tokio",
- "zip",
 ]
 
 [[package]]
@@ -7510,7 +7508,6 @@ dependencies = [
  "tako-images",
  "tako-kv",
  "tako-network",
- "tako-runtime",
  "tako-socket",
  "tako-spawn",
  "tako-storage",
@@ -8148,12 +8145,6 @@ checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 dependencies = [
  "rand 0.10.4",
 ]
-
-[[package]]
-name = "typed-path"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
 
 [[package]]
 name = "typenum"
@@ -9192,23 +9183,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zip"
-version = "9.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1156b39d142a34b999c2310a50455e0cb3760bf7efad0122f796d813bee26ccb"
-dependencies = [
- "crc32fast",
- "flate2",
- "getrandom 0.4.3",
- "indexmap 2.14.1",
- "memchr",
- "nix 0.31.3",
- "typed-path",
- "windows-sys 0.61.2",
- "zopfli",
-]
-
-[[package]]
 name = "zlib-rs"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9219,18 +9193,6 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zopfli"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f05cd8797d63865425ff89b5c4a48804f35ba0ce8d125800027ad6017d2b5249"
-dependencies = [
- "bumpalo",
- "crc32fast",
- "log",
- "simd-adler32",
-]
 
 [[package]]
 name = "zstd"

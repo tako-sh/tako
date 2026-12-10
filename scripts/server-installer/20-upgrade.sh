@@ -212,6 +212,17 @@ case "$action" in
       fi
       systemctl stop tako-server tako-server-standby
       systemctl disable tako-server tako-server-standby 2>/dev/null || true
+      if [ -f /etc/systemd/system/tako-podman-runtime.service ]; then
+        systemctl stop tako-podman-runtime.service
+      fi
+      linger_owner=/usr/local/libexec/tako/podman-linger-owner
+      if [ -f "$linger_owner" ] && [ "$(cat "$linger_owner")" = "$tako_user" ]; then
+        if loginctl disable-linger "$tako_user"; then
+          rm -f "$linger_owner"
+        else
+          echo "warning: could not disable lingering for $tako_user" >&2
+        fi
+      fi
       if [ -f /etc/systemd/system/tako-network-agent.service ]; then
         systemctl disable --now tako-network-agent.service
       fi
@@ -237,8 +248,13 @@ except Exception:
 RESET_NETWORKS
     fi
     if [ "$action" = implode ]; then
-      rm -f /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service /etc/systemd/system/tako-network-agent.service
-      rm -f /etc/systemd/system/tako-pairing.service /etc/systemd/system/tako-pairing-complete.path /etc/systemd/system/tako-pairing-complete.service
+      rm -f /etc/systemd/system/tako-server.service \
+        /etc/systemd/system/tako-server-standby.service \
+        /etc/systemd/system/tako-network-agent.service \
+        /etc/systemd/system/tako-podman-runtime.service \
+        /etc/systemd/system/tako-pairing.service \
+        /etc/systemd/system/tako-pairing-complete.path \
+        /etc/systemd/system/tako-pairing-complete.service
       rm -rf /etc/systemd/system/tako-server.service.d
       if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
     fi

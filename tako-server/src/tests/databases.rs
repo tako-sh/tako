@@ -389,6 +389,7 @@ async fn restoring_releases_running_workflows_within_their_attempt_limits() {
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn committed_replay_bindings_survive_restart_without_authorizing_application_sql() {
     use hyper::StatusCode;
@@ -425,7 +426,7 @@ async fn committed_replay_bindings_survive_restart_without_authorizing_applicati
     };
     let release = crate::release::release_app_path(temp.path(), &config);
     std::fs::create_dir_all(&release).unwrap();
-    write_release_manifest(&release, "go", "", &["true"], None, 300);
+    write_release_manifest(&release, "go", "", &["/bin/true"], None, 300);
     let requested = HashMap::from([(
         CHANNEL_REPLAY_BINDING.into(),
         DatabaseBinding {

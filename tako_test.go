@@ -43,14 +43,8 @@ func TestGetSecret(t *testing.T) {
 
 func TestMetadata(t *testing.T) {
 	configOnce = syncOnce()
-	origArgs := os.Args
-	origBuild := os.Getenv("TAKO_BUILD")
-	os.Args = []string{"test", "--instance", "meta1234"}
-	os.Setenv("TAKO_BUILD", "v5.0")
-	defer func() {
-		os.Args = origArgs
-		setOrUnset("TAKO_BUILD", origBuild)
-	}()
+	t.Setenv("TAKO_INSTANCE_ID", "meta1234")
+	t.Setenv("TAKO_BUILD", "v5.0")
 
 	if got := InstanceID(); got != "meta1234" {
 		t.Errorf("InstanceID() = %q, want %q", got, "meta1234")
@@ -65,9 +59,8 @@ func TestMetadata(t *testing.T) {
 
 func TestMetadataEmptyInDevMode(t *testing.T) {
 	configOnce = syncOnce()
-	origArgs := os.Args
-	os.Args = []string{"test"}
-	defer func() { os.Args = origArgs }()
+	t.Setenv("TAKO_INSTANCE_ID", "")
+	t.Setenv("TAKO_BUILD", "")
 
 	if got := InstanceID(); got != "" {
 		t.Errorf("InstanceID() = %q, want empty in dev mode", got)
@@ -115,10 +108,9 @@ func TestListenerTCP(t *testing.T) {
 
 func TestFullProtocol(t *testing.T) {
 	configOnce = syncOnce()
-	origArgs := os.Args
 	origBuild := os.Getenv("TAKO_BUILD")
 	origAppName := os.Getenv("TAKO_APP_NAME")
-	os.Args = []string{"test", "--instance", "full1234"}
+	t.Setenv("TAKO_INSTANCE_ID", "full1234")
 	origPort := os.Getenv("PORT")
 	origHost := os.Getenv("HOST")
 	origBootstrap := bootstrap
@@ -128,7 +120,6 @@ func TestFullProtocol(t *testing.T) {
 	os.Setenv("HOST", "127.0.0.1")
 	os.Setenv("PORT", "0")
 	defer func() {
-		os.Args = origArgs
 		setOrUnset("TAKO_BUILD", origBuild)
 		setOrUnset("TAKO_APP_NAME", origAppName)
 		setOrUnset("PORT", origPort)

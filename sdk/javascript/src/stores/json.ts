@@ -27,6 +27,7 @@ type Serialized<T> =
 
 // JSON.stringify calls toJSON once for a value, then serializes the returned
 // value directly. Its children's toJSON methods are still called normally.
+/* oxlint-disable typescript/no-wrapper-object-types -- JSON.stringify unboxes these objects. */
 type SerializedValue<T> =
   IsAny<T> extends true
     ? StoreJsonValue
@@ -57,6 +58,7 @@ type SerializedValue<T> =
                       : T extends object
                         ? SerializedObject<T>
                         : never;
+/* oxlint-enable typescript/no-wrapper-object-types */
 
 type ArrayValue<T> =
   Serialized<T> extends infer Result ? (Result extends Omitted ? null : Result) : never;

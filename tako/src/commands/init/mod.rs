@@ -12,10 +12,10 @@ use std::path::Path;
 use crate::build::{PresetGroup, detect_build_adapter};
 use crate::config::TakoToml;
 use crate::output;
-use generated::{install_tako_sdk, write_init_generated_file};
+use generated::write_init_generated_file;
 use non_interactive::run_non_interactive;
 use project::{display_config_path_for_prompt, ensure_project_gitignore_ignores_state};
-use scaffold::{TemplateParams, detect_local_runtime_version, generate_template, sanitize_route};
+use scaffold::{TemplateParams, generate_template, sanitize_route};
 use ssl::prompt_init_ssl_token;
 use wizard::{InteractiveInitSelection, prompt_interactive_config};
 
@@ -88,16 +88,6 @@ pub fn run(config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
         .filter(|preset| *preset != adapter.default_preset())
         .map(str::to_string);
 
-    let runtime_version = detect_local_runtime_version(adapter.version_probe_tool());
-
-    let detected_pm = tako_runtime::detect_package_manager(&project_dir);
-    let pm_for_toml = detected_pm.map(|pm| pm.id().to_string()).filter(|pm_id| {
-        let default_pm = tako_runtime::plugin_for_id(adapter.id())
-            .map(|p| p.default_runtime_def().package_manager.id)
-            .unwrap_or_default();
-        *pm_id != default_pm
-    });
-
     let production_route = sanitize_route(&production_route);
     let init_ssl_token = prompt_init_ssl_token(&production_route)?;
     let app_root_for_toml = if adapter.preset_group() == PresetGroup::Js {
@@ -111,8 +101,6 @@ pub fn run(config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
         main: main_entry.as_deref().map(str::trim),
         production_route: &production_route,
         runtime: Some(adapter.id()),
-        runtime_version: runtime_version.as_deref(),
-        package_manager: pm_for_toml.as_deref(),
         preset_ref: selected_preset_for_toml.as_deref(),
         assets: &assets,
         excludes: &excludes,
@@ -150,8 +138,6 @@ pub fn run(config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
     } else {
         output::success(&format!("Created {config_name}"));
     }
-
-    install_tako_sdk(&project_dir, adapter);
 
     if output::confirm_with_description(
         "Set up coding agents?",

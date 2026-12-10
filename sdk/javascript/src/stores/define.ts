@@ -156,12 +156,13 @@ export function defineStore(name: string, input: unknown): unknown {
       ) {
         throw new Error(`Invalid params for store '${name}'.`);
       }
-      await new Channel(definition.channel).publish({
+      const message = {
         type: "tako.store.invalidate",
         data: {},
         // Trusted socket metadata, consumed before the message is persisted.
-        ...{ scopeParams },
-      });
+        scopeParams,
+      };
+      await new Channel(definition.channel).publish(message);
     },
   });
 }

@@ -27,6 +27,7 @@ fn extract_zstd_archive_unpacks_files() {
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn release_preparation_rpc_fits_on_a_default_worker_stack() {
     let temp = crate::isolation::fixture::TestDataDir::new().unwrap();
@@ -42,11 +43,7 @@ async fn release_preparation_rpc_fits_on_a_default_worker_stack() {
     .unwrap();
     let release = temp.path().join("apps/my-app/production/releases/v1");
     std::fs::create_dir_all(&release).unwrap();
-    std::fs::write(
-        release.join("app.json"),
-        r#"{"protocol_version":0,"runtime":"","main":"","start":["./app"],"idle_timeout":300}"#,
-    )
-    .unwrap();
+    write_release_manifest(&release, "native", "", &["/bin/true"], None, 300);
     let response = tokio::spawn(async move {
         state
             .handle_command(Command::PrepareRelease {
@@ -154,12 +151,11 @@ async fn release_upload_lifecycle_extracts_and_finalizes_release() {
             .is_ok()
     );
 
-    // Server-side installs must disappear with the retired working directory,
-    // and must never be folded into the retained upload.
-    std::fs::create_dir_all(Path::new(&stored_plan.path).join("node_modules/large")).unwrap();
+    // A running app can create files in its release. Rollback must restore the original upload.
+    std::fs::create_dir_all(Path::new(&stored_plan.path).join("scratch/cache")).unwrap();
     std::fs::write(
-        Path::new(&stored_plan.path).join("node_modules/large/index.js"),
-        "installed",
+        Path::new(&stored_plan.path).join("scratch/cache/results"),
+        "generated",
     )
     .unwrap();
     let second = state
@@ -212,7 +208,7 @@ async fn release_upload_lifecycle_extracts_and_finalizes_release() {
     assert!(!restored.upload_required);
     assert!(restored.preparation_required);
     assert!(Path::new(&restored.path).join("app.json").is_file());
-    assert!(!Path::new(&restored.path).join("node_modules").exists());
+    assert!(!Path::new(&restored.path).join("scratch").exists());
     // A candidate staged between RPCs must survive periodic cleanup.
     state
         .compact_app_releases("my-app/production")
@@ -408,7 +404,10 @@ async fn interrupted_release_deletion_restores_from_the_unchanged_archive() {
     let restored: tako_core::ReleaseUploadPlan = serde_json::from_value(data).unwrap();
     assert!(!restored.upload_required && restored.preparation_required);
     assert!(Path::new(&restored.path).join("app.json").is_file());
-    assert!(!private_inputs.exists());
+    assert_eq!(
+        std::fs::read(private_inputs.join("release.json")).unwrap(),
+        serde_json::to_vec(&plan.path).unwrap(),
+    );
     assert_eq!(
         std::fs::read(root.join("archives/v1/release.tar.zst")).unwrap(),
         std::fs::read(upload).unwrap(),
@@ -424,6 +423,7 @@ async fn interrupted_release_deletion_restores_from_the_unchanged_archive() {
     assert!(Path::new(&restored.path).join("app.json").is_file());
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn standby_recovery_and_compaction_preserve_the_primarys_releases() {
     let temp = crate::isolation::fixture::TestDataDir::new().unwrap();
@@ -443,14 +443,14 @@ async fn standby_recovery_and_compaction_preserve_the_primarys_releases() {
     for version in ["v1", "v2"] {
         let release = root.join("releases").join(version);
         std::fs::create_dir_all(&release).unwrap();
-        write_release_manifest(&release, "", "", &["./app"], None, 300);
+        write_release_manifest(&release, "native", "", &["/bin/true"], None, 300);
         retain_test_release(&release);
     }
     assert!(primary.finalize_release(app, "v1").await.is_ok());
     // Recreate the second release after v1's initial compaction.
     let release = root.join("releases/v2");
     std::fs::create_dir_all(&release).unwrap();
-    write_release_manifest(&release, "", "", &["./app"], None, 300);
+    write_release_manifest(&release, "native", "", &["/bin/true"], None, 300);
     std::fs::write(root.join("archives/v2/pending"), []).unwrap();
     let config = AppConfig {
         name: "my-app".into(),
@@ -523,7 +523,7 @@ fn release_finalization_and_compaction_use_the_blocking_pool() {
         });
         let old = temp.path().join("apps").join(app).join("releases/v1");
         for periodic in [false, true] {
-            std::fs::create_dir_all(old.join("node_modules")).unwrap();
+            std::fs::create_dir_all(old.join("scratch")).unwrap();
             let (release_worker, wait) = std::sync::mpsc::channel();
             let blocker = tokio::task::spawn_blocking(move || wait.recv().unwrap());
             let cleanup = async {
@@ -566,7 +566,12 @@ async fn directory_only_releases_are_not_history_or_rollback_targets() {
     let app = "my-app/production";
     let release = crate::release::app_release_root(temp.path(), app, "old");
     std::fs::create_dir_all(&release).unwrap();
-    write_release_manifest(&release, "node", "index.js", &[], None, 300);
+    std::fs::write(
+        release.join("app.json"),
+        serde_json::json!({"protocol_version": tako_core::PROTOCOL_VERSION, "idle_timeout": 300})
+            .to_string(),
+    )
+    .unwrap();
     state.app_manager.register_app(AppConfig {
         name: "my-app".into(),
         environment: "production".into(),
@@ -603,7 +608,7 @@ async fn directory_only_releases_are_not_history_or_rollback_targets() {
 }
 
 #[tokio::test]
-async fn failed_rollback_preserves_preexisting_dependencies_and_preparation_state() {
+async fn failed_rollback_preserves_existing_working_files_and_preparation_state() {
     let temp = TempDir::new().unwrap();
     let state = ServerState::new(
         temp.path().to_path_buf(),
@@ -622,9 +627,9 @@ async fn failed_rollback_preserves_preexisting_dependencies_and_preparation_stat
         .store_uploaded_release_artifact(app, "v1", &upload)
         .unwrap();
     assert!(state.finalize_release(app, "v1").await.is_ok());
-    let dependency = Path::new(&old.path).join("node_modules/prepared");
-    std::fs::create_dir_all(dependency.parent().unwrap()).unwrap();
-    std::fs::write(&dependency, "installed before rollback").unwrap();
+    let working_file = Path::new(&old.path).join("scratch/results");
+    std::fs::create_dir_all(working_file.parent().unwrap()).unwrap();
+    std::fs::write(&working_file, "created before rollback").unwrap();
     state.app_manager.register_app(AppConfig {
         name: "my-app".into(),
         environment: "production".into(),
@@ -644,8 +649,8 @@ async fn failed_rollback_preserves_preexisting_dependencies_and_preparation_stat
         };
         assert!(message.contains("no routes"), "{message}");
         assert_eq!(
-            std::fs::read_to_string(&dependency).unwrap(),
-            "installed before rollback"
+            std::fs::read_to_string(&working_file).unwrap(),
+            "created before rollback"
         );
         assert_eq!(pending.exists(), was_pending);
     }
@@ -675,7 +680,11 @@ async fn release_finalization_succeeds_when_compaction_fails_and_cleanup_retries
     let current = state
         .store_uploaded_release_artifact(app, "v2", &upload)
         .unwrap();
-    // A malformed private Compose directory interrupts cleanup after the rename.
+    // Retained releases keep their prepared inputs. An abandoned tree has
+    // no archive and must retire its inputs before its version disappears.
+    let abandoned = root.join("releases/abandoned");
+    std::fs::create_dir(&abandoned).unwrap();
+    std::fs::write(abandoned.join("app.json"), b"unarchived").unwrap();
     std::fs::write(root.join("compose"), "not a directory").unwrap();
     assert!(state.finalize_release(app, "v2").await.is_ok());
     assert_eq!(
@@ -683,18 +692,7 @@ async fn release_finalization_succeeds_when_compaction_fails_and_cleanup_retries
         Path::new(&current.path)
     );
     assert!(!root.join("archives/v2/pending").exists());
-    assert!(!Path::new(&old.path).exists());
-    let removed = std::fs::read_dir(root.join("releases"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .as_encoded_bytes()
-                .starts_with(b".remove-")
-        })
-        .unwrap();
-    assert!(removed.join("tree/app.json").is_file());
+    assert!(abandoned.join("app.json").is_file());
     state.app_manager.register_app(AppConfig {
         name: "my-app".into(),
         environment: "production".into(),
@@ -708,10 +706,10 @@ async fn release_finalization_succeeds_when_compaction_fails_and_cleanup_retries
             .await
             .unwrap()
             .unwrap();
-        assert!(removed.is_dir(), "housekeeping must yield to operators");
+        assert!(abandoned.is_dir(), "housekeeping must yield to operators");
     }
     state.compact_app_releases(app).await.unwrap();
-    assert!(!removed.exists());
+    assert!(!abandoned.exists());
     assert!(!Path::new(&old.path).exists());
     assert!(root.join("archives/v1/release.tar.zst").is_file());
 }
@@ -954,9 +952,9 @@ async fn corrupt_archived_rollback_preserves_current_release_and_original_archiv
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
-async fn archived_rollback_install_failure_keeps_current_release_and_history() {
-    use std::os::unix::fs::PermissionsExt;
+async fn archived_rollback_invalid_executable_keeps_current_release_and_history() {
     let temp = crate::isolation::fixture::TestDataDir::new().unwrap();
     let state = ServerState::new(
         temp.path().to_path_buf(),
@@ -971,7 +969,8 @@ async fn archived_rollback_install_failure_keeps_current_release_and_history() {
     let app_id = "my-app/production";
     let source = temp.path().join("source");
     std::fs::create_dir(&source).unwrap();
-    std::fs::write(source.join("app.json"), r#"{"protocol_version":0,"runtime":"bun","runtime_version":"1.0.0","main":"index.ts","idle_timeout":300}"#).unwrap();
+    write_release_manifest(&source, "native", "", &["/bin/true"], None, 300);
+    std::fs::remove_file(source.join("fixture-http")).unwrap();
     let upload = temp.path().join("upload.tar.zst");
     let encoder =
         zstd::stream::write::Encoder::new(std::fs::File::create(&upload).unwrap(), 3).unwrap();
@@ -996,19 +995,10 @@ async fn archived_rollback_install_failure_keeps_current_release_and_history() {
         .routes
         .write()
         .set_app_routes(app_id.into(), vec!["my-app.localhost".into()]);
-    let runtime = temp.path().join("runtimes/bun/1.0.0/bun");
-    std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
-    std::fs::write(
-        &runtime,
-        "#!/bin/sh\necho 'dependency unavailable' >&2\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
-
     let Response::Error { message, .. } = state.rollback_app(app_id, "v1").await else {
-        panic!("rollback must fail when production install fails");
+        panic!("rollback must fail when the packaged executable is missing");
     };
-    assert!(message.contains("dependency unavailable"), "{message}");
+    assert!(message.contains("fixture-http"), "{message}");
     assert_eq!(state.app_manager.get_app(app_id).unwrap().version(), "v2");
     assert!(Path::new(&current.path).is_dir());
     assert!(!Path::new(&old.path).exists());

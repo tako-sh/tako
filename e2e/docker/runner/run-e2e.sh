@@ -78,6 +78,26 @@ ssh_exec() {
   HOME="$HOME_DIR" ssh "${SSH_OPTS[@]}" "tako@$host" "$@"
 }
 
+ssh_admin() {
+  local host=$1
+  shift
+  HOME="$HOME_DIR" ssh "${SSH_OPTS[@]}" "e2e-admin@$host" "$@"
+}
+
+block_native_fixture_egress() {
+  ssh_admin "$1" 'sudo sh -s' <<'SH'
+set -eu
+interface=$(ip -o -4 route show default | awk 'NR == 1 { for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }')
+subnet=$(ip -o -4 route show dev "$interface" proto kernel scope link | awk 'NR == 1 {print $1}')
+test -n "$subnet"
+# Keep the disposable Docker bridge and the Tako WireGuard interface reachable.
+iptables -I OUTPUT -o "$interface" ! -d "$subnet" -j REJECT
+if ip -6 route show default dev "$interface" | grep -q .; then
+  ip6tables -I OUTPUT -o "$interface" -j REJECT
+fi
+SH
+}
+
 scp_to() {
   local source=$1
   local host=$2
@@ -181,17 +201,18 @@ detect_app_name() {
 }
 
 bind_fixture_target() {
-  local config=$1 server=$2
+  local config=$1
+  shift
   # Change only the disposable fixture copy. The checked-in app config still
   # owns placement; enrolled membership supplies the selected server.
   bun -e '
     const fs = require("node:fs");
     const file = process.argv[1];
     let source = fs.readFileSync(file, "utf8");
-    source = source.replace(/^(servers|network)\s*=.*$/gm, "");
-    source = source.replace(/^\[envs\.production\]$/m, `[envs.production]\nnetwork = "${process.argv[2]}"\nservers = ["${process.argv[3]}"]`);
+    source = source.replace(/^(network|servers)\s*=.*$/gm, "");
+    source = source.replace(/^\[envs\.production\]$/m, `[envs.production]\nnetwork = "${process.argv[2]}"\nservers = ${JSON.stringify(process.argv.slice(3))}`);
     fs.writeFileSync(file, source);
-  ' "$config" "$NETWORK_ID" "$server"
+  ' "$config" "$NETWORK_ID" "$@"
 }
 
 require_file_contains() {
@@ -345,6 +366,9 @@ fixture_has_secrets_for_env() {
 }
 
 seed_fixture_secrets() {
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
+    printf '%s' 'available-at-import' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret set FIXTURE_BINDING --env production
+  fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/compose/sdk" ]]; then
     printf '%s' 'compose-sdk-secret' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret set SDK_FIXTURE_SECRET --env production
   fi
@@ -784,6 +808,145 @@ run_cli_post_deploy_checks() {
   require_file_contains "$logs_log" '"source":"e2e"' "tako logs --json"
 }
 
+verify_bun_release_layout() {
+  local host=$1 release_root=$2
+  local manifest app_dir release_dir executable unexpected
+  manifest=$(ssh_exec "$host" "cat '$release_root/app.json'") || return
+  app_dir=$(jq -r '.app_dir // empty' <<< "$manifest") || return
+  release_dir="$release_root${app_dir:+/$app_dir}"
+  executable=$(jq -er '.native.http.executable' <<< "$manifest") || return
+  if ! ssh_exec "$host" "
+    test -x '$release_root/$executable' &&
+    test -f '$release_dir/migrations/input.txt' &&
+    test ! -e '$release_dir/index.ts' &&
+    test ! -e '$release_dir/migrations/run.ts' &&
+    test ! -e '$release_dir/package.json' &&
+    test ! -e '$release_root/package.json' &&
+    test ! -e '$release_root/bun.lock' &&
+    test ! -e '$release_root/sdk/javascript' &&
+    test ! -e '$release_root/e2e/fixtures/javascript/unrequested-sibling'
+  "; then
+    echo "Invalid native Bun release layout: $release_root" >&2
+    return 1
+  fi
+  unexpected=$(ssh_exec "$host" "find '$release_root' \( -name node_modules -o -name .git -o -name .tako -o -name tako-sdk.tgz -o -name repository-only.txt -o -name sibling-only.txt \) -print -quit") || return
+  if [[ -n "$unexpected" ]]; then
+    echo "Unexpected packaged file: $unexpected" >&2
+    return 1
+  fi
+  printf '%s\n' "$release_dir"
+}
+
+run_pruned_container_cold_start_check() {
+  local host=$1 route=$2 release_dir image status
+  release_dir=$(resolve_current_release_link "$host")
+  image=$(ssh_exec "$host" "cat '$release_dir/app.json'" | jq -er '.container_image_id')
+  [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 0 --env production
+  # Remove exactly the inactive fixture image and check it really is absent.
+  ssh_exec "$host" "podman image rm -- '$image' && { podman image exists -- '$image'; test \$? -eq 1; }"
+  for _ in $(seq 1 10); do
+    status=$(fetch_route_path "$host" "$route" / "$TMP_ROOT/pruned-container-headers" "$TMP_ROOT/pruned-container-body" || true)
+    if [[ "$status" == 200 ]]; then
+      require_file_contains "$TMP_ROOT/pruned-container-body" '<h1>Tako app</h1>' 'cold-started container response'
+      ssh_exec "$host" "podman image exists -- '$image'"
+      return
+    fi
+    sleep 0.5
+  done
+  echo "Pruned container failed to cold-start, last HTTP status $status" >&2
+  return 1
+}
+
+run_bun_executable_lifecycle_checks() {
+  local host=$1 route=$2 first_release=$3 release_root=$4
+  local release_dir
+  release_dir=$(verify_bun_release_layout "$host" "$release_root")
+  local body="$TMP_ROOT/native-release-body" headers="$TMP_ROOT/native-release-headers"
+  local input="$PROJECT_DIR/migrations/input.txt"
+  local failure_log="$TMP_ROOT/native-release-failure.log"
+  local config_backup="$TMP_ROOT/native-tako.toml"
+
+  ssh_exec "$host" "
+    for tool in bun node npm pnpm yarn go; do
+      if command -v \"\$tool\" >/dev/null; then exit 1; fi
+    done
+  "
+  assert_release_response() {
+    local expected=$1 status
+    for _ in $(seq 1 40); do
+      status=$(fetch_route_path "$host" "$route" /release-check "$headers" "$body" || true)
+      if [[ "$status" == 200 && "$(cat "$body")" == "$expected" ]]; then
+        return
+      fi
+      sleep 0.25
+    done
+    echo "Expected native release response '$expected', got HTTP $status" >&2
+    return 1
+  }
+  deploy_native_release() {
+    HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  }
+
+  assert_release_response first
+  ssh_admin "$host" "sudo find /proc -maxdepth 2 -path '/proc/[0-9]*/exe' -lname '$release_dir/bin/app' -print -quit | grep -q ."
+  local logs="$TMP_ROOT/native-instance-logs.json"
+  for _ in $(seq 1 20); do
+    HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" logs --env production --json --days 1 > "$logs"
+    if grep -Fq 'native Bun fixture ready' "$logs"; then break; fi
+    sleep 0.25
+  done
+  require_file_contains "$logs" 'native Bun fixture ready' 'native executable startup log'
+  start_tako_server "$host"
+  assert_release_response first
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 0 --env production
+  assert_release_response first
+
+  for failure in fail-hook fail-ready; do
+    printf '%s\n' "$failure" > "$input"
+    if deploy_native_release >"$failure_log" 2>&1; then
+      echo "Expected a native rollout failure for $failure" >&2
+      return 1
+    fi
+    assert_release_response first
+    [[ "$(basename "$(resolve_current_release_link "$host")")" == "$first_release" ]]
+  done
+
+  cp "$PROJECT_DIR/tako.toml" "$config_backup"
+  sed -i 's|^release = .*|release = "bin/missing-helper"|' "$PROJECT_DIR/tako.toml"
+  if deploy_native_release >"$failure_log" 2>&1; then
+    echo 'Expected deployment to fail when the hook helper is missing' >&2
+    return 1
+  fi
+  require_file_contains "$failure_log" 'bin/missing-helper' 'missing native hook helper'
+  mv "$config_backup" "$PROJECT_DIR/tako.toml"
+  assert_release_response first
+  [[ "$(basename "$(resolve_current_release_link "$host")")" == "$first_release" ]]
+
+  printf '%s\n' second > "$input"
+  deploy_native_release
+  assert_release_response second
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
+  assert_release_response first
+  printf '%s\n' first > "$input"
+}
+
+run_go_executable_rollback_check() {
+  local host=$1 route=$2 first_release=$3
+  local headers="$TMP_ROOT/go-headers" body="$TMP_ROOT/go-body"
+  local source="$PROJECT_DIR/main.go" backup="$TMP_ROOT/go-main.go"
+  cp "$source" "$backup"
+  sed -i 's/Tako Go app/Tako Go updated/' "$source"
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  [[ "$(fetch_route_path "$host" "$route" / "$headers" "$body")" == 200 ]]
+  require_file_contains "$body" 'Tako Go updated' 'Go executable update'
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
+  [[ "$(fetch_route_path "$host" "$route" / "$headers" "$body")" == 200 ]]
+  require_file_contains "$body" 'Tako Go app' 'Go executable rollback'
+  mv "$backup" "$source"
+}
+
 run_compose_lifecycle_checks() {
   local server_host=$1 route_host=$2 first_release=$3
   local body="$TMP_ROOT/compose-body.json" headers="$TMP_ROOT/compose-headers"
@@ -863,6 +1026,9 @@ run_compose_lifecycle_checks() {
   redis_id=$(compose_container_id redis)
   web_id=$(compose_container_id web)
   [[ -n "$redis_id" && -n "$web_id" ]]
+  local first_web_image
+  first_web_image=$(ssh_exec "$server_host" "docker inspect --format '{{.Image}}' $web_id")
+  [[ "$first_web_image" =~ ^sha256:[0-9a-f]{64}$ ]]
   compose_assert_response 'Hello from Bun!'
   compose_probe_start
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 5 --env production
@@ -904,6 +1070,13 @@ run_compose_lifecycle_checks() {
   compose_assert_response 'Updated Bun release!'
   compose_assert_redis_unchanged
   [[ $(compose_container_id web) == "$web_id" ]]
+  # Simulate Docker garbage collection after the old release was compacted.
+  # The web service must be recoverable from its retained archive while Redis stays live.
+  if [[ -n $(ssh_exec "$server_host" "docker ps --filter ancestor='$first_web_image' --format '{{.ID}}'") ]]; then
+    echo "The previous Compose web image still has a running container" >&2
+    return 1
+  fi
+  ssh_exec "$server_host" "docker image rm --force '$first_web_image' >/dev/null && ! docker image inspect '$first_web_image' >/dev/null 2>&1"
   compose_probe_start
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   compose_probe_finish
@@ -969,7 +1142,7 @@ run_archive_rollback_checks() {
   local server_host=$1 route_host=$2 first_release=$3
   local root="/opt/tako/apps/$APP_NAME/production"
   local archive="$root/archives/$first_release/release.tar.zst"
-  local original_hash second_release
+  local original_hash second_release release_dir
   original_hash=$(ssh_exec "$server_host" "sha256sum '$archive'")
   cp "$PROJECT_DIR/index.ts" "$TMP_ROOT/archive-original-index.ts"
   printf '\n// Archive retention E2E release.\n' >> "$PROJECT_DIR/index.ts"
@@ -982,15 +1155,15 @@ run_archive_rollback_checks() {
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$first_release" ]]
   ssh_exec "$server_host" "test ! -e '$root/releases/$second_release' && test -f '$root/releases/$first_release/app.json'"
-  ssh_exec "$server_host" "find '$root/releases/$first_release' -type d -name node_modules -print -quit" | grep -q node_modules
+  release_dir=$(verify_bun_release_layout "$server_host" "$root/releases/$first_release")
   [[ "$(ssh_exec "$server_host" "sha256sum '$archive'")" == "$original_hash" ]]
-  run_universal_http_checks "$server_host" "$route_host" "$root/releases/$first_release"
+  run_universal_http_checks "$server_host" "$route_host" "$release_dir"
 
-  # Reusing the now-compacted second release must prepare dependencies without reuploading.
+  # Reusing the compacted release must restore its executable without reuploading.
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
   [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$second_release" ]]
-  ssh_exec "$server_host" "find '$root/releases/$second_release' -type d -name node_modules -print -quit" | grep -q node_modules
-  run_universal_http_checks "$server_host" "$route_host" "$root/releases/$second_release"
+  release_dir=$(verify_bun_release_layout "$server_host" "$root/releases/$second_release")
+  run_universal_http_checks "$server_host" "$route_host" "$release_dir"
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   mv "$TMP_ROOT/archive-original-index.ts" "$PROJECT_DIR/index.ts"
 }
@@ -1040,8 +1213,8 @@ run_compose_sdk_checks() {
 
   # The plain routed service keeps working beside the SDK services.
   status=$(fetch_route_path "$server_host" "nginx.$route_host" / "$headers" "$body" || true)
-  if [[ "$status" != 200 ]]; then
-    echo "Plain Compose service nginx did not answer: HTTP $status" >&2
+  if [[ "$status" != 200 ]] || ! grep -Fq "Included Compose runtime file" "$body"; then
+    echo "Plain Compose service nginx did not serve its included file: HTTP $status" >&2
     return 1
   fi
   # Channels belong to SDK services; a plain service's route says so.
@@ -1165,13 +1338,31 @@ run_universal_http_checks() {
   fi
 
   if [[ "$response_kind" == "html" ]]; then
-    mapfile -t html_asset_paths < <(grep -Eo "/[^\"'[:space:]>]+\\.(js|mjs|css)(\\?[^\"'[:space:]>]+)?" "$root_body" | sort -u)
+    mapfile -t html_asset_paths < <(
+      grep -aiEo "[[:space:]](src|href)=[\"']/[^\"'[:space:]>]+\.(js|mjs|css)(\?[^\"'[:space:]>]*)?[\"']" "$root_body" |
+        sed -E 's/^[^=]*=.(.*).$/\1/' | sort -u
+    )
     if (( ${#html_asset_paths[@]} > 0 )); then
       for asset_path in "${html_asset_paths[@]}"; do
         check_http_ok_optional "$server_host" "$route_host" "$asset_path" "Compiled asset"
         compiled_checked=1
       done
     fi
+  fi
+
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/nextjs" || "$FIXTURE_REL" == "e2e/fixtures/javascript/tanstack-start" ]]; then
+    local framework_asset
+    if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/nextjs" ]]; then
+      require_file_contains "$root_body" 'Tako Next app' 'Next.js SSR'
+      framework_asset=$(grep -aoE '/_next/static/[^"<>[:space:]]+\.(js|css)' "$root_body" | sed -n '1p')
+    else
+      require_file_contains "$root_body" 'Tako app' 'TanStack Start SSR'
+      framework_asset=$(grep -aoE '/assets/[^"<>[:space:]]+\.(js|css)' "$root_body" | sed -n '1p')
+      ssh_exec "$server_host" "test -f '$release_app_dir/dist/client$framework_asset'"
+    fi
+    local framework_body="$TMP_ROOT/framework-asset"
+    [[ "$(fetch_route_path "$server_host" "$route_host" "$framework_asset" "$TMP_ROOT/framework-headers" "$framework_body")" == 200 ]]
+    test -s "$framework_body"
   fi
 
   if (( compiled_checked == 0 )); then
@@ -1283,6 +1474,14 @@ HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci network server resume s
 mkdir -p "$(dirname "$PROJECT_DIR")"
 cp -R "$FIXTURE_DIR" "$PROJECT_DIR"
 
+if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
+  sibling_dir="$(dirname "$PROJECT_DIR")/unrequested-sibling"
+  mkdir -p "$sibling_dir"
+  printf '%s\n' '{"name":"unrequested-sibling","private":true}' > "$sibling_dir/package.json"
+  printf '%s\n' 'repository input only' > "$JS_WORKSPACE_DIR/repository-only.txt"
+  printf '%s\n' 'neighbor project input only' > "$sibling_dir/sibling-only.txt"
+fi
+
 if [[ -f "$PROJECT_DIR/go.mod" ]]; then
   # ── Go fixture setup ─────────────────────────────────────────────
   # Go fixtures use the SDK, which registers channels at runtime, so a
@@ -1299,7 +1498,7 @@ if [[ -f "$PROJECT_DIR/go.mod" ]]; then
 else
   # ── JS fixture setup ─────────────────────────────────────────────
   # Stage a minimal JS monorepo copy so Bun workspace/catalog references resolve
-  # like local dev, without rewriting dependency declarations.
+  # like local dev before packaging the SDK used by the fixture.
   jq --arg fixture_rel "$FIXTURE_REL" '
     .workspaces.packages = ["sdk/javascript", $fixture_rel]
   ' "$WORKSPACE/package.json" > "$JS_WORKSPACE_DIR/package.json"
@@ -1310,7 +1509,7 @@ else
   cp -R "$WORKSPACE/sdk/javascript" "$JS_WORKSPACE_DIR/sdk/javascript"
   rm -rf "$JS_WORKSPACE_DIR/sdk/javascript/node_modules" "$PROJECT_DIR/node_modules"
   # Ensure deploy uses this staged JS workspace as source root so Bun workspace
-  # dependencies (for example tako.sh = workspace:*) resolve on remote installs.
+  # dependencies (for example tako.sh = workspace:*) resolve on the builder.
   (cd "$JS_WORKSPACE_DIR" && git init -q)
 fi
 
@@ -1320,7 +1519,7 @@ if [[ -f "$PROJECT_DIR/package.json" ]]; then
     exit 1
   fi
 
-  # Production installs deliberately do not inherit the service environment.
+  # Container build inputs do not inherit the runner environment.
   # Supply this disposable runner's network settings as explicit fixture vars.
   # Keep the committed fixture and the production environment boundary intact.
   bun - "$PROJECT_DIR/tako.toml" <<'JS'
@@ -1362,6 +1561,9 @@ JS
   # Install deps in the fixture dir. This creates a bun.lock that matches
   # the rewritten package.json (tarball instead of workspace:*).
   (cd "$PROJECT_DIR" && bun_install)
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
+    HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" gen
+  fi
 fi
 
 ARCH_RAW=$(uname -m)
@@ -1386,6 +1588,12 @@ fi
 
 seed_fixture_secrets
 DATABASE_SERVER=${SERVERS[0]%%:*}
+
+if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
+  for entry in "${SERVERS[@]}"; do
+    block_native_fixture_egress "${entry%%:*}"
+  done
+fi
 
 for entry in "${SERVERS[@]}"; do
   server="${entry%%:*}"
@@ -1429,10 +1637,22 @@ for entry in "${SERVERS[@]}"; do
     APP_RELEASE_DIR="$CURRENT_LINK"
   fi
 
+  if [[ -f "$PROJECT_DIR/Dockerfile" ]]; then
+    # The extracted release must run after every build input has been left behind.
+    image_bundle=$(ssh_exec "$server" "find '$CURRENT_LINK/images' -type f -name '*.tar' -print -quit")
+    [[ -n "$image_bundle" ]] || { echo "Missing bundled image" >&2; exit 1; }
+    source_entry=$(ssh_exec "$server" "find '$CURRENT_LINK' \( -name Dockerfile -o -name tako.toml -o -name tako-sdk.tgz -o -name node_modules -o -name server.ts -o -name index.ts \) -print -quit")
+    [[ -z "$source_entry" ]] || { echo "Container release included a build input: $source_entry" >&2; exit 1; }
+  fi
+
   run_universal_http_checks "$server" "$ROUTE_HOST" "$APP_RELEASE_DIR"
   run_secret_checks "$server" "$ROUTE_HOST"
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
     post_route_json "$server" "$ROUTE_HOST" /cache '{}' "Server-owned cache"
+    run_bun_executable_lifecycle_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION" "$CURRENT_LINK"
+  fi
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/go/basic" ]]; then
+    run_go_executable_rollback_check "$server" "$ROUTE_HOST" "$CURRENT_VERSION"
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/node" ]]; then
     run_local_storage_checks "$server" "$ROUTE_HOST"
@@ -1448,6 +1668,9 @@ for entry in "${SERVERS[@]}"; do
   fi
   run_cli_post_deploy_checks "$server" "$APP_NAME" "$ROUTE_HOST" "$CURRENT_VERSION"
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/node" ]]; then
+    run_pruned_container_cold_start_check "$server" "$ROUTE_HOST"
+  fi
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
     run_archive_rollback_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION"
   fi
   if [[ "$FIXTURE_REL" == "examples/compose/bun-redis" ]]; then
@@ -1459,6 +1682,24 @@ for entry in "${SERVERS[@]}"; do
 
   echo "=== $server passed ==="
 done
+
+if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" && "${#SERVERS[@]}" -gt 1 ]]; then
+  echo "Checking that a multi-server executable release runs its hook once"
+  multi_servers=()
+  for target in "${SERVERS[@]}"; do multi_servers+=("${target%%:*}"); done
+  bind_fixture_target "$PROJECT_DIR/tako.toml" "${multi_servers[@]}"
+  printf '%s\n' multi > "$PROJECT_DIR/migrations/input.txt"
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  hook_runs=0
+  for server in "${multi_servers[@]}"; do
+    status=$(fetch_route_path "$server" "$ROUTE_HOST" /release-check "$TMP_ROOT/multi-headers" "$TMP_ROOT/multi-body")
+    [[ "$status" == 200 && "$(cat "$TMP_ROOT/multi-body")" == multi ]]
+    status=$(fetch_route_path "$server" "$ROUTE_HOST" /hook-check "$TMP_ROOT/multi-headers" "$TMP_ROOT/multi-body")
+    [[ "$status" == 200 ]]
+    if [[ "$(cat "$TMP_ROOT/multi-body")" == multi ]]; then hook_runs=$((hook_runs + 1)); fi
+  done
+  [[ "$hook_runs" == 1 ]]
+fi
 
 if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
   cp "$WORKSPACE/e2e/hosted-channel-replay.ts" "$PROJECT_DIR/check-hosted-replay.ts"

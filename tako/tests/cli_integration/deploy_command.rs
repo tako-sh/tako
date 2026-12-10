@@ -299,8 +299,8 @@ fn test_deploy_validates_no_servers_configured() {
         project_dir.join("tako.toml"),
         r#"
 name = "test-app"
-runtime = "node"
-main = "index.js"
+runtime = "bun"
+main = "index.ts"
 
 [envs.production]
 route = "prod.example.com"
@@ -314,7 +314,7 @@ route = "prod.example.com"
         r#"{"name": "test-app", "version": "1.0.0"}"#,
     )
     .unwrap();
-    fs::write(project_dir.join("index.js"), "export default {}").unwrap();
+    fs::write(project_dir.join("index.ts"), "export default {}").unwrap();
 
     let output = run_tako_with_env(
         &["--dry-run", "deploy", "--env", "production"],

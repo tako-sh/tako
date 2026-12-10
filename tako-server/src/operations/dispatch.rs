@@ -185,6 +185,7 @@ impl crate::ServerState {
                 command_line,
                 vars,
                 secrets_digest,
+                mut storages,
                 databases,
                 force,
             } => {
@@ -194,17 +195,40 @@ impl crate::ServerState {
                 if let Err(msg) = validate_release_version(&version) {
                     return Response::error(msg);
                 }
-                let secrets = match self.pinned_app_secrets(&app, secrets_digest.as_deref()).await {
-                    Ok(secrets) => secrets,
-                    Err(error) => return Response::error(error),
+                strip_secret_parts(&mut storages, &mut tako_core::SslBinding::default());
+                let secrets = match secrets_digest.as_deref() {
+                    Some(digest) => {
+                        let resolved = match crate::secret_snapshot::resolve(
+                            &self.runtime.data_dir, &app, Some(digest), &[],
+                        ).await {
+                            Ok(value) => value,
+                            Err(error) => return Response::error(error),
+                        };
+                        if let Err(error) = resolved.refuse_expired() {
+                            return Response::error(error);
+                        }
+                        if let Some(bindings) = storages.as_mut()
+                            && let Err(error) = resolved.fill_storages(bindings)
+                        {
+                            return Response::error(error);
+                        }
+                        resolved.app
+                    }
+                    None => {
+                        if let Err(error) = self.keep_applied_secret_parts(&app, &mut storages) {
+                            return Response::error(error);
+                        }
+                        HashMap::new()
+                    }
                 };
                 self.run_release(super::releases::ReleaseRun {
                     app_name: &app,
                     version: &version,
                     path: &path,
-                    command_line: &command_line,
+                    command_line: command_line.as_deref(),
                     vars,
                     secrets,
+                    storages,
                     databases,
                     force,
                 })

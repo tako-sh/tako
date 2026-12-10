@@ -27,7 +27,7 @@ fn runtime() -> (tempfile::TempDir, ComposeRuntime) {
 fn model() -> Value {
     json!({
         "services": {
-            "web": {"image":"sha256:web", "build":{"context":"/release/one"}, "restart":"unless-stopped",
+            "web": {"image":"sha256:web", "restart":"unless-stopped",
                 "environment":{"REDIS_URL":"redis://redis:6379"}, "networks":{"default":null},
                 "depends_on":{"redis":{"condition":"service_healthy"}}},
             "redis": {"image":"sha256:redis", "restart":"unless-stopped", "networks":{"default":null},
@@ -97,21 +97,14 @@ fn environment_resource_rotation_replaces_only_its_consumers() {
 }
 
 #[test]
-fn unchanged_dependency_is_independent_of_web_image_build_and_release() {
+fn unchanged_dependency_is_independent_of_web_image() {
     let (_dir, runtime) = runtime();
     let before = Plan::new(model(), &runtime).unwrap();
     let mut next = model();
     next["services"]["web"]["image"] = json!("sha256:next");
-    next["services"]["web"]["build"]["context"] = json!("/release/two");
     let after = Plan::new(next, &runtime).unwrap();
     assert_eq!(fingerprint(&before, "redis"), fingerprint(&after, "redis"));
     assert_ne!(fingerprint(&before, "web"), fingerprint(&after, "web"));
-    let mut next = model();
-    next["services"]["web"]["build"]["context"] = json!("/release/two");
-    assert_eq!(
-        fingerprint(&before, "web"),
-        fingerprint(&Plan::new(next, &runtime).unwrap(), "web")
-    );
 }
 
 #[test]

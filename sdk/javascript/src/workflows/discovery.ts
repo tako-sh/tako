@@ -1,3 +1,4 @@
+import type { ModuleLoader } from "../tako/module-loaders";
 /**
  * Filesystem discovery for the configured workflows directory.
  *
@@ -39,11 +40,16 @@ export async function discoverWorkflows(
   dir: string,
   opts: WorkflowDiscoveryOptions = {},
 ): Promise<DiscoveredWorkflow[]> {
+  const entries = await workflowFiles(dir);
+  return loadWorkflows(entries, opts);
+}
+
+async function workflowFiles(dir: string): Promise<ModuleLoader[]> {
   const exists = await dirExists(dir);
   if (!exists) return [];
 
   const entries = await readdir(dir);
-  const found: DiscoveredWorkflow[] = [];
+  const files: ModuleLoader[] = [];
   for (const entry of entries) {
     if (/\.d\.(?:ts|mts|cts)$/.test(entry)) continue;
     const parsed = parse(entry);
@@ -51,7 +57,19 @@ export async function discoverWorkflows(
     if (parsed.name.startsWith(".") || parsed.name.startsWith("_")) continue;
 
     const url = pathToFileURL(join(dir, entry)).href;
-    const mod = (await import(/* @vite-ignore */ url)) as Record<string, unknown>;
+    files.push({ file: entry, load: () => import(/* @vite-ignore */ url) });
+  }
+  return files;
+}
+
+export async function loadWorkflows(
+  entries: readonly ModuleLoader[],
+  opts: WorkflowDiscoveryOptions = {},
+): Promise<DiscoveredWorkflow[]> {
+  const found: DiscoveredWorkflow[] = [];
+  for (const { file: entry, load } of entries) {
+    const parsed = parse(entry);
+    const mod = await load();
     const defaultExport = mod["default"];
 
     if (isWorkflowExport(defaultExport)) {

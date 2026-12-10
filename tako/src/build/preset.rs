@@ -291,13 +291,12 @@ pub fn parse_and_validate_preset(
 pub fn apply_adapter_base_runtime_defaults(
     preset: &mut BuildPreset,
     adapter: BuildAdapter,
-    plugin_ctx: Option<&tako_runtime::PluginContext>,
 ) -> Result<(), String> {
     if adapter == BuildAdapter::Unknown {
         return Ok(());
     }
 
-    let def = tako_runtime::runtime_def_for(adapter.id(), plugin_ctx).ok_or_else(|| {
+    let def = adapter.runtime_def().ok_or_else(|| {
         format!(
             "Missing built-in runtime definition for '{}'.",
             adapter.id()
@@ -498,7 +497,7 @@ name = "tanstack-start"
 assets = ["dist/client"]
 "#;
         let mut preset = parse_preset(raw).unwrap();
-        apply_adapter_base_runtime_defaults(&mut preset, BuildAdapter::Bun, None).unwrap();
+        apply_adapter_base_runtime_defaults(&mut preset, BuildAdapter::Bun).unwrap();
 
         // main was not set, so it gets filled from the bun runtime default.
         assert!(preset.main.is_some());
@@ -513,7 +512,7 @@ name = "custom-bun"
 main = "custom-main.ts"
 "#;
         let mut preset = parse_preset(raw).unwrap();
-        apply_adapter_base_runtime_defaults(&mut preset, BuildAdapter::Bun, None).unwrap();
+        apply_adapter_base_runtime_defaults(&mut preset, BuildAdapter::Bun).unwrap();
 
         assert_eq!(preset.main.as_deref(), Some("custom-main.ts"));
     }
@@ -524,7 +523,7 @@ main = "custom-main.ts"
 name = "custom"
 "#;
         let mut preset = parse_preset(raw).unwrap();
-        apply_adapter_base_runtime_defaults(&mut preset, BuildAdapter::Unknown, None).unwrap();
+        apply_adapter_base_runtime_defaults(&mut preset, BuildAdapter::Unknown).unwrap();
 
         // Unknown adapter does nothing — main stays None.
         assert!(preset.main.is_none());

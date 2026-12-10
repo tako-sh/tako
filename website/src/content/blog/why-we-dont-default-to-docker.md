@@ -6,7 +6,7 @@ description: "Why we skip the Docker rebuild loop — and when containers still 
 image: 9970fc7ceab1
 ---
 
-> **Update, November 14, 2026:** This article describes an earlier Tako release. The SFTP transport and deployment timing examples below are historical. Native deployments now use pinned HTTPS; SSH is still used for server installation. Tako also supports container and Compose releases when an app needs them. See [current deployment behavior](/docs/deployment/) and [Docker support](/docs/docker/). Read [the new network and secrets workflow](/blog/sync-deployment-secrets-with-tako-networks/).
+> **Update, November 14, 2026:** This article describes an earlier Tako release. Current native releases ship Linux executables built ahead of deployment. Bun is bundled into the executable, and production Node.js apps use containers. The SFTP transport and deployment timing examples below are historical. Native deployments now use pinned HTTPS; SSH is still used for server installation. Tako also supports container and Compose releases when an app needs them. See [current deployment behavior](/docs/deployment/) and [Docker support](/docs/docker/). Read [the new network and secrets workflow](/blog/sync-deployment-secrets-with-tako-networks/).
 
 You change one line of code. You run the deploy. Then you wait.
 

@@ -107,9 +107,21 @@ impl BuildExecutor {
 
     /// Compute SHA256 over source paths and contents, respecting gitignore and forced exclusions.
     pub fn compute_source_hash(&self, source_root: &Path) -> Result<String, BuildError> {
+        self.hash_source(source_root, false)
+    }
+
+    /// Fingerprint a native build workspace, including prebuilt outputs and file modes.
+    pub(crate) fn compute_native_source_hash(
+        &self,
+        source_root: &Path,
+    ) -> Result<String, BuildError> {
+        self.hash_source(source_root, true)
+    }
+
+    fn hash_source(&self, source_root: &Path, native: bool) -> Result<String, BuildError> {
         use sha2::{Digest, Sha256};
 
-        let files = collect_source_archive_files(source_root)?;
+        let files = collect_source_archive_files(source_root, native)?;
         let mut hasher = Sha256::new();
 
         for (full_path, relative_path) in files {
@@ -121,6 +133,11 @@ impl BuildExecutor {
                 hasher.update(b"symlink:");
                 hasher.update(target.to_string_lossy().as_bytes());
             } else {
+                #[cfg(unix)]
+                if native {
+                    use std::os::unix::fs::PermissionsExt;
+                    hasher.update((metadata.permissions().mode() & 0o777).to_le_bytes());
+                }
                 let mut file = std::fs::File::open(&full_path)?;
                 let mut buffer = [0u8; 8192];
                 loop {
@@ -179,31 +196,35 @@ fn short_hash(s: &str) -> &str {
     &s[..8.min(s.len())]
 }
 
-fn should_force_exclude_from_source_archive(relative_path: &Path) -> bool {
-    for component in relative_path.components() {
-        if let Component::Normal(name) = component {
-            match name.to_str() {
-                Some(".git") | Some(".tako") | Some("node_modules") | Some("target") => {
-                    return true;
-                }
-                Some(name) if name.starts_with(".env") => return true,
-                _ => {}
-            }
-        }
-    }
-    false
+fn should_force_exclude_from_source_archive(relative_path: &Path, native: bool) -> bool {
+    super::workdir::should_force_exclude(relative_path)
+        || !native
+            && relative_path
+                .components()
+                .any(|component| matches!(component, Component::Normal(name) if name == "target"))
 }
 
-fn collect_source_archive_files(source_root: &Path) -> Result<Vec<(PathBuf, PathBuf)>, BuildError> {
+fn collect_source_archive_files(
+    source_root: &Path,
+    native: bool,
+) -> Result<Vec<(PathBuf, PathBuf)>, BuildError> {
     let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut walker = ignore::WalkBuilder::new(source_root);
+    let walk_root = source_root.to_path_buf();
     walker
         .hidden(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .parents(true)
-        .require_git(false);
+        .ignore(!native)
+        .git_ignore(!native)
+        .git_global(!native)
+        .git_exclude(!native)
+        .parents(!native)
+        .require_git(false)
+        .filter_entry(move |entry| {
+            entry
+                .path()
+                .strip_prefix(&walk_root)
+                .is_ok_and(|relative| !should_force_exclude_from_source_archive(relative, native))
+        });
 
     for entry in walker.build() {
         let entry = entry.map_err(|e| BuildError::ArchiveError(e.to_string()))?;
@@ -211,7 +232,7 @@ fn collect_source_archive_files(source_root: &Path) -> Result<Vec<(PathBuf, Path
             Some(file_type) => file_type,
             None => continue,
         };
-        if !file_type.is_file() && !file_type.is_symlink() {
+        if !(file_type.is_file() || !native && file_type.is_symlink()) {
             continue;
         }
 
@@ -223,10 +244,6 @@ fn collect_source_archive_files(source_root: &Path) -> Result<Vec<(PathBuf, Path
                 e
             ))
         })?;
-
-        if should_force_exclude_from_source_archive(relative_path) {
-            continue;
-        }
 
         files.push((path.to_path_buf(), relative_path.to_path_buf()));
     }

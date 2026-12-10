@@ -1,7 +1,10 @@
 name = "node-e2e"
 runtime = "node"
-package_manager = "bun"
+container = "Dockerfile"
 
 [envs.production]
 route = "node-e2e.example.com"
 storages = { uploads = "local" }
+
+[envs.production.channels]
+db = "channel-replay"

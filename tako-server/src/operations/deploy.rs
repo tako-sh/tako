@@ -1,11 +1,11 @@
 use crate::instances::{
-    AppConfig, RollingUpdateConfig, RollingUpdater, default_max_instances_for_host,
+    AppConfig, AppLaunch, RollingUpdateConfig, RollingUpdater, default_max_instances_for_host,
     target_new_instances_for_build, validate_requested_instances,
 };
 use crate::release::{
     apply_release_runtime_to_config, ensure_app_runtime_data_dirs, inject_app_data_dir_env,
-    requested_deployment_identity, resolve_release_runtime_bin, validate_app_name,
-    validate_deploy_routes, validate_release_path_for_app, validate_release_version,
+    requested_deployment_identity, validate_app_name, validate_deploy_routes,
+    validate_release_path_for_app, validate_release_version,
 };
 use crate::socket::{AppState, Response};
 use std::collections::HashMap;
@@ -113,11 +113,6 @@ impl crate::ServerState {
                 Err(error) => return Response::error(format!("Failed to read storages: {error}")),
             }
         };
-        let runtime_bin_path =
-            match resolve_release_runtime_bin(&release_path, &self.runtime.data_dir).await {
-                Ok(bin) => bin,
-                Err(error) => return Response::error(format!("Invalid app release: {}", error)),
-            };
 
         #[cfg(unix)]
         {
@@ -141,17 +136,27 @@ impl crate::ServerState {
         );
         config.version = version.to_string();
         config.source_ip = source_ip;
-        if let Err(error) = apply_release_runtime_to_config(
-            &mut config,
-            release_path.clone(),
-            runtime_bin_path.as_deref(),
-        ) {
+        if let Err(error) = apply_release_runtime_to_config(&mut config, release_path.clone()) {
             return Response::error(format!("Invalid app release: {error}"));
         }
         if config.compose.is_none()
             && let Err(msg) = validate_deploy_routes(&routes)
         {
             return Response::error(msg);
+        }
+        if let AppLaunch::Container { image, .. } = &config.launch
+            && let Err(error) = crate::process_output::during_preparation(
+                self.drain_flag(),
+                crate::container_runtime::ensure_release_image(
+                    &self.runtime.data_dir,
+                    app_name,
+                    version,
+                    image,
+                ),
+            )
+            .await
+        {
+            return Response::error(format!("Release preparation failed: {error}"));
         }
         inject_app_data_dir_env(&mut config.env_vars, &data_paths);
         config.secrets = secrets;
@@ -220,7 +225,6 @@ impl crate::ServerState {
             .prepare_app_workflows(
                 app_name,
                 &release_path,
-                runtime_bin_path.as_deref(),
                 crate::server_state::WorkflowBindings {
                     secrets: &config.secrets,
                     storages: &config.storages,
@@ -430,7 +434,7 @@ impl crate::ServerState {
 /// Signed local-storage URLs must outlive a deploy, but every deploy brings a
 /// fresh key. Keep the key a local binding already has while it serves the
 /// same path; a new path starts with the new key.
-fn keep_local_signing_keys(
+pub(super) fn keep_local_signing_keys(
     storages: &mut HashMap<String, tako_core::StorageBinding>,
     previous: &HashMap<String, tako_core::StorageBinding>,
 ) {
@@ -484,5 +488,67 @@ mod signing_key_tests {
         assert_eq!(key("files"), "old", "issued URLs keep verifying");
         assert_eq!(key("moved"), "new");
         assert_eq!(key("added"), "new");
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[tokio::test]
+    async fn native_hook_uses_the_signing_key_the_next_release_will_keep() {
+        let temp = crate::isolation::fixture::TestDataDir::new().unwrap();
+        let state = crate::ServerState::new(
+            temp.path().to_path_buf(),
+            std::sync::Arc::new(crate::tls::CertManager::new(
+                crate::tls::CertManagerConfig {
+                    cert_dir: temp.path().join("certs"),
+                    ..Default::default()
+                },
+            )),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let app_id = "hook/production";
+        let version = "v2";
+        state
+            .state_store
+            .commit_deployment(
+                &AppConfig {
+                    name: "hook".into(),
+                    environment: "production".into(),
+                    version: "v1".into(),
+                    storages: HashMap::from([("files".into(), local("storage/files", "previous"))]),
+                    ..Default::default()
+                },
+                &[],
+                None,
+                None,
+            )
+            .unwrap();
+        let path = crate::release::app_release_root(temp.path(), app_id, version);
+        crate::tests::write_release_manifest(&path, "native", "", &["/bin/true"], None, 300);
+        std::fs::copy("/bin/sh", path.join("hook")).unwrap();
+        crate::tests::mutate_release_manifest(&path, |manifest| {
+            manifest["native"]["hook"] = serde_json::json!({
+                "executable": "hook",
+                "args": ["-c", r#"case "$(cat <&3)" in *'"signing_key":"previous"'*) exit 0;; *) exit 1;; esac"#],
+            });
+        });
+
+        let result = state
+            .run_release(super::super::releases::ReleaseRun {
+                app_name: app_id,
+                version,
+                path: path.to_str().unwrap(),
+                command_line: None,
+                vars: HashMap::new(),
+                secrets: HashMap::new(),
+                databases: HashMap::new(),
+                storages: Some(HashMap::from([(
+                    "files".into(),
+                    local("storage/files", "new"),
+                )])),
+                force: false,
+            })
+            .await;
+        assert!(matches!(result, Response::Ok { .. }));
     }
 }

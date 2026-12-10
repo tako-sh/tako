@@ -1,5 +1,7 @@
 use super::*;
+use crate::{docker_command, engine_output};
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -29,12 +31,12 @@ impl Fixture {
 
     async fn release(&mut self, version: &str, yaml: &str) -> ComposeRuntime {
         let runtime = self.unprepared_release(version, yaml);
-        runtime.prepare(version).await.unwrap();
+        prepare_fixture(&runtime).await.unwrap();
         runtime
     }
 
     fn unprepared_release(&mut self, version: &str, yaml: &str) -> ComposeRuntime {
-        let dir = self.dir.path().join(version);
+        let dir = self.dir.path().join(version).join("app");
         std::fs::create_dir_all(&dir).unwrap();
         // Fixtures use both YAML and JSON (valid Compose YAML). Tag the web
         // app in either representation so every rollout exercises app readiness.
@@ -54,6 +56,40 @@ impl Fixture {
         self.runtimes.push(runtime.clone());
         runtime
     }
+}
+
+async fn package_and_prepare_fixture(
+    runtime: &ComposeRuntime,
+    project_dir: &Path,
+) -> Result<(), String> {
+    let release_root = runtime.directory.parent().unwrap();
+    let platform = if cfg!(target_arch = "aarch64") {
+        "linux/arm64"
+    } else {
+        "linux/amd64"
+    };
+    let vars = runtime.env.clone().into_iter().collect();
+    crate::package_compose_images(
+        project_dir,
+        project_dir,
+        &runtime.config,
+        platform,
+        &vars,
+        release_root,
+    )
+    .await?;
+    std::fs::remove_file(runtime.directory.join("Dockerfile"))
+        .map_err(|error| error.to_string())?;
+    runtime.prepare(release_root).await
+}
+
+async fn prepare_fixture(runtime: &ComposeRuntime) -> Result<(), String> {
+    let project = tempfile::tempdir().map_err(|error| error.to_string())?;
+    for file in ["compose.yaml", "Dockerfile"] {
+        std::fs::copy(runtime.directory.join(file), project.path().join(file))
+            .map_err(|error| error.to_string())?;
+    }
+    package_and_prepare_fixture(runtime, project.path()).await
 }
 
 impl Drop for Fixture {
@@ -169,7 +205,7 @@ async fn unchanged_non_root_service_keeps_its_private_mount_across_releases() {
         let path = runtime.directory.join("input/settings.txt");
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-        runtime.prepare(version).await.unwrap();
+        prepare_fixture(&runtime).await.unwrap();
         let mut rollout = runtime.begin_rollout().await.unwrap();
         rollout.apply().await.unwrap();
         let reader = service(rollout.containers(), "reader");
@@ -455,7 +491,7 @@ async fn rollback_preserves_started_and_completed_dependency_conditions() {
 
 #[tokio::test]
 #[ignore = "requires Docker Compose and shared Docker build paths; run with the Docker integration harness"]
-async fn build_inputs_are_local_copied_and_validated_before_building() {
+async fn build_inputs_remain_with_the_image_builder() {
     let mut fixture = Fixture::new();
     let runtime = fixture.unprepared_release(
         "build-inputs",
@@ -472,16 +508,25 @@ secrets:
     file: ./build-token
 "#,
     );
-    std::fs::create_dir(runtime.directory.join("extra")).unwrap();
-    std::fs::write(runtime.directory.join("extra/marker"), "safe-context\n").unwrap();
-    std::fs::write(runtime.directory.join("build-token"), "safe-build-token").unwrap();
-    std::fs::write(runtime.directory.join("Dockerfile"), "FROM docker.io/library/busybox:1.37\nCOPY --from=extra marker /www/index.html\nRUN --mount=type=secret,id=build_token test \"$(cat /run/secrets/build_token)\" = safe-build-token\nCMD [\"httpd\",\"-f\",\"-p\",\"8080\",\"-h\",\"/www\"]\n").unwrap();
-    runtime.prepare("build-inputs").await.unwrap();
-    std::fs::write(
-        runtime.directory.join("extra/marker"),
-        "changed-after-build\n",
+    let project = tempfile::tempdir().unwrap();
+    let source = project.path();
+    std::fs::copy(
+        runtime.directory.join("compose.yaml"),
+        source.join("compose.yaml"),
     )
     .unwrap();
+    std::fs::create_dir(source.join("extra")).unwrap();
+    std::fs::write(source.join("extra/marker"), "safe-context\n").unwrap();
+    std::fs::write(source.join("build-token"), "safe-build-token").unwrap();
+    std::fs::write(source.join("Dockerfile"), "FROM docker.io/library/busybox:1.37\nCOPY --from=extra marker /www/index.html\nRUN --mount=type=secret,id=build_token test \"$(cat /run/secrets/build_token)\" = safe-build-token\nCMD [\"httpd\",\"-f\",\"-p\",\"8080\",\"-h\",\"/www\"]\n").unwrap();
+    package_and_prepare_fixture(&runtime, source).await.unwrap();
+    for input in ["Dockerfile", "extra", "build-token"] {
+        assert!(
+            !runtime.directory.join(input).exists(),
+            "{input} reached the release"
+        );
+    }
+    std::fs::write(source.join("extra/marker"), "changed-after-build\n").unwrap();
     let mut rollout = runtime.begin_rollout().await.unwrap();
     rollout.apply().await.unwrap();
     assert!(
@@ -521,7 +566,7 @@ async fn production_rollouts_preserve_dependencies_and_recover_interrupted_gener
     );
     // This IPv4 fixture uses Docker's service alias, independently of the CI
     // host's search domains or upstream IPv6 DNS configuration.
-    assert_eq!(
+    assert!(
         exec(
             service(&initial, "web"),
             &["nslookup", "-type=A", "redis", "127.0.0.11"]
@@ -529,8 +574,7 @@ async fn production_rollouts_preserve_dependencies_and_recover_interrupted_gener
         .await
         .matches("redis")
         .count()
-            > 0,
-        true
+            > 0
     );
     let mut inspect = docker_command(false);
     inspect.args([
@@ -753,7 +797,7 @@ async fn image_volumes_require_an_exact_explicit_mount() {
         let path = runtime.directory.join("Dockerfile");
         let dockerfile = std::fs::read_to_string(&path).unwrap();
         std::fs::write(path, format!("{dockerfile}\nVOLUME [\"/state/data\"]\n")).unwrap();
-        runtime.prepare(version).await.unwrap();
+        prepare_fixture(&runtime).await.unwrap();
         runtime
     }
     let mut fixture = Fixture::new();
@@ -914,6 +958,63 @@ services:
 }
 
 #[tokio::test]
+#[ignore = "requires Docker Compose"]
+async fn pruned_bundled_image_recovers_from_the_retained_release_on_prepare_and_start() {
+    fn extract(archive: &Path, dest: &Path) -> Result<(), String> {
+        let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
+        let decoder = zstd::stream::Decoder::new(file).map_err(|e| e.to_string())?;
+        tar::Archive::new(decoder)
+            .unpack(dest)
+            .map_err(|e| e.to_string())
+    }
+    let mut fixture = Fixture::new();
+    let archive = fixture.dir.path().join("retained.tar.zst");
+    let runtime = fixture
+        .unprepared_release("pruned", "services: {web: {build: .}}")
+        .with_retained_archive(archive.clone(), extract);
+    let release = runtime.directory.parent().unwrap();
+    std::fs::write(
+        runtime.directory.join("Dockerfile"),
+        "FROM scratch\nCOPY Dockerfile /release-marker\nLABEL recovery=first\nEXPOSE 8080\nCMD [\"/app\"]\n",
+    )
+    .unwrap();
+    prepare_fixture(&runtime).await.unwrap();
+    let (_, pins) = runtime.prepared().unwrap();
+    let alias = &pins["web"];
+    let first = crate::inspect_prepared_image(alias, None).await.unwrap();
+    let first_fingerprint = crate::image_fingerprint(&first).unwrap();
+    let output = std::fs::File::create(&archive).unwrap();
+    let mut tar = tar::Builder::new(zstd::stream::write::Encoder::new(output, 1).unwrap());
+    tar.append_dir_all("images", release.join("images"))
+        .unwrap();
+    tar.into_inner().unwrap().finish().unwrap();
+    // A pruned or modified expanded release is never a recovery source.
+    std::fs::remove_dir_all(release.join("images")).unwrap();
+    for start in [false, true] {
+        let image = crate::inspect_prepared_image(alias, None).await.unwrap();
+        let mut remove = docker_command(false);
+        remove.args(["image", "rm", "--force", image["Id"].as_str().unwrap()]);
+        engine_output(remove, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert!(crate::inspect_prepared_image(alias, None).await.is_err());
+        if start {
+            runtime.begin_rollout().await.unwrap();
+        } else {
+            runtime.prepare(release).await.unwrap();
+        }
+        let restored = crate::inspect_prepared_image(alias, None).await.unwrap();
+        assert_eq!(
+            crate::image_fingerprint(&restored).unwrap(),
+            first_fingerprint
+        );
+    }
+    // A healthy alias requires no archive access.
+    std::fs::remove_file(&archive).unwrap();
+    runtime.prepare(release).await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires Docker Compose and shared build paths"]
 async fn concurrent_preparations_pin_their_own_images() {
     let mut fixture = Fixture::new();
@@ -927,11 +1028,7 @@ async fn concurrent_preparations_pin_their_own_images() {
     );
     let left = fixture.unprepared_release("parallel-left", &yaml);
     let right = fixture.unprepared_release("parallel-right", &yaml);
-    tokio::try_join!(
-        left.prepare("parallel-left"),
-        right.prepare("parallel-right")
-    )
-    .unwrap();
+    tokio::try_join!(prepare_fixture(&left), prepare_fixture(&right)).unwrap();
     let mut first = left.begin_rollout().await.unwrap();
     first.apply().await.unwrap();
     assert!(
@@ -958,7 +1055,10 @@ async fn concurrent_preparations_pin_their_own_images() {
         "FROM docker.io/library/busybox:1.37\nCMD [\"false\"]\n",
     )
     .unwrap();
-    right.prepare("parallel-right").await.unwrap();
+    right
+        .prepare(right.directory.parent().unwrap())
+        .await
+        .unwrap();
     let restarted = ComposeRuntime::new(
         right.directory.clone(),
         right.config.clone(),

@@ -60,7 +60,7 @@ For Go, use the project's required compiler version and CGO/runtime libraries. F
 
 ## Control build inputs
 
-Tako first stages source respecting `.gitignore` and excluding `.git/`, `.tako/`, `.env*`, `node_modules/`, and source symlinks. The image builder then applies `.dockerignore` to that uploaded context. A file excluded before upload cannot be restored by a Dockerfile `COPY`.
+Tako first stages source respecting `.gitignore` and excluding `.git/`, `.tako/`, `.env*`, `node_modules/`, and source symlinks. The image builder then applies `.dockerignore` to that local context. A Dockerfile `COPY` can access only the remaining files. The deploy client uploads the resulting image.
 
 ```text .dockerignore
 .git

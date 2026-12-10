@@ -29,7 +29,7 @@ curl -fsSL https://tako.sh/install-server.sh | sudo env \
 
 Replace the example addresses with your own. Once enrolled, peers contact the advertised IP for WireGuard and signed HTTPS management. Use brackets around IPv6 addresses with a port. Set `TAKO_SSH_PORT` if your server’s SSH listener uses a port other than 22.
 
-On Linux, each app/environment runs as a separate Unix identity. Apps can write their own release files and data, including dependencies, while the service protects the release manifest and control directories. The internal socket checks the connecting Unix identity against the requested app. Image decoding runs under a separate unprivileged account with bounded resources.
+On Linux, each app/environment runs as a separate Unix identity. Apps can write their own release files and data while the service protects the release manifest and control directories. Native executable releases start without language runtimes or package managers installed on the server. The internal socket checks the connecting Unix identity against the requested app. Image decoding runs under a separate unprivileged account with bounded resources.
 
 Production isolation requires cgroup v2 with CPU, memory, and process controllers. Each app is limited to 2 GiB of memory, two CPUs, and 512 processes. Missing identity provisioning or resource enforcement stops app startup. The installer restarts an existing service so children launched under an older policy are replaced. If you use `TAKO_RESTART_SERVICE=0` when upgrading, restart the service before relying on the updated isolation policy.
 

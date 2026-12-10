@@ -39,7 +39,7 @@ Use `tako --config release.toml deploy --env production` for an alternate config
 
 When `--env` is omitted, deploy targets `production`. In an interactive terminal, an implicit production deploy asks for confirmation — but only if `tako.toml` declares more than one deployable environment (`development` doesn't count). With a single environment, there's nothing the deploy could have implicitly missed, so it proceeds without asking. Passing `--env production`, `--yes`, or `-y` also skips the prompt by making the target explicit.
 
-The CLI, server, and release artifact must use the same protocol version. Tako checks before parallel deployment starts and again on each server before dependency preparation, release commands, workflow synchronization, or app startup. A mismatch fails the deploy without starting those workloads. `--force` attempts the incompatible deploy but does not skip validation or readiness checks; unlike `--yes`, it does not control confirmation prompts.
+The CLI, server, and release artifact must use the same protocol version. Tako checks before parallel deployment starts and again on each server before artifact validation, release hooks, workflow synchronization, or app startup. A mismatch fails the deploy without starting those workloads. `--force` attempts the incompatible deploy but does not skip validation or readiness checks; unlike `--yes`, it does not control confirmation prompts.
 
 Inspect a mismatch before choosing to force it. For automation, select the environment explicitly and use `--yes` only when the deployment is already authorized.
 
@@ -68,6 +68,7 @@ jobs:
     environment: production
     steps:
       - uses: actions/checkout@v4
+      # For a native Bun app, set up the project toolchain and install dependencies here.
       - run: curl -fsSL https://tako.sh/install.sh | sh
       - run: ~/.local/bin/tako deploy --env production --ci
         env:
@@ -85,23 +86,29 @@ Build precedence:
 3. Runtime default
 4. No-op
 
-Tako copies the source root into `.tako/build`, respects `.gitignore`, symlinks `node_modules` from the original tree for JS builds, omits source symlinks, runs build commands, merges assets into `public/`, verifies the resolved `main`, and archives the result without `node_modules`.
+The builder runs native build commands in an isolated temporary workspace. It caches finished archives in `.tako/artifacts/`. For Bun, install your dependencies before deploying, using the same command you use locally or in CI. Tako uses the prepared workspace to generate SDK types, run the selected build, and compile the server entry. For Go it builds a Linux executable with CGO disabled by default. A custom build can provide an executable with `start = ["bin/app", "--serve"]`. Build commands receive the selected Linux target in `TAKO_BUILD_TARGET`.
 
-The final native artifact includes regular files only; build-created symlinks are omitted too. Do not depend on linked files being deployed.
+The CLI uploads a native archive containing `app.json`, executables for the configured roles, public assets, and private files selected with `build.include`. Source files and build dependencies stay on the builder unless a source file is explicitly selected as a runtime file. Use `assets = ["dist/client"]` to serve files from `public/` and keep them available at their original path. Set `include = ["migrations/**"]` in `[build]` for private files the executable opens by path. An explicit include can select a Git-ignored file prepared before deployment. Build stages can replace that file, and the archive contains the final output. This also works with `[[build_stages]]`. Ship regular files with their executable permissions. The archive excludes `.git/`, `.tako/`, `.env*`, and `node_modules/`.
 
-Native network servers accept compressed artifacts up to 512 MiB. The upload deadline is five minutes plus six seconds per MiB, rounded up. A 102 MiB upload has 15 minutes and 12 seconds to finish. An upload that stops sending data for 30 seconds times out. Transfer errors include the number of bytes received and the declared size.
+Native network servers accept compressed artifacts up to 512 MiB. The upload deadline is five minutes plus six seconds per MiB, rounded up. A 102 MiB upload has 15 minutes and 12 seconds to finish. An upload that stops sending data for 30 seconds times out.
 
-Always-excluded paths: `.git/`, `.tako/`, `.env*`, and `node_modules/`.
-
-Version names are based on git state: clean commit hash, dirty commit plus content hash, or `nogit_<hash>` when no git commit is available.
+Release IDs retain the source revision or content hash and add a fingerprint for the native build. Tako builds one artifact per compatible target and reuses it across hosts with that target.
 
 ## Native Releases
 
-Native releases use runtime plugins or explicit `start` commands. JS runtimes run through SDK entrypoint wrappers. Go binaries run directly. Explicit `start` commands skip runtime defaults and runtime version probing.
+Native releases run packaged executables directly. The production host needs Tako and the documented Linux system libraries. The builder compiles with its installed Bun and records that version in the release. The executable includes the Bun runtime. Updating Bun for a deployed app requires rebuilding and redeploying it.
 
-Runtime download or version resolution failures abort release preparation. Runtimes without a download definition use the server's PATH. Production dependency installation must succeed before the new release starts; dependency directories are not included in the uploaded archive.
+| Project                         | Native targets                                                                             |
+| ------------------------------- | ------------------------------------------------------------------------------------------ |
+| Bun fetch app and SDK workflows | Linux x86-64 with SSE4.2, or Linux ARM64. Both require glibc 2.28 or later.                |
+| Go with CGO disabled            | Linux x86-64 or ARM64 on supported Tako hosts.                                             |
+| Custom executable               | Supply a matching Linux ELF executable and its required runtime libraries for each target. |
 
-Native HTTP instances bind `127.0.0.1` on an OS-assigned port and signal readiness through fd 4. Secrets, storage bindings, and the internal health token arrive through fd 3.
+Use Docker or Compose for Node.js, including Next.js, and for apps whose native addons, external commands, or framework output need files or runtimes outside the Bun bundle. For generated framework output, set the server entry with `main` and verify HTTP and asset delivery from the resulting archive before using it in production.
+
+Upgrade the CLI, server, and SDK together. Rebuild every native release when upgrading to the executable format. Rollback selects an earlier executable release built with the new format.
+
+Native HTTP instances bind the assigned loopback interface and an OS-assigned port. They signal readiness through fd 4. Secrets, storage bindings, and the internal health token arrive through fd 3.
 
 ## Compose Releases
 
@@ -115,7 +122,7 @@ The [Docker section](/docker/) covers image configuration, [Dockerfiles by langu
 container = "Dockerfile"
 ```
 
-Container releases upload source and let `tako-server` build the image with Podman. HTTP containers run from the image defaults and receive `HOST=0.0.0.0`, `PORT=3000`, app vars, `TAKO_BUILD`, and `TAKO_BOOTSTRAP_DATA`.
+Dockerfile releases upload one locally built image per target architecture. Registry-image releases carry the image reference. Compose releases carry a runtime service definition, locally built service images, and registry references. Use `build.include` for any extra runtime files. Rebuild container and Compose releases when upgrading to this format. HTTP containers run from the image defaults and receive `HOST=0.0.0.0`, `PORT=3000`, app vars, `TAKO_BUILD`, and `TAKO_BOOTSTRAP_DATA`.
 
 Use a Tako SDK inside the container so secrets, storage bindings, internal status, and health-probe authentication follow the same contract as native releases. Container HTTP instances receive a persistent data mount and `TAKO_DATA_DIR`. They do not receive fd 3, fd 4, or the internal workflow socket. Plain images may opt out of the SDK contract with `container_options.sdk = false`; see [Container releases](/docker/).
 
@@ -124,17 +131,17 @@ A configured workflow `run` starts a separate container process from the same im
 ## Release Commands
 
 ```toml
-release = "bun run db:migrate"
+release = 'migrations/run.ts "release argument"'
 
 [envs.staging]
 release = ""
 ```
 
-The release command runs once on the leader server after extract and production install but before rolling update. Followers wait for the leader result. If the command fails, times out, or exits by signal, deploy aborts on every server and leaves the old release serving.
+For a Bun app, a JavaScript hook module default-exports a function. The builder accepts `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, and `.cts` hooks, includes the hook in the executable, and passes the configured arguments to the function. Other native hooks use an artifact-relative executable, for example `release = "bin/migrate --apply"`. Shell quoting groups words into literal arguments. Shell expansion and pipelines belong in a custom build or inside the application.
 
-The command runs with the same env as new HTTP instances, plus freshly decrypted secrets as env vars. When the environment binds [hosted databases](/databases/) or [KV stores](/kv/), the command also receives temporary bindings to them in `TAKO_BOOTSTRAP_DATA`, so a migration script reads `tako.db.<binding>` or `tako.kv.<binding>` like the app. With KV bindings it also receives `TAKO_INTERNAL_SOCKET` and `TAKO_APP_NAME`, which KV requests go through. The bindings are revoked when the command finishes. Before the command runs, Tako uploads what each bound database with backups configured has captured and records a restore point before the release, snapshots each bound KV store that changed and has backups configured, then applies the project's [migrations](/databases/#migrations). The hard timeout is 10 minutes.
+The leader runs the packaged hook once per deployment after all target servers prepare their artifacts. A failed or timed-out hook aborts activation. Native hooks receive secrets, storage bindings, and temporary [database](/databases/) and [KV](/kv/) bindings on fd 3. Tako revokes temporary bindings when the command finishes. Before running the hook, Tako records a restore point for databases with backups, snapshots changed KV stores with backups, and applies the project's [migrations](/databases/#migrations).
 
-Release commands, production installs, and container builds retain the last 64 KiB of each output stream for diagnostics. Output is drained throughout execution, including when a command writes binary data.
+The working directory follows the app root. The timeout is ten minutes. Tako retains the last 64 KiB of each output stream for diagnostics and continues draining output through the end of the command.
 
 ## Rolling Updates
 
@@ -142,9 +149,9 @@ For a native rolling update, each server starts the replacement instances while 
 
 Draining an old instance waits up to 30 seconds for its in-flight requests to finish, including streaming responses such as server-sent events, so a finite stream like a token-by-token answer completes before the instance stops. Upgraded WebSocket connections do not hold the drain: once the other requests finish, Tako sends the instance `SIGTERM` and stops it, which closes those sockets, so clients should reconnect; new connections reach the replacement instances. On `SIGTERM` the JavaScript SDK stops accepting connections and lets in-flight requests and streams finish for up to 8 seconds, then closes what remains abruptly, so clients see an error rather than a truncated response that looks complete. Plain fetch handlers cannot accept WebSocket upgrades. Go and Rust apps that serve WebSockets can close them with code `1012` (service restart) on `SIGTERM`; clients should treat it as a signal to reconnect. The process is killed if it has not exited after a grace period (15 seconds for native processes, 10 seconds for containers by default); connections still open then are reset. For long-lived subscriptions, use Tako [channels](/channels/) and [presence](/presence/): their connections terminate at `tako-server` rather than at an app instance, so app deploys do not close them.
 
-Each server retains the original uploaded archive byte-for-byte, alongside release metadata. The active release also has an extracted working directory with installed dependencies. Deployment and rollback temporarily keep both the current and candidate working directories.
+Each server retains the original uploaded archive byte-for-byte, alongside release metadata. For a native release, the active working directory holds the packaged executables and declared files. Deployment and rollback temporarily keep both the current and candidate working directories.
 
-After finalize, inactive working directories are removed once no HTTP instances, draining workflow workers, or Compose containers reference them. Deferred cleanup runs every minute and waits while a standby or server upgrade may still use an older release. A candidate being prepared stays extracted until it is finalized or cleaned up. Dependency-manager caches and container images have separate lifecycles.
+After finalize, inactive working directories are removed once no HTTP instances, draining workflow workers, or Compose containers reference them. Deferred cleanup runs every minute and waits while a standby or server upgrade may still use an older release. A candidate being prepared stays extracted until it is finalized or cleaned up. Container images have a separate lifecycle.
 
 Cleanup moves a directory out of the reusable release path before deleting its contents, so an interruption cannot leave a partially deleted release that a later rollback reuses. Cold-start recovery sweeps abandoned extraction, upload, and deletion staging directories.
 

@@ -12,47 +12,16 @@ use support::{
 
 fn write_failing_bun_app(app_dir: &Path, message: &str) {
     fs::create_dir_all(app_dir.join("src")).unwrap();
-    fs::create_dir_all(app_dir.join("node_modules/tako.sh/dist/entrypoints")).unwrap();
-    fs::write(
-        app_dir.join("package.json"),
-        r#"{"name":"test-app","scripts":{"dev":"bun src/index.ts"}}"#,
-    )
-    .unwrap();
-    fs::write(
-        app_dir.join("node_modules/tako.sh/dist/entrypoints/bun-server.mjs"),
-        "await import(process.argv[2]);",
-    )
-    .unwrap();
-    fs::write(
-        app_dir.join("app.json"),
-        r#"{"protocol_version":0,"runtime":"bun","main":"src/index.ts","idle_timeout":300,"install":"true","start":["bun","{main}"]}"#,
-    )
-    .unwrap();
     fs::write(
         app_dir.join("src/index.ts"),
         format!("throw new Error({message:?});\n"),
     )
     .unwrap();
+    support::package_bun_fixture(app_dir, "src/index.ts", 300);
 }
 
 fn write_flapping_health_bun_app(app_dir: &Path, body: &str) {
     fs::create_dir_all(app_dir.join("src")).unwrap();
-    fs::create_dir_all(app_dir.join("node_modules/tako.sh/dist/entrypoints")).unwrap();
-    fs::write(
-        app_dir.join("package.json"),
-        r#"{"name":"test-app","scripts":{"dev":"bun src/index.ts"}}"#,
-    )
-    .unwrap();
-    fs::write(
-        app_dir.join("node_modules/tako.sh/dist/entrypoints/bun-server.mjs"),
-        "await import(process.argv[2]);",
-    )
-    .unwrap();
-    fs::write(
-        app_dir.join("app.json"),
-        r#"{"protocol_version":0,"runtime":"bun","main":"src/index.ts","idle_timeout":300,"install":"true","start":["bun","{main}"]}"#,
-    )
-    .unwrap();
     fs::write(
         app_dir.join("src/index.ts"),
         format!(
@@ -74,6 +43,7 @@ function signalReady(port) {{
     writeSync(4, `${{port}}\n`);
     closeSync(4);
   }} catch {{}}
+    support::package_bun_fixture(app_dir, "src/index.ts", 300);
 }}
 
 const server = Bun.serve({{
