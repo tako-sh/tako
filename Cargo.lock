@@ -1813,14 +1813,7 @@ dependencies = [
  "zeroize",
 ]
 
-[[package]]
-name = "digest-io"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2de63d600bc7fab91180bc17385f29b342468dc8ef2af09dceba450a293de3da"
-dependencies = [
- "digest 0.11.3",
-]
+
 
 [[package]]
 name = "dirs"
@@ -3722,13 +3715,12 @@ dependencies = [
 
 [[package]]
 name = "limebase"
-version = "0.2.1"
-source = "git+https://github.com/lilienblum/limebase?tag=v0.2.1#af595d2cc978d81dc035ea7f32ee9791257c5a07"
+version = "0.3.0"
+source = "git+https://github.com/lilienblum/limebase?tag=v0.3.0#b543ebafa9d4e0eee29764eb425f8f53f4c681eb"
 dependencies = [
  "anyhow",
  "async-trait",
  "bytes",
- "digest-io",
  "futures-timer",
  "futures-util",
  "hex",
@@ -3739,7 +3731,6 @@ dependencies = [
  "log",
  "object_store",
  "prost 0.14.6",
- "rusqlite",
  "same-file",
  "serde",
  "serde_json",
