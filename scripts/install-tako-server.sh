@@ -1501,13 +1501,14 @@ install_sqlite_runtime() {
 }
 
 install_podman_runtime() {
-  if need_cmd podman; then
-    return
+  if ! need_cmd podman; then
+    echo "Installing Podman runtime"
+    install_pkgs podman
   fi
-
-  echo "Installing Podman runtime"
-  install_pkgs podman
-
+  # Debian and Ubuntu package the rootless mapping helpers separately.
+  if need_cmd apt-get && { ! need_cmd newuidmap || ! need_cmd newgidmap; }; then
+    install_pkgs uidmap
+  fi
   if ! need_cmd podman; then
     echo "error: podman not found after installing package" >&2
     exit 1

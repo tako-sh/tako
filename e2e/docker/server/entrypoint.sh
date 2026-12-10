@@ -21,7 +21,8 @@ if ! getent group tako >/dev/null 2>&1; then
 fi
 
 if ! id -u tako >/dev/null 2>&1; then
-  useradd --system --create-home --home-dir /home/tako --shell /bin/bash --gid tako tako
+  # The fixture creates this account before the installer can allocate its ranges.
+  useradd --system --add-subids-for-system --create-home --home-dir /home/tako --shell /bin/bash --gid tako tako
 fi
 # An unmatchable shadow entry keeps the account available for SSH public keys.
 usermod --password '*' tako
