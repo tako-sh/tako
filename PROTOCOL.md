@@ -16,14 +16,11 @@ Native management requires pinned ML-DSA-65 certificates and TLS 1.3 with
 X25519MLKEM768 and 256-bit traffic ciphers. Classical-only peers fail closed.
 See [Post-quantum security](POST_QUANTUM.md) for native transport and release verification. Membership and network state
 records replicate between servers through Corrosion; clients pull and publish
-records through signed, pinned HTTPS. Secret records are sealed to each reader;
-records of kinds that are not secret, such as database directory records,
-are plaintext. Records of the legacy `backup_key` and `backup_active` kinds,
-which keyed app data archives Tako no longer makes, still decode; nothing reads
-or writes them. A server that cannot open a record yet returns it without the
-reader's key, and the client asks another server for it. Invitations are single-use capabilities consumed by
-their issuing server. Only full
-members read or publish secret records; deploy clients receive none.
+records through signed, pinned HTTPS. Secret records are sealed to each reader.
+Database directory records are plaintext. A server that cannot open a record
+yet returns it without the reader's key, and the client asks another server for
+it. The issuing server consumes each single-use invitation. Only full members
+can read or publish secret records.
 
 A member's `permissions` is `"full"` or `{"deploy": ["app/env", ...]}`. Full
 members (every server, and clients added without `--deploy`) may do everything,
@@ -156,9 +153,9 @@ Management `start` and `stop` carry `{app, service?}`. Omitting `service` select
 
 The Rust development and production proxies own signed `/_tako/storages/<binding>/<key>` GET/PUT routes. The SDK only signs URLs; it does not handle these requests or read/write local storage files. Proxies select the application from its matched route, then validate that app's binding and HMAC before opening storage. The signed payload is `METHOD\nBINDING\nENCODED_KEY\nEXPIRES` using the binding's signing key and HMAC-SHA256.
 
-`tako-storage` delegates object operations to Apache `object_store`. Local roots are in the application's private Tako data area; app-owned data is only a capability-confined migration source. Development roots also include a stable hash of the registration/config identity. Object and directory writes are synced before acknowledgment. Local uploads share the production 128 MiB request-body limit. Storage requests do not require a running app worker.
+`tako-storage` delegates object operations to Apache `object_store`. Local roots are in the application's private Tako data area. Development roots also include a stable hash of the registration/config identity. Object and directory writes are synced before acknowledgment. Local uploads share the production 128 MiB request-body limit. Storage requests do not require a running app worker.
 
-Local binding paths and logical object keys use `object_store::path` encoding in the private filesystem, including during legacy imports. This keeps literal `%`, `#`, and backslash characters distinct from backend staging names. Signed URLs continue to encode the original logical key.
+Local binding paths and logical object keys use `object_store::path` encoding in the private filesystem. This keeps literal `%`, `#`, and backslash characters distinct from backend staging names. Signed URLs continue to encode the original logical key.
 
 ## Health probes
 

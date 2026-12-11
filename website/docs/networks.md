@@ -155,7 +155,7 @@ Network export contains public membership and server trust information. It conta
 
 Network membership grants access according to the device's access level; published secrets are encrypted to authorized device keys. Keep `tako.toml`, including each environment's network ID, in Git. Keep `.tako/` local and ignored. An invitation restores access to the network state, but cannot recover another machine's unpublished drafts. Back up server state and the keys of at least one full client.
 
-See [Secrets](/secrets/) for worktree isolation, publication, and migration from a tracked secret file. Legacy environment-key import/export remains available for migration and explicit recovery; it is no longer the normal new-device workflow.
+See [Secrets](/secrets/) for worktree isolation, publication, and key recovery for local drafts.
 
 ## Recover access
 

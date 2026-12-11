@@ -12,8 +12,6 @@ use tako_core::{StorageBinding, StorageProvider};
 
 #[cfg(feature = "http")]
 pub mod local_http;
-#[cfg(feature = "http")]
-mod migration;
 
 /// A local backend with atomic publication and synced data and directory entries.
 /// The caller must supply a root that untrusted application processes cannot mutate.

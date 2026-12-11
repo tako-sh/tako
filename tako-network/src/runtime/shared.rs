@@ -1,8 +1,8 @@
 use super::*;
 use crate::AppEnv;
 use crate::shared::{
-    LegacyKeyGrant, PUBLICATION_RETRY_SECONDS, RecordAddress, RecordMutation, RecordReceipt,
-    SharedRecord, SharedSnapshot,
+    PUBLICATION_RETRY_SECONDS, RecordAddress, RecordMutation, RecordReceipt, SharedRecord,
+    SharedSnapshot,
 };
 use sha2::{Digest, Sha256};
 
@@ -69,39 +69,23 @@ impl<S: RegistryStore> ServerRuntime<S> {
             return Err(RuntimeError::Conflict("shared state network"));
         }
         let mut observed = SharedSnapshot::empty(self.config.network.id.clone());
-        let mut legacy_grants = Vec::new();
-        let mut seen_ids = std::collections::BTreeSet::new();
         {
             let txn = self.db.begin_read()?;
-            for row in txn.open_table(SHARED_OBSERVED)?.iter()? {
+            let table = txn.open_table(SHARED_OBSERVED)?;
+            for row in table.range(("secret", "")..("secret\0", ""))? {
                 let (key, payload) = row?;
-                let (kind, id) = key.value();
                 let payload = payload.value();
                 if payload.len() > crate::shared::MAX_SHARED_RECORD_BYTES {
                     return Err(RuntimeError::Capacity("observed shared record"));
                 }
-                match kind {
-                    // Record rows keep the `secret` tag they were stored with,
-                    // including plaintext records.
-                    "secret" => {
-                        let record: SharedRecord = serde_json::from_str(payload)?;
-                        seen_ids.insert(record.id.clone());
-                        observed.records.push(record);
-                    }
-                    "grant" => legacy_grants.push((
-                        id.to_owned(),
-                        serde_json::from_str::<LegacyKeyGrant>(payload)?,
-                    )),
-                    _ => return Err(RuntimeError::Invalid("observed shared record kind")),
+                let record: SharedRecord = serde_json::from_str(payload)?;
+                if serde_json::to_string(&record.address)? != key.value().1 {
+                    return Err(RuntimeError::Invalid("observed shared record address"));
                 }
+                observed.records.push(record);
             }
         }
-        seen_ids.extend(snapshot.records.iter().map(|record| record.id.clone()));
         observed.merge(&snapshot)?;
-        for (_, grant) in &legacy_grants {
-            observed.import_grant(grant)?;
-        }
-        observed.validate()?;
         // Repair with the durable current value if replication is temporarily
         // missing it. This cache is one record per address, not a value history.
         let replicated: BTreeMap<_, _> = snapshot
@@ -131,14 +115,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
                     return Err(RuntimeError::Conflict("duplicate current record"));
                 }
             }
-            for (id, grant) in &legacy_grants {
-                if seen_ids.contains(&grant.record) {
-                    table.remove(("grant", id.as_str()))?;
-                }
-            }
         }
-        // The old protocol's commands had no retry deadline and were never
-        // imported from the SQLite journal: new clients replace them.
         txn.commit()?;
         Ok(observed)
     }

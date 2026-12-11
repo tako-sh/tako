@@ -252,28 +252,6 @@ fn a_clean_checkout_follows_its_environment_to_another_network() {
     let current = local::rows(state.values.environments.get("production")).unwrap();
     assert!(unpublished(entry, &current).is_empty());
     assert!(entry.pending.is_empty());
-
-    // An older release published an app data archive key with the
-    // environment's secrets. It is no local row, and no unpublished change.
-    let mut state = state;
-    let key = RowKey {
-        kind: RecordKind::BackupKey,
-        name: "backup-key-0000000000000000".into(),
-    };
-    state
-        .environments
-        .get_mut("production")
-        .unwrap()
-        .base
-        .push(Row {
-            key,
-            value: "sealed".into(),
-            expires_on: None,
-        });
-    write_workspace(&project, &state).unwrap();
-    let state = read_workspace(&project).unwrap();
-    let entry = &state.environments["production"];
-    assert!(unpublished(entry, &current).is_empty());
 }
 
 #[test]
@@ -418,110 +396,7 @@ fn local_writes_reject_stale_editors_and_never_persist_plaintext() {
 }
 
 #[test]
-fn migration_preserves_existing_ciphertext_and_missing_key_never_generates_replacement() {
-    let home = TestHome::new();
-    let project = home.directory.path().join("project");
-    std::fs::create_dir_all(project.join(".tako")).unwrap();
-    let mut legacy = SecretsStore::default();
-    let id = legacy.ensure_env_key_id("production").unwrap();
-    let key = crate::crypto::EncryptionKey::generate().unwrap();
-    legacy
-        .set(
-            "production",
-            "TOKEN",
-            crate::crypto::encrypt("historical", &key).unwrap(),
-        )
-        .unwrap();
-    legacy
-        .save_to_file(project.join(".tako/secrets.json"))
-        .unwrap();
-    let values = load_local(&project).unwrap();
-    assert_eq!(values, legacy);
-    save_local(&project, &values).unwrap();
-    assert_eq!(load_local(&project).unwrap(), legacy);
-    let fixture = fixture();
-    super::super::store_keys(&fixture.profile.request().request_id, &fixture.keys).unwrap();
-    let mut state = read_workspace(&project).unwrap();
-    let cache = SharedSnapshot::empty(fixture.profile.snapshot().network.id.clone());
-    assert!(
-        merge_remote(
-            &mut state,
-            "production",
-            &"demo/production".parse().unwrap(),
-            &fixture.profile,
-            &cache
-        )
-        .is_err()
-    );
-    assert!(
-        !crate::crypto::KeyStore::for_key_id(&id)
-            .unwrap()
-            .key_exists()
-    );
-    assert_eq!(load_local(&project).unwrap(), legacy);
-}
-
-#[test]
-fn migration_checks_legacy_keys_even_when_a_different_local_draft_exists() {
-    let home = TestHome::new();
-    let project = home.directory.path().join("project");
-    std::fs::create_dir_all(project.join(".tako")).unwrap();
-    let legacy_path = project.join(".tako/secrets.json");
-    let mut legacy = SecretsStore::default();
-    let legacy_id = legacy.ensure_env_key_id("production").unwrap();
-    let legacy_key = crate::crypto::EncryptionKey::generate().unwrap();
-    legacy
-        .set(
-            "production",
-            "TOKEN",
-            crate::crypto::encrypt("historical", &legacy_key).unwrap(),
-        )
-        .unwrap();
-    legacy.save_to_file(&legacy_path).unwrap();
-    let original = std::fs::read(&legacy_path).unwrap();
-
-    let mut draft = SecretsStore::default();
-    let draft_id = draft.ensure_env_key_id("production").unwrap();
-    let draft_key = crate::crypto::EncryptionKey::generate().unwrap();
-    crate::crypto::KeyStore::for_key_id(&draft_id)
-        .unwrap()
-        .save_key(&draft_key)
-        .unwrap();
-    draft
-        .set(
-            "production",
-            "TOKEN",
-            crate::crypto::encrypt("local-edit", &draft_key).unwrap(),
-        )
-        .unwrap();
-    save_local(&project, &draft).unwrap();
-    let local_path = SecretsStore::default_path(&project);
-    let local_bytes = std::fs::read(&local_path).unwrap();
-    let recovery = project.join(".tako/secrets.legacy.json");
-
-    assert!(
-        migrate(&project).is_err(),
-        "migration requires the original key"
-    );
-    assert_eq!(std::fs::read(&legacy_path).unwrap(), original);
-    assert_eq!(std::fs::read(&local_path).unwrap(), local_bytes);
-    assert!(!recovery.exists());
-
-    crate::crypto::KeyStore::for_key_id(&legacy_id)
-        .unwrap()
-        .save_key(&legacy_key)
-        .unwrap();
-    migrate(&project).unwrap();
-    assert!(!legacy_path.exists());
-    assert_eq!(std::fs::read(&recovery).unwrap(), original);
-    assert_eq!(
-        decrypted(&load_local(&project).unwrap(), "TOKEN"),
-        "local-edit"
-    );
-}
-
-#[test]
-fn storage_pairs_survive_record_ordering_and_legacy_backup_keys_are_ignored() {
+fn storage_pairs_round_trip_through_local_rows() {
     let key = crate::crypto::EncryptionKey::generate().unwrap();
     let mut values = crate::config::EnvironmentSecrets {
         key_id: "a".repeat(16),
@@ -538,35 +413,13 @@ fn storage_pairs_survive_record_ordering_and_legacy_backup_keys_are_ignored() {
         ),
     };
     values.storages.insert("archive".into(), pair);
-    let mut rows = local::rows(Some(&values)).unwrap();
+    let rows = local::rows(Some(&values)).unwrap();
     assert_eq!(
         rows.values()
             .filter(|row| row.key.kind == RecordKind::Storage)
             .count(),
         1
     );
-    assert_eq!(
-        local::environment(values.key_id.clone(), &rows).unwrap(),
-        values
-    );
-    // Records of app data archive keys, which Tako no longer makes, change nothing.
-    for (kind, name) in [
-        (RecordKind::BackupKey, "backup-key-0000000000000000"),
-        (RecordKind::BackupActive, "active"),
-    ] {
-        let key = RowKey {
-            kind,
-            name: name.into(),
-        };
-        rows.insert(
-            key.clone(),
-            Row {
-                key,
-                value: "value".into(),
-                expires_on: None,
-            },
-        );
-    }
     assert_eq!(
         local::environment(values.key_id.clone(), &rows).unwrap(),
         values
@@ -667,27 +520,4 @@ fn apps_without_network_environments_ignore_unreadable_network_profiles() {
         error.contains(&profile.display().to_string()),
         "error should name the unreadable profile: {error}"
     );
-}
-
-#[test]
-fn local_state_with_archive_backup_keys_still_loads() {
-    let directory = tempfile::TempDir::new().unwrap();
-    let project = directory.path();
-    std::fs::create_dir_all(project.join(".tako")).unwrap();
-    std::fs::write(
-        SecretsStore::default_path(project),
-        serde_json::json!({
-            "values": {
-                "production": {
-                    "key_id": "k1",
-                    "backup_keys": [{"id": "b1", "value": "sealed"}],
-                }
-            },
-            "environments": {},
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let state = read_workspace(project).unwrap();
-    assert_eq!(state.values.environments["production"].key_id, "k1");
 }

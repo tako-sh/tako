@@ -56,51 +56,9 @@ fn lock(project: &Path) -> Result<std::fs::File> {
 fn read_workspace(project: &Path) -> Result<Workspace> {
     let path = SecretsStore::default_path(project);
     if path.try_exists()? {
-        // Persisted commands from the previous protocol have no retry deadline.
-        // Preserve their drafts, but require an explicit retry after upgrade.
-        let mut value: serde_json::Value = super::read_json(&path)?;
-        if let Some(environments) = value
-            .get_mut("environments")
-            .and_then(|v| v.as_object_mut())
-        {
-            for env in environments.values_mut() {
-                if let Some(pending) = env.get_mut("pending").and_then(|v| v.as_array_mut()) {
-                    for command in pending {
-                        if let Some(mutation) =
-                            command.get_mut("mutation").and_then(|v| v.as_object_mut())
-                        {
-                            mutation.entry("expires_at").or_insert(serde_json::json!(0));
-                        }
-                    }
-                }
-            }
-        }
-        let mut workspace: Workspace = serde_json::from_value(value)?;
-        // App data archive keys are no longer local rows, so their last
-        // published copies and queued commands are not unpublished changes.
-        for entry in workspace.environments.values_mut() {
-            entry.base.retain(|row| !retired(row.key.kind));
-            entry
-                .pending
-                .retain(|pending| !retired(pending.mutation.address.kind));
-        }
-        return Ok(workspace);
+        return super::read_json(&path);
     }
-    let legacy = project.join(".tako/secrets.json");
-    let values = if legacy.try_exists()? {
-        SecretsStore::load_from_file(legacy)?
-    } else {
-        SecretsStore::default()
-    };
-    Ok(Workspace {
-        values,
-        ..Default::default()
-    })
-}
-/// Kinds of the removed app data archive keys, which older releases kept
-/// with an environment's secrets.
-fn retired(kind: RecordKind) -> bool {
-    matches!(kind, RecordKind::BackupKey | RecordKind::BackupActive)
+    Ok(Workspace::default())
 }
 
 fn write_workspace(project: &Path, state: &Workspace) -> Result<()> {
@@ -382,10 +340,7 @@ fn merge_remote(
             &record.address.scope == scope
                 && !matches!(
                     record.address.kind,
-                    RecordKind::Database
-                        | RecordKind::DatabaseKey
-                        | RecordKind::BackupKey
-                        | RecordKind::BackupActive
+                    RecordKind::Database | RecordKind::DatabaseKey
                 )
                 && record.address.readable(permissions)
         })
@@ -713,44 +668,3 @@ fn publish_changes(
 
 #[cfg(test)]
 mod tests;
-
-/// Preserve the original ciphertext in an ignored recovery copy before removing
-/// the tracked file. This changes the working tree, never Git history.
-pub(crate) fn migrate(project: &Path) -> Result<()> {
-    let _lock = lock(project)?;
-    let state = read_workspace(project)?;
-    let legacy = project.join(".tako/secrets.json");
-    let legacy_values = if legacy.try_exists()? {
-        Some(SecretsStore::load_from_file(&legacy)?)
-    } else {
-        None
-    };
-    // An existing draft may use a different key. Validate the original file
-    // independently before replacing it with an ignored recovery copy.
-    for values in std::iter::once(&state.values).chain(legacy_values.as_ref()) {
-        for (env, environment) in &values.environments {
-            let rows = local::rows(Some(environment))?;
-            if rows.is_empty() {
-                continue;
-            }
-            let key = crate::commands::secret::load_secret_key(env, values, Some(project))?;
-            for row in rows.values() {
-                local::plaintext(row, &key)?;
-            }
-        }
-    }
-    write_workspace(project, &state)?;
-    if legacy.try_exists()? {
-        let bytes = std::fs::read(&legacy)?;
-        let recovery = project.join(".tako/secrets.legacy.json");
-        if recovery.try_exists()? {
-            if std::fs::read(&recovery)? != bytes {
-                return Err("A different secret recovery copy already exists; preserve it before migrating again".into());
-            }
-        } else {
-            super::write_bytes(&recovery, &bytes, false)?;
-        }
-        std::fs::remove_file(legacy)?;
-    }
-    Ok(())
-}

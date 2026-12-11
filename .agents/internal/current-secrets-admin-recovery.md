@@ -18,9 +18,8 @@ client synchronization over pinned HTTPS. Keep app configuration in Git.
   Expiring mutation capabilities prevent an old retry from becoming a new
   write after its receipt is collected. Expired attempts preserve local drafts
   and require explicit retry as a new operation.
-- Migrate persisted ciphertext and recipient wraps; never discard the only
-  usable wrap for a current value. Backup encryption keys have distinct key IDs
-  and remain live records while retained backups need them.
+- Keep recipient wraps together with the current sealed record. Database
+  snapshot keys have distinct IDs and stay live while retained backups need them.
 
 ## Host administrator recovery
 
@@ -40,7 +39,7 @@ client synchronization over pinned HTTPS. Keep app configuration in Git.
 ## Verification and delivery
 
 Cover overwrite convergence, stale snapshots and deletions, concurrent key
-grants, lost responses, expired retries, persistence migration, repeated updates
+grants, lost responses, expired retries, journal recovery, repeated updates
 beyond the previous history limit, backup key preservation, root-only recovery,
 single-use claims, and recovery followed by revoking the original administrator.
 Run affected Rust tests plus `just test cli` and `just test e2e`. Synchronize

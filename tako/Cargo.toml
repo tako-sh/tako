@@ -105,6 +105,7 @@ zeroize = "1"
 
 # Dev daemon registrations
 redb = "5"
+# SQLite statement boundaries in the database shell.
 rusqlite.workspace = true
 # Hosts local databases for `tako dev` and `tako run`
 tako-db = { path = "../tako-db" }

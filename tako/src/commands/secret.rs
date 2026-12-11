@@ -57,8 +57,6 @@ fn refresh_generated_files_after_secret_change(
 
 #[derive(Subcommand)]
 pub enum SecretCommands {
-    /// Move the old Git-tracked secret file into ignored local state
-    Migrate,
     /// Set a secret (creates or overwrites)
     #[command(visible_alias = "add")]
     Set {
@@ -242,18 +240,6 @@ async fn run_async(
     context: crate::commands::project_context::ProjectContext,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
-        SecretCommands::Migrate => {
-            if output::is_dry_run() {
-                output::dry_run_skip("Migrate tracked secrets to local drafts");
-                return Ok(());
-            }
-            crate::network::secrets::migrate(&context.project_dir)?;
-            output::success("Migrated secrets to this worktree's local drafts");
-            output::hint(
-                "Commit the deletion of .tako/secrets.json. Deploy or run `tako secret sync` to publish the drafts; Git history is unchanged.",
-            );
-            Ok(())
-        }
         SecretCommands::Set {
             name,
             env,

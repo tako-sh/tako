@@ -32,9 +32,6 @@ pub struct EnvironmentSecrets {
     /// Tako/provider credential name to encrypted value.
     #[serde(default)]
     pub credentials: HashMap<String, EncryptedSecretValue>,
-    /// App data archive keys of earlier releases: read and dropped.
-    #[serde(default, rename = "backup_keys", skip_serializing)]
-    pub(crate) legacy_backup_keys: serde::de::IgnoredAny,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -211,13 +208,6 @@ impl SecretsStore {
     pub fn load_for_key_recovery(project_dir: &Path) -> Result<Self> {
         crate::network::secrets::load_local_with_config(project_dir, None, None)
             .map_err(|error| ConfigError::Validation(error.to_string()))
-    }
-
-    /// Load secrets from a specific file
-    pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let content = fs::read_to_string(path.as_ref())
-            .map_err(|e| ConfigError::FileRead(path.as_ref().to_path_buf(), e))?;
-        Self::parse(&content)
     }
 
     /// Parse secrets from JSON content

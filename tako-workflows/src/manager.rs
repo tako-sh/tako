@@ -487,13 +487,8 @@ impl WorkflowManager {
     ) -> Result<PreparedWorkflow, WorkflowManagerError> {
         // Opening the store blocks on the database.
         let build = spec.env.get("TAKO_BUILD").cloned();
-        let legacy = crate::enqueue::legacy::path(&self.data_dir, &store_config.app_id);
         let (db, in_flight) = crate::blocking::run(move || {
             let mut db = RunsDb::open(store_config)?;
-            // Earlier releases kept the app's runs in a file on this server.
-            if legacy.is_file() {
-                db.import_legacy_store(&legacy);
-            }
             db.prepare_schedule_registration(build, activation)?;
             let in_flight = db.in_flight_by_worker();
             Ok::<_, RunsDbError>((db, in_flight))
@@ -1072,12 +1067,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn preparing_a_runtime_imports_this_servers_earlier_store() {
+    async fn preparing_a_runtime_leaves_previous_server_store_untouched() {
         let tmp = tempfile::tempdir().unwrap();
         let (m, store) = manager(tmp.path());
-        let legacy = crate::enqueue::legacy::path(tmp.path(), "shop/production");
-        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        rusqlite::Connection::open(&legacy)
+        let previous = tmp
+            .path()
+            .join("apps/shop/production/data/tako/workflows.sqlite");
+        std::fs::create_dir_all(previous.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(&previous)
             .unwrap()
             .execute_batch(
                 "CREATE TABLE runs (id TEXT PRIMARY KEY, name TEXT NOT NULL, payload TEXT NOT NULL,
@@ -1085,9 +1082,11 @@ mod tests {
                     run_at INTEGER NOT NULL, lease_until INTEGER, worker_id TEXT, last_error TEXT,
                     created_at INTEGER NOT NULL, finished_at INTEGER, result TEXT);
                  INSERT INTO runs VALUES
-                    ('kept', 'work', '{}', 'pending', 0, 3, 10, NULL, NULL, NULL, 10, NULL, NULL);",
+                    ('previous-run', 'work', '{}', 'pending', 0, 3, 10, NULL, NULL, NULL, 10, NULL, NULL);",
             )
             .unwrap();
+        let bytes = std::fs::read(&previous).unwrap();
+
         let prepared = m
             .prepare(
                 store.config("shop/production"),
@@ -1097,8 +1096,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(!legacy.exists());
-        assert!(blocking(|| prepared.db.get_run("kept").unwrap()).is_some());
+
+        assert!(blocking(|| prepared.db.get_run("previous-run").unwrap()).is_none());
+        assert_eq!(std::fs::read(&previous).unwrap(), bytes);
+        assert!(!previous.with_extension("sqlite.imported").exists());
     }
 
     fn invalid_start_spec(cwd: PathBuf) -> WorkerSpec {

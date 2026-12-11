@@ -120,15 +120,6 @@ A lost publication response leaves a durable request to retry. An unconfirmed wr
 
 Worktrees deserve particular attention. A new worktree can start from the machine's published cache, while existing worktrees keep their own drafts. Merging a branch does not carry those drafts into the release checkout. Set required values there, or publish them explicitly before deploying the merged code. Deploying a branch still uses its configured environment; it does not automatically create a branch preview.
 
-For an existing tracked secret file, follow the [migration instructions](/docs/secrets/#migrate-a-tracked-secret-file):
-
-```bash
-tako secret migrate
-tako secret sync --env production
-```
-
-Migration requires the original environment keys, retains an ignored recovery copy, and removes the old working file. Review and commit that deletion. Previous Git commits still contain their encrypted blobs. Older native network identities also require fresh enrollment for this protocol update; secret migration does not upgrade those identities.
-
 Shared state now retains only the current encrypted value per key, with versioned deletion markers and a seven-day retry window for interrupted publications. Backup encryption keys remain separate records by key ID. If every administrator laptop is lost, a surviving server can issue an independent administrator invitation with `sudo tako-server admin invite`. See the [secret storage limits](/docs/secrets/#apply-changes-to-deployed-apps) and [administrator recovery procedure](/docs/networks/#recover-administrator-access). Recovery requires intact server state and keys; shared state still needs backups.
 
 The everyday workflow is smaller: review code and `tako.toml` in Git, enroll machines through invitations, and publish secret edits when they are ready to be shared.

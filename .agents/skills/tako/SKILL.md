@@ -198,13 +198,10 @@ identity, keeping Tako installed for a later `server add`; `--uninstall` also
 removes Tako. It refuses the network's last server without `--yes`; confirm with
 the user before removing one.
 
-For legacy tracked secrets, `secret migrate` requires the original local keys,
-retains an ignored recovery copy, and removes the tracked file. Commit that
-deletion and publish through the intended network. Recover missing original keys
-with `secret key import` before migration; import validates local ciphertext
-without first materializing the shared cache. Do not replace missing keys or
-rewrite history as part of ordinary migration. Database backups do not include
-network membership, shared secret records, or device keys; protect those separately.
+Recover a missing local draft key with `secret key import`. Import validates
+the local ciphertext before installing the key. Database backups cover app
+database contents. Protect network membership, shared records, and device
+keys separately.
 
 Native management uses signed pinned HTTPS without workstation WireGuard, TUN,
 or an SSH agent. Deploy clients (`--deploy app/env`) only release code: they read

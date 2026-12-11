@@ -211,13 +211,13 @@ A deploy that says the network has no KV store with a bound name needs `tako kv 
 
 For values in the network state, check `tako network status --json`, device permissions, and `tako network sync` first. A newly enrolled full client can decrypt the network state; a deploy client cannot decrypt any of it. Unpublished drafts remain on the original worktree.
 
-For a legacy tracked secret file or local encrypted draft with a missing environment key, recover the original key:
+For an encrypted local draft with a missing environment key, recover the original key with:
 
 ```bash
 tako secret key import --env production
 ```
 
-Use `--passphrase --env production` if the original key came from a passphrase. Import validates existing ciphertext before installing the key and does not need to decrypt the shared cache first. Keep the legacy file or local drafts while recovering; generating a replacement key does not decrypt them. Once the original key is available, migrate a tracked file with `tako secret migrate`, then publish with `tako secret sync --env production`.
+Use `--passphrase --env production` if the original key came from a passphrase. Import validates the local ciphertext before installing the key. After recovery, publish with `tako secret sync --env production`.
 
 If Tako reports unpublished secrets for another network or app, this checkout has drafts for the environment's previous network or for another app. Confirm the selected `--config` file and its `[envs.<env>].network`. Publish the drafts with `tako secret sync --env <env> --network <old>`, or remove them; published drafts follow the environment on their own. Files in the same directory share `.tako/` state. See [Move an environment to another network](/secrets/#move-an-environment-to-another-network) and [alternate configurations](/secrets/#use-an-alternate-configuration).
 

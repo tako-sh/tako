@@ -209,7 +209,7 @@ impl ApiServer {
             let stop = stop.clone();
             let store = store.clone();
             let drop_publication = drop_publication.clone();
-            let db = directory.path().join("runtime.db");
+            let db = directory.path().join("runtime.redb");
             std::thread::spawn(move || {
                 use openssl::ssl::{SslAcceptor, SslFiletype, SslMethod};
                 let mut tls =
@@ -405,7 +405,7 @@ impl Drop for ApiServer {
 }
 
 #[test]
-fn cached_network_secrets_do_not_block_legacy_key_recovery() {
+fn cached_network_secrets_do_not_block_draft_key_recovery() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
     let server = ApiServer::new();
@@ -429,7 +429,7 @@ fn cached_network_secrets_do_not_block_legacy_key_recovery() {
     ] {
         let project = server.project(name);
         let config = fs::read(project.join("tako.toml")).unwrap();
-        // Model a pre-migration checkout with a key originally stored elsewhere.
+        // Create a local draft before selecting a network.
         fs::write(
             project.join("tako.toml"),
             "name='demo'\n[envs.production]\nroute='demo.example.test'\n",
@@ -453,7 +453,7 @@ fn cached_network_secrets_do_not_block_legacy_key_recovery() {
         server.ok(
             &server.owner_home,
             &project,
-            &["secret", "set", "LEGACY", "--env", "production"],
+            &["secret", "set", "LOCAL", "--env", "production"],
             Some("recovered-local"),
         );
         let local = project.join(".tako/state.local.json");
@@ -468,9 +468,6 @@ fn cached_network_secrets_do_not_block_legacy_key_recovery() {
             }))
             .unwrap(),
         );
-        let legacy = serde_json::to_vec(values).unwrap();
-        fs::write(project.join(".tako/secrets.json"), &legacy).unwrap();
-        fs::remove_file(local).unwrap();
         fs::remove_file(&key_path).unwrap();
         fs::write(project.join("tako.toml"), config).unwrap();
 
@@ -492,21 +489,16 @@ fn cached_network_secrets_do_not_block_legacy_key_recovery() {
             }),
         );
         assert!(key_path.is_file());
-        assert_eq!(
-            fs::read(project.join(".tako/secrets.json")).unwrap(),
-            legacy
-        );
-        server.ok(&server.owner_home, &project, &["secret", "migrate"], None);
         server.ok(
             &server.owner_home,
             &project,
             &["secret", "sync", "--env", "production"],
             None,
         );
-        let migrated: serde_json::Value =
+        let synced: serde_json::Value =
             serde_json::from_slice(&fs::read(project.join(".tako/state.local.json")).unwrap())
                 .unwrap();
-        let env = &migrated["values"]["production"];
+        let env = &synced["values"]["production"];
         let local_key = fs::read_to_string(
             server
                 .owner_home
@@ -514,7 +506,7 @@ fn cached_network_secrets_do_not_block_legacy_key_recovery() {
                 .join(env["key_id"].as_str().unwrap()),
         )
         .unwrap();
-        for (name, expected) in [("LEGACY", "recovered-local"), ("REMOTE", "published")] {
+        for (name, expected) in [("LOCAL", "recovered-local"), ("REMOTE", "published")] {
             let ciphertext = env["app"][name]["value"].as_str().unwrap();
             assert!(
                 super::secret_commands::decrypt_test_secret(ciphertext, &local_key) == expected

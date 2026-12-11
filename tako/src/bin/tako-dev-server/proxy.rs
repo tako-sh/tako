@@ -577,7 +577,6 @@ mod tests {
             "app",
             tako_storage::local_http::LocalStorage {
                 root: dir.path().join("private/objects"),
-                legacy_root: dir.path().join("app"),
                 bindings: HashMap::from([(
                     "uploads".into(),
                     tako_core::StorageBinding {

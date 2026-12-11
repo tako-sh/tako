@@ -255,7 +255,7 @@ fn test_secret_set_requires_env_when_non_interactive() {
         combined
     );
     assert!(
-        !project_dir.join(".tako").join("secrets.json").exists(),
+        !project_dir.join(".tako").join("state.local.json").exists(),
         "secrets file should not be created before environment selection completes"
     );
 }
@@ -278,15 +278,11 @@ fn test_secret_key_import_reads_bundle_from_stdin() {
     let key_id = "0123456789abcdef";
     fs::create_dir_all(project_dir.join(".tako")).unwrap();
     fs::write(
-        project_dir.join(".tako").join("secrets.json"),
-        format!(
-            r#"{{
-  "production": {{
-"key_id": "{key_id}",
-"app": {{}}
-  }}
-}}"#
-        ),
+        project_dir.join(".tako").join("state.local.json"),
+        serde_json::json!({
+            "values": { "production": { "key_id": key_id, "app": {} } },
+        })
+        .to_string(),
     )
     .unwrap();
 
@@ -343,15 +339,11 @@ fn test_secret_key_import_accepts_env_for_exported_key() {
     let key_id = "0123456789abcdef";
     fs::create_dir_all(project_dir.join(".tako")).unwrap();
     fs::write(
-        project_dir.join(".tako").join("secrets.json"),
-        format!(
-            r#"{{
-  "production": {{
-"key_id": "{key_id}",
-"app": {{}}
-  }}
-}}"#
-        ),
+        project_dir.join(".tako").join("state.local.json"),
+        serde_json::json!({
+            "values": { "production": { "key_id": key_id, "app": {} } },
+        })
+        .to_string(),
     )
     .unwrap();
 

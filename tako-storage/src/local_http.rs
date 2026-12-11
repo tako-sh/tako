@@ -28,22 +28,19 @@ pub const MAX_BODY_BYTES: u64 = 128 * 1024 * 1024;
 pub struct LocalStorage {
     pub bindings: HashMap<String, StorageBinding>,
     pub root: PathBuf,
-    pub legacy_root: PathBuf,
 }
 
 impl LocalStorage {
     pub async fn serve(&self, session: &mut Session) -> Result<bool> {
-        serve(session, &self.bindings, &self.root, &self.legacy_root).await
+        serve(session, &self.bindings, &self.root).await
     }
 }
 
 /// Serve one local-storage request using the matched app's bindings and private data root.
-/// Existing SDK files are imported from `legacy_root` before the first operation.
 pub async fn serve(
     session: &mut Session,
     bindings: &HashMap<String, StorageBinding>,
     root: &Path,
-    legacy_root: &Path,
 ) -> Result<bool> {
     let uri = session.req_header().uri.clone();
     let Some(rest) = uri.path().strip_prefix(PREFIX) else {
@@ -110,15 +107,9 @@ pub async fn serve(
     }
     let binding = binding.clone();
     let root: PathBuf = root.into();
-    let legacy_root: PathBuf = legacy_root.into();
-    let store = tokio::task::spawn_blocking(move || {
-        let relative = crate::required(&binding.path, "path")?;
-        crate::validate_relative(relative)?;
-        crate::migration::prepare(&root, &legacy_root, relative)?;
-        crate::from_binding(&binding, &root)
-    })
-    .await
-    .map_err(internal)?;
+    let store = tokio::task::spawn_blocking(move || crate::from_binding(&binding, &root))
+        .await
+        .map_err(internal)?;
     let store = match store {
         Ok(store) => store,
         Err(error) => {

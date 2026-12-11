@@ -73,7 +73,7 @@ pub fn post(path: &str, body: &Value) -> RuntimeResult<Vec<u8>> {
         let db = db.borrow();
         match path {
             "/v1/queries" => {
-                let mut statement = db.prepare(body[0].as_str().unwrap())?;
+                let mut statement = db.prepare(body[0].as_str().unwrap()).unwrap();
                 let values: Vec<rusqlite::types::Value> = body[1]
                     .as_array()
                     .unwrap()
@@ -86,25 +86,27 @@ pub fn post(path: &str, body: &Value) -> RuntimeResult<Vec<u8>> {
                         }
                     })
                     .collect();
-                let rows = statement.query_map(rusqlite::params_from_iter(values), |r| {
-                    Ok(vec![
-                        r.get::<_, String>(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                    ])
-                })?;
+                let rows = statement
+                    .query_map(rusqlite::params_from_iter(values), |r| {
+                        Ok(vec![
+                            r.get::<_, String>(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                        ])
+                    })
+                    .unwrap();
                 let mut bytes =
                     b"{\"columns\":[\"kind\",\"record_id\",\"digest\",\"payload\"]}\n".to_vec();
                 for (i, row) in rows.enumerate() {
-                    serde_json::to_writer(&mut bytes, &json!({"row": [i + 1, row?]}))?;
+                    serde_json::to_writer(&mut bytes, &json!({"row": [i + 1, row.unwrap()]}))?;
                     bytes.push(b'\n');
                 }
                 bytes.extend_from_slice(b"{\"eoq\":{}}\n");
                 Ok(bytes)
             }
             "/v1/transactions" => {
-                let transaction = db.unchecked_transaction()?;
+                let transaction = db.unchecked_transaction().unwrap();
                 let mut results = Vec::new();
                 for statement in body.as_array().unwrap() {
                     let values: Vec<&str> = statement[1]
@@ -113,13 +115,15 @@ pub fn post(path: &str, body: &Value) -> RuntimeResult<Vec<u8>> {
                         .iter()
                         .map(|v| v.as_str().unwrap())
                         .collect();
-                    let affected = transaction.execute(
-                        statement[0].as_str().unwrap(),
-                        rusqlite::params_from_iter(values),
-                    )?;
+                    let affected = transaction
+                        .execute(
+                            statement[0].as_str().unwrap(),
+                            rusqlite::params_from_iter(values),
+                        )
+                        .unwrap();
                     results.push(json!({"rows_affected": affected}));
                 }
-                transaction.commit()?;
+                transaction.commit().unwrap();
                 Ok(serde_json::to_vec(&json!({"results": results}))?)
             }
             _ => panic!("unexpected adapter path: {path}"),

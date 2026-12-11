@@ -359,7 +359,6 @@ pub(super) async fn register_app(
                         .join(hex::encode(Sha256::digest(identity.as_bytes())))
                         .join("objects")
                 },
-                legacy_root: data_dir,
             },
         );
         if let Some(ref mut mdns) = s.mdns {
