@@ -16,6 +16,7 @@ use rusqlite::types::{ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{OpenFlags, ffi};
 
 use crate::proto::{Col, DescribeParam, DescribeResult, Error, NamedArg, StmtResult, Value};
+use crate::response_budget::{Budget, col_size, escaped_len};
 
 /// How often (in virtual machine instructions) the statement deadline is checked.
 const PROGRESS_INTERVAL: i32 = 1_000;
@@ -78,124 +79,6 @@ impl Default for EngineConfig {
 pub enum Args<'a> {
     Positional(&'a [Value]),
     Named(&'a [NamedArg]),
-}
-
-/// Bounds the encoded size of one response and, when the response shares a
-/// host's buffer budget, reserves its bytes there as they are charged.
-pub struct Budget {
-    remaining: usize,
-    shared: Option<Shared>,
-}
-
-/// Bytes reserved from a host's buffer budget for one response.
-struct Shared {
-    semaphore: Arc<tokio::sync::Semaphore>,
-    held: Option<tokio::sync::OwnedSemaphorePermit>,
-    /// Reserved but not yet charged.
-    spare: usize,
-    exhausted: bool,
-}
-
-/// Bytes reserved from the host at a time, so small rows do not each take
-/// the semaphore.
-const SHARED_CHUNK: usize = 64 * 1024;
-
-impl Budget {
-    pub fn new(limit: usize) -> Self {
-        Self {
-            remaining: limit,
-            shared: None,
-        }
-    }
-
-    /// A budget whose charges also reserve bytes from `semaphore`, without
-    /// waiting: a charge fails when the host has no bytes left.
-    pub(crate) fn shared(limit: usize, semaphore: Arc<tokio::sync::Semaphore>) -> Self {
-        Self {
-            remaining: limit,
-            shared: Some(Shared {
-                semaphore,
-                held: None,
-                spare: 0,
-                exhausted: false,
-            }),
-        }
-    }
-
-    pub(crate) fn charge(&mut self, bytes: usize) -> bool {
-        let Some(remaining) = self.remaining.checked_sub(bytes) else {
-            return false;
-        };
-        if let Some(shared) = &mut self.shared
-            && !shared.reserve(bytes)
-        {
-            return false;
-        }
-        self.remaining = remaining;
-        true
-    }
-
-    /// Charges only this response's own limit, for results that must be
-    /// returned although the host has no bytes left.
-    pub(crate) fn charge_unshared(&mut self, bytes: usize) -> bool {
-        let Some(remaining) = self.remaining.checked_sub(bytes) else {
-            return false;
-        };
-        self.remaining = remaining;
-        true
-    }
-
-    /// A charge failed because the host had no bytes left, rather than
-    /// because this response reached its own limit.
-    pub(crate) fn host_exhausted(&self) -> bool {
-        self.shared.as_ref().is_some_and(|shared| shared.exhausted)
-    }
-
-    /// The bytes reserved from the host for what was charged. Holding the
-    /// permit keeps them reserved, until the response has been sent.
-    pub(crate) fn into_reservation(self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        let mut shared = self.shared?;
-        let mut held = shared.held.take()?;
-        // Return what was reserved ahead but never charged.
-        if shared.spare > 0 {
-            drop(held.split(shared.spare));
-        }
-        Some(held)
-    }
-}
-
-impl Shared {
-    fn reserve(&mut self, bytes: usize) -> bool {
-        if self.exhausted {
-            return false;
-        }
-        if let Some(spare) = self.spare.checked_sub(bytes) {
-            self.spare = spare;
-            return true;
-        }
-        let need = bytes - self.spare;
-        // Ask for a chunk, and settle for exactly what is needed.
-        let permit = [need.max(SHARED_CHUNK), need]
-            .into_iter()
-            .filter_map(|ask| u32::try_from(ask).ok().map(|n| (ask, n)))
-            .find_map(|(ask, n)| {
-                self.semaphore
-                    .clone()
-                    .try_acquire_many_owned(n)
-                    .ok()
-                    .map(|permit| (ask, permit))
-            });
-        let Some((ask, permit)) = permit else {
-            self.exhausted = true;
-            return false;
-        };
-        match &mut self.held {
-            Some(held) => held.merge(permit),
-            None => self.held = Some(permit),
-        }
-        self.spare = ask - need;
-        true
-    }
 }
 
 /// Empties a database in place: drops every table, view, and trigger and
@@ -891,13 +774,6 @@ impl PendingColumns<'_> {
     }
 }
 
-/// The JSON size of one column: an upper bound for its fixed fields, and the
-/// exact length of its name and declared type.
-pub(crate) fn col_size(name: Option<&str>, decltype: Option<&str>) -> usize {
-    let text = |text: Option<&str>| text.map_or(4, escaped_len) + 2;
-    32 + text(name) + text(decltype)
-}
-
 fn columns_size(stmt: &rusqlite::Statement<'_>) -> usize {
     stmt.columns()
         .map(|column| col_size(Some(column.name()), column.decl_type()))
@@ -1306,20 +1182,6 @@ fn value_size(value: ValueRef<'_>) -> usize {
             },
             ValueRef::Blob(blob) => blob.len().div_ceil(3) * 4,
         }
-}
-
-/// Length of `text` as a JSON string body: quotes and backslashes take two
-/// bytes, control characters two or six.
-pub(crate) fn escaped_len(text: &str) -> usize {
-    text.len()
-        + text
-            .bytes()
-            .map(|byte| match byte {
-                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 1,
-                0x00..=0x1f => 5,
-                _ => 0,
-            })
-            .sum::<usize>()
 }
 
 /// PRAGMAs that only read schema or run checks, with or without an argument.

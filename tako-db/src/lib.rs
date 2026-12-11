@@ -14,6 +14,7 @@ mod host;
 pub mod http;
 pub mod migrate;
 pub mod proto;
+mod response_budget;
 #[cfg(feature = "testing")]
 pub mod testing;
 

@@ -17,8 +17,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::engine::{Args, Budget, Connection, EngineConfig};
+use crate::engine::{Args, Connection, EngineConfig};
 use crate::proto::Value;
+use crate::response_budget::Budget;
 
 const TABLE: &str = "CREATE TABLE IF NOT EXISTS _tako_migrations (\
     app TEXT NOT NULL, \

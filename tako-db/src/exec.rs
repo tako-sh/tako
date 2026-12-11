@@ -3,12 +3,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::engine::{self, Args, Budget};
+use crate::engine::{self, Args};
 use crate::host::{Database, Stream};
 use crate::proto::{
     Batch, BatchCond, BatchResult, CursorEntry, Error, Stmt, StmtResult, StreamRequest,
     StreamResponse, StreamResult, Version,
 };
+use crate::response_budget::{Budget, escaped_len};
 
 /// Limits applied while executing.
 #[derive(Clone, Copy, Debug)]
@@ -285,7 +286,7 @@ const FRAMING: usize = 64;
 
 fn error_size(error: &Error) -> usize {
     FRAMING
-        + engine::escaped_len(&error.message)
+        + escaped_len(&error.message)
         + error.code.len()
         + error.extended_code.as_deref().map_or(0, str::len)
 }
