@@ -12,7 +12,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use clap::{Args, Subcommand};
 use serde::de::DeserializeOwned;
 use tako_core::{
-    Command, DatabaseEngine, DatabaseInfo, DatabaseSnapshot, Response, SnapshotReason,
+    Command, DatabaseEngine, DatabaseInfo, DatabaseRestoreTarget, DatabaseSnapshot, Response,
+    SnapshotReason,
 };
 
 use crate::commands::project_context;
@@ -22,13 +23,11 @@ use crate::management_http::ManagementClient;
 use crate::network::databases::DatabaseRecord;
 use crate::output;
 
-mod shell;
+mod query;
 pub(crate) mod target;
 pub(crate) mod transfer;
 
 use target::{Home, resolve_home};
-
-mod at;
 
 #[derive(Args)]
 pub struct DbArgs {
@@ -57,12 +56,12 @@ pub enum DbCommands {
         name: Option<String>,
     },
 
-    /// Run SQL against a database
-    Shell {
+    /// Run one SQL statement against a database
+    Query {
         /// Database name
         name: String,
-        /// SQL to run instead of opening an interactive shell
-        sql: Option<String>,
+        /// SQL statement to run
+        sql: String,
     },
 
     /// Create, list, and apply SQL migrations
@@ -75,7 +74,7 @@ pub enum DbCommands {
         name: String,
     },
 
-    /// List a database's restore points and the time it can be restored to
+    /// List a database's restore points
     Backups {
         /// Database name
         name: String,
@@ -85,7 +84,7 @@ pub enum DbCommands {
     #[command(group(
         clap::ArgGroup::new("point")
             .required(true)
-            .args(["latest", "snapshot", "at"])
+            .args(["latest", "snapshot"])
     ))]
     Restore {
         /// Database name
@@ -96,9 +95,6 @@ pub enum DbCommands {
         /// Restore point ID from `tako db backups`
         #[arg(long)]
         snapshot: Option<String>,
-        /// Restore the state at this time: `2026-11-23 10:15` (local time), RFC 3339, or an age such as `15m`, `2h` or `1d`
-        #[arg(long, value_name = "TIME")]
-        at: Option<String>,
         /// Recover onto another server, which becomes the database's server
         #[arg(long)]
         server: Option<String>,
@@ -714,11 +710,11 @@ async fn run_async(
             let ctx = Context::load(config_path, network).await?;
             status(&ctx, name.as_deref(), DatabaseEngine::Sqlite).await
         }
-        DbCommands::Shell { name, sql } => {
+        DbCommands::Query { name, sql } => {
             let ctx = Context::load(config_path, network).await?;
             ctx.require_admin()?;
             let (_, home) = ctx.database(&name)?;
-            shell::run(&home, &name, sql).await
+            query::run(&home, &name, &sql).await
         }
         DbCommands::Migration(command) => match command {
             MigrationCommands::New { name, binding } => {
@@ -751,19 +747,14 @@ async fn run_async(
             name,
             latest: _,
             snapshot,
-            at,
             server,
             yes,
         } => {
-            let at = at
-                .map(|at| at::parse_at(&at, chrono::Utc::now(), &chrono::Local))
-                .transpose()?;
             let ctx = Context::load(config_path, network).await?;
             restore(
                 &ctx,
                 &name,
                 snapshot,
-                at,
                 server.as_deref(),
                 yes,
                 DatabaseEngine::Sqlite,
@@ -1301,32 +1292,16 @@ pub(crate) async fn backups(
     )
     .await?;
     let snapshots: Vec<DatabaseSnapshot> = serde_json::from_value(value["snapshots"].clone())?;
-    let windows = value["windows"].as_array().cloned().unwrap_or_default();
     if output::is_json() {
         return output::json_result(serde_json::json!({
             "ok": true,
             "command": command_name(engine),
             "database": name,
-            "windows": windows,
             "snapshots": snapshots,
         }));
     }
-    if snapshots.is_empty() && windows.is_empty() {
-        output::info(&format!("{name} has no backups yet."));
-        return Ok(());
-    }
-    // The newest window holds the current history; older ones end where the
-    // database moved or was replaced from elsewhere.
-    if let Some(current) = windows.last() {
-        let time = |key: &str| format_time(current[key].as_i64().unwrap_or(0).max(0) as u64 / 1000);
-        output::section(&format!("Point-in-time restore of {name}"));
-        output::bullet(&format!(
-            "Any moment from {} to {} (`tako db restore {name} --at <time>`)",
-            time("from_unix_ms"),
-            time("to_unix_ms")
-        ));
-    }
     if snapshots.is_empty() {
+        output::info(&format!("{name} has no backups yet."));
         return Ok(());
     }
     output::section(&format!("Restore points of {name}"));
@@ -1356,7 +1331,6 @@ pub(crate) async fn restore(
     ctx: &Context,
     name: &str,
     snapshot: Option<String>,
-    at_unix_ms: Option<i64>,
     server: Option<&str>,
     yes: bool,
     engine: DatabaseEngine,
@@ -1372,10 +1346,13 @@ pub(crate) async fn restore(
     let home_name = home
         .as_ref()
         .map_or("its removed server", |home| home.name.as_str());
-    let which = match (&snapshot, at_unix_ms) {
-        (Some(snapshot), _) => format!("restore point {snapshot}"),
-        (None, Some(at)) => format!("its state at {}", at::describe(at)),
-        (None, None) => "its newest backed-up state".to_owned(),
+    let restore_point = snapshot.map_or(
+        DatabaseRestoreTarget::Latest,
+        DatabaseRestoreTarget::Snapshot,
+    );
+    let which = match &restore_point {
+        DatabaseRestoreTarget::Snapshot(snapshot) => format!("restore point {snapshot}"),
+        DatabaseRestoreTarget::Latest => "its newest backed-up state".to_owned(),
     };
     if moving {
         output::warning(&format!(
@@ -1481,8 +1458,7 @@ pub(crate) async fn restore(
                 &target,
                 Command::RestoreDatabase {
                     name: name.to_owned(),
-                    snapshot: snapshot.clone(),
-                    at_unix_ms,
+                    target: restore_point,
                     backup_key_base64: Some(backup_key.clone()),
                 },
             )

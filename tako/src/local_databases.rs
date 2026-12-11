@@ -523,8 +523,8 @@ db = { main = "shop-staging", events = "events" }
         );
     }
 
-    #[test]
-    fn custom_environment_migrates_isolated_files_without_fallback_bindings() {
+    #[tokio::test]
+    async fn custom_environment_migrates_isolated_files_without_fallback_bindings() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().canonicalize().unwrap();
         let cfg = config(
@@ -547,23 +547,32 @@ route = "empty.test"
         .unwrap();
         migrate_environment(&project, &cfg, "development").unwrap();
         let dev_file = &dev_files(&project, &cfg, "development")["main"];
-        let dev = rusqlite::Connection::open(dev_file).unwrap();
-        dev.execute("INSERT INTO items VALUES ('keep')", [])
+        let host = DatabaseHost::new(HostConfig::default());
+        let dev = DatabaseId::parse("development").unwrap();
+        host.register(dev.clone(), PathBuf::from(dev_file)).unwrap();
+        host.admin_query(&dev, "INSERT INTO items VALUES ('keep')".into(), 1)
+            .await
             .unwrap();
         migrate_environment(&project, &cfg, "test-e2e").unwrap();
         let test_files = dev_files(&project, &cfg, "test-e2e");
         assert_eq!(test_files.len(), 1);
         assert_ne!(&test_files["main"], dev_file);
-        let test = rusqlite::Connection::open(&test_files["main"]).unwrap();
+        let test = DatabaseId::parse("test-e2e").unwrap();
+        host.register(test.clone(), PathBuf::from(&test_files["main"]))
+            .unwrap();
         assert_eq!(
-            test.query_row("SELECT count(*) FROM items", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            0
+            host.admin_query(&test, "SELECT count(*) FROM items".into(), 1)
+                .await
+                .unwrap()
+                .rows,
+            vec![vec![tako_db::Value::Integer(0)]]
         );
         assert_eq!(
-            dev.query_row("SELECT value FROM items", [], |row| row.get::<_, String>(0))
-                .unwrap(),
-            "keep"
+            host.admin_query(&dev, "SELECT value FROM items".into(), 1)
+                .await
+                .unwrap()
+                .rows,
+            vec![vec![tako_db::Value::Text("keep".into())]]
         );
         assert!(dev_files(&project, &cfg, "empty").is_empty());
     }

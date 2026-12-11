@@ -190,40 +190,7 @@ async fn a_new_owner_starts_above_a_stale_owner_that_keeps_uploading() -> Result
 }
 
 #[tokio::test]
-async fn a_time_restores_the_newest_capture_at_or_before_it() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let database = dir.path().join("app.sqlite");
-    let spool = dir.path().join("spool");
-    let remote = Arc::new(Remote::new(&dir.path().join("remote"))?);
-    let replica = replica(remote)?;
-    let mut writer = Process::start("writer", &database, &spool)?;
-    let mut capture = Capture::open(&database, &spool, 0)?;
-    capture.snapshot()?;
-    replica.upload(&spool).await?;
-    let mut times = Vec::new();
-    for batch in 0..4 {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        writer.request(&inserts(batch * 5 + 1, batch * 5 + 5))?;
-        capture.sync()?;
-        times.push(((batch + 1) * 5, chrono_millis()));
-        replica.upload(&spool).await?;
-    }
-    for (rows, at) in times {
-        let output = dir.path().join(format!("{rows}.sqlite"));
-        restore(&replica, Target::Time(at), &output).await?;
-        verify(&output, rows)?;
-    }
-    let segments = replica.segments().await?;
-    let error = Replica::resolve(&segments, Target::Time(0)).unwrap_err();
-    assert!(
-        error.downcast_ref::<tako_backup::TooEarly>().is_some(),
-        "{error}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_time_restores_from_a_base_uploaded_long_after_its_capture() -> Result<()> {
+async fn restores_from_a_base_uploaded_long_after_its_capture() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let database = dir.path().join("app.sqlite");
     let spool = dir.path().join("spool");
@@ -250,11 +217,11 @@ async fn a_time_restores_from_a_base_uploaded_long_after_its_capture() -> Result
         .find(|stored| stored.txid() == base)
         .unwrap();
     assert!(stored.captured_at_ms <= base_at && stored.uploaded_at_ms > between);
-    let output = dir.path().join("between.sqlite");
-    restore(&replica, Target::Time(between), &output).await?;
+    let output = dir.path().join("latest.sqlite");
+    restore(&replica, Target::Latest, &output).await?;
     verify(&output, 6)?;
     let early = dir.path().join("early.sqlite");
-    restore(&replica, Target::Time(base_at), &early).await?;
+    restore(&replica, Target::Txid(base), &early).await?;
     verify(&early, 3)?;
     drop(capture);
     drop(writer);

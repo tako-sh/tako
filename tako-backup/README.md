@@ -46,10 +46,9 @@ history and a fenced one stops uploading.
   history. A previous owner that keeps uploading for a while (a server the
   database moved away from) never shares a transaction ID with it, so no
   restore chain mixes the two.
-- A restore targets the latest transaction, a transaction ID, or a time: the
-  newest capture at or before it, found from the capture times in the
-  listing without downloading anything. It downloads only the segments it
-  needs, verifies their checksums, and never replaces an existing file.
+- A restore targets the latest transaction or a transaction ID. It downloads
+  only the segments it needs, verifies their checksums, and never replaces
+  an existing file.
 - Retention keeps every transaction of the last **seven days**: from the newest
   base captured before then, everything stays. Older bases the caller keeps
   (long-term full snapshots) stay with their points; the rest is deleted,

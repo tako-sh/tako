@@ -732,7 +732,7 @@ run_database_checks() {
     jq -e '.databases[0].status.remote_grants | index("cw-e2e/production") != null' "$status_json" >/dev/null
   fi
 
-  if ! "${tako[@]}" --json db shell messages "SELECT count(*) AS n FROM messages" \
+  if ! "${tako[@]}" --json db query messages "SELECT count(*) AS n FROM messages" \
     >"$query_json" 2>"$log"; then
     cat "$log" "$query_json" >&2 || true
     exit 1

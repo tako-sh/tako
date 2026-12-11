@@ -91,6 +91,14 @@ pub fn validate_database_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// Selects the latest uploaded state or a specific backup.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseRestoreTarget {
+    Latest,
+    Snapshot(String),
+}
+
 /// What a hosted database is.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]

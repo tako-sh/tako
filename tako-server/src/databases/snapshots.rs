@@ -995,7 +995,7 @@ pub(crate) async fn list_command(
     let snapshots: Vec<DatabaseSnapshot> =
         list(&stored).await?.iter().map(Snapshot::listed).collect();
     // A KV store has no continuous history to restore into.
-    Ok(serde_json::json!({"database": stored.name, "windows": [], "snapshots": snapshots}))
+    Ok(serde_json::json!({"database": stored.name, "snapshots": snapshots}))
 }
 
 /// Which snapshots retention keeps: the newest overall, the newest one a

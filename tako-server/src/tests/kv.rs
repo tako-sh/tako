@@ -7,7 +7,7 @@ use crate::isolation::fixture::TestDataDir as TempDir;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::json;
-use tako_core::{DatabaseBinding, DatabaseEngine, KvRequest};
+use tako_core::{DatabaseBinding, DatabaseEngine, DatabaseRestoreTarget, KvRequest};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 const GENERATION: &str = "0123456789abcdef0123456789abcdef";
@@ -314,8 +314,7 @@ async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
         &state,
         Command::RestoreDatabase {
             name: "sessions".into(),
-            snapshot: Some(first.clone()),
-            at_unix_ms: None,
+            target: DatabaseRestoreTarget::Snapshot(first.clone()),
             backup_key_base64: None,
         },
     )
@@ -354,8 +353,7 @@ async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
         &state,
         Command::RestoreDatabase {
             name: "sessions".into(),
-            snapshot: None,
-            at_unix_ms: None,
+            target: DatabaseRestoreTarget::Latest,
             backup_key_base64: None,
         },
     )

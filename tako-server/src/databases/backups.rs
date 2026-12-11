@@ -1356,8 +1356,7 @@ pub(crate) async fn stop_all(state: &ServerState) {
         .await;
 }
 
-/// Every full image and named transaction of a database, with the windows of
-/// restorable time.
+/// Every full image and named transaction of a database.
 pub(crate) async fn list_command(
     state: &ServerState,
     id: &str,
@@ -1377,21 +1376,6 @@ pub(crate) async fn list_command(
         Ok((segments, points))
     })
     .await?;
-    // Captures can be uploaded long after they were captured, when storage
-    // was unavailable: the bounds are the capture times `restore --at` goes
-    // by.
-    let windows: Vec<serde_json::Value> = tako_backup::windows(&segments)
-        .iter()
-        .map(|window| {
-            let (first, last) = (window.first(), window.last());
-            serde_json::json!({
-                "from_transaction": first.txid(),
-                "to_transaction": last.txid(),
-                "from_unix_ms": first.captured_at_ms,
-                "to_unix_ms": last.captured_at_ms,
-            })
-        })
-        .collect();
     let mut snapshots = snapshots(&segments, &points);
     snapshots.sort_by(|a, b| {
         (b.created_at_unix_secs, b.id.parse::<u64>().unwrap_or(0))
@@ -1399,27 +1383,8 @@ pub(crate) async fn list_command(
     });
     Ok(serde_json::json!({
         "database": stored.name,
-        "windows": windows,
         "snapshots": snapshots,
     }))
-}
-
-/// A Unix-millisecond time in UTC, for messages.
-fn format_ms(at_ms: i64) -> String {
-    time::OffsetDateTime::from_unix_timestamp(at_ms.div_euclid(1000)).map_or_else(
-        |_| format!("{at_ms} (Unix ms)"),
-        |at| {
-            format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
-                at.year(),
-                at.month() as u8,
-                at.day(),
-                at.hour(),
-                at.minute(),
-                at.second()
-            )
-        },
-    )
 }
 
 /// Full images and named transactions, one entry per transaction and
@@ -1692,16 +1657,7 @@ async fn restore_from(
     })
     .await?;
     let txid = Replica::resolve(&segments, target)
-        .map_err(
-            |error| match error.downcast_ref::<tako_backup::TooEarly>() {
-                Some(early) => format!(
-                    "{error}; the earliest restorable time is {}",
-                    format_ms(early.earliest_ms)
-                ),
-                None => format!("{error:#}"),
-            },
-        )
-        .map_err(|e| format!("Cannot restore {}: {e}.", stored.name))?;
+        .map_err(|error| format!("Cannot restore {}: {error:#}.", stored.name))?;
     let plan = Replica::plan(&segments, txid).map_err(|e| format!("{e:#}"))?;
     let captured_at_ms = plan.last().map_or(0, |last| last.captured_at_ms);
     // The downloads and their decrypted forms first; then the restored file,

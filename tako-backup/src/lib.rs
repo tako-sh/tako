@@ -281,8 +281,6 @@ pub enum Target {
     /// The newest restorable transaction.
     Latest,
     Txid(u64),
-    /// The newest transaction captured at or before this time (Unix ms).
-    Time(i64),
 }
 
 /// What retention removed.
@@ -591,8 +589,7 @@ impl Replica {
         Ok(points)
     }
 
-    /// The transaction a target selects, which is restorable. Times are
-    /// the segments' capture times, which the listing carries.
+    /// The restorable transaction a target selects.
     pub fn resolve(segments: &[Stored], target: Target) -> Result<u64> {
         let windows = windows(segments);
         match target {
@@ -603,18 +600,6 @@ impl Replica {
                     "transaction {txid} is not in the backups"
                 );
                 Ok(txid)
-            }
-            Target::Time(at) => {
-                for window in windows.iter().rev() {
-                    if let Some(txid) = newest_at(window, at) {
-                        return Ok(txid);
-                    }
-                }
-                let first = windows.first().context("no backups yet")?.first();
-                Err(TooEarly {
-                    earliest_ms: first.captured_at_ms,
-                }
-                .into())
             }
         }
     }
@@ -823,35 +808,6 @@ impl Replica {
     }
 }
 
-/// A time target earlier than every restorable transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TooEarly {
-    /// When the earliest restorable transaction was captured (Unix ms).
-    pub earliest_ms: i64,
-}
-
-impl std::fmt::Display for TooEarly {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("no backup was captured that early")
-    }
-}
-
-impl std::error::Error for TooEarly {}
-
-/// The newest transaction of `window` that includes nothing captured after
-/// `at`. Capture times grow with transactions unless the clock was set
-/// back, so the run stops at the first capture dated later.
-fn newest_at(window: &Window, at: i64) -> Option<u64> {
-    let captured = window
-        .members
-        .iter()
-        .position(|stored| stored.captured_at_ms > at)
-        .unwrap_or(window.members.len());
-    captured
-        .checked_sub(1)
-        .map(|last| window.members[last].txid())
-}
-
 /// A listing, for planning a restore before downloading.
 struct Listing(Vec<Segment>);
 
@@ -998,39 +954,6 @@ mod tests {
                 "{name}"
             );
         }
-    }
-
-    #[test]
-    fn a_time_selects_the_newest_transaction_captured_by_then() {
-        let segments = [
-            stored(9, 1, 1, 10),
-            stored(0, 2, 2, 20),
-            stored(0, 3, 3, 30),
-        ];
-        let resolve = |at| Replica::resolve(&segments, Target::Time(at));
-        assert_eq!(resolve(25).unwrap(), 2);
-        assert_eq!(resolve(30).unwrap(), 3);
-        assert_eq!(resolve(10).unwrap(), 1);
-        let early = resolve(9).unwrap_err();
-        assert_eq!(
-            early.downcast_ref::<TooEarly>(),
-            Some(&TooEarly { earliest_ms: 10 })
-        );
-    }
-
-    #[test]
-    fn a_clock_set_back_never_restores_a_later_capture() {
-        // Transaction 3 was captured at 30, then the clock went back.
-        let segments = [
-            stored(9, 1, 1, 10),
-            stored(0, 2, 2, 20),
-            stored(0, 3, 3, 30),
-            stored(0, 4, 4, 15),
-        ];
-        let resolve = |at| Replica::resolve(&segments, Target::Time(at)).unwrap();
-        assert_eq!(resolve(25), 2);
-        assert_eq!(resolve(15), 1);
-        assert_eq!(resolve(30), 4);
     }
 
     #[test]

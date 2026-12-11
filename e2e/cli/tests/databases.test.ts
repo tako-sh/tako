@@ -179,6 +179,22 @@ describe("tako run with a database binding", () => {
   );
 });
 
+test("hosted SQL requires a statement and restore requires a backup target", () => {
+  const cli = (...args: string[]) => Bun.spawnSync([TAKO_BIN, "db", ...args], { cwd: project });
+  const help = cli("query", "--help");
+  expect(help.exitCode).toBe(0);
+  expect(help.stdout.toString()).toContain("<NAME> <SQL>");
+  expect(cli("query", "app-db").stderr.toString()).toContain("<SQL>");
+  expect(cli("shell", "app-db").stderr.toString()).toContain("unrecognized subcommand");
+  expect(cli("restore", "app-db", "--at", "15m").stderr.toString()).toContain(
+    "unexpected argument '--at'",
+  );
+  const restore = cli("restore", "--help");
+  expect(restore.exitCode).toBe(0);
+  expect(restore.stdout.toString()).toContain("--latest");
+  expect(restore.stdout.toString()).toContain("--snapshot");
+});
+
 describe("migrations", () => {
   let dir: string;
   const env = () => ({

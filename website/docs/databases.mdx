@@ -1,6 +1,6 @@
 ---
 title: Databases
-description: "Create Tako-hosted SQLite databases on a network server, bind them to apps, migrate them, query them with libSQL drivers, and back them up continuously with point-in-time restore."
+description: "Create Tako-hosted SQLite databases on a network server, bind them to apps, migrate them, query them with libSQL drivers, and back them up continuously with restore points."
 ---
 
 A Tako database is a SQLite database that `tako-server` hosts on one server of a [native network](/networks/). Apps do not open the file. They reach it over the libSQL HTTP protocol (Hrana over HTTP, JSON encoding) with a per-binding token, so existing libSQL drivers work unchanged, the same code runs under `tako dev`, and Tako can back up, restore, and move the file without coordinating with app processes. Apps on every server of the network can use it.
@@ -169,7 +169,7 @@ Run one-off scripts with the app's bindings:
 tako run bun scripts/seed.ts
 ```
 
-`tako run` always runs locally and serves only development bindings. With `--env production` (or any other environment) the script gets no databases and Tako prints a warning: hosted databases are reachable only from deployed apps. Use `tako db shell`, `tako db export`, or a release command for production data.
+`tako run` always runs locally and serves only development bindings. With `--env production` (or any other environment) the script gets no databases and Tako prints a warning: hosted databases are reachable only from deployed apps. Use `tako db query`, `tako db export`, or a release command for production data.
 
 The development endpoint listens on a random loopback port for the lifetime of the dev daemon or `tako run`. Its URL and token change between sessions; read them from the binding rather than copying them.
 
@@ -177,13 +177,12 @@ The development endpoint listens on a random loopback port for the lifetime of t
 
 ```bash
 tako db status main --json
-tako db shell main "SELECT count(*) FROM users" --json
-tako db shell main
+tako db query main "SELECT count(*) FROM users" --json
 ```
 
 `status` reports the size, the app environments using the database on its server (`bindings`), those granted from other servers (`remote_grants`), and backup state: destination, when everything captured was last confirmed uploaded (`replicated_at_unix_secs`), the newest full snapshot, the last attempt, and the last error. Without a name it reports the databases this project uses in the selected network, including channel replay.
 
-`shell` runs SQL with a full-access connection. With SQL as an argument it runs that statement and exits; with `--json` it prints `columns`, `rows`, `affected_row_count`, and `truncated`. Results stop at 1,000 rows and 8 MiB; use `export` for more. Each statement commits on its own: `BEGIN` is rejected rather than silently leaving later statements outside a transaction, so run multi-statement changes from a migration or a script. Without SQL it reads statements from standard input; an interactive terminal also accepts `.tables`, `.schema [table]`, and `.quit`. The shell has the same restrictions as apps.
+`query` runs one SQL statement with a full-access connection. With `--json` it prints `columns`, `rows`, `affected_row_count`, and `truncated`. Results stop at 1,000 rows and 8 MiB; use `export` for more. Each statement commits on its own. Run multi-statement changes from a migration or an app script. Queries have the same SQL restrictions as apps.
 
 ## Back up and restore
 
@@ -214,7 +213,7 @@ A deploy by a full client sends the destination and credentials to the database'
 
 ### Continuous backups
 
-The server backs the database up continuously, with an embedded port of [Litestream](https://litestream.io): every 10 seconds it captures the transactions committed since the last capture from SQLite's write-ahead log and uploads them. An idle database makes no requests. Losing the server loses at most the writes of the last few seconds, plus anything storage did not accept while it was failing. Any moment of the last 7 days can be restored, as of the newest capture before it: captures are at most 10 seconds apart while the database changes.
+The server backs the database up continuously, with an embedded port of [Litestream](https://litestream.io): every 10 seconds it captures the transactions committed since the last capture from SQLite's write-ahead log and uploads them. An idle database makes no requests. Losing the server loses at most the writes of the last few seconds, plus anything storage did not accept while it was failing.
 
 - **Full snapshots** restore on their own. The server captures one when backups start (after the server starts, a restore, import, or reset, or a new destination), once a day while the database changes, and on demand with `tako db backup <name>`.
 - **Restore points** name a transaction: the state before a deploy's release command, before pending migrations, and before a restore, import, or reset replaces the database. Every full snapshot is a restore point too.
@@ -230,19 +229,16 @@ Capture keeps two small control tables in the database, `_litestream_seq` and `_
 
 ```bash
 tako db backups main
-tako db restore main --at "2026-11-23 10:15"
-tako db restore main --at 15m
 tako db restore main --snapshot <id>
 tako db restore main --latest
 ```
 
-`backups` lists the window of time the database can be restored to and its restore points, newest first, with their IDs; `--json` prints `windows` (`from_unix_ms`, `to_unix_ms`, `from_transaction`, `to_transaction`) and `snapshots` (`id`, `created_at_unix_secs`, `reason`, `full`, `stored_bytes`). A restore takes exactly one of:
+`backups` lists restore points newest first. With `--json`, each snapshot includes `id`, `created_at_unix_secs`, `reason`, `full`, and `stored_bytes`. Choose one restore target.
 
-- `--at <time>`: the newest transaction captured at or before that time, given as a local time (`2026-11-23 10:15` or `2026-11-23 10:15:30`, read with the offset your time zone has on that date), an RFC 3339 time (`2026-11-23T10:15:00Z`), or an age (`90s`, `15m`, `2h`, `1d`). The confirmation shows the time with its offset; a time before every backup fails with the earliest restorable time.
 - `--snapshot <id>`: a restore point from `backups`.
 - `--latest`: the newest transaction uploaded, which recovers a lost or damaged copy.
 
-A restore checks that the server has room, downloads only what it needs (the newest full snapshot at or before the target, then the transactions after it), verifies every checksum and the restored file's integrity before anything changes, then pauses the database and swaps it in. While a database is replaced, apps' requests to it get `503` responses. In-flight requests finish first; the replacement fails, leaving the database unchanged, if they take longer than 30 seconds. Before the swap, the server captures and uploads exactly the contents it replaces and records them as a restore point with reason `restore`, so restoring that point's `--snapshot` ID undoes the restore; the replaced file is also kept beside the database as `previous.sqlite` until the next replacement. The restored state then continues the history: `--latest` and later times include it.
+A restore checks that the server has room, downloads only what it needs (the newest full snapshot at or before the target, then the transactions after it), verifies every checksum and the restored file's integrity before anything changes, then pauses the database and swaps it in. While a database is replaced, apps' requests to it get `503` responses. In-flight requests finish first; the replacement fails, leaving the database unchanged, if they take longer than 30 seconds. Before the swap, the server captures and uploads exactly the contents it replaces and records them as a restore point with reason `restore`, so restoring that point's `--snapshot` ID undoes the restore; the replaced file is also kept beside the database as `previous.sqlite` until the next replacement. The restored state then continues the history used by `--latest`.
 
 Hosted channel replay uses this same backup destination and restore process. With no backup storage there is no backup. Restoring, importing or resetting a shared file affects all the apps that use it: their replay cursors reset and connected subscribers resync. It does not restore live presence or ephemeral messages. After moving its home, redeploy the affected environments with full access and have clients resync.
 
@@ -264,7 +260,7 @@ tako db restore main --latest --server edge-b
 tako deploy --env production
 ```
 
-With `--server`, Tako creates the database on `edge-b` from its backups and records `edge-b` as its server in the network; `tako.toml` does not change. `--latest` restores everything the old server uploaded, so at most its last few seconds of writes are lost; `--at` and `--snapshot` work too. It reads the backups from the backup storage of an environment that binds the database. Deploy every app that binds it afterwards: until then, instances deployed earlier keep using the old copy, and a deploy gives new instances new tokens for `edge-b`.
+With `--server`, Tako creates the database on `edge-b` from its backups and records `edge-b` as its server in the network; `tako.toml` does not change. `--latest` restores everything the old server uploaded, so at most its last few seconds of writes are lost; `--snapshot` works too. It reads the backups from the backup storage of an environment that binds the database. Deploy every app that binds it afterwards: until then, instances deployed earlier keep using the old copy, and a deploy gives new instances new tokens for `edge-b`.
 
 When the old server is still running, its copy stays, and Tako stops its backups so it cannot prune the new copy's history. An old server that was unreachable during the move stops uploading on its own once it is back: the restore recorded `edge-b` as the database's holder in the backup storage. Until it notices, anything it still uploads stays apart from the new copy's history, which starts far above it, so a restore never mixes the two; once it notices, it stops capturing, also across restarts. The copy a move creates on `edge-b` uploads nothing until its restore has finished, so its empty file never becomes the latest state. Once every app is deployed, remove the old copy:
 
@@ -314,6 +310,6 @@ Each remote query adds a private-network round trip, so place a database on the 
 
 1. Run `tako db status <name> --json` and confirm the server, `bindings` or `remote_grants`, and that `backup.replicated_at_unix_secs` is recent and `backup.last_error` is empty.
 2. Run `tako db migration list` and confirm nothing is pending after a deploy.
-3. Run `tako db shell <name> "SELECT count(*) FROM <table>" --json` to check known rows.
+3. Run `tako db query <name> "SELECT count(*) FROM <table>" --json` to check known rows.
 4. Run `tako db backups <name> --json` and confirm a window that ends within the last minute, and the restore point of the last deploy.
-5. Before depending on backups, practice on a staging database: insert a row, wait 10 seconds, run `tako db restore <name> --at <a time before the insert>`, confirm the row is gone, then restore the `restore` point it recorded to get it back.
+5. Practice on a staging database. Run `tako db backup <name>` and record its snapshot ID. Insert a row, restore that snapshot with `--snapshot <id>`, and verify the row is gone. Restore the point recorded before the replacement to recover the row.

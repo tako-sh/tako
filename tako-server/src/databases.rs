@@ -18,8 +18,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use parking_lot::{Mutex, RwLock};
 use tako_core::{
     CHANNEL_REPLAY_BINDING, DatabaseBinding, DatabaseConnection, DatabaseEngine, DatabaseInfo,
-    DatabaseQueryResult, KvConnection, Response, StorageBinding, StorageProvider,
-    WORKFLOWS_BINDING, channel_replay_grant_scope,
+    DatabaseQueryResult, DatabaseRestoreTarget, KvConnection, Response, StorageBinding,
+    StorageProvider, WORKFLOWS_BINDING, channel_replay_grant_scope,
 };
 use tako_db::{Binding, DatabaseHost, DatabaseId, Home, HostConfig};
 
@@ -910,23 +910,25 @@ impl ServerState {
             },
             Command::RestoreDatabase {
                 name,
-                snapshot,
-                at_unix_ms,
+                target,
                 backup_key_base64,
-            } => match (self.engine_of(&name), at_unix_ms) {
-                // KV stores keep snapshot backups, without a history to
-                // restore a moment of.
-                (Some(DatabaseEngine::Kv), Some(_)) => Err(format!(
-                    "{name} is a KV store, which restores from its snapshots; a time works only on SQLite databases."
-                )),
-                (Some(DatabaseEngine::Kv), None) => {
-                    snapshots::restore(self, &name, snapshot.as_deref(), backup_key_base64).await
+            } => {
+                let snapshot = match &target {
+                    DatabaseRestoreTarget::Latest => None,
+                    DatabaseRestoreTarget::Snapshot(id) => Some(id.as_str()),
+                };
+                match self.engine_of(&name) {
+                    Some(DatabaseEngine::Kv) => {
+                        snapshots::restore(self, &name, snapshot, backup_key_base64).await
+                    }
+                    _ => match restore_target(snapshot) {
+                        Ok(target) => {
+                            backups::restore(self, &name, target, backup_key_base64).await
+                        }
+                        Err(error) => Err(error),
+                    },
                 }
-                _ => match restore_target(snapshot.as_deref(), at_unix_ms) {
-                    Ok(target) => backups::restore(self, &name, target, backup_key_base64).await,
-                    Err(error) => Err(error),
-                },
-            },
+            }
             Command::QueryDatabase { name, sql } => self.query_database(&name, sql).await,
             // KV errors keep their codes (a full store, an invalid request).
             Command::QueryKv { name, request } => return self.query_kv(&name, request).await,
@@ -1642,7 +1644,7 @@ impl ServerState {
             Err(message) => return Response::error(message),
         };
         if stored.engine != DatabaseEngine::Kv {
-            return Response::error(format!("{id} is a SQLite database; use `tako db shell`."));
+            return Response::error(format!("{id} is a SQLite database; use `tako db query`."));
         }
         let store = match tako_kv::StoreId::parse(id) {
             Ok(store) => store,
@@ -1670,20 +1672,15 @@ fn json_value(value: tako_db::Value) -> serde_json::Value {
 }
 
 /// What a `RestoreDatabase` command selects.
-fn restore_target(
-    snapshot: Option<&str>,
-    at_unix_ms: Option<i64>,
-) -> Result<tako_backup::Target, String> {
-    match (snapshot, at_unix_ms) {
-        (Some(_), Some(_)) => Err("Restore either a restore point or a time, not both.".into()),
-        (Some(snapshot), None) => snapshot
+fn restore_target(snapshot: Option<&str>) -> Result<tako_backup::Target, String> {
+    match snapshot {
+        Some(snapshot) => snapshot
             .parse::<u64>()
             .ok()
             .filter(|txid| *txid > 0)
             .map(tako_backup::Target::Txid)
             .ok_or_else(|| format!("Restore point {snapshot} is not one `tako db backups` lists.")),
-        (None, Some(at)) => Ok(tako_backup::Target::Time(at)),
-        (None, None) => Ok(tako_backup::Target::Latest),
+        None => Ok(tako_backup::Target::Latest),
     }
 }
 

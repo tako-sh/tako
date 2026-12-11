@@ -56,5 +56,5 @@ on both deployments, so both servers share replay and workflow runs. App
 instances and release commands see only the `messages` SQL binding. After the
 Store export/import checks, both nodes publish to `demo`; subscribers resume
 through the other node without a reset. `tako db status` checks the
-replay-only binding and peer grant; `tako db shell` matches each returned
+replay-only binding and peer grant; `tako db query` matches each returned
 cursor and message to its row.

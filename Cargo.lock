@@ -7161,7 +7161,6 @@ dependencies = [
  "reqwest",
  "rmcp",
  "rmp-serde",
- "rusqlite",
  "russh",
  "schemars",
  "security-framework",
