@@ -83,6 +83,30 @@ fn applies_pending_migrations_in_order_once() {
 }
 
 #[test]
+fn local_registration_and_migrations_share_initialization() {
+    let (_dir, path) = database();
+    let host = crate::DatabaseHost::new(crate::HostConfig::default());
+    let ready = std::sync::Barrier::new(2);
+    let migrations = [migration(
+        "0001_items.sql",
+        "CREATE TABLE items (id INTEGER);",
+    )];
+    let id = std::thread::scope(|scope| {
+        let registration = scope.spawn(|| {
+            ready.wait();
+            host.register_local(path.clone()).unwrap()
+        });
+        ready.wait();
+        let report = migrate_file(&path, "shop", &migrations, false).unwrap();
+        assert_eq!(report.applied, ["0001_items.sql"]);
+        registration.join().unwrap()
+    });
+    assert_eq!(host.register_local(path.clone()).unwrap(), id);
+    assert_eq!(host.registered(), [id]);
+    assert_eq!(tables(&path), ["_tako_migrations", "items"]);
+}
+
+#[test]
 fn a_failing_migration_leaves_no_trace_and_keeps_earlier_ones() {
     let (_dir, path) = database();
     let migrations = [

@@ -33,9 +33,6 @@ use tako_channels::{
 const DEV_PROXY_IS_HTTPS: bool = true;
 const INTERNAL_TOKEN_HEADER: &str = "x-tako-internal-token";
 
-/// The project's dev replay database, relative to its directory.
-const REPLAY_FILE: &str = ".tako/data/tako/channels.sqlite";
-
 /// The daemon's channel stores, keyed by the app id channel requests and
 /// internal-socket publishes name. Each registered app gets its replay
 /// binding at registration; its store opens on first use.
@@ -151,7 +148,7 @@ fn replay_scope(config_path: &str) -> String {
 
 /// The project's replay database, as the binding the dev host serves.
 fn replay_bindings(project_dir: &str) -> HashMap<String, String> {
-    let file = std::path::Path::new(project_dir).join(REPLAY_FILE);
+    let file = crate::databases::runtime_database_path(project_dir, "channels");
     HashMap::from([(
         tako_core::CHANNEL_REPLAY_BINDING.to_string(),
         file.display().to_string(),

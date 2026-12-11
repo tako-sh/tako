@@ -10,9 +10,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use tako_workflows::{StoreResolver, WorkflowStoreConfig};
 
-#[cfg_attr(test, allow(dead_code))]
-const WORKFLOWS_FILE: &str = ".tako/data/tako/workflows.sqlite";
-
 /// A registration's store, by the app name its workflow runtime uses.
 struct Store {
     /// The registration's host scope, see [`scope`].
@@ -67,7 +64,7 @@ async fn serve(
     project_dir: &str,
     app_name: &str,
 ) -> Result<WorkflowStoreConfig, String> {
-    let file = std::path::Path::new(project_dir).join(WORKFLOWS_FILE);
+    let file = crate::databases::runtime_database_path(project_dir, "workflows");
     let bindings = HashMap::from([(
         tako_core::WORKFLOWS_BINDING.to_string(),
         file.display().to_string(),

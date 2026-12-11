@@ -363,18 +363,8 @@ pub fn migrate_file(
             warnings: Vec::new(),
         });
     }
-    if !path.exists() {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create {}: {e}", parent.display()))?;
-        }
-        // Another process may create it first.
-        if let Err(error) = crate::engine::create_database(path)
-            && !path.exists()
-        {
-            return Err(error);
-        }
-    }
+    let _lock = crate::host::open_local_file(path, !dry_run, MIGRATION_BUSY_TIMEOUT)
+        .map_err(|error| error.to_string())?;
     let mut conn =
         Connection::open(path, &config(&EngineConfig::default())).map_err(engine_error)?;
     run(&mut conn, app, migrations, dry_run)

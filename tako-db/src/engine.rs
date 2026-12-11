@@ -4,7 +4,7 @@
 //! layer only sees [`Connection`] and protocol values, so the engine can be
 //! replaced without touching streams, batons, or HTTP handling.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -79,6 +79,11 @@ impl Default for EngineConfig {
 pub enum Args<'a> {
     Positional(&'a [Value]),
     Named(&'a [NamedArg]),
+}
+
+/// Returns the storage path for a named local database within `directory`.
+pub fn local_database_path(directory: &Path, name: &str) -> PathBuf {
+    directory.join(format!("{name}.sqlite"))
 }
 
 /// Empties a database in place: drops every table, view, and trigger and

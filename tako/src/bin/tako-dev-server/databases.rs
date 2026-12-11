@@ -9,7 +9,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
 use tako_core::DatabaseConnection;
 use tako_db::{Binding, DatabaseHost, DatabaseId, Home, HostConfig};
 use tokio::sync::{Mutex, OnceCell};
@@ -29,6 +28,11 @@ struct Registrations {
 }
 
 static SERVER: OnceCell<Server> = OnceCell::const_new();
+
+/// Storage for a project's workflow or channel database.
+pub(crate) fn runtime_database_path(project_dir: &str, name: &str) -> PathBuf {
+    tako_db::local_database_path(&Path::new(project_dir).join(".tako/data/tako"), name)
+}
 
 async fn server() -> Result<&'static Server, String> {
     SERVER
@@ -54,15 +58,6 @@ async fn server() -> Result<&'static Server, String> {
             })
         })
         .await
-}
-
-/// A stable ID for a database file, so logs name the same database across
-/// daemon restarts.
-fn local_id(path: &Path) -> DatabaseId {
-    let digest = Sha256::digest(path.to_string_lossy().as_bytes());
-    // A name the file's path determines; it never leaves this process.
-    DatabaseId::parse(&format!("local-{}", hex::encode(&digest[..16])))
-        .expect("a hex digest makes a valid name")
 }
 
 /// Serves `bindings` (binding name → SQLite file) for the app registered at
@@ -98,20 +93,23 @@ pub(crate) async fn connect(
         let id = match registrations.files.get(&path) {
             Some(id) => id.clone(),
             None => {
-                let id = local_id(&path);
                 let host = server.host.clone();
                 let register_path = path.clone();
-                let register_id = id.clone();
                 // Creating and locking the file blocks.
-                tokio::task::spawn_blocking(move || {
-                    if !register_path.exists() {
-                        DatabaseHost::create_file(&register_path)?;
+                let opened =
+                    tokio::task::spawn_blocking(move || host.register_local(register_path))
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|result| result.map_err(|error| error.to_string()));
+                let id = match opened {
+                    Ok(id) => id,
+                    Err(error) => {
+                        // Earlier bindings in this registration might have
+                        // opened databases without publishing any credentials.
+                        close_unused(server, &mut registrations).await;
+                        return Err(format!("open {}: {error}", path.display()));
                     }
-                    host.register(register_id, register_path)
-                })
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| format!("open {}: {e}", path.display()))?;
+                };
                 registrations.files.insert(path.clone(), id.clone());
                 id
             }
@@ -216,6 +214,22 @@ mod tests {
 
         let again = connect("/a/tako.toml", &bindings).await.unwrap();
         assert_eq!(again["db"].auth_token, first["db"].auth_token);
+
+        let invalid = dir.path().join("not-a-database");
+        std::fs::create_dir(&invalid).unwrap();
+        let failed = HashMap::from([
+            (
+                "new".to_owned(),
+                dir.path().join("new.sqlite").display().to_string(),
+            ),
+            ("invalid".to_owned(), invalid.display().to_string()),
+        ]);
+        assert!(connect("/a/tako.toml", &failed).await.is_err());
+        assert_eq!(
+            SERVER.get().unwrap().registrations.lock().await.files.len(),
+            1
+        );
+        assert_eq!(query(&first["db"], "SELECT 1").await.status(), 200);
 
         release("/a/tako.toml").await;
         assert_eq!(query(&first["db"], "SELECT 1").await.status(), 401);
