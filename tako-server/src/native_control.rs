@@ -168,7 +168,15 @@ impl NativeControl {
             {
                 if let Some(response) = result.response {
                     match serde_json::to_vec(&response) {
-                        Ok(bytes) => reply_with_readiness(session, &bytes, result.ready).await,
+                        Ok(bytes)
+                            if path != "/v0/network/replicate"
+                                || bytes.len() <= tako_network::api::MAX_REPLICA_RESPONSE_BYTES =>
+                        {
+                            reply_with_readiness(session, bytes, result.ready).await
+                        }
+                        Ok(_) => {
+                            reply(session, 503, b"{\"error\":\"Network response too large\"}").await
+                        }
                         Err(_) => {
                             reply(session, 500, b"{\"error\":\"Invalid network response\"}").await
                         }
@@ -400,6 +408,7 @@ fn is_rpc_path(path: &str) -> bool {
             | "/v0/network/complete"
             | "/v0/network/pairing/attest"
             | "/v0/network/snapshot"
+            | "/v0/network/replicate"
             | "/v0/network/wireguard-key"
             | "/v0/network/invitation/create"
             | "/v0/network/invitation/claim"
@@ -425,7 +434,7 @@ async fn reply(session: &mut Session, status: u16, body: &[u8]) -> Result<bool> 
 }
 
 #[cfg(target_os = "linux")]
-async fn reply_with_readiness(session: &mut Session, body: &[u8], ready: bool) -> Result<bool> {
+async fn reply_with_readiness(session: &mut Session, body: Vec<u8>, ready: bool) -> Result<bool> {
     let mut header = ResponseHeader::build(200, None)?;
     header.insert_header("content-type", "application/json")?;
     header.insert_header("content-length", body.len().to_string())?;
@@ -435,9 +444,7 @@ async fn reply_with_readiness(session: &mut Session, body: &[u8], ready: bool) -
     session
         .write_response_header(Box::new(header), false)
         .await?;
-    session
-        .write_response_body(Some(body.to_vec().into()), true)
-        .await?;
+    session.write_response_body(Some(body.into()), true).await?;
     Ok(true)
 }
 
@@ -470,6 +477,9 @@ mod tests {
             binding: tako_network::KeyFingerprint::of_bytes(b"host challenge"),
         };
         assert!(is_rpc_path(request.path()));
+        assert!(is_rpc_path(
+            tako_network::api::RpcRequest::Replicate { known: None }.path()
+        ));
         for path in ["/rpc", "/v0/network/snapshot/", "/v0/network/../snapshot"] {
             assert!(!is_rpc_path(path));
         }

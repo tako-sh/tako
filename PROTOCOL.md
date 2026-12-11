@@ -14,9 +14,17 @@ Zstandard-compressed JSON. The 48 KiB encoded limit and independent decompressio
 bound preserve the complete keys/profile without unbounded expansion.
 Native management requires pinned ML-DSA-65 certificates and TLS 1.3 with
 X25519MLKEM768 and 256-bit traffic ciphers. Classical-only peers fail closed.
-See [Post-quantum security](POST_QUANTUM.md) for native transport and release verification. Membership and network state
-records replicate between servers through Corrosion; clients pull and publish
-records through signed, pinned HTTPS. Secret records are sealed to each reader.
+See [Post-quantum security](POST_QUANTUM.md) for native transport and release verification.
+The network agent stores membership, revocations, and shared records in its redb
+journal. Full servers periodically fetch changes from peers through signed
+`POST /v0/network/replicate` requests over pinned HTTPS. A known snapshot digest
+lets an unchanged peer omit the state from its reply. Receivers merge immutable
+records and versioned shared records durably. An authenticated former server
+can receive the revocations that invalidate its own admission so it isolates on
+return. Enforcement acknowledgments belong to the enforcing server's current
+boot. The reply can include the sender's short-lived signed service placement
+lease. Clients pull and publish records through signed, pinned HTTPS. Secret
+records are sealed to each reader.
 Database directory records are plaintext. A server that cannot open a record
 yet returns it without the reader's key, and the client asks another server for
 it. The issuing server consumes each single-use invitation. Only full members
@@ -147,8 +155,7 @@ and the claim binding with both its enrolled Ed25519 and ML-DSA-65 keys.
 Installation checks the effective full member, network, server keys and ports
 before persisting `native-network.json`.
 This file closes the pairing exchange and triggers normal service activation,
-including after a reboot. The Corrosion credential `bootstrap-api-token`
-stays local and has an independent lifetime.
+including after a reboot.
 
 ## Internal socket error replies
 

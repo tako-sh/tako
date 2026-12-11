@@ -100,7 +100,6 @@ if ! need_cmd python3; then
   if need_cmd pacman; then install_pkgs python; else install_pkgs python3; fi
 fi
 ensure_nc
-install_sqlite_runtime
 install_podman_runtime
 
 download_url="${TAKO_SERVER_URL:-}"

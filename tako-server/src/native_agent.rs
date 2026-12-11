@@ -16,8 +16,6 @@ mod process;
 mod projection;
 #[path = "native_agent/services.rs"]
 mod services;
-#[path = "native_agent/store.rs"]
-mod store;
 #[path = "native_agent/transport.rs"]
 mod transport;
 
@@ -29,7 +27,7 @@ use tako_network::{
 };
 
 pub const MAX_REQUEST_BYTES: usize = tako_network::api::MAX_RPC_BYTES + 1024;
-pub const MAX_RESPONSE_BYTES: usize = tako_network::corrosion::MAX_REGISTRY_BYTES + 1024 * 1024;
+pub const MAX_RESPONSE_BYTES: usize = tako_network::api::MAX_REPLICA_RESPONSE_BYTES + 1024;
 const MAX_HELPER_BYTES: usize = 1024 * 1024;
 const QUEUE_SIZE: usize = 16;
 const CONNECTIONS: usize = 32;
@@ -48,7 +46,7 @@ pub enum AgentError {
     Invalid(&'static str),
     #[error("native agent operation timed out; outcome is not acknowledged")]
     Timeout,
-    #[error("Corrosion exceeded graceful shutdown deadline; forced termination was required")]
+    #[error("host helper exceeded graceful shutdown deadline and was forcibly terminated")]
     ForcedShutdown,
     #[error("owned child could not be reaped; replacement is forbidden")]
     UnreapedChild,

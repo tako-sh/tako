@@ -26,7 +26,7 @@ Keeping [app configuration in `tako.toml`](/docs/tako-toml/) matters when severa
 
 Server membership is different. A revoked laptop should stay revoked regardless of which Git branch somebody checks out. A newly enrolled server should be discoverable without copying another configuration file. Membership now supplies the inventory used by `tako network server` commands.
 
-We kept [Corrosion](https://github.com/superfly/corrosion) for server replication. It already provides eventually consistent state across Tako servers. Clients keep a local cache and make signed requests over pinned HTTPS when a command needs to sync; they do not run Corrosion or connect to other clients.
+Each server keeps its copy of the network state in redb and exchanges updates with authenticated peers over pinned HTTPS. Clients keep a local cache and make signed requests to a server when a command needs to sync.
 
 ```d2
 direction: right
@@ -38,7 +38,7 @@ server_b: "Network server B"
 
 laptop -> server_a: "Pinned HTTPS"
 sandbox -> server_b: "Pinned HTTPS"
-server_a <-> server_b: "Corrosion replication"
+server_a <-> server_b: "Peer sync over HTTPS"
 ```
 
 There is no background client connection to maintain. Offline edits work locally; publishing or fetching another machine's changes needs a reachable server. Replication also takes time, so a disconnected server can lag. This state system does not replicate your application's database or volumes, and it does not provide a global deployment lock.

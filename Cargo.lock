@@ -7329,7 +7329,6 @@ dependencies = [
  "openssl",
  "redb",
  "reqwest",
- "rusqlite",
  "rustix 1.1.4",
  "rustls",
  "serde",

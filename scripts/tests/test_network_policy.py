@@ -100,12 +100,13 @@ class NetworkPolicyTests(unittest.TestCase):
             self.assertEqual(input_verdict(self.policy(peers=False), query), 'drop')
             self.assertEqual(input_verdict(self.policy(peers=False), reply), 'drop')
 
-    def test_gossip_and_its_replies_require_server_membership(self):
-        for packet in (self.packet(dport=8787, **{'meta l4proto': 'udp'}),
-                       self.packet(sport=8787, **{'meta l4proto': 'udp'})):
+    def test_relay_requests_require_server_membership(self):
+        for port in (9847, 9848, 9850):
+            packet = self.packet(dport=port, **{'ct direction': 'original', 'ct state': 'new'})
             self.assertEqual(input_verdict(self.policy(kind='server'), packet), 'accept')
             self.assertEqual(input_verdict(self.policy(kind='laptop'), packet), 'drop')
             self.assertEqual(input_verdict(self.policy(peers=False), packet), 'drop')
+            self.assertEqual(input_verdict(self.policy(), {**packet, 'iifname': 'eth0'}), 'drop')
 
 
 if __name__ == '__main__':

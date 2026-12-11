@@ -57,7 +57,7 @@ tako network status shop --json
 
 For a custom public HTTPS listener, supply the existing `--https-port` to enrollment and permit that port at both firewalls. Preserve a custom `--http-port` as well. Enrollment installs the native components, prepares keys on the VPS and records the server's identity and certificate pins. Let it finish on one host before enrolling another. You can leave the old VPN daemon running even after Tako switches its management binding.
 
-**A rollout note for build `883e93d`.** We hit native-agent startup failures on real Linux guests during this migration. The shipped helper can reject an interface it just created or the kernel's numeric route types. The agent can also reject the packaged Corrosion executable or encounter a missing registry table. If enrollment fails, keep the old SSH path and stop before changing project selectors. Check the agent journal from that session and use a release with the relevant fixes or a tested operator repair. Opening more ports cannot repair a local agent that fails to start.
+**A rollout note for build `883e93d`.** We hit native-agent startup failures on real Linux guests during this migration. In that build, the helper could reject an interface it just created or the kernel's numeric route types, and the agent could fail while initializing its registry. If enrollment fails, keep the old SSH path and stop before changing project selectors. Check the agent journal from that session and use a release with the relevant fixes or a tested operator repair. Opening more ports cannot repair a local agent that fails to start.
 
 ```bash
 # On the VPS, through the recovery session

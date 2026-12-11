@@ -12,7 +12,7 @@ Its release verifier requires both classical and post-quantum signatures.
 | Enrollment, RPCs, service leases, channels and invocation proofs | Both Ed25519 and ML-DSA-65 signatures over the same namespace-bound transcript                                                                        |
 | Secret-key envelopes                                             | HPKE X-Wing (X25519 + ML-KEM-768), HKDF-SHA256 and AES-256-GCM, bound to the recipient and operation                                                  |
 | Server mesh, `tako connect`, rootless `tako ssh`                 | Standard WireGuard with independent random 256-bit preshared keys delivered through the authenticated PQ control channel                              |
-| Corrosion gossip and replication                                 | Restricted to private WireGuard addresses and current keyed server peers; its separate TLS layer runs inside this transport                           |
+| Server state replication                                         | Current server membership and dual-signed requests over pinned hybrid TLS                                                                             |
 | Release archives                                                 | Both RSA-3072/SHA-256 and independent ML-DSA-65 signatures over named SHA-256 checksums, verified before extraction                                   |
 | Secret values and backups at rest                                | AES-256-GCM                                                                                                                                           |
 | SSH session key exchange                                         | `mlkem768x25519-sha256`; native SSH additionally runs inside the keyed WireGuard transport                                                            |
@@ -42,8 +42,7 @@ Renewal uses public HTTPS and does not depend on an existing tunnel. Bounded
 background workers keep it out of the server authority loop. Clients remove
 expired peers; the rootless SSH tunnel closes on expiry. The server's nftables
 sets enforce expiry in both directions, before established-flow exceptions, even
-if the agent or helper stops. Corrosion cannot accept gossip from public interfaces
-or unkeyed peers.
+if the agent or helper stops.
 
 WireGuard's PSK mixing provides the additional post-quantum symmetric protection.
 The distribution channel authenticates both endpoints with PQ signatures and uses

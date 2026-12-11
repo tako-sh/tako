@@ -217,7 +217,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 .get(&record.address)
                 .is_none_or(|current| current.order() < record.order())
             {
-                return Err(RuntimeError::Corrosion("published record absent"));
+                return Err(RuntimeError::Invalid("published record absent"));
             }
             publication.pending = None;
             let txn = write(&self.db)?;

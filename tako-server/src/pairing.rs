@@ -199,9 +199,7 @@ pub fn run(command: &PairingCommand, path: &Path) -> Result<()> {
                 *ssh_port,
                 *https_port,
             )?;
-            if (wireguard_endpoint.port() < 1024 && wireguard_endpoint.port() != 443)
-                || wireguard_endpoint.port() == 8787
-            {
+            if wireguard_endpoint.port() < 1024 && wireguard_endpoint.port() != 443 {
                 return Err("invalid advertised SSH, HTTPS or WireGuard port".into());
             }
             let local = format!("127.0.0.1:{listen_port}");

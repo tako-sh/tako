@@ -7,7 +7,6 @@
 pub mod api;
 mod bootstrap;
 mod challenge;
-pub mod corrosion;
 mod enrollment;
 mod error;
 pub mod invitation;
@@ -16,6 +15,7 @@ pub mod node_config;
 pub mod pairing;
 mod profile;
 mod registry;
+pub mod registry_store;
 pub mod runtime;
 pub mod sealed;
 mod server_identity;

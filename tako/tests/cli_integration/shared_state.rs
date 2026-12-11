@@ -9,7 +9,7 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tako_network::api::{RpcResponse, RuntimeResult, SignedRequest};
-use tako_network::corrosion::RegistryStore;
+use tako_network::registry_store::RegistryStore;
 use tako_network::runtime::{RuntimeConfig, RuntimeLimits, ServerRuntime};
 use tako_network::shared::{SharedRecord, SharedSnapshot, SharedStore};
 use tako_network::*;

@@ -1456,7 +1456,7 @@ run_admin_recovery_checks() {
 ssh_wait server-ubuntu
 ssh_wait server-alma
 
-# Exercise real native enrollment, Corrosion replication, and pinned HTTPS.
+# Exercise native enrollment and pinned HTTPS.
 HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci network create e2e
 NETWORK_ID=$(HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --json network list | jq -r '.networks[0].id')
 ACTIVE_SERVERS=()
@@ -1590,6 +1590,14 @@ seed_fixture_secrets
 DATABASE_SERVER=${SERVERS[0]%%:*}
 
 if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
+  # Publish on the first server while the second network agent is offline.
+  # The later deploy and secret check on the second server require it to catch up.
+  replica_host=${SERVERS[1]%%:*}
+  bind_fixture_target "$PROJECT_DIR/tako.toml" "$DATABASE_SERVER"
+  ssh_admin "$replica_host" sudo -n systemctl stop tako-network-agent.service
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret sync --env production
+  ssh_admin "$replica_host" sudo -n systemctl start tako-network-agent.service
+  wait_tako_management_http "$replica_host"
   for entry in "${SERVERS[@]}"; do
     block_native_fixture_egress "${entry%%:*}"
   done
