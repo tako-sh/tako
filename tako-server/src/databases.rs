@@ -32,6 +32,7 @@ mod encryption;
 mod objects;
 pub(crate) mod snapshots;
 mod transfer;
+pub(crate) mod work;
 
 /// Scope suffix of the temporary bindings a release command receives.
 const RELEASE_SCOPE_SUFFIX: &str = "#release";
@@ -56,7 +57,7 @@ pub(crate) struct Databases {
     /// Each database's continuous capture.
     pub(crate) slots: backups::Slots,
     /// Disk space held for restores, resets, and transfers in progress.
-    pub(crate) snapshot_space: backups::SnapshotSpace,
+    pub(crate) snapshot_space: work::SnapshotSpace,
     /// The binding sets last applied to each scope, so a periodic refresh
     /// re-resolves homes without dropping a rollout's second set.
     applied: Mutex<HashMap<String, Vec<HashMap<String, AppDatabase>>>>,
@@ -138,7 +139,7 @@ impl Databases {
             tasks: Mutex::new(Vec::new()),
             backups: Mutex::new(HashMap::new()),
             slots: Default::default(),
-            snapshot_space: backups::SnapshotSpace::default(),
+            snapshot_space: work::SnapshotSpace::default(),
             applied: Mutex::new(HashMap::new()),
             transfers: Mutex::new(transfer::Transfers::default()),
             locks: Mutex::new(HashMap::new()),
@@ -1572,7 +1573,7 @@ impl ServerState {
             .snapshot_space
             .reserve(estimate, available, "the reset")
             .map_err(|error| format!("Cannot reset {id}: {error}."))?;
-        let work = backups::fresh_work_dir(self, id, "reset")?;
+        let work = work::fresh_work_dir(self, id, "reset")?;
         let empty = work.path.join("empty.sqlite");
         let create = empty.clone();
         let migrations: Vec<tako_db::Migration> = migrations

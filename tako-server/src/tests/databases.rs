@@ -2159,13 +2159,13 @@ async fn interrupted_work_directories_are_removed_once_stale() {
     let now = std::time::SystemTime::now();
     // A directory an operation may still be using stays.
     assert_eq!(
-        crate::databases::backups::remove_stale_work_dirs(&root, now),
+        crate::databases::work::remove_stale_work_dirs(&root, now),
         0
     );
     assert!(root.join("restore-left-behind").exists());
     let tomorrow = now + std::time::Duration::from_secs(25 * 60 * 60);
     assert_eq!(
-        crate::databases::backups::remove_stale_work_dirs(&root, tomorrow),
+        crate::databases::work::remove_stale_work_dirs(&root, tomorrow),
         1
     );
     assert!(!root.join("restore-left-behind").exists());
@@ -2266,7 +2266,7 @@ async fn transfers_still_receiving_chunks_keep_their_work_directory() {
     .await;
     let now = std::time::SystemTime::now();
     assert_eq!(
-        crate::databases::backups::remove_stale_work_dirs(&root, now),
+        crate::databases::work::remove_stale_work_dirs(&root, now),
         0
     );
     assert!(dirs[0].path().exists());
