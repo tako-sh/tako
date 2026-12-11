@@ -363,8 +363,6 @@ Running `tako credential` without a subcommand lists credentials. Set and remove
 
 Provider credentials are Tako-owned runtime credentials, not app secrets. The supported name is `ssl.cloudflare`, which powers Let's Encrypt DNS-01 and Cloudflare Origin CA. Credentials are encrypted in the local state and the network state, never exposed to app code, and published by `tako secret sync` or deploy. Running processes receive the new bindings on deploy.
 
-Earlier releases also accepted `postgres_url`. It can no longer be set; remove a leftover one with `tako credential rm postgres_url`. Channels and workflows keep their state in [hosted databases](/databases/).
-
 ## Storage
 
 ```bash

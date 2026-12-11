@@ -731,7 +731,7 @@ async fn spawn_app_exposes_bootstrap_envelope_on_fd3() {
     );
     let secrets = std::collections::HashMap::from([(
         "DATABASE_URL".to_string(),
-        "postgres://localhost/dev".to_string(),
+        "libsql://localhost/dev".to_string(),
     )]);
     let app = RuntimeApp {
         app_namespace: "app".into(),
@@ -775,7 +775,7 @@ async fn spawn_app_exposes_bootstrap_envelope_on_fd3() {
     assert_eq!(parsed["token"], "dev-token");
     assert_eq!(
         parsed["secrets"]["DATABASE_URL"].as_str(),
-        Some("postgres://localhost/dev")
+        Some("libsql://localhost/dev")
     );
     assert_eq!(parsed["storages"], serde_json::json!({}));
 }

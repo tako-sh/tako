@@ -123,7 +123,7 @@ fn missing_secret_key_message_names_environment_and_import_command() {
 #[test]
 fn validate_passphrase_key_for_env_uses_short_invalid_passphrase_error() {
     let correct_key = crate::crypto::EncryptionKey::generate().unwrap();
-    let encrypted = crate::crypto::encrypt("postgres://localhost/db", &correct_key).unwrap();
+    let encrypted = crate::crypto::encrypt("libsql://localhost/db", &correct_key).unwrap();
     let secrets = crate::config::SecretsStore::parse(&format!(
         r#"{{
             "production": {{
@@ -307,22 +307,22 @@ fn trim_secret_value_prompt_is_short_and_specific() {
 #[test]
 fn secret_value_has_surrounding_whitespace_detects_outer_spaces_and_lines() {
     assert!(!secret_value_has_surrounding_whitespace(
-        "postgres://localhost/db"
+        "libsql://localhost/db"
     ));
     assert!(!secret_value_has_surrounding_whitespace(
         "line one\nline two with spaces"
     ));
     assert!(secret_value_has_surrounding_whitespace(
-        " postgres://localhost/db"
+        " libsql://localhost/db"
     ));
     assert!(secret_value_has_surrounding_whitespace(
-        "postgres://localhost/db "
+        "libsql://localhost/db "
     ));
     assert!(secret_value_has_surrounding_whitespace(
-        "\npostgres://localhost/db\n"
+        "\nlibsql://localhost/db\n"
     ));
     assert!(secret_value_has_surrounding_whitespace(
-        "\tpostgres://localhost/db"
+        "\tlibsql://localhost/db"
     ));
 }
 

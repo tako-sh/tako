@@ -283,13 +283,13 @@ fn set_and_get_secrets_round_trip() {
 
     let secrets = HashMap::from([
         ("API_KEY".to_string(), "secret123".to_string()),
-        ("DB_URL".to_string(), "postgres://db".to_string()),
+        ("DB_URL".to_string(), "libsql://db".to_string()),
     ]);
     store.set_secrets("my-app", &secrets).unwrap();
 
     let loaded = store.get_secrets("my-app").unwrap();
     assert_eq!(loaded.get("API_KEY"), Some(&"secret123".to_string()));
-    assert_eq!(loaded.get("DB_URL"), Some(&"postgres://db".to_string()));
+    assert_eq!(loaded.get("DB_URL"), Some(&"libsql://db".to_string()));
 }
 
 #[test]

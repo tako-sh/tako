@@ -198,7 +198,7 @@ async fn malformed_unknown_methods_and_private_loader_failures_are_sanitized() {
         .register(
             "fails",
             StoreDefinition::new(|_| async {
-                Err(StoreError::loader("postgres://private-password@db"))
+                Err(StoreError::loader("libsql://private-password@db"))
             }),
         )
         .unwrap();
@@ -229,7 +229,7 @@ async fn malformed_unknown_methods_and_private_loader_failures_are_sanitized() {
         .await;
         assert_eq!(response.status(), expected);
         let body = json_body(response).await;
-        assert!(!body.to_string().contains("postgres"));
+        assert!(!body.to_string().contains("private-password"));
     }
     for body in [
         Value::Null,

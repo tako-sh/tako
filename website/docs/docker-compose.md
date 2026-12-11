@@ -73,7 +73,7 @@ tako status --json
 tako logs --env production --days 1 --json
 ```
 
-Reference secrets explicitly in Compose, for example `POSTGRES_PASSWORD: ${DATABASE_PASSWORD:?Set DATABASE_PASSWORD}`. Tako supplies app variables and decrypted secrets to Compose interpolation. It does not write interpolated configuration or secrets into release artifacts. Docker's own container metadata contains the environment values that the Compose file assigns.
+Reference secrets explicitly in Compose, for example `SERVICE_TOKEN: ${SERVICE_TOKEN:?Set SERVICE_TOKEN}`. Tako supplies app variables and decrypted secrets to Compose interpolation. It does not write interpolated configuration or secrets into release artifacts. Docker's own container metadata contains the environment values that the Compose file assigns.
 
 Client controls are reserved: `DOCKER_*`, `COMPOSE_*`, `BUILDX_*`, `BUILDKIT_*`, `EXPERIMENTAL_BUILDKIT_SOURCE_POLICY`, loader variables, `PATH`, `HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and their lowercase forms). Docker and Buildx configuration comes from the service account, outside the captured app directory. To configure a container's proxy or CA settings, use explicit service `environment` entries, optionally referencing app variables with different names.
 

@@ -565,7 +565,7 @@ fn replies() -> Vec<Fixture> {
 
 fn bootstrap() -> Fixture {
     let secrets = HashMap::from([
-        ("DATABASE_URL".to_string(), "postgres://db/app".to_string()),
+        ("DATABASE_URL".to_string(), "libsql://db/app".to_string()),
         ("API_KEY".to_string(), "key-123".to_string()),
     ]);
     let storages = HashMap::from([

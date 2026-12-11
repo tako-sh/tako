@@ -18,7 +18,7 @@ func TestBootstrapFixtureParses(t *testing.T) {
 	bootstrap := bootstrapFromEnv()
 	want := &Bootstrap{
 		Token:   "tok-abc",
-		Secrets: map[string]string{"DATABASE_URL": "postgres://db/app", "API_KEY": "key-123"},
+		Secrets: map[string]string{"DATABASE_URL": "libsql://db/app", "API_KEY": "key-123"},
 		Databases: map[string]DatabaseConnection{
 			"main": {URL: "http://127.0.0.1:9845", AuthToken: "token-example"},
 		},

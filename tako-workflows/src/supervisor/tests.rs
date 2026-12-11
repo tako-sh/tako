@@ -324,7 +324,7 @@ fn bootstrap_pipe_envelope_has_token_and_secrets() {
     use std::io::Read;
 
     let secrets = HashMap::from([
-        ("DATABASE_URL".to_string(), "postgres://x".to_string()),
+        ("DATABASE_URL".to_string(), "libsql://x".to_string()),
         ("API_KEY".to_string(), "sk-123".to_string()),
     ]);
     let storages = HashMap::from([(
@@ -365,7 +365,7 @@ fn bootstrap_pipe_envelope_has_token_and_secrets() {
     assert_eq!(parsed["token"].as_str(), Some(token));
     assert_eq!(
         parsed["secrets"]["DATABASE_URL"].as_str(),
-        Some("postgres://x")
+        Some("libsql://x")
     );
     assert_eq!(parsed["secrets"]["API_KEY"].as_str(), Some("sk-123"));
     assert_eq!(

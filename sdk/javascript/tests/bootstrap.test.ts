@@ -16,7 +16,7 @@ describe("initBootstrapFromFd", () => {
   test("parses envelope and exposes token + secrets", () => {
     const envelope = JSON.stringify({
       token: "tok-abc",
-      secrets: { DATABASE_URL: "postgres://x", API_KEY: "sk-123" },
+      secrets: { DATABASE_URL: "libsql://x", API_KEY: "sk-123" },
       storages: {
         uploads: {
           provider: "s3",
@@ -33,7 +33,7 @@ describe("initBootstrapFromFd", () => {
 
     expect(getInternalToken()).toBe("tok-abc");
     const secrets = loadSecrets();
-    expect(secrets["DATABASE_URL"]).toBe("postgres://x");
+    expect(secrets["DATABASE_URL"]).toBe("libsql://x");
     expect(secrets["API_KEY"]).toBe("sk-123");
     expect(getStorageBindings()["uploads"]).toMatchObject({ bucket: "app-uploads" });
   });

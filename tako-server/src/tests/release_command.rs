@@ -47,7 +47,7 @@ async fn run_release_executes_command_in_release_dir() {
         .state_store
         .set_secrets(
             "my-app/production",
-            &HashMap::from([("DATABASE_URL".to_string(), "postgres://old".to_string())]),
+            &HashMap::from([("DATABASE_URL".to_string(), "libsql://old".to_string())]),
         )
         .unwrap();
 
@@ -62,7 +62,7 @@ async fn run_release_executes_command_in_release_dir() {
                 temp.path(),
                 "my-app/production",
                 crate::secret_snapshot::test_file::TestScope {
-                    app: [("DATABASE_URL".to_string(), "postgres://new".to_string())].into(),
+                    app: [("DATABASE_URL".to_string(), "libsql://new".to_string())].into(),
                     ..Default::default()
                 },
             )),
@@ -78,7 +78,7 @@ async fn run_release_executes_command_in_release_dir() {
     assert_eq!(data.get("exit_code").and_then(|v| v.as_i64()), Some(0));
 
     let written = std::fs::read_to_string(release_dir.join("out.txt")).unwrap();
-    assert_eq!(written, "production-postgres://new");
+    assert_eq!(written, "production-libsql://new");
 }
 
 // CodeQL[rust/cleartext-logging]: hardcoded fixture secrets in tests; set_secrets encrypts at rest and update_secrets logs only app name.

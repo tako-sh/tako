@@ -15,8 +15,8 @@ The difference is what comes with the durability.
 |                       | **Temporal**                                           | **Tako**                              |
 | --------------------- | ------------------------------------------------------ | ------------------------------------- |
 | **Deployment model**  | Cluster (Frontend, History, Matching, Worker)          | Embedded in `tako-server`             |
-| **Persistence**       | Cassandra, MySQL, or PostgreSQL                        | Per-app SQLite file                   |
-| **Visibility**        | Elasticsearch (advanced) or DB (basic)                 | Rows in the same SQLite file          |
+| **Persistence**       | External persistence database                         | Tako-hosted database                   |
+| **Visibility**        | Elasticsearch (advanced) or DB (basic)                 | Rows in the workflow database          |
 | **Workers**           | Separate fleet, any language                           | Subprocess, scale-to-zero             |
 | **Durable primitive** | `workflow.sleep`, `workflow.waitForSignal`, activities | `ctx.run`, `ctx.sleep`, `ctx.waitFor` |
 | **Billing (cloud)**   | $50 per million Actions                                | None — runs on your VPS               |
@@ -27,7 +27,7 @@ The difference is what comes with the durability.
 
 Temporal's credentials are not up for debate. Uber, Netflix, Stripe, Snap, Coinbase, Datadog, and a long list of other large engineering orgs run real production workloads on it. The model — determinism-enforced workflow code, activities as side-effect boundaries, event-sourced history — is rigorous in a way that younger engines still look up to. Seven first-class SDKs. A mature Web UI with powerful search. Cross-datacenter replication. Signals, queries, child workflows, schedules, batch operations. When your job is "orchestrate tens of thousands of long-running processes across a platform team of fifty," Temporal is unambiguously the right answer.
 
-The operational cost of that power is the cluster. A production self-hosted Temporal deployment is four Temporal services — Frontend, History, Matching, and Worker — plus a primary database (Cassandra, MySQL, or PostgreSQL) and, for anything beyond basic search, Elasticsearch for the visibility store. The <a href="https://github.com/alexandrevilain/temporal-operator" target="_blank" rel="noopener noreferrer">Kubernetes operator</a> exists for a reason. That's not a knock — it's the price of a real cluster. It's just a price.
+The operational cost of that power is the cluster. A production self-hosted Temporal deployment is four Temporal services — Frontend, History, Matching, and Worker — plus a primary database and, for anything beyond basic search, Elasticsearch for the visibility store. The <a href="https://github.com/alexandrevilain/temporal-operator" target="_blank" rel="noopener noreferrer">Kubernetes operator</a> exists for a reason. That's not a knock — it's the price of a real cluster. It's just a price.
 
 ## Where Tako is different
 

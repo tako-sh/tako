@@ -73,7 +73,7 @@ The SDK reads fd 3 _before importing your code_, then exposes secrets through a 
 ```typescript
 import { tako } from "tako.sh";
 
-tako.secrets.DATABASE_URL; // → "postgres://..."
+tako.secrets.DATABASE_URL; // → the application database URL
 console.log(tako.secrets); // → "[REDACTED]"
 JSON.stringify(tako.secrets); // → "\"[REDACTED]\""
 ```

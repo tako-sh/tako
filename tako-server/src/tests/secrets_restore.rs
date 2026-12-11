@@ -227,7 +227,7 @@ async fn restore_from_state_store_rehydrates_apps_routes_and_secrets() {
     );
 
     let app_secrets: HashMap<String, String> =
-        [("DATABASE_URL".to_string(), "postgres://db".to_string())]
+        [("DATABASE_URL".to_string(), "libsql://db".to_string())]
             .into_iter()
             .collect();
     state_a
@@ -300,7 +300,7 @@ async fn restore_from_state_store_rehydrates_apps_routes_and_secrets() {
     let restored_secrets = restored.config.read().secrets.clone();
     assert_eq!(
         restored_secrets.get("DATABASE_URL"),
-        Some(&"postgres://db".to_string())
+        Some(&"libsql://db".to_string())
     );
 }
 
@@ -333,7 +333,7 @@ async fn restore_does_not_start_an_app_whose_secrets_cannot_be_read() {
         .state_store
         .set_secrets(
             app_id,
-            &HashMap::from([("DATABASE_URL".to_string(), "postgres://db".to_string())]),
+            &HashMap::from([("DATABASE_URL".to_string(), "libsql://db".to_string())]),
         )
         .unwrap();
     let app = state_a.app_manager.register_app(AppConfig {

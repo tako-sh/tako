@@ -422,7 +422,7 @@ mod tests {
             )]),
             secrets: std::collections::HashMap::from([(
                 "DATABASE_URL".to_string(),
-                "postgres://localhost/dev".to_string(),
+                "libsql://localhost/dev".to_string(),
             )]),
             images: Box::default(),
             storages: std::collections::HashMap::new(),

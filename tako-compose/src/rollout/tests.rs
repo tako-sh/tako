@@ -17,7 +17,7 @@ impl Fixture {
                 crate::TAKO_APP_DATA_DIR_ENV.into(),
                 dir.path().join("data/app").display().to_string(),
             ),
-            ("DB_PASSWORD".into(), "fixture-only".into()),
+            ("FIXTURE_TOKEN".into(), "fixture-only".into()),
             ("LITERAL".into(), "literal$VALUE/${UNKNOWN}/$$".into()),
         ]);
         Self {
@@ -202,8 +202,8 @@ async fn unchanged_non_root_service_keeps_its_private_mount_across_releases() {
 async fn rollout_uses_private_prepared_inputs_after_release_tampering() {
     let mut fixture = Fixture::new();
     let mut model: Value = serde_yaml_ng::from_str(SMALL_STACK).unwrap();
-    model["secrets"] = serde_json::json!({"token": {"environment": "DB_PASSWORD"}});
-    model["configs"] = serde_json::json!({"token_config": {"environment": "DB_PASSWORD"}});
+    model["secrets"] = serde_json::json!({"token": {"environment": "FIXTURE_TOKEN"}});
+    model["configs"] = serde_json::json!({"token_config": {"environment": "FIXTURE_TOKEN"}});
     model["services"]["web"]["secrets"] = serde_json::json!(["token"]);
     model["services"]["web"]["configs"] =
         serde_json::json!([{"source":"token_config", "target":"/token-config"}]);
@@ -267,7 +267,7 @@ async fn rollout_uses_private_prepared_inputs_after_release_tampering() {
     let mut changed = runtime.clone();
     changed
         .env
-        .insert("DB_PASSWORD".into(), "rotated-fixture-only".into());
+        .insert("FIXTURE_TOKEN".into(), "rotated-fixture-only".into());
     let mut rotated = changed.begin_rollout().await.unwrap();
     rotated.apply().await.unwrap();
     assert_ne!(rotated.ingress().unwrap().id, web_id);
@@ -497,7 +497,7 @@ secrets:
 async fn production_rollouts_preserve_dependencies_and_recover_interrupted_generations() {
     let mut fixture = Fixture::new();
     let yaml = include_str!("../../../e2e/fixtures/compose/web-worker/compose.yaml").replace(
-        "    build: .",
+        "    build: .\n    environment:",
         "    build: .\n    restart: unless-stopped\n    environment:\n      LITERAL: ${LITERAL}",
     );
     let v1 = fixture.release("v1", &yaml).await;
@@ -553,36 +553,6 @@ async fn production_rollouts_preserve_dependencies_and_recover_interrupted_gener
         &["redis-cli", "SET", "marker", "retained"],
     )
     .await;
-    exec(
-        service(&initial, "db"),
-        &[
-            "psql",
-            "-U",
-            "app",
-            "-c",
-            "CREATE TABLE marker (value TEXT); INSERT INTO marker VALUES ('retained')",
-        ],
-    )
-    .await;
-    // Database-native backup/restore remains separate from image rollback.
-    exec(service(&initial,"db"), &["sh","-c","pg_dump -U app --no-owner --no-acl > /tmp/marker.sql && createdb -U app restored && psql -U app -d restored -v ON_ERROR_STOP=1 < /tmp/marker.sql"]).await;
-    assert_eq!(
-        exec(
-            service(&initial, "db"),
-            &[
-                "psql",
-                "-U",
-                "app",
-                "-d",
-                "restored",
-                "-Atc",
-                "SELECT value FROM marker"
-            ]
-        )
-        .await
-        .trim(),
-        "retained"
-    );
 
     // Log clients are observers, not the owners of any container.
     let mut logs = v1.logs(first.containers()).await.unwrap();
@@ -614,7 +584,7 @@ async fn production_rollouts_preserve_dependencies_and_recover_interrupted_gener
     let candidate_id = pending.ingress().unwrap().id.clone();
     assert!(http(pending.ingress().unwrap()).await.ends_with("v2\n"));
     assert!(http(service(&initial, "web")).await.ends_with("v1\n"));
-    for name in ["db", "redis", "worker"] {
+    for name in ["redis", "worker"] {
         assert_eq!(
             service(pending.containers(), name).id,
             service(&initial, name).id
@@ -677,7 +647,7 @@ async fn production_rollouts_preserve_dependencies_and_recover_interrupted_gener
     assert!(failed.apply().await.is_err());
     assert!(http(restarted.ingress().unwrap()).await.ends_with("v2\n"));
     failed.rollback().await.unwrap();
-    assert_eq!(v2.containers().await.unwrap().len(), 4);
+    assert_eq!(v2.containers().await.unwrap().len(), 3);
 
     // A failed Redis change uses stop-first, then restores the exact previous
     // container and its named volume. The HTTP container remains untouched.
@@ -697,15 +667,6 @@ async fn production_rollouts_preserve_dependencies_and_recover_interrupted_gener
         exec(service(&initial, "redis"), &["redis-cli", "GET", "marker"])
             .await
             .trim(),
-        "retained"
-    );
-    assert_eq!(
-        exec(
-            service(&initial, "db"),
-            &["psql", "-U", "app", "-Atc", "SELECT value FROM marker"]
-        )
-        .await
-        .trim(),
         "retained"
     );
     assert!(http(restarted.ingress().unwrap()).await.ends_with("v2\n"));

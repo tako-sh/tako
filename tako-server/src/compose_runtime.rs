@@ -265,7 +265,7 @@ mod tests {
                     dir.path(),
                     app,
                     crate::secret_snapshot::test_file::TestScope {
-                        app: [("DB_PASSWORD".into(), "fixture-only".into())].into(),
+                        app: [("FIXTURE_TOKEN".into(), "fixture-only".into())].into(),
                         ..Default::default()
                     },
                 )),
@@ -282,7 +282,7 @@ mod tests {
             config,
             HashMap::from([
                 (TAKO_APP_DATA_DIR_ENV.into(), data.app.display().to_string()),
-                ("DB_PASSWORD".into(), "fixture-only".into()),
+                ("FIXTURE_TOKEN".into(), "fixture-only".into()),
             ]),
         )
         .unwrap();
