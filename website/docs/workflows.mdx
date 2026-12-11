@@ -466,7 +466,7 @@ If a worker exits with an error before it can claim any work, Tako stops the imm
 
 Workflow runs live in a Tako-hosted SQLite [database](/databases/) that every server of the environment shares. Runs belong to the deployed app and environment, not to one worker process or release, so a worker restart or rolling deploy does not discard progress. `tako-server` reads and writes the runs for its workers; app code never receives a token for this database.
 
-On a network with one trusted server, a full client's `tako deploy` creates the environment's workflow database the first time a release uses workflows. On a network with several servers, choose the server that holds it first, then name it in `tako.toml`:
+On a network with one trusted server, a full client's `tako deploy` creates the environment's workflow database the first time a release uses workflows and records its name in `[envs.<env>.workflows].db`. On a network with several servers, choose the server that holds it first, then name it in `tako.toml`:
 
 ```bash
 tako db create shop-workflows --server edge-a

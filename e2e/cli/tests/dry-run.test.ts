@@ -94,13 +94,18 @@ describe("application lifecycle", () => {
 });
 
 describe("deploy --dry-run", () => {
-  test("previews replay and SQL creation from offline membership without editing the config", async () => {
+  test("previews channel, workflow, and SQL databases without editing the config", async () => {
     await setupProject({ servers: { solo: { host: "10.0.0.1" } } });
     const configPath = join(tempDir, "tako.toml");
     await appendFile(configPath, 'db = { main = "orders" }\n');
     const config = await readFile(configPath, "utf8");
     await mkdir(join(tempDir, "src/channels"), { recursive: true });
     await writeFile(join(tempDir, "src/channels/chat.ts"), 'export default defineChannel("chat");');
+    await mkdir(join(tempDir, "src/workflows"), { recursive: true });
+    await writeFile(
+      join(tempDir, "src/workflows/run.ts"),
+      'export default defineWorkflow("run", { handler: async () => null });',
+    );
     // A terminal merges stderr into stdout; --json reserves stdout for the result.
     const child = Bun.spawn([TAKO_BIN, "--json", "--dry-run", "deploy"], {
       cwd: tempDir,
@@ -116,9 +121,11 @@ describe("deploy --dry-run", () => {
     if (exitCode !== 0) throw new Error(`deploy --dry-run exited ${exitCode}\n${stderr}`);
     const result = JSON.parse(stdout);
     expect(result.channel_database).toMatchObject({ implicit: true, server: "solo" });
+    expect(result.workflows_database).toMatchObject({ implicit: true, server: "solo" });
     expect(result.create_databases).toEqual([
       { name: result.channel_database.name, server: "solo" },
       { name: "orders", server: "solo" },
+      { name: result.workflows_database.name, server: "solo" },
     ]);
     expect(await readFile(configPath, "utf8")).toBe(config);
   });

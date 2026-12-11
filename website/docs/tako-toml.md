@@ -223,7 +223,7 @@ backup = "private_backups"
 db = "chat-prod-replay"
 ```
 
-The table is optional. When present, `db` is the name of a hosted SQLite database used by the channel runtime, not an app SQL alias. Without it, channel-capable deploys use a generated app/environment database. The same single-server creation and multi-server placement rules apply as for app databases. Multiple environments can explicitly name one database without sharing rooms. `tako dev` keeps replay in the project's `.tako/data/tako/channels.sqlite`. See [Deploy Replay Storage](/channels/#deploy-replay-storage) before changing a running environment's database.
+The table is optional. When present, `db` is the name of a hosted SQLite database used by the channel runtime, not an app SQL alias. On a network with one trusted server, a full client's channel-capable deploy provisions a generated database for the app and environment and records its name here. On a larger network, create the database on the server you choose and name it here. Multiple environments can explicitly name one database without sharing rooms. `tako dev` keeps replay in the project's `.tako/data/tako/channels.sqlite`. See [Deploy Replay Storage](/channels/#deploy-replay-storage) before changing a running environment's database.
 
 ## Workflow Storage
 
@@ -232,7 +232,7 @@ The table is optional. When present, `db` is the name of a hosted SQLite databas
 db = "shop-workflows"
 ```
 
-The table is optional. When present, `db` is the name of the hosted SQLite database that holds the environment's workflow runs; it is not an app SQL alias and app code never receives its token. Without it, a deploy of a release that runs workflows uses a generated app/environment database, created by a full client on a one-server network. On a larger network, create the database with `tako db create <name> --server <server>` and name it here. Channels and workflows may name the same database. `tako dev` keeps runs in the project's `.tako/data/tako/workflows.sqlite`. See [Workflows](/workflows/#storage-and-multiple-servers).
+The table is optional. When present, `db` is the name of the hosted SQLite database that holds the environment's workflow runs; it is not an app SQL alias and app code never receives its token. On a network with one trusted server, a full client's deploy of a release that runs workflows provisions a generated database for the app and environment and records its name here. On a larger network, create the database with `tako db create <name> --server <server>` and name it here. Channels and workflows may name the same database. `tako dev` keeps runs in the project's `.tako/data/tako/workflows.sqlite`. See [Workflows](/workflows/#storage-and-multiple-servers).
 
 ## KV Stores
 
@@ -304,7 +304,7 @@ Native releases supervise a separate worker pool per group. Bun discovers groups
 
 Native worker settings resolve in this order, from lowest to highest priority: defaults (`workers = 0`, `concurrency = 10`), `[workflows]`, `[workflows.<group>]`, `[servers.<server>.workflows]`, and `[servers.<server>.workflows.<group>]`. Set `workers = 0` to start a worker on demand and scale it to zero after 300 seconds idle. A positive count sets the number of processes to start for that group. `concurrency` sets how many runs each worker can handle at once. Group and server names follow the app-name rules.
 
-Workflow runs live in a hosted database that every server of the environment shares. On a one-server network a full client's deploy creates it; on a larger network, create it with `tako db create <name> --server <server>` and name it in `[envs.<env>.workflows].db`. See [Workflows](/workflows/#storage-and-multiple-servers).
+Workflow runs live in a hosted database that every server of the environment shares. On a one-server network, a full client's deploy creates it and records the binding. On a larger network, create it with `tako db create <name> --server <server>` and name it in `[envs.<env>.workflows].db`. See [Workflows](/workflows/#storage-and-multiple-servers).
 
 ## Complete Example
 

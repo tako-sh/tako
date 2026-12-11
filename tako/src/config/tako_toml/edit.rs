@@ -2,7 +2,72 @@ use super::schema::StorageResourceConfig;
 use super::schema::{TAKO_TOML_SCHEMA_DIRECTIVE, TakoToml};
 use crate::config::error::{ConfigError, Result};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
+use toml_edit::{DocumentMut, Item, TableLike};
+
+/// Serialize edits from Tako commands and replace a validated config atomically.
+pub(super) fn edit_document(
+    path: &Path,
+    edit: impl FnOnce(&mut DocumentMut) -> Result<()>,
+) -> Result<bool> {
+    let directory = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let state = directory.join(".tako");
+    fs::create_dir_all(&state).map_err(|error| ConfigError::FileWrite(state.clone(), error))?;
+    let lock_path = state.join("config.lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| ConfigError::FileWrite(lock_path.clone(), error))?;
+    lock.lock()
+        .map_err(|error| ConfigError::FileWrite(lock_path, error))?;
+
+    let read_error = |error| ConfigError::FileRead(path.to_path_buf(), error);
+    let original = fs::read_to_string(path).map_err(read_error)?;
+    let mut doc = original
+        .parse::<DocumentMut>()
+        .map_err(|error| ConfigError::Validation(format!("{}: {error}", path.display())))?;
+    edit(&mut doc)?;
+    let text = doc.to_string();
+    if text == original {
+        return Ok(false);
+    }
+    TakoToml::parse(&text)?;
+    let permissions = fs::metadata(path).map_err(read_error)?.permissions();
+    let write_error = |error| ConfigError::FileWrite(path.to_path_buf(), error);
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(write_error)?;
+    temporary.write_all(text.as_bytes()).map_err(write_error)?;
+    temporary
+        .as_file()
+        .set_permissions(permissions)
+        .map_err(write_error)?;
+    temporary
+        .persist(path)
+        .map_err(|error| write_error(error.error))?;
+    Ok(true)
+}
+
+pub(super) fn environment_table<'a>(
+    doc: &'a mut DocumentMut,
+    path: &Path,
+    env: &str,
+) -> Result<&'a mut dyn TableLike> {
+    doc.get_mut("envs")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|envs| envs.get_mut(env))
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| {
+            ConfigError::Validation(format!(
+                "Environment '{env}' is not configured in {}",
+                path.display()
+            ))
+        })
+}
 
 impl TakoToml {
     /// Add a server to `[envs.<name>].servers` in `tako.toml` under the given directory.

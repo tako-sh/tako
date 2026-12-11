@@ -695,6 +695,17 @@ async fn run_async(
             &mut database_records,
         )
         .await?;
+        if tako_config.record_runtime_databases(
+            &context.config_path,
+            &env,
+            &network.id,
+            database_plan.generated_bindings_to_record(),
+        )? {
+            output::hint(&format!(
+                "Recorded the database bindings for {env} in {}.",
+                context.config_path.display()
+            ));
+        }
     }
     // An administrator's deploy also revokes the grants of an environment
     // that no longer binds the network's databases.
