@@ -229,16 +229,12 @@ Capture keeps two small control tables in the database, `_litestream_seq` and `_
 
 ```bash
 tako db backups main
-tako db restore main --snapshot <id>
-tako db restore main --latest
+tako db restore main
 ```
 
-`backups` lists restore points newest first. With `--json`, each snapshot includes `id`, `created_at_unix_secs`, `reason`, `full`, and `stored_bytes`. Choose one restore target.
+`restore` recovers the latest uploaded backup on the database's current server. Pass `--server <server>` to recover it on another server. `backups` lists backup activity newest first. With `--json`, each entry includes `id`, `created_at_unix_secs`, `reason`, `full`, and `stored_bytes`.
 
-- `--snapshot <id>`: a restore point from `backups`.
-- `--latest`: the newest transaction uploaded, which recovers a lost or damaged copy.
-
-A restore checks that the server has room, downloads only what it needs (the newest full snapshot at or before the target, then the transactions after it), verifies every checksum and the restored file's integrity before anything changes, then pauses the database and swaps it in. While a database is replaced, apps' requests to it get `503` responses. In-flight requests finish first; the replacement fails, leaving the database unchanged, if they take longer than 30 seconds. Before the swap, the server captures and uploads exactly the contents it replaces and records them as a restore point with reason `restore`, so restoring that point's `--snapshot` ID undoes the restore; the replaced file is also kept beside the database as `previous.sqlite` until the next replacement. The restored state then continues the history used by `--latest`.
+The server downloads the latest full snapshot and any later transactions. It verifies the restored file, pauses database requests, and swaps it in. During the swap, new requests get HTTP 503. In-flight requests have 30 seconds to finish before the restore is cancelled. The server keeps the replaced file locally as `previous.sqlite` until the next replacement and resumes backing up the restored database.
 
 Hosted channel replay uses this same backup destination and restore process. With no backup storage there is no backup. Restoring, importing or resetting a shared file affects all the apps that use it: their replay cursors reset and connected subscribers resync. It does not restore live presence or ephemeral messages. After moving its home, redeploy the affected environments with full access and have clients resync.
 
@@ -256,11 +252,11 @@ To move an app from a SQLite file in its data directory, create a hosted databas
 ### Recover on another server
 
 ```bash
-tako db restore main --latest --server edge-b
+tako db restore main --server edge-b
 tako deploy --env production
 ```
 
-With `--server`, Tako creates the database on `edge-b` from its backups and records `edge-b` as its server in the network; `tako.toml` does not change. `--latest` restores everything the old server uploaded, so at most its last few seconds of writes are lost; `--snapshot` works too. It reads the backups from the backup storage of an environment that binds the database. Deploy every app that binds it afterwards: until then, instances deployed earlier keep using the old copy, and a deploy gives new instances new tokens for `edge-b`.
+Use the hosted database's name and the name of an enrolled replacement server. Tako creates `main` on `edge-b` from the latest upload and updates the network record to make `edge-b` its home. Keep the same database binding in `tako.toml`. The administrator running the command needs access to the backup store and the database key. Redeploy every app that binds the database to give it the new server and credentials.
 
 When the old server is still running, its copy stays, and Tako stops its backups so it cannot prune the new copy's history. An old server that was unreachable during the move stops uploading on its own once it is back: the restore recorded `edge-b` as the database's holder in the backup storage. Until it notices, anything it still uploads stays apart from the new copy's history, which starts far above it, so a restore never mixes the two; once it notices, it stops capturing, also across restarts. The copy a move creates on `edge-b` uploads nothing until its restore has finished, so its empty file never becomes the latest state. Once every app is deployed, remove the old copy:
 
@@ -277,7 +273,7 @@ tako db reset main
 tako db reset main --local
 ```
 
-`reset` replaces the database with an empty one that already has the project's migrations applied: they run on the new file before it replaces the old one, so apps never see the database without its schema, and a failing migration leaves it unchanged. On a server it pauses requests like a restore and, when backups are configured, first backs up the contents it replaces and names them with a restore point (reason `restore`), so `tako db restore main --snapshot <id>` undoes it. It asks for confirmation (`--yes` skips it) and refuses a database the `production` environment binds unless `--force` is passed. With `--local` it empties the development file, which `tako dev` may keep serving, and applies the development migrations.
+`reset` replaces the database with an empty one that already has the project's migrations applied: they run on the new file before it replaces the old one, so apps never see the database without its schema, and a failing migration leaves it unchanged. On a server it pauses requests like a restore and, when backups are configured, first backs up the contents it replaces. It asks for confirmation (`--yes` skips it) and refuses a database the `production` environment binds unless `--force` is passed. With `--local` it empties the development file, which `tako dev` may keep serving, and applies the development migrations.
 
 ## Delete a database
 
@@ -303,7 +299,7 @@ Each remote query adds a private-network round trip, so place a database on the 
 - Requests are limited to 32 MiB and 65,536 statements and batch steps, and a request's body must arrive within 30 seconds (otherwise `408`); a request that waits 30 seconds for one of the database's 32 request slots, or for room in the server's 256 MiB of buffered requests and cursor output, gets `503`, as does a pipeline whose results find no room left in that buffer (results stay counted until the response is sent); a connection that sends no request for 30 seconds, or stops reading its response for 30 seconds, is closed, and a server holds at most 1,024 connections per listener; responses are limited to 64 MiB, counted as encoded JSON, including column names and error messages; a single string, blob, or row is limited to 64 MiB, also on the cursor endpoint. Use a cursor (`@tursodatabase/serverless` `iterate`) or pagination for larger results.
 - App SQL bindings are available to native releases. [Container and Compose releases](/docker/) cannot use them; their SDK-enabled services can use hosted replay through the channel runtime.
 - A deploy client cannot change an environment's database bindings; a full client must deploy the change.
-- Managing databases (`create`, `status`, `shell`, `backup`, `backups`, `restore`, `import`, `export`, `reset`, `delete`) requires full access. Every member that may deploy can read where databases live (`list` and deploys), record the restore point before their own release, and apply their own app's migrations; backup keys are readable only by full clients.
+- Managing databases (`create`, `status`, `query`, `backup`, `backups`, `restore`, `import`, `export`, `reset`, `delete`) requires full access. Every member that may deploy can read where databases live (`list` and deploys), record the restore point before their own release, and apply their own app's migrations; backup keys are readable only by full clients.
 - `create` refuses a name the network already has, including a KV store's. When two clients create the same name at the same moment, one record wins; the other create undoes itself when it sees the winner, and otherwise leaves an unused copy on its server that `tako db delete <name> --server <server>` removes.
 
 ## Verify
@@ -311,5 +307,5 @@ Each remote query adds a private-network round trip, so place a database on the 
 1. Run `tako db status <name> --json` and confirm the server, `bindings` or `remote_grants`, and that `backup.replicated_at_unix_secs` is recent and `backup.last_error` is empty.
 2. Run `tako db migration list` and confirm nothing is pending after a deploy.
 3. Run `tako db query <name> "SELECT count(*) FROM <table>" --json` to check known rows.
-4. Run `tako db backups <name> --json` and confirm a window that ends within the last minute, and the restore point of the last deploy.
-5. Practice on a staging database. Run `tako db backup <name>` and record its snapshot ID. Insert a row, restore that snapshot with `--snapshot <id>`, and verify the row is gone. Restore the point recorded before the replacement to recover the row.
+4. Run `tako db backups <name> --json` and check the timestamps and reasons of recent backups.
+5. Practice recovering a staging database on a replacement server with `tako db restore <name> --server <server>`. Redeploy the app and verify known records.

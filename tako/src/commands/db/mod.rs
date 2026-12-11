@@ -74,27 +74,16 @@ pub enum DbCommands {
         name: String,
     },
 
-    /// List a database's restore points
+    /// List a database's backups
     Backups {
         /// Database name
         name: String,
     },
 
-    /// Replace a database with its backed-up state
-    #[command(group(
-        clap::ArgGroup::new("point")
-            .required(true)
-            .args(["latest", "snapshot"])
-    ))]
+    /// Recover a database from its latest backup
     Restore {
         /// Database name
         name: String,
-        /// Restore the newest backed-up state
-        #[arg(long)]
-        latest: bool,
-        /// Restore point ID from `tako db backups`
-        #[arg(long)]
-        snapshot: Option<String>,
         /// Recover onto another server, which becomes the database's server
         #[arg(long)]
         server: Option<String>,
@@ -743,18 +732,12 @@ async fn run_async(
             let ctx = Context::load(config_path, network).await?;
             backups(&ctx, &name, DatabaseEngine::Sqlite).await
         }
-        DbCommands::Restore {
-            name,
-            latest: _,
-            snapshot,
-            server,
-            yes,
-        } => {
+        DbCommands::Restore { name, server, yes } => {
             let ctx = Context::load(config_path, network).await?;
             restore(
                 &ctx,
                 &name,
-                snapshot,
+                None,
                 server.as_deref(),
                 yes,
                 DatabaseEngine::Sqlite,
@@ -767,7 +750,7 @@ async fn run_async(
             let (_, home) = ctx.database(&name)?;
             confirm(
                 &format!("Replace {name} with {}?", file.display()),
-                "Apps' requests to the database pause while it is replaced. When backups are configured, the current contents are backed up first and named with a restore point.",
+                "Apps' requests to the database pause while it is replaced. When backups are configured, the current contents are backed up first.",
                 yes,
             )?;
             if output::is_dry_run() {
@@ -1266,13 +1249,15 @@ pub(crate) async fn backup_now(
         );
     }
     if let Ok(snapshot) = serde_json::from_value::<DatabaseSnapshot>(value["snapshot"].clone()) {
-        output::hint(&format!(
-            "Snapshot {} · {} · restore it with `tako {} restore {name} --snapshot {}`",
-            snapshot.id,
-            output::format_size(snapshot.stored_bytes),
-            command_name(engine),
-            snapshot.id
-        ));
+        let size = output::format_size(snapshot.stored_bytes);
+        let detail = match engine {
+            DatabaseEngine::Sqlite => format!("Backup {} · {size}", snapshot.id),
+            DatabaseEngine::Kv => format!(
+                "Snapshot {} · {size} · restore it with `tako kv restore {name} --snapshot {}`",
+                snapshot.id, snapshot.id
+            ),
+        };
+        output::hint(&detail);
     }
     Ok(())
 }
@@ -1304,7 +1289,11 @@ pub(crate) async fn backups(
         output::info(&format!("{name} has no backups yet."));
         return Ok(());
     }
-    output::section(&format!("Restore points of {name}"));
+    let title = match engine {
+        DatabaseEngine::Sqlite => "Backups",
+        DatabaseEngine::Kv => "Restore points",
+    };
+    output::section(&format!("{title} of {name}"));
     for snapshot in &snapshots {
         let reason = match snapshot.reason {
             SnapshotReason::Scheduled => "full snapshot",
@@ -1364,7 +1353,7 @@ pub(crate) async fn restore(
         &format!("Restore {name} from {which} on {}?", target.name),
         match engine {
             DatabaseEngine::Sqlite => {
-                "Apps' requests to the database pause while it is replaced. Writes after that point are replaced; the current contents are backed up first and named with a restore point, so the restore can be undone."
+                "Recovery replaces any existing copy on the destination with the latest uploaded backup."
             }
             DatabaseEngine::Kv => {
                 "App requests wait while the restore replaces every key. Writes since the snapshot are lost. The server saves the current contents first."
@@ -1374,8 +1363,8 @@ pub(crate) async fn restore(
     )?;
     if output::is_dry_run() {
         return dry_run(
-            &format!("Restore {name}"),
-            serde_json::json!({"database": name}),
+            &format!("Restore {name} on {}", target.name),
+            serde_json::json!({"database": name, "server": target.name}),
         );
     }
     let backup_key = ctx.backup_key(&record)?;

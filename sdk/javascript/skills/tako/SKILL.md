@@ -263,9 +263,10 @@ validation.
   removes the database with its backups, so confirm the database and the
   environments that bind it first. With backup storage, databases are backed
   up continuously. Use `tako db query <name> <sql>` to check records,
-  and `tako db backups` to list restore points. Restore the latest backup
-  with `--latest` or choose a restore point with `--snapshot <id>`. Restore,
-  import, and reset record a `before restore` point that undoes the change. Schema changes go in `migrations/` SQL files, applied on deploy.
+  and `tako db backups` to inspect backup activity. Run `tako db restore <name>`
+  to recover the latest backup. If the primary is lost, pass `--server <server>`
+  to make another enrolled server the database home, then redeploy the apps
+  that bind it. Schema changes go in `migrations/` SQL files, applied on deploy.
 - Values every server of the network must see (login and WebAuthn challenges,
   one-time tokens, sessions, flags) belong in a KV store (`tako kv create`,
   bound in `[envs.<env>].kv`, read as `tako.kv.<binding>` with `get`, `put`

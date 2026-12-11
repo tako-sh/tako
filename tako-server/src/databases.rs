@@ -912,23 +912,21 @@ impl ServerState {
                 name,
                 target,
                 backup_key_base64,
-            } => {
-                let snapshot = match &target {
-                    DatabaseRestoreTarget::Latest => None,
-                    DatabaseRestoreTarget::Snapshot(id) => Some(id.as_str()),
-                };
-                match self.engine_of(&name) {
-                    Some(DatabaseEngine::Kv) => {
-                        snapshots::restore(self, &name, snapshot, backup_key_base64).await
-                    }
-                    _ => match restore_target(snapshot) {
-                        Ok(target) => {
-                            backups::restore(self, &name, target, backup_key_base64).await
-                        }
-                        Err(error) => Err(error),
-                    },
+            } => match (self.engine_of(&name), target) {
+                (Some(DatabaseEngine::Kv), target) => {
+                    let snapshot = match &target {
+                        DatabaseRestoreTarget::Latest => None,
+                        DatabaseRestoreTarget::Snapshot(id) => Some(id.as_str()),
+                    };
+                    snapshots::restore(self, &name, snapshot, backup_key_base64).await
                 }
-            }
+                (_, DatabaseRestoreTarget::Latest) => {
+                    backups::restore(self, &name, backup_key_base64).await
+                }
+                (_, DatabaseRestoreTarget::Snapshot(_)) => Err(format!(
+                    "Recover the latest backup with `tako db restore {name}`."
+                )),
+            },
             Command::QueryDatabase { name, sql } => self.query_database(&name, sql).await,
             // KV errors keep their codes (a full store, an invalid request).
             Command::QueryKv { name, request } => return self.query_kv(&name, request).await,
@@ -1668,19 +1666,6 @@ fn json_value(value: tako_db::Value) -> serde_json::Value {
             .unwrap_or(serde_json::Value::Null),
         tako_db::Value::Text(value) => value.into(),
         tako_db::Value::Blob(value) => serde_json::json!({"base64": BASE64.encode(value)}),
-    }
-}
-
-/// What a `RestoreDatabase` command selects.
-fn restore_target(snapshot: Option<&str>) -> Result<tako_backup::Target, String> {
-    match snapshot {
-        Some(snapshot) => snapshot
-            .parse::<u64>()
-            .ok()
-            .filter(|txid| *txid > 0)
-            .map(tako_backup::Target::Txid)
-            .ok_or_else(|| format!("Restore point {snapshot} is not one `tako db backups` lists.")),
-        None => Ok(tako_backup::Target::Latest),
     }
 }
 

@@ -179,7 +179,7 @@ describe("tako run with a database binding", () => {
   );
 });
 
-test("hosted SQL requires a statement and restore requires a backup target", () => {
+test("hosted SQL requires a statement and restore recovers the latest backup", () => {
   const cli = (...args: string[]) => Bun.spawnSync([TAKO_BIN, "db", ...args], { cwd: project });
   const help = cli("query", "--help");
   expect(help.exitCode).toBe(0);
@@ -191,8 +191,11 @@ test("hosted SQL requires a statement and restore requires a backup target", () 
   );
   const restore = cli("restore", "--help");
   expect(restore.exitCode).toBe(0);
-  expect(restore.stdout.toString()).toContain("--latest");
-  expect(restore.stdout.toString()).toContain("--snapshot");
+  expect(restore.stdout.toString()).toContain("tako db restore [OPTIONS] <NAME>");
+  expect(restore.stdout.toString()).toContain("--server");
+  expect(cli("restore", "app-db", "--snapshot", "17").stderr.toString()).toContain(
+    "unexpected argument '--snapshot'",
+  );
 });
 
 describe("migrations", () => {

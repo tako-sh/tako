@@ -27,8 +27,7 @@ backup = { storage = "private_backups" }
 
 ```bash
 tako db backups main --json
-tako db restore main --latest
-tako db restore main --snapshot <id>
+tako db restore main
 tako db backup main
 ```
 
@@ -73,7 +72,7 @@ Apps retain separate Unix users. Tako grants shared-directory access through the
 ## Recover on a fresh server
 
 1. Enroll the replacement server in the network. Restore access to the app's backup configuration and storage credentials.
-2. Recover each hosted database with `tako db restore <name> --latest --server <new-server>`, and each KV store with `tako kv restore <name> --latest --server <new-server>`. Each keeps its name and points its network record at the new server. A KV store without backups cannot be recovered: once the lost server is removed from the network, `tako kv delete <name>` forgets it, and `tako kv create <name> --server <new-server>` creates an empty one under the same name.
+2. Recover each hosted database with `tako db restore <name> --server <new-server>`, and each KV store with `tako kv restore <name> --latest --server <new-server>`. Each keeps its name and points its network record at the new server. A KV store without backups cannot be recovered: once the lost server is removed from the network, `tako kv delete <name>` forgets it, and `tako kv create <name> --server <new-server>` creates an empty one under the same name.
 3. Deploy the app to the replacement server.
 4. Verify known records and app behavior before sending traffic to the replacement.
 

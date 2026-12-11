@@ -624,7 +624,7 @@ async fn ensure_open(
         if unrestored {
             if newest.is_some() {
                 return Err(format!(
-                    "this copy of {} was created on top of existing backups and is not backed up until it is restored from them (`tako db restore {} --latest`)",
+                    "this copy of {} was created on top of existing backups and is not backed up until it is restored from them (`tako db restore {}`)",
                     stored.name, stored.name
                 ));
             }
@@ -1561,12 +1561,11 @@ pub(crate) async fn delete_all(stored: &StoredDatabase) -> Result<usize, String>
     Ok(deleted)
 }
 
-/// Replaces a database with its state at `target`, after naming the current
-/// state with a restore point.
+/// Replaces a database with its latest uploaded state and backs up the
+/// contents it replaces.
 pub(crate) async fn restore(
     state: &ServerState,
     id: &str,
-    target: Target,
     key_override: Option<String>,
 ) -> Result<serde_json::Value, String> {
     state.hosted_database(id)?;
@@ -1612,7 +1611,7 @@ pub(crate) async fn restore(
     };
     let moved = matches!((&previous, &own), (Some(previous), Some(own)) if previous.as_deref() != Some(own.as_str()));
     let holder = own.as_deref().map(|own| (remote.as_ref(), own));
-    let restored = restore_from(state, &stored, &replica, target, moved, holder).await;
+    let restored = restore_from(state, &stored, &replica, moved, holder).await;
     if let (Err(error), Some(previous)) = (&restored, previous)
         && previous != own
     {
@@ -1640,12 +1639,11 @@ pub(crate) async fn restore(
     restored
 }
 
-/// Downloads, verifies, and swaps in the database's state at `target`.
+/// Downloads, verifies, and swaps in the latest backup.
 async fn restore_from(
     state: &ServerState,
     stored: &StoredDatabase,
     replica: &Replica,
-    target: Target,
     moved: bool,
     holder: Option<(&dyn ObjectStore, &str)>,
 ) -> Result<serde_json::Value, String> {
@@ -1656,7 +1654,7 @@ async fn restore_from(
             .map_err(|e| format!("list backups: {e:#}"))
     })
     .await?;
-    let txid = Replica::resolve(&segments, target)
+    let txid = Replica::resolve(&segments, Target::Latest)
         .map_err(|error| format!("Cannot restore {}: {error:#}.", stored.name))?;
     let plan = Replica::plan(&segments, txid).map_err(|e| format!("{e:#}"))?;
     let captured_at_ms = plan.last().map_or(0, |last| last.captured_at_ms);
