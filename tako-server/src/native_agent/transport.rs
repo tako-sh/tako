@@ -228,6 +228,14 @@ impl Replication {
                     state,
                     lease,
                 }) => {
+                    // Discovery uses the peer's own signed lease. Rejecting shared
+                    // records must not prevent its renewal. Reads recheck authority.
+                    cache.lease = lease.filter(|lease| {
+                        lease
+                            .verify_member(&snapshot.network.id, member, now)
+                            .is_ok()
+                    });
+                    cache.failures = 0;
                     if let Some(state) = state {
                         match runtime.merge_replica(state) {
                             Ok(()) => (),
@@ -239,12 +247,6 @@ impl Replication {
                         }
                     }
                     cache.digest = Some(digest);
-                    cache.failures = 0;
-                    cache.lease = lease.filter(|lease| {
-                        lease
-                            .verify_member(&snapshot.network.id, member, now)
-                            .is_ok()
-                    });
                 }
                 Ok(ReplicaReply::Denied { revocations }) => {
                     cache.lease = None;
@@ -319,5 +321,121 @@ impl Replication {
                 Some(lease.clone())
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod replication_tests {
+    use super::*;
+    use crate::native_agent::tests::Fixture;
+    use tako_network::{
+        BootId, DeviceKind,
+        registry_store::ReplicaSnapshot,
+        runtime::{RuntimeConfig, RuntimeLimits},
+        shared::{
+            DATABASE_SCOPE, PlainContent, RecordAddress, RecordKind, SharedRecord, SharedSnapshot,
+        },
+    };
+
+    #[test]
+    fn shared_record_conflict_keeps_the_peers_service_lease() {
+        let fixture = Fixture::new();
+        let local = fixture.config.server_id.clone();
+        let network = fixture.config.network.clone();
+        let mut registry = fixture.config.bootstrap.clone();
+        let peer_keys = LocalDeviceKeys::generate().unwrap();
+        let peer = peer_keys
+            .device_id(&network.id, DeviceKind::Server)
+            .unwrap();
+        let mut member = registry.members[1].clone();
+        member.device_id = peer.clone();
+        member.request = peer_keys
+            .enrollment_request(
+                Some(network.id.clone()),
+                DeviceKind::Server,
+                "peer".parse().unwrap(),
+            )
+            .unwrap();
+        let MemberKind::Server(info) = &mut member.kind else {
+            unreachable!()
+        };
+        info.ssh_host_key = peer_keys.ssh_public_key().unwrap();
+        registry.members.push(member);
+        let mut revoked = registry.clone();
+        fixture.revoke(&mut revoked, &peer);
+
+        let dir = crate::isolation::fixture::private_tempdir();
+        let mut runtime = ServerRuntime::open_replica(
+            &registry,
+            false,
+            fixture.keys,
+            RuntimeConfig {
+                network: network.clone(),
+                server_id: local.clone(),
+                boot_id: BootId::random().unwrap(),
+                limits: RuntimeLimits::default(),
+            },
+            &dir.path().join("runtime.redb"),
+        )
+        .unwrap();
+        let state = |value: &str, id: RequestId| ReplicaSnapshot {
+            registry: registry.clone(),
+            shared: SharedSnapshot {
+                network: network.id.clone(),
+                records: vec![SharedRecord {
+                    id,
+                    address: RecordAddress {
+                        scope: DATABASE_SCOPE.parse().unwrap(),
+                        kind: RecordKind::Database,
+                        name: "app-db".into(),
+                    },
+                    revision: 1,
+                    issuer: local.clone(),
+                    author: network.initial_admin.clone(),
+                    value: None,
+                    plaintext: Some(PlainContent {
+                        value: value.into(),
+                        expires_on: None,
+                    }),
+                    keys: BTreeMap::new(),
+                }],
+            },
+        };
+        let id = RequestId::random().unwrap();
+        runtime.merge_replica(state("local", id.clone())).unwrap();
+        let conflicting = state("peer", id);
+        let now = 10;
+        let lease = ServiceLease::sign(
+            &peer_keys,
+            network.id,
+            ["api/production".parse().unwrap()].into(),
+            now,
+        )
+        .unwrap();
+        let (results, completed) = mpsc::sync_channel(1);
+        let mut replication = Replication {
+            local,
+            jobs: mpsc::sync_channel(1).0,
+            completed,
+            peers: BTreeMap::new(),
+            pending: BTreeSet::new(),
+            cursor: None,
+        };
+        results
+            .send((
+                peer.clone(),
+                Ok(ReplicaReply::State {
+                    digest: [1; 32],
+                    state: Some(conflicting.clone()),
+                    lease: Some(lease.clone()),
+                }),
+            ))
+            .unwrap();
+        replication.drain(&mut runtime, now).unwrap();
+        let leases = replication.leases(&registry, now).unwrap();
+        assert!(leases == [lease], "the peer lease should remain usable");
+        assert_eq!(replication.peers[&peer].digest, None);
+        assert!(runtime.merge_replica(conflicting).is_err());
+        assert!(replication.leases(&revoked, now).unwrap().is_empty());
     }
 }
