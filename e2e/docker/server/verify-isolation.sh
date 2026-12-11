@@ -6,7 +6,7 @@ mkdir -p /sys/fs/cgroup/control
 printf '%s\n' "$$" > /sys/fs/cgroup/control/cgroup.procs
 printf '%s\n' '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
 
-install -m 0755 "${TAKO_TEST_SERVER_BIN:-/workspace/target/e2e-linux-glibc/release/tako-server}" /tmp/tako-server
+install -m 0755 "${TAKO_TEST_SERVER_BIN:-/workspace/.e2e-bin/glibc/tako-server}" /tmp/tako-server
 # Bundle the checked-out helper, as the server images do, so the installer
 # verifies this tree's helper against its pinned checksum instead of
 # downloading a published one that predates helper changes.

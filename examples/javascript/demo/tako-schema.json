@@ -15,11 +15,7 @@
           "type": "string"
         }
       },
-      "required": [
-        "requestId",
-        "base",
-        "item"
-      ],
+      "required": ["requestId", "base", "item"],
       "type": "object"
     },
     "Type2": {
@@ -29,9 +25,7 @@
           "type": "string"
         }
       },
-      "required": [
-        "base"
-      ],
+      "required": ["base"],
       "type": "object"
     },
     "Type3": {
@@ -41,9 +35,7 @@
           "$ref": "#/$defs/Type4"
         }
       },
-      "required": [
-        "update"
-      ],
+      "required": ["update"],
       "type": "object"
     },
     "Type4": {
@@ -56,9 +48,7 @@
           "$ref": "#/$defs/Type5"
         }
       },
-      "required": [
-        "request"
-      ],
+      "required": ["request"],
       "type": "object"
     },
     "Type5": {
@@ -185,13 +175,7 @@
           ]
         }
       },
-      "required": [
-        "check",
-        "pack",
-        "load",
-        "ship",
-        "deliver"
-      ],
+      "required": ["check", "pack", "load", "ship", "deliver"],
       "type": "object"
     },
     "Type7": {
@@ -213,13 +197,7 @@
           "type": "number"
         }
       },
-      "required": [
-        "check",
-        "pack",
-        "load",
-        "ship",
-        "deliver"
-      ],
+      "required": ["check", "pack", "load", "ship", "deliver"],
       "type": "object"
     },
     "Type8": {
@@ -289,14 +267,7 @@
           "type": "number"
         }
       },
-      "required": [
-        "id",
-        "requestId",
-        "timestamp",
-        "source",
-        "level",
-        "message"
-      ],
+      "required": ["id", "requestId", "timestamp", "source", "level", "message"],
       "type": "object"
     }
   },

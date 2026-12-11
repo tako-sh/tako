@@ -171,9 +171,8 @@ pub enum Command {
     /// Query protocol version and supported capabilities.
     Hello { protocol_version: u32 },
 
-    /// Download runtime and install production dependencies for a release.
-    /// Called before `Deploy` so that the deploy step only does app registration
-    /// and instance startup, keeping it fast.
+    /// Validate a native executable release or prepare its container image.
+    /// Called before `Deploy`, which registers the app and starts its instances.
     PrepareRelease {
         app: String,
         path: String,
@@ -232,19 +231,22 @@ pub enum Command {
         app: String,
         version: String,
         path: String,
-        /// Shell command line; runs as `sh -c "<command_line>"`.
-        command_line: String,
+        /// Native releases resolve their hook from app.json. Container and
+        /// Compose releases can supply their existing shell command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_line: Option<String>,
         /// Non-secret env vars (matches the env that HTTP instances receive).
         #[serde(default)]
         vars: HashMap<String, String>,
-        /// The secret snapshot whose app secrets are injected as env vars for
-        /// the duration of this one-shot, from [`Command::SecretsDigest`].
-        /// Long-running app processes still receive secrets via fd 3;
-        /// release commands are short-lived and use env vars instead.
+        /// The snapshot to resolve through [`Command::SecretsDigest`]. Native
+        /// hooks receive their bindings on fd 3.
         #[serde(default)]
         secrets_digest: Option<String>,
+        /// Storage declarations without credentials, resolved on the host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        storages: Option<HashMap<String, StorageBinding>>,
         /// Databases of the release. The command receives a bootstrap
-        /// envelope (`TAKO_BOOTSTRAP_DATA`) with a connection for each.
+        /// envelope with a connection for each.
         #[serde(default)]
         databases: HashMap<String, DatabaseBinding>,
         #[serde(default)]
@@ -1154,6 +1156,9 @@ pub struct ServerRuntimeInfo {
     pub pid: u32,
     pub arch: String,
     pub libc: String,
+    /// Standalone Bun target this host can execute, when supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bun_executable_target: Option<String>,
     pub mode: UpgradeMode,
     #[serde(default)]
     pub process_started_at_unix_secs: Option<i64>,

@@ -52,7 +52,7 @@ fn servers_add_requires_native_network_without_writing_inventory() {
     let temp = TempDir::new().unwrap();
     let tako_home = temp.path().join("tako-home");
     let out = run_tako_with_env(
-        &["--ci", "network", "server", "add", "admin@192.0.2.1"],
+        &["--ci", "network", "server", "add"],
         temp.path(),
         temp.path(),
         &tako_home,
@@ -85,13 +85,8 @@ fn native_server_add_dry_run_uses_sole_network_without_touching_server_or_invent
             "network",
             "server",
             "add",
-            "admin@not-resolved.invalid",
             "--name",
             "edge",
-            "--http-port",
-            "8080",
-            "--https-port",
-            "8443",
         ],
         temp.path(),
         temp.path(),
@@ -100,12 +95,32 @@ fn native_server_add_dry_run_uses_sole_network_without_touching_server_or_invent
     assert!(out.status.success(), "{}", stderr_str(&out));
     let data: serde_json::Value = serde_json::from_str(&stdout_str(&out)).unwrap();
     assert_eq!(data["network"], "fleet");
-    assert_eq!(data["operator"], "admin");
     assert_eq!(data["server"], "edge");
     assert_eq!(
         fs::read(tako_home.join("networks/identities.json")).unwrap(),
         before
     );
+}
+
+#[test]
+fn pairing_rejects_invalid_stdin_and_keeps_token_out_of_diagnostics() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let tako_home = home.join("tako-home");
+    let created = run_tako_with_env(&["network", "create", "fleet"], home, home, &tako_home);
+    assert!(created.status.success());
+    let args = ["--ci", "network", "server", "add", "--name", "edge"];
+    let missing = run_tako_with_env(&args, home, home, &tako_home);
+    assert!(!missing.status.success());
+    assert!(stderr_str(&missing).contains("--token-stdin"));
+    let mut args = args.to_vec();
+    args.push("--token-stdin");
+    let placeholder = "placeholder-invalid-pairing-material";
+    let invalid = run_tako_with_stdin_and_env(&args, home, placeholder, home, &tako_home);
+    assert!(!invalid.status.success());
+    assert!(stderr_str(&invalid).contains("Invalid server pairing token"));
+    assert!(!stdout_str(&invalid).contains(placeholder));
+    assert!(!stderr_str(&invalid).contains(placeholder));
 }
 
 #[test]
@@ -141,7 +156,6 @@ fn network_commands_use_explicit_or_sole_network_without_a_saved_default() {
             "network",
             "server",
             "add",
-            "admin@unreachable.invalid",
             "--name",
             "edge",
         ];

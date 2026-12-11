@@ -1,6 +1,5 @@
 use super::{IO_TIMEOUT, broker::Command, error, wire};
 use serde::{Deserialize, Serialize};
-use ssh_key::rand_core::{OsRng, RngCore};
 use std::{collections::BTreeMap, io, net::IpAddr};
 use tako_channels::ChannelPublication;
 use tako_network::{AppEnv, DeviceId, LocalDeviceKeys, Member, MemberKind, NetworkId};
@@ -107,9 +106,7 @@ pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> io::Result<DeviceId> {
     tokio::time::timeout(IO_TIMEOUT, async {
         let mut challenge = [0; 32];
-        OsRng
-            .try_fill_bytes(&mut challenge)
-            .map_err(|_| error("peer entropy unavailable"))?;
+        getrandom::fill(&mut challenge).map_err(|_| error("peer entropy unavailable"))?;
         let hello = Hello {
             network: network.clone(),
             server: local.clone(),

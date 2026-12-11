@@ -16,8 +16,8 @@ used as a metric label.
 
 ## Metrics
 
-| Metric | Meaning |
-| --- | --- |
+| Metric                                 | Meaning                                                                                                                                                                   |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `tako_workflow_claim_duration_seconds` | Histogram of the entire storage claim call, including the round trip to the workflow database, its commit, and loading saved steps. This is not enqueue-to-dispatch time. |
 
 ## Useful PromQL

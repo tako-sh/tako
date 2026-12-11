@@ -287,10 +287,14 @@ pub(crate) fn authorize_command(
             version,
             path,
             databases,
+            storages,
             ..
         } => {
             validate_version_path(context.data_dir, &releases, version)?;
             validate_release_path(context.data_dir, scope, path)?;
+            if !permissions.is_full() && storages.is_some() {
+                return Err(Denial("Release hooks use provisioned storage bindings."));
+            }
             if !permissions.is_full() && !databases.is_empty() {
                 let provisioned = provisioned_app(context, scope)?;
                 if databases.iter().any(|(name, binding)| {

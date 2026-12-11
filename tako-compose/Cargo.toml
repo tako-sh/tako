@@ -5,6 +5,9 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+flate2.workspace = true
+tar = "0.4"
+zstd = "0.14"
 tako-core = { path = "../tako-core" }
 tokio.workspace = true
 serde_json.workspace = true
@@ -13,4 +16,6 @@ serde.workspace = true
 sha2 = "0.11"
 hex = "0.4"
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
+ignore = "0.4"

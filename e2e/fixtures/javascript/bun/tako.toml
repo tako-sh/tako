@@ -1,5 +1,9 @@
 name = "bun-e2e"
 runtime = "bun"
+release = 'migrations/run.ts "argument with spaces"'
+
+[build]
+include = ["migrations/input.txt"]
 
 [envs.production]
 route = "bun-e2e.example.com"

@@ -47,6 +47,7 @@ sysinfo = "0.40"
 base64 = "0.23"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+shlex = "2.0.1"
 rmp-serde = "1.3"
 serde_bytes = "0.11"
 toml = "1.1"
@@ -74,8 +75,24 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = [
 ] }
 
 # SSH client
-russh = "0.65"
-ssh-key = { version = "0.6", features = ["ed25519", "getrandom"] }
+# Keep the transport, hybrid key exchange and encrypted-key support. Release
+# signatures use OpenSSL independently of the SSH authentication algorithms.
+russh = { version = "0.66.1", default-features = false, features = [
+  "flate2",
+  "aws-lc-rs",
+  "cipher-aes-cbc",
+  "cipher-aes-ctr",
+  "cipher-aes-gcm",
+  "kex-dh",
+  "kex-ecdh",
+  "kex-mlkem",
+  "kex-mlkem-nistp",
+  "key-ecdsa",
+  "key-mldsa",
+  "key-encryption",
+  "hash-sha1",
+] }
+ssh-key.workspace = true
 async-trait = "0.1"
 
 # Certificate generation for local CA
@@ -100,7 +117,12 @@ pbkdf2 = { version = "0.13", features = ["sha2"] }
 libc = "0.2"
 nix = { version = "0.32", default-features = false, features = ["net"] }
 boringtun = { version = "0.7.1", default-features = false }
-smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv6", "socket-tcp"] }
+smoltcp = { version = "0.14", default-features = false, features = [
+  "std",
+  "medium-ip",
+  "proto-ipv6",
+  "socket-tcp",
+] }
 zeroize = "1"
 
 # Dev daemon registrations

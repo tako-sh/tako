@@ -89,12 +89,12 @@ A value of `1` means the scrape succeeded; `0` means it failed. That is [Prometh
 
 Tako's [metric definitions](https://github.com/tako-sh/tako/blob/master/tako-server/src/metrics.rs) give each family a `server` label. App metrics also carry `app`; copy actual values from the endpoint rather than guessing their spelling. Keep those dimensions when comparing hosts:
 
-| Metric | Type | Useful question |
-| --- | --- | --- |
-| `tako_http_requests_total` | Counter, with `status` class | Is backend request volume or the 5xx rate changing? |
-| `tako_http_request_duration_seconds` | Histogram | How long is the measured proxy request phase? |
-| `tako_upstream_request_duration_seconds` | Histogram | How long until the upstream returns response headers? |
-| `tako_http_active_connections` | Gauge | How much measured app request activity is in flight? |
+| Metric                                   | Type                         | Useful question                                       |
+| ---------------------------------------- | ---------------------------- | ----------------------------------------------------- |
+| `tako_http_requests_total`               | Counter, with `status` class | Is backend request volume or the 5xx rate changing?   |
+| `tako_http_request_duration_seconds`     | Histogram                    | How long is the measured proxy request phase?         |
+| `tako_upstream_request_duration_seconds` | Histogram                    | How long until the upstream returns response headers? |
+| `tako_http_active_connections`           | Gauge                        | How much measured app request activity is in flight?  |
 
 For requests per second, grouped by server, app, and response class:
 
@@ -129,13 +129,13 @@ If upstream timing rises with request timing, investigate application work, data
 
 An app configured for on-demand operation can have no running instances between visits. The next request waits for startup. That can affect the user's first response even when steady-state backend latency looks excellent. The [scale-to-zero post](/blog/scale-to-zero-without-containers/) explains the lifecycle; here we want to observe it.
 
-| Metric | Meaning |
-| --- | --- |
-| `tako_cold_starts_total` | Recorded cold-start events, including successful and failed completion paths |
-| `tako_cold_start_duration_seconds` | Startup duration observations for those paths |
-| `tako_cold_start_failures_total` | Failures partitioned by `reason` |
-| `tako_instances_running` | Current running instance count per app |
-| `tako_instance_health` | Health per app instance: `1` healthy, `0` unhealthy |
+| Metric                             | Meaning                                                                      |
+| ---------------------------------- | ---------------------------------------------------------------------------- |
+| `tako_cold_starts_total`           | Recorded cold-start events, including successful and failed completion paths |
+| `tako_cold_start_duration_seconds` | Startup duration observations for those paths                                |
+| `tako_cold_start_failures_total`   | Failures partitioned by `reason`                                             |
+| `tako_instances_running`           | Current running instance count per app                                       |
+| `tako_instance_health`             | Health per app instance: `1` healthy, `0` unhealthy                          |
 
 Inspect recent startup failures by reason:
 

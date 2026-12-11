@@ -141,8 +141,7 @@ For a custom Vite SSR app, keep the generated config explicit. The plain `vite` 
 
 ```toml
 name = "vite-ssr-on-tako"
-runtime = "node"
-package_manager = "npm"
+runtime = "bun"
 preset = "vite"
 main = "dist/server/tako-entry.mjs"
 assets = ["dist/client"]

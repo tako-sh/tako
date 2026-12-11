@@ -33,15 +33,6 @@ pub struct TakoToml {
     #[serde(default)]
     pub container_options: tako_core::container::ContainerOptions,
 
-    /// Pinned runtime version parsed from `runtime = "<id>@<version>"`.
-    /// Used by deploy instead of auto-detecting.
-    #[serde(default, skip)]
-    pub runtime_version_pin: Option<String>,
-
-    /// Package manager override (e.g. "npm", "pnpm", "yarn", "bun").
-    /// Auto-detected from package.json `packageManager` field or lockfiles if omitted.
-    pub package_manager: Option<String>,
-
     /// App preset reference (e.g. "tanstack-start"). Provides `main` and `assets` defaults.
     pub preset: Option<String>,
 
@@ -98,8 +89,8 @@ pub struct TakoToml {
     #[serde(default)]
     pub kv: HashMap<String, DatabaseResourceConfig>,
 
-    /// Release command run once on the deploy leader server during the "Preparing"
-    /// phase, before any rolling update starts (e.g. `"bun run db:migrate"`).
+    /// Release hook run on the deploy leader before activation.
+    /// Native releases use a packaged executable or Bun module.
     /// Can be overridden per environment via `[envs.<name>].release`.
     pub release: Option<String>,
 
@@ -131,7 +122,7 @@ pub struct BuildConfig {
     /// Working directory for build commands, relative to the project root.
     pub cwd: Option<String>,
 
-    /// Additional file globs to include in the deploy artifact.
+    /// Project-relative file globs to include in the native archive after the build.
     #[serde(default)]
     pub include: Vec<String>,
 
@@ -404,7 +395,7 @@ pub struct WorkflowWorkerConfig {
     /// one. Container releases translate it to an entrypoint override, while
     /// native releases run it directly.
     #[serde(default)]
-    #[cfg_attr(test, schemars(length(min = 1), inner(regex(pattern = r"\S"))))]
+    #[cfg_attr(test, schemars(length(min = 1)))]
     pub run: Option<Vec<String>>,
 
     /// Number of always-on worker processes. `0` means scale-to-zero.

@@ -8,7 +8,7 @@ use std::time::Duration;
 fn sample_shared_build_group() -> ArtifactBuildGroup {
     ArtifactBuildGroup {
         build_target_label: "linux-aarch64-glibc".to_string(),
-        cache_target_label: UNIFIED_JS_CACHE_TARGET_LABEL.to_string(),
+        cache_target_label: SHARED_CONTAINER_CACHE_TARGET_LABEL.to_string(),
         target_labels: vec!["linux-aarch64-glibc".to_string()],
         display_target_label: None,
     }
@@ -55,7 +55,7 @@ fn build_artifact_target_groups_unifies_targets_when_requested() {
         groups,
         vec![ArtifactBuildGroup {
             build_target_label: "linux-aarch64-glibc".to_string(),
-            cache_target_label: UNIFIED_JS_CACHE_TARGET_LABEL.to_string(),
+            cache_target_label: SHARED_CONTAINER_CACHE_TARGET_LABEL.to_string(),
             target_labels: vec![
                 "linux-aarch64-glibc".to_string(),
                 "linux-x86_64-glibc".to_string()
@@ -207,7 +207,6 @@ fn deploy_task_tree_cache_hit_appends_completed_cached_artifact_step() {
     let controller =
         DeployTaskTreeController::new(&["prod-a".to_string()], &[sample_shared_build_group()]);
 
-    controller.succeed_build_step("shared target", "probe-runtime", Some("bun 1.2.3".into()));
     controller.skip_build_step("shared target", "build-artifact", "skipped");
     controller.skip_build_step("shared target", "package-artifact", "skipped");
     controller.append_cached_artifact_step("shared target", Some("72 MB".to_string()));

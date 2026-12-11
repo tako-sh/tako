@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use russh::keys::{Algorithm, Error as KeyError, PrivateKeyWithHashAlg, load_secret_key};
+use russh::keys::{Error as KeyError, PrivateKeyWithHashAlg, load_secret_key};
 
 use super::*;
 
@@ -85,6 +85,9 @@ impl SshClient {
 
             for identity in keys {
                 let public_key = identity.public_key().into_owned();
+                if !crate::ssh::supports_agent_key(&public_key.algorithm()) {
+                    continue;
+                }
                 match handle
                     .authenticate_publickey_with(
                         self.config.user.as_str(),
@@ -148,25 +151,25 @@ impl SshClient {
             Err(e) => {
                 return Err(SshError::KeyLoad {
                     path: key_path.to_path_buf(),
-                    reason: e.to_string(),
+                    reason: format!("{e}. Use an authorized Ed25519 or ECDSA key"),
                 });
             }
         };
 
-        let hash_alg = if matches!(key.algorithm(), Algorithm::Rsa { .. }) {
-            handle
-                .best_supported_rsa_hash()
-                .await
-                .map_err(|e| SshError::Authentication(e.to_string()))?
-                .flatten()
-        } else {
-            None
-        };
+        if !crate::ssh::supports_file_key(&key.algorithm()) {
+            return Err(SshError::KeyLoad {
+                path: key_path.to_path_buf(),
+                reason: format!(
+                    "unsupported SSH key {}. Use an authorized Ed25519 or ECDSA key",
+                    key.algorithm()
+                ),
+            });
+        }
 
         let auth_result = handle
             .authenticate_publickey(
                 self.config.user.as_str(),
-                PrivateKeyWithHashAlg::new(Arc::new(key.clone()), hash_alg),
+                PrivateKeyWithHashAlg::new(Arc::new(key.clone()), None),
             )
             .await
             .map_err(|e| SshError::Authentication(e.to_string()))?;

@@ -42,7 +42,7 @@ jobs:
         run: |
           # The Azure mirror next to GitHub's runners; archive.ubuntu.com
           # can be too slow for the fixture's packages within the timeout.
-          docker build --build-arg APT_MIRROR=http://azure.archive.ubuntu.com/ubuntu \
+          docker build --target installed --build-arg APT_MIRROR=http://azure.archive.ubuntu.com/ubuntu \
             -f e2e/docker/server/${{ matrix.os }}.Dockerfile -t tako-host-fixture .
           if ! docker run --rm --privileged tako-host-fixture sh -ec '
             su -s /bin/sh tako -c "sudo -n -l"
@@ -176,8 +176,9 @@ jobs:
             sh -ec 'apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 iproute2 wireguard-tools wireguard-go openssh-server && python3 /workspace/e2e/cli/rootless-ssh.py "$1"' \
             sh "/workspace/${transport_test#"$PWD/"}"
 
-      - name: Run Compose integration tests
+      - name: Run container and Compose integration tests
         run: |
+          cargo test -p tako-cli --locked --bin tako dockerfile_archives_use_each_target_image -- --ignored
           cargo test -p tako-compose --locked --lib -- --ignored --test-threads=1
           cargo test -p tako-server --locked --bin tako-server compose_runtime::tests -- --ignored --test-threads=1
           cargo test -p tako-server --locked --bin tako-server tests::compose_scaling -- --ignored --test-threads=1

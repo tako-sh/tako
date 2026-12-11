@@ -39,20 +39,19 @@ App names are DNS-compatible. They use lowercase letters, numbers, and hyphens, 
 
 ## Top-Level Fields
 
-| Field             | Type     | Purpose                                                                                                                                                                                                                                                                                     |
-| ----------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`            | string   | Stable app identity. Must be DNS-friendly lowercase letters, numbers, and hyphens.                                                                                                                                                                                                          |
-| `runtime`         | string   | Runtime adapter, optionally pinned with `@version`, such as `bun@1.2.3`, `node`, or `go`.                                                                                                                                                                                                   |
-| `package_manager` | string   | JS package manager override: `bun`, `npm`, `pnpm`, or `yarn`.                                                                                                                                                                                                                               |
-| `preset`          | string   | Runtime-local preset alias such as `vite`, `tanstack-start`, or `nextjs`.                                                                                                                                                                                                                   |
-| `main`            | string   | Runtime entrypoint override. May be a file path or module specifier.                                                                                                                                                                                                                        |
-| `app_root`        | string   | JS channels, presence, stores, and workflows root, relative to `tako.toml`. Defaults to `src`; use `.` for root-level files.                                                                                                                                                                |
-| `schemas`         | string[] | External `tako-schema.json` files or HTTP(S) URLs. File paths are relative to `tako.toml` and may refer to sibling apps with `..`. Defaults to `[]`. `tako gen` compiles them into native types. Remote sources are pinned in `tako-schema.lock`; refresh with `tako gen --update-schemas`. |
-| `dev`             | array    | Custom `tako dev` command. Overrides preset and runtime defaults unless a CLI command is passed.                                                                                                                                                                                            |
-| `start`           | array    | Native deploy start command for prebuilt artifacts.                                                                                                                                                                                                                                         |
-| `assets`          | array    | Additional asset directories merged into deployed `public/`.                                                                                                                                                                                                                                |
-| `container`       | string   | Container file path for container releases.                                                                                                                                                                                                                                                 |
-| `release`         | string   | One-shot command run on the leader server before rolling update.                                                                                                                                                                                                                            |
+| Field       | Type     | Purpose                                                                                                                                                                                                                                                                                     |
+| ----------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`      | string   | Stable app identity. Must be DNS-friendly lowercase letters, numbers, and hyphens.                                                                                                                                                                                                          |
+| `runtime`   | string   | Build and development adapter. Use `bun`, `node`, or `go` without a version suffix. Node production uses a container or Compose.                                                                                                                                                            |
+| `preset`    | string   | Runtime-local preset alias such as `vite`, `tanstack-start`, or `nextjs`.                                                                                                                                                                                                                   |
+| `main`      | string   | Entrypoint override. Native releases require a file path relative to the app directory.                                                                                                                                                                                                     |
+| `app_root`  | string   | JS channels, presence, stores, and workflows root, relative to `tako.toml`. Defaults to `src`; use `.` for root-level files.                                                                                                                                                                |
+| `schemas`   | string[] | External `tako-schema.json` files or HTTP(S) URLs. File paths are relative to `tako.toml` and may refer to sibling apps with `..`. Defaults to `[]`. `tako gen` compiles them into native types. Remote sources are pinned in `tako-schema.lock`; refresh with `tako gen --update-schemas`. |
+| `dev`       | array    | Custom `tako dev` command. Overrides preset and runtime defaults unless a CLI command is passed.                                                                                                                                                                                            |
+| `start`     | array    | Native deploy start command for prebuilt artifacts.                                                                                                                                                                                                                                         |
+| `assets`    | array    | Additional asset directories merged into deployed `public/`.                                                                                                                                                                                                                                |
+| `container` | string   | Container file path for container releases.                                                                                                                                                                                                                                                 |
+| `release`   | string   | One-shot command run on the leader server before rolling update.                                                                                                                                                                                                                            |
 
 `image = "registry/name:tag"` selects a prebuilt container image. `container`, `image`, and `[compose]` are mutually exclusive.
 
@@ -60,9 +59,9 @@ App names are DNS-compatible. They use lowercase letters, numbers, and hyphens, 
 
 `[compose]` accepts only `file`, inside the app directory. A Compose project is an application group; services with `x-tako` are apps, and services without it remain ordinary Docker services. Put per-app routes in `services.<name>.x-tako.envs.<environment>` in Compose, using `route` or `routes` and optional `source_ip`. Group environments in `tako.toml` keep deployment settings and cannot define routes. Tako infers app ports from Compose exposure or image `EXPOSE` and uses Docker health checks. Each environment targets one server. See [Docker Compose](/docker-compose/) for networking, volumes, and update behavior.
 
-When `container`, `image`, or `[compose]` is set, native release fields are invalid: `main`, `start`, `assets`, `[build]`, and `[[build_stages]]`. For `container` and `image`, `tako dev` uses a CLI command override, the dev command, or runtime/preset dev defaults. For `[compose]`, `tako dev` builds and starts the Compose stack; configure commands and source mounts in Compose instead of a native dev command.
+With `container`, `image`, or `[compose]`, the image or Compose service defines the startup command. `[build].include` selects app-relative files for the release, including Compose runtime mounts and proxy-served `public/` assets. Other build settings, `main`, `start`, and `assets` are invalid. For `container` and `image`, `tako dev` uses a CLI command override, the dev command, or runtime/preset dev defaults. For `[compose]`, `tako dev` builds and starts the Compose stack; configure commands and source mounts in Compose instead of a native dev command.
 
-`start` is for native artifacts such as compiled binaries. An exact `{main}` argument is replaced with the resolved entrypoint. The process must still use a Tako SDK listener so fd 3 bootstrap, fd 4 readiness, secrets, storage bindings, and health checks work.
+`start` is for native artifacts such as compiled binaries. The first item identifies an artifact-relative executable. The remaining items are passed as literal arguments. The process must still use a Tako SDK listener so fd 3 bootstrap, fd 4 readiness, secrets, storage bindings, and health checks work.
 
 ## Routes And Environments
 
@@ -100,7 +99,7 @@ route = "app.example.com"
 
 `idle_timeout` must be greater than zero and defaults to 300 seconds. `ssl` defaults to `letsencrypt` and can be `cloudflare`. `source_ip` can be omitted or set to `auto`, `direct`, `cloudflare-proxy`, or `trusted-proxy`.
 
-Environment-level `release` overrides the top-level release command. An empty string clears an inherited top-level command for that environment.
+Environment-level `release` overrides the top-level release hook. Native hooks use a packaged executable or a Bun module that exports a function. An empty string clears an inherited top-level command for that environment.
 
 ## Variables
 
@@ -133,6 +132,9 @@ exclude = ["**/*.map"]
 Multi-stage build:
 
 ```toml
+[build]
+include = ["migrations/**"]
+
 [[build_stages]]
 name = "shared-ui"
 cwd = "packages/ui"
@@ -146,9 +148,11 @@ cwd = "apps/web"
 run = "bun run build"
 ```
 
-Use `[build]` for a simple build or `[[build_stages]]` for multiple stages. Tako rejects combining stages with a non-empty `[build].run` or any `[build].include`/`exclude` entries. Build stage precedence is `[[build_stages]]`, then `[build]`, then the runtime default. JS defaults run the runtime lane's build script when present. Go defaults build `app`, and also `worker` when `cmd/worker/main.go` exists.
+Use `[build]` for a simple build or `[[build_stages]]` for multiple stages. Build stage precedence is `[[build_stages]]`, then `[build]`, then the runtime default. JS defaults run the runtime lane's build script when present. Go defaults build `app`, and also `worker` when `cmd/worker/main.go` exists.
 
-`[[build_stages]].run` is required and cannot be empty. Each stage accepts only `name`, `cwd`, `install`, `run`, and `exclude`; artifact `include` is available only on `[build]`.
+Set `[build].include` in either build mode to package private runtime files such as `migrations/**`. Include globs are relative to the project root and apply after all stages run. With `[[build_stages]]`, set commands and exclusions on the individual stages. Each stage accepts `name`, `cwd`, `install`, `run`, and `exclude`, and requires a non-empty `run`.
+
+Install JavaScript dependencies in the workspace before deploying. Use an explicit `install` command in the build or stage when it needs a separate dependency setup.
 
 Simple `[build].cwd` must stay inside the project. Multi-stage `cwd` can use `..` for monorepos but cannot escape the source workspace.
 
@@ -292,13 +296,13 @@ retention = "184d"
 run = ["./worker", "email"]
 ```
 
-`run` provides an explicit worker command for runtimes that need one. In v0, container releases support one configured workflow command.
+For native releases, `run` identifies a packaged executable relative to the app directory. Tako passes each remaining item as a literal argument. Container releases support one workflow command executed in the image.
 
 `retention` controls when finished workflow runs and their saved steps become eligible for cleanup. It defaults to `"184d"`, covering six calendar months; set `"forever"` to keep them. Use a positive whole number followed by `s`, `m`, `h`, or `d`, such as `"1h"` or `"30d"`. Cleanup is best effort and runs in bounded batches while the workflow runtime is active. Pending and running workflows are never pruned. Set retention only in the app's `[workflows]` section, not in a per-server worker group.
 
-Production supervises one scale-to-zero lane per JavaScript worker group, selected by `worker: "name"` in workflow definitions, with an additional default lane. Each lane currently receives concurrency 500 and a 300-second idle timeout. Go and container workers use a single lane.
+Native releases supervise a separate worker pool per group. Bun discovers groups from workflow definitions and adds a default group. Go builds `cmd/worker/main.go` as the default worker when present. Use `run` to override the worker executable or add a group.
 
-The parser accepts `run` in named worker groups. It accepts `workers` and `concurrency` in `[workflows]`, `[workflows.<group>]`, `[servers.<server>.workflows]`, and `[servers.<server>.workflows.<group>]`. Parsed count/concurrency precedence is defaults (`workers = 0`, `concurrency = 10`), app base, app group, server base, then server group. These parsed counts and overrides do not yet control production supervision; do not rely on them to tune running workers. `run` must be a non-empty array of non-empty strings. Group and server names follow the app-name rules.
+Native worker settings resolve in this order, from lowest to highest priority: defaults (`workers = 0`, `concurrency = 10`), `[workflows]`, `[workflows.<group>]`, `[servers.<server>.workflows]`, and `[servers.<server>.workflows.<group>]`. Set `workers = 0` to start a worker on demand and scale it to zero after 300 seconds idle. A positive count sets the number of processes to start for that group. `concurrency` sets how many runs each worker can handle at once. Group and server names follow the app-name rules.
 
 Workflow runs live in a hosted database that every server of the environment shares. On a one-server network a full client's deploy creates it; on a larger network, create it with `tako db create <name> --server <server>` and name it in `[envs.<env>.workflows].db`. See [Workflows](/workflows/#storage-and-multiple-servers).
 
@@ -306,11 +310,10 @@ Workflow runs live in a hosted database that every server of the environment sha
 
 ```toml
 name = "my-app"
-runtime = "bun@1.2.3"
-package_manager = "bun"
+runtime = "bun"
 preset = "tanstack-start"
 app_root = "src"
-release = "bun run db:migrate"
+release = "migrations/run.ts"
 
 [build]
 run = "bun run build"

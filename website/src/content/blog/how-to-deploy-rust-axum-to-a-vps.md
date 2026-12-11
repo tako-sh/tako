@@ -95,7 +95,7 @@ Add a `.dockerignore`:
 target
 ```
 
-Tako first stages the upload context respecting `.gitignore` and its own exclusions. The image builder then applies `.dockerignore`. Ensure your Rust sources, manifests, lockfile, and Dockerfile survive both steps. A missing source file cannot be recovered by `COPY . .` after it has already been excluded from the upload.
+Tako first stages the local build context respecting `.gitignore` and its own exclusions. The image builder then applies `.dockerignore`. Ensure your Rust sources, manifests, lockfile, and Dockerfile survive both steps. A missing source file cannot be recovered by `COPY . .` after it has already been excluded from the context.
 
 If Docker is available locally, smoke-test the image:
 
@@ -106,7 +106,7 @@ docker run --rm -p 3000:3000 axum-on-tako
 
 In another terminal, request `http://localhost:3000/` and `http://localhost:3000/api/health`; expect the greeting and `ok`. This verifies image assembly and the HTTP listener; the full Tako bootstrap and deployment checks happen on the server.
 
-You can use Podman for that local smoke test instead. A local image builder is optional for `tako deploy`: Tako uploads the source and builds the image on the target VPS with Podman. This gives the Rust compiler a Linux build environment without requiring a separately published application image.
+You can use Podman for that local smoke test instead. For `tako deploy`, configure Docker Buildx on the deploy machine. Tako uploads the built Linux image to the target VPS. This gives the Rust compiler a Linux build environment without requiring a separately published application image.
 
 Create `tako.toml`:
 
@@ -120,7 +120,7 @@ route = "axum.example.com"
 servers = ["prod"]
 ```
 
-The Dockerfile owns the production build and startup command. Container releases reject `main`, `start`, `assets`, `[build]`, and `[[build_stages]]` in this configuration. There is no built-in Rust preset or `runtime = "rust"`; this tutorial uses the documented [container release path](/docs/docker/).
+The Dockerfile owns the production build and startup command. Container releases reject `main`, `start`, `assets`, native build commands, and `[[build_stages]]` in this configuration. There is no built-in Rust preset or `runtime = "rust"`; this tutorial uses the documented [container release path](/docs/docker/).
 
 The explicit `dev` command runs Rust locally. After installing the CLI in the next section, run [`tako dev`](/docs/development/) from this configured project. Open the HTTPS URL it reports and request `/api/health` there too. Tako supplies the SDK bootstrap and listener settings for that process. Local development does not build or run the Dockerfile, so check the image separately when changing system packages or image assembly.
 
@@ -151,20 +151,20 @@ Deploy from the project directory:
 tako deploy --env production
 ```
 
-The server builds the image, starts its default command, and checks the SDK's internal status response before routing public requests to healthy replacement instances. The path looks like this:
+The server imports the built image, starts its default command, and checks the SDK's internal status response before routing public requests to healthy replacement instances. The path looks like this:
 
 ```d2
 direction: right
 laptop: "Laptop\nRust source + Dockerfile"
 vps: "VPS" {
-  build: "Podman image build"
+  build: "Podman image import"
   proxy: "Tako proxy\npublic HTTPS" {style.fill: "#E88783"}
   app: "Axum + Tako SDK\ncontainer port 3000" {style.fill: "#9BC4B6"}
   build -> app
   proxy -> app: "private loopback mapping"
 }
 browser: "Browser"
-laptop -> vps.build: "source upload"
+laptop -> vps.build: "image upload"
 browser -> vps.proxy: "axum.example.com"
 ```
 
@@ -181,11 +181,11 @@ Confirm the certificate, greeting, and `ok` response. A healthy rollout checks s
 
 Keep these container boundaries in mind as the app grows:
 
-| Concern | This deployment |
-| --- | --- |
-| HTTP listener | SDK binds `0.0.0.0:3000` inside the container. |
-| Public HTTPS | Tako terminates TLS and routes traffic to healthy instances. |
-| Private values | SDK reads container bootstrap from `TAKO_BOOTSTRAP_DATA`. |
+| Concern          | This deployment                                                                                                                         |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| HTTP listener    | SDK binds `0.0.0.0:3000` inside the container.                                                                                          |
+| Public HTTPS     | Tako terminates TLS and routes traffic to healthy instances.                                                                            |
+| Private values   | SDK reads container bootstrap from `TAKO_BOOTSTRAP_DATA`.                                                                               |
 | Persistent files | Tako mounts the app data directory at `/tako/data` by default and exposes it through `TAKO_DATA_DIR`; instances on one server share it. |
 
 The [deployment guide](/docs/deployment/) covers rolling updates, and [Operations](/docs/operations/) covers logs and release inspection. Start with these two routes, verify one real deploy, then bring the rest of your Axum application along with the same SDK serving call and image build.

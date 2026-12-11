@@ -8,7 +8,7 @@ imageAlt: "An octopus listens on a switchboard receiver while plugging in a seco
 
 > **Update, November 14, 2026:** This article describes an earlier Tako release. The current enrollment format requires fresh native identities, and server commands use `tako network server`. Preserve application data and legacy secret keys before rebuilding a network; an ordinary server upgrade does not migrate older native identities. Use the [current enrollment and upgrade guidance](/docs/networks/) alongside the historical VPN cleanup notes below. Read [the new network and secrets workflow](/blog/sync-deployment-secrets-with-tako-networks/).
 
-If you can SSH into your VPS only by its Tailscale name, keep that session open. It can bootstrap the replacement network. It can also get you back onto the machine if your provider drops the first WireGuard packet. The useful finish line here is a *second, fresh administrator login* over the new network while your existing app still serves its usual URL.
+If you can SSH into your VPS only by its Tailscale name, keep that session open. It can bootstrap the replacement network. It can also get you back onto the machine if your provider drops the first WireGuard packet. The useful finish line here is a _second, fresh administrator login_ over the new network while your existing app still serves its usual URL.
 
 We'll migrate one existing Linux VPS in place. The example uses the legacy inventory name `shop-vps`, the local network alias `shop`, and the public example address `203.0.113.10`. Substitute your own values throughout. If you use NetBird, the same enrollment and verification steps apply. Keep your existing NetBird connection available during the move and use its own cleanup procedure at the end. [How native networks work](/blog/native-wireguard-networks-for-vps-apps/)
 
@@ -26,11 +26,11 @@ Record the `servers` list in each production project. After enrollment, keep tho
 
 Use a supported Linux host with systemd, glibc, and administrator SSH access. Take your usual recovery snapshot or backup before updating the server, and verify that you can open the provider's recovery console. An already-open SSH connection is handy during enrollment. It cannot fix an unreachable machine after a reboot. Schedule the work for a time when you can check the running apps immediately after the service restarts. [Server setup](/docs/servers/) and [backups](/docs/backups/)
 
-| Allow at the server | Who needs to reach it | Reason |
-| --- | --- | --- |
-| TCP 443, or your configured HTTPS port | Operator machines and deployment runners, directly | Native management verifies the enrolled server's HTTPS identity |
-| UDP 51820, or your chosen WireGuard port | Private network peers | Encrypted WireGuard traffic |
-| SSH over the existing recovery path | The administrator doing enrollment | Installation and recovery during the switch |
+| Allow at the server                      | Who needs to reach it                              | Reason                                                          |
+| ---------------------------------------- | -------------------------------------------------- | --------------------------------------------------------------- |
+| TCP 443, or your configured HTTPS port   | Operator machines and deployment runners, directly | Native management verifies the enrolled server's HTTPS identity |
+| UDP 51820, or your chosen WireGuard port | Private network peers                              | Encrypted WireGuard traffic                                     |
+| SSH over the existing recovery path      | The administrator doing enrollment                 | Installation and recovery during the switch                     |
 
 Apply the rule at **both** the provider firewall and the guest firewall, and ensure the Linux rule survives reboot. TCP 443 and UDP 443 are separate rules even when they have the same number. Choose the UDP port you actually intend to advertise. The private management listener on TCP 9844 belongs inside the private network. Leave it out of the public ingress rules.
 
@@ -40,13 +40,18 @@ For UDP, a port scanner can be inconclusive because WireGuard quietly discards u
 
 ## Enroll the existing server and change the project target
 
-Upgrade the workstation CLI, then check that `servers add --help` lists both `--network` and `--wireguard-endpoint`. Use your existing administrator login for the SSH part. A Tailscale MagicDNS name works here while the old connection is active. Give WireGuard the VPS's reachable public address explicitly, especially when the host has a private NIC behind provider NAT.
+In the existing server console, run the Linux installer and supply the public endpoints for the replacement network. Use your own reachable IP for the example below.
+
+```bash
+curl -fsSL https://tako.sh/install-server.sh | sudo env TAKO_PAIRING_ENDPOINT=203.0.113.10:443 TAKO_WIREGUARD_ENDPOINT=203.0.113.10:51820 sh
+```
+
+Copy the one-time token. On the workstation, create the network and paste it at the server-add prompt.
 
 ```bash
 tako upgrade
 tako network create shop
-tako servers add ubuntu@shop-vps --network shop --name shop-vps \
-  --wireguard-endpoint 203.0.113.10:51820
+tako network server add --network shop --name shop-vps
 tako network status shop --json
 ```
 

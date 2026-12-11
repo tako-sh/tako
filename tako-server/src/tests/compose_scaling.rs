@@ -224,7 +224,7 @@ async fn compose_service_scaling_survives_deploy_restart_and_failed_commit() {
             serde_json::json!({
                 "protocol_version":tako_core::PROTOCOL_VERSION, "release_kind":"compose",
                 "app_name":"scale", "environment":"production", "version":version,
-                "runtime":"compose", "main":"", "idle_timeout":300, "compose":compose,
+                "idle_timeout":300, "compose":compose,
             })
             .to_string(),
         )
@@ -263,7 +263,7 @@ volumes:
             )]),
         )
         .unwrap();
-        runtime.prepare(version).await.unwrap();
+        runtime.prepare(&runtime.directory).await.unwrap();
         runtimes.push(runtime);
     }
     struct Cleanup(ComposeRuntime);
@@ -516,7 +516,7 @@ services:
         serde_json::json!({
             "protocol_version":tako_core::PROTOCOL_VERSION, "release_kind":"compose",
             "app_name":"scale", "environment":"production", "version":"v1",
-            "runtime":"compose", "main":"", "idle_timeout":300, "compose":compose,
+            "idle_timeout":300, "compose":compose,
         })
         .to_string(),
     )
@@ -545,7 +545,7 @@ services:
         }
     }
     let _cleanup = Cleanup(runtime.clone());
-    runtime.prepare("v1").await.unwrap();
+    runtime.prepare(&runtime.directory).await.unwrap();
     let server = state(dir.path(), false);
     ok(server
         .handle_command(
@@ -902,7 +902,7 @@ services:
         )]),
     )
     .unwrap();
-    private_runtime.prepare("v2").await.unwrap();
+    private_runtime.prepare(&private_release).await.unwrap();
     ok(restarted
         .prepare_deploy(
             APP,

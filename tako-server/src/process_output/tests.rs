@@ -52,7 +52,7 @@ async fn drain_reaps_preparation_before_releasing_a_detached_mutation_guard() {
         assert!(task_lock.try_lock().is_err());
         completed.send(output.err().unwrap().kind()).unwrap();
     });
-    let waiter = tokio::spawn(async move { worker.await });
+    let waiter = tokio::spawn(worker);
     let pid = ready.await.unwrap();
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());
@@ -93,7 +93,7 @@ async fn cancellation_is_scoped_to_the_preparation_future() {
 
 #[tokio::test]
 #[cfg(target_os = "linux")]
-async fn drain_kills_nested_package_manager_processes_in_the_owned_group() {
+async fn drain_kills_descendants_in_the_preparation_process_group() {
     let dir = tempfile::tempdir().unwrap();
     let mut command = Command::new("sh");
     command

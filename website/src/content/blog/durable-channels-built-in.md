@@ -65,12 +65,12 @@ When a client reconnects with `Last-Event-ID` for SSE or `connect({ lastMessageI
 
 Each channel has four lifecycle knobs:
 
-| Setting                   | Default    | What it controls                         |
-| ------------------------- | ---------- | ---------------------------------------- |
-| `replayWindowMs`          | 10 minutes | How far back reconnecting clients can go |
-| `inactivityTtlMs`         | off        | Drop channel state after idle period     |
+| Setting                   | Default    | What it controls                                                             |
+| ------------------------- | ---------- | ---------------------------------------------------------------------------- |
+| `replayWindowMs`          | 10 minutes | How far back reconnecting clients can go                                     |
+| `inactivityTtlMs`         | off        | Drop channel state after idle period                                         |
 | `keepaliveIntervalMs`     | 25s        | SSE/dedicated WS heartbeat cadence; shared WS has a fixed physical heartbeat |
-| `maxConnectionLifetimeMs` | 2 hours    | Cap on a subscription's authorized lifetime |
+| `maxConnectionLifetimeMs` | 2 hours    | Cap on a subscription's authorized lifetime                                  |
 
 The replay log is not a replacement for your product database. Chat messages, document operations, and audit history still belong in app-owned storage when they are canonical. Channels handle delivery and short reconnect replay so the backend can publish once without checking whether a browser happens to be connected.
 

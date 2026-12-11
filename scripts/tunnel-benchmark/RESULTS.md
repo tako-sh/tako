@@ -44,19 +44,19 @@ write is not necessarily one tunnel chunk.
 ## Observations
 
 | Local write / response | Downloads | Added RTT / loss | Completion, before → after | Probe p95, before → after |
-| --- | ---: | --- | ---: | ---: |
-| 1 KiB / 128 KiB | 1 | 100 ms / 0% | 2.15 s → 0.34 s | 145 ms → 237 ms |
-| 1 KiB / 128 KiB | 8 | 100 ms / 0% | 2.20 s → 0.94 s | 155 ms → 790 ms |
-| 1 KiB / 128 KiB | 1 | 100 ms / 1% | 2.21 s → 0.29 s | 155 ms → 240 ms |
-| 1 KiB / 128 KiB | 8 | 100 ms / 1% | 2.26 s → 0.90 s | 188 ms → 794 ms |
-| 8 KiB / 2 MiB | 1 | 100 ms / 0% | 4.33 s → 2.18 s | 155 ms → 190 ms |
-| 8 KiB / 2 MiB | 8 | 100 ms / 0% | 5.99 s → 6.86 s | 423 ms → 652 ms |
-| 8 KiB / 2 MiB | 1 | 100 ms / 1% | 4.44 s → 2.37 s | 158 ms → 192 ms |
-| 8 KiB / 2 MiB | 8 | 100 ms / 1% | 6.41 s → 4.18 s | 400 ms → 642 ms |
-| 64 KiB / 1 MiB | 1 | 100 ms / 0% | 1.21 s → 1.21 s | 190 ms → 189 ms |
-| 64 KiB / 1 MiB | 8 | 100 ms / 0% | 2.68 s → 2.41 s | 645 ms → 643 ms |
-| 64 KiB / 1 MiB | 1 | 100 ms / 1% | 1.31 s → 1.25 s | 201 ms → 194 ms |
-| 64 KiB / 1 MiB | 8 | 100 ms / 1% | 2.56 s → 2.40 s | 649 ms → 640 ms |
+| ---------------------- | --------: | ---------------- | -------------------------: | ------------------------: |
+| 1 KiB / 128 KiB        |         1 | 100 ms / 0%      |            2.15 s → 0.34 s |           145 ms → 237 ms |
+| 1 KiB / 128 KiB        |         8 | 100 ms / 0%      |            2.20 s → 0.94 s |           155 ms → 790 ms |
+| 1 KiB / 128 KiB        |         1 | 100 ms / 1%      |            2.21 s → 0.29 s |           155 ms → 240 ms |
+| 1 KiB / 128 KiB        |         8 | 100 ms / 1%      |            2.26 s → 0.90 s |           188 ms → 794 ms |
+| 8 KiB / 2 MiB          |         1 | 100 ms / 0%      |            4.33 s → 2.18 s |           155 ms → 190 ms |
+| 8 KiB / 2 MiB          |         8 | 100 ms / 0%      |            5.99 s → 6.86 s |           423 ms → 652 ms |
+| 8 KiB / 2 MiB          |         1 | 100 ms / 1%      |            4.44 s → 2.37 s |           158 ms → 192 ms |
+| 8 KiB / 2 MiB          |         8 | 100 ms / 1%      |            6.41 s → 4.18 s |           400 ms → 642 ms |
+| 64 KiB / 1 MiB         |         1 | 100 ms / 0%      |            1.21 s → 1.21 s |           190 ms → 189 ms |
+| 64 KiB / 1 MiB         |         8 | 100 ms / 0%      |            2.68 s → 2.41 s |           645 ms → 643 ms |
+| 64 KiB / 1 MiB         |         1 | 100 ms / 1%      |            1.31 s → 1.25 s |           201 ms → 194 ms |
+| 64 KiB / 1 MiB         |         8 | 100 ms / 1%      |            2.56 s → 2.40 s |           649 ms → 640 ms |
 
 Small-fragment responses complete substantially faster, but their concurrent
 probes can have worse tail latency. The 8 KiB concurrent no-loss case also

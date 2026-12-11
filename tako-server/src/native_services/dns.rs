@@ -266,8 +266,8 @@ pub async fn serve_dns(
     if bind.ip().is_unspecified() {
         return Err(io::Error::other("DNS requires an exact private address"));
     }
-    if let DnsView::Compose { gateway, upstreams } = &view {
-        if bind.ip() != IpAddr::V4(*gateway)
+    if let DnsView::Compose { gateway, upstreams } = &view
+        && (bind.ip() != IpAddr::V4(*gateway)
             || upstreams.is_empty()
             || upstreams.len() > 3
             || upstreams.iter().any(|ip| {
@@ -278,10 +278,9 @@ pub async fn serve_dns(
                         .view
                         .as_ref()
                         .is_some_and(|v| v.peers.contains(ip))
-            })
-        {
-            return Err(io::Error::other("invalid Compose DNS gateway or upstream"));
-        }
+            }))
+    {
+        return Err(io::Error::other("invalid Compose DNS gateway or upstream"));
     }
     let tcp = TcpListener::bind(bind).await?;
     let bind = tcp.local_addr()?;
@@ -302,9 +301,8 @@ pub async fn serve_dns(
                 let query = buffer[..length].to_vec();
                 let (directory, view, udp) = (directory.clone(), view.clone(), udp.clone());
                 jobs.spawn(async move {
-                    if let Ok(Ok(reply)) = tokio::time::timeout(TIMEOUT, answer(&query, &directory, &view, true)).await {
-                        if directory.read().admits_dns(bind.ip(), peer.ip(), now()) { let _ = udp.send_to(&reply, peer).await; }
-                    }
+                    if let Ok(Ok(reply)) = tokio::time::timeout(TIMEOUT, answer(&query, &directory, &view, true)).await
+                        && directory.read().admits_dns(bind.ip(), peer.ip(), now()) { let _ = udp.send_to(&reply, peer).await; }
                 });
             }
             result = tcp.accept(), if jobs.len() < CONNECTIONS => {

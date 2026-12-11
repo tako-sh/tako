@@ -572,12 +572,7 @@ async fn spawn_app(
             #[cfg(target_os = "linux")]
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
             // Expose the read end of the bootstrap pipe as fd 3 in the child.
-            if bootstrap_raw != 3 {
-                if libc::dup2(bootstrap_raw, 3) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                libc::close(bootstrap_raw);
-            }
+            tako_spawn::inherit_fd(bootstrap_raw, 3)?;
             // Expose the write end of the readiness pipe as fd 4 in the child.
             if let Some(fd) = write_raw {
                 if fd != 4 {

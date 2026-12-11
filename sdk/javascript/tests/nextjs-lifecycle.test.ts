@@ -72,7 +72,7 @@ describe("managed Next.js lifecycle", () => {
           },
         }[mode] ?? ((response) => response.end(String(process.pid)));
         createServer((_, response) => respond(response))
-          .listen(Number(process.env.PORT), process.env.HOST);
+          .listen(Number(process.env.PORT), process.env.HOSTNAME || "0.0.0.0");
       }
     `,
     );
@@ -107,6 +107,20 @@ describe("managed Next.js lifecycle", () => {
       expect(await response.text()).toBe(String(children[0]));
     }
     expect(await pids()).toEqual(children);
+  });
+
+  test("standalone startup uses the managed hostname when the parent has a container hostname", async () => {
+    const previous = process.env.HOSTNAME;
+    process.env.HOSTNAME = "next-container";
+    try {
+      const fetch = handler();
+      await fetch.ready!();
+      const response = await fetch(new Request("https://example.com/"), {});
+      expect(response.status).toBe(200);
+    } finally {
+      if (previous === undefined) delete process.env.HOSTNAME;
+      else process.env.HOSTNAME = previous;
+    }
   });
 
   test("a timed-out child cannot invalidate its replacement or escape shutdown", async () => {

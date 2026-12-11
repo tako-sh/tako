@@ -83,14 +83,14 @@ participate in generation fingerprints, so retained slots keep their containers.
 
 ## Failure boundaries
 
-| Interruption | Recovery |
-| --- | --- |
-| Before pending marker | No containers changed |
-| After container creation, before readiness | Reconcile committed release; remove candidates |
-| After stop-first predecessor stops | Restart matching committed generation before cleanup |
-| After readiness, before durable commit | Previous release remains authoritative |
+| Interruption                                      | Recovery                                                   |
+| ------------------------------------------------- | ---------------------------------------------------------- |
+| Before pending marker                             | No containers changed                                      |
+| After container creation, before readiness        | Reconcile committed release; remove candidates             |
+| After stop-first predecessor stops                | Restart matching committed generation before cleanup       |
+| After readiness, before durable commit            | Previous release remains authoritative                     |
 | After durable commit, before route switch/cleanup | New release is authoritative; adopt its healthy containers |
-| First deployment interrupted before commit | Remove that pending project's containers; preserve volumes |
+| First deployment interrupted before commit        | Remove that pending project's containers; preserve volumes |
 
 The availability contract covers Tako's HTTP ingress during compatible
 start-first updates. Changes to dependencies, exclusive data access, incompatible

@@ -26,7 +26,13 @@ import {
   installChannelSocketPublisherFromEnv,
 } from "../tako/socket";
 import { setWorkflowRuntime } from "./define";
-import { DEFAULT_WORKER_GROUP, discoverWorkflows, workflowWorkerGroup } from "./discovery";
+import type { ModuleLoader } from "../tako/module-loaders";
+import {
+  DEFAULT_WORKER_GROUP,
+  discoverWorkflows,
+  loadWorkflows,
+  workflowWorkerGroup,
+} from "./discovery";
 import { workflowsEngine } from "./engine";
 import { WorkflowsClient } from "./rpc-client";
 import { resolveAppRootDir } from "../tako/app-root";
@@ -36,6 +42,7 @@ export interface WorkerBootstrapOptions {
   appDir?: string;
   /** JavaScript app source root relative to `appDir`. Defaults to `TAKO_APP_ROOT` or `src`. */
   appRoot?: string;
+  modules?: readonly ModuleLoader[];
 }
 
 export interface WorkerBootstrapResult {
@@ -78,7 +85,9 @@ export async function bootstrapWorker(
   });
 
   const workflowsDir = join(resolveAppRootDir(appDir, opts.appRoot), WORKFLOWS_DIRNAME);
-  const definitions = await discoverWorkflows(workflowsDir);
+  const definitions = opts.modules
+    ? await loadWorkflows(opts.modules)
+    : await discoverWorkflows(workflowsDir);
   for (const { name, handler, opts } of definitions) {
     if (workflowWorkerGroup(opts) === workflowWorker) {
       workflowsEngine.register(name, handler, opts);

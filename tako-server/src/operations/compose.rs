@@ -90,7 +90,6 @@ impl crate::ServerState {
                 .prepare_app_workflows(
                     &app_name,
                     &release_path,
-                    None,
                     crate::server_state::WorkflowBindings {
                         secrets: &config.secrets,
                         storages: &config.storages,
@@ -205,18 +204,10 @@ impl crate::ServerState {
                             &app_name,
                             &previous_config.version,
                         );
-                        let runtime_bin = crate::release::resolve_release_runtime_bin(
-                            &previous_release,
-                            &self.runtime.data_dir,
-                        )
-                        .await
-                        .ok()
-                        .flatten();
                         self.restore_app_workflows(
                             &app_name,
                             &previous_config.version,
                             &previous_release,
-                            runtime_bin.as_deref(),
                         )
                         .await;
                     }
@@ -334,8 +325,7 @@ impl crate::ServerState {
                 .await;
         } else if !sdk_workflows {
             // SDK groups installed their runtime before the rollout.
-            self.sync_app_workflows(&app_name, &release_path, None)
-                .await;
+            self.sync_app_workflows(&app_name, &release_path).await;
         }
         Response::ok(serde_json::json!({
             "status":"deployed", "app":app_name, "version":config.version,

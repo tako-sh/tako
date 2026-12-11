@@ -380,6 +380,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 if matches!(
                     signed.request,
                     RpcRequest::Approve(_)
+                        | RpcRequest::AttestPairing { .. }
                         | RpcRequest::CreateInvitation(_)
                         | RpcRequest::Revoke { .. }
                         | RpcRequest::WireguardKey { .. }
@@ -448,6 +449,20 @@ impl<S: RegistryStore> ServerRuntime<S> {
             }
             RpcRequest::ClaimInvitation(claim) => self.claim_invitation(*claim, snapshot, now),
             RpcRequest::Snapshot => Ok(RpcResponse::Snapshot(snapshot)),
+            RpcRequest::AttestPairing { device, binding } => {
+                let effective = snapshot.effective_members(now)?;
+                if !effective.get(&device).is_some_and(|member| {
+                    matches!(&member.kind, MemberKind::Server(_)) && member.permissions.is_full()
+                }) {
+                    return Err(RuntimeError::Denied);
+                }
+                let signature =
+                    crate::pairing::attest(&self.keys, &device, &binding, &snapshot, now)?;
+                Ok(RpcResponse::PairingAttested {
+                    snapshot,
+                    signature,
+                })
+            }
             RpcRequest::PullRecords { scope } => {
                 self.pull_records(&signed.signer, scope.as_ref(), &snapshot, now)
             }
@@ -1669,6 +1684,70 @@ mod tests {
                     RpcRequest::Approve(Box::new(fixture.grant(&keys))),
                     13
                 )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pairing_attestation_requires_full_access_and_binds_current_registry_to_host() {
+        let fixture = Fixture::new();
+        let mut runtime = fixture.open();
+        let issuer = fixture.config.server_id.clone();
+        let binding = crate::KeyFingerprint::of_bytes(b"first claim");
+        let attest = |device: &DeviceId| RpcRequest::AttestPairing {
+            device: device.clone(),
+            binding: binding.clone(),
+        };
+
+        let scoped = LocalDeviceKeys::generate().unwrap();
+        let grant = fixture.grant(&scoped);
+        fixture.approve(&mut runtime, &grant);
+        let complete = fixture.challenge(&mut runtime, &scoped, &grant, 11);
+        fixture.call(&mut runtime, &scoped, complete, 12).unwrap();
+        assert!(matches!(
+            fixture.call(&mut runtime, &scoped, attest(&issuer), 13),
+            Err(RuntimeError::Denied)
+        ));
+        assert!(matches!(
+            fixture.call(
+                &mut runtime,
+                &fixture.admin,
+                attest(&fixture.config.network.initial_admin),
+                13
+            ),
+            Err(RuntimeError::Denied)
+        ));
+
+        let RpcResponse::PairingAttested {
+            snapshot,
+            signature,
+        } = fixture
+            .call(&mut runtime, &fixture.admin, attest(&issuer), 14)
+            .unwrap()
+        else {
+            panic!("expected issuer attestation")
+        };
+        assert_eq!(snapshot, runtime.snapshot().unwrap());
+        signature
+            .verify(&issuer, &issuer, &binding, &snapshot, 14)
+            .unwrap();
+        let different_binding = crate::KeyFingerprint::of_bytes(b"another claim");
+        assert!(
+            signature
+                .verify(&issuer, &issuer, &different_binding, &snapshot, 14)
+                .is_err()
+        );
+        assert!(
+            signature
+                .verify(&issuer, &issuer, &binding, &snapshot, 315)
+                .is_err()
+        );
+
+        let mut changed = snapshot;
+        changed.network.name = "changed".parse().unwrap();
+        assert!(
+            signature
+                .verify(&issuer, &issuer, &binding, &changed, 14)
                 .is_err()
         );
     }

@@ -12,7 +12,7 @@ import type { ChannelAuthorizeInput, TakoStatus } from "../types";
 import { getInternalToken } from "./secrets";
 import { StoreRegistry } from "../stores/registry";
 import { handleStoreLoad } from "../stores/endpoint";
-import { handleNetworkInvocation } from "../network-endpoint";
+import { handleNetworkInvocation, type NetworkInvocationModules } from "../network-endpoint";
 
 /** Host suffix used for SDK-internal app requests. */
 export const TAKO_INTERNAL_HOST_SUFFIX = ".tako";
@@ -110,6 +110,7 @@ export async function handleTakoEndpoint(
   status: TakoStatus,
   channels: ChannelRegistry = new ChannelRegistry(),
   stores: StoreRegistry = new StoreRegistry(),
+  networkModules?: NetworkInvocationModules,
 ): Promise<Response | null> {
   // Fast path: gate on cheap string checks before constructing a URL, so
   // normal app traffic pays no per-request allocation here.
@@ -138,7 +139,7 @@ export async function handleTakoEndpoint(
 
   switch (path) {
     case "/network": {
-      const response = await handleNetworkInvocation(request, channels);
+      const response = await handleNetworkInvocation(request, channels, networkModules);
       response.headers.set(TAKO_INTERNAL_TOKEN_HEADER, token);
       return response;
     }

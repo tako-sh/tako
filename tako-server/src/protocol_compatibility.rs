@@ -88,8 +88,8 @@ mod tests {
             release_dir.join("app.json"),
             serde_json::to_vec(&serde_json::json!({
                 "protocol_version": protocol_version,
-                "runtime": "bun",
-                "main": "index.ts",
+                "release_kind": "container",
+                "container_image": "docker.io/library/alpine:latest",
                 "idle_timeout": 300
             }))
             .unwrap(),

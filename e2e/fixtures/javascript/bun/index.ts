@@ -1,7 +1,18 @@
 import { tako } from "tako.sh";
 
-export default async function fetch(request: Request) {
+const fixtureBinding = tako.secrets.FIXTURE_BINDING;
+
+async function fetch(request: Request) {
   const url = new URL(request.url);
+  if (url.pathname === "/api/secret") {
+    return Response.json({ has_secret: fixtureBinding === "available-at-import" });
+  }
+  if (url.pathname === "/hook-check") {
+    return new Response(await Bun.file(`${process.env.TAKO_DATA_DIR}/migration.txt`).text());
+  }
+  if (url.pathname === "/release-check") {
+    return new Response(await Bun.file("migrations/input.txt").text());
+  }
   if (url.pathname === "/cache" && request.method === "POST") {
     const key = crypto.randomUUID();
     await tako.cache.put(key, { version: 1 }, { ttl: 60_000 });
@@ -28,3 +39,12 @@ export default async function fetch(request: Request) {
 
   return new Response("Not Found", { status: 404 });
 }
+
+export default Object.assign(fetch, {
+  async ready() {
+    if (fixtureBinding !== "available-at-import") throw new Error("missing fixture binding");
+    const input = await Bun.file("migrations/input.txt").text();
+    if (input.trim() === "fail-ready") throw new Error("fixture readiness failed");
+    tako.logger.info("native Bun fixture ready");
+  },
+});

@@ -174,11 +174,11 @@ Supply either a count or `--reset`; combining them is invalid. The [CLI referenc
 
 The production limits are explicit:
 
-| Service category      | Supported replica count |
-| --------------------- | ----------------------- |
-| `x-tako` app          | 1–128                   |
-| Other services        | 0–128                   |
-| Required dependency   | At least one            |
+| Service category    | Supported replica count |
+| ------------------- | ----------------------- |
+| `x-tako` app        | 1–128                   |
+| Other services      | 0–128                   |
+| Required dependency | At least one            |
 
 An independent worker can therefore be paused with `tako scale 0 --service worker --env production`. Redis cannot be reduced to zero in this example because the worker declares it as a required dependency. HTTP scale-to-zero and automatic cold starts are unsupported for Compose. Production Compose deployments target one server.
 

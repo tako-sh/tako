@@ -6,10 +6,7 @@ use tokio::time::Instant;
 
 use crate::engine::inspect_container;
 use crate::plan::Plan;
-use crate::{
-    ComposeRuntime, DependencyCondition, ServiceContainer, UpdateOrder, docker_command,
-    engine_output,
-};
+use crate::{ComposeRuntime, DependencyCondition, ServiceContainer, UpdateOrder};
 
 /// A pending production update. The caller owns commit/rollback; dropping this
 /// value does not delete containers. Durable server state and labels make an
@@ -37,31 +34,27 @@ impl ComposeRuntime {
         if images.keys().ne(services.keys()) {
             return Err("Compose service definitions changed since release preparation".into());
         }
+        let mut bundled = runtime.ensure_bundled_images(&images).await?;
         let mut creation_images = BTreeMap::new();
         for (name, service) in services {
-            let mut command = docker_command(false);
-            // Docker can omit Volumes entirely for images without VOLUME.
-            // `index` handles both an absent key and an explicit null value.
-            command.args([
-                "image",
-                "inspect",
-                "--format",
-                r#"{"id":{{json .Id}},"volumes":{{json (index .Config "Volumes")}},"ports":{{json (index .Config "ExposedPorts")}}}"#,
-            ]);
-            if let Some(platform) = service["platform"].as_str() {
-                command.args(["--platform", platform]);
-            }
-            command.arg(&images[name]);
-            let output = engine_output(command, Duration::from_secs(30)).await?;
-            let image: Value =
-                serde_json::from_slice(&output).map_err(|_| "Invalid prepared image metadata")?;
-            let id = image["id"].as_str().ok_or("Prepared image has no ID")?;
+            let image = match bundled.remove(name) {
+                Some(metadata) => metadata,
+                None => {
+                    crate::inspect_prepared_image(&images[name], service["platform"].as_str())
+                        .await?
+                }
+            };
+            let id = image["Id"].as_str().ok_or("Prepared image has no ID")?;
             if runtime.is_ingress(name) {
-                let port =
-                    crate::http_port(name, service, &image["ports"], runtime.config.is_sdk(name))?;
+                let port = crate::http_port(
+                    name,
+                    service,
+                    &image["Config"]["ExposedPorts"],
+                    runtime.config.is_sdk(name),
+                )?;
                 runtime.ingress_ports.insert(name.clone(), port);
             }
-            for target in image["volumes"]
+            for target in image["Config"]["Volumes"]
                 .as_object()
                 .into_iter()
                 .flat_map(|v| v.keys())
@@ -265,10 +258,9 @@ impl Rollout {
                 .before
                 .iter()
                 .any(|old| old.id == container.id && !old.running() && old.state != "restarting")
+                && let Err(error) = self.runtime.stop_container(&container.id).await
             {
-                if let Err(error) = self.runtime.stop_container(&container.id).await {
-                    errors.push(error);
-                }
+                errors.push(error);
             }
         }
         // Do not restart predecessors while a failed replacement may still be

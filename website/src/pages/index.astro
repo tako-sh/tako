@@ -1,7 +1,7 @@
 ---
 import HugeIcon from "../components/HugeIcon.astro";
 import BaseLayout from "../layouts/BaseLayout.astro";
-import CopyButton from "../components/CopyButton.astro";
+import HomeCommands from "../components/home/HomeCommands.astro";
 import HomeScripts from "../components/home/HomeScripts.astro";
 import HomeDocStyles from "../components/home/HomeDocStyles.astro";
 import HomeDevPlayer from "../components/home/HomeDevPlayer.astro";
@@ -64,7 +64,7 @@ const homeStructuredData = {
           <p class="hero-sub">
             A complete, opinionated application platform for solo builders, on your own VPS.
             Development, deploys, workflows, and channels, designed to work together.
-            Full Node.js, Bun, and Go runtimes, or anything with a Dockerfile.
+            Deploy native Bun and Go executables, Dockerfile apps, and Compose stacks.
           </p>
 
           <div class="hero-actions">
@@ -75,18 +75,7 @@ const homeStructuredData = {
             <a class="action" href="/docs/">Read the docs</a>
           </div>
 
-          <div class="hero-commands">
-            <p class="command-label">Install with one command</p>
-            <div class="command-row">
-              <code class="command-text"><span class="prompt" aria-hidden="true">$ </span><span id="typed-cmd">curl -fsSL https://tako.sh/install.sh | sh</span></code>
-              <CopyButton variant="command" id="copy" ariaLabel="Copy install command" title="Copy install command" />
-            </div>
-            <p class="command-label">Or ask Codex, Claude, or another agent</p>
-            <div class="command-row">
-              <span class="command-text" id="agent-prompt-text">Move this project to tako.sh.</span>
-              <CopyButton variant="agent" id="agent-copy" ariaLabel="Copy agent prompt" title="Copy agent prompt" />
-            </div>
-          </div>
+          <HomeCommands location="hero" />
 
           <p class="hero-license">
             Open source under the <a href="https://github.com/tako-sh/tako/blob/master/LICENSE" target="_blank" rel="noopener noreferrer" title="Project code is MIT. Some dependencies, such as Pingora, are Apache-2.0.">MIT license</a>.
@@ -140,18 +129,7 @@ const homeStructuredData = {
     <section class="band cta" data-accent="ink" aria-labelledby="cta-title">
       <div class="band-inner">
         <h2 class="cta-title" id="cta-title">Put it on your server.</h2>
-        <div class="cta-commands">
-          <p class="command-label">Install with one command</p>
-          <div class="command-row">
-            <code class="command-text"><span class="prompt" aria-hidden="true">$ </span><span id="cta-install-cmd">curl -fsSL https://tako.sh/install.sh | sh</span></code>
-            <CopyButton variant="command" id="cta-copy" ariaLabel="Copy install command" title="Copy install command" />
-          </div>
-          <p class="command-label">Or ask Codex, Claude, or another agent</p>
-          <div class="command-row">
-            <span class="command-text" id="cta-agent-prompt">Move this project to tako.sh.</span>
-            <CopyButton variant="agent" id="cta-agent-copy" ariaLabel="Copy agent prompt" title="Copy agent prompt" />
-          </div>
-        </div>
+        <HomeCommands location="cta" />
         <div class="hero-actions">
           <a class="button button-ink" href="/docs/quickstart/">Get started</a>
           <a class="action" href="/docs/how-tako-works/">Read how Tako works</a>

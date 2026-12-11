@@ -1,5 +1,6 @@
 .git
 target/
+.e2e-bin/
 debug/
 node_modules/
 dist/

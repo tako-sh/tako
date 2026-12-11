@@ -5,7 +5,7 @@ description: "Learn how Tako presets provide framework-specific defaults for ent
 
 Presets are framework manifests. They provide default runtime entrypoints, static asset roots, and development commands so most projects do not need to spell those out in `tako.toml`.
 
-Presets are metadata only. They do not store routes, servers, secrets, storage credentials, SSL policy, build commands, install commands, or production start commands. Runtime plugins own install commands, launch arguments, package-manager behavior, runtime downloads, and base defaults.
+Configure routes, servers, build commands, and release hooks in `tako.toml`.
 
 ## Resolution
 
@@ -22,7 +22,7 @@ Supported built-in JavaScript aliases are:
 | ---------------- | ------------------------------------------------------------------------------------------ |
 | `vite`           | `dev = ["vite", "dev"]`                                                                    |
 | `tanstack-start` | `main = "dist/server/tako-entry.mjs"`, `assets = ["dist/client"]`, `dev = ["vite", "dev"]` |
-| `nextjs`         | `main = ".next/tako-entry.mjs"`, `dev = ["next", "dev"]`                                   |
+| `nextjs`         | `dev = ["next", "dev"]`. Production uses the generated entry inside a Node.js container.   |
 
 Go currently has a base runtime preset rather than framework-specific entries. Rust apps typically use an explicit native `start` command or container release flow.
 
@@ -58,7 +58,7 @@ Preset `main` is used only when `tako.toml main` and the runtime manifest main f
 
 Preset `assets` are merged with top-level `assets` and copied into deployed `public/` after build. Later asset roots overwrite earlier ones.
 
-Preset `dev` is used by `tako dev` unless a command is passed on the CLI or top-level `dev` overrides it. Production build and install still come from `[build]`, `[[build_stages]]`, or the runtime plugin defaults.
+Preset `dev` is used by `tako dev` unless a command is passed on the CLI or top-level `dev` overrides it. Set production build commands in `[build]` or `[[build_stages]]`. Bun runs the project’s build script when present, and Go builds the executable by default.
 
 ## Creating Presets
 

@@ -96,11 +96,13 @@ tako network server list
 
 Tako resolves `main` from `tako.toml`, then the runtime manifest field such as `package.json` `main`, then the preset. If none resolve, deploy and dev fail with guidance.
 
-For JS frameworks, make sure your preset matches the build output. TanStack Start expects `dist/server/tako-entry.mjs`; Next.js expects `.next/tako-entry.mjs`. Those files are emitted by the corresponding Tako adapters/plugins.
+For JS frameworks, make sure your preset matches the build output. TanStack Start expects `dist/server/tako-entry.mjs`. The Next.js Dockerfile should build and serve `.next/tako-entry.mjs` through the Node.js SDK entrypoint. Those files are emitted by the corresponding Tako adapters/plugins.
 
 ## Container Release Does Not Start
 
-Container releases require Podman on the target server. `tako network server add --network <network>` installs it, and server upgrade installs it when missing.
+Standalone container releases require rootless Podman on the target server. The Linux server installer installs Podman, and server upgrades install it when missing. The `tako-podman-runtime.service` unit initializes the rootless namespace used by the server.
+
+If Podman reports insufficient UIDs or GIDs, check `getsubids tako` and `getsubids -g tako` on the host. For an existing Tako service account without mappings, assign unused subordinate UID and GID ranges using your distribution's account tools, then restart `tako-podman-runtime.service`. Use the configured service account name if it differs from `tako`.
 
 The container must:
 
@@ -225,7 +227,7 @@ On macOS, iCloud Keychain storage requires the signed `Tako.app` CLI. If Keychai
 
 ## Server Commands Fail
 
-Normal app operations use signed, pinned HTTPS with an enrolled device identity. SSH is used for setup, repair, reload, upgrade, and remove flows.
+Normal app operations use signed, pinned HTTPS with an enrolled device identity. Pairing uses the host-console token over pinned HTTPS. SSH is used for repair, reload, upgrade, and removal.
 
 If a server is unreachable:
 
@@ -233,7 +235,7 @@ If a server is unreachable:
 tako status
 ```
 
-Use `tako network server add admin@host --network <network>` to install and enroll a server.
+Run the [server installer](/servers/#server-setup) on the host, then `tako network server add --network <network>` on the workstation. Paste the one-time token when prompted.
 
 Check network membership (`tako network status <network> --json`), HTTPS reachability, device permissions, and SSH recovery access before choosing a repair action. Reload requires a reachable host and is not a diagnostic probe; follow [Servers](/servers/) for maintenance.
 

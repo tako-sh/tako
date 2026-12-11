@@ -1,14 +1,16 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
 use std::process::ExitStatus;
 
 use crate::release::{TAKO_APP_DATA_DIR_ENV, TAKO_SHARED_DATA_DIR_ENV};
 use tako_core::StorageBinding;
 use tako_core::bootstrap::{TAKO_BOOTSTRAP_DATA_ENV, envelope_string};
-use tako_core::container::ContainerOptions;
+use tako_core::container::{ContainerOptions, validate_registry_image};
 use tokio::process::Command as TokioCommand;
 
-use crate::app_command::{ReleaseManifest, safe_subdir};
+use crate::app_command::ReleaseManifest;
 
 pub(crate) const DEFAULT_CONTAINER_PORT: u16 = 3000;
 
@@ -58,65 +60,110 @@ pub(crate) fn detect_container_engine() -> Result<ContainerEngine, String> {
     Err("Container deploys require Podman on the server.".to_string())
 }
 
-pub(crate) async fn build_release_image(
-    release_dir: &Path,
-    manifest: &ReleaseManifest,
-) -> Result<String, String> {
-    crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
-    let engine = detect_container_engine()?;
-    let tag = image_tag_for_manifest(manifest)?;
-    manifest.container_options.validate()?;
-    if let Some(image) = &manifest.container_image {
-        if manifest.container_file.is_some()
-            || image.is_empty()
-            || image.starts_with('-')
-            || image.chars().any(char::is_whitespace)
-        {
-            return Err("invalid container image reference or conflicting Dockerfile".into());
-        }
-        run_image_command(engine, &["pull", "--", image]).await?;
-        // Each release keeps its own local tag, so rolling back never repulls a
-        // mutable upstream tag that may now refer to a different image.
-        run_image_command(engine, &["tag", "--", image, &tag]).await?;
-        return Ok(tag);
-    }
-    let context = container_build_context(release_dir, manifest)?;
-    let container_file = container_file_path(release_dir, manifest)?;
-
-    crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
-    let child = TokioCommand::new(engine.binary())
-        .process_group(0)
-        .arg("build")
-        .arg("-f")
-        .arg(&container_file)
-        .arg("-t")
-        .arg(&tag)
-        .arg(&context)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("Failed to run {} build: {e}", engine.binary()))?;
-    let output =
-        crate::process_output::capture(child, Some(crate::process_output::PREPARATION_TIMEOUT))
-            .await
-            .map_err(|e| format!("Failed to collect {} build output: {e}", engine.binary()))?;
-    let status = output
-        .status
-        .ok_or("Container preparation timed out after 600 seconds")?;
-    if !status.success() {
-        return Err(format_process_failure(
-            &format!("{} build", engine.binary()),
-            status,
-            &output.stdout,
-            &output.stderr,
-        ));
-    }
-
-    Ok(tag)
+pub(crate) async fn release_image_exists(image: &str) -> bool {
+    run_image_command(ContainerEngine::Podman, &["image", "exists", "--", image])
+        .await
+        .is_ok()
 }
 
-async fn run_image_command(engine: ContainerEngine, args: &[&str]) -> Result<(), String> {
+/// Ensure a committed standalone release can start after its local image was pruned.
+pub(crate) async fn ensure_release_image(
+    data_dir: &Path,
+    app: &str,
+    version: &str,
+    image: &str,
+) -> Result<(), String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use tokio::sync::Mutex;
+
+    if release_image_exists(image).await {
+        return Ok(());
+    }
+    // Several cold HTTP requests or a worker may need the image together.
+    // Bound the lock table and keep unrelated warm images off the lock path.
+    static IMPORTS: [Mutex<()>; 32] = [const { Mutex::const_new(()) }; 32];
+    let mut hash = DefaultHasher::new();
+    image.hash(&mut hash);
+    let _import = IMPORTS[(hash.finish() % IMPORTS.len() as u64) as usize]
+        .lock()
+        .await;
+    if release_image_exists(image).await {
+        return Ok(());
+    }
+
+    crate::release::validate_app_name(app)?;
+    crate::release::validate_release_version(version)?;
+    let archive_root = crate::release::app_root(data_dir, app)
+        .join("archives")
+        .join(version);
+    let manifest = crate::app_command::load_release_manifest(&archive_root)?;
+    if release_image(&manifest)? != image {
+        return Err("Container image differs from the retained release".into());
+    }
+    if manifest.container_image_id.is_none() {
+        return prepare_release_image(&archive_root, &manifest, false).await;
+    }
+
+    // The expanded release is app-owned. Use the server's immutable archive.
+    let staged = tokio::task::spawn_blocking(move || {
+        let archive = archive_root.join("release.tar.zst");
+        let staged = tempfile::tempdir().map_err(|error| error.to_string())?;
+        crate::extract_zstd_archive(&archive, staged.path())?;
+        Ok::<_, String>(staged)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    prepare_release_image(staged.path(), &manifest, false).await
+}
+
+pub(crate) async fn prepare_release_image(
+    release_dir: &Path,
+    manifest: &ReleaseManifest,
+    allow_mutable_pull: bool,
+) -> Result<(), String> {
+    crate::process_output::check_cancellation().map_err(|error| error.to_string())?;
+    let engine = detect_container_engine()?;
+    manifest.container_options.validate()?;
+    if let Some(id) = &manifest.container_image_id {
+        return tako_compose::image_bundle::import_image(engine.binary(), release_dir, id)
+            .await
+            .map(|_| ());
+    }
+
+    let reference = manifest
+        .container_image
+        .as_deref()
+        .ok_or("Missing registry image")?;
+    let name = validate_registry_image(reference)?;
+    let tag = release_image(manifest)?;
+    if release_image_exists(&tag).await {
+        return Ok(());
+    }
+    if !allow_mutable_pull && !is_pinned_registry_reference(name) {
+        return Err("The registry image for this release is no longer available locally. Restoring this release requires the original local image or a registry reference pinned by digest.".into());
+    }
+    // Entry points use the release-local alias, which is set by the pulled
+    // config ID so another pull cannot change this release's image.
+    let source = format!("docker://{name}");
+    let output = run_image_command(engine, &["pull", "--quiet", "--", &source]).await?;
+    let reported_id = output.lines().last().unwrap_or_default().trim();
+    let id = if reported_id.starts_with("sha256:") {
+        reported_id.to_owned()
+    } else {
+        format!("sha256:{reported_id}")
+    };
+    tako_compose::image_bundle::validate_image_id(&id)?;
+    run_image_command(engine, &["tag", "--", &id, &tag]).await?;
+    Ok(())
+}
+
+fn is_pinned_registry_reference(reference: &str) -> bool {
+    reference
+        .rsplit_once('@')
+        .is_some_and(|(_, digest)| tako_compose::image_bundle::validate_image_id(digest).is_ok())
+}
+
+async fn run_image_command(engine: ContainerEngine, args: &[&str]) -> Result<String, String> {
     crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
     let child = TokioCommand::new(engine.binary())
         .process_group(0)
@@ -141,51 +188,29 @@ async fn run_image_command(engine: ContainerEngine, args: &[&str]) -> Result<(),
             &output.stderr,
         ));
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-pub(crate) fn image_tag_for_manifest(manifest: &ReleaseManifest) -> Result<String, String> {
-    if manifest.app_name.trim().is_empty() {
-        return Err("container release manifest is missing app_name".to_string());
+pub(crate) fn release_image(manifest: &ReleaseManifest) -> Result<String, String> {
+    if let Some(id) = &manifest.container_image_id {
+        tako_compose::image_bundle::validate_image_id(id)?;
+        return Ok(id.clone());
     }
-    if manifest.version.trim().is_empty() {
-        return Err("container release manifest is missing version".to_string());
-    }
-    let deployment_id = if manifest.environment.trim().is_empty() {
-        manifest.app_name.clone()
-    } else {
-        tako_core::deployment_app_id(&manifest.app_name, &manifest.environment)
-    };
-    Ok(format!(
-        "tako/{}:{}",
-        sanitize_image_component(&deployment_id),
-        sanitize_tag_component(&manifest.version)
-    ))
-}
-
-pub(crate) fn container_build_context(
-    release_dir: &Path,
-    manifest: &ReleaseManifest,
-) -> Result<PathBuf, String> {
-    safe_subdir(release_dir, &manifest.app_dir)
-        .map_err(|e| format!("Invalid app_dir in manifest: {e}"))
-}
-
-pub(crate) fn container_file_path(
-    release_dir: &Path,
-    manifest: &ReleaseManifest,
-) -> Result<PathBuf, String> {
-    let file = manifest
-        .container_file
+    let reference = manifest
+        .container_image
         .as_deref()
-        .ok_or_else(|| "container release manifest is missing container_file".to_string())?;
-    let context = container_build_context(release_dir, manifest)?;
-    let path = safe_subdir(&context, file)
-        .map_err(|e| format!("Invalid container_file in manifest: {e}"))?;
-    if !path.is_file() {
-        return Err(format!("container file {} does not exist", path.display()));
-    }
-    Ok(path)
+        .ok_or("Missing container image")?;
+    let identity = (
+        manifest.app_name.as_str(),
+        manifest.environment.as_str(),
+        manifest.version.as_str(),
+        reference,
+    );
+    let bytes = serde_json::to_vec(&identity).map_err(|error| error.to_string())?;
+    Ok(format!(
+        "localhost/tako-release:{}",
+        hex::encode(Sha256::digest(bytes))
+    ))
 }
 
 pub(crate) struct ContainerRunConfig<'a> {
@@ -222,6 +247,7 @@ pub(crate) fn build_container_run_args(
 
     let mut args = vec![
         "run".to_string(),
+        "--pull=never".to_string(),
         "--name".to_string(),
         name.to_string(),
         "--publish".to_string(),
@@ -261,6 +287,7 @@ pub(crate) fn build_container_workflow_run_args(
     };
     let mut args = vec![
         "run".to_string(),
+        "--pull=never".to_string(),
         "--mount".to_string(),
         format!(
             "type=bind,src={},dst={}",
@@ -421,38 +448,6 @@ pub(crate) async fn cleanup_app_containers(data_path: &str) -> Result<(), String
     Ok(())
 }
 
-fn sanitize_image_component(value: &str) -> String {
-    sanitize_with(value, '-')
-        .trim_matches('-')
-        .trim_matches('.')
-        .to_string()
-}
-
-fn sanitize_tag_component(value: &str) -> String {
-    let value = sanitize_with(value, '_')
-        .trim_matches('_')
-        .trim_matches('.')
-        .to_string();
-    if value.is_empty() {
-        "latest".to_string()
-    } else {
-        value
-    }
-}
-
-fn sanitize_with(value: &str, replacement: char) -> String {
-    value
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c.to_ascii_lowercase()
-            } else {
-                replacement
-            }
-        })
-        .collect()
-}
-
 fn format_process_failure(
     context: &str,
     status: ExitStatus,
@@ -491,7 +486,6 @@ fn format_process_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
 
     fn container_manifest() -> ReleaseManifest {
         ReleaseManifest {
@@ -500,21 +494,14 @@ mod tests {
             app_name: "my-app".to_string(),
             environment: "production".to_string(),
             version: "v1.2.3".to_string(),
-            runtime: "container".to_string(),
-            main: String::new(),
-            start: None,
-            workflow_worker_main: None,
+            native: None,
             workflow_run: None,
             workflow_retention_ms: Some(tako_workflows::DEFAULT_RETENTION_MS),
             idle_timeout: 300,
             env_vars: HashMap::new(),
             images: tako_images::ImagesConfig::default(),
-            runtime_version: None,
-            package_manager: None,
-            package_manager_version: None,
             app_dir: "apps/web".to_string(),
-            install_dir: String::new(),
-            container_file: Some("Dockerfile".to_string()),
+            container_image_id: Some(format!("sha256:{}", "a".repeat(64))),
             container_image: None,
             compose: None,
             container_options: Default::default(),
@@ -522,25 +509,34 @@ mod tests {
     }
 
     #[test]
-    fn image_tag_for_manifest_uses_app_and_version() {
+    fn release_image_runs_the_imported_config_id() {
         let manifest = container_manifest();
         assert_eq!(
-            image_tag_for_manifest(&manifest).unwrap(),
-            "tako/my-app-production:v1.2.3"
+            release_image(&manifest).unwrap(),
+            format!("sha256:{}", "a".repeat(64))
         );
     }
 
     #[test]
-    fn container_file_path_resolves_under_app_dir() {
-        let temp = TempDir::new().unwrap();
-        std::fs::create_dir_all(temp.path().join("apps/web")).unwrap();
-        std::fs::write(temp.path().join("apps/web/Dockerfile"), "FROM scratch\n").unwrap();
+    fn registry_images_get_distinct_release_local_tags() {
+        let mut manifest = container_manifest();
+        manifest.container_image_id = None;
+        manifest.container_image = Some("docker.io/library/alpine:latest".into());
+        let first = release_image(&manifest).unwrap();
+        manifest.version.push('a');
+        assert_ne!(first, release_image(&manifest).unwrap());
+    }
 
-        let manifest = container_manifest();
-        assert_eq!(
-            container_file_path(temp.path(), &manifest).unwrap(),
-            temp.path().join("apps/web/Dockerfile")
-        );
+    #[test]
+    fn only_content_addressed_registry_references_allow_rollback_pull() {
+        assert!(!is_pinned_registry_reference("registry.example/app:prod"));
+        assert!(!is_pinned_registry_reference(
+            "registry.example/app@sha256:invalid"
+        ));
+        assert!(is_pinned_registry_reference(&format!(
+            "registry.example/app@sha256:{}",
+            "a".repeat(64)
+        )));
     }
 
     #[test]
@@ -561,6 +557,7 @@ mod tests {
         })
         .unwrap();
 
+        assert!(args.contains(&"--pull=never".to_string()));
         assert!(args.contains(&"127.0.0.1:49152:3000".to_string()));
         assert!(args.contains(&"ENV".to_string()));
         assert!(args.contains(&TAKO_BOOTSTRAP_DATA_ENV.to_string()));
@@ -589,6 +586,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(args[0], "run");
+        assert_eq!(args[1], "--pull=never");
         assert!(args.windows(2).any(|w| {
             w[0] == "--mount"
                 && w[1] == "type=bind,src=/opt/tako/internal.sock,dst=/opt/tako/internal.sock"

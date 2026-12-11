@@ -191,6 +191,8 @@ async function startManagedNextjsServer(
       env: {
         ...process.env,
         HOST: managed.hostname,
+        // Next standalone reads HOSTNAME, which containers also define.
+        HOSTNAME: managed.hostname,
         PORT: String(port),
         ...(bootstrap !== null && { TAKO_BOOTSTRAP_DATA: bootstrap }),
       },

@@ -1237,6 +1237,7 @@ mod tests {
                 name: name.into(),
                 workers: 0,
                 concurrency: 1,
+                command: None,
             })
             .collect();
         m.ensure("cron", None, spec).await.unwrap();

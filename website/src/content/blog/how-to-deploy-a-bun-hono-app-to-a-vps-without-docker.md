@@ -106,12 +106,11 @@ Inside the Hono project:
 tako init
 ```
 
-Init detects Bun from the project, writes `tako.toml`, updates `.gitignore`, pins your local Bun runtime version when it can, and installs the `tako.sh` SDK with Bun. For a small Hono app, keep the config explicit:
+Init detects Bun from the project, writes `tako.toml`, and updates `.gitignore`. Run `bun add tako.sh` to add the SDK. For a small Hono app, keep the config explicit:
 
 ```toml
 name = "hono-on-tako"
 runtime = "bun"
-package_manager = "bun"
 main = "src/index.ts"
 
 [envs.production]

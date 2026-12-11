@@ -4,6 +4,12 @@ use std::path::Path;
 
 #[derive(Subcommand)]
 pub enum ServerCommand {
+    /// Prepare and pair this installed host with a workstation
+    #[cfg(unix)]
+    Pairing {
+        #[command(subcommand)]
+        command: crate::pairing::PairingCommand,
+    },
     /// Recover network access from the server's root console
     Client {
         #[command(subcommand)]
@@ -38,7 +44,13 @@ pub fn run(command: &ServerCommand, data_dir: &Path) -> Result<(), Box<dyn std::
                 expires_in,
                 json,
             },
-    } = command;
+    } = command
+    else {
+        let ServerCommand::Pairing { command } = command else {
+            unreachable!()
+        };
+        return crate::pairing::run(command, data_dir);
+    };
     let config = crate::native_agent::recovery_config(data_dir)?;
     let server = config
         .bootstrap
@@ -103,7 +115,12 @@ pub fn run(command: &ServerCommand, data_dir: &Path) -> Result<(), Box<dyn std::
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn run(_: &ServerCommand, _: &Path) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(command: &ServerCommand, data_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    if let ServerCommand::Pairing { command } = command {
+        return crate::pairing::run(command, data_dir);
+    }
+    let _ = (command, data_dir);
     Err("Host recovery requires Linux".into())
 }
 

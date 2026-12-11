@@ -55,7 +55,7 @@ Each binding is a connection: a URL on the app's own server plus a token for tha
 <CodeGroup>
 
 ```ts JavaScript
-import { createClient } from "@libsql/client";
+import { createClient } from "@libsql/client/web";
 import { tako } from "tako.sh";
 
 const main = tako.db.main;
@@ -104,7 +104,7 @@ fn main_database() -> tako::Db {
 
 </CodeGroup>
 
-JavaScript also works with `connect` from `@tursodatabase/serverless`, which uses the v3 cursor endpoint for streaming large results. Tako's test suite exercises both JavaScript drivers: statements, positional and named arguments, blobs, 64-bit integers, batches, interactive transactions, `executeMultiple`, cursors, and error codes.
+Use `@libsql/client/web` for standalone Bun releases. It connects to the bound database over HTTP and requires no native addon. JavaScript also works with `connect` from `@tursodatabase/serverless`, which uses the v3 cursor endpoint for streaming large results. Tako's test suite exercises both JavaScript drivers: statements, positional and named arguments, blobs, 64-bit integers, batches, interactive transactions, `executeMultiple`, cursors, and error codes.
 
 `tako generate` adds a `TakoDb` interface to `tako.d.ts`, so `tako.db.main` is typed for every bound name. Bindings are read when accessed. Logging or serializing a connection redacts its token; treat the token as a secret and never send it to a browser.
 

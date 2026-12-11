@@ -1,3 +1,6 @@
+FROM docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679 AS docker
+FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS node
+
 # OpenSSH 9.9+ is required for mandatory mlkem768x25519-sha256.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
@@ -27,23 +30,11 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
     export APT_CONFIG=/tmp/e2e-apt.conf; \
     trap 'rm -f /tmp/e2e-apt.conf' EXIT; \
   fi; \
-  curl -fsSL https://bun.sh/install | bash \
+  curl -fsSL https://bun.sh/install | bash -s -- bun-v1.4.4 \
   && ln -s "${BUN_INSTALL}/bin/bun" /usr/local/bin/bun
 
-# Node.js + pnpm (for node fixtures)
-RUN --mount=type=secret,id=proxy_ca,mode=0444 \
-  if [ -s /run/secrets/proxy_ca ]; then \
-    export SSL_CERT_FILE=/run/secrets/proxy_ca CURL_CA_BUNDLE=/run/secrets/proxy_ca NODE_EXTRA_CA_CERTS=/run/secrets/proxy_ca; \
-    printf 'Acquire::https::CaInfo "/run/secrets/proxy_ca";\n' > /tmp/e2e-apt.conf; \
-    export APT_CONFIG=/tmp/e2e-apt.conf; \
-    trap 'rm -f /tmp/e2e-apt.conf' EXIT; \
-  fi; \
-  curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource.sh \
-  && bash /tmp/nodesource.sh \
-  && rm /tmp/nodesource.sh \
-  && apt-get install -y --no-install-recommends nodejs \
-  && npm install -g pnpm \
-  && rm -rf /var/lib/apt/lists/*
+# Node is a builder tool for JavaScript fixtures.
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
 
 # Go (for go fixtures)
 RUN --mount=type=secret,id=proxy_ca,mode=0444 \
@@ -61,6 +52,9 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
   && rm /tmp/go.tar.gz \
   && ln -s /usr/local/go/bin/go /usr/local/bin/go
 ENV PATH="/usr/local/go/bin:$PATH"
+
+COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 
 WORKDIR /workspace
 

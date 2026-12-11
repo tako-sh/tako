@@ -9,37 +9,44 @@ A server is a Linux host running `tako-server`. [Native networks](/networks/) en
 
 Install the server on a Linux host with glibc and systemd, using x86_64 or ARM64. Alpine/musl and OpenRC hosts are not supported.
 
-For a stopped bootstrap installation, run the installer, then complete enrollment from your workstation:
+Run the installer on the server.
 
 ```bash
-curl -fsSL https://tako.sh/install-server.sh | sudo env TAKO_RESTART_SERVICE=0 sh
+curl -fsSL https://tako.sh/install-server.sh | sudo sh
 ```
 
-Custom public ports:
+It creates the service user, installs verified binaries and native network components, and starts a pairing listener on the configured HTTPS port. Copy the one-time token from the host terminal. An unclaimed token expires after 10 minutes. Rerun the same installer to rotate it. A host that has already joined a network keeps its keys, membership, apps, and data.
+
+The default endpoint uses the IP address selected by the host's route to the internet. For a server behind NAT, set the reachable HTTPS hostname and port and the WireGuard peer IP and UDP port. Configure the provider and guest firewalls and port forwarding accordingly. This example listens on TCP 8080 and 8443, advertises external HTTPS on TCP 443, and uses UDP 51821 for WireGuard.
 
 ```bash
-curl -fsSL https://tako.sh/install-server.sh | sudo env TAKO_RESTART_SERVICE=0 sh -s -- --http-port 8080 --https-port 8443
+curl -fsSL https://tako.sh/install-server.sh | sudo env \
+  TAKO_PAIRING_ENDPOINT=edge.example.com:443 \
+  TAKO_ADVERTISED_HTTPS_PORT=443 \
+  TAKO_WIREGUARD_ENDPOINT=203.0.113.10:51821 \
+  sh -s -- --http-port 8080 --https-port 8443
 ```
 
-The installer creates the `tako` service user, the shared `tako-app` group, `/opt/tako`, `/var/run/tako`, service files, maintenance helpers, restricted sudoers policy, public HTTP/HTTPS listeners, local metrics, and native WireGuard networking and signed, pinned HTTPS management.
+Replace the example addresses with your own. Once enrolled, peers contact the advertised IP for WireGuard and signed HTTPS management. Use brackets around IPv6 addresses with a port. Set `TAKO_SSH_PORT` if your server’s SSH listener uses a port other than 22.
 
-On Linux, each app/environment runs as a separate Unix identity. Apps can write their own release files and data, including dependencies, while the service protects the release manifest and control directories. The internal socket checks the connecting Unix identity against the requested app. Image decoding runs under a separate unprivileged account with bounded resources.
+On Linux, each app/environment runs as a separate Unix identity. Apps can write their own release files and data while the service protects the release manifest and control directories. Native executable releases start without language runtimes or package managers installed on the server. The internal socket checks the connecting Unix identity against the requested app. Image decoding runs under a separate unprivileged account with bounded resources.
 
 Production isolation requires cgroup v2 with CPU, memory, and process controllers. Each app is limited to 2 GiB of memory, two CPUs, and 512 processes. Missing identity provisioning or resource enforcement stops app startup. The installer restarts an existing service so children launched under an older policy are replaced. If you use `TAKO_RESTART_SERVICE=0` when upgrading, restart the service before relying on the updated isolation policy.
 
 ## Add A Server
 
+On your workstation, create a network once, then paste the installer token at the prompt.
+
 ```bash
 tako network create production
-tako network server add ubuntu@203.0.113.10 --network production --name edge
-tako network status production --json
+tako network server add --network production --name edge
+tako network sync production
+tako status --network production --json
 ```
 
-Replace the example IP with your server's reachable address. Bootstrap requires an SSH server supporting `mlkem768x25519-sha256` (OpenSSH 9.9+). It installs the native network components over administrator SSH, generates server keys on the host, enrolls its membership, and starts the service. Without an explicit SSH user, Tako uses `root`. With no host in an interactive terminal, Tako prompts for `admin@host`.
+A full client selects the network by local alias or ID. With one local network, selection is automatic. With several, the CLI prompts or requires `--network` in automation. The token carries a reachable address and host certificate pin. The workstation verifies the TLS peer before sending the secret. The host generates its private keys locally and proves possession. For the first server the workstation supplies the network authority. Later additions also obtain approval through the active network. When expanding a network created with an older release, first upgrade the enrolled server that will approve the new member (`tako network server upgrade <selector>`). It needs a version that implements server pairing.
 
-`--network` selects the network by this machine's alias or its stable ID. If omitted, Tako uses this machine's only network, or asks in an interactive terminal when there are several. Create or join a network first; without a terminal and with several networks, pass `--network`. `--ssh-key` selects the bootstrap key. The bootstrap SSH host and the key's absolute path are saved locally for subsequent reload, upgrade, and remove commands on this workstation. These SSH settings are scoped to the server and local network identity and are not exported with network membership. Use `--port` for a custom SSH port and `--http-port` / `--https-port` for public listeners (defaults `80` / `443`). `--wireguard-endpoint` overrides the advertised IP and UDP port (default: the host's IP on UDP `51820`); it does not change the saved SSH host.
-
-Allow the configured HTTPS port for management and the WireGuard UDP endpoint for private traffic. Deployments use signed pinned HTTPS without requiring a workstation WireGuard interface. See [Native networks](/networks/) for enrollment, permissions, routing, and connectivity limits.
+If pairing is interrupted, run `tako network server add --network production --name edge --resume` on the original workstation, using the original network and server name. Once a workstation claims the host, reinstall preserves that claim. If the CLI reports completed admission and pending readiness, check the configured HTTPS port and the host services with `systemctl status tako-pairing-complete tako-network-agent tako-server`, then run the sync and status commands again.
 
 ### Choose the VPN provider
 
@@ -55,7 +62,14 @@ For an image build or a stopped bootstrap installation:
 curl -fsSL https://tako.sh/install-server.sh | sudo env TAKO_RESTART_SERVICE=0 sh
 ```
 
-The installer defaults to native networking. Service startup requires applied native network state; finish enrollment from a full client's workstation. `TAKO_MANAGEMENT_HOST` may select only an address assigned by that state. Saved external-provider settings are rejected during standalone upgrades; re-enrollment explicitly selects native networking.
+Run the live installer on each deployed machine so it creates its own pairing identity and token. The stopped installer removes default SSH host keys created by its own package installation on an offline image and preserves pre-existing administrator keys. When building from an image that already contains SSH host keys, use your distribution’s image finalization step so clones generate independent host keys. For unattended live provisioning, set `TAKO_PAIRING_TOKEN_FILE` to a new file in a root-owned directory. The installer creates it with mode 0600. Transfer its contents through your secret handoff mechanism, supply the token on stdin, and discard the file after pairing.
+
+```bash
+# Server
+curl -fsSL https://tako.sh/install-server.sh | sudo env TAKO_PAIRING_TOKEN_FILE=/run/tako-pairing.token sh
+# Workstation, using its protected copy
+tako network server add --network production --name edge --token-stdin < pairing.token
+```
 
 ## Recover a lost client
 
@@ -74,11 +88,13 @@ tako network server reload edge --network production
 tako network server upgrade --network production
 ```
 
+Drain and resume use the enrolled full client's signed HTTPS access. For reload, upgrade, and removal, configure maintenance SSH access to the `tako` service account. Use `--ssh-host`, `--ssh-port`, and `--ssh-key` at maintenance time if the advertised host, port, and your ordinary SSH credentials do not apply. Previously saved local profiles are honored. Give the account the intended operator public key, for example by setting `TAKO_SSH_PUBKEY` explicitly on the installer. The embedded SSH client supports Ed25519 and NIST ECDSA file and agent keys, including encrypted key files. An enrolled host has a pinned Ed25519 host key. The SSH server must support the hybrid `mlkem768x25519-sha256` key exchange.
+
 Use the exact selector shown by `tako network server list --json`, or a bare server name. The selector has the form `<alias>/<server>`, where the alias is this machine's name for the network. Aliases are unique on a machine, so networks that share a name still get distinct selectors. Duplicate server names within a network also append `/<device-id>`. A bare name resolves in `--network`, or in the only network; with several networks, pass `--network`. Interactive server pickers list every `<alias>/<server>`. `tako network server upgrade` without a name upgrades every server in that network. Ambiguous short names are rejected. App placement in `[envs.<env>].servers` uses enrolled server names or device IDs within that environment's network; do not put maintenance selectors there.
 
 `reload` is zero-downtime by default. Its `--force` flag performs a restart. `upgrade` installs a candidate `tako-server` binary, enters upgrade mode, and checks its protocol against the CLI and every active release before reloading. It checks again after readiness, then restarts the running network agent and optional running standby on the installed binary before leaving upgrade mode. An intentionally stopped standby stays stopped. Rollback also refreshes these companion processes. A mismatch fails before reload; any failure after reload begins restores and restarts the previous binary before upgrade mode ends. `upgrade --force` attempts a protocol mismatch but keeps readiness and rollback enabled. `network server revoke <selector>` revokes the server's network membership after confirmation. Enforcement on offline peers remains pending until they reconnect. It does not uninstall the service or delete app data.
 
-`network server remove <selector>` takes a server out of its network and wipes it, to retire it or move it to another network. Over administrator SSH, it lists the server's apps, publishes a revocation of its membership, then deletes every app with its releases, volumes, databases, and backups, and the server's network identity and state. Stopping the network agent withdraws its peers and network SSH keys. Tako stays installed, so `tako network server add` can enroll the machine in any network again. `--uninstall` also removes the service, binaries, and service files. If revocation cannot be confirmed, removal fails and leaves the server intact. Offline peers enforce the revocation when they reconnect. If cleanup fails after revocation, removal reports it as incomplete and names the helper to finish it over SSH. The network's last server is removed, or revoked with `network server revoke`, only with `--yes`: without a server, the network has nowhere to deploy and no server to [recover client access](/networks/#recover-access) from.
+`network server remove <selector>` takes a server out of its network and wipes it, to retire it or move it to another network. Using the maintenance SSH connection, it lists the server's apps, publishes a revocation of its membership, then deletes every app with its releases, volumes, databases, and backups, and the server's network identity and state. Stopping the network agent withdraws its peers and network SSH keys. Tako stays installed, so rerunning the installer produces a fresh token for another enrollment. `--uninstall` also removes the service, binaries, and service files. If revocation cannot be confirmed, removal fails and leaves the server intact. Offline peers enforce the revocation when they reconnect. If cleanup fails after revocation, removal reports it as incomplete and names the helper to finish it over SSH. The network's last server is removed, or revoked with `network server revoke`, only with `--yes`: without a server, the network has nowhere to deploy and no server to [recover client access](/networks/#recover-access) from.
 
 Maintenance runs through restricted, root-owned helpers. Upgrades accept only official releases: the CLI verifies the signed release manifest, and the host verifies the archive against that manifest before installation. Install custom builds as administrator; `network server upgrade` rejects `TAKO_DOWNLOAD_BASE_URL` overrides.
 

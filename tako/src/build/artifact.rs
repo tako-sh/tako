@@ -4,7 +4,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use super::BuildError;
 
-fn compile_patterns(
+pub(crate) fn compile_patterns(
     source_root: &Path,
     patterns: &[String],
     kind: &str,
@@ -32,77 +32,9 @@ fn compile_patterns(
 }
 
 /// Create an archive from a workdir (already filtered — no gitignore needed).
-/// Skips `node_modules/` (symlinks), `.git/`, `.tako/`, `.env*`.
-pub fn create_workdir_archive(
-    workdir: &Path,
-    output_path: &Path,
-    include_patterns: &[String],
-    exclude_patterns: &[String],
-) -> Result<u64, BuildError> {
-    let includes = compile_patterns(workdir, include_patterns, "include")?;
-    let excludes = compile_patterns(workdir, exclude_patterns, "exclude")?;
-
-    let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
-    // Walk without gitignore — workdir is already filtered
-    let mut walker = ignore::WalkBuilder::new(workdir);
-    walker
-        .hidden(false)
-        .git_ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .parents(false)
-        .require_git(false);
-
-    for entry in walker.build() {
-        let entry = entry.map_err(|e| BuildError::ArchiveError(e.to_string()))?;
-        let file_type = match entry.file_type() {
-            Some(ft) => ft,
-            None => continue,
-        };
-        // Skip directories and symlinks (node_modules are symlinks in workdir)
-        if !file_type.is_file() {
-            continue;
-        }
-
-        let path = entry.path();
-        let relative_path = path.strip_prefix(workdir).map_err(|e| {
-            BuildError::ArchiveError(format!(
-                "Failed to compute relative path for {}: {}",
-                path.display(),
-                e
-            ))
-        })?;
-
-        if should_workdir_force_exclude(relative_path) {
-            continue;
-        }
-
-        // Always include the deploy manifest (app.json) regardless of
-        // include/exclude patterns — the server needs it to start the app.
-        let is_deploy_manifest = relative_path == Path::new("app.json");
-
-        if !is_deploy_manifest {
-            if let Some(include_matcher) = &includes
-                && !include_matcher
-                    .matched_path_or_any_parents(relative_path, false)
-                    .is_ignore()
-            {
-                continue;
-            }
-            if let Some(exclude_matcher) = &excludes
-                && exclude_matcher
-                    .matched_path_or_any_parents(relative_path, false)
-                    .is_ignore()
-            {
-                continue;
-            }
-        }
-
-        files.push((path.to_path_buf(), relative_path.to_path_buf()));
-    }
-
-    files.sort_by(|a, b| a.1.cmp(&b.1));
-
+/// Skips symlinks, build caches, and excluded directories such as `node_modules/`.
+pub fn create_workdir_archive(workdir: &Path, output_path: &Path) -> Result<u64, BuildError> {
+    let files = workdir_files(workdir, &[])?;
     if let Some(parent) = output_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -135,7 +67,132 @@ pub fn create_workdir_archive(
     Ok(metadata.len())
 }
 
-fn should_workdir_force_exclude(relative_path: &Path) -> bool {
+/// Hash the files carried by an already staged artifact.
+pub(crate) fn fingerprint_artifact_files(workdir: &Path) -> Result<String, BuildError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 8192];
+    for (path, relative) in workdir_files(workdir, &[])? {
+        let name = relative.as_os_str().as_encoded_bytes();
+        let metadata = std::fs::metadata(&path)?;
+        digest.update((name.len() as u64).to_le_bytes());
+        digest.update(name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            digest.update((metadata.permissions().mode() & 0o7777).to_le_bytes());
+        }
+        digest.update(metadata.len().to_le_bytes());
+        let mut file = std::fs::File::open(path)?;
+        loop {
+            let size = file.read(&mut buffer)?;
+            if size == 0 {
+                break;
+            }
+            digest.update(&buffer[..size]);
+        }
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
+pub fn copy_build_files(
+    source: &Path,
+    destination: &Path,
+    include_patterns: &[String],
+    should_exclude: impl Fn(&Path) -> bool,
+) -> Result<(), BuildError> {
+    for (file, relative) in workdir_files(source, include_patterns)? {
+        let target = destination.join(&relative);
+        if should_exclude(&target) {
+            continue;
+        }
+        if relative.components().any(|component| {
+            matches!(
+                component.as_os_str().to_str(),
+                Some(
+                    "bun.lock"
+                        | "bun.lockb"
+                        | "yarn.lock"
+                        | "pnpm-lock.yaml"
+                        | "package-lock.json"
+                        | ".npmrc"
+                        | "tako.toml"
+                )
+            )
+        }) {
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(file, target)?;
+    }
+    Ok(())
+}
+
+fn workdir_files(
+    workdir: &Path,
+    include_patterns: &[String],
+) -> Result<Vec<(PathBuf, PathBuf)>, BuildError> {
+    let includes = compile_patterns(workdir, include_patterns, "include")?;
+
+    let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // Walk without gitignore — workdir is already filtered
+    let mut walker = ignore::WalkBuilder::new(workdir);
+    let root = workdir.to_path_buf();
+    walker
+        .hidden(false)
+        .ignore(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .parents(false)
+        .require_git(false)
+        .filter_entry(move |entry| {
+            entry
+                .path()
+                .strip_prefix(&root)
+                .is_ok_and(|relative| !should_workdir_force_exclude(relative))
+        });
+
+    for entry in walker.build() {
+        let entry = entry.map_err(|e| BuildError::ArchiveError(e.to_string()))?;
+        let file_type = match entry.file_type() {
+            Some(ft) => ft,
+            None => continue,
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+
+        let path = entry.path();
+        let relative_path = path.strip_prefix(workdir).map_err(|e| {
+            BuildError::ArchiveError(format!(
+                "Failed to compute relative path for {}: {}",
+                path.display(),
+                e
+            ))
+        })?;
+
+        if let Some(include_matcher) = &includes
+            && !include_matcher
+                .matched_path_or_any_parents(relative_path, false)
+                .is_ignore()
+        {
+            continue;
+        }
+
+        files.push((path.to_path_buf(), relative_path.to_path_buf()));
+    }
+
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+
+    Ok(files)
+}
+
+pub(crate) fn should_workdir_force_exclude(relative_path: &Path) -> bool {
     let mut previous_component: Option<&str> = None;
     for component in relative_path.components() {
         if let Component::Normal(name) = component {
@@ -205,7 +262,8 @@ mod tests {
         file.write_all(b"tail").unwrap();
         drop(file);
 
-        create_workdir_archive(&workdir, &archive, &[], &[]).unwrap();
+        create_workdir_archive(&workdir, &archive).unwrap();
+        assert_zstd_magic(&archive);
         let stream = zstd::Decoder::new(fs::File::open(archive).unwrap()).unwrap();
         let mut archive = tar::Archive::new(stream);
         let mut entries = archive.entries().unwrap();
@@ -218,33 +276,19 @@ mod tests {
     }
 
     #[test]
-    fn workdir_archive_always_includes_app_json() {
+    fn copy_build_files_includes_only_matching_files() {
         let temp = TempDir::new().unwrap();
         let workdir = temp.path().join("workdir");
-        let archive = temp.path().join("out.tar.zst");
         let dest = temp.path().join("dest");
 
         fs::create_dir_all(workdir.join("dist")).unwrap();
         fs::write(workdir.join("dist/index.js"), "ok").unwrap();
-        fs::write(workdir.join("app.json"), r#"{"main":"index.ts"}"#).unwrap();
-        fs::write(workdir.join("README.md"), "readme").unwrap();
+        fs::write(workdir.join("app.json"), "{}").unwrap();
 
-        create_workdir_archive(&workdir, &archive, &[String::from("dist/**")], &[]).unwrap();
-        assert_zstd_magic(&archive);
+        copy_build_files(&workdir, &dest, &[String::from("dist/**")], |_| false).unwrap();
 
-        BuildExecutor::extract_archive(&archive, &dest).unwrap();
-        assert!(
-            dest.join("dist/index.js").exists(),
-            "included file should be present"
-        );
-        assert!(
-            dest.join("app.json").exists(),
-            "app.json must always be included"
-        );
-        assert!(
-            !dest.join("README.md").exists(),
-            "non-included file should be absent"
-        );
+        assert!(dest.join("dist/index.js").is_file());
+        assert!(!dest.join("app.json").exists());
     }
 
     #[test]
@@ -262,7 +306,7 @@ mod tests {
         fs::write(workdir.join(".turbo/state.json"), "turbo").unwrap();
         fs::write(workdir.join("app.json"), r#"{"main":"index.ts"}"#).unwrap();
 
-        create_workdir_archive(&workdir, &archive, &[String::from("**/*")], &[]).unwrap();
+        create_workdir_archive(&workdir, &archive).unwrap();
 
         BuildExecutor::extract_archive(&archive, &dest).unwrap();
         assert!(dest.join(".next/static/chunk.js").exists());

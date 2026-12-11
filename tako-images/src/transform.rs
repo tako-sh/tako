@@ -111,7 +111,13 @@ impl Raster {
     }
 
     fn has_transparency(&self) -> bool {
-        self.layout == Layout::Rgba && self.data.chunks_exact(4).any(|pixel| pixel[3] != 255)
+        self.layout == Layout::Rgba
+            && self
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] != 255)
     }
 }
 

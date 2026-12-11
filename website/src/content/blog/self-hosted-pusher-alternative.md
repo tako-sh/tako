@@ -87,7 +87,11 @@ export function TypingEvents({ token }: { token: string }) {
     params: { roomId: "42" },
     authorization: token,
   });
-  return <p>{status}: {messages.length} typing events received</p>;
+  return (
+    <p>
+      {status}: {messages.length} typing events received
+    </p>
+  );
 }
 ```
 

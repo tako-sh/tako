@@ -24,11 +24,11 @@ Run this from the directory containing the app's `tako.toml`, or select its conf
 
 Each listed release has a version, deployment time, current marker when applicable, and a description line. That description defaults to the source context available when Tako packages the release:
 
-| Source state | Default description | Cleanliness shown in history |
-| --- | --- | --- |
-| Clean Git checkout | Latest commit subject | `clean` |
-| Git checkout with uncommitted changes | `Uncommitted changes based on: <commit subject>` | `dirty` |
-| Source without an available Git commit | `Local source snapshot` | `unknown` when Git state is unavailable |
+| Source state                           | Default description                              | Cleanliness shown in history            |
+| -------------------------------------- | ------------------------------------------------ | --------------------------------------- |
+| Clean Git checkout                     | Latest commit subject                            | `clean`                                 |
+| Git checkout with uncommitted changes  | `Uncommitted changes based on: <commit subject>` | `dirty`                                 |
+| Source without an available Git commit | `Local source snapshot`                          | `unknown` when Git state is unavailable |
 
 Suppose the latest commit subject is `fix: reconnect live dashboard`. A clean deployment's description line reads:
 
@@ -88,11 +88,11 @@ The label doesn't turn an uncommitted snapshot into a clean checkout. It explain
 
 Description values are trimmed, and blank values are rejected. Write them like a short note for your future self: the affected behavior, the reason for the rollout, or the verification someone should perform. Since they appear in release history, keep credentials and private customer details out of them.
 
-| Situation | Useful description |
-| --- | --- |
-| A production behavior fix | `Fix reconnect handling` |
-| A focused staging check | `QA: reconnect after laptop sleep` |
-| A deliberate local snapshot | `Test empty dashboard recovery` |
+| Situation                   | Useful description                 |
+| --------------------------- | ---------------------------------- |
+| A production behavior fix   | `Fix reconnect handling`           |
+| A focused staging check     | `QA: reconnect after laptop sleep` |
+| A deliberate local snapshot | `Test empty dashboard recovery`    |
 
 The implementation keeps description changes in the artifact cache identity too. Repackaging the same source version with a different description doesn't accidentally reuse an archive containing the previous label. This is covered by the [manifest and cache tests](https://github.com/tako-sh/tako/blob/master/tako/src/commands/deploy/cache.rs).
 

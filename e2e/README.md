@@ -56,14 +56,14 @@ just e2e examples/compose/bun-redis
 This runs the global e2e harness in `e2e/run.sh` against the fixture path.
 Set `E2E_PROJECT_NAME` to a unique Docker Compose project name when running multiple worktrees concurrently (default: `tako-e2e`). Prebuilt images must use that project's `<project>-runner`, `<project>-server-ubuntu`, and `<project>-server-alma` tags.
 The runner disables CLI telemetry so local and CI test runs do not send usage stats.
-The harness generates an ephemeral SSH keypair per run inside a disposable Docker volume and enrolls both Ubuntu and AlmaLinux test hosts through `tako network server add`. It uses the mounted binaries, real Corrosion replication, and pinned HTTPS management. It never uses the developer's SSH keys.
-Server containers run systemd with privileged access and private cgroup namespaces so the production service lifecycle and cgroup limits can be exercised. No host cgroup filesystem is bind-mounted. A separate disposable administrator account performs bootstrap; app checks use the production `tako` account and its restricted sudo policy.
+Both hosts run the installer locally and provide separate root-only, one-time token files to the runner. The workstation runs `tako network server add --token-stdin` with an empty SSH home, then verifies membership, management readiness, and signed drain/resume. An ephemeral fixture SSH key in a separate volume is used for harness diagnostics and host recovery.
+Server containers run systemd with privileged access and private cgroup namespaces so the production service lifecycle and cgroup limits can be exercised. No host cgroup filesystem is bind-mounted. A separate disposable administrator account exercises host recovery. App checks use the production `tako` account and its restricted sudo policy.
 
 Each test host also runs its own Docker Engine for Compose releases. The executor's Docker socket is not mounted into the test hosts. `E2E_PROXY_CA` optionally supplies a CA bundle for build and runtime downloads; in managed cloud sessions it defaults to `CODEX_PROXY_CERT`. Build trust is mounted through BuildKit secrets, with certificate verification enabled.
 
-The staged JavaScript fixtures receive the runner's proxy and CA settings as explicit production variables so isolated dependency installs can access the registry. The committed fixtures are unchanged.
+The runner uses its proxy and CA settings to install JavaScript build dependencies. The Bun fixture blocks external egress on both target hosts before deploying and checks secret initialization, the actual executable path, restart, scale-from-zero, failed hook and readiness rollouts, a missing helper, rollback, and a single hook invocation across both hosts.
 
-The AlmaLinux image freezes DNF metadata after installing system dependencies. Enrollment runs the real installer against those installed packages; app dependency installs and runtime downloads continue to use the network.
+The AlmaLinux image freezes DNF metadata after installing system dependencies. Enrollment runs the real installer against those packages. Container fixtures still use the network to obtain their images and in-container dependencies.
 
 The Bun + Redis example checks first deployment, service status, logs, code updates, server restart, explicit rollback, and recovery after a failed HTTP health check. The Redis counter must increase across every transition. `just test e2e` includes this example after the native fixtures.
 
@@ -78,7 +78,7 @@ cargo test -p tako-cli --bin tako-dev-server tests::compose -- --ignored
 
 When running these tests inside a container, its temporary project paths and loopback must be shared with its Docker engine. These tests use unique projects and remove their own test volumes afterward.
 
-For `on_demand_integration` and `rolling_update_integration`, an installed disposable Linux host can set `TAKO_E2E_DISPOSABLE_HOST=1` and `TAKO_TEST_SERVER_WRAPPER=/workspace/e2e/docker/server/test-wrapper.sh`. Run the test executables as root with `--test-threads=1`, with Bun installed in a path accessible to app users. The wrapper installs the test binary with production capabilities, points the real isolation helper at each temporary data directory, and starts the service as `tako`. The fixture uploader reproduces the ownership of an SSH upload. The wrapper refuses to run outside a root Docker test container.
+For `on_demand_integration` and `rolling_update_integration`, an installed disposable Linux host can set `TAKO_E2E_DISPOSABLE_HOST=1` and `TAKO_TEST_SERVER_WRAPPER=/workspace/e2e/docker/server/test-wrapper.sh`. Run the test executables as root with `--test-threads=1`, with Bun on the test runner's PATH to compile the executable fixtures. The wrapper installs the test binary with production capabilities, points the real isolation helper at each temporary data directory, and starts the service as `tako`. The fixture uploader reproduces the ownership of an SSH upload. The wrapper refuses to run outside a root Docker test container.
 
 On disposable GitHub Actions runners, `e2e/prepare-ci-host.sh` loads the host's WireGuard module and verifies interface creation and IPv6 addressing in a temporary network namespace. It also permits DAC reads in the host's `unix-chkpwd` AppArmor profile. That host profile attaches to AlmaLinux's PAM helper inside privileged containers, where the mode-000 shadow file needs this permission. The fixture check verifies sudo before and after the correction; production PAM policy, shadow permissions, and server capabilities are unchanged.
 
@@ -94,19 +94,18 @@ docker run --rm --privileged --cgroupns=private \
 
 The additional ignored `tako-spawn` test `service_child_joins_cgroup_before_dropping_all_authority` requires root and `TAKO_TEST_CGROUP` pointing at a writable test cgroup in a private namespace. It checks migration from a non-root service identity with only SETUID/SETGID capabilities, followed by execution as the app identity without capabilities.
 
-To also verify Bun dependency hardlinks, mount a Linux Bun binary matching the container architecture:
+Verify the standalone Bun SDK bootstraps using Bun 1.4.4 on Linux:
 
-```bash
-docker run --rm --privileged --cgroupns=private \
-  --volume "$PWD:/workspace:ro" \
-  --volume /absolute/path/to/linux-bun:/proof/bun:ro \
-  tako-e2e-server-ubuntu \
-  sh /workspace/e2e/docker/server/verify-release-dependencies.sh
+```sh
+bun run --filter tako.sh build
+python3 e2e/verify-bun-executable.py
+cargo test --locked -p tako-cli --bin tako native_bun_archive_loads_all_roles_with_server_code -- --ignored
 ```
 
-This checks install, reprovisioning, dependency replacement, service access, and rejection of hardlinked manifests and service-owned files.
+The Rust test builds a native archive with the CLI builder and validates its
+three executable roles with the server's manifest reader.
 
-Cargo registry and Git caches use the Docker volumes `tako-e2e-cargo-registry` and `tako-e2e-cargo-git`. Build outputs use `target/e2e-linux-glibc`; runnable binaries are copied to `.e2e-bin` (override with `E2E_BIN_DIR`).
+Cargo registry and Git caches use the Docker volumes `tako-e2e-cargo-registry` and `tako-e2e-cargo-git`. The builder writes Cargo output under `.e2e-bin/build-target` and copies runnable binaries to `.e2e-bin/glibc`. Set `E2E_BIN_DIR` to move both.
 
 Set `E2E_USE_PREBUILT=1` to reuse existing binaries and all three test images without rebuilding them. Build these artifacts from the checkout under test first; this option deliberately skips freshness checks and fails if an artifact is missing. It is useful for repeated fixture runs or CI-provided artifacts.
 

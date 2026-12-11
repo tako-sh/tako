@@ -31,14 +31,10 @@ export type ChartConfig = {
 };
 
 export const benchmark = results;
-export const reportUrl =
-  "https://github.com/tako-sh/performance/blob/main/RESULTS.md";
+export const reportUrl = "https://github.com/tako-sh/performance/blob/main/RESULTS.md";
 export const format = (n: number | null, digits = 0) =>
-  n === null
-    ? "unavailable"
-    : n.toLocaleString("en-US", { maximumFractionDigits: digits });
-export const short = (n: number) =>
-  n >= 1000 ? `${format(n / 1000, 1)}k` : format(n);
+  n === null ? "unavailable" : n.toLocaleString("en-US", { maximumFractionDigits: digits });
+export const short = (n: number) => (n >= 1000 ? `${format(n / 1000, 1)}k` : format(n));
 export const labels: Record<string, string> = {
   nginx: "nginx",
   haproxy: "HAProxy",
@@ -56,20 +52,13 @@ const colors: Record<string, string> = {
 export const proxyOrder = ["nginx", "haproxy", "tako", "envoy", "caddy"];
 export type ResultRow = (typeof results.http)[number];
 export function httpRow(proxy: string, concurrency: number): ResultRow {
-  const row = results.http.find(
-    (r) => r.proxy === proxy && r.conc === concurrency,
-  );
+  const row = results.http.find((r) => r.proxy === proxy && r.conc === concurrency);
   if (!row) throw new Error(`Missing benchmark row: ${proxy} c${concurrency}`);
   return row;
 }
 export function featureRow(endpoint: string, concurrency: number) {
-  const row = results.features.find(
-    (r) => r.endpoint === endpoint && r.conc === concurrency,
-  );
-  if (!row)
-    throw new Error(
-      `Missing feature benchmark row: ${endpoint} c${concurrency}`,
-    );
+  const row = results.features.find((r) => r.endpoint === endpoint && r.conc === concurrency);
+  if (!row) throw new Error(`Missing feature benchmark row: ${endpoint} c${concurrency}`);
   return row;
 }
 const point = (row: ResultRow): BenchPoint => ({
@@ -113,14 +102,10 @@ function chart(
   unit: ChartUnit,
   series: Series[],
 ): ChartConfig {
-  const high = Math.max(
-    1,
-    ...series.flatMap((s) => s.points.map((p) => p[key])),
-  );
+  const high = Math.max(1, ...series.flatMap((s) => s.points.map((p) => p[key])));
   const roughStep = high / 4;
   const power = 10 ** Math.floor(Math.log10(roughStep));
-  const step =
-    ([1, 2, 2.5, 5, 10].find((n) => n * power >= roughStep) ?? 10) * power;
+  const step = ([1, 2, 2.5, 5, 10].find((n) => n * power >= roughStep) ?? 10) * power;
   const max = step * Math.ceil(high / step);
   return {
     title,

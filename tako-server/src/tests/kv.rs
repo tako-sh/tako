@@ -725,6 +725,7 @@ async fn kv_stores_snapshot_again_when_their_backup_destination_moves() {
     assert!(moved["snapshot"].is_object(), "{moved}");
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn release_commands_reach_their_kv_stores_through_the_internal_socket() {
     let temp = TempDir::new().unwrap();
@@ -738,23 +739,15 @@ async fn release_commands_reach_their_kv_stores_through_the_internal_socket() {
         .join("releases")
         .join("abc1234");
     std::fs::create_dir_all(&release_dir).unwrap();
-    let manifest = json!({
-        "protocol_version": tako_core::PROTOCOL_VERSION,
-        "runtime": "bun",
-        "main": "index.ts",
-        "idle_timeout": 300,
-        "app_dir": "",
+    super::write_release_manifest(&release_dir, "native", "", &["/bin/true"], None, 300);
+    std::fs::copy("/bin/sh", release_dir.join("hook")).unwrap();
+    // Report the SDK bootstrap from fd 3 and keep the temporary binding open.
+    let command_line = r#"bootstrap=$(cat <&3)
+    printf '%s\n%s\n%s' "$TAKO_APP_NAME" "$TAKO_INTERNAL_SOCKET" "$bootstrap" > env.tmp && mv env.tmp env.txt
+    i=0; while [ ! -f done ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i+1)); done"#;
+    super::mutate_release_manifest(&release_dir, |manifest| {
+        manifest["native"]["hook"] = json!({"executable": "hook", "args": ["-c", command_line]});
     });
-    std::fs::write(
-        release_dir.join("app.json"),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
-
-    // The command reports what the SDK would read, then waits while the test
-    // uses its binding, which ends with the command.
-    let command_line = r#"printf '%s\n%s\n%s' "$TAKO_APP_NAME" "$TAKO_INTERNAL_SOCKET" "$TAKO_BOOTSTRAP_DATA" > env.tmp && mv env.tmp env.txt
-i=0; while [ ! -f done ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i+1)); done"#;
     let release = tokio::spawn({
         let state = state.clone();
         let path = release_dir.to_string_lossy().to_string();
@@ -764,7 +757,8 @@ i=0; while [ ! -f done ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i+1)); done"#;
                     app: "web/production".into(),
                     version: "abc1234".into(),
                     path,
-                    command_line: command_line.into(),
+                    command_line: None,
+                    storages: None,
                     vars: HashMap::new(),
                     secrets_digest: None,
                     databases: HashMap::from([(

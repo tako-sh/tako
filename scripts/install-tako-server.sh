@@ -4,7 +4,7 @@ set -eu
 # Tako installer (POSIX sh)
 #
 # Usage:
-#   sudo sh -c "$(curl -fsSL https://tako.sh/install-server.sh)"
+#   curl -fsSL https://tako.sh/install-server.sh | sudo sh
 #
 # What it does:
 # - downloads and installs `tako-server`
@@ -25,7 +25,10 @@ set -eu
 #   TAKO_MANAGEMENT_HOST    assigned native network IP to bind remote management on (optional)
 #                           if unset, installer reads applied native network state
 #   TAKO_SSH_PUBKEY         public key line to authorize for TAKO_USER (optional)
-#                           if unset, installer prompts in interactive terminals
+#   TAKO_PAIRING_ENDPOINT   reachable pairing host:port (default: local route address and HTTPS port)
+#   TAKO_WIREGUARD_ENDPOINT advertised peer IP:UDP port (default: local route address on 51820)
+#   TAKO_ADVERTISED_HTTPS_PORT  external HTTPS port when using port forwarding
+#   TAKO_PAIRING_TOKEN_FILE new root-only token file in a trusted directory for unattended installs
 #
 #   TAKO_SERVER_URL         override archive URL (.tar.zst or .tar.gz; optional)
 #   TAKO_DOWNLOAD_BASE_URL  override release download base URL (optional)
@@ -37,8 +40,7 @@ set -eu
 #   TAKO_RELEASE_TAG        default: latest
 #   GH_TOKEN/GITHUB_TOKEN   optional GitHub token for release downloads
 #   TAKO_SERVER_NAME        server identity for metrics labels (optional)
-#                           service-start mode prompts in interactive terminals
-#                           defaults to machine hostname when non-interactive
+#                           defaults to the machine hostname
 #   TAKO_RESTART_SERVICE    default: 1 (set 0/false to install or refresh without starting the service)
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -64,7 +66,6 @@ TAKO_REPO_OWNER="${TAKO_REPO_OWNER:-tako-sh}"
 TAKO_REPO_NAME="${TAKO_REPO_NAME:-tako}"
 TAKO_RELEASE_TAG="${TAKO_RELEASE_TAG:-latest}"
 TAKO_RESTART_SERVICE="${TAKO_RESTART_SERVICE:-1}"
-TAKO_MANAGEMENT_REQUIRED_MESSAGE="Remote management requires an enrolled Tako network."
 TAKO_MANAGEMENT_ARGS=""
 TAKO_NETWORK_UNIT_ARGS=""
 TAKO_PUBLIC_PORT_ARGS=""
@@ -247,7 +248,7 @@ detect_management_ip() {
     native)
       addresses="$(/usr/local/libexec/tako/native-address "$preferred" 2>/dev/null)" || return 1
       ;;
-    *) echo "error: only native Tako networking is supported; enroll with tako network server add admin@host --network <network>" >&2; return 1 ;;
+    *) echo "error: only native Tako networking is supported; enroll with tako network server add --network <network>" >&2; return 1 ;;
   esac
   for address in $addresses; do
     if valid_management_ip "$address" && { [ -z "$preferred" ] || [ "$address" = "$preferred" ]; }; then
@@ -269,7 +270,7 @@ configure_management_http() {
   TAKO_VPN="${TAKO_VPN:-$saved_vpn}"
   case "$TAKO_VPN" in
     native) ;;
-    *) echo "error: only native Tako networking is supported; re-enroll with tako network server add admin@host --network <network>" >&2; exit 1 ;;
+    *) echo "error: only native Tako networking is supported; re-enroll with tako network server add --network <network>" >&2; exit 1 ;;
   esac
 
   requested_management_host="$TAKO_MANAGEMENT_HOST"
@@ -290,11 +291,10 @@ configure_management_http() {
     echo "OK remote management bound to $TAKO_VPN address $TAKO_MANAGEMENT_HOST"
     return
   fi
-  if is_enabled "$TAKO_RESTART_SERVICE"; then
-    echo "error: $TAKO_MANAGEMENT_REQUIRED_MESSAGE Enroll this server with tako network server add admin@host --network <network>." >&2
+  if [ -e "$TAKO_HOME/native-network.json" ] && is_enabled "$TAKO_RESTART_SERVICE"; then
+    echo "error: this server is enrolled but its network address is unavailable. Check systemctl status tako-network-agent." >&2
     exit 1
   fi
-  echo "warning: remote management was not configured; enroll this server in a Tako network before starting tako-server." >&2
 }
 
 process_has_management_host() {
@@ -435,23 +435,6 @@ existing_https_port() {
   existing_service_arg_value "--https-port" || existing_service_arg_value "--tls-port" || true
 }
 
-prompt_with_default() {
-  label="$1"
-  default="$2"
-  answer=""
-  if [ -t 0 ] && [ -t 1 ]; then
-    printf '%s [%s]: ' "$label" "$default"
-    IFS= read -r answer || answer=""
-  elif [ -r /dev/tty ] && [ -w /dev/tty ] && (printf '' > /dev/tty) 2>/dev/null; then
-    printf '%s [%s]: ' "$label" "$default" > /dev/tty
-    IFS= read -r answer < /dev/tty || answer=""
-  fi
-  if [ -z "$answer" ]; then
-    answer="$default"
-  fi
-  printf '%s\n' "$answer"
-}
-
 validate_port_value() {
   label="$1"
   value="$2"
@@ -473,13 +456,6 @@ configure_public_ports() {
   default_http="${default_http:-80}"
   default_https="${default_https:-443}"
 
-  if [ -z "$TAKO_HTTP_PORT" ] && is_enabled "$TAKO_RESTART_SERVICE"; then
-    TAKO_HTTP_PORT="$(prompt_with_default "HTTP port" "$default_http")"
-  fi
-  if [ -z "$TAKO_HTTPS_PORT" ] && is_enabled "$TAKO_RESTART_SERVICE"; then
-    TAKO_HTTPS_PORT="$(prompt_with_default "HTTPS port" "$default_https")"
-  fi
-
   TAKO_HTTP_PORT="${TAKO_HTTP_PORT:-$default_http}"
   TAKO_HTTPS_PORT="${TAKO_HTTPS_PORT:-$default_https}"
 
@@ -497,6 +473,210 @@ configure_public_ports() {
   TAKO_PUBLIC_PORT_ARGS="--http-port $TAKO_HTTP_PORT --https-port $TAKO_HTTPS_PORT"
   echo "OK public ports: HTTP $TAKO_HTTP_PORT, HTTPS $TAKO_HTTPS_PORT"
 }
+
+# The membership proof needs a public host key readable by the service user,
+# including on machines where sshd has never started.
+ensure_pairing_host_key() (
+  host_key="$1"
+  key_owner="$(command id -u)"
+  for key_file in "$host_key" "$host_key.pub"; do
+    if [ -e "$key_file" ] || [ -L "$key_file" ]; then
+      if [ -z "$(find "$key_file" -prune -type f -uid "$key_owner" ! -perm -020 ! -perm -002 -print)" ]; then
+        echo "error: unsafe SSH host key file: $key_file" >&2
+        exit 1
+      fi
+    fi
+  done
+  if [ ! -f "$host_key" ] && [ -e "$host_key.pub" ]; then
+    echo 'error: Ed25519 SSH host private key is missing; restore the host key before pairing' >&2
+    exit 1
+  fi
+  # Stage next to the destination. Neither a failed derivation nor an
+  # interrupted write can publish an incomplete key.
+  stage="$(mktemp -d "${host_key}.XXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+  trap 'exit 1' HUP INT TERM
+  if [ ! -e "$host_key" ]; then
+    ssh-keygen -q -t ed25519 -N '' -f "$stage/key"
+    # Install the private key exclusively. Never replace an existing host identity.
+    ln "$stage/key" "$host_key"
+  else
+    ssh-keygen -y -P '' -f "$host_key" > "$stage/key.pub"
+  fi
+  read -r key_type key_blob comment < "$stage/key.pub"
+  if [ "$key_type" != ssh-ed25519 ]; then
+    echo 'error: the SSH host private key for pairing must be Ed25519' >&2
+    exit 1
+  fi
+  # Keep an existing public key and its optional comment only when it is safe
+  # for the service to read and actually matches the host's private key.
+  if [ -s "$host_key.pub" ] && [ -n "$(find "$host_key.pub" -prune -links 1 -perm -004 -print)" ] &&
+      awk -v kind="$key_type" -v blob="$key_blob" '
+        NR == 1 { matches = ($1 == kind && $2 == blob) }
+        END { exit !(NR == 1 && matches) }
+      ' "$host_key.pub"; then
+    exit 0
+  fi
+  chmod 0644 "$stage/key.pub"
+  mv -f "$stage/key.pub" "$host_key.pub"
+)
+
+install_systemd_pairing_units() {
+  cat > /etc/systemd/system/tako-pairing.service <<EOF
+[Unit]
+Description=Tako server pairing
+After=network.target
+ConditionPathExists=!/opt/tako/native-network.json
+[Service]
+Type=exec
+User=tako
+Group=tako
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/tako
+PrivateDevices=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+ExecStart=/usr/local/bin/tako-server pairing serve --data-dir /opt/tako --listen-port $TAKO_HTTPS_PORT
+Restart=on-failure
+RestartSec=1
+[Install]
+WantedBy=multi-user.target
+EOF
+  # The atomic membership file survives an interrupted pairing response and a
+  # reboot. Falling off the end of the pairing process alone is insufficient.
+  cat > /etc/systemd/system/tako-pairing-complete.path <<'EOF'
+[Unit]
+Description=Watch for completed Tako server enrollment
+[Path]
+PathExists=/opt/tako/native-network.json
+[Install]
+WantedBy=multi-user.target
+EOF
+  cat > /etc/systemd/system/tako-pairing-complete.service <<EOF
+[Unit]
+Description=Start enrolled Tako services
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/tako/complete-pairing $TAKO_HTTP_PORT $TAKO_HTTPS_PORT
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=10
+EOF
+  cat > /usr/local/libexec/tako/complete-pairing <<'EOF'
+#!/bin/sh
+set -eu
+systemctl enable --now tako-network-agent.service
+# Give the listener time to finish its response and the agent time to apply
+# the signed network membership. The helper verifies the assigned address.
+count=0
+while systemctl is-active --quiet tako-pairing.service || ! /usr/local/libexec/tako/native-address >/dev/null; do
+  count=$((count + 1))
+  if [ "$count" -ge 30 ]; then
+    echo 'error: enrollment is saved. Check tako-pairing and tako-network-agent service status.' >&2
+    exit 1
+  fi
+  sleep 1
+done
+/usr/local/bin/tako-server-service configure "$1" "$2" native
+systemctl disable tako-pairing.service tako-pairing-complete.path
+EOF
+  chmod 0755 /usr/local/libexec/tako/complete-pairing
+}
+
+issue_pairing_token() {
+  # Route lookups consult the kernel without sending traffic. A NAT gateway
+  # cannot be inferred this way; the administrator can supply public endpoints.
+  address=""
+  for dest in 1.1.1.1 2606:4700:4700::1111; do
+    address="$(ip -o route get "$dest" 2>/dev/null | awk '{for (i=1; i<NF; i++) if ($i=="src") {print $(i+1); exit}}')"
+    [ -z "$address" ] || break
+  done
+  if [ -z "$address" ] && { [ -z "${TAKO_PAIRING_ENDPOINT:-}" ] || [ -z "${TAKO_WIREGUARD_ENDPOINT:-}" ]; }; then
+    echo 'error: no route address found. Set TAKO_PAIRING_ENDPOINT and TAKO_WIREGUARD_ENDPOINT to reachable endpoints and rerun the installer.' >&2
+    return 1
+  fi
+  case "$address" in *:*) address="[$address]";; esac
+  endpoint="${TAKO_PAIRING_ENDPOINT:-$address:$TAKO_HTTPS_PORT}"
+  wg_endpoint="${TAKO_WIREGUARD_ENDPOINT:-$address:51820}"
+  set -- runuser -u "$TAKO_USER" -- /usr/local/bin/tako-server pairing issue \
+    --data-dir "$TAKO_HOME" --endpoint "$endpoint" --wireguard-endpoint "$wg_endpoint" \
+    --https-port "${TAKO_ADVERTISED_HTTPS_PORT:-$TAKO_HTTPS_PORT}" --listen-port "$TAKO_HTTPS_PORT" --ssh-port "${TAKO_SSH_PORT:-22}"
+  if [ -n "${TAKO_PAIRING_TOKEN_FILE:-}" ]; then
+    # Drop privileges for the issuer. Only this root process opens the
+    # destination, with exclusive creation relative to a verified directory.
+    python3 -I - "$TAKO_PAIRING_TOKEN_FILE" "$@" --token-only <<'PAIR_FILE'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+path = Path(sys.argv[1])
+if not path.is_absolute() or '..' in path.parts or not path.name:
+    raise SystemExit('error: use an absolute path for the new token file')
+directory = os.open('/', os.O_DIRECTORY)
+try:
+    for part in path.parts[1:-1]:
+        child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+        os.close(directory)
+        directory = child
+        st = os.fstat(directory)
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            raise SystemExit('error: token file requires a root-owned directory without group or other write access')
+    fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            subprocess.run(sys.argv[2:], stdout=stream, check=True)
+            os.fsync(stream.fileno())
+            if not stream.tell():
+                raise ValueError('no token issued')
+        os.fsync(directory)
+    except BaseException:
+        os.unlink(path.name, dir_fd=directory)
+        raise SystemExit('error: failed to write the pairing token')
+except OSError:
+    raise SystemExit('error: provide a new file in an existing root-owned directory') from None
+finally:
+    os.close(directory)
+PAIR_FILE
+    echo 'OK wrote the one-time pairing token to the protected handoff file'
+  else
+    "$@" > /dev/tty
+  fi
+}
+
+
+can_handoff_pairing_token() {
+  [ -n "${TAKO_PAIRING_TOKEN_FILE:-}" ] || { [ -t 1 ] && ( : > /dev/tty ) 2>/dev/null; }
+}
+
+# Rotation on a live, unpaired installation uses the previously verified
+# binaries. Explicit install or maintenance options request a full refresh.
+can_rotate_installed_token() {
+  [ "$SERVICE_MANAGER" = systemd ] && is_enabled "$TAKO_RESTART_SERVICE" &&
+    [ "$TAKO_USER:$TAKO_HOME" = tako:/opt/tako ] && can_handoff_pairing_token &&
+    [ -z "${TAKO_SERVER_URL:-}$TAKO_DOWNLOAD_BASE_URL$TAKO_HTTP_PORT$TAKO_HTTPS_PORT${TAKO_SSH_PUBKEY:-}$TAKO_VPN$TAKO_MANAGEMENT_HOST${TAKO_SERVER_NAME:-}${TAKO_NETWORK_HELPER_SOURCE:-}" ] &&
+    [ "$TAKO_RELEASE_TAG:$TAKO_REPO_OWNER/$TAKO_REPO_NAME" = latest:tako-sh/tako ] &&
+    [ -f "$TAKO_HOME/pairing-state.json" ] &&
+    systemctl is-active --quiet tako-pairing.service &&
+    systemctl is-active --quiet tako-pairing-complete.path &&
+    systemctl is-enabled --quiet tako-pairing-complete.path &&
+    sha256sum --check --status /usr/local/libexec/tako/installed-pairing.sha256 2>/dev/null
+}
+
+if [ -e "$TAKO_HOME/native-network.json" ] || [ -L "$TAKO_HOME/native-network.json" ]; then
+  echo 'This server already has a network enrollment. Reinstall preserves it.'
+elif can_rotate_installed_token; then
+  ensure_pairing_host_key /etc/ssh/ssh_host_ed25519_key
+  configure_public_ports
+  echo 'OK verified installed Tako components'
+  issue_pairing_token
+  exit 0
+fi
 
 install_upgrade_helpers() {
   mkdir -p /etc/tako
@@ -705,14 +885,55 @@ case "$action" in
     esac
     # Stopping the agent withdraws every peer and network SSH key first.
     if command -v systemctl >/dev/null 2>&1; then
+      if [ -f /etc/systemd/system/tako-pairing.service ]; then
+        systemctl disable --now tako-pairing-complete.path tako-pairing.service
+        systemctl stop tako-pairing-complete.service
+      fi
       systemctl stop tako-server tako-server-standby
       systemctl disable tako-server tako-server-standby 2>/dev/null || true
+      if [ -f /etc/systemd/system/tako-podman-runtime.service ]; then
+        systemctl stop tako-podman-runtime.service
+      fi
+      linger_owner=/usr/local/libexec/tako/podman-linger-owner
+      if [ -f "$linger_owner" ] && [ "$(cat "$linger_owner")" = "$tako_user" ]; then
+        if loginctl disable-linger "$tako_user"; then
+          rm -f "$linger_owner"
+        else
+          echo "warning: could not disable lingering for $tako_user" >&2
+        fi
+      fi
       if [ -f /etc/systemd/system/tako-network-agent.service ]; then
         systemctl disable --now tako-network-agent.service
       fi
     fi
+    # An isolated link still owns its UDP port after the agent stops. Remove
+    # only networks recorded by the root helper, even if node data is missing.
+    if [ -e /var/lib/tako-network-helper/state.json ]; then
+      /usr/bin/python3 -I - <<'RESET_NETWORKS'
+import importlib.util
+import json
+import sys
+
+spec = importlib.util.spec_from_file_location('network', '/usr/local/libexec/tako/tako-network-helper.py')
+network = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(network)
+try:
+    with network.directory(network.STATE) as fd:
+        owned = json.loads(network.read_file(fd, 'state.json'))['networks']
+    for ident in owned:
+        network.operation([ident, 'remove'])
+except Exception:
+    sys.exit('error: unable to remove Tako-owned host networking; correct the host state and retry reset')
+RESET_NETWORKS
+    fi
     if [ "$action" = implode ]; then
-      rm -f /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service /etc/systemd/system/tako-network-agent.service
+      rm -f /etc/systemd/system/tako-server.service \
+        /etc/systemd/system/tako-server-standby.service \
+        /etc/systemd/system/tako-network-agent.service \
+        /etc/systemd/system/tako-podman-runtime.service \
+        /etc/systemd/system/tako-pairing.service \
+        /etc/systemd/system/tako-pairing-complete.path \
+        /etc/systemd/system/tako-pairing-complete.service
       rm -rf /etc/systemd/system/tako-server.service.d
       if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
     fi
@@ -769,11 +990,38 @@ if [ -z "$TAKO_VPN" ] && [ -r /usr/local/libexec/tako/vpn-provider ]; then
 fi
 TAKO_VPN="${TAKO_VPN:-native}"
 if [ "$TAKO_VPN" != native ]; then
-  echo "error: only native Tako networking is supported; re-enroll with tako network server add admin@host --network <network>" >&2
+  echo "error: only native Tako networking is supported; re-enroll with tako network server add --network <network>" >&2
   exit 1
 fi
 
-maybe_prompt_ssh_pubkey() {
+# A package postinstall can create OS host keys while building a stopped
+# image. Remember only missing default key pairs, so deployment keeps every
+# pre-existing administrator key and each cloned host generates its own.
+image_generated_keys=""
+if [ "$SERVICE_MANAGER" = none ] && ! is_enabled "$TAKO_RESTART_SERVICE"; then
+  for type in ed25519 ecdsa rsa; do
+    key=/etc/ssh/ssh_host_${type}_key
+    if [ ! -e "$key" ] && [ ! -L "$key" ] && [ ! -e "$key.pub" ] && [ ! -L "$key.pub" ]; then
+      image_generated_keys="$image_generated_keys $key"
+    fi
+  done
+fi
+
+# Register cleanup before any package manager can generate keys. A failed
+# offline install must leave the same key inventory for its next attempt.
+tmp_payload=''
+tmp_extract=''
+cleanup_install() {
+  for key in $image_generated_keys; do
+    rm -f "$key" "$key.pub"
+  done
+  if [ -n "$tmp_payload" ]; then rm -f "$tmp_payload"; fi
+  if [ -n "$tmp_extract" ]; then rm -rf "$tmp_extract"; fi
+}
+trap cleanup_install EXIT
+trap 'exit 1' HUP INT TERM
+
+validate_ssh_pubkey() {
   is_valid_ssh_public_key() {
     key_line="$1"
     key_type="$(printf '%s\n' "$key_line" | awk '{print $1}')"
@@ -794,45 +1042,6 @@ maybe_prompt_ssh_pubkey() {
     printf '%s\n' "$key_blob" | grep -Eq '^[A-Za-z0-9+/=]+$'
   }
 
-  first_valid_authorized_key() {
-    auth_file="$1"
-    if [ ! -r "$auth_file" ]; then
-      return 1
-    fi
-    awk '
-      /^[[:space:]]*#/ { next }
-      NF < 2 { next }
-      $1 ~ /^(ssh-ed25519|ssh-rsa|ssh-dss|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)$/ && $2 ~ /^[A-Za-z0-9+\/=]+$/ { print $1 " " $2; exit }
-    ' "$auth_file"
-  }
-
-  maybe_use_invoking_user_key() {
-    invoking_user="${SUDO_USER:-}"
-    if [ -z "$invoking_user" ] || [ "$invoking_user" = "root" ]; then
-      return 1
-    fi
-
-    invoking_home=""
-    if need_cmd getent; then
-      invoking_home="$(getent passwd "$invoking_user" 2>/dev/null | awk -F: '{print $6}' || true)"
-    fi
-    if [ -z "$invoking_home" ]; then
-      invoking_home="$(awk -F: -v u="$invoking_user" '$1==u {print $6}' /etc/passwd 2>/dev/null || true)"
-    fi
-    if [ -z "$invoking_home" ]; then
-      return 1
-    fi
-
-    fallback_key="$(first_valid_authorized_key "$invoking_home/.ssh/authorized_keys" || true)"
-    if ! is_valid_ssh_public_key "$fallback_key"; then
-      return 1
-    fi
-
-    TAKO_SSH_PUBKEY="$fallback_key"
-    echo "OK using SSH key from '$invoking_user' authorized_keys for '$TAKO_USER'"
-    return 0
-  }
-
   if [ -n "${TAKO_SSH_PUBKEY:-}" ]; then
     if ! is_valid_ssh_public_key "$TAKO_SSH_PUBKEY"; then
       echo "error: TAKO_SSH_PUBKEY must be a single SSH public key line (for example: ssh-ed25519 AAAA...)." >&2
@@ -841,50 +1050,6 @@ maybe_prompt_ssh_pubkey() {
     return
   fi
 
-  echo "SSH setup:"
-  echo "  To allow SSH login as '$TAKO_USER', paste your public key."
-  echo "  Get one from your local machine with: cat ~/.ssh/id_ed25519.pub"
-  echo "  If needed, create one with: ssh-keygen -t ed25519"
-
-  if [ -t 0 ] && [ -t 1 ]; then
-    while :; do
-      printf "Public key for '$TAKO_USER': "
-      if ! IFS= read -r TAKO_SSH_PUBKEY; then
-        if ! maybe_use_invoking_user_key; then
-          echo "warning: could not read SSH key input; skipping SSH key setup." >&2
-          echo "warning: re-run with TAKO_SSH_PUBKEY='ssh-ed25519 ...' to install a key." >&2
-          TAKO_SSH_PUBKEY=""
-        fi
-        break
-      fi
-      if is_valid_ssh_public_key "$TAKO_SSH_PUBKEY"; then
-        break
-      fi
-      echo "warning: invalid SSH public key format. Paste the full key line (for example: ssh-ed25519 AAAA...)." >&2
-    done
-  elif [ -r /dev/tty ] && [ -w /dev/tty ] && (printf '' > /dev/tty) 2>/dev/null; then
-    # Support common piped installs (curl ... | sudo sh) by prompting on the controlling tty.
-    while :; do
-      printf "Public key for '$TAKO_USER': " > /dev/tty
-      if ! IFS= read -r TAKO_SSH_PUBKEY < /dev/tty; then
-        if ! maybe_use_invoking_user_key; then
-          echo "warning: could not read SSH key input from terminal; skipping SSH key setup." > /dev/tty
-          echo "warning: re-run with TAKO_SSH_PUBKEY='ssh-ed25519 ...' to install a key." > /dev/tty
-          TAKO_SSH_PUBKEY=""
-        fi
-        break
-      fi
-      if is_valid_ssh_public_key "$TAKO_SSH_PUBKEY"; then
-        break
-      fi
-      echo "warning: invalid SSH public key format. Paste the full key line (for example: ssh-ed25519 AAAA...)." > /dev/tty
-    done
-  else
-    if ! maybe_use_invoking_user_key; then
-      echo "warning: non-interactive install; skipping SSH key prompt." >&2
-      echo "warning: re-run with TAKO_SSH_PUBKEY='ssh-ed25519 ...' to install a key." >&2
-    fi
-  fi
 }
 
 install_pkgs() {
@@ -1065,7 +1230,15 @@ except (OSError, ValueError, network.Rejected):
 EOF
   chown root:root /usr/local/libexec/tako/network-authorized-keys
   chmod 0755 /usr/local/libexec/tako/network-authorized-keys
-  python3 -I - <<'SSH_POLICY_PY'
+  if is_enabled "$TAKO_RESTART_SERVICE"; then
+    ensure_pairing_host_key /etc/ssh/ssh_host_ed25519_key
+  fi
+  validation_key=""
+  if [ "$SERVICE_MANAGER" = none ] && [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
+    validation_key="$tmp_extract/sshd-validation"
+    ssh-keygen -q -t ed25519 -N '' -f "$validation_key"
+  fi
+  TAKO_SSH_VALIDATION_KEY="$validation_key" python3 -I - <<'SSH_POLICY_PY'
 import glob
 import os
 from pathlib import Path
@@ -1175,7 +1348,10 @@ def replace(path, text, mode):
 try:
     replace(policy_path, policy, policy_mode)
     replace(config_path, updated, config_mode)
-    result = subprocess.run(['/usr/sbin/sshd', '-t'], capture_output=True)
+    command = ['/usr/sbin/sshd', '-t']
+    if validation_key := os.environ.get('TAKO_SSH_VALIDATION_KEY'):
+        command.extend(['-h', validation_key])
+    result = subprocess.run(command, capture_output=True)
     if result.returncode:
         raise RuntimeError('sshd validation failed')
 except Exception:
@@ -1325,16 +1501,29 @@ install_sqlite_runtime() {
 }
 
 install_podman_runtime() {
-  if need_cmd podman; then
-    return
+  if ! need_cmd podman; then
+    echo "Installing Podman runtime"
+    install_pkgs podman
   fi
-
-  echo "Installing Podman runtime"
-  install_pkgs podman
-
   if ! need_cmd podman; then
     echo "error: podman not found after installing package" >&2
     exit 1
+  fi
+  if need_cmd apt-get; then
+    # Minimal Debian and Ubuntu installations can omit Podman's recommended packages.
+    set --
+    if ! need_cmd newuidmap || ! need_cmd newgidmap; then
+      set -- "$@" uidmap
+    fi
+    case "$(podman --version)" in
+      'podman version '[0-4].*)
+        if ! need_cmd slirp4netns; then set -- "$@" slirp4netns; fi
+        ;;
+      *)
+        if ! need_cmd pasta; then set -- "$@" passt; fi
+        ;;
+    esac
+    if [ "$#" -gt 0 ]; then install_pkgs "$@"; fi
   fi
 }
 
@@ -1511,6 +1700,9 @@ fi
 if ! need_cmd which; then
   install_pkgs which
 fi
+if ! need_cmd python3; then
+  if need_cmd pacman; then install_pkgs python; else install_pkgs python3; fi
+fi
 ensure_nc
 install_sqlite_runtime
 install_podman_runtime
@@ -1634,7 +1826,6 @@ sha_url="${download_url}.sha256"
 
 tmp_payload="$(mktemp)"
 tmp_extract="$(mktemp -d)"
-trap 'rm -f "$tmp_payload"; rm -rf "$tmp_extract"' EXIT
 
 echo "Downloading tako-server: $download_url"
 download_file "$download_url" "$tmp_payload"
@@ -1682,7 +1873,10 @@ if [ -z "$tmp_bin" ]; then
   exit 1
 fi
 
-install -m 0755 "$tmp_bin" /usr/local/bin/tako-server
+if ! need_cmd cmp || ! cmp -s "$tmp_bin" /usr/local/bin/tako-server; then
+  install -m 0755 "$tmp_bin" /usr/local/bin/tako-server.new
+  mv -f /usr/local/bin/tako-server.new /usr/local/bin/tako-server
+fi
 echo "OK installed tako-server binary"
 verify_tako_server_runtime_deps
 ensure_privileged_bind_capability
@@ -1691,8 +1885,13 @@ ensure_privileged_bind_capability
 if ! id -u "$TAKO_USER" >/dev/null 2>&1; then
   if need_cmd useradd; then
     groupadd --system "$TAKO_USER" 2>/dev/null || true
-    useradd --system --create-home --home-dir "/home/$TAKO_USER" --shell /bin/bash --gid "$TAKO_USER" "$TAKO_USER" 2>/dev/null || \
-      useradd --system --create-home --home-dir "/home/$TAKO_USER" --shell /bin/sh --gid "$TAKO_USER" "$TAKO_USER"
+    # Rootless Podman needs subordinate IDs to unpack image ownership.
+    system_subids=
+    if useradd --help 2>&1 | grep -q -- '--add-subids-for-system'; then
+      system_subids=--add-subids-for-system
+    fi
+    useradd --system ${system_subids:+"$system_subids"} --create-home --home-dir "/home/$TAKO_USER" --shell /bin/bash --gid "$TAKO_USER" "$TAKO_USER" 2>/dev/null || \
+      useradd --system ${system_subids:+"$system_subids"} --create-home --home-dir "/home/$TAKO_USER" --shell /bin/sh --gid "$TAKO_USER" "$TAKO_USER"
   elif need_cmd adduser; then
     addgroup -S "$TAKO_USER" 2>/dev/null || true
     adduser -S -D -h "/home/$TAKO_USER" -s /bin/sh -G "$TAKO_USER" "$TAKO_USER"
@@ -1726,7 +1925,7 @@ echo "OK prepared data and socket directories"
 install_native_network
 configure_management_http
 
-maybe_prompt_ssh_pubkey
+validate_ssh_pubkey
 
 # Install authorized_keys for SSH and remote management (optional).
 if [ -n "${TAKO_SSH_PUBKEY:-}" ]; then
@@ -1916,7 +2115,7 @@ if [ -f "$TAKO_CONFIG" ]; then
   CONFIG_SERVER_NAME="$(config_get server_name)"
 fi
 
-maybe_prompt_server_name() {
+configure_server_name() {
   default_name="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo "")"
 
   # Env var takes precedence
@@ -1937,22 +2136,7 @@ maybe_prompt_server_name() {
     return
   fi
 
-  # Interactive prompt
-  if [ -t 0 ] 2>/dev/null; then
-    printf 'Server name (used in metrics) [%s]: ' "$default_name"
-    IFS= read -r TAKO_SERVER_NAME || TAKO_SERVER_NAME=""
-    if [ -z "$TAKO_SERVER_NAME" ]; then
-      TAKO_SERVER_NAME="$default_name"
-    fi
-  elif [ -e /dev/tty ]; then
-    printf 'Server name (used in metrics) [%s]: ' "$default_name" > /dev/tty
-    IFS= read -r TAKO_SERVER_NAME < /dev/tty || TAKO_SERVER_NAME=""
-    if [ -z "$TAKO_SERVER_NAME" ]; then
-      TAKO_SERVER_NAME="$default_name"
-    fi
-  else
-    TAKO_SERVER_NAME="$default_name"
-  fi
+  TAKO_SERVER_NAME="$default_name"
 
   if [ -n "$TAKO_SERVER_NAME" ]; then
     CONFIG_SERVER_NAME="$TAKO_SERVER_NAME"
@@ -1961,16 +2145,48 @@ maybe_prompt_server_name() {
   fi
 }
 
-maybe_prompt_server_name
+configure_server_name
 
 configure_public_ports
+install_systemd_podman_runtime_unit() {
+  tako_uid="$(id -u "$TAKO_USER")"
+  # Keep the service account's runtime directory across its last SSH logout.
+  # The reset helper must only undo linger enabled by this installer.
+  if need_cmd loginctl && [ "$(loginctl show-user --property=Linger --value "$TAKO_USER" 2>/dev/null || true)" != yes ]; then
+    if loginctl enable-linger "$TAKO_USER"; then
+      printf '%s\n' "$TAKO_USER" > /usr/local/libexec/tako/podman-linger-owner
+      chmod 0644 /usr/local/libexec/tako/podman-linger-owner
+    else
+      echo "warning: could not enable lingering for rootless Podman user $TAKO_USER" >&2
+    fi
+  fi
+  cat > /etc/systemd/system/tako-podman-runtime.service <<EOF
+[Unit]
+Description=Tako Rootless Podman Namespace
+Wants=user-runtime-dir@$tako_uid.service
+After=user-runtime-dir@$tako_uid.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=$TAKO_USER
+Group=$TAKO_USER
+SupplementaryGroups=tako-app
+TimeoutStartSec=15s
+# Keep Podman's pause process alive for CLI calls from the capability-bounded server.
+ExecStart=podman unshare /bin/true
+EOF
+  chmod 0644 /etc/systemd/system/tako-podman-runtime.service
+}
+
 
 install_systemd_service_unit() {
   mkdir -p /etc/systemd/system
   cat > /etc/systemd/system/tako-server.service <<EOF
 [Unit]
 Description=Tako Server
-After=network.target
+After=network.target tako-podman-runtime.service
+Wants=tako-podman-runtime.service
 $TAKO_NETWORK_UNIT_ARGS
 
 [Service]
@@ -2004,7 +2220,8 @@ install_systemd_standby_unit() {
   cat > /etc/systemd/system/tako-server-standby.service <<EOF
 [Unit]
 Description=Tako Server Standby
-After=network.target
+After=network.target tako-podman-runtime.service
+Wants=tako-podman-runtime.service
 $TAKO_NETWORK_UNIT_ARGS
 
 [Service]
@@ -2032,13 +2249,30 @@ EOF
 }
 
 if [ "$SERVICE_MANAGER" = "systemd" ]; then
+  install_systemd_podman_runtime_unit
   install_systemd_service_unit
   install_systemd_standby_unit
+  install_systemd_pairing_units
+  sha256sum /usr/local/bin/tako-server /usr/local/libexec/tako/corrosion \
+    /usr/local/libexec/tako/tako-network-helper.py /usr/local/libexec/tako/complete-pairing \
+    /etc/systemd/system/tako-pairing.service /etc/systemd/system/tako-pairing-complete.service \
+    /etc/systemd/system/tako-pairing-complete.path > /usr/local/libexec/tako/installed-pairing.sha256
 fi
 
 if [ "$SERVICE_MANAGER" = "systemd" ]; then
   systemctl daemon-reload
-  if is_enabled "$TAKO_RESTART_SERVICE"; then
+  if is_enabled "$TAKO_RESTART_SERVICE" && [ ! -e "$TAKO_HOME/native-network.json" ] && [ ! -L "$TAKO_HOME/native-network.json" ]; then
+    if can_handoff_pairing_token; then
+      systemctl enable --now tako-pairing-complete.path
+      systemctl enable tako-pairing.service
+      systemctl restart tako-pairing.service
+      echo "OK installed tako-server on this machine"
+      issue_pairing_token
+      exit 0
+    fi
+    echo 'OK installed tako-server. Run this installer in a terminal to pair, or set TAKO_PAIRING_TOKEN_FILE for a protected handoff.'
+  elif is_enabled "$TAKO_RESTART_SERVICE"; then
+    echo 'This server is already enrolled. Using its existing network membership.'
     systemctl enable tako-server
     if systemctl is-active --quiet tako-server; then
       # Restart also replaces children started under the previous security policy.
@@ -2061,7 +2295,7 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
       echo "OK refreshed tako-server service without restarting"
     else
       echo "OK installed tako-server service (not started)"
-      echo 'Run `tako network server add <host>` from your workstation to start and verify it.'
+      echo 'Run this installer on each deployed machine to pair it.'
     fi
   fi
 else

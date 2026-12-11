@@ -17,9 +17,7 @@ fn prepare_data_dir_creates_dir_with_group_traverse_mode() {
     assert_eq!(
         mode_of(&dir),
         0o710,
-        "data dir must grant group traverse so tako-app can descend into \
-         runtimes/ and releases/ to exec app binaries; 0o700 triggers \
-         ENOENT on execve because the kernel denies directory traversal"
+        "app processes need group traversal to reach their release executables"
     );
 }
 

@@ -1,5 +1,7 @@
 //! Workstation-local SSH selections, separate from shared network membership.
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use tako_network::DeviceId;
@@ -20,6 +22,7 @@ fn path(alias: &LocalNetwork, server: &DeviceId) -> Result<PathBuf> {
         .with_file_name(format!("ssh-{server}.json")))
 }
 
+#[cfg(test)]
 pub(crate) fn save(
     alias: &LocalNetwork,
     server: &DeviceId,

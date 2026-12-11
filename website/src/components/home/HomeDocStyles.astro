@@ -235,9 +235,9 @@
     margin-top: 10px;
   }
 
-  /* The install command and the agent prompt are the primary pair, so they read at body size and up. */
   .command-row {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
     gap: 12px;
     min-height: 52px;
@@ -248,21 +248,15 @@
   }
 
   .home .command-text {
-    flex: 1 1 auto;
     min-width: 0;
-    overflow-x: auto;
+    overflow-wrap: anywhere;
     color: var(--ink);
-    font-size: clamp(14px, 1.15vw, 16px);
-    white-space: nowrap;
-    scrollbar-width: none;
+    font-size: clamp(13px, 1vw, 15px);
+    white-space: normal;
   }
 
   .command-row .copy-button {
     font-size: 14px;
-  }
-
-  .command-text::-webkit-scrollbar {
-    display: none;
   }
 
   .command-text .prompt {
@@ -471,11 +465,6 @@
       --spot-w: 104px;
     }
 
-    .command-row {
-      flex-wrap: wrap;
-    }
-
-    /* The Copy button drops to its own line only when the text does not fit beside it. */
     .home .command-text {
       font-size: 13px;
     }

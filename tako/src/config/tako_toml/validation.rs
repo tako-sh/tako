@@ -73,7 +73,7 @@ impl TakoToml {
             }
             if BuildAdapter::from_id(trimmed).is_none() {
                 return Err(ConfigError::Validation(
-                    "runtime must be one of: bun, node, go".to_string(),
+                    "runtime must be one of: bun, node, go (without a version suffix)".to_string(),
                 ));
             }
         }
@@ -105,13 +105,13 @@ impl TakoToml {
             }
         }
         if let Some(image) = &self.image {
-            if self.container.is_some()
-                || image.is_empty()
-                || image.starts_with('-')
-                || image.chars().any(char::is_whitespace)
-            {
-                return Err(ConfigError::Validation("image must be a nonempty image reference and cannot be combined with container".into()));
+            if self.container.is_some() {
+                return Err(ConfigError::Validation(
+                    "image cannot be combined with container".into(),
+                ));
             }
+            tako_core::container::validate_registry_image(image)
+                .map_err(ConfigError::Validation)?;
             validate_container_release_config(self)?;
         }
         if self.container.is_none()
@@ -125,13 +125,6 @@ impl TakoToml {
         if let Some(container) = &self.container {
             validate_relative_file(container, "container")?;
             validate_container_release_config(self)?;
-        }
-        if let Some(version) = &self.runtime_version_pin
-            && version.trim().is_empty()
-        {
-            return Err(ConfigError::Validation(
-                "runtime version cannot be empty".to_string(),
-            ));
         }
         for asset_path in &self.assets {
             validate_asset_path(asset_path)?;
@@ -162,7 +155,7 @@ impl TakoToml {
         for exclude in &self.build.exclude {
             validate_build_glob(exclude, "build.exclude")?;
         }
-        // Mutual exclusion: [build] and [[build_stages]] cannot both be set
+        // Build stages own commands and exclusions; [build].include also applies to staged output.
         let has_build_run = self
             .build
             .run
@@ -174,11 +167,9 @@ impl TakoToml {
                     .to_string(),
             ));
         }
-        if !self.build_stages.is_empty()
-            && (!self.build.include.is_empty() || !self.build.exclude.is_empty())
-        {
+        if !self.build_stages.is_empty() && !self.build.exclude.is_empty() {
             return Err(ConfigError::Validation(
-                "Cannot use [build] include/exclude with [[build_stages]]; use per-stage exclude instead."
+                "Cannot use [build].exclude with [[build_stages]]. Set exclude on the relevant stages."
                     .to_string(),
             ));
         }
@@ -466,7 +457,6 @@ pub(super) const TOP_LEVEL_KEYS: &[&str] = &[
     "image",
     "compose",
     "container_options",
-    "package_manager",
     "preset",
     "dev",
     "start",
@@ -596,12 +586,10 @@ fn validate_container_release_config(config: &TakoToml) -> Result<()> {
             .cwd
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
-        || !config.build.include.is_empty()
         || !config.build.exclude.is_empty()
     {
         return Err(ConfigError::Validation(
-            "container releases cannot use [build]; the Dockerfile owns production build steps"
-                .to_string(),
+            "container releases support only build.include for runtime files".to_string(),
         ));
     }
     if !config.build_stages.is_empty() {

@@ -14,6 +14,19 @@ pub fn client_config(certificate_pem: &[u8]) -> Result<ClientConfig> {
     roots
         .add(certificate)
         .map_err(|_| invalid("TLS certificate", "invalid trust anchor"))?;
+    let provider = provider()?;
+    let mut config = ClientConfig::builder_with_provider(provider.into())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| invalid("TLS policy", "hybrid PQ TLS 1.3 unavailable"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // A resumed connection must not obscure whether a fresh PQ exchange occurred.
+    config.resumption = rustls::client::Resumption::disabled();
+    config.enable_early_data = false;
+    Ok(config)
+}
+
+pub fn provider() -> Result<rustls::crypto::CryptoProvider> {
     let mut provider = aws_lc_rs::default_provider();
     provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
     provider.cipher_suites = vec![
@@ -27,15 +40,7 @@ pub fn client_config(certificate_pem: &[u8]) -> Result<ClientConfig> {
         .ok_or_else(|| invalid("TLS policy", "ML-DSA-65 verification unavailable"))?;
     provider.signature_verification_algorithms.mapping = &mapping[pq..pq + 1];
     provider.signature_verification_algorithms.all = mapping[pq].1;
-    let mut config = ClientConfig::builder_with_provider(provider.into())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|_| invalid("TLS policy", "hybrid PQ TLS 1.3 unavailable"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    // A resumed connection must not obscure whether a fresh PQ exchange occurred.
-    config.resumption = rustls::client::Resumption::disabled();
-    config.enable_early_data = false;
-    Ok(config)
+    Ok(provider)
 }
 
 #[cfg(test)]

@@ -43,7 +43,7 @@ detect_management_ip() {
     native)
       addresses="$(/usr/local/libexec/tako/native-address "$preferred" 2>/dev/null)" || return 1
       ;;
-    *) echo "error: only native Tako networking is supported; enroll with tako network server add admin@host --network <network>" >&2; return 1 ;;
+    *) echo "error: only native Tako networking is supported; enroll with tako network server add --network <network>" >&2; return 1 ;;
   esac
   for address in $addresses; do
     if valid_management_ip "$address" && { [ -z "$preferred" ] || [ "$address" = "$preferred" ]; }; then
@@ -65,7 +65,7 @@ configure_management_http() {
   TAKO_VPN="${TAKO_VPN:-$saved_vpn}"
   case "$TAKO_VPN" in
     native) ;;
-    *) echo "error: only native Tako networking is supported; re-enroll with tako network server add admin@host --network <network>" >&2; exit 1 ;;
+    *) echo "error: only native Tako networking is supported; re-enroll with tako network server add --network <network>" >&2; exit 1 ;;
   esac
 
   requested_management_host="$TAKO_MANAGEMENT_HOST"
@@ -86,11 +86,10 @@ configure_management_http() {
     echo "OK remote management bound to $TAKO_VPN address $TAKO_MANAGEMENT_HOST"
     return
   fi
-  if is_enabled "$TAKO_RESTART_SERVICE"; then
-    echo "error: $TAKO_MANAGEMENT_REQUIRED_MESSAGE Enroll this server with tako network server add admin@host --network <network>." >&2
+  if [ -e "$TAKO_HOME/native-network.json" ] && is_enabled "$TAKO_RESTART_SERVICE"; then
+    echo "error: this server is enrolled but its network address is unavailable. Check systemctl status tako-network-agent." >&2
     exit 1
   fi
-  echo "warning: remote management was not configured; enroll this server in a Tako network before starting tako-server." >&2
 }
 
 process_has_management_host() {
@@ -231,23 +230,6 @@ existing_https_port() {
   existing_service_arg_value "--https-port" || existing_service_arg_value "--tls-port" || true
 }
 
-prompt_with_default() {
-  label="$1"
-  default="$2"
-  answer=""
-  if [ -t 0 ] && [ -t 1 ]; then
-    printf '%s [%s]: ' "$label" "$default"
-    IFS= read -r answer || answer=""
-  elif [ -r /dev/tty ] && [ -w /dev/tty ] && (printf '' > /dev/tty) 2>/dev/null; then
-    printf '%s [%s]: ' "$label" "$default" > /dev/tty
-    IFS= read -r answer < /dev/tty || answer=""
-  fi
-  if [ -z "$answer" ]; then
-    answer="$default"
-  fi
-  printf '%s\n' "$answer"
-}
-
 validate_port_value() {
   label="$1"
   value="$2"
@@ -268,13 +250,6 @@ configure_public_ports() {
   default_https="$(existing_https_port)"
   default_http="${default_http:-80}"
   default_https="${default_https:-443}"
-
-  if [ -z "$TAKO_HTTP_PORT" ] && is_enabled "$TAKO_RESTART_SERVICE"; then
-    TAKO_HTTP_PORT="$(prompt_with_default "HTTP port" "$default_http")"
-  fi
-  if [ -z "$TAKO_HTTPS_PORT" ] && is_enabled "$TAKO_RESTART_SERVICE"; then
-    TAKO_HTTPS_PORT="$(prompt_with_default "HTTPS port" "$default_https")"
-  fi
 
   TAKO_HTTP_PORT="${TAKO_HTTP_PORT:-$default_http}"
   TAKO_HTTPS_PORT="${TAKO_HTTPS_PORT:-$default_https}"

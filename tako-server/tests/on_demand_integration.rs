@@ -45,11 +45,12 @@ fn run_on_demand_case() -> Result<(), String> {
         .join("v1");
     fs::create_dir_all(&app_dir).map_err(|e| e.to_string())?;
     write_bun_app(&app_dir, "hello");
-    fs::write(
-        app_dir.join("app.json"),
-        r#"{"protocol_version":0,"runtime":"bun","main":"src/index.ts","idle_timeout":5,"install":"true","start":["bun","{main}"]}"#,
-    )
-    .map_err(|e| e.to_string())?;
+    let manifest_path = app_dir.join("app.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    manifest["idle_timeout"] = 5.into();
+    fs::write(manifest_path, manifest.to_string()).map_err(|e| e.to_string())?;
 
     let host = "test.localhost";
 
@@ -201,18 +202,7 @@ fn on_demand_startup_failure_does_not_hang() {
 "#,
     )
     .expect("write failing app");
-    fs::create_dir_all(app_dir.join("node_modules/tako.sh/dist/entrypoints"))
-        .expect("create entrypoint dir");
-    fs::write(
-        app_dir.join("node_modules/tako.sh/dist/entrypoints/bun-server.mjs"),
-        "await import(process.argv[2]);",
-    )
-    .expect("write entrypoint");
-    fs::write(
-        app_dir.join("app.json"),
-        r#"{"protocol_version":0,"runtime":"bun","main":"src/index.ts","idle_timeout":300,"install":"true","start":["bun","{main}"]}"#,
-    )
-    .expect("write deploy manifest");
+    support::package_bun_fixture(&app_dir, "src/index.ts", 300);
 
     let resp = server.send_command(&serde_json::json!({
         "command": "deploy",

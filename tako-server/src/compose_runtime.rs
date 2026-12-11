@@ -1,5 +1,4 @@
 use crate::app_command::{ReleaseManifest, safe_subdir};
-#[cfg(test)]
 use crate::release::TAKO_APP_DATA_DIR_ENV;
 #[cfg(test)]
 use serde_json::json;
@@ -101,6 +100,25 @@ pub(crate) fn sdk_runtime(
     })
 }
 
+fn production_runtime(
+    directory: std::path::PathBuf,
+    config: tako_core::compose::ComposeConfig,
+    env: HashMap<String, String>,
+    version: &str,
+) -> Result<ComposeRuntime, String> {
+    crate::release::validate_release_version(version)?;
+    let data = env
+        .get(TAKO_APP_DATA_DIR_ENV)
+        .ok_or("Compose requires an app data directory")?;
+    let app = Path::new(data)
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("Invalid app data directory")?;
+    let archive = app.join("archives").join(version).join("release.tar.zst");
+    Ok(ComposeRuntime::new(directory, config, env)?
+        .with_retained_archive(archive, crate::extract_zstd_archive))
+}
+
 pub(crate) fn for_config(config: &crate::instances::AppConfig) -> Result<ComposeRuntime, String> {
     let mut env = config.env_vars.clone();
     env.extend(config.secrets.clone());
@@ -117,13 +135,14 @@ pub(crate) fn for_config(config: &crate::instances::AppConfig) -> Result<Compose
     if let Some(data) = config.env_vars.get(crate::release::TAKO_APP_DATA_DIR_ENV) {
         env.insert(crate::release::TAKO_APP_DATA_DIR_ENV.into(), data.clone());
     }
-    ComposeRuntime::new(
+    production_runtime(
         config.path.clone(),
         config
             .compose
             .clone()
             .ok_or("App is not a Compose project")?,
         env,
+        &config.version,
     )
     .map(|runtime| {
         let mut runtime = runtime
@@ -151,8 +170,12 @@ pub(crate) async fn prepare(
     let directory = safe_subdir(release, &manifest.app_dir)?;
     let mut env = env.clone();
     env.insert("ENV".into(), manifest.environment.clone());
-    ComposeRuntime::new(directory, config, env)?
-        .prepare(&manifest.version)
+    let version = release
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Invalid release directory")?;
+    production_runtime(directory, config, env, version)?
+        .prepare(release)
         .await
 }
 
@@ -216,13 +239,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires Docker Compose and shared build paths"]
+    #[ignore = "requires Docker Compose and registry access"]
     async fn first_compose_prepare_uses_incoming_secrets_without_committing_them() {
         let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
         let app = "compose/production";
         let data = crate::release::ensure_app_runtime_data_dirs(dir.path(), app).unwrap();
         let release = crate::release::app_release_root(dir.path(), app, "v1");
-        std::fs::create_dir_all(&release).unwrap();
+        let app_dir = release.join("app");
+        std::fs::create_dir_all(&app_dir).unwrap();
         let config = ComposeConfig {
             file: "compose.yaml".into(),
             services: serde_json::from_value(
@@ -230,19 +254,27 @@ mod tests {
             )
             .unwrap(),
         };
-        std::fs::write(release.join("app.json"), json!({
-            "protocol_version":tako_core::PROTOCOL_VERSION,
-            "release_kind":"compose", "app_name":"compose", "environment":"production",
-            "version":"v1", "runtime":"compose", "main":"", "idle_timeout":300, "compose":config,
-        }).to_string()).unwrap();
         std::fs::write(
-            release.join("compose.yaml"),
-            include_str!("../../e2e/fixtures/compose/web-worker/compose.yaml"),
+            release.join("app.json"),
+            json!({
+                "protocol_version":tako_core::PROTOCOL_VERSION,
+                "release_kind":"compose", "app_name":"compose", "environment":"production",
+                "version":"v1", "idle_timeout":300, "compose":config, "app_dir":"app",
+            })
+            .to_string(),
         )
         .unwrap();
         std::fs::write(
-            release.join("Dockerfile"),
-            "FROM docker.io/library/busybox:1.37\nCMD [\"httpd\",\"-f\",\"-p\",\"8080\"]\n",
+            app_dir.join("compose.yaml"),
+            r#"services:
+  web:
+    image: docker.io/library/busybox:1.37
+    expose: ["8080"]
+    command: ["httpd", "-f", "-p", "8080"]
+    environment:
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+    x-tako: {envs: {production: {route: fixture.localhost}}}
+"#,
         )
         .unwrap();
         let state = crate::ServerState::new(
@@ -274,11 +306,11 @@ mod tests {
             .await;
         assert!(
             matches!(prepared, tako_core::Response::Ok { .. }),
-            "Compose preparation with incoming secrets must succeed"
+            "Compose preparation with incoming secrets failed: {prepared:?}"
         );
         assert!(state.state_store.get_secrets(app).unwrap().is_empty());
         let runtime = ComposeRuntime::new(
-            release,
+            app_dir,
             config,
             HashMap::from([
                 (TAKO_APP_DATA_DIR_ENV.into(), data.app.display().to_string()),
@@ -355,7 +387,7 @@ mod tests {
                 json!({
                     "protocol_version":tako_core::PROTOCOL_VERSION, "release_kind":"compose",
                     "app_name":"delete-compose", "environment":"production", "version":"v1",
-                    "runtime":"compose", "main":"", "idle_timeout":300, "compose":config,
+                    "idle_timeout":300, "compose":config,
                 })
                 .to_string(),
             )
@@ -369,7 +401,7 @@ mod tests {
             if cleanup.is_none() {
                 cleanup = Some(Cleanup(runtime.project.clone()));
             }
-            runtime.prepare("v1").await.unwrap();
+            runtime.prepare(&release).await.unwrap();
             let deploy = serde_json::from_value(json!({"command":"deploy", "app":name,
                 "version":"v1", "path":release, "routes":["delete.localhost"]}))
             .unwrap();
@@ -410,6 +442,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[tokio::test]
     #[ignore = "requires Docker Compose, Python 3, and shared host/container loopback and project paths"]
     async fn leaving_compose_stops_background_services_and_failed_native_deploy_restores_them() {
@@ -429,11 +462,16 @@ mod tests {
                 )
                 .unwrap(),
             };
-            std::fs::write(release.join("app.json"), json!({
-                "protocol_version":tako_core::PROTOCOL_VERSION,
-                "release_kind":"compose", "app_name":"transition", "environment":"production",
-                "version":"compose", "runtime":"compose", "main":"", "idle_timeout":300, "compose":config,
-            }).to_string()).unwrap();
+            std::fs::write(
+                release.join("app.json"),
+                json!({
+                    "protocol_version":tako_core::PROTOCOL_VERSION,
+                    "release_kind":"compose", "app_name":"transition", "environment":"production",
+                    "version":"compose", "idle_timeout":300, "compose":config,
+                })
+                .to_string(),
+            )
+            .unwrap();
             std::fs::write(release.join("compose.yaml"), r#"
 services:
   web:
@@ -468,7 +506,7 @@ volumes:
                 }
             }
             let _cleanup = Cleanup(runtime.clone());
-            runtime.prepare("compose").await.unwrap();
+            runtime.prepare(&release).await.unwrap();
             let state = crate::ServerState::new(
                 dir.path().into(),
                 Arc::new(crate::tls::CertManager::new(
@@ -506,18 +544,14 @@ volumes:
             // stack, including the worker that was stopped for the transition.
             for version in ["broken", "native"] {
                 let native = crate::release::app_release_root(dir.path(), app_name, version);
-                std::fs::create_dir_all(&native).unwrap();
-                std::fs::write(
-                    native.join("app.json"),
-                    json!({
-                        "protocol_version":tako_core::PROTOCOL_VERSION,
-                        "app_name":"transition", "environment":"production", "version":version,
-                        "runtime":"go", "main":"server.py", "idle_timeout":300,
-                        "start":["/usr/bin/python3", "{main}"],
-                    })
-                    .to_string(),
-                )
-                .unwrap();
+                crate::tests::write_release_manifest(
+                    &native,
+                    "native",
+                    "server.py",
+                    &["python3", "{main}"],
+                    None,
+                    300,
+                );
                 std::fs::write(
                     native.join("server.py"),
                     if version == "broken" {
@@ -543,10 +577,14 @@ server.serve_forever()
                 )
                 .unwrap();
             }
-            assert!(matches!(
-                state.handle_command(deploy("broken")).await,
-                Response::Error { .. }
-            ));
+            let broken = state.handle_command(deploy("broken")).await;
+            assert!(
+                broken
+                    .error_message()
+                    .is_some_and(|error| error
+                        .starts_with("Deploy failed; rolled back to previous release:")),
+                "the failed native startup must reach the rollback path"
+            );
             assert!(app.config.read().compose.is_some());
             assert_eq!(app.config.read().version, "compose");
             let restored = runtime.containers().await.unwrap();

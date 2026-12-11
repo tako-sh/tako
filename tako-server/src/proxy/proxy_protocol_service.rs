@@ -481,7 +481,7 @@ mod tests {
         )
         .await
         .expect("stalled TLS must not outlive its deadline");
-        let error = result.err().expect("TLS handshake should time out");
+        let error = result.expect_err("TLS handshake should time out");
         assert_eq!(error.etype, ErrorType::TLSHandshakeTimedout);
         let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut [0]))
             .await

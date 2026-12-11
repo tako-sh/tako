@@ -5,7 +5,7 @@ description: "How Tako rolls out new versions with connection draining, health-c
 image: 170a5555e1fb
 ---
 
-> **Update, November 14, 2026:** This article describes an earlier Tako release. The SFTP path below is historical: native deployments now use [pinned HTTPS management](/docs/deployment/). Read [the new network and secrets workflow](/blog/sync-deployment-secrets-with-tako-networks/).
+> **Update, November 14, 2026:** This article describes an earlier Tako release. Current native releases ship Linux executables built ahead of deployment. Bun is bundled into the executable, and production Node.js apps use containers. The SFTP path below is historical: native deployments now use [pinned HTTPS management](/docs/deployment/). Read [the new network and secrets workflow](/blog/sync-deployment-secrets-with-tako-networks/).
 
 Zero-downtime deploys usually mean containers. Kubernetes rolling updates, Docker Swarm service convergence, Fly.io machine replacement. The assumption is that you need an abstraction layer — something that can spin up a fresh container, health-check it, and tear down the old one.
 

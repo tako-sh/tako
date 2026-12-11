@@ -7,7 +7,7 @@
 
 #![cfg(unix)]
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 
@@ -266,17 +266,21 @@ fn drop_to_user(user: &UserIds) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Set `FD_CLOEXEC` on `fd` so it does not survive `exec` in a forked
-/// child.
-pub fn set_cloexec(fd: &OwnedFd) -> std::io::Result<()> {
-    let raw = fd.as_raw_fd();
-    // SAFETY: `raw` is owned by `fd` for the duration of this call.
-    let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
-    if flags == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
-        return Err(std::io::Error::last_os_error());
+/// Make a descriptor survive exec at the given child descriptor number.
+///
+/// # Safety
+/// Call only in a forked child before exec. The caller must own the source
+/// descriptor and reserve the destination for this remapping.
+pub unsafe fn inherit_fd(source: RawFd, destination: RawFd) -> std::io::Result<()> {
+    if source == destination {
+        if unsafe { libc::fcntl(source, libc::F_SETFD, 0) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    } else {
+        if unsafe { libc::dup2(source, destination) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe { libc::close(source) };
     }
     Ok(())
 }
@@ -291,10 +295,8 @@ pub fn set_cloexec(fd: &OwnedFd) -> std::io::Result<()> {
 /// joining the writer handle after spawn to surface write errors.
 ///
 /// Properties:
-///   - `FD_CLOEXEC` is set on the write end. The writer thread runs in
-///     parallel with `fork`, so without CLOEXEC the child would inherit
-///     a live copy of the write end and block forever waiting for EOF
-///     on the read fd that it itself is holding open.
+///   - Both descriptors are close-on-exec. Only the intended child remaps
+///     the reader with `inherit_fd`.
 ///   - The write happens off-thread, so payloads larger than the OS
 ///     pipe buffer (16 KiB on macOS, 64 KiB on Linux) don't deadlock
 ///     the caller — the child hasn't been spawned yet when this
@@ -302,32 +304,24 @@ pub fn set_cloexec(fd: &OwnedFd) -> std::io::Result<()> {
 pub fn create_payload_pipe(
     payload: Vec<u8>,
 ) -> std::io::Result<(OwnedFd, JoinHandle<std::io::Result<()>>)> {
-    let mut fds = [0i32; 2];
-    // SAFETY: pipe() is a standard POSIX call; fds is a valid 2-element array.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: pipe() just returned these file descriptors.
-    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-
-    set_cloexec(&write_end)?;
+    let (read_end, write_end) = std::io::pipe()?;
 
     let writer_handle = std::thread::spawn(move || -> std::io::Result<()> {
         use std::io::Write;
-        let mut writer = std::fs::File::from(write_end);
+        let mut writer = write_end;
         writer.write_all(&payload)
         // write_end (now `writer`) drops here, closing the fd and giving the
         // child EOF once it has drained the payload.
     });
 
-    Ok((read_end, writer_handle))
+    Ok((read_end.into(), writer_handle))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
@@ -470,40 +464,11 @@ mod tests {
     }
 
     #[test]
-    fn set_cloexec_flags_the_fd() {
-        let mut fds = [0i32; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-
-        let baseline = unsafe { libc::fcntl(write_end.as_raw_fd(), libc::F_GETFD) };
-        assert!(baseline >= 0);
-        assert_eq!(
-            baseline & libc::FD_CLOEXEC,
-            0,
-            "libc::pipe unexpectedly returned a CLOEXEC-flagged fd — test premise broken"
-        );
-
-        set_cloexec(&write_end).expect("set_cloexec");
-
-        let flags = unsafe { libc::fcntl(write_end.as_raw_fd(), libc::F_GETFD) };
+    fn payload_pipe_reader_is_close_on_exec() {
+        let (read_end, writer) = create_payload_pipe(b"hello".to_vec()).expect("create pipe");
+        let flags = unsafe { libc::fcntl(read_end.as_raw_fd(), libc::F_GETFD) };
         assert!(flags >= 0);
         assert_ne!(flags & libc::FD_CLOEXEC, 0);
-
-        drop(read_end);
-        drop(write_end);
-    }
-
-    #[test]
-    fn payload_pipe_write_end_has_cloexec() {
-        // Regression: without CLOEXEC on the write end, the forked
-        // child inherits a live writer across exec and its read of the
-        // bootstrap fd blocks forever waiting for an EOF it is itself
-        // preventing. We can't easily introspect the write-end flags
-        // after construction (the writer thread owns it), so we verify
-        // the primitive behavior in `set_cloexec_flags_the_fd` above
-        // and here assert that the payload round-trips end-to-end.
-        let (read_end, writer) = create_payload_pipe(b"hello".to_vec()).expect("create pipe");
 
         let mut file = std::fs::File::from(read_end);
         let mut buf = String::new();
@@ -522,7 +487,7 @@ mod tests {
     /// writer might finish and drop the fd before fork, which is the
     /// safe path and wouldn't exercise CLOEXEC.
     #[test]
-    fn payload_pipe_child_sees_eof_when_write_end_leaks_past_fork() {
+    fn payload_pipe_child_reads_to_eof() {
         let big = vec![b'x'; 256 * 1024];
         let (read_end, writer) = create_payload_pipe(big).expect("create pipe");
         let raw_read_fd = read_end.as_raw_fd();
@@ -532,14 +497,9 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // SAFETY: dup2 is async-signal-safe.
+        // SAFETY: the child owns the inherited reader and reserves fd 3.
         unsafe {
-            cmd.pre_exec(move || {
-                if libc::dup2(raw_read_fd, 3) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            cmd.pre_exec(move || inherit_fd(raw_read_fd, 3));
         }
 
         let mut child = cmd.spawn().expect("spawn child");

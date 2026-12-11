@@ -13,7 +13,12 @@ base64 = "0.23"
 hmac = "0.13"
 fast_image_resize = "6.1.0"
 gif = "0.14.2"
-image = { version = "=0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+image = { version = "=0.25.10", default-features = false, features = [
+  "gif",
+  "jpeg",
+  "png",
+  "webp",
+] }
 image-webp = "0.2.4"
 imgref = "1.12"
 # Statically builds libavif with dav1d; needs cmake, meson, ninja and nasm (x86) at build time.

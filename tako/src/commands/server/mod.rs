@@ -19,34 +19,19 @@ pub enum ServerCommands {
     /// Resume persisted applications on a drained server
     Resume { device: String },
 
-    /// Add a new server
+    /// Pair a Linux server using the one-time token shown by its installer
     Add {
-        /// Server host. Use admin-user@host to install or repair with that SSH user.
-        host: Option<String>,
-
-        /// Public WireGuard endpoint (defaults to the server's IP on UDP 51820).
+        /// Name of the server in this network
         #[arg(long)]
-        wireguard_endpoint: Option<std::net::SocketAddr>,
+        name: Option<tako_network::DeviceName>,
 
-        /// Server name. Defaults to the host's first DNS label.
+        /// Read the pairing token from a pipe instead of the protected prompt
         #[arg(long)]
-        name: Option<String>,
+        token_stdin: bool,
 
-        /// SSH port
-        #[arg(long, default_value_t = 22)]
-        port: u16,
-
-        /// SSH private key to connect with (defaults to ~/.ssh keys and ssh-agent)
-        #[arg(long, value_name = "PATH")]
-        ssh_key: Option<std::path::PathBuf>,
-
-        /// Public HTTP port used by tako-server installs
-        #[arg(long)]
-        http_port: Option<u16>,
-
-        /// Public HTTPS port used by tako-server installs
-        #[arg(long)]
-        https_port: Option<u16>,
+        /// Finish a pairing already started on this workstation, without its token
+        #[arg(long, requires = "name", conflicts_with = "token_stdin")]
+        resume: bool,
     },
 
     /// Revoke a server's network membership, keeping its apps and data
@@ -72,6 +57,9 @@ pub enum ServerCommands {
         /// Skip confirmation prompts. Required to remove a network's last server
         #[arg(short = 'y', long = "yes")]
         yes: bool,
+
+        #[command(flatten)]
+        ssh: MaintenanceSsh,
     },
 
     /// List all servers
@@ -86,6 +74,9 @@ pub enum ServerCommands {
         /// Force a full service restart with brief downtime
         #[arg(long)]
         force: bool,
+
+        #[command(flatten)]
+        ssh: MaintenanceSsh,
     },
 
     /// Upgrade tako-server via graceful reload with rollback to the previous binary on failure
@@ -96,6 +87,9 @@ pub enum ServerCommands {
         /// Attempt upgrade despite a protocol version mismatch
         #[arg(long)]
         force: bool,
+
+        #[command(flatten)]
+        ssh: MaintenanceSsh,
     },
 }
 
@@ -123,27 +117,10 @@ async fn run_async(cmd: ServerCommands) -> Result<(), Box<dyn std::error::Error>
             )
         }),
         ServerCommands::Add {
-            host,
-            wireguard_endpoint,
             name,
-            port,
-            ssh_key,
-            http_port,
-            https_port,
-        } => {
-            let public_ports = wizard::public_ports_from_cli(http_port, https_port)?;
-            wizard::add(
-                host.as_deref(),
-                crate::network::network_flag(),
-                name.as_deref(),
-                port,
-                ssh_key.as_deref(),
-                public_ports,
-                wireguard_endpoint,
-            )
-            .await?;
-            Ok(())
-        }
+            token_stdin,
+            resume,
+        } => wizard::add(crate::network::network_flag(), name, token_stdin, resume).await,
         ServerCommands::Revoke { name, yes } => {
             crud::revoke_server(name.as_deref(), crate::network::network_flag(), yes).await
         }
@@ -151,6 +128,7 @@ async fn run_async(cmd: ServerCommands) -> Result<(), Box<dyn std::error::Error>
             name,
             uninstall,
             yes,
+            ssh,
         } => {
             let removal = if uninstall {
                 remove::Removal::Uninstall
@@ -162,60 +140,45 @@ async fn run_async(cmd: ServerCommands) -> Result<(), Box<dyn std::error::Error>
                 crate::network::network_flag(),
                 removal,
                 yes,
+                &ssh,
             )
             .await
         }
         ServerCommands::List => crud::list_servers().await,
-        ServerCommands::Reload { name, force } => {
-            crud::restart_server(&name, crate::network::network_flag(), force).await
+        ServerCommands::Reload { name, force, ssh } => {
+            crud::restart_server(&name, crate::network::network_flag(), force, &ssh).await
         }
-        ServerCommands::Upgrade { name, force } => {
-            upgrade::upgrade_servers(name.as_deref(), crate::network::network_flag(), force).await
+        ServerCommands::Upgrade { name, force, ssh } => {
+            upgrade::upgrade_servers(name.as_deref(), crate::network::network_flag(), force, &ssh)
+                .await
         }
     }
 }
 
-struct ParsedAddHost {
-    host: String,
-    admin_user: Option<String>,
+/// Workstation overrides for the host's authorized tako SSH account.
+#[derive(Default, clap::Args)]
+pub struct MaintenanceSsh {
+    /// Reach the tako SSH account at this host (defaults to the saved host or server IP)
+    #[arg(long, value_name = "HOST")]
+    ssh_host: Option<String>,
+    /// SSH port (defaults to the enrolled port)
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+    ssh_port: Option<u16>,
+    /// SSH private key authorized for the tako account (defaults to the saved key or local SSH identities)
+    #[arg(long, value_name = "PATH")]
+    ssh_key: Option<std::path::PathBuf>,
 }
 
-fn parse_add_host(input: &str) -> ParsedAddHost {
-    let trimmed = input.trim();
-    if let Some((user, host)) = trimmed.rsplit_once('@') {
-        let user = user.trim();
-        let host = host.trim();
-        if !user.is_empty() && !host.is_empty() && !user.contains('@') && !host.contains('@') {
-            return ParsedAddHost {
-                host: host.to_string(),
-                admin_user: Some(user.to_string()),
-            };
+impl MaintenanceSsh {
+    fn apply(&self, server: &mut crate::config::ServerEntry) {
+        if let Some(host) = &self.ssh_host {
+            server.host.clone_from(host);
         }
-    }
-
-    ParsedAddHost {
-        host: trimmed.to_string(),
-        admin_user: None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_add_host_extracts_admin_user() {
-        let parsed = parse_add_host("ubuntu@my-server");
-
-        assert_eq!(parsed.host, "my-server");
-        assert_eq!(parsed.admin_user.as_deref(), Some("ubuntu"));
-    }
-
-    #[test]
-    fn parse_add_host_keeps_plain_host() {
-        let parsed = parse_add_host("my-server");
-
-        assert_eq!(parsed.host, "my-server");
-        assert_eq!(parsed.admin_user, None);
+        if let Some(port) = self.ssh_port {
+            server.port = port;
+        }
+        if let Some(key) = &self.ssh_key {
+            server.key_path = Some(key.clone());
+        }
     }
 }

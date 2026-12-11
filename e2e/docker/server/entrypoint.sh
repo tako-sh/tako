@@ -10,15 +10,24 @@ fi
 # systemd owns only this disposable container's private cgroup namespace.
 test "$(cat /proc/1/cgroup)" = "0::/"
 
+# The AlmaLinux container image masks logind. Use a regular host's user
+# manager so rootless Podman can create systemd scopes for containers.
+if [ "$(readlink /etc/systemd/system/systemd-logind.service || true)" = /dev/null ]; then
+  systemctl --root=/ unmask systemd-logind.service
+fi
+
 if ! getent group tako >/dev/null 2>&1; then
   groupadd --system tako
 fi
 
 if ! id -u tako >/dev/null 2>&1; then
-  useradd --system --create-home --home-dir /home/tako --shell /bin/bash --gid tako tako
+  # The fixture creates this account before the installer can allocate its ranges.
+  useradd --system --add-subids-for-system --create-home --home-dir /home/tako --shell /bin/bash --gid tako tako
 fi
 # An unmatchable shadow entry keeps the account available for SSH public keys.
 usermod --password '*' tako
+
+ssh-keygen -A
 
 # SSH starts with a fresh environment. Preserve the test host's proxy and CA
 # settings for the service it launches, including Compose's registry client.
@@ -31,7 +40,7 @@ with open('/etc/tako-e2e.env', 'w') as output:
         if name in os.environ:
             output.write(f'{name}={shlex.quote(os.environ[name])}\n')
 PY
-chown tako:tako /etc/tako-e2e.env
+chown root:root /etc/tako-e2e.env
 chmod 0600 /etc/tako-e2e.env
 
 # A separate engine and systemd exercise the same native-agent service lifecycle
@@ -56,12 +65,12 @@ chmod 600 /home/tako/.ssh/authorized_keys
 chmod 600 /opt/tako/management-authorized-keys
 chown -R tako:tako /home/tako/.ssh /var/run/tako /opt/tako || true
 
-# Keep the exact tested build available to the normal SSH installer.
+# Install the exact tested build on the host using the normal image handoff.
 archive=/opt/e2e-tako-server.tar.zst
 tar -cf - -C /opt/e2e/bin/glibc tako-server -C /opt/e2e scripts/tako-network-helper.py | zstd -f -o "$archive"
 sha256sum "$archive" | awk '{print $1}' > "$archive.sha256"
 
-# Bootstrap needs an administrator. Keep the production tako account restricted
+# The host-recovery fixture needs an administrator. Keep the tako account restricted
 # so app isolation and provisioning checks continue to use its real sudo policy.
 useradd --create-home --shell /bin/bash --password '*' e2e-admin
 mkdir -p /home/e2e-admin/.ssh
@@ -165,4 +174,30 @@ mkdir -p /etc/systemd/system/multi-user.target.wants
 ln -sf ../e2e-sshd.service /etc/systemd/system/multi-user.target.wants/e2e-sshd.service
 ln -sf ../e2e-docker.service /etc/systemd/system/multi-user.target.wants/e2e-docker.service
 systemctl mask --force ssh.service ssh.socket sshd.service getty.target console-getty.service systemd-udevd.service
+# The real installer runs locally after systemd starts. Each host's root-only
+# token file is mounted read-only on the disposable workstation.
+cat > /etc/systemd/system/e2e-install.service <<'UNIT'
+[Unit]
+Description=Install Tako on the test host and issue a pairing token
+After=network.target
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/tako-e2e.env
+Environment=TAKO_SERVER_URL=file:///opt/e2e-tako-server.tar.zst
+Environment=TAKO_PAIRING_TOKEN_FILE=/var/lib/e2e-pair/token
+Environment=TAKO_PAIRING_ENDPOINT=%H:8443
+Environment=TAKO_HTTP_PORT=8080
+Environment=TAKO_HTTPS_PORT=8443
+ExecStart=/bin/sh /opt/e2e/install-server.sh
+[Install]
+WantedBy=multi-user.target
+UNIT
+if [ "$(hostname -s)" = server-alma ]; then
+  # Distinct advertised WG peer address/port, and DNS name for bootstrap TLS.
+  address="$(ip -o route get 1.1.1.1 | awk '{for (i=1; i<NF; i++) if ($i=="src") {print $(i+1); exit}}')"
+  printf 'TAKO_WIREGUARD_ENDPOINT=%s:51821\n' "$address" >> /etc/tako-e2e.env
+fi
+printf '%s\n' '{"server_name":"e2e","trusted_proxy":{"trusted_cidrs":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"]}}' > /opt/tako/config.json
+chmod 0644 /opt/tako/config.json
+ln -sf ../e2e-install.service /etc/systemd/system/multi-user.target.wants/e2e-install.service
 exec /sbin/init

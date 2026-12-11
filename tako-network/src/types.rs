@@ -3,7 +3,6 @@ use std::{fmt, net::Ipv6Addr, str::FromStr};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use ssh_key::rand_core::{OsRng, RngCore};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::{Result, error::invalid};
@@ -69,7 +68,7 @@ macro_rules! random_id {
         impl $name {
             pub fn random() -> Result<Self> {
                 let mut bytes = [0; 16];
-                OsRng.try_fill_bytes(&mut bytes).map_err(|_| invalid("randomness", "OS entropy unavailable"))?;
+                getrandom::fill(&mut bytes).map_err(|_| invalid("randomness", "OS entropy unavailable"))?;
                 Ok(Self(bytes))
             }
         }

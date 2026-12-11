@@ -445,10 +445,11 @@ pub fn write_tako_declarations_with_config(
         project_dir,
         adapter,
         config.js_app_root(),
-        &|| Command::new("bun"),
+        &bun_codegen_command,
         Some(config),
         environment,
         false,
+        None,
     )
     .map(|result| result.wrote_declarations || result.wrote_contracts)
 }
@@ -458,9 +459,12 @@ pub fn write_tako_declarations_for_adapter_and_app_root(
     adapter: BuildAdapter,
     app_root: &str,
 ) -> std::io::Result<bool> {
-    write_tako_declarations_with_codegen_command(project_dir, adapter, app_root, &|| {
-        Command::new("bun")
-    })
+    write_tako_declarations_with_codegen_command(
+        project_dir,
+        adapter,
+        app_root,
+        &bun_codegen_command,
+    )
     .map(|result| result.wrote_declarations || result.wrote_contracts)
 }
 
@@ -478,6 +482,7 @@ fn write_tako_declarations_with_codegen_command(
         None,
         None,
         false,
+        None,
     )
 }
 
@@ -489,8 +494,13 @@ fn write_tako_declarations_with_network_options(
     config: Option<&TakoToml>,
     environment: Option<&str>,
     update: bool,
+    packaged_secret_names: Option<&[String]>,
 ) -> std::io::Result<JsGeneratedFilesResult> {
-    let secret_names = super::secret_names(project_dir, config, environment)?;
+    let secret_names = match packaged_secret_names {
+        Some(names) => names.to_vec(),
+        None => super::secret_names(project_dir, config, environment)?,
+    };
+    let use_locked_sdk = packaged_secret_names.is_some();
     let storage_names = read_storage_names(project_dir, config);
     let database_names = read_database_names(project_dir, config);
     let kv_names = read_kv_names(project_dir, config);
@@ -521,12 +531,14 @@ fn write_tako_declarations_with_network_options(
         app_root,
         path.parent().unwrap_or(project_dir),
         codegen_command,
+        use_locked_sdk,
     )?;
     let store_types = generate_store_types_with_command(
         project_dir,
         app_root,
         path.parent().unwrap_or(project_dir),
         codegen_command,
+        use_locked_sdk,
     )?;
     channel_types.push_str(&store_types);
     let network = if adapter.preset_group() == super::PresetGroup::Js {
@@ -537,6 +549,7 @@ fn write_tako_declarations_with_network_options(
             codegen_command,
             config,
             update,
+            use_locked_sdk,
         )?
     } else {
         None
@@ -635,20 +648,24 @@ fn generate_channel_types_with_command(
     app_root: &str,
     declaration_dir: &Path,
     codegen_command: &impl Fn() -> Command,
+    use_locked_sdk: bool,
 ) -> std::io::Result<String> {
     let channels_dir = js_app_root_dir(project_dir, app_root).join("channels");
     if !channels_dir.is_dir() {
         return Ok(String::new());
     }
 
-    let output = match channel_codegen_command(
+    let output = sdk_codegen_command(
         project_dir,
-        &channels_dir,
-        declaration_dir,
         codegen_command,
+        "gen-channel-types",
+        use_locked_sdk,
     )?
-    .output()
-    {
+    .arg(&channels_dir)
+    .arg(declaration_dir)
+    .current_dir(project_dir)
+    .output();
+    let output = match output {
         Ok(output) => output,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
         Err(err) => return Err(err),
@@ -662,32 +679,28 @@ fn generate_channel_types_with_command(
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-fn channel_codegen_command(
+fn bun_codegen_command() -> Command {
+    let mut command = Command::new("bun");
+    command.arg("--no-install");
+    command
+}
+
+fn sdk_codegen_command(
     project_dir: &Path,
-    channels_dir: &Path,
-    declaration_dir: &Path,
     codegen_command: &impl Fn() -> Command,
+    generator: &str,
+    use_locked_sdk: bool,
 ) -> std::io::Result<Command> {
     let repo_script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("tako crate lives under repo root")
-        .join("sdk/javascript/bin/gen-channel-types.ts");
-    if repo_script.is_file() {
-        let mut command = codegen_command();
-        command
-            .arg(repo_script)
-            .arg(channels_dir)
-            .arg(declaration_dir);
-        command.current_dir(project_dir);
-        return Ok(command);
-    }
-
+        .join(format!("sdk/javascript/bin/{generator}.ts"));
     let mut command = codegen_command();
-    command
-        .arg(sdk_tool_path(project_dir, "tako-gen-channel-types")?)
-        .arg(channels_dir)
-        .arg(declaration_dir);
-    command.current_dir(project_dir);
+    if !use_locked_sdk && repo_script.is_file() {
+        command.arg(repo_script);
+    } else {
+        command.arg(sdk_tool_path(project_dir, &format!("tako-{generator}"))?);
+    }
     Ok(command)
 }
 
@@ -699,10 +712,9 @@ fn sdk_tool_path(project_dir: &Path, tool: &str) -> std::io::Result<PathBuf> {
         .map(|dir| dir.join("node_modules/tako.sh/package.json"))
         .find(|path| path.is_file())
     else {
-        return Err(std::io::Error::other(format!(
-            "Tako JavaScript SDK is not installed. Run `{}`.",
-            sdk_update_command(project_dir)
-        )));
+        return Err(std::io::Error::other(
+            "Tako JavaScript SDK is not installed. Add `tako.sh` to the project and install its dependencies.",
+        ));
     };
     let package: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
     let package_dir = fs::canonicalize(manifest.with_file_name(""))?;
@@ -727,20 +739,8 @@ fn sdk_tool_path(project_dir: &Path, tool: &str) -> std::io::Result<PathBuf> {
     }
     let installed = package["version"].as_str().unwrap_or("unknown");
     Err(std::io::Error::other(format!(
-        "Tako JavaScript SDK ({installed}) is incomplete or incompatible with this CLI. Reinstall it with `{}`.",
-        sdk_update_command(project_dir)
+        "Tako JavaScript SDK ({installed}) is incomplete or incompatible with this CLI. Reinstall a compatible version of `tako.sh`."
     )))
-}
-
-fn sdk_update_command(project_dir: &Path) -> String {
-    let context = tako_runtime::PluginContext {
-        project_dir,
-        package_manager: None,
-    };
-    tako_runtime::runtime_def_for(detect_build_adapter(project_dir).id(), Some(&context))
-        .and_then(|runtime| runtime.package_manager.add)
-        .map(|add| add.replace("{package}", "tako.sh@latest"))
-        .unwrap_or_else(|| "bun add tako.sh@latest".into())
 }
 
 fn generate_store_types_with_command(
@@ -748,26 +748,23 @@ fn generate_store_types_with_command(
     app_root: &str,
     declaration_dir: &Path,
     codegen_command: &impl Fn() -> Command,
+    use_locked_sdk: bool,
 ) -> std::io::Result<String> {
     let stores_dir = js_app_root_dir(project_dir, app_root).join("stores");
     if !stores_dir.is_dir() {
         return Ok(String::new());
     }
-    let repo_script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("tako crate lives under repo root")
-        .join("sdk/javascript/bin/gen-store-types.ts");
-    let mut command = codegen_command();
-    if repo_script.is_file() {
-        command.arg(repo_script);
-    } else {
-        command.arg(sdk_tool_path(project_dir, "tako-gen-store-types")?);
-    }
-    command
-        .arg(&stores_dir)
-        .arg(declaration_dir)
-        .current_dir(project_dir);
-    let output = match command.output() {
+    let output = sdk_codegen_command(
+        project_dir,
+        codegen_command,
+        "gen-store-types",
+        use_locked_sdk,
+    )?
+    .arg(&stores_dir)
+    .arg(declaration_dir)
+    .current_dir(project_dir)
+    .output();
+    let output = match output {
         Ok(output) => output,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
         Err(err) => return Err(err),
@@ -799,10 +796,12 @@ pub fn write_generated_files_for_adapter_and_app_root(
     app_root: &str,
 ) -> std::io::Result<JsGeneratedFilesResult> {
     let wrote_scaffolds = ensure_js_definition_scaffolds(project_dir, app_root)?;
-    let mut result =
-        write_tako_declarations_with_codegen_command(project_dir, adapter, app_root, &|| {
-            Command::new("bun")
-        })?;
+    let mut result = write_tako_declarations_with_codegen_command(
+        project_dir,
+        adapter,
+        app_root,
+        &bun_codegen_command,
+    )?;
     result.wrote_scaffolds = wrote_scaffolds;
     Ok(result)
 }
@@ -819,13 +818,33 @@ pub fn write_generated_files_with_schemas(
         project_dir,
         adapter,
         config.js_app_root(),
-        &|| Command::new("bun"),
+        &bun_codegen_command,
         Some(config),
         environment,
         update,
+        None,
     )?;
     result.wrote_scaffolds = wrote_scaffolds;
     Ok(result)
+}
+
+pub(crate) fn write_release_declarations(
+    project_dir: &Path,
+    config: &TakoToml,
+    environment: &str,
+    secret_names: &[String],
+) -> std::io::Result<()> {
+    write_tako_declarations_with_network_options(
+        project_dir,
+        BuildAdapter::Bun,
+        config.js_app_root(),
+        &bun_codegen_command,
+        Some(config),
+        Some(environment),
+        false,
+        Some(secret_names),
+    )?;
+    Ok(())
 }
 
 pub(crate) fn js_app_root_dir(project_dir: &Path, app_root: &str) -> PathBuf {

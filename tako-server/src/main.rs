@@ -40,6 +40,8 @@ mod native_proxy;
 mod native_services;
 mod network_bootstrap;
 mod operations;
+#[cfg(unix)]
+mod pairing;
 mod paths;
 mod process_output;
 mod protocol_compatibility;
@@ -57,7 +59,6 @@ mod startup;
 mod state_store;
 mod tls;
 mod unix;
-mod version_manager;
 
 use tako_workflows as workflows;
 

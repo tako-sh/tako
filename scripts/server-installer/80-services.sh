@@ -1,10 +1,42 @@
+install_systemd_podman_runtime_unit() {
+  tako_uid="$(id -u "$TAKO_USER")"
+  # Keep the service account's runtime directory across its last SSH logout.
+  # The reset helper must only undo linger enabled by this installer.
+  if need_cmd loginctl && [ "$(loginctl show-user --property=Linger --value "$TAKO_USER" 2>/dev/null || true)" != yes ]; then
+    if loginctl enable-linger "$TAKO_USER"; then
+      printf '%s\n' "$TAKO_USER" > /usr/local/libexec/tako/podman-linger-owner
+      chmod 0644 /usr/local/libexec/tako/podman-linger-owner
+    else
+      echo "warning: could not enable lingering for rootless Podman user $TAKO_USER" >&2
+    fi
+  fi
+  cat > /etc/systemd/system/tako-podman-runtime.service <<EOF
+[Unit]
+Description=Tako Rootless Podman Namespace
+Wants=user-runtime-dir@$tako_uid.service
+After=user-runtime-dir@$tako_uid.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=$TAKO_USER
+Group=$TAKO_USER
+SupplementaryGroups=tako-app
+TimeoutStartSec=15s
+# Keep Podman's pause process alive for CLI calls from the capability-bounded server.
+ExecStart=podman unshare /bin/true
+EOF
+  chmod 0644 /etc/systemd/system/tako-podman-runtime.service
+}
+
 
 install_systemd_service_unit() {
   mkdir -p /etc/systemd/system
   cat > /etc/systemd/system/tako-server.service <<EOF
 [Unit]
 Description=Tako Server
-After=network.target
+After=network.target tako-podman-runtime.service
+Wants=tako-podman-runtime.service
 $TAKO_NETWORK_UNIT_ARGS
 
 [Service]
@@ -38,7 +70,8 @@ install_systemd_standby_unit() {
   cat > /etc/systemd/system/tako-server-standby.service <<EOF
 [Unit]
 Description=Tako Server Standby
-After=network.target
+After=network.target tako-podman-runtime.service
+Wants=tako-podman-runtime.service
 $TAKO_NETWORK_UNIT_ARGS
 
 [Service]
@@ -66,13 +99,30 @@ EOF
 }
 
 if [ "$SERVICE_MANAGER" = "systemd" ]; then
+  install_systemd_podman_runtime_unit
   install_systemd_service_unit
   install_systemd_standby_unit
+  install_systemd_pairing_units
+  sha256sum /usr/local/bin/tako-server /usr/local/libexec/tako/corrosion \
+    /usr/local/libexec/tako/tako-network-helper.py /usr/local/libexec/tako/complete-pairing \
+    /etc/systemd/system/tako-pairing.service /etc/systemd/system/tako-pairing-complete.service \
+    /etc/systemd/system/tako-pairing-complete.path > /usr/local/libexec/tako/installed-pairing.sha256
 fi
 
 if [ "$SERVICE_MANAGER" = "systemd" ]; then
   systemctl daemon-reload
-  if is_enabled "$TAKO_RESTART_SERVICE"; then
+  if is_enabled "$TAKO_RESTART_SERVICE" && [ ! -e "$TAKO_HOME/native-network.json" ] && [ ! -L "$TAKO_HOME/native-network.json" ]; then
+    if can_handoff_pairing_token; then
+      systemctl enable --now tako-pairing-complete.path
+      systemctl enable tako-pairing.service
+      systemctl restart tako-pairing.service
+      echo "OK installed tako-server on this machine"
+      issue_pairing_token
+      exit 0
+    fi
+    echo 'OK installed tako-server. Run this installer in a terminal to pair, or set TAKO_PAIRING_TOKEN_FILE for a protected handoff.'
+  elif is_enabled "$TAKO_RESTART_SERVICE"; then
+    echo 'This server is already enrolled. Using its existing network membership.'
     systemctl enable tako-server
     if systemctl is-active --quiet tako-server; then
       # Restart also replaces children started under the previous security policy.
@@ -95,7 +145,7 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
       echo "OK refreshed tako-server service without restarting"
     else
       echo "OK installed tako-server service (not started)"
-      echo 'Run `tako network server add <host>` from your workstation to start and verify it.'
+      echo 'Run this installer on each deployed machine to pair it.'
     fi
   fi
 else

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use tako_runtime::{PluginContext, RuntimeDef};
+use tako_runtime::RuntimeDef;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresetGroup {
@@ -61,15 +61,6 @@ impl BuildAdapter {
 
     pub fn runtime_def(self) -> Option<RuntimeDef> {
         tako_runtime::runtime_def_for(self.id(), None)
-    }
-
-    pub fn version_probe_tool(self) -> &'static str {
-        self.id()
-    }
-
-    /// Produce a RuntimeDef using the plugin system with project context.
-    pub fn runtime_def_with_context(self, ctx: &PluginContext) -> Option<RuntimeDef> {
-        tako_runtime::runtime_def_for(self.id(), Some(ctx))
     }
 
     pub fn infer_main_entrypoint(self, project_dir: &Path) -> Option<String> {
@@ -339,12 +330,6 @@ mod tests {
         assert_eq!(BuildAdapter::Unknown.preset_group(), PresetGroup::Unknown);
         assert_eq!(PresetGroup::Js.id(), "javascript");
         assert_eq!(PresetGroup::Go.id(), "go");
-    }
-
-    #[test]
-    fn version_probe_tool_matches_runtime_id() {
-        assert_eq!(BuildAdapter::Bun.version_probe_tool(), "bun");
-        assert_eq!(BuildAdapter::Go.version_probe_tool(), "go");
     }
 
     #[test]

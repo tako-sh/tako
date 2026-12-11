@@ -2,8 +2,8 @@ use crate::build::{BuildAdapter, PresetDefinition};
 use tempfile::TempDir;
 
 use super::super::scaffold::{
-    TemplateParams, detect_js_app_root, detect_local_runtime_version, generate_template,
-    infer_default_main_entrypoint, parse_csv_list, preset_default_main, sdk_install_command,
+    TemplateParams, detect_js_app_root, generate_template, infer_default_main_entrypoint,
+    parse_csv_list, preset_default_main,
 };
 
 #[test]
@@ -14,8 +14,6 @@ fn init_template_keeps_only_minimal_options_uncommented() {
         main: Some("server/index.mjs"),
         production_route: "demo-app.example.com",
         runtime: Some("bun"),
-        runtime_version: None,
-        package_manager: None,
         preset_ref: None,
         assets: &[],
         excludes: &[],
@@ -100,8 +98,6 @@ fn init_template_includes_reference_link_and_option_examples() {
         main: Some("server/index.mjs"),
         production_route: "demo-app.example.com",
         runtime: Some("bun"),
-        runtime_version: None,
-        package_manager: None,
         preset_ref: None,
         assets: &[],
         excludes: &[],
@@ -140,8 +136,6 @@ fn init_template_starts_with_the_schema_directive_and_parses() {
             main: Some("server/index.mjs"),
             production_route: "demo-app.example.com",
             runtime: Some("bun"),
-            runtime_version: Some("1.2.3"),
-            package_manager: Some("pnpm"),
             preset_ref: Some("tanstack-start"),
             assets: &assets,
             excludes: &excludes,
@@ -152,8 +146,6 @@ fn init_template_starts_with_the_schema_directive_and_parses() {
             main: None,
             production_route: "demo-go.example.com",
             runtime: Some("go"),
-            runtime_version: None,
-            package_manager: None,
             preset_ref: None,
             assets: &[],
             excludes: &[],
@@ -258,8 +250,6 @@ fn init_template_can_omit_main_when_preset_provides_default() {
         main: None,
         production_route: "demo-app.example.com",
         runtime: Some("bun"),
-        runtime_version: None,
-        package_manager: None,
         preset_ref: None,
         assets: &[],
         excludes: &[],
@@ -276,8 +266,6 @@ fn init_template_omits_app_root_when_not_javascript() {
         main: Some("main.go"),
         production_route: "demo-app.example.com",
         runtime: Some("go"),
-        runtime_version: None,
-        package_manager: None,
         preset_ref: None,
         assets: &[],
         excludes: &[],
@@ -294,8 +282,6 @@ fn init_template_writes_non_default_app_root() {
         main: Some("server/index.mjs"),
         production_route: "demo-app.example.com",
         runtime: Some("bun"),
-        runtime_version: None,
-        package_manager: None,
         preset_ref: None,
         assets: &[],
         excludes: &[],
@@ -319,8 +305,6 @@ fn init_template_uses_prompted_production_route() {
         main: Some("server/index.mjs"),
         production_route: "api.demo-app.com",
         runtime: Some("bun"),
-        runtime_version: None,
-        package_manager: None,
         preset_ref: None,
         assets: &[],
         excludes: &[],
@@ -337,8 +321,6 @@ fn init_template_can_leave_preset_unset() {
         main: None,
         production_route: "demo-app.example.com",
         runtime: Some("node"),
-        runtime_version: None,
-        package_manager: None,
         preset_ref: None,
         assets: &[],
         excludes: &[],
@@ -355,8 +337,6 @@ fn init_template_writes_selected_build_adapter() {
         main: None,
         production_route: "demo-app.example.com",
         runtime: Some("bun"),
-        runtime_version: None,
-        package_manager: None,
         preset_ref: None,
         assets: &[],
         excludes: &[],
@@ -372,48 +352,12 @@ fn init_template_writes_runtime_local_preset_reference() {
         main: None,
         production_route: "demo-app.example.com",
         runtime: Some("bun"),
-        runtime_version: None,
-        package_manager: None,
         preset_ref: Some("tanstack-start"),
         assets: &[],
         excludes: &[],
     });
     assert!(rendered.contains("preset = \"tanstack-start\""));
     assert!(!rendered.contains("preset = \"js/tanstack-start\""));
-}
-
-#[test]
-fn init_template_pins_runtime_version_when_provided() {
-    let rendered = generate_template(&TemplateParams {
-        app_name: "demo-app",
-        app_root: Some("src"),
-        main: None,
-        production_route: "demo-app.example.com",
-        runtime: Some("bun"),
-        runtime_version: Some("1.2.3"),
-        package_manager: None,
-        preset_ref: None,
-        assets: &[],
-        excludes: &[],
-    });
-    assert!(rendered.contains("runtime = \"bun@1.2.3\""));
-}
-
-#[test]
-fn init_template_omits_runtime_pin_when_absent() {
-    let rendered = generate_template(&TemplateParams {
-        app_name: "demo-app",
-        app_root: Some("src"),
-        main: None,
-        production_route: "demo-app.example.com",
-        runtime: Some("bun"),
-        runtime_version: None,
-        package_manager: None,
-        preset_ref: None,
-        assets: &[],
-        excludes: &[],
-    });
-    assert!(rendered.contains("runtime = \"bun\""));
 }
 
 #[test]
@@ -463,24 +407,6 @@ fn detect_js_app_root_recognizes_store_only_projects() {
         std::fs::create_dir_all(temp.path().join(root).join("stores")).unwrap();
         assert_eq!(detect_js_app_root(temp.path()), root);
     }
-}
-
-#[test]
-fn sdk_install_command_uses_runtime_package_manager() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    assert_eq!(
-        sdk_install_command(BuildAdapter::Node, tmp.path()),
-        Some("pnpm add tako.sh".to_string())
-    );
-    assert_eq!(
-        sdk_install_command(BuildAdapter::Bun, tmp.path()),
-        Some("bun add tako.sh".to_string())
-    );
-}
-
-#[test]
-fn detect_local_runtime_version_returns_none_for_unknown_binary() {
-    assert!(detect_local_runtime_version("nonexistent-runtime-xyz-123").is_none());
 }
 
 #[test]

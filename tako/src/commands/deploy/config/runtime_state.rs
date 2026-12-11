@@ -8,24 +8,36 @@ use crate::config::TakoToml;
 /// `workflows/` directory with source files, a Go `cmd/worker`, a container
 /// `[workflows].run` command, or a Compose group with SDK services (whose
 /// HTTP services may enqueue for external workers).
-pub(in crate::commands::deploy) fn needs_workflows(
+pub(in crate::commands::deploy) fn needs_workflows<'a>(
     project_dir: &Path,
     tako_config: &TakoToml,
     adapter: BuildAdapter,
+    server_names: impl IntoIterator<Item = &'a str>,
 ) -> bool {
     if let Some(compose) = &tako_config.compose {
         return compose.has_sdk_services();
     }
+    let has_command = |workflows: &crate::config::WorkflowsConfig| {
+        workflows.base.run.is_some() || workflows.groups.values().any(|group| group.run.is_some())
+    };
+    if has_command(&tako_config.workflows) {
+        return true;
+    }
     if tako_config.container.is_some() || tako_config.image.is_some() {
-        return tako_config.workflows.base.run.is_some()
-            || tako_config
-                .workflows
-                .groups
-                .values()
-                .any(|group| group.run.is_some());
+        return false;
+    }
+    if server_names
+        .into_iter()
+        .filter_map(|name| tako_config.servers.per_server.get(name))
+        .any(|server| server.workflows.as_ref().is_some_and(has_command))
+    {
+        return true;
     }
     if adapter == BuildAdapter::Go {
         return project_dir.join("cmd/worker/main.go").is_file();
+    }
+    if adapter == BuildAdapter::Unknown && !tako_config.start.is_empty() {
+        return false;
     }
     let workflows_dir =
         crate::build::js::js_app_root_dir(project_dir, tako_config.js_app_root()).join("workflows");
@@ -45,7 +57,12 @@ pub(in crate::commands::deploy) fn needs_workflows(
 pub(crate) fn project_needs_workflows(project_dir: &Path, tako_config: &TakoToml) -> bool {
     let adapter =
         super::resolve_build_adapter(project_dir, tako_config).unwrap_or(BuildAdapter::Unknown);
-    needs_workflows(project_dir, tako_config, adapter)
+    needs_workflows(
+        project_dir,
+        tako_config,
+        adapter,
+        tako_config.servers.per_server.keys().map(String::as_str),
+    )
 }
 
 /// Whether the project's code uses channels, presence or stores, which keep

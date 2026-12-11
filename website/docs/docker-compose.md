@@ -7,13 +7,16 @@ A Compose project is an **application group**. Compose support exists to package
 
 ## Configure a stack
 
-Keep `compose.yaml` and its build contexts in the application directory. Group settings stay in `tako.toml`:
+Point `[compose].file` at the service definition in your app. Select any additional runtime files with `[build].include`. For example, a service that mounts `./config/nginx.conf:/etc/nginx/nginx.conf:ro` needs the following config.
 
 ```toml tako.toml
 name = "my-stack"
 
 [compose]
 file = "compose.yaml"
+
+[build]
+include = ["config/nginx.conf"]
 
 [envs.production]
 servers = ["prod"]
@@ -64,7 +67,7 @@ Existing configurations must move their routes from `[envs.*]` into the selected
 
 The target server needs Docker Engine and the Docker Compose plugin **2.24.4 or newer**, with local Docker socket access for the `tako-server` service account. Docker is required for Compose deployments; standalone Dockerfile/image releases continue to use Podman. The Tako installer currently installs Podman. Install and configure Docker separately for a Compose host, then verify `docker compose version` and `docker info` as the service account.
 
-Explicit service `platform` selection requires Docker Engine 28 or newer.
+For services with a `build` section, the deploy machine needs Docker Engine with platform-specific image export (API 1.48 or newer) and the Compose plugin. The CLI builds for the target server and ships each distinct built image once. Services with a registry `image` are pulled on the server. A registry-only stack can be packaged without a local Docker daemon.
 
 ```bash
 tako secret set DATABASE_PASSWORD --env production
@@ -75,17 +78,17 @@ tako logs --env production --days 1 --json
 
 Reference secrets explicitly in Compose, for example `SERVICE_TOKEN: ${SERVICE_TOKEN:?Set SERVICE_TOKEN}`. Tako supplies app variables and decrypted secrets to Compose interpolation. It does not write interpolated configuration or secrets into release artifacts. Docker's own container metadata contains the environment values that the Compose file assigns.
 
-Client controls are reserved: `DOCKER_*`, `COMPOSE_*`, `BUILDX_*`, `BUILDKIT_*`, `EXPERIMENTAL_BUILDKIT_SOURCE_POLICY`, loader variables, `PATH`, `HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and their lowercase forms). Docker and Buildx configuration comes from the service account, outside the captured app directory. To configure a container's proxy or CA settings, use explicit service `environment` entries, optionally referencing app variables with different names.
+Client controls are reserved: `DOCKER_*`, `COMPOSE_*`, `BUILDX_*`, `BUILDKIT_*`, `EXPERIMENTAL_BUILDKIT_SOURCE_POLICY`, loader variables, `PATH`, `HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and their lowercase forms). The deploy client uses its own Docker builder and credentials. The server uses the Docker configuration of its service account. To configure a container's proxy or CA settings, use explicit service `environment` entries, optionally referencing app variables with different names.
 
 Production does not load an implicit `.env` file. Use Tako variables and secrets for interpolation, or an explicit project-local service `env_file` for container environment values. File references must be literal relative paths; interpolation in file paths is unsupported.
 
-Before invoking Docker, Tako copies production inputs into a service-owned private directory and validates the Compose model and every build input. Builds, restarts, secret rotation, and rollback use that captured source and pinned images. These deployment inputs stay outside the app-data tree.
+The release contains the service definition with its build instructions removed. Use `build.include` for read-only bind mounts, explicit service `env_file` files, and file-backed configs or secrets needed at runtime. Tako checks these paths before upload. Named volumes persist on the server. Variables and encrypted secrets can be resolved there at deployment without embedding their values in the template. Build-time secrets must be available on the builder.
 
-The first successful preparation of a release is immutable. Preparing that release again reuses its captured source and images, even if uploaded files or image tags have changed; deploy a new release to rebuild or pull updated images.
+If Docker prunes a built service image, Tako reloads it from the retained release archive on rollout or rollback. The first successful preparation of a release is immutable. Preparing that release again reuses its captured source and images, even if uploaded files or image tags have changed; deploy a new release to rebuild or pull updated images.
 
 Decrypted interpolation values remain in memory. Rotating an environment-backed Compose secret or config replaces its consuming services so their injected files receive the new value.
 
-Build contexts, Dockerfiles, additional file contexts, build secrets, runtime configs/secrets, and bind sources must stay inside the app directory. Additional `service:` build contexts are supported. Source must contain only regular files and directories, without symlinks or hard links, and fit within 2 GiB, 100,000 entries, and 128 directory levels. The Compose file is limited to 16 MiB. The root `logs` directory is reserved for runtime output and excluded from preparation.
+Local build contexts and additional `service:` contexts are builder inputs. Runtime files must be selected inside the app directory. Tako captures regular runtime files into a service-owned private directory for restart, secret rotation, and rollback. The template is limited to 16 MiB, and the private copy is limited to 2 GiB, 100,000 entries, and 128 directory levels.
 
 ### HTTP health checks for JavaScript services
 

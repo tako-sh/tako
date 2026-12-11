@@ -1,10 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use crate::build::{BuildAdapter, BuildPreset, PresetGroup};
 use crate::config::{BuildConfig, BuildStage};
 use crate::output;
 
-use super::super::cache::sanitize_cache_label;
 use super::super::format::format_stage_label;
 
 /// Resolve the stage list to execute for a target build.
@@ -12,34 +10,38 @@ use super::super::format::format_stage_label;
 /// Precedence (first non-empty wins):
 ///   1. config `[[build_stages]]`
 ///   2. config `[build]` (normalized to a single-element stage list)
-///   3. preset-declared stages (not yet supported; placeholder for future)
-///   4. runtime default (single stage using the runtime's package-manager build command)
+///   3. runtime default
 pub(super) fn resolve_build_stages(
     build_config: &BuildConfig,
     config_stages: &[BuildStage],
-    _preset: &BuildPreset,
     runtime_default: Option<&str>,
 ) -> Vec<BuildStage> {
     if !config_stages.is_empty() {
         return config_stages.to_vec();
     }
 
-    if let Some(run) = build_config
+    let run = build_config
         .run
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    let install = build_config
+        .install
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let runtime_default = runtime_default.map(str::trim).filter(|s| !s.is_empty());
+    if run.is_some() || install.is_some() {
         return vec![BuildStage {
             name: None,
             cwd: build_config.cwd.clone(),
-            install: build_config.install.clone(),
-            run: run.to_string(),
+            install: install.map(str::to_owned),
+            run: run.or(runtime_default).unwrap_or("true").to_string(),
             exclude: Vec::new(),
         }];
     }
 
-    if let Some(run) = runtime_default.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(run) = runtime_default {
         return vec![BuildStage {
             name: Some("default".to_string()),
             cwd: None,
@@ -52,124 +54,13 @@ pub(super) fn resolve_build_stages(
     Vec::new()
 }
 
-pub(super) const LOCAL_BUILD_CACHE_RELATIVE_DIR: &str = ".tako/tmp/build-caches";
-
-#[derive(Clone, Copy)]
-enum LocalBuildCacheScope {
-    Workspace,
-    App,
-}
-
-#[derive(Clone, Copy)]
-struct LocalBuildCacheSpec {
-    relative_path: &'static str,
-    scope: LocalBuildCacheScope,
-}
-
-const JS_LOCAL_BUILD_CACHE_SPECS: &[LocalBuildCacheSpec] = &[
-    LocalBuildCacheSpec {
-        relative_path: ".turbo",
-        scope: LocalBuildCacheScope::Workspace,
-    },
-    LocalBuildCacheSpec {
-        relative_path: ".next/cache",
-        scope: LocalBuildCacheScope::App,
-    },
-];
-
-fn local_build_cache_specs(runtime_adapter: BuildAdapter) -> &'static [LocalBuildCacheSpec] {
-    if runtime_adapter.preset_group() == PresetGroup::Js {
-        JS_LOCAL_BUILD_CACHE_SPECS
-    } else {
-        &[]
-    }
-}
-
-pub(super) fn local_build_cache_root(project_dir: &Path, cache_target_label: &str) -> PathBuf {
-    project_dir
-        .join(LOCAL_BUILD_CACHE_RELATIVE_DIR)
-        .join(sanitize_cache_label(cache_target_label))
-}
-
-pub(super) fn restore_local_build_caches(
-    cache_root: &Path,
-    workspace_root: &Path,
-    app_dir: &Path,
-    runtime_adapter: BuildAdapter,
-) -> Result<usize, String> {
-    let mut restored = 0usize;
-    for spec in local_build_cache_specs(runtime_adapter) {
-        let source = cache_root.join(spec.relative_path);
-        if !source.is_dir() {
-            continue;
-        }
-        let destination = local_build_cache_destination(spec, workspace_root, app_dir);
-        replace_directory_from_cache(&source, &destination)?;
-        restored += 1;
-    }
-    Ok(restored)
-}
-
-pub(super) fn persist_local_build_caches(
-    cache_root: &Path,
-    workspace_root: &Path,
-    app_dir: &Path,
-    runtime_adapter: BuildAdapter,
-) -> Result<usize, String> {
-    let mut persisted = 0usize;
-    for spec in local_build_cache_specs(runtime_adapter) {
-        let source = local_build_cache_destination(spec, workspace_root, app_dir);
-        let destination = cache_root.join(spec.relative_path);
-        if !source.is_dir() {
-            remove_path_if_exists(&destination)?;
-            continue;
-        }
-        replace_directory_from_cache(&source, &destination)?;
-        persisted += 1;
-    }
-    Ok(persisted)
-}
-
-fn local_build_cache_destination(
-    spec: &LocalBuildCacheSpec,
-    workspace_root: &Path,
-    app_dir: &Path,
-) -> PathBuf {
-    match spec.scope {
-        LocalBuildCacheScope::Workspace => workspace_root.join(spec.relative_path),
-        LocalBuildCacheScope::App => app_dir.join(spec.relative_path),
-    }
-}
-
-fn replace_directory_from_cache(source: &Path, destination: &Path) -> Result<(), String> {
-    remove_path_if_exists(destination)?;
-    std::fs::create_dir_all(destination)
-        .map_err(|e| format!("Failed to create {}: {e}", destination.display()))?;
-    copy_dir_contents(source, destination)
-}
-
-fn remove_path_if_exists(path: &Path) -> Result<(), String> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("Failed to stat {}: {error}", path.display())),
-    };
-
-    if metadata.file_type().is_symlink() || metadata.is_file() {
-        std::fs::remove_file(path)
-            .map_err(|e| format!("Failed to remove {}: {e}", path.display()))?;
-        return Ok(());
-    }
-
-    std::fs::remove_dir_all(path).map_err(|e| format!("Failed to remove {}: {e}", path.display()))
-}
-
 pub(super) fn run_local_build(
     workspace: &Path,
     original_source_root: &Path,
     original_app_dir: &Path,
     stages: &[BuildStage],
     extra_envs: &[(&str, &str)],
+    mut prepare: impl FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
     if !workspace.is_dir() {
         return Err(format!(
@@ -179,7 +70,7 @@ pub(super) fn run_local_build(
     }
 
     if stages.is_empty() {
-        return Ok(());
+        return prepare();
     }
 
     let app_dir_value = workspace.to_string_lossy().to_string();
@@ -187,7 +78,7 @@ pub(super) fn run_local_build(
     let run_shell =
         |cwd: &Path, command: &str, phase: &str, stage_label: &str| -> Result<(), String> {
             let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-lc", command])
+            cmd.args(["-c", command])
                 .current_dir(cwd)
                 .env("TAKO_APP_DIR", &app_dir_value);
             for (key, value) in extra_envs {
@@ -206,6 +97,7 @@ pub(super) fn run_local_build(
             Err(format!("{stage_label} {phase} command failed: {detail}"))
         };
 
+    let mut needs_prepare = true;
     for (index, stage) in stages.iter().enumerate() {
         let stage_label = format_stage_label(index + 1, stage.name.as_deref());
         let stage_cwd = resolve_stage_working_dir_for_local_build(
@@ -223,6 +115,11 @@ pub(super) fn run_local_build(
         {
             let _t = output::timed(&format!("{stage_label} install: {install}"));
             run_shell(&stage_cwd, install, "install", &stage_label)?;
+            needs_prepare = true;
+        }
+        if needs_prepare {
+            prepare()?;
+            needs_prepare = false;
         }
         let run_command = stage.run.trim();
         if run_command.is_empty() {
@@ -236,6 +133,7 @@ pub(super) fn run_local_build(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn summarize_build_stages(custom_stages: &[BuildStage]) -> Vec<String> {
     let mut labels = Vec::new();
     for (stage_number, stage) in custom_stages.iter().enumerate() {
@@ -297,32 +195,4 @@ fn resolve_stage_working_dir_for_local_build(
         format!("{stage_label} working directory '{working_dir}' must stay under the project root")
     })?;
     Ok(workspace.join(relative))
-}
-
-pub(super) fn copy_dir_contents(src: &Path, dst: &Path) -> Result<(), String> {
-    for entry in
-        std::fs::read_dir(src).map_err(|e| format!("Failed to read {}: {e}", src.display()))?
-    {
-        let entry =
-            entry.map_err(|e| format!("Failed to read dir entry in {}: {e}", src.display()))?;
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        let file_type = entry
-            .file_type()
-            .map_err(|e| format!("Failed to inspect {}: {e}", path.display()))?;
-        if file_type.is_dir() {
-            std::fs::create_dir_all(&target)
-                .map_err(|e| format!("Failed to create {}: {e}", target.display()))?;
-            copy_dir_contents(&path, &target)?;
-        } else if file_type.is_file() {
-            std::fs::copy(&path, &target).map_err(|e| {
-                format!(
-                    "Failed to copy {} to {}: {e}",
-                    path.display(),
-                    target.display()
-                )
-            })?;
-        }
-    }
-    Ok(())
 }

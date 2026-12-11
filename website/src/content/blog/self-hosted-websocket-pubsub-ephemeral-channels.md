@@ -21,12 +21,12 @@ That distinction is useful when your product already knows how to recover its cu
 
 Completion, payment, and audit records still belong in your app database. An ephemeral update saying “finished” can vanish during a disconnect. Your application must be able to discover the finished record independently. Even durable channel replay is a short delivery buffer rather than permanent product history.
 
-| Behavior | Durable channel | Ephemeral channel |
-| --- | --- | --- |
-| Message storage | Stored before fanout | Events stay in process memory |
-| Reconnect recovery | Replay within retained history | Future live events only |
-| Message ID | Replay cursor | Empty string |
-| Slow subscriber | Can use retained replay | Skips events evicted from the live buffer |
+| Behavior           | Durable channel                | Ephemeral channel                         |
+| ------------------ | ------------------------------ | ----------------------------------------- |
+| Message storage    | Stored before fanout           | Events stay in process memory             |
+| Reconnect recovery | Replay within retained history | Future live events only                   |
+| Message ID         | Replay cursor                  | Empty string                              |
+| Slow subscriber    | Can use retained replay        | Skips events evicted from the live buffer |
 
 Each active ephemeral channel has a **64-message buffer**. It is a small bounded fanout buffer, not a queue for future subscribers. If no subscriber is connected, publishing does not save the event for later. When the last subscriber disconnects, the channel's buffer is released. A slow subscriber skips events that have already been evicted.
 
@@ -85,10 +85,10 @@ For a client-side React component:
 import { useChannel } from "tako.sh/react";
 
 export function LivePulses({ token }: { token: string }) {
-  const { messages, status, send } = useChannel<{ at: number }>(
-    "live-pulses",
-    { transport: "ws", authorization: token },
-  );
+  const { messages, status, send } = useChannel<{ at: number }>("live-pulses", {
+    transport: "ws",
+    authorization: token,
+  });
   const latest = messages.at(-1);
 
   return (

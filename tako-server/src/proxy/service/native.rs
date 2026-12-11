@@ -118,6 +118,36 @@ pub(super) async fn reject(session: &mut Session, status: u16) -> Result<bool> {
     Ok(true)
 }
 
+/// Keep the recipient active while its dispatcher performs the socket round trip.
+pub(crate) async fn invoke_network_backend(
+    backend: crate::lb::Backend,
+    app: &str,
+    invocation: &tako_core::network::NetworkInvocation,
+) -> tako_core::Response {
+    struct ActiveBackend(crate::lb::Backend);
+    impl Drop for ActiveBackend {
+        fn drop(&mut self) {
+            self.0.request_finished();
+        }
+    }
+    backend.request_started();
+    let backend = ActiveBackend(backend);
+    let instance = backend.0.instance();
+    let Some(endpoint) = instance.endpoint() else {
+        return tako_core::Response::error("destination app has no HTTP runtime");
+    };
+    tako_workflows::network::invoke_http(
+        &format!(
+            "http://{endpoint}{}",
+            tako_core::network::NETWORK_INTERNAL_PATH
+        ),
+        &crate::instances::internal_app_host_for_app_id(app),
+        Some(instance.internal_token()),
+        invocation,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,34 +288,4 @@ mod tests {
         assert!(!request.headers.contains_key("x-tako-internal-token"));
         assert_eq!(request.headers["authorization"], "Bearer app-token");
     }
-}
-
-/// Keep the recipient active while its dispatcher performs the socket round trip.
-pub(crate) async fn invoke_network_backend(
-    backend: crate::lb::Backend,
-    app: &str,
-    invocation: &tako_core::network::NetworkInvocation,
-) -> tako_core::Response {
-    struct ActiveBackend(crate::lb::Backend);
-    impl Drop for ActiveBackend {
-        fn drop(&mut self) {
-            self.0.request_finished();
-        }
-    }
-    backend.request_started();
-    let backend = ActiveBackend(backend);
-    let instance = backend.0.instance();
-    let Some(endpoint) = instance.endpoint() else {
-        return tako_core::Response::error("destination app has no HTTP runtime");
-    };
-    tako_workflows::network::invoke_http(
-        &format!(
-            "http://{endpoint}{}",
-            tako_core::network::NETWORK_INTERNAL_PATH
-        ),
-        &crate::instances::internal_app_host_for_app_id(app),
-        Some(instance.internal_token()),
-        invocation,
-    )
-    .await
 }

@@ -43,7 +43,7 @@ Hosted media platforms make image delivery an external platform contract. Tako m
 | Where transforms run | Hosted media platform                           | Your `tako-server`                             |
 | URL host             | Media service domain or configured media host   | Your app route                                 |
 | Source control       | Media platform integration policy               | App-configured source and transform allowlists |
-| Storage model        | Platform-managed or configured origin storage   | Public local paths or allowed remote sources |
+| Storage model        | Platform-managed or configured origin storage   | Public local paths or allowed remote sources   |
 | Best fit             | Full media pipeline and global delivery product | App-owned images on self-hosted apps           |
 
 None of that makes one side universally better. It just changes the tradeoff. If images are one infrastructure need inside a self-hosted app, Tako keeps the moving parts close to the app that knows the policy.
@@ -116,7 +116,7 @@ The same pattern shows up elsewhere in Tako. Secrets are delivered through the r
 | ------------------------------------------------------------------------------------------------------------------ | ---------------------- |
 | Digital asset management, upload workflows, video, rich transformation catalogs, and global managed media delivery | Cloudinary or ImageKit |
 | A simple hosted image CDN for a team that does not want to operate media transforms                                | Cloudinary or ImageKit |
-| Public thumbnails, avatars, product photos, and local app assets on a self-hosted VPS app     | Tako                   |
+| Public thumbnails, avatars, product photos, and local app assets on a self-hosted VPS app                          | Tako                   |
 | One deploy surface for app code, routing, TLS, secrets, workflows, channels, static files, and image resizing      | Tako                   |
 
 Tako is the open-source Cloudinary alternative only in the slice that many app developers need first: public image resizing on the server they already own. It is trying to make the common case boring enough that you do not need to bolt on another service just to crop an avatar.

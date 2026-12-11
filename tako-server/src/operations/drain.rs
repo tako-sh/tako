@@ -228,11 +228,9 @@ impl crate::ServerState {
         // readiness must not extend the requested drain window, so the wait ends
         // at the cleanup deadline and the report keeps cleanup pending for the
         // observer, which retries once the spawn has released the gate.
-        let spawns_settled =
-            match tokio::time::timeout_at(cleanup_deadline, self.spawn_gate.write()).await {
-                Ok(guard) => Some(guard),
-                Err(_) => None,
-            };
+        let spawns_settled = tokio::time::timeout_at(cleanup_deadline, self.spawn_gate.write())
+            .await
+            .ok();
         self.workflows.begin_server_drain();
         let apps: Vec<_> = self
             .app_manager

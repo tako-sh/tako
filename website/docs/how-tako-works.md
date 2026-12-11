@@ -38,7 +38,7 @@ Deploys build locally and roll out on every mapped server:
 7. Roll new instances into traffic and drain old instances.
 8. Finalize `current` and prune old or excess releases.
 
-Native releases run from the prepared artifact. Container releases upload source, then the server builds the configured container file with Podman and runs the image on a private loopback port.
+Native releases run from the prepared artifact. For container releases, the client ships a built image or names a registry image. Podman runs it on a private loopback port.
 
 ## Runtime Model
 

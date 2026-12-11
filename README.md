@@ -37,21 +37,24 @@ tako dev
 tako dev --tunnel
 ```
 
-Set up a deployment host:
+On the Linux server, install Tako and copy the one-time pairing token from the terminal.
+
+```bash
+curl -fsSL https://tako.sh/install-server.sh | sudo sh
+```
+
+On your workstation, create the network, paste the token at the server-add prompt, and check readiness.
 
 ```bash
 tako network create production
-tako network server add ubuntu@203.0.113.10 --network production --name edge
-tako network list
-# Custom public ports:
-tako network server add ubuntu@203.0.113.10 --network production --http-port 8080 --https-port 8443
+tako network server add --network production --name edge
+tako network status production --json
 ```
 
 Deploy your app:
 
 ```bash
 tako init    # prompts for app name + route, offers wildcard HTTPS setup, writes tako.toml
-tako network server add my-server
 # Optional: Let’s Encrypt wildcard certificates via Cloudflare DNS-01; traffic can stay DNS-only/direct.
 # Use a user or account API token with Zone Read and DNS Write for the matching Cloudflare zone.
 tako credential set ssl.cloudflare --env production --expires-on "in 90 days"

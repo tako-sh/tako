@@ -17,12 +17,16 @@ SERVICE_SETUP = SOURCE[
 
 
 class ServerServiceTests(unittest.TestCase):
-    def run_setup(self, *, active=False, restart=True, enable_fails=False, manager="systemd"):
+    def run_setup(self, *, active=False, restart=True, enable_fails=False, manager="systemd", enrolled=True, handoff=False):
         with tempfile.TemporaryDirectory() as tmp:
+            if enrolled:
+                (Path(tmp) / "native-network.json").touch()
             log = Path(tmp) / "systemctl.log"
             result = subprocess.run(
                 ["sh", "-eu"],
                 input=IS_ENABLED + """
+can_handoff_pairing_token() { [ -n "$TAKO_PAIRING_TOKEN_FILE" ]; }
+issue_pairing_token() { printf 'issued\\n' >> "$TEST_SYSTEMCTL_LOG"; }
 systemctl() {
   printf '%s\\n' "$*" >> "$TEST_SYSTEMCTL_LOG"
   case "$1" in
@@ -40,6 +44,8 @@ systemctl() {
                 env={
                     **os.environ,
                     "SERVICE_MANAGER": manager,
+                    "TAKO_HOME": tmp,
+                    "TAKO_PAIRING_TOKEN_FILE": str(Path(tmp) / "token") if handoff else "",
                     "TAKO_RESTART_SERVICE": "1" if restart else "0",
                     "TEST_SERVICE_ACTIVE": "1" if active else "0",
                     "TEST_ENABLE_FAILS": "1" if enable_fails else "0",
@@ -51,6 +57,18 @@ systemctl() {
             )
             calls = log.read_text().splitlines() if log.exists() else []
             return result, calls
+
+    def test_unpaired_host_starts_only_pairing_then_issues_token(self):
+        result, calls = self.run_setup(enrolled=False, handoff=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["daemon-reload", "enable --now tako-pairing-complete.path",
+                                 "enable tako-pairing.service", "restart tako-pairing.service", "issued"])
+
+    def test_unattended_host_requires_a_protected_handoff(self):
+        result, calls = self.run_setup(enrolled=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["daemon-reload"])
+        self.assertIn("TAKO_PAIRING_TOKEN_FILE", result.stdout)
 
     def test_default_install_enables_stopped_service_before_starting(self):
         result, calls = self.run_setup()

@@ -1,6 +1,7 @@
 use super::*;
 use crate::isolation::fixture::TestDataDir as TempDir;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn native_deploy_keeps_previous_release_on_failed_commit_and_restart() {
     if !python3_ok() || !python3_can_bind_loopback_tcp() {
@@ -125,14 +126,14 @@ server.serve_forever()
     let manifest = release("v2").join("app.json");
     let original = std::fs::read_to_string(&manifest).unwrap();
     let mut metadata: Value = serde_json::from_str(&original).unwrap();
-    metadata["workflow_worker_main"] = serde_json::json!("missing-worker");
+    metadata["native"]["workers"]["default"] = serde_json::json!({"command":{"executable":"missing-worker","args":[]},"workers":0,"concurrency":1});
     std::fs::write(&manifest, metadata.to_string()).unwrap();
     let workflow_error = state.handle_command(deploy("v2")).await;
     assert!(
         workflow_error
             .error_message()
             .unwrap()
-            .contains("Go worker binary not found")
+            .contains("missing-worker")
     );
     assert_eq!(app.version(), "v1");
     std::fs::write(manifest, original).unwrap();
@@ -365,6 +366,7 @@ fn deploy_rejects_duplicate_routes() {
     assert!(error.contains("duplicate route 'app.localhost'"));
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn native_deploy_must_stop_previous_compose_even_without_http_instances() {
     let temp = TempDir::new().unwrap();
@@ -540,6 +542,7 @@ async fn deploy_uses_prepared_ssl_credentials_when_start_payload_omits_token() {
     assert_eq!(resolved, prepared_ssl);
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn failed_deploy_does_not_persist_ssl_credentials() {
     let temp_dir = TempDir::new().unwrap();
@@ -593,8 +596,7 @@ async fn failed_deploy_does_not_persist_ssl_credentials() {
     let Response::Error { message, .. } = response else {
         panic!("expected invalid release to be rejected");
     };
-    // CodeQL[rust/cleartext-logging]: this isolated deploy fixture supplies no app secrets; assertions print test responses.
-    assert!(message.contains("empty main field"), "got: {message}");
+    assert!(message.contains("Deploy failed"));
     assert_eq!(state.state_store.get_ssl(app_id).unwrap(), None);
 }
 
@@ -711,8 +713,8 @@ async fn deploy_rejects_protocol_mismatch_before_registering_app() {
         release_dir.join("app.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "protocol_version": tako_core::PROTOCOL_VERSION + 1,
-            "runtime": "bun",
-            "main": "index.ts",
+            "release_kind": "container",
+            "container_image": "docker.io/library/alpine:latest",
             "idle_timeout": 300,
         }))
         .unwrap(),
@@ -761,20 +763,6 @@ fn private_route_domains_prefer_self_signed_certs() {
 fn public_route_domains_do_not_prefer_self_signed_certs() {
     assert!(!should_use_self_signed_route_cert("api.example.com"));
     assert!(!should_use_self_signed_route_cert("example.com"));
-}
-
-#[test]
-fn bun_runtime_has_install_script() {
-    let runtime = tako_runtime::runtime_def_for("bun", None).unwrap();
-    let install = runtime.package_manager.install.as_deref().unwrap();
-    assert!(install.contains("bun install --production"));
-}
-
-#[test]
-fn node_runtime_uses_npm_install_script() {
-    let runtime = tako_runtime::runtime_def_for("node", None).unwrap();
-    let install = runtime.package_manager.install.as_deref().unwrap();
-    assert!(install.contains("npm"));
 }
 
 #[tokio::test]
@@ -846,14 +834,11 @@ async fn list_releases_reports_the_sdk_recorded_in_each_manifest() {
             .join(version);
         std::fs::create_dir_all(&release).unwrap();
         std::fs::write(release.join("release.tar.zst"), b"original").unwrap();
-        write_release_manifest(&release, "bun", "index.ts", &[], None, 300);
+        let mut manifest = serde_json::json!({});
         if let Some(sdk) = sdk {
-            let path = release.join("app.json");
-            let mut manifest: Value =
-                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             manifest["sdk"] = sdk;
-            std::fs::write(&path, manifest.to_string()).unwrap();
         }
+        std::fs::write(release.join("app.json"), manifest.to_string()).unwrap();
     }
 
     let Response::Ok { data } = state
@@ -900,7 +885,17 @@ async fn deploy_clients_cannot_add_a_route_overlapping_another_app_environment()
     let app_id = "shop/staging";
     let release = crate::release::app_release_root(temp.path(), app_id, "v1");
     std::fs::create_dir_all(&release).unwrap();
-    write_release_manifest(&release, "node", "index.js", &["true"], None, 300);
+    std::fs::write(
+        release.join("app.json"),
+        serde_json::json!({
+            "protocol_version": tako_core::PROTOCOL_VERSION,
+            "release_kind": "container",
+            "container_image": "docker.io/library/alpine:latest",
+            "idle_timeout": 300,
+        })
+        .to_string(),
+    )
+    .unwrap();
     retain_test_release(&release);
     let config = AppConfig {
         name: "shop".into(),

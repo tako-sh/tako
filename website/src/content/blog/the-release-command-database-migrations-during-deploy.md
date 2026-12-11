@@ -5,6 +5,8 @@ description: "Tako now runs a one-shot release command on the leader server befo
 image: 1136e24f6f83
 ---
 
+> This article describes the original shell-based release command. Current native releases package the hook as a Linux executable. For a Bun migration, set `release = "migrations/run.ts"` and include any SQL files the script reads in `[build].include`. The builder compiles the hook and the leader runs it directly. See the [deployment guide](/docs/deployment/).
+
 Every team that runs a deploy tool against a real database hits the same wall. You ship code that expects a new column. The rolling update starts. Instance #1 boots on the new schema, instance #2 is still on the old one, and for thirty seconds your two-server cluster is serving requests against two different mental models of the table. Welcome to the migration race.
 
 The fix has always been the same: run the migration **once**, in **one place**, **before** any new instance starts taking traffic. That primitive is now built into Tako.

@@ -1,605 +1,350 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::build::{BuildAdapter, PresetGroup};
-use crate::config::BuildStage;
+use tako_core::native_release::{NativeRelease, NativeTarget};
+
+use crate::build::{BuildAdapter, BunDependencies};
+use crate::config::{BuildStage, TakoToml};
 use crate::output;
 
 use super::super::cache::{
-    ArtifactCachePaths, artifact_cache_paths, artifact_cache_paths_for_manifest,
-    artifact_cache_temp_path, load_valid_cached_artifact, persist_cached_artifact,
-    remove_cached_artifact_files,
+    ArtifactCachePaths, artifact_cache_paths_for_manifest, artifact_cache_temp_path,
+    load_valid_cached_artifact, persist_cached_artifact, remove_cached_artifact_files,
 };
-use super::super::format::{
-    format_artifact_cache_hit_message_for_output, format_artifact_cache_invalid_message,
-    format_artifact_ready_message, format_artifact_ready_message_for_output,
-    format_build_artifact_message, format_build_artifact_success, format_build_completed_message,
-    format_build_stages_summary_for_output, format_path_relative_to,
-    format_prepare_artifact_message, format_prepare_artifact_success, format_runtime_probe_message,
-    format_runtime_probe_success, format_size, should_use_local_build_spinners,
-};
+use super::super::format::format_size;
+use super::super::manifest::{DeployArchiveManifest, detect_release_sdk};
 use super::super::task_tree::{ArtifactBuildGroup, DeployTaskTreeController};
-use super::runtime_version::{
-    resolve_runtime_version_from_workspace, resolve_runtime_version_from_workspace_quiet,
-    save_package_manager_version_to_manifest, save_runtime_version_to_manifest,
-};
-use super::{
-    copy_dir_contents, local_build_cache_root, persist_local_build_caches,
-    restore_local_build_caches, run_local_build, summarize_build_stages,
-};
+use super::native::{executable_paths, generate_js, release_roles};
+use super::run_local_build;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build_target_artifacts(
     project_dir: &Path,
     source_root: &Path,
+    snapshot: &Path,
+    dependencies: Option<&BunDependencies>,
     cache_dir: &Path,
-    app_manifest_bytes: &[u8],
+    manifest: &mut DeployArchiveManifest,
     version: &str,
-    runtime_tool: &str,
+    runtime: BuildAdapter,
+    bun_version: Option<&str>,
+    main: &str,
+    config: &TakoToml,
+    env: &str,
     target_groups: &[ArtifactBuildGroup],
-    resolved_stages: &[BuildStage],
-    include_patterns: &[String],
-    exclude_patterns: &[String],
-    asset_roots: &[String],
-    pinned_runtime_version: Option<&str>,
-    package_manager_tool: Option<&str>,
+    server_workflow_targets: &BTreeSet<(String, Option<&str>)>,
+    secret_names: &[String],
+    stages: &[BuildStage],
+    excludes: &[String],
+    assets: &[String],
     task_tree: Option<DeployTaskTreeController>,
 ) -> Result<HashMap<String, PathBuf>, String> {
-    let has_multiple_targets = target_groups.len() > 1;
+    let inputs = serde_json::to_vec(manifest).map_err(|error| error.to_string())?;
     let mut artifacts = HashMap::new();
-    let runtime_adapter = BuildAdapter::from_id(runtime_tool).unwrap_or(BuildAdapter::Unknown);
-    let runtime_version_tool = runtime_adapter.version_probe_tool();
+    let mut pending_dependencies = dependencies;
+    for (index, group) in target_groups.iter().enumerate() {
+        let label = &group.build_target_label;
+        let target = [
+            NativeTarget::LinuxX86_64Glibc,
+            NativeTarget::LinuxAarch64Glibc,
+        ]
+        .into_iter()
+        .find(|target| target.label() == label)
+        .ok_or_else(|| format!("Unsupported executable target '{label}'"))?;
+        let cache_paths =
+            artifact_cache_paths_for_manifest(cache_dir, version, Some(label), &inputs);
 
-    for target_group in target_groups.iter().cloned() {
-        let build_target_label = target_group.build_target_label;
-        let cache_target_label = target_group.cache_target_label;
-        let build_cache_root = local_build_cache_root(project_dir, &cache_target_label);
-        let display_target_label = target_group.display_target_label.as_deref();
-        let tree_target_label = display_target_label.unwrap_or("shared target").to_string();
-        let use_local_build_spinners =
-            task_tree.is_none() && should_use_local_build_spinners(output::is_interactive());
-        let stage_summary = summarize_build_stages(resolved_stages);
-        if let Some(stage_summary_message) =
-            format_build_stages_summary_for_output(&stage_summary, display_target_label)
-        {
-            tracing::debug!("{}", stage_summary_message);
-        }
-
-        let build_dir = project_dir.join(".tako/build");
-        crate::build::cleanup_workdir(&build_dir);
-        {
-            let _t = output::timed("Build dir setup");
-            crate::build::create_workdir(source_root, &build_dir)
-                .map_err(|e| format!("Failed to create build dir: {e}"))?;
-            if runtime_adapter.preset_group() == PresetGroup::Js {
-                crate::build::symlink_node_modules(source_root, &build_dir)
-                    .map_err(|e| format!("Failed to symlink node_modules: {e}"))?;
-            }
-        }
-        let workspace = build_dir.clone();
-        let app_dir_in_workspace = match project_dir.strip_prefix(source_root) {
-            Ok(rel) if !rel.as_os_str().is_empty() => workspace.join(rel),
-            _ => workspace.clone(),
-        };
-
-        match restore_local_build_caches(
-            &build_cache_root,
-            &workspace,
-            &app_dir_in_workspace,
-            runtime_adapter,
-        ) {
-            Ok(restored) if restored > 0 => {
-                tracing::debug!(
-                    "Restored {} local build cache director{} for {}",
-                    restored,
-                    if restored == 1 { "y" } else { "ies" },
-                    cache_target_label
-                );
-            }
-            Ok(_) => {}
+        let cached = match load_valid_cached_artifact(&cache_paths) {
+            Ok(cached) => cached,
             Err(error) => {
-                tracing::warn!(
-                    "Failed to restore local build caches for {}: {}",
-                    cache_target_label,
-                    error
-                );
-            }
-        }
-
-        std::fs::write(workspace.join("app.json"), app_manifest_bytes)
-            .map_err(|e| format!("Failed to write app.json: {e}"))?;
-
-        let runtime_probe_label = format_runtime_probe_message(display_target_label);
-        let runtime_probe_success = format_runtime_probe_success(display_target_label);
-        let runtime_version = if runtime_adapter == BuildAdapter::Unknown {
-            if let Some(task_tree) = &task_tree {
-                task_tree.skip_build_step(&tree_target_label, "probe-runtime", "No runtime");
-            }
-            None
-        } else if let Some(pinned) = pinned_runtime_version {
-            tracing::debug!("Using pinned runtime version {} from tako.toml", pinned);
-            if let Some(task_tree) = &task_tree {
-                task_tree.skip_build_step(
-                    &tree_target_label,
-                    "probe-runtime",
-                    format!("Pinned: {pinned}"),
-                );
-            }
-            Some(pinned.to_string())
-        } else if task_tree.is_some() {
-            if let Some(task_tree) = &task_tree {
-                task_tree.mark_build_step_running(&tree_target_label, "probe-runtime");
-            }
-            let version_result =
-                resolve_runtime_version_from_workspace_quiet(&workspace, runtime_version_tool);
-            match version_result {
-                Ok(version) => {
-                    if let Some(task_tree) = &task_tree {
-                        task_tree.succeed_build_step(
-                            &tree_target_label,
-                            "probe-runtime",
-                            Some(version.clone()),
-                        );
-                    }
-                    Some(version)
-                }
-                Err(error) => {
-                    if let Some(task_tree) = &task_tree {
-                        task_tree.fail_build_step(
-                            &tree_target_label,
-                            "probe-runtime",
-                            error.clone(),
-                        );
-                        task_tree.fail_build_target(&tree_target_label, error.clone());
-                        task_tree.cancel_pending_build_children(&tree_target_label);
-                    }
-                    return Err(error);
-                }
-            }
-        } else if use_local_build_spinners {
-            Some(output::with_spinner(
-                &runtime_probe_label,
-                &runtime_probe_success,
-                || {
-                    let _t = output::timed(&format!(
-                        "Probe {} version in {}",
-                        runtime_version_tool,
-                        workspace.display()
-                    ));
-                    let version =
-                        resolve_runtime_version_from_workspace(&workspace, runtime_version_tool);
-                    if let Ok(v) = &version {
-                        tracing::debug!("Detected {} {}", runtime_version_tool, v);
-                    }
-                    version
-                },
-            )?)
-        } else {
-            tracing::debug!("{}", runtime_probe_label);
-            let _t = output::timed(&format!("Probe {} version", runtime_version_tool));
-            let version = resolve_runtime_version_from_workspace(&workspace, runtime_version_tool)?;
-            drop(_t);
-            tracing::debug!("Detected {} {}", runtime_version_tool, version);
-            Some(version)
-        };
-        let package_manager_version = package_manager_tool.and_then(|tool| {
-            if tool == runtime_tool {
-                return runtime_version.clone();
-            }
-            Some(
-                resolve_runtime_version_from_workspace_quiet(&workspace, tool)
-                    .unwrap_or_else(|_| "latest".to_string()),
-            )
-        });
-
-        let target_label_for_path = if has_multiple_targets {
-            Some(cache_target_label.as_str())
-        } else {
-            None
-        };
-        // Descriptions can change without changing the source-derived release tag.
-        let cache_paths = artifact_cache_paths_for_manifest(
-            cache_dir,
-            version,
-            target_label_for_path,
-            app_manifest_bytes,
-        );
-
-        match load_valid_cached_artifact(&cache_paths) {
-            Ok(Some(cached)) => {
-                tracing::debug!(
-                    "Artifact cache hit: {} ({})",
-                    format_path_relative_to(project_dir, &cached.path),
-                    format_size(cached.size_bytes)
-                );
-                if let Some(task_tree) = &task_tree {
-                    task_tree.skip_build_step(&tree_target_label, "build-artifact", "skipped");
-                    task_tree.skip_build_step(&tree_target_label, "package-artifact", "skipped");
-                    task_tree.append_cached_artifact_step(
-                        &tree_target_label,
-                        Some(format_size(cached.size_bytes)),
-                    );
-                    task_tree.succeed_build_target(
-                        &tree_target_label,
-                        Some(format!("{} (cached)", format_size(cached.size_bytes))),
-                    );
-                } else if has_multiple_targets {
-                    output::bullet(&format_build_completed_message(display_target_label));
-                } else {
-                    output::bullet(&format_artifact_cache_hit_message_for_output(
-                        display_target_label,
-                    ));
-                }
-                for target_label in &target_group.target_labels {
-                    artifacts.insert(target_label.clone(), cached.path.clone());
-                }
-                continue;
-            }
-            Ok(None) => {
-                tracing::debug!("Artifact cache miss, building from source");
-            }
-            Err(error) => {
-                if task_tree.is_none() {
-                    output::warning(&format_artifact_cache_invalid_message(
-                        display_target_label,
-                        &error,
-                    ));
-                } else {
-                    tracing::warn!(
-                        "{}",
-                        format_artifact_cache_invalid_message(display_target_label, &error)
-                    );
-                }
+                tracing::warn!("Invalid artifact cache for {label}: {error}");
                 remove_cached_artifact_files(&cache_paths);
+                None
             }
-        }
-
-        let go_cross_envs: Vec<(&str, String)> = if runtime_adapter.preset_group()
-            == PresetGroup::Go
-        {
-            let goarch =
-                if build_target_label.contains("aarch64") || build_target_label.contains("arm64") {
-                    "arm64"
+        };
+        if let Some(cached) = cached {
+            tracing::debug!(
+                "Executable build cache hit for {label}: {} ({})",
+                cached.path.display(),
+                format_size(cached.size_bytes)
+            );
+            if let Some(tree) = &task_tree {
+                tree.skip_build_step(label, "build-artifact", "Cached");
+                tree.skip_build_step(label, "package-artifact", "Cached");
+                tree.append_cached_artifact_step(label, Some(format_size(cached.size_bytes)));
+                tree.succeed_build_target(label, Some(format_size(cached.size_bytes)));
+            }
+        } else {
+            if let Some(tree) = &task_tree {
+                tree.mark_build_step_running(label, "build-artifact");
+            } else {
+                output::bullet(&format!("Building executable release for {label}"));
+            }
+            let result = (|| {
+                let _timer = output::timed(&format!("Native executable build ({label})"));
+                let directory = super::native::build_tempdir(source_root, "tako-native-build-")?;
+                if let Some(prepared) = pending_dependencies.take() {
+                    prepared
+                        .copy_into(source_root, snapshot)
+                        .and_then(|()| prepared.verify(snapshot))
+                        .map_err(|error| format!("Snapshot prepared Bun dependencies: {error}"))?;
+                }
+                let workspace = if index + 1 == target_groups.len() {
+                    snapshot.to_path_buf()
                 } else {
-                    "amd64"
+                    let workspace = directory.path().join("workspace");
+                    tako_compose::build_context::copy_snapshot(snapshot, &workspace)?;
+                    if let Some(prepared) = dependencies {
+                        prepared
+                            .copy_into(snapshot, &workspace)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    workspace
                 };
-            vec![
-                ("GOOS", "linux".to_string()),
-                ("GOARCH", goarch.to_string()),
-            ]
-        } else {
-            Vec::new()
-        };
-        let extra_envs: Vec<(&str, &str)> = go_cross_envs
-            .iter()
-            .map(|(k, v)| (*k, v.as_str()))
-            .collect();
-
-        let build_result = (|| -> Result<u64, String> {
-            let build_label = format_build_artifact_message(display_target_label);
-            let build_success = format_build_artifact_success(display_target_label);
-            if let Some(task_tree) = &task_tree {
-                task_tree.mark_build_step_running(&tree_target_label, "build-artifact");
-                if let Err(error) = run_local_build(
-                    &workspace,
-                    source_root,
-                    project_dir,
-                    resolved_stages,
-                    &extra_envs,
-                ) {
-                    task_tree.fail_build_step(&tree_target_label, "build-artifact", error.clone());
-                    task_tree.fail_build_target(&tree_target_label, error.clone());
-                    task_tree.cancel_pending_build_children(&tree_target_label);
-                    return Err(error);
+                let app = workspace.join(&manifest.app_dir);
+                let go_env = match (runtime, target) {
+                    (BuildAdapter::Go, NativeTarget::LinuxX86_64Glibc) => &[
+                        ("GOOS", "linux"),
+                        ("GOARCH", "amd64"),
+                        ("GOAMD64", "v1"),
+                        ("CGO_ENABLED", "0"),
+                    ][..],
+                    (BuildAdapter::Go, NativeTarget::LinuxAarch64Glibc) => &[
+                        ("GOOS", "linux"),
+                        ("GOARCH", "arm64"),
+                        ("GOARM64", "v8.0"),
+                        ("CGO_ENABLED", "0"),
+                    ][..],
+                    _ => &[],
+                };
+                let mut envs = vec![("TAKO_BUILD_TARGET", label.as_str())];
+                envs.extend_from_slice(go_env);
+                let go_flags = super::native::go_build_flags();
+                if runtime == BuildAdapter::Go {
+                    envs.push(("GOFLAGS", go_flags.as_str()));
                 }
-                task_tree.succeed_build_step(&tree_target_label, "build-artifact", None);
-            } else if use_local_build_spinners {
-                output::with_spinner(&build_label, &build_success, || {
-                    let _t = output::timed(&format!("Target build ({build_target_label})"));
-                    run_local_build(
-                        &workspace,
-                        source_root,
-                        project_dir,
-                        resolved_stages,
-                        &extra_envs,
-                    )
+                run_local_build(&workspace, source_root, project_dir, stages, &envs, || {
+                    if runtime == BuildAdapter::Bun {
+                        manifest.sdk = detect_release_sdk(runtime.id(), &app, &workspace);
+                        generate_js(&app, config, env, secret_names)?;
+                    }
+                    Ok(())
                 })?;
-            } else {
-                output::bullet(&build_label);
-                let _t = output::timed("Target build");
-                run_local_build(
+                let worker_configurations = server_workflow_targets
+                    .iter()
+                    .filter_map(|(worker_target, name)| (worker_target == label).then_some(*name))
+                    .collect::<Vec<_>>();
+                let native = release_roles(
                     &workspace,
-                    source_root,
-                    project_dir,
-                    resolved_stages,
-                    &extra_envs,
+                    &app,
+                    &manifest.app_dir,
+                    config,
+                    env,
+                    runtime,
+                    bun_version,
+                    main,
+                    target,
+                    &worker_configurations,
                 )?;
-            }
-            if let Some(version) = runtime_version.as_deref() {
-                save_runtime_version_to_manifest(&workspace, version)?;
-            }
-            if let Some(version) = package_manager_version.as_deref() {
-                save_package_manager_version_to_manifest(&workspace, version)?;
-            }
-            match persist_local_build_caches(
-                &build_cache_root,
-                &workspace,
-                &app_dir_in_workspace,
-                runtime_adapter,
-            ) {
-                Ok(persisted) if persisted > 0 => {
-                    tracing::debug!(
-                        "Saved {} local build cache director{} for {}",
-                        persisted,
-                        if persisted == 1 { "y" } else { "ies" },
-                        cache_target_label
-                    );
+                manifest.native = Some(native);
+                if let Some(tree) = &task_tree {
+                    tree.succeed_build_step(label, "build-artifact", None);
+                    tree.mark_build_step_running(label, "package-artifact");
                 }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        "Failed to persist local build caches for {}: {}",
-                        cache_target_label,
-                        error
-                    );
-                }
-            }
-            tracing::debug!("{}", format_build_completed_message(display_target_label));
-
-            let prepare_label = format_prepare_artifact_message(display_target_label);
-            let prepare_success = format_prepare_artifact_success(display_target_label);
-            if let Some(task_tree) = &task_tree {
-                task_tree.mark_build_step_running(&tree_target_label, "package-artifact");
-                if let Err(error) = package_target_artifact(
+                stage_native_release(
                     &workspace,
-                    &app_dir_in_workspace,
-                    asset_roots,
-                    include_patterns,
-                    exclude_patterns,
+                    &directory.path().join("release"),
+                    manifest,
+                    &config.build.include,
+                    excludes,
+                    assets,
                     &cache_paths,
-                    &build_target_label,
-                ) {
-                    task_tree.fail_build_step(
-                        &tree_target_label,
-                        "package-artifact",
-                        error.clone(),
-                    );
-                    task_tree.fail_build_target(&tree_target_label, error.clone());
-                    return Err(error);
-                }
-                Ok(cache_paths
-                    .artifact_path
-                    .metadata()
-                    .map_err(|e| format!("Failed to read artifact metadata: {e}"))?
-                    .len())
-            } else if use_local_build_spinners {
-                output::with_spinner(&prepare_label, &prepare_success, || {
-                    let _t = output::timed(&format!("Artifact packaging ({build_target_label})"));
-                    package_target_artifact(
-                        &workspace,
-                        &app_dir_in_workspace,
-                        asset_roots,
-                        include_patterns,
-                        exclude_patterns,
-                        &cache_paths,
-                        &build_target_label,
-                    )
-                })
-            } else {
-                output::bullet(&prepare_label);
-                let _t = output::timed(&format!("Artifact packaging ({build_target_label})"));
-                package_target_artifact(
-                    &workspace,
-                    &app_dir_in_workspace,
-                    asset_roots,
-                    include_patterns,
-                    exclude_patterns,
-                    &cache_paths,
-                    &build_target_label,
                 )
-            }
-        })();
-        let artifact_size = build_result?;
-
-        if let Some(task_tree) = &task_tree {
-            task_tree.succeed_build_step(
-                &tree_target_label,
-                "package-artifact",
-                Some(format_size(artifact_size)),
-            );
-            task_tree.succeed_build_target(&tree_target_label, Some(format_size(artifact_size)));
-        }
-
-        tracing::debug!(
-            "{}",
-            format_artifact_ready_message_for_output(display_target_label)
-        );
-        tracing::debug!(
-            "{}",
-            format_artifact_ready_message(
-                display_target_label,
-                &format_path_relative_to(project_dir, &cache_paths.artifact_path),
-                &format_size(artifact_size),
-            )
-        );
-        for target_label in &target_group.target_labels {
-            artifacts.insert(target_label.clone(), cache_paths.artifact_path.clone());
-        }
-        if task_tree.is_none() && has_multiple_targets {
-            output::bullet(&format_build_completed_message(display_target_label));
-        }
-
-        crate::build::cleanup_workdir(&build_dir);
-    }
-
-    Ok(artifacts)
-}
-
-pub(super) async fn build_container_target_artifacts(
-    project_dir: &Path,
-    source_root: &Path,
-    cache_dir: &Path,
-    app_manifest_bytes: &[u8],
-    version: &str,
-    target_groups: &[ArtifactBuildGroup],
-    task_tree: Option<DeployTaskTreeController>,
-) -> Result<HashMap<String, PathBuf>, String> {
-    let mut artifacts = HashMap::new();
-
-    for target_group in target_groups.iter().cloned() {
-        let tree_target_label = target_group
-            .display_target_label
-            .as_deref()
-            .unwrap_or("shared target")
-            .to_string();
-        let build_dir = project_dir.join(".tako/build");
-        crate::build::cleanup_workdir(&build_dir);
-
-        if let Some(task_tree) = &task_tree {
-            task_tree.mark_build_step_running(&tree_target_label, "package-artifact");
-        } else {
-            output::bullet(&format_prepare_artifact_message(
-                target_group.display_target_label.as_deref(),
-            ));
-        }
-
-        let result = (|| -> Result<u64, String> {
-            crate::build::create_workdir(source_root, &build_dir)
-                .map_err(|e| format!("Failed to create container build context: {e}"))?;
-            std::fs::write(build_dir.join("app.json"), app_manifest_bytes)
-                .map_err(|e| format!("Failed to write app.json: {e}"))?;
-
-            let target_label_for_path =
-                (target_groups.len() > 1).then_some(target_group.cache_target_label.as_str());
-            let cache_paths = artifact_cache_paths(cache_dir, version, target_label_for_path);
-            package_target_artifact(
-                &build_dir,
-                &build_dir,
-                &[],
-                &["**/*".to_string()],
-                &[],
-                &cache_paths,
-                &target_group.build_target_label,
-            )?;
-            cache_paths
-                .artifact_path
-                .metadata()
-                .map_err(|e| format!("Failed to read artifact metadata: {e}"))
-                .map(|metadata| metadata.len())
-        })();
-
-        crate::build::cleanup_workdir(&build_dir);
-        let artifact_size = match result {
-            Ok(size) => size,
-            Err(error) => {
-                if let Some(task_tree) = &task_tree {
-                    task_tree.fail_build_step(
-                        &tree_target_label,
-                        "package-artifact",
-                        error.clone(),
-                    );
-                    task_tree.fail_build_target(&tree_target_label, error.clone());
+            })();
+            match result {
+                Ok(size) => {
+                    tracing::debug!("Executable artifact for {label}: {}", format_size(size));
+                    if let Some(tree) = &task_tree {
+                        tree.succeed_build_step(label, "package-artifact", Some(format_size(size)));
+                        tree.succeed_build_target(label, Some(format_size(size)));
+                    }
                 }
-                return Err(error);
+                Err(error) => {
+                    if let Some(tree) = &task_tree {
+                        tree.fail_build_target(label, &error);
+                        tree.cancel_pending_build_children(label);
+                    }
+                    return Err(format!("Build executable for {label}: {error}"));
+                }
             }
-        };
-
-        let target_label_for_path =
-            (target_groups.len() > 1).then_some(target_group.cache_target_label.as_str());
-        let cache_paths = artifact_cache_paths(cache_dir, version, target_label_for_path);
-        for target_label in &target_group.target_labels {
-            artifacts.insert(target_label.clone(), cache_paths.artifact_path.clone());
         }
-        if let Some(task_tree) = &task_tree {
-            task_tree.succeed_build_step(
-                &tree_target_label,
-                "package-artifact",
-                Some(format_size(artifact_size)),
-            );
-            task_tree.succeed_build_target(&tree_target_label, Some(format_size(artifact_size)));
+        for host_target in &group.target_labels {
+            artifacts.insert(host_target.clone(), cache_paths.artifact_path.clone());
         }
-        tracing::debug!(
-            "{}",
-            format_artifact_ready_message(
-                target_group.display_target_label.as_deref(),
-                &format_path_relative_to(project_dir, &cache_paths.artifact_path),
-                &format_size(artifact_size),
-            )
-        );
     }
-
     Ok(artifacts)
 }
 
-pub(super) fn merge_assets_locally(
-    workspace_root: &Path,
-    asset_roots: &[String],
+fn stage_native_release(
+    workspace: &Path,
+    staging: &Path,
+    manifest: &DeployArchiveManifest,
+    includes: &[String],
+    excludes: &[String],
+    assets: &[String],
+    cache_paths: &ArtifactCachePaths,
+) -> Result<u64, String> {
+    let native = manifest
+        .native
+        .as_ref()
+        .ok_or("Missing native executable contract")?;
+    stage_native_payload(
+        workspace,
+        staging,
+        &manifest.app_dir,
+        native,
+        includes,
+        excludes,
+        assets,
+    )?;
+    write_archive_manifest(staging, manifest)?;
+    package_target_artifact(staging, cache_paths, native.target.label())
+}
+
+/// Add selected runtime inputs that the source snapshot's ignore rules might
+/// have omitted. The build receives these files and can still replace them.
+pub(super) fn snapshot_native_runtime_files(
+    source: &Path,
+    workspace: &Path,
+    app_dir: &str,
+    includes: &[String],
+    excludes: &[String],
 ) -> Result<(), String> {
-    if asset_roots.is_empty() {
+    if includes.is_empty() {
         return Ok(());
     }
+    let destination = workspace.join(app_dir);
+    let matcher = crate::build::compile_patterns(&destination, excludes, "exclude")
+        .map_err(|error| error.to_string())?;
+    let manifest_path = workspace.join("app.json");
+    crate::build::copy_build_files(source, &destination, includes, |path| {
+        path.is_file()
+            || path == manifest_path.as_path()
+            || matcher
+                .as_ref()
+                .is_some_and(|matcher| matcher.matched_path_or_any_parents(path, false).is_ignore())
+    })
+    .map_err(|error| error.to_string())
+}
 
-    if !workspace_root.is_dir() {
-        return Err(format!(
-            "App directory '{}' does not exist inside build workspace",
-            workspace_root.display()
-        ));
+pub(super) fn stage_native_payload(
+    workspace: &Path,
+    staging: &Path,
+    app_dir: &str,
+    native: &NativeRelease,
+    includes: &[String],
+    excludes: &[String],
+    assets: &[String],
+) -> Result<(), String> {
+    let app = tako_core::native_release::resolve_release_path(workspace, app_dir)?;
+    let destination = staging.join(app_dir);
+    std::fs::create_dir_all(&destination).map_err(|error| error.to_string())?;
+    let matcher = crate::build::compile_patterns(&destination, excludes, "exclude")
+        .map_err(|error| error.to_string())?;
+    let manifest_path = staging.join("app.json");
+    let should_exclude = |path: &Path| {
+        path == manifest_path.as_path()
+            || matcher
+                .as_ref()
+                .is_some_and(|matcher| matcher.matched_path_or_any_parents(path, false).is_ignore())
+    };
+    if !includes.is_empty() {
+        crate::build::copy_build_files(&app, &destination, includes, should_exclude)
+            .map_err(|error| error.to_string())?;
     }
-
-    let public_dir = workspace_root.join("public");
-    std::fs::create_dir_all(&public_dir)
-        .map_err(|e| format!("Failed to create {}: {e}", public_dir.display()))?;
-
-    for asset_root in asset_roots {
-        if asset_root == "public" {
+    for asset in std::iter::once("public").chain(
+        assets
+            .iter()
+            .map(String::as_str)
+            .filter(|path| *path != "public"),
+    ) {
+        if asset == "public"
+            && !app.join(asset).is_dir()
+            && !assets.iter().any(|path| path == "public")
+        {
             continue;
         }
-        let src = workspace_root.join(asset_root);
-        if !src.is_dir() {
+        if crate::build::should_workdir_force_exclude(Path::new(app_dir).join(asset).as_path()) {
             return Err(format!(
-                "Configured asset directory '{}' not found after build.",
-                asset_root
+                "Asset directory '{asset}' is excluded from release archives"
             ));
         }
-        copy_dir_contents(&src, &public_dir)?;
+        let source = tako_core::native_release::resolve_release_path(&app, asset)?;
+        if !source.is_dir() {
+            return Err(format!(
+                "Configured asset directory '{asset}' is missing after build"
+            ));
+        }
+        let target = destination.join(asset);
+        crate::build::copy_build_files(&source, &target, &[], should_exclude)
+            .map_err(|error| error.to_string())?;
+        if asset != "public" {
+            crate::build::copy_build_files(
+                &source,
+                &destination.join("public"),
+                &[],
+                should_exclude,
+            )
+            .map_err(|error| error.to_string())?;
+        }
     }
 
-    Ok(())
+    for relative in executable_paths(native) {
+        if relative == Path::new("app.json")
+            || crate::build::should_workdir_force_exclude(&relative)
+        {
+            return Err(format!(
+                "Executable '{}' is excluded from release archives",
+                relative.display()
+            ));
+        }
+        let source = tako_core::native_release::resolve_release_path(
+            workspace,
+            relative.to_str().ok_or("Executable path must be UTF-8")?,
+        )?;
+        let file = staging.join(relative);
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        std::fs::copy(source, file).map_err(|error| error.to_string())?;
+    }
+    native.validate(staging)
+}
+
+pub(super) fn write_archive_manifest(
+    staging: &Path,
+    manifest: &DeployArchiveManifest,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(manifest).map_err(|error| error.to_string())?;
+    std::fs::write(staging.join("app.json"), bytes).map_err(|error| error.to_string())
 }
 
 pub(super) fn package_target_artifact(
     workspace: &Path,
-    app_dir: &Path,
-    asset_roots: &[String],
-    include_patterns: &[String],
-    exclude_patterns: &[String],
     cache_paths: &ArtifactCachePaths,
     target_label: &str,
 ) -> Result<u64, String> {
-    merge_assets_locally(app_dir, asset_roots)?;
-
     let artifact_temp_path = artifact_cache_temp_path(&cache_paths.artifact_path)?;
-    let artifact_size = crate::build::create_workdir_archive(
-        workspace,
-        &artifact_temp_path,
-        include_patterns,
-        exclude_patterns,
-    )
-    .map_err(|e| format!("Failed to create artifact for {}: {}", target_label, e))?;
+    let artifact_size = crate::build::create_workdir_archive(workspace, &artifact_temp_path)
+        .map_err(|e| format!("Failed to create artifact for {target_label}: {e}"))?;
     tracing::debug!(
         "Artifact size for {}: {}",
         target_label,
         format_size(artifact_size)
     );
 
-    if let Err(error) = persist_cached_artifact(&artifact_temp_path, cache_paths, artifact_size) {
-        let _ = std::fs::remove_file(&artifact_temp_path);
-        let _ = std::fs::remove_file(&cache_paths.metadata_path);
-        return Err(format!(
-            "Failed to persist cached artifact for {}: {}",
-            target_label, error
-        ));
-    }
-
+    persist_cached_artifact(artifact_temp_path, cache_paths, artifact_size).map_err(|error| {
+        format!("Failed to persist cached artifact for {target_label}: {error}")
+    })?;
     Ok(artifact_size)
 }

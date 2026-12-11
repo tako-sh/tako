@@ -45,13 +45,46 @@ revoked.
 
 Tako has one active protocol version. The CLI, server, and every deploy artifact must declare that exact version; compatibility does not negotiate version ranges or capability sets. Deploy artifacts record it as `protocol_version` in `app.json`.
 
-Deploy artifacts may also record the Tako SDK the app is built against as `sdk` in `app.json`: `{ "language", "name", "version" }`, where `language` is `javascript`, `go`, or `rust`. The CLI reads it from the app's dependency files at deploy time: the installed or locked `tako.sh` package, the `tako.sh` requirement in `go.mod` (`(devel)` when a `replace` points at a local directory, or the replacement module and version), or the `tako` crate in `Cargo.lock`. It is omitted when no SDK is found, including prebuilt images, Compose projects, and containers with `container_options.sdk = false`. The server reports it in `list_releases` and never gates on it.
+Deploy artifacts may also record the Tako SDK the app is built against as `sdk` in `app.json`: `{ "language", "name", "version" }`, where `language` is `javascript`, `go`, or `rust`. The CLI reads it from the app's dependency files at deploy time: the version of the installed `tako.sh` package when the JavaScript app declares it, the `tako.sh` requirement in `go.mod` (`(devel)` when a `replace` points at a local directory, or the replacement module and version), or the `tako` crate in `Cargo.lock`. It is omitted when the SDK version is unknown and for prebuilt images, Compose projects, and containers with `container_options.sdk = false`. The server reports it in `list_releases` and never gates on it.
 
-Normal deploys check the CLI/server protocol before parallel deployment starts. After upload, the server checks the artifact again before preparing dependencies, running a release command, synchronizing workflows, or starting app processes. `--force` bypasses only these version gates so an operator can attempt an incompatible deploy; normal validation and readiness checks still apply.
+Normal deploys check the CLI/server protocol before parallel deployment starts. After upload, the server checks the artifact again before validating native executables, preparing container images, running a release hook, synchronizing workflows, or starting app processes. `--force` bypasses only these version gates so an operator can attempt an incompatible deploy; normal validation and readiness checks still apply.
+
+### Native executable releases
+
+A native archive declares `release_kind = "native"` and a required `native`
+object in `app.json`. The object contains a Linux target
+(`linux-x86_64-glibc` or `linux-aarch64-glibc`) and the HTTP command. It can
+also contain a `workers` object keyed by group name and a `hook` command.
+Each command has an archive-relative `executable` and a literal `args` array.
+Each worker group adds `workers` and `concurrency` to its `command`. The optional `server_workers` object supplies replacement group tables keyed by server name. For example,
+a compiled Bun release can point every role at `bin/app`.
+
+The archive root contains `app.json`. The optional `app_dir`, relative to
+the archive root, sets the working directory for every role. Executables
+retain their mode and must resolve inside the archive. Native preparation
+checks the target and every configured executable before the release leader
+runs its hook. Legacy runtime-based native manifests require a rebuild,
+including when the deploy request uses `--force`.
+
+The server injects `TAKO_RELEASE_ROLE` as `http`, `worker`, or `hook` and
+sets `TAKO_INSTANCE_ID` for HTTP. The worker group still comes from
+`TAKO_WORKFLOW_WORKER`. These values are independent of command arguments.
+The bootstrap envelope on fd 3 contains secrets and storage bindings. HTTP
+uses fd 4 for the bound port and authenticates internal health requests as
+before. The native `run_release` management request selects the manifest's
+hook without sending a command line. Container and Compose requests retain
+their existing command and image handling.
+
+The optional `native.bun_version` records the compiler shipped in the
+executable. `server_info.bun_executable_target` reports the Bun standalone
+target the server can run. The x86-64 builder uses the SSE4.2 baseline and
+both Bun targets require glibc 2.28 or later.
 
 The deploy database plan uses one home per network database name, not per app target. A full client may create missing declared SQL or replay databases when exactly one trusted server belongs to the network. Creation publishes a directory record and generation-specific backup key before the release uses the database. Existing records keep their home. With multiple servers, a missing database requires explicit administrator placement; a deploy-only identity cannot create one, choose a different home, or issue a grant. Planning in `deploy --dry-run` reads cached membership and database records, without provisioning or contacting the home. Successful deploy output reports each database actually created once, with name and server.
 
-Release upload plans report `upload_required` and `preparation_required` independently. Reusing a retained archive can skip upload while still requiring `PrepareRelease` to restore production dependencies and container preparation before deployment.
+Container releases declare one of `container_image_id` (the full OCI config digest of a bundled image) or `container_image` (a registry reference). The archive stores each bundled image under `images/<config-digest-hex>.tar`. Compose releases include a service definition with `build` removed. Built services use `tako-bundle/<config-digest-hex>:release`; registry services retain their image reference. Runtime file paths resolve under `app_dir`. The client stages files selected by `build.include` and builds images for the destination Linux architecture. The server verifies and imports those images before activation. Rebuild container and Compose releases created under the old source-based contract.
+
+Release upload plans report `upload_required` and `preparation_required` independently. When the server re-extracts a retained archive, `PrepareRelease` validates the native executables or prepares the container images before activation.
 
 No management command carries secret values. Before a deploy, the CLI publishes its secret drafts and sends `secrets_digest { app, published }` to the leader server, which waits until it holds every published record version (`{ kind, name, revision }`) and returns `{ digest }`: a hash over the app environment's current record versions, deletions included. `PrepareRelease`, `RunRelease`, `PrepareDeploy` and `Deploy` carry that `secrets_digest`. Each target server waits, bounded, until its own digest matches, then opens the values with its own key grants through the local network agent and supplies app secrets, provider credentials (`ssl.cloudflare`) and S3 access keys itself. Clients send bindings without secret parts: S3 storage bindings name their `resource` and the SSL binding carries only the provider; servers drop any secret parts a client sends. A `Deploy` without a digest keeps the secrets and credentials the server last applied. Preparation uses the pinned app secrets, including Compose interpolation on a first deploy, without persisting them; activation persists them after preparation succeeds. Rollback reuses the release's last-applied values. `get_secrets_hash` returns only a hash of the last-applied app secrets.
 
@@ -86,6 +119,36 @@ Tako has two control paths with different trust boundaries.
 The Unix transports use newline-delimited JSON. `tako-socket` caps one frame at 1 MiB. A connection can carry successive request/response pairs; SDK clients may pool and reuse connections. Streaming responses are defined by the owning API.
 
 Management-only commands are rejected on the internal socket. Runtime-only commands are rejected on the management socket. Both paths share `tako_core::Command` so message shapes cannot drift between duplicate enums.
+
+## Installing and pairing a server
+
+An unpaired Linux host exposes only `GET /v0/pairing` (readiness) and
+`POST /v0/pairing` on its bootstrap listener. The installer-issued
+`tako-pair-0.` envelope carries a DNS or IP authority, a SHA-256 fingerprint
+of the host's ML-DSA-65 TLS certificate and a random 256-bit token. The
+workstation verifies the leaf pin and the TLS 1.3 CertificateVerify signature
+with X25519MLKEM768 key exchange before sending the token. Redirects, proxies,
+session resumption and early data are disabled. The management HTTPS and
+WireGuard ports in the prepared membership can differ from the bootstrap endpoint.
+
+The installer atomically replaces the digest of an unclaimed token, which expires
+in ten minutes. A claim records the network, name, workstation device and
+digest of a separately generated 256-bit resume secret. It is durable before
+any server identity leaves the host. A workstation saves its resume secret
+before sending the claim. Concurrent holders of the installer token cannot
+change that binding. The server answers a key-possession challenge and, for
+an online issuer, signs only Begin and Complete messages for its enrollment.
+For a new network the initial snapshot is limited to its creator and this server.
+For an active network the host locks to the issuer it signed Begin for. The
+issuer attests its own current registry and the admitted server using both
+identity keys. The host verifies that attestation, its time and its claim binding
+before it accepts records for replication. The workstation signs the snapshot
+and the claim binding with both its enrolled Ed25519 and ML-DSA-65 keys.
+Installation checks the effective full member, network, server keys and ports
+before persisting `native-network.json`.
+This file closes the pairing exchange and triggers normal service activation,
+including after a reboot. The Corrosion credential `bootstrap-api-token`
+stays local and has an independent lifetime.
 
 ## Internal socket error replies
 

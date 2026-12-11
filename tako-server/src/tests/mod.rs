@@ -46,7 +46,8 @@ fn retain_test_release(release: &Path) {
     std::fs::copy(release.join("app.json"), root.join("app.json")).unwrap();
 }
 
-fn write_release_manifest(
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn write_release_manifest(
     release_dir: &Path,
     runtime: &str,
     main: &str,
@@ -65,58 +66,85 @@ fn write_release_manifest(
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn write_release_manifest_with_app_dir(
     release_dir: &Path,
-    runtime: &str,
+    _runtime: &str,
     main: &str,
     start: &[&str],
-    install: Option<&str>,
+    _install: Option<&str>,
     idle_timeout: u32,
     app_dir: &str,
 ) {
+    let app = release_dir.join(app_dir);
+    std::fs::create_dir_all(&app).unwrap();
+    let mut args = Vec::new();
+    let program = if let Some((program, configured_args)) = start.split_first() {
+        args.extend(configured_args.iter().map(|arg| {
+            if *arg == "{main}" {
+                app.join(main).to_string_lossy().to_string()
+            } else {
+                arg.to_string()
+            }
+        }));
+        if *program == "python3" {
+            args.splice(
+                0..0,
+                ["-c".into(), "exec python3 \"$@\"".into(), "fixture".into()],
+            );
+            "/bin/sh"
+        } else {
+            program
+        }
+    } else {
+        "/bin/false"
+    };
+    let executable = app.join("fixture-http");
+    let source = program
+        .strip_prefix("./")
+        .map_or_else(|| std::path::PathBuf::from(program), |path| app.join(path));
+    std::fs::copy(source, &executable).unwrap();
     let mut manifest = serde_json::json!({
         "protocol_version": tako_core::PROTOCOL_VERSION,
-        "runtime": runtime,
-        "main": main,
+        "release_kind": "native",
+        "native": {
+            "target": tako_core::native_release::NativeTarget::host().unwrap(),
+            "http": {
+                "executable": executable.strip_prefix(release_dir).unwrap(),
+                "args": args,
+            }
+        },
         "idle_timeout": idle_timeout,
         "app_dir": app_dir,
     });
-    if !start.is_empty() {
-        manifest["start"] =
-            serde_json::Value::Array(start.iter().map(|value| (*value).into()).collect());
+    let worker = app.join("fixture-worker");
+    if worker.is_file() {
+        manifest["native"]["workers"]["default"] = serde_json::json!({
+            "command": { "executable": worker.strip_prefix(release_dir).unwrap(), "args": ["600"] },
+            "workers": 0, "concurrency": 10,
+        });
     }
-    if let Some(install) = install {
-        manifest["install"] = install.into();
-    }
-    std::fs::write(
-        release_dir.join("app.json"),
-        serde_json::to_vec_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(release_dir.join("app.json"), manifest.to_string()).unwrap();
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn write_js_workflow_scaffold(release_dir: &Path) {
     write_js_workflow_scaffold_at(release_dir, "");
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn write_js_workflow_scaffold_at(release_dir: &Path, app_dir: &str) {
-    let app_path = if app_dir.is_empty() {
-        release_dir.to_path_buf()
-    } else {
-        release_dir.join(app_dir)
-    };
-    std::fs::create_dir_all(app_path.join("src").join("workflows")).unwrap();
-    std::fs::write(
-        app_path.join("src/workflows/send.ts"),
-        r#"export default defineWorkflow("send", { handler: async () => {} });"#,
-    )
-    .unwrap();
-    std::fs::create_dir_all(app_path.join("node_modules/tako.sh/dist/entrypoints")).unwrap();
-    std::fs::write(
-        app_path.join("node_modules/tako.sh/dist/entrypoints/bun-worker.mjs"),
-        "export default {};",
-    )
-    .unwrap();
+    let app_path = release_dir.join(app_dir);
+    std::fs::create_dir_all(&app_path).unwrap();
+    std::fs::copy("/bin/sleep", app_path.join("fixture-worker")).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn mutate_release_manifest(release_dir: &Path, mutate: impl FnOnce(&mut Value)) {
+    let manifest = release_dir.join("app.json");
+    let mut value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    mutate(&mut value);
+    std::fs::write(manifest, value.to_string()).unwrap();
 }
 
 fn socket_ready(path: &Path) -> bool {
@@ -189,19 +217,23 @@ fn server_json_log_format_includes_release_identity_fields() {
 }
 
 fn write_test_release_archive(archive_path: &Path) {
+    let release = TempDir::new().unwrap();
+    std::fs::write(
+        release.path().join("app.json"),
+        serde_json::json!({
+            "protocol_version": tako_core::PROTOCOL_VERSION,
+            "release_kind": "container",
+            "container_image": "docker.io/library/alpine:latest",
+            "idle_timeout": 300,
+        })
+        .to_string(),
+    )
+    .unwrap();
     let file = std::fs::File::create(archive_path).unwrap();
     let encoder = zstd::stream::write::Encoder::new(file, 3).unwrap();
     let mut archive = tar::Builder::new(encoder);
-    let manifest = br#"{"protocol_version":0,"runtime":"bun","main":"src/index.ts","idle_timeout":300,"app_dir":""}"#;
-    let mut header = tar::Header::new_gnu();
-    header.set_size(manifest.len() as u64);
-    header.set_mode(0o644);
-    header.set_cksum();
-    archive
-        .append_data(&mut header, "app.json", &mut Cursor::new(manifest))
-        .unwrap();
-    let encoder = archive.into_inner().unwrap();
-    encoder.finish().unwrap();
+    archive.append_dir_all(".", release.path()).unwrap();
+    archive.into_inner().unwrap().finish().unwrap();
 }
 
 fn signal_parent_env_lock() -> &'static Mutex<()> {
@@ -211,6 +243,7 @@ fn signal_parent_env_lock() -> &'static Mutex<()> {
 
 // Install flow tests are covered by e2e tests (e2e/fixtures/javascript/*).
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn python3_ok() -> bool {
     StdCommand::new("python3")
         .arg("--version")
@@ -221,6 +254,7 @@ fn python3_ok() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn python3_can_bind_loopback_tcp() -> bool {
     let Some(port) = pick_free_port() else {
         return false;

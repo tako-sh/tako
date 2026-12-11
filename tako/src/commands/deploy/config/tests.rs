@@ -204,23 +204,53 @@ fn resolve_effective_build_adapter_prefers_runtime_override() {
 }
 
 #[test]
-fn has_bun_lockfile_detects_both_supported_lockfiles() {
+fn explicit_start_ignores_frontend_tooling_and_ancestor_bun_lock() {
     let temp = TempDir::new().unwrap();
-    assert!(!has_bun_lockfile(temp.path()));
+    let project = temp.path().join("apps/native");
+    let workflows = project.join("src/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(project.join("package.json"), r#"{"name":"asset-tooling"}"#).unwrap();
+    std::fs::write(workflows.join("frontend.ts"), "export default {};").unwrap();
+    let mut config = TakoToml {
+        start: vec!["bin/app".into(), "--serve".into()],
+        ..Default::default()
+    };
 
+    let adapter = |config: &TakoToml| {
+        let preset = resolve_build_preset_ref(&project, config).unwrap();
+        resolve_effective_build_adapter(&project, config, &preset).unwrap()
+    };
+
+    assert_eq!(adapter(&config), BuildAdapter::Unknown);
     std::fs::write(temp.path().join("bun.lock"), "").unwrap();
-    assert!(has_bun_lockfile(temp.path()));
+    assert_eq!(adapter(&config), BuildAdapter::Unknown);
+    assert!(!project_needs_workflows(&project, &config));
 
-    std::fs::remove_file(temp.path().join("bun.lock")).unwrap();
-    std::fs::write(temp.path().join("bun.lockb"), "").unwrap();
-    assert!(has_bun_lockfile(temp.path()));
+    config.workflows.base.run = Some(vec!["bin/worker".into()]);
+    assert!(project_needs_workflows(&project, &config));
 }
 
 #[test]
-fn run_bun_lockfile_preflight_skips_when_lockfile_is_missing() {
+fn explicit_start_preserves_a_configured_runtime_or_preset() {
     let temp = TempDir::new().unwrap();
-    let checked = run_bun_lockfile_preflight(temp.path()).unwrap();
-    assert!(!checked);
+    std::fs::write(
+        temp.path().join("package.json"),
+        r#"{"name":"asset-tooling"}"#,
+    )
+    .unwrap();
+    let mut config = TakoToml {
+        start: vec!["bin/app".into()],
+        preset: Some("bun".into()),
+        ..Default::default()
+    };
+    let adapter = |config: &TakoToml| {
+        let preset = resolve_build_preset_ref(temp.path(), config).unwrap();
+        resolve_effective_build_adapter(temp.path(), config, &preset).unwrap()
+    };
+
+    assert_eq!(adapter(&config), BuildAdapter::Bun);
+    config.runtime = Some("go".into());
+    assert_eq!(adapter(&config), BuildAdapter::Go);
 }
 
 #[test]
@@ -431,7 +461,7 @@ fn resolve_deploy_servers_errors_with_hint_when_no_global_servers_exist() {
 
     let err = resolve_deploy_server_names(&config, &servers, "production").unwrap_err();
     assert!(err.contains("No servers have been added"));
-    assert!(err.contains("tako network server add <host>"));
+    assert!(err.contains("tako network server add"));
 }
 
 #[test]
@@ -507,9 +537,4 @@ fn resolve_deploy_server_targets_rejects_invalid_values() {
     let err = resolve_deploy_server_targets(&servers, &["prod-1".to_string()]).unwrap_err();
     assert!(err.contains("invalid targets"));
     assert!(err.contains("sparc"));
-}
-
-#[test]
-fn should_run_bun_lockfile_preflight_runs_for_bun_runtime() {
-    assert!(should_run_bun_lockfile_preflight(BuildAdapter::Bun));
 }

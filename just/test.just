@@ -10,6 +10,8 @@ unit: unit-rust unit-js unit-go
 unit-rust:
     #!/usr/bin/env bash
     set -euo pipefail
+    # Git fixtures must discover their own repository when run from a commit hook.
+    unset $(git rev-parse --local-env-vars)
     # Private state rejects symlink ancestors, including macOS's /var alias.
     TMPDIR=$(cd "${TMPDIR:-/tmp}" && pwd -P)
     export TMPDIR
