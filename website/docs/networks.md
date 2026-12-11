@@ -207,7 +207,7 @@ If the server never answers the WireGuard handshake, `tako ssh` stops after 10 s
 tako connect production
 scp backup.tar edge-a:
 rsync -a ./data/ edge-a:data/
-ssh -L 5432:localhost:5432 edge-a
+ssh -N -L 8080:127.0.0.1:8080 edge-a
 ```
 
 While [connected](#connect-local-applications), the SSH aliases `edge-a` and `edge-a.tako` work with any OpenSSH-based tool, including scp, rsync, sftp, local port forwarding, and VS Code Remote-SSH, without public port 22. Without a connection, use `tako ssh` for a shell or a single command.
@@ -219,7 +219,6 @@ Network SSH keys allow local forwarding (`ssh -L`, `ssh -D`) only to the server'
 ```bash
 tako connect production
 ssh edge-a
-psql -h edge-a -p 5432 -U app app
 curl http://shop.production.tako/
 tako disconnect
 ```
