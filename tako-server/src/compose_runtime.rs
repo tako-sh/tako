@@ -272,7 +272,7 @@ mod tests {
     expose: ["8080"]
     command: ["httpd", "-f", "-p", "8080"]
     environment:
-      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+      FIXTURE_TOKEN: ${FIXTURE_TOKEN:?Set FIXTURE_TOKEN}
     x-tako: {envs: {production: {route: fixture.localhost}}}
 "#,
         )
