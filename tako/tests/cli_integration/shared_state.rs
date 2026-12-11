@@ -9,7 +9,7 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tako_network::api::{RpcResponse, RuntimeResult, SignedRequest};
-use tako_network::corrosion::RegistryStore;
+use tako_network::registry_store::RegistryStore;
 use tako_network::runtime::{RuntimeConfig, RuntimeLimits, ServerRuntime};
 use tako_network::shared::{SharedRecord, SharedSnapshot, SharedStore};
 use tako_network::*;
@@ -233,7 +233,7 @@ impl ApiServer {
             let stop = stop.clone();
             let store = store.clone();
             let drop_publication = drop_publication.clone();
-            let db = directory.path().join("runtime.db");
+            let db = directory.path().join("runtime.redb");
             std::thread::spawn(move || {
                 use openssl::ssl::{SslAcceptor, SslFiletype, SslMethod};
                 let mut tls =
@@ -410,7 +410,7 @@ impl Drop for ApiServer {
 }
 
 #[test]
-fn cached_network_secrets_do_not_block_legacy_key_recovery() {
+fn cached_network_secrets_do_not_block_draft_key_recovery() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
     let server = ApiServer::new();
@@ -434,7 +434,7 @@ fn cached_network_secrets_do_not_block_legacy_key_recovery() {
     ] {
         let project = server.project(name);
         let config = fs::read(project.join("tako.toml")).unwrap();
-        // Model a pre-migration checkout with a key originally stored elsewhere.
+        // Create a local draft before selecting a network.
         fs::write(
             project.join("tako.toml"),
             "name='demo'\n[envs.production]\nroute='demo.example.test'\n",
@@ -458,7 +458,7 @@ fn cached_network_secrets_do_not_block_legacy_key_recovery() {
         server.ok(
             &server.owner_home,
             &project,
-            &["secret", "set", "LEGACY", "--env", "production"],
+            &["secret", "set", "LOCAL", "--env", "production"],
             Some("recovered-local"),
         );
         let local = project.join(".tako/state.local.json");
@@ -473,9 +473,6 @@ fn cached_network_secrets_do_not_block_legacy_key_recovery() {
             }))
             .unwrap(),
         );
-        let legacy = serde_json::to_vec(values).unwrap();
-        fs::write(project.join(".tako/secrets.json"), &legacy).unwrap();
-        fs::remove_file(local).unwrap();
         fs::remove_file(&key_path).unwrap();
         fs::write(project.join("tako.toml"), config).unwrap();
 
@@ -497,21 +494,16 @@ fn cached_network_secrets_do_not_block_legacy_key_recovery() {
             }),
         );
         assert!(key_path.is_file());
-        assert_eq!(
-            fs::read(project.join(".tako/secrets.json")).unwrap(),
-            legacy
-        );
-        server.ok(&server.owner_home, &project, &["secret", "migrate"], None);
         server.ok(
             &server.owner_home,
             &project,
             &["secret", "sync", "--env", "production"],
             None,
         );
-        let migrated: serde_json::Value =
+        let synced: serde_json::Value =
             serde_json::from_slice(&fs::read(project.join(".tako/state.local.json")).unwrap())
                 .unwrap();
-        let env = &migrated["values"]["production"];
+        let env = &synced["values"]["production"];
         let local_key = fs::read_to_string(
             server
                 .owner_home
@@ -519,7 +511,7 @@ fn cached_network_secrets_do_not_block_legacy_key_recovery() {
                 .join(env["key_id"].as_str().unwrap()),
         )
         .unwrap();
-        for (name, expected) in [("LEGACY", "recovered-local"), ("REMOTE", "published")] {
+        for (name, expected) in [("LOCAL", "recovered-local"), ("REMOTE", "published")] {
             let ciphertext = env["app"][name]["value"].as_str().unwrap();
             assert!(
                 super::secret_commands::decrypt_test_secret(ciphertext, &local_key) == expected
@@ -1186,108 +1178,97 @@ fn invitations_and_worktree_secret_publication_use_real_cli_and_pinned_https() {
 
 #[test]
 fn expired_publication_preserves_current_draft_and_requires_explicit_retry() {
-    for legacy in [false, true] {
-        let server = ApiServer::new();
-        let project = server.project("expired-retry");
-        server.ok(
-            &server.owner_home,
-            &project,
-            &["secret", "set", "TOKEN", "--env", "production"],
-            Some("first"),
-        );
-        server.drop_publication.store(true, Ordering::Relaxed);
-        assert!(
-            !server
-                .run(
-                    &server.owner_home,
-                    &project,
-                    &["secret", "sync", "--env", "production"],
-                    None
-                )
-                .status
-                .success()
-        );
-        // Simulate returning after the durable request's fixed retry window.
-        // The draft is edited since that failed attempt; only its current value
-        // should be published when the user explicitly retries.
-        let path = project.join(".tako/state.local.json");
-        let mut state: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        let pending = state["environments"]["production"]["pending"]
-            .as_array_mut()
-            .unwrap();
-        assert_eq!(pending.len(), 1);
-        if legacy {
-            pending[0]["mutation"]
-                .as_object_mut()
-                .unwrap()
-                .remove("expires_at");
-        } else {
-            pending[0]["mutation"]["expires_at"] = serde_json::json!(0);
-        }
-        fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
-        server.ok(
-            &server.owner_home,
-            &project,
-            &["secret", "set", "TOKEN", "--env", "production"],
-            Some("current-draft"),
-        );
-        let before = server.store.0.lock().unwrap().1.clone();
-        let failed = server.run(
-            &server.owner_home,
-            &project,
-            &["secret", "sync", "--env", "production"],
-            None,
-        );
-        assert!(!failed.status.success());
-        assert!(
-            String::from_utf8_lossy(&failed.stderr).contains("retry-expired")
-                || String::from_utf8_lossy(&failed.stdout).contains("retry-expired")
-        );
-        assert_eq!(server.store.0.lock().unwrap().1, before);
-        server.ok(
-            &server.owner_home,
-            &project,
-            &["secret", "sync", "--env", "production", "--retry-expired"],
-            None,
-        );
-        let after = server.store.0.lock().unwrap().1.clone();
-        assert_eq!(after.records.len(), 1);
-        assert_eq!(after.records[0].revision, 2);
-        assert_ne!(after.records[0].id, before.records[0].id);
-        let registry = server.store.0.lock().unwrap().0.clone();
-        let admin = registry
-            .members
-            .iter()
-            .find(|member| member.device_id == registry.network.initial_admin)
-            .unwrap();
-        let keys = LocalDeviceKeys::load(
-            &server
-                .owner_home
-                .join("network-keys")
-                .join(format!("{}.json", admin.request.request_id)),
-        )
+    let server = ApiServer::new();
+    let project = server.project("expired-retry");
+    server.ok(
+        &server.owner_home,
+        &project,
+        &["secret", "set", "TOKEN", "--env", "production"],
+        Some("first"),
+    );
+    server.drop_publication.store(true, Ordering::Relaxed);
+    assert!(
+        !server
+            .run(
+                &server.owner_home,
+                &project,
+                &["secret", "sync", "--env", "production"],
+                None
+            )
+            .status
+            .success()
+    );
+    // Simulate returning after the durable request's fixed retry window.
+    // The draft is edited since that failed attempt; only its current value
+    // should be published when the user explicitly retries.
+    let path = project.join(".tako/state.local.json");
+    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let pending = state["environments"]["production"]["pending"]
+        .as_array_mut()
         .unwrap();
-        let plaintext = after.records[0]
-            .open(&after, &keys, &admin.device_id)
+    assert_eq!(pending.len(), 1);
+    pending[0]["mutation"]["expires_at"] = serde_json::json!(0);
+    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    server.ok(
+        &server.owner_home,
+        &project,
+        &["secret", "set", "TOKEN", "--env", "production"],
+        Some("current-draft"),
+    );
+    let before = server.store.0.lock().unwrap().1.clone();
+    let failed = server.run(
+        &server.owner_home,
+        &project,
+        &["secret", "sync", "--env", "production"],
+        None,
+    );
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("retry-expired")
+            || String::from_utf8_lossy(&failed.stdout).contains("retry-expired")
+    );
+    assert_eq!(server.store.0.lock().unwrap().1, before);
+    server.ok(
+        &server.owner_home,
+        &project,
+        &["secret", "sync", "--env", "production", "--retry-expired"],
+        None,
+    );
+    let after = server.store.0.lock().unwrap().1.clone();
+    assert_eq!(after.records.len(), 1);
+    assert_eq!(after.records[0].revision, 2);
+    assert_ne!(after.records[0].id, before.records[0].id);
+    let registry = server.store.0.lock().unwrap().0.clone();
+    let admin = registry
+        .members
+        .iter()
+        .find(|member| member.device_id == registry.network.initial_admin)
+        .unwrap();
+    let keys = LocalDeviceKeys::load(
+        &server
+            .owner_home
+            .join("network-keys")
+            .join(format!("{}.json", admin.request.request_id)),
+    )
+    .unwrap();
+    let plaintext = after.records[0]
+        .open(&after, &keys, &admin.device_id)
+        .unwrap()
+        .unwrap();
+    let content: tako_network::shared::RecordContent = serde_json::from_slice(&plaintext).unwrap();
+    assert_eq!(&*content.value, "current-draft");
+    let disk: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert!(
+        disk["environments"]["production"]["pending"]
+            .as_array()
             .unwrap()
-            .unwrap();
-        let content: tako_network::shared::RecordContent =
-            serde_json::from_slice(&plaintext).unwrap();
-        assert_eq!(&*content.value, "current-draft");
-        let disk: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert!(
-            disk["environments"]["production"]["pending"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            !serde_json::to_string(&disk)
-                .unwrap()
-                .contains("current-draft")
-        );
-    }
+            .is_empty()
+    );
+    assert!(
+        !serde_json::to_string(&disk)
+            .unwrap()
+            .contains("current-draft")
+    );
 }
 
 #[test]

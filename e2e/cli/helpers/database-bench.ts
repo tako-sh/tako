@@ -1,10 +1,9 @@
 /**
- * Loopback latency of the hosted database protocol against in-process SQLite.
+ * Loopback latency of the hosted database protocol.
  *
  *   cargo build --release -p tako-db --example serve
  *   bun e2e/cli/helpers/database-bench.ts target/release/examples/serve
  */
-import { Database } from "bun:sqlite";
 import { createClient } from "@libsql/client";
 import { connect } from "@tursodatabase/serverless";
 
@@ -18,7 +17,6 @@ const { value } = await server.stdout.getReader().read();
 const config = JSON.parse(new TextDecoder().decode(value).split("\n")[0]!) as {
   url: string;
   authToken: string;
-  path: string;
 };
 
 function report(name: string, samples: number[]): void {
@@ -49,16 +47,6 @@ const libsql = createClient({ url: config.url, authToken: config.authToken });
 await libsql.executeMultiple(`${schema}; ${seed};`);
 const turso = connect({ url: config.url, authToken: config.authToken });
 
-const local = new Database(`${config.path}.local.sqlite`);
-local.run("PRAGMA journal_mode = WAL");
-local.run("PRAGMA synchronous = FULL");
-local.run(schema);
-local.run(seed);
-const point = local.prepare("SELECT id, name, price FROM items WHERE id = ?");
-const hundred = local.prepare("SELECT id, name, price FROM items WHERE id > ? LIMIT 100");
-const insert = local.prepare("INSERT INTO items (name, price) VALUES (?, ?)");
-
-await measure("in process: point select", (i) => point.get((i % 1000) + 1));
 await measure("@libsql/client: point select", (i) =>
   libsql.execute({
     sql: "SELECT id, name, price FROM items WHERE id = ?",
@@ -68,20 +56,17 @@ await measure("@libsql/client: point select", (i) =>
 await measure("@tursodatabase/serverless: point", (i) =>
   turso.get("SELECT id, name, price FROM items WHERE id = ?", (i % 1000) + 1),
 );
-await measure("in process: 100 rows", (i) => hundred.all(i % 900));
 await measure("@libsql/client: 100 rows", (i) =>
   libsql.execute({
     sql: "SELECT id, name, price FROM items WHERE id > ? LIMIT 100",
     args: [i % 900],
   }),
 );
-await measure("in process: insert", (i) => insert.run(`n${i}`, i));
 await measure("@libsql/client: insert", (i) =>
   libsql.execute({ sql: "INSERT INTO items (name, price) VALUES (?, ?)", args: [`n${i}`, i] }),
 );
 
 libsql.close();
 await turso.close();
-local.close();
 server.stdin.end();
 await server.exited;

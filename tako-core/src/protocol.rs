@@ -355,24 +355,19 @@ pub enum Command {
         app: Option<String>,
     },
 
-    /// List a database's restore points and its windows of restorable time.
+    /// List a database's restore points.
     ListDatabaseSnapshots { name: String },
 
-    /// Replace a database with its backed-up state: at the restore point
-    /// `snapshot` (a transaction), at the newest transaction captured at or
-    /// before `at_unix_ms`, or, with neither, at the newest one. The key is
-    /// needed when this server no longer has it (a replacement server).
+    /// Replace a database with the selected backup. The key is needed when
+    /// a replacement server does not already have it.
     RestoreDatabase {
         name: String,
-        #[serde(default)]
-        snapshot: Option<String>,
-        #[serde(default)]
-        at_unix_ms: Option<i64>,
+        target: crate::database::DatabaseRestoreTarget,
         #[serde(default)]
         backup_key_base64: Option<String>,
     },
 
-    /// Run one SQL statement as an administrator, for `tako db shell`.
+    /// Run one SQL statement as an administrator, for `tako db query`.
     QueryDatabase { name: String, sql: String },
 
     /// Read or write one key of a KV store this server hosts, as an

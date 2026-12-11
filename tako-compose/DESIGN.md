@@ -39,7 +39,7 @@ update planner below.
   using their original dependency graph and readiness conditions;
   it never restores database contents. An unchanged dependency stays running.
 - A durable pending marker precedes container changes. The active release,
-  routes, replica overrides, and encrypted credentials commit in one SQLite transaction. Recovery
+  routes, replica overrides, and encrypted credentials commit in one server state transaction. Recovery
   reconciles the committed release, then removes abandoned generations.
 - Cleanup uses exact owned container IDs and labels, never an interpolated
   failed Compose file. Referenced release files remain protected from pruning.

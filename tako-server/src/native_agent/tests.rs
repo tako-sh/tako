@@ -1,12 +1,11 @@
-//! Offline fixtures only: no installed helper, Corrosion, firewall or WG device.
+//! Offline fixtures only: no installed helper, firewall or WireGuard device.
 use super::*;
 use std::{cell::RefCell, rc::Rc};
 use tako_network::{
     Ack, DeviceKind, LocalDeviceKeys, Member, MemberKind, NetworkDescriptor, NetworkId, NodeConfig,
     NodeFiles, Permissions, RegistrySnapshot, Revocation, RevocationId, ServerInfo,
     api::{RpcRequest, RuntimeResult},
-    corrosion::RegistryStore,
-    node_config::protected::Directory,
+    registry_store::RegistryStore,
 };
 
 pub(super) struct Fixture {
@@ -79,7 +78,6 @@ impl Fixture {
                 https_port: 443,
                 https_certificate_pem: None,
                 https_spki_sha256: None,
-                corrosion_ca_certificate_pem: Some(certificate()),
             }),
             permissions: rights,
             approved_by: None,
@@ -108,12 +106,7 @@ impl Fixture {
                 keys: "device-keys.json".into(),
                 https_certificate: "https-fullchain.pem".into(),
                 https_private_key: "https-key.pem".into(),
-                gossip_ca_certificate: "gossip-ca.pem".into(),
-                gossip_certificate: "gossip-fullchain.pem".into(),
-                gossip_private_key: "gossip-key.pem".into(),
-                api_token: "api-token".into(),
             },
-            corrosion_binary_sha256: "5".repeat(64),
             wireguard_listen_port: 51820,
         };
         config.validate().unwrap();
@@ -142,30 +135,6 @@ impl Fixture {
         snapshot.revocations.push(revocation);
     }
 }
-fn certificate() -> String {
-    use openssl::{
-        asn1::Asn1Time,
-        hash::MessageDigest,
-        pkey::PKey,
-        x509::{X509, X509NameBuilder},
-    };
-    let key = PKey::generate_ed25519().unwrap();
-    let mut name = X509NameBuilder::new().unwrap();
-    name.append_entry_by_text("CN", "offline fixture").unwrap();
-    let name = name.build();
-    let mut cert = X509::builder().unwrap();
-    cert.set_version(2).unwrap();
-    cert.set_subject_name(&name).unwrap();
-    cert.set_issuer_name(&name).unwrap();
-    cert.set_pubkey(&key).unwrap();
-    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
-        .unwrap();
-    cert.sign(&key, MessageDigest::null()).unwrap();
-    String::from_utf8(cert.build().to_pem().unwrap()).unwrap()
-}
-
 #[test]
 fn node_config_fullchain_unknown_fields_and_unsafe_paths() {
     let fixture = Fixture::new();
@@ -180,10 +149,8 @@ fn node_config_fullchain_unknown_fields_and_unsafe_paths() {
         "management.sock",
         "local-services-owner.json",
         "local-services-export.lock",
-        "runtime.db-wal",
         "runtime.redb",
         "agent-process-lock",
-        "api-token",
     ] {
         let mut config = fixture.config.clone();
         config.files.keys = name.into();
@@ -288,57 +255,6 @@ fn deploy_clients_are_neither_peers_nor_shell_users() {
     );
 }
 
-#[test]
-fn generated_corrosion_toml_uses_exact_local_api_and_mutual_tls() {
-    let fixture = Fixture::new();
-    let temp = crate::isolation::fixture::private_tempdir();
-    let root = fixture.config.network_dir(temp.path());
-    std::fs::create_dir_all(&root).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let directory = Directory::open(&root, true).unwrap();
-    let (bundle, seeds) =
-        projection::gossip(&fixture.config, &fixture.config.bootstrap, 2).unwrap();
-    assert!(seeds.is_empty()); // The other member is a laptop, never a seed/CA issuer.
-    projection::write_corrosion(
-        &fixture.config,
-        temp.path(),
-        &directory,
-        &fixture.keys,
-        &bundle,
-        &seeds,
-        "offline-fixture-token",
-    )
-    .unwrap();
-    let bytes = directory.read("corrosion.toml", 65536).unwrap();
-    let value: toml::Value = toml::from_str(std::str::from_utf8(&bytes).unwrap()).unwrap();
-    assert_eq!(value["api"]["addr"].as_str(), Some("127.0.0.1:9834"));
-    assert_eq!(
-        value["api"]["authz"]["bearer-token"].as_str(),
-        Some("offline-fixture-token")
-    );
-    assert_eq!(value["gossip"]["plaintext"].as_bool(), Some(false));
-    assert_eq!(
-        value["gossip"]["idle_timeout_secs"].as_integer(),
-        Some(tako_network::corrosion::GOSSIP_IDLE_TIMEOUT_SECS.into())
-    );
-    assert_eq!(
-        value["perf"]["max_sync_backoff"].as_integer(),
-        Some(tako_network::corrosion::MAX_SYNC_BACKOFF_SECS.into())
-    );
-    assert_eq!(value["gossip"]["tls"]["insecure"].as_bool(), Some(false));
-    assert_eq!(
-        value["gossip"]["tls"]["key_file"],
-        value["gossip"]["tls"]["client"]["key_file"]
-    );
-    assert!(
-        value["gossip"]["tls"]["cert_file"]
-            .as_str()
-            .unwrap()
-            .ends_with("gossip-fullchain.pem")
-    );
-}
-
 #[derive(Clone)]
 pub(super) struct MemoryStore(pub(super) Rc<RefCell<RegistrySnapshot>>);
 impl RegistryStore for MemoryStore {
@@ -360,47 +276,12 @@ impl RegistryStore for MemoryStore {
 }
 
 #[test]
-fn monotonic_cache_survives_restart_and_rejects_sql_rollback() {
-    let fixture = Fixture::new();
-    let temp = crate::isolation::fixture::private_tempdir();
-    let original = fixture.config.bootstrap.clone();
-    let shared = Rc::new(RefCell::new(original.clone()));
-    let mut backend = MemoryStore(shared.clone());
-    let known = Rc::new(RefCell::new(original.clone()));
-    let mut guard = store::MonotonicStore::new(
-        backend.clone(),
-        Directory::open(temp.path(), true).unwrap(),
-        known.clone(),
-    );
-    let mut updated = original.clone();
-    fixture.revoke(&mut updated, &fixture.config.server_id);
-    backend.append_revocation(&updated.revocations[0]).unwrap();
-    guard.snapshot().unwrap();
-    let directory = Directory::open(temp.path(), true).unwrap();
-    let persisted: RegistrySnapshot =
-        serde_json::from_slice(&directory.read("known-registry.json", 1 << 20).unwrap()).unwrap();
-    assert_eq!(persisted.revocations.len(), 1);
-    drop(guard);
-    *shared.borrow_mut() = original;
-    let mut restarted =
-        store::MonotonicStore::new(backend, directory, Rc::new(RefCell::new(persisted.clone())));
-    assert!(restarted.snapshot().is_err());
-    assert_eq!(known.borrow().revocations.len(), 1);
-    *shared.borrow_mut() = persisted;
-    restarted.snapshot().unwrap();
-}
-
-#[test]
 fn actual_method_path_and_nonce_are_checked_by_guarded_runtime() {
     use tako_network::runtime::{RuntimeConfig, RuntimeLimits, ServerRuntime};
     let fixture = Fixture::new();
     let temp = crate::isolation::fixture::private_tempdir();
     let snapshot = fixture.config.bootstrap.clone();
-    let guard = store::MonotonicStore::new(
-        MemoryStore(Rc::new(RefCell::new(snapshot.clone()))),
-        Directory::open(temp.path(), true).unwrap(),
-        Rc::new(RefCell::new(snapshot)),
-    );
+    let backend = MemoryStore(Rc::new(RefCell::new(snapshot)));
     let config = RuntimeConfig {
         network: fixture.config.network.clone(),
         server_id: fixture.config.server_id.clone(),
@@ -408,7 +289,7 @@ fn actual_method_path_and_nonce_are_checked_by_guarded_runtime() {
         limits: RuntimeLimits::default(),
     };
     let mut runtime = ServerRuntime::open(
-        guard,
+        backend,
         fixture.keys,
         config,
         &temp.path().join("runtime.redb"),
@@ -440,83 +321,6 @@ fn actual_method_path_and_nonce_are_checked_by_guarded_runtime() {
         runtime
             .handle(signed, "POST", "/v0/network/snapshot", 2)
             .is_err()
-    );
-}
-
-#[test]
-fn compacted_or_omitted_ack_progress_never_blocks_authority_reads() {
-    let fixture = Fixture::new();
-    let mut before = fixture.config.bootstrap.clone();
-    fixture.revoke(&mut before, &fixture.config.server_id);
-    before.acks.push(Ack {
-        revocation: before.revocations[0].id.clone(),
-        server: fixture.config.server_id.clone(),
-        boot: BootId::random().unwrap(),
-    });
-    let mut after = before.clone();
-    after.acks[0].boot = BootId::random().unwrap();
-    store::preserves(&before, &after).unwrap();
-    after.acks.clear();
-    store::preserves(&before, &after).unwrap();
-    after.revocations.clear();
-    assert!(store::preserves(&before, &after).is_err());
-}
-
-#[test]
-fn isolated_repair_config_uses_only_loopback_and_no_gossip_seeds() {
-    use std::os::unix::fs::PermissionsExt;
-    let fixture = Fixture::new();
-    let temp = crate::isolation::fixture::private_tempdir();
-    let root = fixture.config.network_dir(temp.path());
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let directory = Directory::open(&root, true).unwrap();
-    let MemberKind::Server(info) = &fixture.config.bootstrap.members[1].kind else {
-        unreachable!()
-    };
-    let ca = info.corrosion_ca_certificate_pem.as_ref().unwrap();
-    directory
-        .write(&fixture.config.files.gossip_ca_certificate, ca.as_bytes())
-        .unwrap();
-    projection::write_repair_corrosion(&fixture.config, temp.path(), &directory, "test-credential")
-        .unwrap();
-    let text = directory.read("corrosion.toml", 64 * 1024).unwrap();
-    let config: toml::Value = toml::from_str(std::str::from_utf8(&text).unwrap()).unwrap();
-    assert_eq!(config["api"]["addr"].as_str(), Some("127.0.0.1:9834"));
-    assert_eq!(config["gossip"]["addr"].as_str(), Some("[::1]:8787"));
-    assert_eq!(config["gossip"]["client_addr"].as_str(), Some("[::1]:0"));
-    assert!(config["gossip"]["bootstrap"].as_array().unwrap().is_empty());
-    assert_eq!(config["gossip"]["plaintext"].as_bool(), Some(false));
-    assert_eq!(
-        config["gossip"]["idle_timeout_secs"].as_integer(),
-        Some(tako_network::corrosion::GOSSIP_IDLE_TIMEOUT_SECS.into())
-    );
-    assert_eq!(
-        config["perf"]["max_sync_backoff"].as_integer(),
-        Some(tako_network::corrosion::MAX_SYNC_BACKOFF_SECS.into())
-    );
-    assert_eq!(config["gossip"]["tls"]["insecure"].as_bool(), Some(false));
-    assert_eq!(
-        &*directory.read("corrosion-ca.pem", 16 * 1024).unwrap(),
-        ca.as_bytes()
-    );
-    let mut denied = fixture.config.bootstrap.clone();
-    fixture.revoke(&mut denied, &fixture.config.server_id);
-    // No live gossip issuer remains. Local repair does not depend on recovering
-    // positive membership or generating a new issuer to trust.
-    assert!(projection::gossip(&fixture.config, &denied, 3).is_err());
-    let desired = projection::desired(
-        &fixture.config,
-        &fixture.keys,
-        &denied,
-        &super::tests::leases(&denied, 3),
-        3,
-        true,
-    )
-    .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&desired).unwrap()["peers"],
-        serde_json::json!([])
     );
 }
 
@@ -555,16 +359,11 @@ fn guarded_runtime_retries_exact_durable_denial_after_local_store_recovers() {
     let backend = Rc::new(RefCell::new(f.config.bootstrap.clone()));
     let fail = Rc::new(Cell::new(true));
     let open = || {
-        let guard = store::MonotonicStore::new(
+        ServerRuntime::open(
             RecoveringStore {
                 inner: MemoryStore(backend.clone()),
                 fail: fail.clone(),
             },
-            Directory::open(temp.path(), true).unwrap(),
-            Rc::new(RefCell::new(f.config.bootstrap.clone())),
-        );
-        ServerRuntime::open(
-            guard,
             LocalDeviceKeys::load(&key_path).unwrap(),
             RuntimeConfig {
                 network: f.config.network.clone(),
@@ -602,7 +401,7 @@ fn guarded_runtime_retries_exact_durable_denial_after_local_store_recovers() {
     drop(runtime);
     let mut runtime = open();
     assert!(runtime.desired_host_state(3).unwrap().peers.is_empty());
-    fail.set(false); // models isolated loopback SQL becoming available, no WG grant
+    fail.set(false);
     let RpcResponse::Revoked(revocation) = runtime
         .handle(sign(id.clone(), 3), "POST", "/v0/network/revoke", 3)
         .unwrap()
@@ -693,13 +492,13 @@ fn helper_projection_pins_custom_local_ssh_port_during_isolation() {
 }
 
 #[test]
-fn node_config_wireguard_port_accepts_udp443_and_unprivileged_except_gossip() {
+fn node_config_wireguard_port_accepts_udp443_and_unprivileged() {
     let mut config = Fixture::new().config;
-    for port in [443, 1024, 8786, 8788, 51820, u16::MAX] {
+    for port in [443, 1024, 8787, 51820, u16::MAX] {
         config.wireguard_listen_port = port;
         config.validate().unwrap();
     }
-    for port in [0, 22, 53, 80, 442, 444, 1023, 8787] {
+    for port in [0, 22, 53, 80, 442, 444, 1023] {
         config.wireguard_listen_port = port;
         assert!(
             config.validate().is_err(),
@@ -718,13 +517,8 @@ fn trusted_authority_recheck_does_not_replay_or_consume_the_original_nonce() {
     let temp = crate::isolation::fixture::private_tempdir();
     let snapshot = fixture.config.bootstrap.clone();
     let backend = Rc::new(RefCell::new(snapshot.clone()));
-    let guard = store::MonotonicStore::new(
-        MemoryStore(backend.clone()),
-        Directory::open(temp.path(), true).unwrap(),
-        Rc::new(RefCell::new(snapshot.clone())),
-    );
     let mut runtime = ServerRuntime::open(
-        guard,
+        MemoryStore(backend.clone()),
         fixture.keys,
         RuntimeConfig {
             network: fixture.config.network.clone(),

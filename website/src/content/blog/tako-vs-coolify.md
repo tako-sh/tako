@@ -34,7 +34,7 @@ Coolify deserves its popularity. It's the closest thing the self-hosted world ha
 
 The web dashboard is the headline feature. You get a full GUI for managing servers, deploying apps, configuring domains, viewing logs, and setting environment variables. For teams that want visibility without SSH, that's a real advantage. There's even a browser-based terminal.
 
-Service management goes well beyond app deployment. Need Postgres? Click a button. Redis, MongoDB, ClickHouse? Same. Coolify manages 280+ one-click services — from WordPress to Grafana to Plausible Analytics — and handles automated S3 backups for databases. For a solo developer running a handful of apps plus their supporting infrastructure, it can replace several tools at once.
+Service management goes well beyond app deployment. Deploy Redis, MongoDB, or ClickHouse with a few clicks. Coolify manages 280+ one-click services — from WordPress to Grafana to Plausible Analytics — and handles automated S3 backups for databases. For a solo developer running a handful of apps plus their supporting infrastructure, it can replace several tools at once.
 
 The Git integration is solid. Connect GitHub, GitLab, or Bitbucket, and Coolify builds on push with Nixpacks (auto-detects your stack), a Dockerfile, or Docker Compose. PR preview deployments work out of the box.
 
@@ -52,12 +52,12 @@ Tako is CLI-first. Your entire deployment config lives in a single [`tako.toml`]
 tako deploy          # build locally, ship to servers
 tako status          # see what's running
 tako logs -f         # tail logs
-tako secrets set DB_URL=postgres://...
+tako secret set DATABASE_URL --env production
 ```
 
 ### No Docker on the server
 
-Coolify runs everything as Docker containers — your apps, its own services, the databases it manages. That's powerful, but it means Docker is a hard requirement. Coolify itself runs as a Docker Compose stack (PostgreSQL + Redis + Soketi + the Laravel app), so just the platform layer uses meaningful resources before you deploy anything.
+Coolify runs everything as Docker containers — your apps, its own services, the databases it manages. That's powerful, but it means Docker is a hard requirement. Coolify itself runs as a Docker Compose stack with a database, Redis, Soketi, and its Laravel app, so just the platform layer uses meaningful resources before you deploy anything.
 
 Tako's server requirement is a Linux box with SSH. Your app runs as a native process — no Docker daemon, no container overhead, no image layers. The [Pingora proxy](/blog/pingora-vs-caddy-vs-traefik/), process management, and TLS termination are all built into a single Rust binary.
 

@@ -338,7 +338,7 @@ fn error_reply_fixtures_map_to_error_codes() {
 fn bootstrap_fixture_parses() {
     let bootstrap = crate::parse_bootstrap_data(&fixture_text("bootstrap.json")).unwrap();
     assert_eq!(bootstrap.token(), Some("tok-abc"));
-    assert_eq!(bootstrap.secret("DATABASE_URL"), Some("postgres://db/app"));
+    assert_eq!(bootstrap.secret("DATABASE_URL"), Some("libsql://db/app"));
     assert_eq!(bootstrap.secret("API_KEY"), Some("key-123"));
     assert_eq!(bootstrap.secrets().len(), 2);
     let storages: Value = serde_json::to_value(bootstrap.storages()).unwrap();

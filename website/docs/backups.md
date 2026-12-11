@@ -1,13 +1,13 @@
 ---
 title: "Backups"
-description: "Back up Tako-hosted databases continuously with point-in-time restore, and KV stores with encrypted snapshots."
+description: "Back up Tako-hosted databases continuously with restore points, and KV stores with encrypted snapshots."
 ---
 
 Tako backs up the data it hosts. Everything else is yours to protect:
 
 | Data                                                   | Protection                                                                                                                                   | Configure                                             |
 | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| [Hosted databases](/databases/)                        | Continuous encrypted backups: changes every 10 seconds, restorable to any moment of the last 7 days, with daily and on-demand full snapshots | `[envs.<env>].backup.storage` or `[db.<name>].backup` |
+| [Hosted databases](/databases/)                        | Continuous encrypted backups: changes every 10 seconds, with restore points and daily and on-demand full snapshots | `[envs.<env>].backup.storage` or `[db.<name>].backup` |
 | [KV stores](/kv/)                                      | Encrypted snapshots: hourly while changing, before release commands and restores, and on demand                                              | `[envs.<env>].backup.storage` or `[kv.<name>].backup` |
 | Files in `TAKO_DATA_DIR` and `TAKO_SHARED_DATA_DIR`    | Not backed up by Tako; copy them yourself, or keep objects that must survive in an S3 [storage](/storage/)                                   | —                                                     |
 | Compose named volumes, external databases, S3 contents | Protect separately                                                                                                                           | —                                                     |
@@ -27,12 +27,11 @@ backup = { storage = "private_backups" }
 
 ```bash
 tako db backups main --json
-tako db restore main --at 15m
-tako db restore main --snapshot <id>
+tako db restore main
 tako db backup main
 ```
 
-Backups are encrypted with the database's own key, which the network stores for full clients. Any moment of the last 7 days can be restored. Full snapshots, captured daily while the database changes and on demand with `tako db backup`, are kept longer: all from the last 24 hours, then one per day for 7 days and one per week for 4 weeks. See [Databases](/databases/#back-up-and-restore) for the full behavior, import and export, and recovery onto another server.
+Backups are encrypted with the database's own key, which the network stores for full clients. Full snapshots, captured daily while the database changes and on demand with `tako db backup`, are kept longer: all from the last 24 hours, then one per day for 7 days and one per week for 4 weeks. See [Databases](/databases/#back-up-and-restore) for the full behavior, import and export, and recovery onto another server.
 
 ## Configure the destination
 
@@ -73,7 +72,7 @@ Apps retain separate Unix users. Tako grants shared-directory access through the
 ## Recover on a fresh server
 
 1. Enroll the replacement server in the network. Restore access to the app's backup configuration and storage credentials.
-2. Recover each hosted database with `tako db restore <name> --latest --server <new-server>`, and each KV store with `tako kv restore <name> --latest --server <new-server>`. Each keeps its name and points its network record at the new server. A KV store without backups cannot be recovered: once the lost server is removed from the network, `tako kv delete <name>` forgets it, and `tako kv create <name> --server <new-server>` creates an empty one under the same name.
+2. Recover each hosted database with `tako db restore <name> --server <new-server>`, and each KV store with `tako kv restore <name> --latest --server <new-server>`. Each keeps its name and points its network record at the new server. A KV store without backups cannot be recovered: once the lost server is removed from the network, `tako kv delete <name>` forgets it, and `tako kv create <name> --server <new-server>` creates an empty one under the same name.
 3. Deploy the app to the replacement server.
 4. Verify known records and app behavior before sending traffic to the replacement.
 

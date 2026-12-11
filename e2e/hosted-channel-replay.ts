@@ -72,7 +72,7 @@ assert.ok(position(tail[0]!) < position(tail[1]!), "writers must get distinct po
 
 const database = "channel-replay";
 const { rows } = db(
-  "shell",
+  "query",
   database,
   `SELECT id, json_extract(data_json, '$.message') FROM tako_replay_messages
    WHERE app = 'cw-e2e/production' AND channel = 'demo' AND type = 'message'
@@ -93,4 +93,4 @@ assert.equal(record.name, database);
 assert.equal(record.server, home);
 assert.deepEqual(record.status.bindings, [scope]);
 assert.deepEqual(record.status.remote_grants, [scope]);
-console.log(`Hosted channel replay verified through ${home}, ${peer}, and db shell ${database}`);
+console.log(`Hosted channel replay verified through ${home}, ${peer}, and db query ${database}`);

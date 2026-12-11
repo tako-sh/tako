@@ -32,73 +32,40 @@ fn snapshot(f: &Fixture, time: u64) -> ServiceSnapshot {
 }
 
 #[test]
-fn lease_retry_survives_restart_without_same_second_fork() {
+fn lease_survives_restart_without_same_second_fork() {
     let f = Fixture::new();
     let temp = prepared(&f);
     let mut publisher = Publisher::open(&f.config, temp.path()).unwrap();
-    let mut attempted = None;
-    assert!(
-        publisher
-            .publish_with(&f.config, &f.keys, &apps(), 10, |lease| {
-                attempted = Some(lease.clone());
-                Err(AgentError::Timeout)
-            })
-            .is_err()
-    );
+    publisher.renew(&f.config, &f.keys, &apps(), 10).unwrap();
+    let first = publisher.previous.unwrap();
+
     let mut publisher = Publisher::open(&f.config, temp.path()).unwrap();
+    publisher.renew(&f.config, &f.keys, &apps(), 10).unwrap();
+    assert_eq!(publisher.previous.as_ref(), Some(&first));
     publisher
-        .publish_with(&f.config, &f.keys, &apps(), 10, |lease| {
-            assert_eq!(Some(lease), attempted.as_ref());
-            Ok(())
-        })
+        .renew(&f.config, &f.keys, &BTreeSet::new(), 10)
         .unwrap();
+    assert_eq!(publisher.previous.as_ref(), Some(&first));
+
     publisher
-        .publish_with(&f.config, &f.keys, &BTreeSet::new(), 10, |_| {
-            panic!("forked same second")
-        })
+        .renew(&f.config, &f.keys, &BTreeSet::new(), 11)
         .unwrap();
-    publisher
-        .publish_with(&f.config, &f.keys, &BTreeSet::new(), 11, |lease| {
-            assert!(lease.apps.is_empty());
-            assert_eq!(lease.issued_at, 11);
-            Ok(())
-        })
-        .unwrap();
-    assert!(
-        publisher
-            .publish_with(&f.config, &f.keys, &apps(), 10, |_| Ok(()))
-            .is_err()
-    );
+    let next = publisher.previous.as_ref().unwrap();
+    assert!(next.apps.is_empty());
+    assert_eq!(next.issued_at, 11);
+    assert!(publisher.renew(&f.config, &f.keys, &apps(), 10).is_err());
 }
 
 #[test]
-fn leases_renew_at_ten_seconds_and_never_extend_failed_envelopes() {
+fn leases_renew_at_ten_seconds() {
     let f = Fixture::new();
     let temp = prepared(&f);
     let mut publisher = Publisher::open(&f.config, temp.path()).unwrap();
-    publisher
-        .publish_with(&f.config, &f.keys, &apps(), 10, |lease| {
-            assert_eq!(lease.expires_at, 40);
-            Ok(())
-        })
-        .unwrap();
-    publisher
-        .publish_with(&f.config, &f.keys, &apps(), 19, |_| panic!("early renewal"))
-        .unwrap();
-    assert!(
-        publisher
-            .publish_with(&f.config, &f.keys, &apps(), 20, |lease| {
-                assert_eq!(lease.expires_at, 50);
-                Err(AgentError::Timeout)
-            })
-            .is_err()
-    );
-    publisher
-        .publish_with(&f.config, &f.keys, &apps(), 21, |lease| {
-            assert_eq!((lease.issued_at, lease.expires_at), (20, 50));
-            Ok(())
-        })
-        .unwrap();
+    for (now, issued_at, expires_at) in [(10, 10, 40), (19, 10, 40), (20, 20, 50), (21, 20, 50)] {
+        publisher.renew(&f.config, &f.keys, &apps(), now).unwrap();
+        let lease = publisher.previous.as_ref().unwrap();
+        assert_eq!((lease.issued_at, lease.expires_at), (issued_at, expires_at));
+    }
 }
 
 #[test]

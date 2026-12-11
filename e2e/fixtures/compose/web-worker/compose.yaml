@@ -6,9 +6,9 @@ services:
         production:
           route: fixture.localhost
     build: .
+    environment:
+      FIXTURE_TOKEN: ${FIXTURE_TOKEN:?Set FIXTURE_TOKEN}
     depends_on:
-      db:
-        condition: service_healthy
       redis:
         condition: service_healthy
     healthcheck:
@@ -16,18 +16,6 @@ services:
       interval: 1s
       timeout: 2s
       retries: 3
-  db:
-    image: docker.io/library/postgres:17-alpine
-    environment:
-      POSTGRES_USER: app
-      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
-    volumes:
-      - database:/var/lib/postgresql/data
-    healthcheck:
-      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U app"]
-      interval: 1s
-      timeout: 2s
-      retries: 30
   redis:
     image: docker.io/library/redis:7-alpine
     command: [redis-server, --appendonly, "yes"]
@@ -47,5 +35,4 @@ services:
     entrypoint: [sh, -c]
     command: ["while true; do redis-cli -h redis INCR jobs >/dev/null; sleep 1; done"]
 volumes:
-  database:
   redis-data:

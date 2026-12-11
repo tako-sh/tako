@@ -61,8 +61,6 @@ Include the tenant, user, data version, and other authorization-relevant inputs 
 
 Native processes, container workers with an internal socket, and Compose services with `x-tako: { sdk: true }` can use the cache. Standalone HTTP container releases have no internal socket. An app data mount alone does not grant access. Browser code cannot use this cache.
 
-Upgrade the server and SDK together. The new cache starts cold. After every old SDK process has stopped, the old `data/tako/cache.sqlite` and its `-wal` and `-shm` companions can be removed to reclaim their disk space.
-
 ## Choose the right cache
 
 - Use `tako.cache` for disposable backend JSON with a TTL that each server can recompute on its own.

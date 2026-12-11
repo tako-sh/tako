@@ -15,7 +15,9 @@ Run the installer on the server.
 curl -fsSL https://tako.sh/install-server.sh | sudo sh
 ```
 
-It creates the service user, installs verified binaries and native network components, and starts a pairing listener on the configured HTTPS port. Copy the one-time token from the host terminal. An unclaimed token expires after 10 minutes. Rerun the same installer to rotate it. A host that has already joined a network keeps its keys, membership, apps, and data.
+It creates the service user, installs verified binaries and native network components, and starts a pairing listener on the configured HTTPS port. Copy the one-time token from the host terminal. An unclaimed token expires after 10 minutes. Rerun the same installer to rotate it. Reinstalling within the current enrollment format preserves the host's keys, membership, apps, and data.
+
+Hosts enrolled on releases that used SQLite for network state require fresh enrollment. Preserve the old server state and the application data you need before rebuilding the network.
 
 The default endpoint uses the IP address selected by the host's route to the internet. For a server behind NAT, set the reachable HTTPS hostname and port and the WireGuard peer IP and UDP port. Configure the provider and guest firewalls and port forwarding accordingly. This example listens on TCP 8080 and 8443, advertises external HTTPS on TCP 443, and uses UDP 51821 for WireGuard.
 

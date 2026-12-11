@@ -15,7 +15,7 @@ Native management HTTPS requires TLS 1.3 with hybrid X25519/ML-KEM-768 key excha
 
 Tako SSH connections require `mlkem768x25519-sha256`. SSH maintenance needs a server supporting this exchange. Interactive SSH also requires OpenSSH 9.9 or newer on the workstation. SSH host/user keys remain conventional; native SSH additionally requires the post-quantum authenticated outer tunnel.
 
-The server mesh, `tako connect`, and rootless `tako ssh` require an independent 256-bit WireGuard preshared key for each peer pair. Tako distributes it over pinned, authenticated post-quantum HTTPS, renews it every 60 seconds, checks for restart recovery every 10 seconds, and stops peer traffic if it expires after 180 seconds. The server enforces that deadline even if its agent stops. Corrosion runs inside these keyed tunnels. Release archives require both RSA and ML-DSA-65 signatures before installation. Public/browser TLS, public development tunnels, first server bootstrap, and third-party connections retain their own trust boundaries.
+The server mesh, `tako connect`, and rootless `tako ssh` require an independent 256-bit WireGuard preshared key for each peer pair. Tako distributes it over pinned, authenticated post-quantum HTTPS, renews it every 60 seconds, checks for restart recovery every 10 seconds, and stops peer traffic if it expires after 180 seconds. The server enforces that deadline even if its agent stops. Release archives require both RSA and ML-DSA-65 signatures before installation. Public/browser TLS, public development tunnels, first server bootstrap, and third-party connections retain their own trust boundaries.
 
 ## Create a network and enroll a server
 
@@ -135,7 +135,7 @@ The clone brings `tako.toml`, so `tako deploy --env production` uses the network
 
 A client has one of two access levels. A **full** client, the default, can do everything in the network: decrypt shared app secrets, provider credentials, storage credentials, and database keys, deploy any app, invite and revoke clients, add servers, open the `tako` shell, and join the private network with `tako connect`. A **deploy** client, created with one or more `--deploy app/env` scopes, can only release code to those environments: deploy, run the release command, roll back, and read status and releases. It cannot read or change secrets or credentials, read logs, scale, stop, delete, or manage databases, backups, and workflows. It manages over pinned HTTPS and never becomes a WireGuard peer, so `tako connect` and `tako ssh` refuse it. Treat a network as the trust boundary: put people or environments you do not fully trust on a separate network. Network access does not replace application authentication.
 
-Clients contact servers only. Servers replicate membership and encrypted values with Corrosion; clients do not run Corrosion or connect to each other. A join and membership changes refresh the local cache. `network sync` pulls the network state without publishing worktree drafts. `deploy` and `secret sync` also publish that worktree's changes for the selected environment. No background client connection is required.
+Clients contact servers only. Each server persists membership, revocations, and shared records such as encrypted secrets and database locations in its local redb state. Servers pull updates with signed requests over pinned HTTPS, so a server that was down can catch up from a reachable peer. A join and membership changes refresh the local client cache. `network sync` pulls the network state without publishing worktree drafts. `deploy` and `secret sync` also publish that worktree's changes for the selected environment. No background client connection is required.
 
 For a machine that keeps no state between runs, such as a CI runner, create a client identity instead of an invitation:
 
@@ -161,7 +161,7 @@ Network export contains public membership and server trust information. It conta
 
 Network membership grants access according to the device's access level; published secrets are encrypted to authorized device keys. Keep `tako.toml`, including each environment's network ID, in Git. Keep `.tako/` local and ignored. An invitation restores access to the network state, but cannot recover another machine's unpublished drafts. Back up server state and the keys of at least one full client.
 
-See [Secrets](/secrets/) for worktree isolation, publication, and migration from a tracked secret file. Legacy environment-key import/export remains available for migration and explicit recovery; it is no longer the normal new-device workflow.
+See [Secrets](/secrets/) for worktree isolation, publication, and key recovery for local drafts.
 
 ## Recover access
 
@@ -192,7 +192,7 @@ tako network status production --json
 
 Revocation affects only the revoked device. Clients it invited keep their access, because an invitation stays valid once the inviter approved it while still valid; an approval recorded after the inviter's revocation grants nothing. Someone holding a stolen full device can invite a client before you revoke the device, and that client survives the revocation. To cut off everything a device invited, directly or through the clients it invited, add `--include-invited`: `tako network client revoke CLIENT --include-invited --network production`. A device cannot revoke itself, and the last full client cannot be revoked; use [host recovery](#recover-access) when no full client remains.
 
-Revocations merge monotonically: importing or refreshing an older snapshot cannot restore a revoked identity. Offline servers still need to receive the updated state before they enforce it. Revocation prevents access to future secret values after enforcement; it cannot erase plaintext or keys the device already copied. A revoke response can report enforcement as pending; inspect refreshed membership and enforcement acknowledgments rather than assuming every peer has already applied the change. If the response is lost, repeat the same revoke command on the same device. Tako keeps the original request ID and issuer so the retry cannot become a different revocation. An unreachable issuer leaves the attempt pending.
+Revocations merge monotonically: importing or refreshing an older snapshot cannot restore a revoked identity. Offline servers still need to receive the updated state before they enforce it. Revocation prevents access to future secret values after enforcement; it cannot erase plaintext or keys the device already copied. `tako network status` refreshes membership from a reachable server. Enforcement acknowledgments are local to each server. If the response is lost, repeat the same revoke command on the same device. Tako keeps the original request ID and issuer so the retry cannot become a different revocation. An unreachable issuer leaves the attempt pending.
 
 ## SSH without a public port
 
@@ -213,7 +213,7 @@ If the server never answers the WireGuard handshake, `tako ssh` stops after 10 s
 tako connect production
 scp backup.tar edge-a:
 rsync -a ./data/ edge-a:data/
-ssh -L 5432:localhost:5432 edge-a
+ssh -N -L 8080:127.0.0.1:8080 edge-a
 ```
 
 While [connected](#connect-local-applications), the SSH aliases `edge-a` and `edge-a.tako` work with any OpenSSH-based tool, including scp, rsync, sftp, local port forwarding, and VS Code Remote-SSH, without public port 22. Without a connection, use `tako ssh` for a shell or a single command.
@@ -225,7 +225,6 @@ Network SSH keys allow local forwarding (`ssh -L`, `ssh -D`) only to the server'
 ```bash
 tako connect production
 ssh edge-a
-psql -h edge-a -p 5432 -U app app
 curl http://shop.production.tako/
 tako disconnect
 ```
@@ -257,7 +256,7 @@ Public application DNS, certificates, and ingress routes remain separate. A nati
 
 ## Understand replay and maintenance limits
 
-With hosted SQLite, all servers running an app read and write its durable channel history at one database home. Brokers send notifications over the network; a lost notification does not create another copy of the database. Native presence uses expiring in-memory leases, and ephemeral messages reach only live subscribers. Selecting the same database for two apps does not share channel names, rooms or membership between them.
+With hosted channel replay, all servers running an app read and write its durable channel history at one database home. Brokers send notifications over the network; a lost notification does not create another copy of the database. Native presence uses expiring in-memory leases, and ephemeral messages reach only live subscribers. Selecting the same database for two apps does not share channel names, rooms or membership between them.
 
 Automatic creation requires exactly one trusted **server in the network**, regardless of the app's `servers` setting. On larger networks deploy reuses an existing placement; for a missing replay database, choose a home with `tako db create <name> --server <server>` and set `[envs.<env>.channels].db`. A database on another server is available through the private network while its home is reachable; it does not fail over to a replica. See [Channels](/channels/#deploy-replay-storage) for cutover and recovery. [Workflow storage](/workflows/#storage-and-multiple-servers) follows the same rules with `[envs.<env>.workflows].db`; [Compose volumes](/docker-compose/) remain separate.
 

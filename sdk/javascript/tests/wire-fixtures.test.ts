@@ -435,7 +435,7 @@ describe("bootstrap fixture", () => {
     };
     expect(getInternalToken()).toBe("tok-abc");
     const secrets = loadSecrets<Record<string, string>>();
-    expect(secrets["DATABASE_URL"]).toBe("postgres://db/app");
+    expect(secrets["DATABASE_URL"]).toBe("libsql://db/app");
     expect(secrets["API_KEY"]).toBe("key-123");
     expect({ ...getStorageBindings() }).toEqual(envelope.storages);
     const main = loadDb()["main"];

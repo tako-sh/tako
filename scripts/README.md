@@ -27,7 +27,7 @@ Repository scripts used by installers, CI checks, and local development workflow
   - Enrolls `TAKO_SSH_PUBKEY` for both `tako` SSH login and signed remote management.
   - Existing operator SSH and management keys are retained. A new key is installed only when explicitly supplied.
   - Installs a systemd unit with `Type=notify`, `ExecReload=/bin/kill -HUP $MAINPID`, high file-descriptor limits, and capability bounding for bind, app-user switching, and app-process stop capabilities.
-  - Installs required runtime dependencies (including Unix-socket-capable `nc` with `-U` support, sqlite runtime libraries, Linux namespace networking tools `ip`/`iptables`/`sysctl`, and `proto`) via the host package manager when available.
+  - Installs required runtime dependencies (including Unix-socket-capable `nc` with `-U` support, Linux namespace networking tools `ip`/`iptables`/`sysctl`, and `proto`) via the host package manager when available.
   - Falls back to the official `proto` installer if not already present.
 - `check_critical_coverage.sh`: coverage gate for selected critical source files.
 

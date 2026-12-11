@@ -147,7 +147,7 @@ tako secrets sync --env production
 
 [`tako secrets sync`](/docs/cli/) treats the local `.tako/secrets.json` file as the source of truth. For each target environment, Tako decrypts locally using the cached key from iCloud Keychain or `keys/{key_id}`, then sends an `update_secrets` command to `tako-server`.
 
-The server does not write a remote `.env` file. It stores secrets encrypted in SQLite using a per-device key. Fresh app instances and workflow workers receive secrets through the same fd 3 bootstrap envelope described in [the deployment docs](/docs/deployment/). HTTP instances roll. Workflow workers drain and restart. New processes see the new value; old processes finish what they were already doing.
+The server does not write a remote `.env` file. It encrypts secrets with a per-device key and stores the ciphertext in its local state file. Fresh app instances and workflow workers receive secrets through the same fd 3 bootstrap envelope described in [the deployment docs](/docs/deployment/). HTTP instances roll. Workflow workers drain and restart. New processes see the new value; old processes finish what they were already doing.
 
 Deploys use the same model. During [`tako deploy`](/blog/what-happens-when-you-run-tako-deploy/), the CLI asks each server for the app's current secrets hash. If the hash matches, it skips the secrets payload entirely. If the server is new or stale, the deploy includes decrypted secrets and the server stores the update.
 

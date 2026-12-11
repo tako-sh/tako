@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use object_store::ObjectStoreExt as _;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tako_core::{SnapshotReason, StorageBinding, StorageProvider};
+use tako_core::{DatabaseRestoreTarget, SnapshotReason, StorageBinding, StorageProvider};
 
 const ID: &str = "shop";
 const GENERATION: &str = "0123456789abcdef0123456789abcdef";
@@ -96,7 +96,7 @@ async fn create(state: &ServerState, id: &str, bucket: Option<&str>) {
 }
 
 #[tokio::test]
-async fn snapshots_restore_the_contents_they_captured() {
+async fn restore_recovers_the_latest_uploaded_state() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
     create(&state, ID, Some("restore-bucket")).await;
@@ -125,8 +125,7 @@ async fn snapshots_restore_the_contents_they_captured() {
         &state,
         Command::RestoreDatabase {
             name: ID.into(),
-            snapshot: Some(first_id.clone()),
-            at_unix_ms: None,
+            target: DatabaseRestoreTarget::Latest,
             backup_key_base64: None,
         },
     )
@@ -149,38 +148,13 @@ async fn snapshots_restore_the_contents_they_captured() {
     );
 
     // The restore first backed up the contents it replaced.
-    let listed = ok(&state, Command::ListDatabaseSnapshots { name: ID.into() }).await;
     let reasons = snapshot_reasons(&state).await;
     assert_eq!(
         reasons.len(),
         2,
-        "a manual and a pre-restore point: {reasons:?}"
+        "a manual backup and a backup of the replaced contents: {reasons:?}"
     );
     assert!(reasons.contains(&"restore".to_owned()));
-    assert!(
-        listed["windows"][0]["from_transaction"].is_u64(),
-        "the history is restorable to any captured transaction"
-    );
-    let pre_restore = listed["snapshots"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|snapshot| snapshot["reason"] == "restore")
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    ok(
-        &state,
-        Command::RestoreDatabase {
-            name: ID.into(),
-            snapshot: Some(pre_restore),
-            at_unix_ms: None,
-            backup_key_base64: None,
-        },
-    )
-    .await;
-    assert_eq!(count(&state, ID).await, 2);
 
     let status = ok(
         &state,
@@ -196,7 +170,7 @@ async fn snapshots_restore_the_contents_they_captured() {
 }
 
 #[tokio::test]
-async fn restoring_one_snapshot_twice_creates_two_new_replay_timelines() {
+async fn repeated_restores_create_new_replay_timelines() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
     create(&state, ID, Some("replay-epochs")).await;
@@ -218,7 +192,7 @@ async fn restoring_one_snapshot_twice_creates_two_new_replay_timelines() {
         }
     };
     check(query(&state, ID, epochs).await["rows"].clone());
-    let first = ok(
+    ok(
         &state,
         Command::SnapshotDatabase {
             name: ID.into(),
@@ -232,8 +206,7 @@ async fn restoring_one_snapshot_twice_creates_two_new_replay_timelines() {
             &state,
             Command::RestoreDatabase {
                 name: ID.into(),
-                snapshot: Some(first["snapshot"]["id"].as_str().unwrap().into()),
-                at_unix_ms: None,
+                target: DatabaseRestoreTarget::Latest,
                 backup_key_base64: None,
             },
         )
@@ -351,7 +324,7 @@ async fn restoring_releases_running_workflows_within_their_attempt_limits() {
              ('done', 'succeeded', NULL, NULL, 1, 3)",
     )
     .await;
-    let snapshot = ok(
+    ok(
         &state,
         Command::SnapshotDatabase {
             name: ID.into(),
@@ -364,8 +337,7 @@ async fn restoring_releases_running_workflows_within_their_attempt_limits() {
         &state,
         Command::RestoreDatabase {
             name: ID.into(),
-            snapshot: Some(snapshot["snapshot"]["id"].as_str().unwrap().into()),
-            at_unix_ms: None,
+            target: DatabaseRestoreTarget::Latest,
             backup_key_base64: None,
         },
     )
@@ -593,8 +565,7 @@ async fn listings_put_the_newest_restore_point_first() {
         &state,
         Command::RestoreDatabase {
             name: ID.into(),
-            snapshot: None,
-            at_unix_ms: None,
+            target: DatabaseRestoreTarget::Latest,
             backup_key_base64: None,
         },
     )
@@ -646,8 +617,7 @@ async fn snapshots_are_encrypted_with_the_database_key() {
         &state,
         Command::RestoreDatabase {
             name: ID.into(),
-            snapshot: None,
-            at_unix_ms: None,
+            target: DatabaseRestoreTarget::Latest,
             backup_key_base64: Some(BASE64.encode([9u8; 32])),
         },
     )
@@ -718,17 +688,27 @@ async fn release_points_name_the_state_before_each_release() {
         second > first,
         "each point names the state it was recorded at"
     );
-    ok(
+    let rejected = error(
         &state,
         Command::RestoreDatabase {
             name: ID.into(),
-            snapshot: Some(first.to_string()),
-            at_unix_ms: None,
+            target: DatabaseRestoreTarget::Snapshot(first.to_string()),
             backup_key_base64: None,
         },
     )
     .await;
-    assert_eq!(count(&state, ID).await, 0);
+    assert!(rejected.contains("Recover the latest backup"), "{rejected}");
+    let restored = ok(
+        &state,
+        Command::RestoreDatabase {
+            name: ID.into(),
+            target: DatabaseRestoreTarget::Latest,
+            backup_key_base64: None,
+        },
+    )
+    .await;
+    assert_eq!(restored["restored"]["transaction"], second);
+    assert_eq!(count(&state, ID).await, 1);
     // Deployers record only the point before a release; any other reason
     // would let them add full images.
     for reason in [
@@ -1182,74 +1162,7 @@ async fn deleting_a_database_revokes_its_grants() {
 }
 
 #[tokio::test]
-async fn a_time_restores_the_state_the_database_had_then() {
-    let temp = TempDir::new().unwrap();
-    let state = state(&temp);
-    create(&state, ID, Some("time-bucket")).await;
-    query(&state, ID, "CREATE TABLE items (name TEXT)").await;
-    query(&state, ID, "INSERT INTO items VALUES ('good')").await;
-    // A release point captures and uploads what the database has so far.
-    let point = || Command::SnapshotDatabase {
-        name: ID.into(),
-        reason: SnapshotReason::Release,
-        app: None,
-    };
-    ok(&state, point()).await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    let good_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    query(&state, ID, "INSERT INTO items VALUES ('bad')").await;
-    ok(&state, point()).await;
-    assert_eq!(count(&state, ID).await, 2);
-
-    let restored = ok(
-        &state,
-        Command::RestoreDatabase {
-            name: ID.into(),
-            snapshot: None,
-            at_unix_ms: Some(good_at),
-            backup_key_base64: None,
-        },
-    )
-    .await;
-    assert!(restored["restored"]["transaction"].as_u64().is_some());
-    assert!(
-        restored["restored"]["captured_at_unix_ms"]
-            .as_i64()
-            .unwrap()
-            <= good_at
-    );
-    assert_eq!(count(&state, ID).await, 1);
-    // The latest state now is the restored one.
-    ok(
-        &state,
-        Command::RestoreDatabase {
-            name: ID.into(),
-            snapshot: None,
-            at_unix_ms: None,
-            backup_key_base64: None,
-        },
-    )
-    .await;
-    assert_eq!(count(&state, ID).await, 1);
-    let early = error(
-        &state,
-        Command::RestoreDatabase {
-            name: ID.into(),
-            snapshot: None,
-            at_unix_ms: Some(0),
-            backup_key_base64: None,
-        },
-    )
-    .await;
-    assert!(early.contains("that early"), "{early}");
-}
-
-#[tokio::test]
-async fn shell_statements_cannot_leave_a_transaction_open() {
+async fn queries_cannot_leave_a_transaction_open() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
     create(&state, ID, None).await;
@@ -1472,28 +1385,15 @@ async fn reset_empties_a_database_after_a_safety_copy() {
         "the reset dropped the table"
     );
     assert_eq!(snapshot_reasons(&state).await, ["restore"]);
-    // The restore point before the reset restores the contents.
-    let listed = ok(&state, Command::ListDatabaseSnapshots { name: ID.into() }).await;
-    let snapshot = listed["snapshots"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|snapshot| snapshot["reason"] == "restore")
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    ok(
-        &state,
-        Command::RestoreDatabase {
-            name: ID.into(),
-            snapshot: Some(snapshot),
-            at_unix_ms: None,
-            backup_key_base64: None,
-        },
+    let previous = rusqlite::Connection::open_with_flags(
+        state.databases.database_dir(ID).join("previous.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
-    .await;
-    assert_eq!(count(&state, ID).await, 1);
+    .unwrap();
+    let saved: String = previous
+        .query_row("SELECT name FROM items", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(saved, "gone");
 }
 
 #[tokio::test]
@@ -1635,8 +1535,7 @@ async fn a_copy_left_by_a_move_stops_publishing_snapshots() {
         &new,
         Command::RestoreDatabase {
             name: ID.into(),
-            snapshot: None,
-            at_unix_ms: None,
+            target: DatabaseRestoreTarget::Latest,
             backup_key_base64: Some(key()),
         },
     )
@@ -1659,13 +1558,12 @@ async fn a_copy_left_by_a_move_stops_publishing_snapshots() {
     assert_eq!(manual, 1, "only the snapshot taken before the move");
     // The new copy still snapshots.
     query(&new, ID, "INSERT INTO items VALUES ('new')").await;
-    let taken = ok(&new, snapshot(SnapshotReason::Manual)).await;
+    ok(&new, snapshot(SnapshotReason::Manual)).await;
     ok(
         &new,
         Command::RestoreDatabase {
             name: ID.into(),
-            snapshot: Some(taken["snapshot"]["id"].as_str().unwrap().into()),
-            at_unix_ms: None,
+            target: DatabaseRestoreTarget::Latest,
             backup_key_base64: None,
         },
     )
@@ -1717,8 +1615,7 @@ async fn a_new_copy_backs_up_nothing_until_it_is_restored() {
         &new,
         Command::RestoreDatabase {
             name: ID.into(),
-            snapshot: None,
-            at_unix_ms: None,
+            target: DatabaseRestoreTarget::Latest,
             backup_key_base64: Some(key()),
         },
     )
@@ -1774,8 +1671,7 @@ async fn a_copy_that_lost_the_database_stops_capturing() {
         &new,
         Command::RestoreDatabase {
             name: ID.into(),
-            snapshot: None,
-            at_unix_ms: None,
+            target: DatabaseRestoreTarget::Latest,
             backup_key_base64: Some(key()),
         },
     )
@@ -1840,8 +1736,7 @@ async fn a_failed_move_leaves_the_old_copy_snapshotting() {
         &new,
         Command::RestoreDatabase {
             name: ID.into(),
-            snapshot: None,
-            at_unix_ms: None,
+            target: DatabaseRestoreTarget::Latest,
             backup_key_base64: Some(BASE64.encode([9u8; 32])),
         },
     )
@@ -1883,8 +1778,7 @@ async fn deleting_a_database_fences_its_snapshots_from_a_copy_that_holds_them() 
         &target,
         Command::RestoreDatabase {
             name: ID.into(),
-            snapshot: None,
-            at_unix_ms: None,
+            target: DatabaseRestoreTarget::Latest,
             backup_key_base64: None,
         },
     )
@@ -1975,8 +1869,7 @@ async fn moves_resume_and_abandoned_moves_give_the_snapshots_back() {
     create(&new, ID, Some("abandon-bucket")).await;
     let restore = || Command::RestoreDatabase {
         name: ID.into(),
-        snapshot: None,
-        at_unix_ms: None,
+        target: DatabaseRestoreTarget::Latest,
         backup_key_base64: Some(key()),
     };
     ok(&new, restore()).await;
@@ -2159,13 +2052,13 @@ async fn interrupted_work_directories_are_removed_once_stale() {
     let now = std::time::SystemTime::now();
     // A directory an operation may still be using stays.
     assert_eq!(
-        crate::databases::backups::remove_stale_work_dirs(&root, now),
+        crate::databases::work::remove_stale_work_dirs(&root, now),
         0
     );
     assert!(root.join("restore-left-behind").exists());
     let tomorrow = now + std::time::Duration::from_secs(25 * 60 * 60);
     assert_eq!(
-        crate::databases::backups::remove_stale_work_dirs(&root, tomorrow),
+        crate::databases::work::remove_stale_work_dirs(&root, tomorrow),
         1
     );
     assert!(!root.join("restore-left-behind").exists());
@@ -2266,7 +2159,7 @@ async fn transfers_still_receiving_chunks_keep_their_work_directory() {
     .await;
     let now = std::time::SystemTime::now();
     assert_eq!(
-        crate::databases::backups::remove_stale_work_dirs(&root, now),
+        crate::databases::work::remove_stale_work_dirs(&root, now),
         0
     );
     assert!(dirs[0].path().exists());

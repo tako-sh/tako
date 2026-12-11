@@ -127,7 +127,13 @@ impl Spawner {
             loop {
                 tokio::select! {
                     result = &mut write, if !written => {
-                        result.map_err(InstanceError::SpawnError)?;
+                        // A fast exit can close fd 3 before the readiness reader
+                        // reports the exit and captures the startup output.
+                        if let Err(error) = result
+                            && error.kind() != std::io::ErrorKind::BrokenPipe
+                        {
+                            return Err(InstanceError::SpawnError(error));
+                        }
                         written = true;
                     }
                     result = &mut ready => return result,

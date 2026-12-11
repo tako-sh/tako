@@ -1,6 +1,6 @@
 //! Snapshot backups of KV stores. SQLite databases are backed up
-//! continuously instead (see [`super::backups`]), which also owns the
-//! scheduler, disk-space reservations and work directories these use.
+//! continuously with [`super::backups`]. Both share disk-space reservations
+//! and work directories.
 //!
 //! A snapshot is a verified export of the store, compressed with zstd and
 //! encrypted with the store's backup key, then
@@ -25,12 +25,12 @@ use tako_core::{
 };
 use tako_db::DatabaseId;
 
-use super::backups::{SpaceReservation, WorkDir, fresh_work_dir, sha256_file};
 use super::encryption::{decrypt_backup_file, encrypt_backup_file};
 use super::now_unix_secs;
 use super::objects::{
     METADATA_TIMEOUT, backup_store, download_object, put_json_object, upload_file, with_deadline,
 };
+use super::work::{SpaceReservation, WorkDir, fresh_work_dir, sha256_file};
 use crate::ServerState;
 use crate::state_store::StoredDatabase;
 
@@ -995,7 +995,7 @@ pub(crate) async fn list_command(
     let snapshots: Vec<DatabaseSnapshot> =
         list(&stored).await?.iter().map(Snapshot::listed).collect();
     // A KV store has no continuous history to restore into.
-    Ok(serde_json::json!({"database": stored.name, "windows": [], "snapshots": snapshots}))
+    Ok(serde_json::json!({"database": stored.name, "snapshots": snapshots}))
 }
 
 /// Which snapshots retention keeps: the newest overall, the newest one a

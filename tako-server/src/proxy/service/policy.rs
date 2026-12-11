@@ -288,7 +288,6 @@ impl TakoProxy {
                 session,
                 &bindings,
                 &paths.tako.join("storages/objects"),
-                &paths.app,
             )
             .await;
         }

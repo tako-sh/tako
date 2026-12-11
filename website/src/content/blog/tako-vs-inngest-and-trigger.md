@@ -15,7 +15,7 @@ The difference is where the engine lives.
 | --------------------- | ------------------------------------------- | ------------------------------------------- | ------------------------------------- |
 | **Deployment model**  | SaaS (self-host available)                  | SaaS (self-host available)                  | Embedded in your app's server         |
 | **Durable primitive** | `step.run`, `sleep`, `waitForEvent`         | `retry.onThrow`, `wait.for`, schedules      | `ctx.run`, `ctx.sleep`, `ctx.waitFor` |
-| **Queue storage**     | Hosted (self-host: multi-service stack)     | Hosted (self-host: Postgres + Redis + more) | Per-app SQLite file on your VPS       |
+| **Queue storage**     | Hosted (self-host: multi-service stack)     | Hosted (self-host: database and Redis)      | Tako-hosted database on your VPS       |
 | **Billing unit**      | Per execution (~$0.00005/exec on Pro)       | Per-second compute + per-run                | None — runs on a box you already own  |
 | **Free tier**         | 50k executions / month                      | $5 monthly credits                          | Unlimited                             |
 | **Self-host effort**  | Separate stack (queue, executor, state, UI) | Docker Compose or Helm stack                | Zero — it's already in `tako-server`  |
@@ -33,7 +33,7 @@ If you want a hosted workflow platform with dashboards, observability tooling, a
 
 ### It's not a service — it's a feature
 
-Inngest and Trigger.dev are workflow platforms. Even self-hosted, you're running _another system_ next to your app: Inngest self-hosting is a multi-service install (event API, runner, executor, state store, dashboard); Trigger.dev's self-host is Postgres + Redis + web + workers wired together with Docker Compose or a Helm chart. That's fine — it's what a full workflow platform requires.
+Inngest and Trigger.dev are workflow platforms. Even self-hosted, you're running _another system_ next to your app: Inngest self-hosting is a multi-service install (event API, runner, executor, state store, dashboard). A self-hosted Trigger.dev deployment uses a database, Redis, a web service, and workers wired together with Docker Compose or a Helm chart. That's fine — it's what a full workflow platform requires.
 
 Tako's workflow engine lives inside `tako-server`, the same process that already runs your app's HTTP proxy, TLS, and scale-to-zero supervision. Run state lives in a Tako-hosted SQLite database that deploy creates for the app. The worker is a subprocess. The protocol is a Unix socket. There is no second thing to deploy, monitor, or upgrade — [`tako deploy`](/blog/what-happens-when-you-run-tako-deploy/) ships your HTTP handlers and your `workflows/*.ts` files in the same release.
 

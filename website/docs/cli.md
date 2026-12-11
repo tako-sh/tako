@@ -26,7 +26,7 @@ Use `tako <command> --help` or the connected MCP tool's schema for the exact arg
 
 App-scoped commands that honor `-c`: `agents`, `mcp`, `init`, `dev`, `run`, `logs`, `deploy`, `release`, `delete`, `secret`, `credential`, `storage`, `db`, `kv`, `generate`, and project-context `scale`, `status`, and `doctor`.
 
-Preview changes with `--dry-run` on `agents`, `deploy`, `scale`, `delete`, `connect`, `disconnect`, `ssh`, `secret sync`, `secret migrate`, `secret clear`, `db create/backup/restore/import/export/delete`, `kv create/backup/restore/import/export/delete`, and `workflow retry/cancel`. Network membership commands also support previews, including server add, revoke, remove, drain, and resume. Read-only commands still report their results.
+Preview changes with `--dry-run` on `agents`, `deploy`, `scale`, `delete`, `connect`, `disconnect`, `ssh`, `secret sync`, `secret clear`, `db create/backup/restore/import/export/delete`, `kv create/backup/restore/import/export/delete`, and `workflow retry/cancel`. Network membership commands also support previews, including server add, revoke, remove, drain, and resume. Read-only commands still report their results.
 
 The selected config file supplies environment networks in `[envs.<env>].network`; its parent directory determines the project root and local `.tako/` state. Config files in the same directory have independent network settings but share secret drafts; unpublished drafts cannot move to another app or network. See [alternate configurations](/secrets/#use-an-alternate-configuration).
 
@@ -203,7 +203,7 @@ tako deploy --env production --dry-run --json
 
 Uses the environment's [network](#choosing-a-network) and records its ID in `[envs.<env>].network` in the selected TOML config; in an interactive terminal it offers to add a server when that network has none yet. Builds locally, uploads artifacts over signed HTTP management, prepares every mapped server, runs the optional release command on the leader, rolls instances, and finalizes the release. Before the release command, it snapshots each bound [hosted database](/databases/) that changed and has backups configured. `--env` defaults to `production`. `development` is reserved for `tako dev`. Deploy requires the CLI, server, and release artifact to use the same protocol version; a mismatch fails before release commands, workflows, or app processes start. `--force` attempts the deploy despite a mismatch but does not skip normal validation or readiness checks. It is separate from `--yes`, which only skips confirmation.
 
-On a network with exactly one trusted server, a full client creates missing declared app SQLite databases and, for a channel-capable release without a selected backend, the generated replay database. It reports each new name and home once. A successful `--json` deploy lists these in `created_databases` (`name`, `server`); an empty list means it created none. With several trusted servers, use `tako db create <name> --server <server>` to place a missing database; for replay, set `[envs.<env>.channels].db` to that name. A restricted deploy client needs a full client to provision database access first. See [Deploy Replay Storage](/channels/#deploy-replay-storage).
+On a network with one trusted server, a full client's deploy creates missing app SQLite databases and provisions generated databases for workflows and channel replay when the release needs them. Deploy records generated runtime bindings in the selected config file and reports each new database's name and home. A successful `--json` deploy lists these in `created_databases` (`name`, `server`); an empty list means it created none. With several trusted servers, use `tako db create <name> --server <server>` to place a missing database; for replay, set `[envs.<env>.channels].db` to that name. A restricted deploy client needs a full client to provision database access first. See [Deploy Replay Storage](/channels/#deploy-replay-storage).
 
 `--dry-run --json` previews database creations (`create_databases`) and the selected replay database (`channel_database`, with `name`, `server`, and `implicit` when present) from cached network state. `channel_replay_unprovisioned` is true when a deploy-only client finds no replay database to use. It does not create anything, grant access, build, or deploy. In particular, a cached plan is not confirmation that every server currently has the required grants or that its database is reachable.
 
@@ -331,7 +331,6 @@ tako secret rm <NAME> [--env <env>] [--yes]
 tako secret list
 tako secret sync [--env <env>] [--network <alias-or-id>] [--retry-expired]
 tako secret clear --env <env> [--yes]
-tako secret migrate
 tako secret key export [--env <env>]
 tako secret key import [--env <env>] [--passphrase]
 ```
@@ -342,9 +341,7 @@ Secrets are app-facing values delivered to SDKs. Values are encrypted in ignored
 
 Secret state retains the current value per key and versioned deletions. Pending publication requests expire after seven days; `--retry-expired` explicitly replaces expired requests with the current local drafts as new changes. Review the drafts first, since they can overwrite remote changes to those keys.
 
-`secret migrate` validates the original environment keys, writes local state, and removes the old `.tako/secrets.json` after retaining an ignored recovery copy. Commit the tracked file's deletion. Historical commits remain unchanged. See [Secrets](/secrets/) for conflicts, worktrees, and recovery.
-
-`secret key import` can recover the original environment key before local drafts are merged with the cached network state. It accepts an exported key through a masked prompt or stdin; use `--passphrase --env <env>` to derive the original key from its passphrase instead. It rejects keys that cannot decrypt existing values. An invitation restores access to published values, but does not recover unpublished drafts or legacy environment keys.
+`secret key import` can recover the original environment key before local drafts are merged with the cached network state. It accepts an exported key through a masked prompt or stdin; use `--passphrase --env <env>` to derive the original key from its passphrase instead. It rejects keys that cannot decrypt existing values. An invitation grants access to published values. Recover unpublished drafts with their original environment key.
 
 Expiry accepts `YYYY-MM-DD` or `in N days`. Leave it blank for no expiry. Deploy fails on expired selected-environment secrets and warns when they expire within 30 days.
 
@@ -360,8 +357,6 @@ tako credential list
 Running `tako credential` without a subcommand lists credentials. Set and remove prompt for an environment when `--env` is omitted; non-interactive use requires `--env`.
 
 Provider credentials are Tako-owned runtime credentials, not app secrets. The supported name is `ssl.cloudflare`, which powers Let's Encrypt DNS-01 and Cloudflare Origin CA. Credentials are encrypted in the local state and the network state, never exposed to app code, and published by `tako secret sync` or deploy. Running processes receive the new bindings on deploy.
-
-Earlier releases also accepted `postgres_url`. It can no longer be set; remove a leftover one with `tako credential rm postgres_url`. Channels and workflows keep their state in [hosted databases](/databases/).
 
 ## Storage
 
@@ -381,13 +376,13 @@ tako db create <name> [--server <server>]
 tako db list
 tako db ls
 tako db status [<name>]
-tako db shell <name> [<sql>]
+tako db query <name> <sql>
 tako db migration new <name> [--binding <binding>]
 tako db migration list [<database>] [--local]
 tako db migration apply [<database>] [--local]
 tako db backup <name>
 tako db backups <name>
-tako db restore <name> (--latest|--snapshot <id>|--at <time>) [--server <server>] [-y|--yes]
+tako db restore <name> [--server <server>] [-y|--yes]
 tako db import <name> <file> [-y|--yes]
 tako db export <name> <file>
 tako db reset <name> [--local] [--force] [-y|--yes]
@@ -401,9 +396,9 @@ tako db rm ...
 
 `migration new` creates `migrations/[<binding>/]<YYYYMMDDHHMMSS>_<slug>.sql` from the current UTC time (or the next number no migration in the folder uses) and the name, lowercased with other characters replaced by `_`; `--binding` is required when the project binds several names. `migration list` reports the [migrations](/databases/#migrations) each bound database has yet to apply, and `migration apply` applies them, as deploys do; both take an optional database name, and `--local` acts on the development files. `reset` empties a database after a safety snapshot and re-applies the project's migrations; it refuses a database the `production` environment binds without `--force`, and `--local` resets the development file.
 
-`shell` runs one statement when `<sql>` is given and otherwise reads statements from stdin, with `.tables`, `.schema [table]`, and `.quit` in an interactive terminal. Results stop at 1,000 rows and 8 MiB. Each statement commits on its own, so `BEGIN` is rejected. Hosted databases are backed up continuously. `backup` captures a full snapshot now; `backups` lists the window of time the database can be restored to and its restore points with their reason (`full snapshot`, `manual full snapshot`, `before release`, `before migrations`, `before restore`). `restore` replaces the database with its backed-up state: `--at <time>` the newest capture at or before a local time (`2026-11-23 10:15`), an RFC 3339 time, or an age (`15m`, `2h`, `1d`); `--snapshot <id>` a restore point; `--latest` the newest state uploaded. It first backs up the contents it replaces as a `before restore` point. With `--server` it recovers the database onto another server, which becomes its server, and removes the new copy again if the restore fails (keeping the backups); a move that stopped after its restore is finished by running the same command again; the old copy stops uploading backups: at once if its server is up, otherwise once that server is back and sees the move. `import` replaces the database with a local SQLite file; `export` writes a consistent copy and refuses to overwrite an existing file. `delete` removes the database file, its backups, its network records, its `tako.toml` entries, and copies an unfinished move left on other servers of the network. It refuses while apps on the database's server bind it, and revokes grants to app environments on other servers after naming them in a warning. `delete --server <server>` removes only the copy `restore --server` left on an old server, keeping the database, its record, and its backups. `restore`, `import`, `reset`, and `delete` ask for confirmation; non-interactive runs need `--yes`.
+`query` runs one SQL statement and prints the result. Results stop at 1,000 rows and 8 MiB. Each statement commits on its own, so `BEGIN` is rejected. Hosted databases are backed up continuously. `backup` captures a full snapshot now; `backups` lists backups with their reason (`full snapshot`, `manual full snapshot`, `before release`, `before migrations`, `before restore`). `restore` recovers the latest uploaded backup on the current server. For a lost primary, pass `--server <server>` to recover onto another enrolled server and make it the database’s home. Redeploy apps that bind the database to give them the new server and credentials. If recovery fails, Tako removes the new copy and keeps its backups. If recovery succeeds and the network record update fails, run the same command again to finish the move. `import` replaces the database with a local SQLite file; `export` writes a consistent copy and refuses to overwrite an existing file. `delete` removes the database file, its backups, its network records, its `tako.toml` entries, and copies an unfinished move left on other servers of the network. It refuses while apps on the database's server bind it, and revokes grants to app environments on other servers after naming them in a warning. `delete --server <server>` removes only the copy `restore --server` left on an old server, keeping the database, its record, and its backups. `restore`, `import`, `reset`, and `delete` ask for confirmation; non-interactive runs need `--yes`.
 
-Global `--json` prints `{"ok":true,"command":"db",...}`: `databases` for `list` and `status`, `windows` and `snapshots` for `backups`, `migrations` for `migration list` and `apply`, `path` for `migration new`, and the created `database` for `create`. `shell --json` prints one query result per statement. See [Databases](/databases/).
+Global `--json` prints `{"ok":true,"command":"db",...}`: `databases` for `list` and `status`, `snapshots` for `backups`, `migrations` for `migration list` and `apply`, `path` for `migration new`, and the created `database` for `create`. `query --json` prints the query result. See [Databases](/databases/).
 
 ## KV Stores
 
@@ -430,7 +425,7 @@ A KV store belongs to a network, which `tako kv` selects like `tako db`. Databas
 
 `get` prints a key's JSON value as stored, and exits with an error when the key is not set or has expired. `put` sets a key to a JSON value; text must be quoted as a JSON string (`'"hello"'`), and `-` reads the value from stdin. `--ttl` takes whole seconds or a number followed by `s`, `m`, `h`, or `d`; without it the key stays until deleted. `delete-key` removes one key, and succeeds when the key is not set.
 
-`backup`, `backups`, `restore`, `import`, `export`, and `delete --server` work like their [`tako db`](#databases) counterparts, on a store's snapshots and export files. KV stores are backed up with snapshots (hourly while they change), not continuously, so `restore` takes `--latest` or `--snapshot`, not a time. Backups go to `[kv.<name>].backup`, else the deploying environment's `backup.storage`. `restore` and `import` replace every key in one transaction. App requests wait while the server saves the current contents to `previous.redb` and applies the replacement. If backups are configured and the previous contents changed since their last snapshot, the server uploads them as a snapshot. `import` takes a file from `tako kv export` and refuses anything else. `delete` removes the store, every key in it, its snapshots, its network record, and its `tako.toml` bindings and `[kv.<name>]` table; it refuses while apps on the store's server bind it, revokes grants to app environments on other servers, and asks for confirmation unless `--yes` is passed. When the store's server is no longer a member of the network, it removes only the record and bindings, so the name can be created again; `restore --server` recovers a store that has snapshots instead. `delete --server` removes only the copy a `restore --server` move left on another server.
+`backup`, `backups`, `import`, `export`, and `delete --server` work with a store’s snapshots and export files. KV store snapshots run hourly while the store changes. Use `restore --latest` for the newest backup or `restore --snapshot <id>` for a saved snapshot. Backups go to `[kv.<name>].backup`, else the deploying environment's `backup.storage`. `restore` and `import` replace every key in one transaction. App requests wait while the server saves the current contents to `previous.redb` and applies the replacement. If backups are configured and the previous contents changed since their last snapshot, the server uploads them as a snapshot. `import` takes a file from `tako kv export` and refuses anything else. `delete` removes the store, every key in it, its snapshots, its network record, and its `tako.toml` bindings and `[kv.<name>]` table; it refuses while apps on the store's server bind it, revokes grants to app environments on other servers, and asks for confirmation unless `--yes` is passed. When the store's server is no longer a member of the network, it removes only the record and bindings, so the name can be created again; `restore --server` recovers a store that has snapshots instead. `delete --server` removes only the copy a `restore --server` move left on another server.
 
 Global `--json` prints `{"ok":true,"command":"kv",...}`: `databases` for `list` and `status`, the created `database` for `create`, `snapshots` for `backups`, `result` for `backup` and `restore`, `imported` for `import`, and `exported` for `export`. `get --json` prints `{"ok":true,"command":"kv get","key":...,"value":...}` with the value as JSON; `put` and `delete-key` print `{"ok":true,"command":"kv put"|"kv delete-key","key":...}`. See [KV stores](/kv/).
 

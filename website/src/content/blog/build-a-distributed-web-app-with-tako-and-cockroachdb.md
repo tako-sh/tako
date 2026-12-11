@@ -13,7 +13,7 @@ The other half is a database that can live on all three boxes at once. Cockroach
 
 ## Why CockroachDB
 
-It speaks the PostgreSQL wire protocol, so your ORM doesn't know it's not Postgres. Underneath, it's a distributed, strongly consistent SQL database — nodes join a cluster, ranges are replicated via Raft, and each node can serve queries locally. You run one `cockroach` binary on three boxes and you have a single logical database that survives a whole region disappearing.
+CockroachDB is a distributed, strongly consistent SQL database. Nodes join a cluster, ranges replicate via Raft, and each node can serve queries locally. You run one `cockroach` binary on three boxes and you have a single logical database that survives a whole region disappearing.
 
 It's also a single self-hosted binary ([github.com/cockroachdb/cockroach](https://github.com/cockroachdb/cockroach)) that installs alongside anything else you already run. No managed tier required to get started.
 
@@ -88,8 +88,8 @@ servers = ["la", "fra", "sgp"]
 And a single secret every server shares:
 
 ```bash
-tako secrets set DATABASE_URL --env production
-# postgres://myapp@localhost:26257/myapp?sslmode=verify-full
+tako secret set DATABASE_URL --env production
+# Paste the secure SQL connection URL for myapp on localhost:26257.
 tako deploy
 ```
 

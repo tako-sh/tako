@@ -432,7 +432,7 @@ pub(crate) fn supports_dry_run(path: &[&str]) -> bool {
                 "drain" | "resume" | "add" | "revoke" | "remove" | "list"
             ]
             | ["network", "client", "add" | "revoke" | "list"]
-            | ["secret", "migrate" | "sync" | "clear"]
+            | ["secret", "sync" | "clear"]
             | [
                 "db",
                 "create" | "backup" | "restore" | "import" | "export" | "delete"

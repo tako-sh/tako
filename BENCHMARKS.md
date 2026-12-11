@@ -55,9 +55,9 @@ timed from the client. In process is `bun:sqlite` on a WAL file with
 | Select 100 rows             |               246 µs (p50) |                                     — |          11 µs |
 | Insert one row              |               352 µs (p50) |                                     — |         132 µs |
 
-The protocol adds roughly 100–250 µs per request on loopback. Apps that issue
-many small queries per request should batch them (`batch`, transactions)
-rather than expect in-process latency. Reproduce with:
+In this measurement the protocol added roughly 100–250 µs per request on
+loopback. Apps that issue many small queries per request can use batches or
+transactions. Run the hosted protocol measurements on the current engine with:
 
 ```bash
 cargo build --release -p tako-db --example serve

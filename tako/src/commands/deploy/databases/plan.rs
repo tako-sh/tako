@@ -97,6 +97,7 @@ pub(in crate::commands::deploy) struct Plan {
     pub workflows: ServicePlan,
     /// One creation per database, even if several bindings point at it.
     pub create: BTreeMap<String, Home>,
+    record_generated: bool,
 }
 
 impl Plan {
@@ -105,6 +106,19 @@ impl Plan {
             Service::Channels => &self.replay,
             Service::Workflows => &self.workflows,
         }
+    }
+
+    pub(in crate::commands::deploy) fn generated_bindings_to_record(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, &str)> {
+        [Service::Channels, Service::Workflows]
+            .into_iter()
+            .filter(move |_| self.record_generated)
+            .filter_map(|service| {
+                let plan = self.service(service);
+                let binding = plan.binding.as_ref().filter(|_| plan.implicit)?;
+                Some((service.table(), binding.database_name.as_str()))
+            })
     }
 
     /// The services' bindings, with the deploy binding name each uses.
@@ -136,9 +150,12 @@ pub(in crate::commands::deploy) fn plan(
     needs_replay: bool,
     needs_workflows: bool,
 ) -> Result<Plan, String> {
-    let mut plan = Plan::default();
     let environment = &config.envs[env];
     let members = crate::commands::helpers::resolve_network_servers(servers, network, &[], env)?;
+    let mut plan = Plan {
+        record_generated: administrator && members.len() == 1,
+        ..Default::default()
+    };
     let sql_names_database = |name: &str| environment.databases.values().any(|db| db == name);
 
     // Where a database named in this plan lives: its record's server, or a
@@ -402,6 +419,10 @@ mod tests {
         let first = placement(&[]).unwrap();
         assert_eq!(first.create.len(), 2);
         assert_eq!(first.sql.len(), 2);
+        assert_eq!(
+            first.generated_bindings_to_record().collect::<Vec<_>>(),
+            [("channels", name.as_str())]
+        );
         assert_eq!(first.replay.binding.unwrap().database_name, name);
         let existing = [record(&name, Some(APP)), record("sales", None)];
         assert!(placement(&existing).unwrap().create.is_empty());
@@ -585,9 +606,25 @@ mod tests {
         );
         assert!(first.workflows.implicit && first.create.contains_key(&name));
         assert!(first.replay.binding.is_none());
+        assert_eq!(
+            first.generated_bindings_to_record().collect::<Vec<_>>(),
+            [("workflows", name.as_str())]
+        );
         // It is reused only while the directory names this app as owner.
         let owned = [workflows_record(&name, Some(APP))];
-        assert!(place("", 1, &owned, true).unwrap().create.is_empty());
+        let retry = place("", 1, &owned, true).unwrap();
+        assert!(retry.create.is_empty());
+        assert_eq!(
+            retry.generated_bindings_to_record().collect::<Vec<_>>(),
+            [("workflows", name.as_str())]
+        );
+        assert!(
+            place("", 2, &owned, true)
+                .unwrap()
+                .generated_bindings_to_record()
+                .next()
+                .is_none()
+        );
         assert!(
             place(
                 "",
@@ -624,6 +661,7 @@ mod tests {
             true,
         )
         .unwrap();
+        assert!(named.generated_bindings_to_record().next().is_none());
         assert_eq!(named.workflows.binding.unwrap().home.name, "east");
         // Channels and workflows may share a named database.
         let shared = place(
@@ -638,6 +676,7 @@ mod tests {
         // A deploy-only client asserts only a database named in tako.toml.
         let scoped = place("", 1, &owned, false).unwrap();
         assert!(scoped.workflows.binding.is_none() && !scoped.workflows.unprovisioned);
+        assert!(scoped.generated_bindings_to_record().next().is_none());
         assert!(place("", 1, &[], false).unwrap().workflows.unprovisioned);
     }
 }

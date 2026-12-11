@@ -235,32 +235,30 @@ fn test_validate_secret_name_invalid_chars() {
 }
 
 #[test]
-fn stores_from_earlier_releases_load_without_their_archive_backup_keys() {
-    let store = SecretsStore::parse(
+fn retired_archive_backup_keys_are_rejected() {
+    let error = SecretsStore::parse(
         r#"{"production": {"key_id": "0123456789abcdef", "app": {}, "storages": {},
             "backup_keys": [{"id": "b1", "value": "sealed"}]}}"#,
     )
-    .unwrap();
-    assert_eq!(store.environments["production"].key_id, "0123456789abcdef");
+    .unwrap_err();
     assert!(
-        !serde_json::to_string(&store)
-            .unwrap()
-            .contains("backup_keys")
+        matches!(&error, ConfigError::JsonParse(_)) && error.to_string().contains("backup_keys"),
+        "{error}"
     );
 }
 
 #[test]
-fn retired_credentials_load_and_remove_but_cannot_be_set() {
-    assert!(validate_credential_name("postgres_url").is_ok());
-    let error = validate_settable_credential_name("postgres_url").unwrap_err();
-    assert!(error.to_string().contains("no longer used"), "{error}");
+fn obsolete_credentials_load_and_can_be_removed() {
+    assert!(validate_credential_name("obsolete_provider").is_ok());
+    let error = validate_settable_credential_name("obsolete_provider").unwrap_err();
+    assert!(error.to_string().contains("Unknown credential"), "{error}");
     let mut store = SecretsStore::default();
     store.ensure_env_key_id("production").unwrap();
     assert!(
         store
             .set_credential(
                 "production",
-                "postgres_url",
+                "obsolete_provider",
                 EncryptedSecretValue::new("encrypted".to_string(), None),
             )
             .is_err()
@@ -271,14 +269,14 @@ fn retired_credentials_load_and_remove_but_cannot_be_set() {
         .unwrap()
         .credentials
         .insert(
-            "postgres_url".to_string(),
+            "obsolete_provider".to_string(),
             EncryptedSecretValue::new("encrypted".to_string(), None),
         );
     store.validate().unwrap();
     store
-        .remove_credential("production", "postgres_url")
+        .remove_credential("production", "obsolete_provider")
         .unwrap();
-    assert!(!store.contains_credential("production", "postgres_url"));
+    assert!(!store.contains_credential("production", "obsolete_provider"));
 }
 
 #[test]

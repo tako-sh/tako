@@ -15,10 +15,10 @@ func TestSecretStoreGetEmpty(t *testing.T) {
 
 func TestSecretStoreInjectAndGet(t *testing.T) {
 	s := NewSecretStore()
-	s.Inject(map[string]string{"DB_URL": "postgres://...", "API_KEY": "secret123"})
+	s.Inject(map[string]string{"DB_URL": "libsql://...", "API_KEY": "secret123"})
 
-	if got := s.Get("DB_URL"); got != "postgres://..." {
-		t.Errorf("Get(DB_URL) = %q, want %q", got, "postgres://...")
+	if got := s.Get("DB_URL"); got != "libsql://..." {
+		t.Errorf("Get(DB_URL) = %q, want %q", got, "libsql://...")
 	}
 	if got := s.Get("API_KEY"); got != "secret123" {
 		t.Errorf("Get(API_KEY) = %q, want %q", got, "secret123")
@@ -75,7 +75,7 @@ func TestBootstrapFromFdWithPipe(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = w.WriteString(`{"token":"tok-xyz","secrets":{"DB_URL":"postgres://test","API_KEY":"key123"}}`)
+	_, err = w.WriteString(`{"token":"tok-xyz","secrets":{"DB_URL":"libsql://test","API_KEY":"key123"}}`)
 	if err != nil {
 		r.Close()
 		w.Close()
@@ -90,8 +90,8 @@ func TestBootstrapFromFdWithPipe(t *testing.T) {
 	if b.Token != "tok-xyz" {
 		t.Errorf("Token = %q, want %q", b.Token, "tok-xyz")
 	}
-	if got := b.Secrets["DB_URL"]; got != "postgres://test" {
-		t.Errorf("DB_URL = %q, want %q", got, "postgres://test")
+	if got := b.Secrets["DB_URL"]; got != "libsql://test" {
+		t.Errorf("DB_URL = %q, want %q", got, "libsql://test")
 	}
 	if got := b.Secrets["API_KEY"]; got != "key123" {
 		t.Errorf("API_KEY = %q, want %q", got, "key123")

@@ -17,8 +17,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::engine::{Args, Budget, Connection, EngineConfig};
+use crate::engine::{Args, Connection, EngineConfig};
 use crate::proto::Value;
+use crate::response_budget::Budget;
 
 const TABLE: &str = "CREATE TABLE IF NOT EXISTS _tako_migrations (\
     app TEXT NOT NULL, \
@@ -26,7 +27,7 @@ const TABLE: &str = "CREATE TABLE IF NOT EXISTS _tako_migrations (\
     sha256 TEXT NOT NULL, \
     applied_at INTEGER NOT NULL, \
     PRIMARY KEY (app, name)\
-) WITHOUT ROWID";
+)";
 
 /// The longest migration file name.
 const MAX_NAME_BYTES: usize = 255;
@@ -362,18 +363,8 @@ pub fn migrate_file(
             warnings: Vec::new(),
         });
     }
-    if !path.exists() {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create {}: {e}", parent.display()))?;
-        }
-        // Another process may create it first.
-        if let Err(error) = crate::engine::create_database(path)
-            && !path.exists()
-        {
-            return Err(error);
-        }
-    }
+    let _lock = crate::host::open_local_file(path, !dry_run, MIGRATION_BUSY_TIMEOUT)
+        .map_err(|error| error.to_string())?;
     let mut conn =
         Connection::open(path, &config(&EngineConfig::default())).map_err(engine_error)?;
     run(&mut conn, app, migrations, dry_run)

@@ -272,7 +272,7 @@ mod tests {
     expose: ["8080"]
     command: ["httpd", "-f", "-p", "8080"]
     environment:
-      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+      FIXTURE_TOKEN: ${FIXTURE_TOKEN:?Set FIXTURE_TOKEN}
     x-tako: {envs: {production: {route: fixture.localhost}}}
 "#,
         )
@@ -297,7 +297,7 @@ mod tests {
                     dir.path(),
                     app,
                     crate::secret_snapshot::test_file::TestScope {
-                        app: [("DB_PASSWORD".into(), "fixture-only".into())].into(),
+                        app: [("FIXTURE_TOKEN".into(), "fixture-only".into())].into(),
                         ..Default::default()
                     },
                 )),
@@ -314,7 +314,7 @@ mod tests {
             config,
             HashMap::from([
                 (TAKO_APP_DATA_DIR_ENV.into(), data.app.display().to_string()),
-                ("DB_PASSWORD".into(), "fixture-only".into()),
+                ("FIXTURE_TOKEN".into(), "fixture-only".into()),
             ]),
         )
         .unwrap();

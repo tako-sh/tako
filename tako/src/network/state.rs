@@ -16,8 +16,7 @@ pub(crate) fn read_cache(alias: &LocalNetwork) -> Result<Option<SharedSnapshot>>
     if !path.try_exists()? {
         return Ok(None);
     }
-    let stored: serde_json::Value = super::read_json(&path)?;
-    let cache = SharedSnapshot::from_persisted(&serde_json::to_vec(&stored)?)?;
+    let cache: SharedSnapshot = super::read_json(&path)?;
     if cache.network.to_string() != alias.id {
         return Err("Network state cache belongs to another network".into());
     }
@@ -105,7 +104,7 @@ mod tests {
     use crate::network::tests::fixture;
     use tako_network::RequestId;
     use tako_network::shared::{
-        RecordAddress, RecordContent, RecordKind, RecordMutation, SharedRecord,
+        DATABASE_SCOPE, RecordAddress, RecordContent, RecordKind, RecordMutation, SharedRecord,
     };
 
     #[test]
@@ -120,7 +119,13 @@ mod tests {
                     observed_revision: 0,
                     expires_at: 86400,
                     address: RecordAddress {
-                        scope: "demo/production".parse().unwrap(),
+                        scope: if kind == RecordKind::Database {
+                            DATABASE_SCOPE
+                        } else {
+                            "demo/production"
+                        }
+                        .parse()
+                        .unwrap(),
                         kind,
                         name: "NAME".into(),
                     },
@@ -136,7 +141,7 @@ mod tests {
             .unwrap()
         };
         let selection = serde_json::to_vec(&RecordContent {
-            value: zeroize::Zeroizing::new("backup-key-0123456789abcdef".into()),
+            value: zeroize::Zeroizing::new("database-metadata".into()),
             expires_on: None,
         })
         .unwrap();
@@ -145,8 +150,7 @@ mod tests {
         cache.records = vec![
             sealed.clone(),
             record(RecordKind::Credential, None),
-            // A legacy plaintext record, still stored in older networks.
-            record(RecordKind::BackupActive, Some(&selection)),
+            record(RecordKind::Database, Some(&selection)),
         ];
         assert!(!missing_keys(&cache, &device, None));
         let mut unkeyed = sealed;

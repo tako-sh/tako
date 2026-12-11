@@ -81,7 +81,7 @@ tako: Tako {
 
 The standard pattern is a `.env` file on the server, read into `process.env` at startup. It works, but `.env` sits on disk, and environment variables inherit into any subprocess your app spawns — including children you didn't write.
 
-Tako encrypts secrets locally with AES-256-GCM, ships them to the server where they live in an encrypted SQLite store, and hands them to each instance through [file descriptor 3](/blog/secrets-without-env-files/) at spawn time. They never touch disk on the server and they don't leak to subprocesses.
+Tako encrypts secrets locally with AES-256-GCM, ships them to the server where it stores them encrypted, and hands them to each instance through [file descriptor 3](/blog/secrets-without-env-files/) at spawn time. Only ciphertext touches disk on the server, and the secrets don't leak to subprocesses.
 
 ### Scale-to-zero
 

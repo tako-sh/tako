@@ -37,7 +37,7 @@ impl ReplayCursor {
         }
     }
 
-    /// A bare position names no stream, so no store resumes from it.
+    #[cfg(test)]
     pub(crate) fn unscoped(position: i64) -> Self {
         Self {
             scope: None,
@@ -66,23 +66,23 @@ impl FromStr for ReplayCursor {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let invalid = || ChannelError::BadRequest("invalid replay cursor".into());
-        let (components, value) = match (value.strip_prefix("s1."), value.strip_prefix("p1.")) {
-            (Some(value), _) => (2, value),
-            // Cursors of the retired shared Postgres history name no epoch:
-            // they are stale everywhere, so their clients resync.
-            (_, Some(value)) => (1, value),
-            _ => (0, value),
+        let scoped = value.strip_prefix("s1.");
+        let mut parts = scoped.unwrap_or(value).split('.');
+        let scope = if scoped.is_some() {
+            let mut component = || {
+                URL_SAFE_NO_PAD
+                    .decode(parts.next().ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?
+                    .try_into()
+                    .map_err(|_| invalid())
+            };
+            Some(CursorScope {
+                epoch: component()?,
+                stream: component()?,
+            })
+        } else {
+            None
         };
-        let mut parts = value.split('.');
-        let mut scope = Vec::with_capacity(components);
-        for _ in 0..components {
-            let component: [u8; 16] = URL_SAFE_NO_PAD
-                .decode(parts.next().ok_or_else(invalid)?)
-                .map_err(|_| invalid())?
-                .try_into()
-                .map_err(|_| invalid())?;
-            scope.push(component);
-        }
         let position = parts
             .next()
             .ok_or_else(invalid)?
@@ -91,13 +91,7 @@ impl FromStr for ReplayCursor {
         if position < 0 || parts.next().is_some() {
             return Err(invalid());
         }
-        Ok(match scope[..] {
-            [epoch, stream] => Self {
-                scope: Some(CursorScope { epoch, stream }),
-                position,
-            },
-            _ => Self::unscoped(position),
-        })
+        Ok(Self { scope, position })
     }
 }
 
@@ -117,14 +111,6 @@ mod tests {
         );
         assert_ne!(cursor, ReplayCursor::scoped([7; 16], "other", 42));
         assert_ne!(cursor, ReplayCursor::scoped([8; 16], "chat", 42));
-        // A retired shared-Postgres cursor names no epoch, so every store
-        // finds it stale.
-        assert_eq!(
-            "p1.MeBvfYn-uZoObAr_4Zh0jA.42"
-                .parse::<ReplayCursor>()
-                .unwrap(),
-            ReplayCursor::unscoped(42)
-        );
     }
 
     #[test]
@@ -133,8 +119,7 @@ mod tests {
             "",
             "-1",
             "s1.x",
-            "p1.x.1",
-            "p1.AAAAAAAAAAAAAAAAAAAAAA.-1",
+            "p1.MeBvfYn-uZoObAr_4Zh0jA.42",
             "s1.AAAAAAAAAAAAAAAAAAAAAA.1",
         ] {
             assert!(value.parse::<ReplayCursor>().is_err(), "{value}");

@@ -655,7 +655,7 @@ mod tests {
             json!({"command":"grant_databases","app":"demo/staging","databases":[id]}),
             json!({"command":"snapshot_database","name":id,"reason":"manual","app":null}),
             json!({"command":"list_database_snapshots","name":id}),
-            json!({"command":"restore_database","name":id}),
+            json!({"command":"restore_database","name":id,"target":"latest"}),
             json!({"command":"query_database","name":id,"sql":"SELECT 1"}),
             json!({"command":"migrate_database","name":id,"owner":"demo","migrations":[]}),
             json!({"command":"reset_database","name":id}),

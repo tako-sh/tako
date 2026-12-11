@@ -732,7 +732,7 @@ run_database_checks() {
     jq -e '.databases[0].status.remote_grants | index("cw-e2e/production") != null' "$status_json" >/dev/null
   fi
 
-  if ! "${tako[@]}" --json db shell messages "SELECT count(*) AS n FROM messages" \
+  if ! "${tako[@]}" --json db query messages "SELECT count(*) AS n FROM messages" \
     >"$query_json" 2>"$log"; then
     cat "$log" "$query_json" >&2 || true
     exit 1
@@ -1407,7 +1407,7 @@ enroll_tako_server() {
 
 run_admin_recovery_checks() {
   local source="$TMP_ROOT/recovery-source"
-  local host invitation client_home project
+  local host invitation client_home project deadline
   mkdir -p "$source"
   printf 'name = "admin-recovery"\n[envs.production]\nroute = "recovery.example.test"\nnetwork = "%s"\n' "$NETWORK_ID" > "$source/tako.toml"
   printf '%s' 'recovery-fixture-value' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" \
@@ -1436,11 +1436,24 @@ run_admin_recovery_checks() {
       "$client_home/clients.json" >/dev/null
     # Materializing a fresh worktree exercises decryption with the new device's
     # wrapped key, without importing the original laptop's environment key.
-    HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci \
-      --config "$project/tako.toml" secret sync --env production
-    HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci --json \
-      --config "$project/tako.toml" secret list > "$client_home/secrets.json"
-    jq -e 'any(.secrets[]; .name == "RECOVERY_TOKEN")' "$client_home/secrets.json" >/dev/null
+    # Servers replicate membership and records on their own schedule, so a
+    # device that just joined can reach a server that has not received the
+    # secret yet. Retry like a person would until the peers converge.
+    deadline=$((SECONDS + 60))
+    while :; do
+      HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci \
+        --config "$project/tako.toml" secret sync --env production
+      HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci --json \
+        --config "$project/tako.toml" secret list > "$client_home/secrets.json"
+      if jq -e 'any(.secrets[]; .name == "RECOVERY_TOKEN")' "$client_home/secrets.json" >/dev/null; then
+        break
+      fi
+      if (( SECONDS >= deadline )); then
+        echo "The recovered $host client never read the network's secret" >&2
+        return 1
+      fi
+      sleep 2
+    done
   done
   HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci \
     network client revoke recovered-server-ubuntu --network e2e
@@ -1456,7 +1469,7 @@ run_admin_recovery_checks() {
 ssh_wait server-ubuntu
 ssh_wait server-alma
 
-# Exercise real native enrollment, Corrosion replication, and pinned HTTPS.
+# Exercise native enrollment and pinned HTTPS.
 HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci network create e2e
 NETWORK_ID=$(HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --json network list | jq -r '.networks[0].id')
 ACTIVE_SERVERS=()
@@ -1590,6 +1603,14 @@ seed_fixture_secrets
 DATABASE_SERVER=${SERVERS[0]%%:*}
 
 if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
+  # Publish on the first server while the second network agent is offline.
+  # The later deploy and secret check on the second server require it to catch up.
+  replica_host=${SERVERS[1]%%:*}
+  bind_fixture_target "$PROJECT_DIR/tako.toml" "$DATABASE_SERVER"
+  ssh_admin "$replica_host" sudo -n systemctl stop tako-network-agent.service
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret sync --env production
+  ssh_admin "$replica_host" sudo -n systemctl start tako-network-agent.service
+  wait_tako_management_http "$replica_host"
   for entry in "${SERVERS[@]}"; do
     block_native_fixture_egress "${entry%%:*}"
   done

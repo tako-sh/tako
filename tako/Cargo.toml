@@ -127,7 +127,6 @@ zeroize = "1"
 
 # Dev daemon registrations
 redb = "5"
-rusqlite.workspace = true
 # Hosts local databases for `tako dev` and `tako run`
 tako-db = { path = "../tako-db" }
 tako-kv = { path = "../tako-kv" }

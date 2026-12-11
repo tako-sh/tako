@@ -94,7 +94,6 @@ pub struct ServerInfo {
     pub ssh_host_key: SshPublicKey,
     pub ssh_port: u16,
     pub https_certificate_pem: Option<String>,
-    pub corrosion_ca_certificate_pem: Option<String>,
     pub https_spki_sha256: Option<KeyFingerprint>,
     pub https_port: u16,
 }
@@ -121,9 +120,6 @@ impl ServerInfo {
             .is_some_and(|pin| Some(pin) != derived_spki.as_ref())
         {
             return Err(invalid("HTTPS SPKI", "must match the supplied certificate"));
-        }
-        if let Some(pem) = &self.corrosion_ca_certificate_pem {
-            parse_certificate(pem, "Corrosion CA certificate")?;
         }
         Ok(())
     }
@@ -422,14 +418,54 @@ impl RegistrySnapshot {
 
     /// Whether a revocation recorded at or before `at` denies `member`.
     fn denied_by(&self, member: &Member, at: u64) -> Result<bool> {
+        Ok(self.denials_for(member, at)?.next().is_some())
+    }
+
+    pub(crate) fn denials_for<'a>(
+        &'a self,
+        member: &'a Member,
+        at: u64,
+    ) -> Result<impl Iterator<Item = &'a Revocation>> {
         let wg = member.request.wg_public_key.fingerprint();
         let ssh = member.request.ssh_public_key.fingerprint()?;
-        Ok(self.revocations.iter().any(|denial| {
+        Ok(self.revocations.iter().filter(move |denial| {
             denial.created_at <= at
                 && (denial.target == member.device_id
                     || denial.wg_fingerprint == wg
                     || denial.ssh_fingerprint == ssh)
         }))
+    }
+
+    /// Evidence that denies this server directly or invalidates its admission.
+    /// A denial of an approver matters only if it predates that approval.
+    pub(crate) fn approval_denials<'a>(
+        &'a self,
+        mut member: &'a Member,
+        mut at: u64,
+    ) -> Result<Vec<Revocation>> {
+        let members: BTreeMap<_, _> = self
+            .members
+            .iter()
+            .filter(|member| member.wg_verified)
+            .map(|member| (&member.device_id, member))
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut evidence = BTreeMap::new();
+        while seen.insert(member.device_id.clone()) {
+            for denial in self.denials_for(member, at)? {
+                evidence.insert(&denial.id, denial);
+            }
+            let Some(approver) = member
+                .approved_by
+                .as_ref()
+                .and_then(|parent| members.get(parent))
+            else {
+                break;
+            };
+            at = member.created_at;
+            member = approver;
+        }
+        Ok(evidence.into_values().cloned().collect())
     }
 
     /// Whether `member` was validly approved. An approval stays valid once made:

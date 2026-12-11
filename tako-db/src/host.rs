@@ -520,28 +520,47 @@ impl DatabaseHost {
         }
         let lock = open_lock(&path)?;
         lock.lock_shared()?;
-        let config = &self.inner.config;
-        databases.insert(
-            id.clone(),
-            Arc::new(Database {
-                id,
-                path,
-                engine: config.engine.clone(),
-                pool_size: config.pool_size,
-                state: Mutex::new(DatabaseState {
-                    paused: None,
-                    closed: false,
-                    active: 0,
-                    streams: 0,
-                }),
-                idle: Notify::new(),
-                pool: Mutex::new(Vec::new()),
-                changed: AtomicBool::new(true),
-                permits: Arc::new(Semaphore::new(config.max_concurrent_per_database)),
-                lock: Mutex::new(Some(lock)),
-            }),
-        );
+        databases.insert(id.clone(), self.open_registration(id, path, lock));
         Ok(())
+    }
+
+    /// Opens a local database for serving, creating it on first use.
+    /// Registrations of the same path on this host share one database.
+    pub fn register_local(&self, path: PathBuf) -> Result<DatabaseId, HostError> {
+        let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+        let id = DatabaseId(format!("local-{}", hex::encode(&digest[..16])));
+        let lock = open_local_file(&path, true, self.inner.config.engine.busy_timeout)?;
+        let mut databases = self.inner.databases.write();
+        if let Some(database) = databases.get(&id) {
+            return if database.path == path {
+                Ok(id)
+            } else {
+                Err(HostError::AlreadyRegistered(id))
+            };
+        }
+        databases.insert(id.clone(), self.open_registration(id.clone(), path, lock));
+        Ok(id)
+    }
+
+    fn open_registration(&self, id: DatabaseId, path: PathBuf, lock: File) -> Arc<Database> {
+        let config = &self.inner.config;
+        Arc::new(Database {
+            id,
+            path,
+            engine: config.engine.clone(),
+            pool_size: config.pool_size,
+            state: Mutex::new(DatabaseState {
+                paused: None,
+                closed: false,
+                active: 0,
+                streams: 0,
+            }),
+            idle: Notify::new(),
+            pool: Mutex::new(Vec::new()),
+            changed: AtomicBool::new(true),
+            permits: Arc::new(Semaphore::new(config.max_concurrent_per_database)),
+            lock: Mutex::new(Some(lock)),
+        })
     }
 
     pub fn is_registered(&self, id: &DatabaseId) -> bool {
@@ -1195,6 +1214,54 @@ fn open_lock(path: &Path) -> std::io::Result<File> {
         .create(true)
         .truncate(false)
         .open(lock_path(path))
+}
+
+/// Local serving and migrations use the same lock to initialize a database.
+pub(crate) fn open_local_file(
+    path: &Path,
+    create: bool,
+    timeout: Duration,
+) -> Result<File, HostError> {
+    if create && !path.try_exists()? {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let lock = open_lock(path)?;
+    if create {
+        let started = Instant::now();
+        // Another initializer can create the file and then serve it under a
+        // shared lock. Check for the file again on each attempt.
+        while !path.try_exists()? {
+            match lock.try_lock() {
+                Ok(()) => {
+                    if !path.try_exists()? {
+                        engine::create_database(path).map_err(HostError::Engine)?;
+                    }
+                    lock.unlock()?;
+                    break;
+                }
+                Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < timeout => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(HostError::Engine(format!(
+                        "timed out waiting to initialize {}",
+                        path.display()
+                    )));
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
+    }
+    lock.lock_shared()?;
+    if !path.metadata()?.is_file() {
+        return Err(HostError::Engine(format!(
+            "{} must be a database file",
+            path.display()
+        )));
+    }
+    Ok(lock)
 }
 
 fn exclusive_lock(path: &Path, timeout: Duration) -> Result<File, HostError> {

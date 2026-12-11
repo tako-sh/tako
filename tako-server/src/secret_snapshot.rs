@@ -67,8 +67,7 @@ impl Resolved {
         let mut expired = Vec::new();
         for value in scope.values {
             let content = value.content;
-            // Only values a deploy applies can stop it: a credential this
-            // server does not use, such as a retired `postgres_url`, cannot.
+            // Enforce expiry for app secrets and the provider credential used by deploys.
             let applied = value.kind == RecordKind::App
                 || (value.kind == RecordKind::Credential && value.name == SSL_CLOUDFLARE);
             if applied
@@ -115,8 +114,6 @@ impl Resolved {
                         (stored.access_key_id.value, stored.secret_access_key.value),
                     );
                 }
-                // Legacy app data archive keys, which nothing uses any more.
-                RecordKind::BackupKey | RecordKind::BackupActive => {}
                 RecordKind::Database | RecordKind::DatabaseKey => {}
             }
         }

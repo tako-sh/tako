@@ -1,13 +1,12 @@
-//! Agent-owned, credential-free discovery projection and durable lease publication.
-//! Signing and Corrosion calls remain on the existing serialized controller.
+//! Agent-owned discovery projection and signed local service leases.
 use super::{AgentError, Result};
 use crate::native_services::{ComposeGateway, LocalServices, ServiceDirectory, ServiceSnapshot};
 use parking_lot::{Mutex, RwLock};
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 use tako_network::{
     AppEnv, LocalDeviceKeys, MemberKind, NodeConfig, RegistrySnapshot,
-    corrosion::{CorrosionStore, MAX_REGISTRY_BYTES},
     node_config::protected::Directory,
+    registry_store::MAX_REGISTRY_BYTES,
     services::{MAX_LEASE_BYTES, RENEW_SECONDS, ServiceLease},
 };
 
@@ -68,7 +67,6 @@ impl Shared {
 pub(super) struct Publisher {
     files: Directory,
     previous: Option<ServiceLease>,
-    acknowledged: bool,
 }
 impl Publisher {
     pub fn open(config: &NodeConfig, data_dir: &Path) -> Result<Self> {
@@ -92,11 +90,7 @@ impl Publisher {
         } else {
             None
         };
-        Ok(Self {
-            files,
-            previous,
-            acknowledged: false,
-        })
+        Ok(Self { files, previous })
     }
     fn local_apps(&self, now: u64) -> BTreeSet<AppEnv> {
         let value = self
@@ -109,15 +103,13 @@ impl Publisher {
             _ => BTreeSet::new(),
         }
     }
-    /// Persist the exact signed envelope before SQL. A transport failure or
-    /// process restart can retry it without issuing a same-second fork.
-    fn publish_with(
+    /// Persist the signed envelope before offering it to other servers.
+    fn renew(
         &mut self,
         config: &NodeConfig,
         keys: &LocalDeviceKeys,
         apps: &BTreeSet<AppEnv>,
         now: u64,
-        mut publish: impl FnMut(&ServiceLease) -> Result<()>,
     ) -> Result<()> {
         let changed = self
             .previous
@@ -155,13 +147,6 @@ impl Publisher {
             }
             self.files.write(JOURNAL_FILE, &bytes)?;
             self.previous = Some(lease);
-            self.acknowledged = false;
-        }
-        if !self.acknowledged {
-            if let Some(lease) = &self.previous {
-                publish(lease)?;
-                self.acknowledged = true;
-            }
         }
         Ok(())
     }
@@ -169,10 +154,9 @@ impl Publisher {
         &mut self,
         config: &NodeConfig,
         keys: &LocalDeviceKeys,
-        store: &CorrosionStore,
         registry: &RegistrySnapshot,
         now: u64,
-    ) -> Result<Vec<ServiceLease>> {
+    ) -> Result<Option<ServiceLease>> {
         let effective = registry.effective_members(now)?;
         if !effective
             .get(&config.server_id)
@@ -183,17 +167,15 @@ impl Publisher {
             ));
         }
         let apps = self.local_apps(now);
-        self.publish_with(config, keys, &apps, now, |lease| {
-            store.publish_services(lease).map_err(Into::into)
-        })?;
-        let mut leases = store.service_leases(registry, now)?;
-        // Until a changed empty/new local lease reaches SQL, do not route locally
-        // through our old deployment export. Remote leases retain their own TTLs.
-        leases.retain(|lease| {
-            lease.server_id != config.server_id
-                || lease.apps.iter().cloned().collect::<BTreeSet<_>>() == apps
-        });
-        Ok(leases)
+        self.renew(config, keys, &apps, now)?;
+        Ok(self
+            .previous
+            .as_ref()
+            .filter(|lease| {
+                lease.expires_at > now
+                    && lease.apps.iter().cloned().collect::<BTreeSet<_>>() == apps
+            })
+            .cloned())
     }
 }
 

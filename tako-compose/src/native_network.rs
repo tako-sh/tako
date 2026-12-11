@@ -158,7 +158,7 @@ mod tests {
         let mut model = json!({
             "services": {
                 "web": {"networks":{"frontend":{"aliases":["api"]}},"dns":["8.8.8.8"],"environment":{"PORT":"8080"}},
-                "db": {"image":"postgres"}
+                "redis": {"image":"redis"}
             },
             "networks":{"frontend":{"internal":true}}
         });
@@ -172,7 +172,7 @@ mod tests {
             json!({"PORT":"8080"})
         );
         assert_eq!(
-            model["services"]["db"]["networks"],
+            model["services"]["redis"]["networks"],
             json!({"default":{},RESOURCE:{}})
         );
         assert_eq!(model["services"]["web"]["dns"], json!(["10.70.119.1"]));

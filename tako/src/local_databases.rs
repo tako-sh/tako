@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use tako_core::{DatabaseConnection, DatabaseEngine, KvConnection};
-use tako_db::{Binding, DatabaseHost, DatabaseId, Home, HostConfig};
+use tako_db::{Binding, DatabaseHost, Home, HostConfig};
 
 use crate::config::TakoToml;
 
@@ -238,17 +238,10 @@ pub(crate) fn database_path(project_dir: &Path, database: &str) -> PathBuf {
 }
 
 fn environment_database_path(project_dir: &Path, database: &str, environment: &str) -> PathBuf {
-    data_root(project_dir, environment)
-        .join("databases")
-        .join(format!("{database}.sqlite"))
-}
-
-/// A stable local ID for a database file.
-fn local_id(path: &Path) -> DatabaseId {
-    let digest = Sha256::digest(path.to_string_lossy().as_bytes());
-    // A name the file's path determines; it never leaves this process.
-    DatabaseId::parse(&format!("local-{}", hex::encode(&digest[..16])))
-        .expect("a hex digest makes a valid name")
+    tako_db::local_database_path(
+        &data_root(project_dir, environment).join("databases"),
+        database,
+    )
 }
 
 /// Serves a project's local databases and KV stores until dropped.
@@ -370,7 +363,6 @@ impl LocalDatabases {
             .enable_all()
             .build()?;
         let host = DatabaseHost::new(HostConfig::default());
-        let mut registered = BTreeMap::new();
         let mut host_bindings = Vec::new();
         let mut connections = HashMap::new();
         // Bind outside the runtime: callers may already run inside one.
@@ -379,18 +371,7 @@ impl LocalDatabases {
         let url = format!("http://{}", listener.local_addr()?);
         for (binding, database) in bindings {
             let path = database_path(project_dir, database);
-            let id = match registered.get(&path) {
-                Some(id) => DatabaseId::clone(id),
-                None => {
-                    if !path.exists() {
-                        DatabaseHost::create_file(&path)?;
-                    }
-                    let id = local_id(&path);
-                    host.register(id.clone(), path.clone())?;
-                    registered.insert(path.clone(), id.clone());
-                    id
-                }
-            };
+            let id = host.register_local(path)?;
             let token = tako_db::generate_token();
             host_bindings.push(Binding {
                 token_hash: tako_db::hash_token(&token),
@@ -523,8 +504,8 @@ db = { main = "shop-staging", events = "events" }
         );
     }
 
-    #[test]
-    fn custom_environment_migrates_isolated_files_without_fallback_bindings() {
+    #[tokio::test]
+    async fn custom_environment_migrates_isolated_files_without_fallback_bindings() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().canonicalize().unwrap();
         let cfg = config(
@@ -547,23 +528,31 @@ route = "empty.test"
         .unwrap();
         migrate_environment(&project, &cfg, "development").unwrap();
         let dev_file = &dev_files(&project, &cfg, "development")["main"];
-        let dev = rusqlite::Connection::open(dev_file).unwrap();
-        dev.execute("INSERT INTO items VALUES ('keep')", [])
+        let host = DatabaseHost::new(HostConfig::default());
+        let dev = host.register_local(PathBuf::from(dev_file)).unwrap();
+        host.admin_query(&dev, "INSERT INTO items VALUES ('keep')".into(), 1)
+            .await
             .unwrap();
         migrate_environment(&project, &cfg, "test-e2e").unwrap();
         let test_files = dev_files(&project, &cfg, "test-e2e");
         assert_eq!(test_files.len(), 1);
         assert_ne!(&test_files["main"], dev_file);
-        let test = rusqlite::Connection::open(&test_files["main"]).unwrap();
+        let test = host
+            .register_local(PathBuf::from(&test_files["main"]))
+            .unwrap();
         assert_eq!(
-            test.query_row("SELECT count(*) FROM items", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            0
+            host.admin_query(&test, "SELECT count(*) FROM items".into(), 1)
+                .await
+                .unwrap()
+                .rows,
+            vec![vec![tako_db::Value::Integer(0)]]
         );
         assert_eq!(
-            dev.query_row("SELECT value FROM items", [], |row| row.get::<_, String>(0))
-                .unwrap(),
-            "keep"
+            host.admin_query(&dev, "SELECT value FROM items".into(), 1)
+                .await
+                .unwrap()
+                .rows,
+            vec![vec![tako_db::Value::Text("keep".into())]]
         );
         assert!(dev_files(&project, &cfg, "empty").is_empty());
     }

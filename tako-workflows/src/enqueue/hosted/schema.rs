@@ -11,9 +11,9 @@ const TABLES: &[&str] = &[
     // `schema_version`, and the counter that orders schedule registrations
     // across servers (see `next_schedule_revision`).
     "CREATE TABLE IF NOT EXISTS tako_workflow_meta (
-        name TEXT PRIMARY KEY,
+        name TEXT NOT NULL PRIMARY KEY,
         value INTEGER NOT NULL
-    ) STRICT, WITHOUT ROWID",
+    ) STRICT",
     "CREATE TABLE IF NOT EXISTS tako_workflow_runs (
         app TEXT NOT NULL,
         id TEXT NOT NULL,
@@ -64,10 +64,10 @@ const TABLES: &[&str] = &[
     // The schedule set registered last, by the release with the highest
     // revision. An older release cannot replace it.
     "CREATE TABLE IF NOT EXISTS tako_workflow_schedule_releases (
-        app TEXT PRIMARY KEY,
+        app TEXT NOT NULL PRIMARY KEY,
         build TEXT NOT NULL,
         revision INTEGER NOT NULL
-    ) STRICT, WITHOUT ROWID",
+    ) STRICT",
     "CREATE TABLE IF NOT EXISTS tako_workflow_event_waiters (
         app TEXT NOT NULL,
         run_id TEXT NOT NULL,

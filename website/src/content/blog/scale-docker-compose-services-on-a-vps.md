@@ -150,7 +150,7 @@ tako logs --env production --days 1 --json
 
 Find the original service names, container state, health, and `replica_overrides`. Request the web route several times to observe the hostname responses. Use both status and requests: one successful response establishes that one path worked, rather than proving every replica is healthy.
 
-Extra replicas still share one machine's CPU, memory, disk, networks, and named volumes. A count increase cannot create more VPS resources. Apply this to stateless web processes and workers whose concurrency behavior you understand. Three Postgres containers sharing a data directory would not become a replicated database. Replica counts don't configure database replication.
+Extra replicas still share one machine's CPU, memory, disk, networks, and named volumes. A count increase cannot create more VPS resources. Apply this to stateless web processes and workers whose concurrency behavior you understand. Stateful services need their own replication configuration. Sharing a data directory across database containers can corrupt it.
 
 ## Keep overrides deliberate across releases
 

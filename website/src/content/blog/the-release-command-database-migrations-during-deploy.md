@@ -57,7 +57,7 @@ Crucially, **no instance on any server starts on the new code** until the migrat
 
 ## Why one place, not every server
 
-The naive design is "run the migration on every server before that server's rolling update." Don't do this. With a shared database — Postgres, MySQL, anything that lives outside the app servers — you'd have N servers racing each other to add the same column. Even with idempotent migration tools, you'd be paying for transaction-level coordination between servers that have no reason to know about each other.
+The naive design is "run the migration on every server before that server's rolling update." Don't do this. With a shared database, you'd have N servers racing each other to add the same column. Even with idempotent migration tools, you'd be paying for transaction-level coordination between servers that have no reason to know about each other.
 
 The leader is just the first server in the env's `servers` list. It has no special permissions, no separate deploy path, no different binary. It's the same `tako-server` process that runs everywhere. It just happens to draw the short straw for one-shot tasks.
 

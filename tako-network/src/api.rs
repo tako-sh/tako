@@ -5,18 +5,23 @@ use sha2::{Digest, Sha256};
 use crate::{
     AppEnv, DeviceId, DeviceKind, EnrollmentRequest, LocalDeviceKeys, MemberKind, NetworkId,
     NetworkPublicProfile, PendingApprovalProfile, Permissions, RegistrySnapshot, RequestId,
-    Revocation, RevocationId, WgChallenge, WgProof,
+    Revocation, RevocationId, WgChallenge, WgProof, registry_store::ReplicaSnapshot,
+    services::ServiceLease,
 };
 
 pub const RPC_NAMESPACE: &str = "tako-network-rpc-v0";
 // A maximum-size admission record still needs the outer hybrid signature and
 // RPC framing. Keep the record/storage limits independent of transport overhead.
-pub const MAX_RPC_BYTES: usize = crate::corrosion::MAX_RECORD_BYTES + 16 * 1024;
+pub const MAX_RPC_BYTES: usize = crate::registry_store::MAX_RECORD_BYTES + 16 * 1024;
 pub const MAX_SIGNATURE_BYTES: usize = crate::signature::MAX_SIGNATURE_BYTES;
 /// Largest body a native management listener relays to a client. Snapshot
 /// readers must accept at least this much; the registry projection inside is
-/// bounded by `corrosion::MAX_REGISTRY_BYTES`.
+/// bounded by `registry_store::MAX_REGISTRY_BYTES`.
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_REPLICA_RESPONSE_BYTES: usize = crate::registry_store::MAX_REGISTRY_BYTES
+    + crate::shared::MAX_SHARED_BYTES
+    + crate::services::MAX_LEASE_BYTES
+    + 1024;
 pub type RuntimeResult<T> = Result<T, RuntimeError>;
 
 #[derive(Debug, thiserror::Error)]
@@ -41,12 +46,8 @@ pub enum RuntimeError {
     PendingUnavailable,
     #[error("WireGuard challenge unavailable or expired")]
     ChallengeUnavailable,
-    #[error("Corrosion HTTP request failed")]
+    #[error("native network transport failed")]
     Transport,
-    #[error("invalid Corrosion response: {0}")]
-    Corrosion(&'static str),
-    #[error("local runtime database error: {0}")]
-    Database(#[from] rusqlite::Error),
     #[error("local runtime journal error: {0}")]
     Journal(#[from] redb::Error),
     #[error("runtime I/O error: {0}")]
@@ -175,6 +176,9 @@ pub enum RpcRequest {
         proof: WgProof,
     },
     Snapshot,
+    Replicate {
+        known: Option<[u8; 32]>,
+    },
     AttestPairing {
         device: DeviceId,
         binding: crate::KeyFingerprint,
@@ -200,6 +204,7 @@ impl RpcRequest {
             Self::Begin { .. } => "/v0/network/begin",
             Self::Complete { .. } => "/v0/network/complete",
             Self::Snapshot => "/v0/network/snapshot",
+            Self::Replicate { .. } => "/v0/network/replicate",
             Self::AttestPairing { .. } => "/v0/network/pairing/attest",
             Self::PullRecords { .. } => "/v0/network/records/pull",
             Self::PublishRecord(_) => "/v0/network/records/publish",
@@ -311,6 +316,7 @@ pub enum RpcResponse {
     },
     Active(NetworkPublicProfile),
     Snapshot(RegistrySnapshot),
+    Replica(ReplicaReply),
     PairingAttested {
         snapshot: RegistrySnapshot,
         signature: crate::pairing::Attestation,
@@ -318,6 +324,25 @@ pub enum RpcResponse {
     Records(crate::shared::SharedSnapshot),
     RecordPublished(crate::shared::RecordReceipt),
     Revoked(Revocation),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReplicaReply {
+    State {
+        digest: [u8; 32],
+        state: Option<ReplicaSnapshot>,
+        lease: Option<ServiceLease>,
+    },
+    Denied {
+        revocations: Vec<Revocation>,
+    },
+}
+
+impl ReplicaReply {
+    pub(crate) fn digest(state: &ReplicaSnapshot) -> RuntimeResult<[u8; 32]> {
+        Ok(Sha256::digest(serde_json::to_vec(state)?).into())
+    }
 }
 
 #[cfg(test)]

@@ -157,8 +157,8 @@ Joining generates fresh device keys and pulls published state through servers.
 For CI, `client add <name> --deploy app/env --identity` prints a client identity
 instead; store it as the `TAKO_CLIENT_IDENTITY` secret and `tako deploy` acts as
 that client without writing keys to the Tako home. Never copy a joined device's
-private keys; create an identity or a new invitation instead. Clients never connect to other clients and do not
-run Corrosion. Servers replicate network state.
+private keys; create an identity or a new invitation instead. Clients sync with
+servers over pinned HTTPS. Servers exchange updates with their peers.
 
 Keep `tako.toml` in Git; keep `.tako/` ignored.
 Each worktree has separate secret drafts. Set/remove changes remain local until
@@ -203,13 +203,10 @@ identity, keeping Tako installed for the installer to issue a fresh pairing toke
 removes Tako. It refuses the network's last server without `--yes`; confirm with
 the user before removing one.
 
-For legacy tracked secrets, `secret migrate` requires the original local keys,
-retains an ignored recovery copy, and removes the tracked file. Commit that
-deletion and publish through the intended network. Recover missing original keys
-with `secret key import` before migration; import validates local ciphertext
-without first materializing the shared cache. Do not replace missing keys or
-rewrite history as part of ordinary migration. Database backups do not include
-network membership, shared secret records, or device keys; protect those separately.
+Recover a missing local draft key with `secret key import`. Import validates
+the local ciphertext before installing the key. Database backups cover app
+database contents. Protect network membership, shared records, and device
+keys separately.
 
 Native management uses signed pinned HTTPS without workstation WireGuard, TUN,
 or an SSH agent. Deploy clients (`--deploy app/env`) only release code: they read
@@ -265,9 +262,11 @@ validation.
   `tako db restore`, `import`, and `reset` replace data, and `delete`
   removes the database with its backups, so confirm the database and the
   environments that bind it first. With backup storage, databases are backed
-  up continuously: `tako db backups` lists restore points and the window
-  that `tako db restore <name> --at <time>` reaches, and every restore,
-  import, and reset records a `before restore` point that undoes it. Schema changes go in `migrations/` SQL files, applied on deploy.
+  up continuously. Use `tako db query <name> <sql>` to check records,
+  and `tako db backups` to inspect backup activity. Run `tako db restore <name>`
+  to recover the latest backup. If the primary is lost, pass `--server <server>`
+  to make another enrolled server the database home, then redeploy the apps
+  that bind it. Schema changes go in `migrations/` SQL files, applied on deploy.
 - Values every server of the network must see (login and WebAuthn challenges,
   one-time tokens, sessions, flags) belong in a KV store (`tako kv create`,
   bound in `[envs.<env>].kv`, read as `tako.kv.<binding>` with `get`, `put`

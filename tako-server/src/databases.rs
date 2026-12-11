@@ -18,8 +18,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use parking_lot::{Mutex, RwLock};
 use tako_core::{
     CHANNEL_REPLAY_BINDING, DatabaseBinding, DatabaseConnection, DatabaseEngine, DatabaseInfo,
-    DatabaseQueryResult, KvConnection, Response, StorageBinding, StorageProvider,
-    WORKFLOWS_BINDING, channel_replay_grant_scope,
+    DatabaseQueryResult, DatabaseRestoreTarget, KvConnection, Response, StorageBinding,
+    StorageProvider, WORKFLOWS_BINDING, channel_replay_grant_scope,
 };
 use tako_db::{Binding, DatabaseHost, DatabaseId, Home, HostConfig};
 
@@ -32,6 +32,7 @@ mod encryption;
 mod objects;
 pub(crate) mod snapshots;
 mod transfer;
+pub(crate) mod work;
 
 /// Scope suffix of the temporary bindings a release command receives.
 const RELEASE_SCOPE_SUFFIX: &str = "#release";
@@ -56,7 +57,7 @@ pub(crate) struct Databases {
     /// Each database's continuous capture.
     pub(crate) slots: backups::Slots,
     /// Disk space held for restores, resets, and transfers in progress.
-    pub(crate) snapshot_space: backups::SnapshotSpace,
+    pub(crate) snapshot_space: work::SnapshotSpace,
     /// The binding sets last applied to each scope, so a periodic refresh
     /// re-resolves homes without dropping a rollout's second set.
     applied: Mutex<HashMap<String, Vec<HashMap<String, AppDatabase>>>>,
@@ -138,7 +139,7 @@ impl Databases {
             tasks: Mutex::new(Vec::new()),
             backups: Mutex::new(HashMap::new()),
             slots: Default::default(),
-            snapshot_space: backups::SnapshotSpace::default(),
+            snapshot_space: work::SnapshotSpace::default(),
             applied: Mutex::new(HashMap::new()),
             transfers: Mutex::new(transfer::Transfers::default()),
             locks: Mutex::new(HashMap::new()),
@@ -909,22 +910,22 @@ impl ServerState {
             },
             Command::RestoreDatabase {
                 name,
-                snapshot,
-                at_unix_ms,
+                target,
                 backup_key_base64,
-            } => match (self.engine_of(&name), at_unix_ms) {
-                // KV stores keep snapshot backups, without a history to
-                // restore a moment of.
-                (Some(DatabaseEngine::Kv), Some(_)) => Err(format!(
-                    "{name} is a KV store, which restores from its snapshots; a time works only on SQLite databases."
-                )),
-                (Some(DatabaseEngine::Kv), None) => {
-                    snapshots::restore(self, &name, snapshot.as_deref(), backup_key_base64).await
+            } => match (self.engine_of(&name), target) {
+                (Some(DatabaseEngine::Kv), target) => {
+                    let snapshot = match &target {
+                        DatabaseRestoreTarget::Latest => None,
+                        DatabaseRestoreTarget::Snapshot(id) => Some(id.as_str()),
+                    };
+                    snapshots::restore(self, &name, snapshot, backup_key_base64).await
                 }
-                _ => match restore_target(snapshot.as_deref(), at_unix_ms) {
-                    Ok(target) => backups::restore(self, &name, target, backup_key_base64).await,
-                    Err(error) => Err(error),
-                },
+                (_, DatabaseRestoreTarget::Latest) => {
+                    backups::restore(self, &name, backup_key_base64).await
+                }
+                (_, DatabaseRestoreTarget::Snapshot(_)) => Err(format!(
+                    "Recover the latest backup with `tako db restore {name}`."
+                )),
             },
             Command::QueryDatabase { name, sql } => self.query_database(&name, sql).await,
             // KV errors keep their codes (a full store, an invalid request).
@@ -1572,7 +1573,7 @@ impl ServerState {
             .snapshot_space
             .reserve(estimate, available, "the reset")
             .map_err(|error| format!("Cannot reset {id}: {error}."))?;
-        let work = backups::fresh_work_dir(self, id, "reset")?;
+        let work = work::fresh_work_dir(self, id, "reset")?;
         let empty = work.path.join("empty.sqlite");
         let create = empty.clone();
         let migrations: Vec<tako_db::Migration> = migrations
@@ -1641,7 +1642,7 @@ impl ServerState {
             Err(message) => return Response::error(message),
         };
         if stored.engine != DatabaseEngine::Kv {
-            return Response::error(format!("{id} is a SQLite database; use `tako db shell`."));
+            return Response::error(format!("{id} is a SQLite database; use `tako db query`."));
         }
         let store = match tako_kv::StoreId::parse(id) {
             Ok(store) => store,
@@ -1665,24 +1666,6 @@ fn json_value(value: tako_db::Value) -> serde_json::Value {
             .unwrap_or(serde_json::Value::Null),
         tako_db::Value::Text(value) => value.into(),
         tako_db::Value::Blob(value) => serde_json::json!({"base64": BASE64.encode(value)}),
-    }
-}
-
-/// What a `RestoreDatabase` command selects.
-fn restore_target(
-    snapshot: Option<&str>,
-    at_unix_ms: Option<i64>,
-) -> Result<tako_backup::Target, String> {
-    match (snapshot, at_unix_ms) {
-        (Some(_), Some(_)) => Err("Restore either a restore point or a time, not both.".into()),
-        (Some(snapshot), None) => snapshot
-            .parse::<u64>()
-            .ok()
-            .filter(|txid| *txid > 0)
-            .map(tako_backup::Target::Txid)
-            .ok_or_else(|| format!("Restore point {snapshot} is not one `tako db backups` lists.")),
-        (None, Some(at)) => Ok(tako_backup::Target::Time(at)),
-        (None, None) => Ok(tako_backup::Target::Latest),
     }
 }
 

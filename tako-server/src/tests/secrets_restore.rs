@@ -229,7 +229,7 @@ async fn restore_from_state_store_rehydrates_apps_routes_and_secrets() {
     );
 
     let app_secrets: HashMap<String, String> =
-        [("DATABASE_URL".to_string(), "postgres://db".to_string())]
+        [("DATABASE_URL".to_string(), "libsql://db".to_string())]
             .into_iter()
             .collect();
     state_a
@@ -302,7 +302,7 @@ async fn restore_from_state_store_rehydrates_apps_routes_and_secrets() {
     let restored_secrets = restored.config.read().secrets.clone();
     assert_eq!(
         restored_secrets.get("DATABASE_URL"),
-        Some(&"postgres://db".to_string())
+        Some(&"libsql://db".to_string())
     );
 }
 
@@ -336,7 +336,7 @@ async fn restore_does_not_start_an_app_whose_secrets_cannot_be_read() {
         .state_store
         .set_secrets(
             app_id,
-            &HashMap::from([("DATABASE_URL".to_string(), "postgres://db".to_string())]),
+            &HashMap::from([("DATABASE_URL".to_string(), "libsql://db".to_string())]),
         )
         .unwrap();
     let app = state_a.app_manager.register_app(AppConfig {
@@ -351,12 +351,8 @@ async fn restore_does_not_start_an_app_whose_secrets_cannot_be_read() {
     });
     state_a.load_balancer.register_app(app);
     state_a.persist_app_state(app_id).await;
-    let db = state_a.state_store.path().to_path_buf();
+    state_a.state_store.corrupt_secrets(app_id);
     drop(state_a);
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute("UPDATE app_secrets SET encrypted_data = x'00'", [])
-        .unwrap();
 
     let state_b = ServerState::new(
         temp.path().to_path_buf(),

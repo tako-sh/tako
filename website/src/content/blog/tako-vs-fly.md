@@ -32,7 +32,7 @@ Fly.io nailed something we deeply respect: the CLI-first cloud. `fly launch` on 
 
 Their runtime is genuinely cool. They take your OCI image, convert it, and boot it inside a Firecracker micro-VM — fast enough that they can stop idle machines and start them back up on the next request. Combined with anycast routing from their proxy, every user hits the closest healthy instance without you lifting a finger.
 
-And the breadth matters. Managed Postgres, private networking between machines, GPUs for ML workloads, volumes, LiteFS — if you need it, Fly probably has it. For a lot of teams, that's the right tradeoff: pay for convenience, ship faster, think about servers less.
+And the breadth matters. Managed databases, private networking between machines, GPUs for ML workloads, volumes, LiteFS — if you need it, Fly probably has it. For a lot of teams, that's the right tradeoff: pay for convenience, ship faster, think about servers less.
 
 ## Where Tako is different
 
@@ -66,7 +66,7 @@ Tako combines deployment, routing, TLS, [secrets](/blog/secrets-without-env-file
 
 ## When each makes sense
 
-Pick **Fly.io** if you want a hosted platform that handles hardware for you, if your app leans on their managed services (Postgres, GPUs, private networking), or if "zero servers to think about" is worth a variable monthly bill. They earn it.
+Pick **Fly.io** if you want a hosted platform that handles hardware for you, if your app leans on their managed services (databases, GPUs, private networking), or if "zero servers to think about" is worth a variable monthly bill. They earn it.
 
 Pick **Tako** if you already rent VPS boxes — or want to — and you'd rather own the whole stack end to end. Same CLI-first feel, same scale-to-zero, same kind of edge distribution. Different hardware, different bill, different amount of control.
 

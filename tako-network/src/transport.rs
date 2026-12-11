@@ -227,14 +227,6 @@ pub fn exchange(
     generation: RequestId,
 ) -> crate::api::RuntimeResult<Lease> {
     use crate::api::{RpcRequest, RpcResponse, RuntimeError, SignedRequest};
-    use std::io::Read;
-    let now = || -> crate::api::RuntimeResult<u64> {
-        Ok(std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| RuntimeError::Invalid("clock predates Unix epoch"))?
-            .as_secs())
-    };
-    info.validate()?;
     let signed = SignedRequest::sign(
         keys,
         network.clone(),
@@ -245,10 +237,66 @@ pub fn exchange(
             generation: generation.clone(),
         },
     )?;
+    let RpcResponse::WireguardKey(sealed) = post(&signed, info, 8192)? else {
+        return Err(RuntimeError::Invalid("unexpected tunnel key response"));
+    };
+    Ok(sealed.open(keys, network, server, &signed.signer, &generation, now()?)?)
+}
+
+pub fn pull_replica(
+    keys: &LocalDeviceKeys,
+    network: &NetworkId,
+    server: &DeviceId,
+    info: &crate::ServerInfo,
+    known: Option<[u8; 32]>,
+) -> crate::api::RuntimeResult<crate::api::ReplicaReply> {
+    use crate::api::{
+        MAX_REPLICA_RESPONSE_BYTES, ReplicaReply, RpcRequest, RpcResponse, RuntimeError,
+        SignedRequest,
+    };
+    let signed = SignedRequest::sign(
+        keys,
+        network.clone(),
+        server.clone(),
+        crate::DeviceKind::Server,
+        now()?,
+        RpcRequest::Replicate { known },
+    )?;
+    let RpcResponse::Replica(reply) = post(&signed, info, MAX_REPLICA_RESPONSE_BYTES)? else {
+        return Err(RuntimeError::Invalid("unexpected peer response"));
+    };
+    if let ReplicaReply::State { digest, state, .. } = &reply {
+        let received = match state {
+            Some(state) => Some(ReplicaReply::digest(state)?),
+            None => known,
+        };
+        if received != Some(*digest) {
+            return Err(RuntimeError::Invalid("peer state digest mismatch"));
+        }
+    }
+    Ok(reply)
+}
+
+fn now() -> crate::api::RuntimeResult<u64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| crate::api::RuntimeError::Invalid("clock predates Unix epoch"))?
+        .as_secs())
+}
+
+fn post(
+    signed: &crate::api::SignedRequest,
+    info: &crate::ServerInfo,
+    max_bytes: usize,
+) -> crate::api::RuntimeResult<crate::api::RpcResponse> {
+    use crate::api::RuntimeError;
+    use std::io::Read;
+
+    info.validate()?;
     let host = format!(
         "node-{}.{}.tako.internal",
-        &server.to_string()[..32],
-        network
+        &signed.server_id.to_string()[..32],
+        signed.network_id
     );
     let tls = crate::tls::client_config(
         info.https_certificate_pem
@@ -274,7 +322,7 @@ pub fn exchange(
             info.https_port,
             signed.request.path()
         ))
-        .json(&signed)
+        .json(signed)
         .send()
         .map_err(|_| RuntimeError::Transport)?;
     if !response.status().is_success() {
@@ -282,16 +330,13 @@ pub fn exchange(
     }
     let mut bytes = Vec::new();
     response
-        .take(8193)
+        .take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| RuntimeError::Transport)?;
-    if bytes.len() > 8192 {
-        return Err(RuntimeError::Capacity("tunnel key response"));
+    if bytes.len() > max_bytes {
+        return Err(RuntimeError::Capacity("native peer response"));
     }
-    let RpcResponse::WireguardKey(sealed) = serde_json::from_slice(&bytes)? else {
-        return Err(RuntimeError::Invalid("unexpected tunnel key response"));
-    };
-    Ok(sealed.open(keys, network, server, &signed.signer, &generation, now()?)?)
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 #[cfg(test)]

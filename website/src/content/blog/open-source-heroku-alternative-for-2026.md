@@ -21,7 +21,7 @@ The reason "the Heroku alternative" has lasted as a search query for fifteen yea
 | --------------------- | -------------------------------------------------------- | ----------------------------------------- |
 | **Buildpacks**        | Auto-detect runtime, install deps, run build             | Dockerfile + CI YAML per language         |
 | **`git push` deploy** | One command from local to live                           | Git remote + CI + deploy script           |
-| **Add-ons**           | One-click Postgres, Redis, etc.                          | Provision DBs + manage credentials        |
+| **Add-ons**           | One-click managed databases and caches                          | Provision DBs + manage credentials        |
 | **Release phase**     | One-shot command (e.g. migrations) before traffic shifts | Ad-hoc shell script + manual coordination |
 | **Review apps**       | Per-PR preview environments                              | Custom CI + ephemeral infra               |
 | **Pipelines**         | Promote builds across environments                       | Multi-stage CI workflow                   |

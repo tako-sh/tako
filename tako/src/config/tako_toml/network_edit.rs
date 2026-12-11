@@ -1,59 +1,30 @@
-use std::fs;
 use std::path::Path;
 
 use super::TakoToml;
-use crate::config::{ConfigError, Result};
+use super::edit::{edit_document, environment_table};
+use crate::config::Result;
 
 impl TakoToml {
     /// Record a network in the selected config, preserving comments and formatting.
     pub fn record_network(path: &Path, env: &str, id: &str) -> Result<()> {
         crate::config::validate_network_id(id)?;
-        // Serialize read/modify/write across commands recording different environments.
-        let directory = path.parent().unwrap_or(Path::new(".")).join(".tako");
-        fs::create_dir_all(&directory)
-            .map_err(|error| ConfigError::FileWrite(directory.clone(), error))?;
-        let lock_path = directory.join("config.lock");
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|error| ConfigError::FileWrite(lock_path.clone(), error))?;
-        lock.lock()
-            .map_err(|error| ConfigError::FileWrite(lock_path, error))?;
-        let text = fs::read_to_string(path)
-            .map_err(|error| ConfigError::FileRead(path.to_path_buf(), error))?;
-        let mut doc = text
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|error| ConfigError::Validation(format!("{}: {error}", path.display())))?;
-        let table = doc
-            .get_mut("envs")
-            .and_then(toml_edit::Item::as_table_like_mut)
-            .and_then(|envs| envs.get_mut(env))
-            .and_then(toml_edit::Item::as_table_like_mut)
-            .ok_or_else(|| {
-                ConfigError::Validation(format!(
-                    "Environment '{env}' is not configured in {}",
-                    path.display()
-                ))
-            })?;
-        let mut value = toml_edit::Value::from(id);
-        if let Some(previous) = table.get("network").and_then(toml_edit::Item::as_value) {
-            *value.decor_mut() = previous.decor().clone();
-        }
-        table.insert("network", toml_edit::Item::Value(value));
-        let text = doc.to_string();
-        Self::parse(&text)?;
-        let temporary = path.with_extension("toml.tmp");
-        fs::write(&temporary, text)
-            .and_then(|()| fs::rename(&temporary, path))
-            .map_err(|error| ConfigError::FileWrite(path.to_path_buf(), error))
+        edit_document(path, |doc| {
+            let table = environment_table(doc, path, env)?;
+            let mut value = toml_edit::Value::from(id);
+            if let Some(previous) = table.get("network").and_then(toml_edit::Item::as_value) {
+                *value.decor_mut() = previous.decor().clone();
+            }
+            table.insert("network", toml_edit::Item::Value(value));
+            Ok(())
+        })?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn recording_preserves_comments_and_other_configs() {

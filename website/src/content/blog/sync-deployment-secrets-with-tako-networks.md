@@ -26,7 +26,7 @@ Keeping [app configuration in `tako.toml`](/docs/tako-toml/) matters when severa
 
 Server membership is different. A revoked laptop should stay revoked regardless of which Git branch somebody checks out. A newly enrolled server should be discoverable without copying another configuration file. Membership now supplies the inventory used by `tako network server` commands.
 
-We kept [Corrosion](https://github.com/superfly/corrosion) for server replication. It already provides eventually consistent state across Tako servers. Clients keep a local cache and make signed requests over pinned HTTPS when a command needs to sync; they do not run Corrosion or connect to other clients.
+Each server keeps its copy of the network state in redb and exchanges updates with authenticated peers over pinned HTTPS. Clients keep a local cache and make signed requests to a server when a command needs to sync.
 
 ```d2
 direction: right
@@ -38,7 +38,7 @@ server_b: "Network server B"
 
 laptop -> server_a: "Pinned HTTPS"
 sandbox -> server_b: "Pinned HTTPS"
-server_a <-> server_b: "Corrosion replication"
+server_a <-> server_b: "Peer sync over HTTPS"
 ```
 
 There is no background client connection to maintain. Offline edits work locally; publishing or fetching another machine's changes needs a reachable server. Replication also takes time, so a disconnected server can lag. This state system does not replicate your application's database or volumes, and it does not provide a global deployment lock.
@@ -119,15 +119,6 @@ Changes merge per key. If one machine edits `DATABASE_URL` and another edits `PA
 A lost publication response leaves a durable request to retry. An unconfirmed write may need its original server to return; switching servers does not make it a fresh edit that wins again. This still is not an atomic rotation of several secrets. Coordinate dependent changes and simultaneous deployments to the same environment.
 
 Worktrees deserve particular attention. A new worktree can start from the machine's published cache, while existing worktrees keep their own drafts. Merging a branch does not carry those drafts into the release checkout. Set required values there, or publish them explicitly before deploying the merged code. Deploying a branch still uses its configured environment; it does not automatically create a branch preview.
-
-For an existing tracked secret file, follow the [migration instructions](/docs/secrets/#migrate-a-tracked-secret-file):
-
-```bash
-tako secret migrate
-tako secret sync --env production
-```
-
-Migration requires the original environment keys, retains an ignored recovery copy, and removes the old working file. Review and commit that deletion. Previous Git commits still contain their encrypted blobs. Older native network identities also require fresh enrollment for this protocol update; secret migration does not upgrade those identities.
 
 Shared state now retains only the current encrypted value per key, with versioned deletion markers and a seven-day retry window for interrupted publications. Backup encryption keys remain separate records by key ID. If every administrator laptop is lost, a surviving server can issue an independent administrator invitation with `sudo tako-server admin invite`. See the [secret storage limits](/docs/secrets/#apply-changes-to-deployed-apps) and [administrator recovery procedure](/docs/networks/#recover-administrator-access). Recovery requires intact server state and keys; shared state still needs backups.
 

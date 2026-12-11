@@ -62,7 +62,7 @@ fn observed_secrets_retain_large_folded_recipient_maps_after_restart() {
 }
 
 #[test]
-fn populated_observed_secrets_compact_and_repair_in_one_snapshot() {
+fn populated_observed_secrets_repair_replication_in_one_snapshot() {
     use crate::shared::{RecordAddress, RecordKind, SharedRecord, SharedSnapshot};
     let fixture = Fixture::new();
     let mut runtime = fixture.open();
@@ -93,11 +93,10 @@ fn populated_observed_secrets_compact_and_repair_in_one_snapshot() {
         let txn = runtime.db.begin_write().unwrap();
         {
             let mut table = txn.open_table(SHARED_OBSERVED).unwrap();
-            // Old caches can contain multiple revisions of the same address.
-            for record in expected.records.iter().chain(std::iter::once(&stale)) {
+            for record in &expected.records {
                 table
                     .insert(
-                        ("secret", record.id.to_string().as_str()),
+                        ("secret", serde_json::to_string(&record.address).unwrap().as_str()),
                         serde_json::to_string(record).unwrap().as_str(),
                     )
                     .unwrap();
@@ -752,36 +751,6 @@ fn expired_receipts_are_collected_and_deadlines_and_observations_are_authenticat
             .is_err()
     );
     assert_eq!(fixture.store.0.borrow().shared.records.len(), 1);
-}
-
-#[test]
-fn backup_key_selection_is_published_as_plaintext() {
-    use crate::shared::RecordKind;
-    let fixture = Fixture::new();
-    let mut runtime = fixture.open();
-    let mutation = secret_mutation(
-        &fixture,
-        "shop/production",
-        RecordKind::BackupActive,
-        "active",
-        Some("backup-key-0123456789abcdef"),
-    );
-    fixture
-        .call(
-            &mut runtime,
-            &fixture.admin,
-            RpcRequest::PublishRecord(Box::new(mutation)),
-            10,
-        )
-        .unwrap();
-    let store = fixture.store.0.borrow();
-    let record = &store.shared.records[0];
-    assert!(record.value.is_none());
-    assert!(record.keys.is_empty());
-    assert_eq!(
-        record.plaintext.as_ref().unwrap().value,
-        "backup-key-0123456789abcdef"
-    );
 }
 
 #[test]

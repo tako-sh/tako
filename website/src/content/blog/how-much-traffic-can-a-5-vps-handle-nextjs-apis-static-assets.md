@@ -5,7 +5,7 @@ description: "Use Tako's public proxy benchmark to build a practical traffic bud
 image: bc07a8ec122f
 ---
 
-A $5-ish VPS is not a toy server. The useful question is not "can a cheap box run my app?" It almost certainly can. The useful question is: **which part of the app consumes the box first?** A static asset request, a cached image variant, an API route that hits Postgres, and a server-rendered Next.js page all look like "web traffic" on a bill. They do not look the same to the CPU.
+A $5-ish VPS is not a toy server. The useful question is not "can a cheap box run my app?" It almost certainly can. The useful question is: **which part of the app consumes the box first?** A static asset request, a cached image variant, an API route that queries a database, and a server-rendered Next.js page all look like "web traffic" on a bill. They do not look the same to the CPU.
 
 We now have enough public Tako data to stop hand-waving. The [small-VPS HTTPS proxy benchmark](/blog/tako-vs-envoy-caddy-haproxy-nginx-https-proxy-benchmarks/) put Tako on one 2 vCPU VM, with load generator, proxy, and upstream app sharing the machine. Tako returned 12,504 clean HTTPS 200 RPS at c5000 and 7,266 clean HTTPS 200 RPS at c20000, with zero non-200 responses and zero client errors in every Tako HTTP row.
 

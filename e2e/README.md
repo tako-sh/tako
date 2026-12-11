@@ -12,14 +12,6 @@ Requires the `tako` binary to be built first (`cargo build -p tako-cli`).
 
 Focused native-network tests live in `e2e/cli/`. Run `cargo test -p tako-cli --bin tako network::` for configuration, identity, ownership, resolver cleanup, SSH configuration, and transport unit tests.
 
-To verify the schemas against the actual Corrosion engine, use the checksum-verified executable installed by Tako:
-
-```bash
-CORROSION_BIN=/usr/local/libexec/tako/corrosion just test corrosion
-```
-
-This starts two temporary loopback agents, loads all three production schemas, and checks that independent records and conflicting operation variants survive replication. It catches Corrosion-specific schema restrictions that plain SQLite tests cannot check. It requires no root access and removes its processes and temporary state afterward.
-
 The following scripts must run inside disposable privileged Linux containers, with the checkout mounted read-only. They reject execution outside a container. Install Python, iproute2, ping, wireguard-tools, wireguard-go, OpenSSH client/server, systemd-resolved, and D-Bus in the test image:
 
 ```bash
@@ -34,7 +26,7 @@ Use the test executable reported by `cargo test -p tako-cli --bin tako --no-run`
 
 Run `mise bootstrap` to install the repository toolchain, the image codec build tools, and package dependencies. Its CMake comes from the distro; where that is older than 3.22 (Debian 11), run `sh scripts/install-image-build-deps.sh` as well. Full E2E also requires a running Docker engine with Compose support.
 
-The Docker host kernel must support WireGuard interfaces. Privileged containers cannot supply a missing kernel module; an `ip link add ... type wireguard` failure prevents native enrollment. The loopback Corrosion check and pinned HTTPS CLI integration tests can run independently of that requirement.
+The Docker host kernel must support WireGuard interfaces. Privileged containers cannot supply a missing kernel module. An `ip link add ... type wireguard` failure prevents native enrollment. The pinned HTTPS CLI integration tests run independently of that requirement.
 
 `tako-images` statically links libwebp, libavif, and dav1d, so Tako binaries need no image libraries at runtime. Building them requires CMake 3.22 or newer, Meson, Ninja, and NASM on x86; `scripts/install-image-build-deps.sh` installs them on apt-based Linux and Homebrew hosts.
 
@@ -61,7 +53,7 @@ Server containers run systemd with privileged access and private cgroup namespac
 
 Each test host also runs its own Docker Engine for Compose releases. The executor's Docker socket is not mounted into the test hosts. `E2E_PROXY_CA` optionally supplies a CA bundle for build and runtime downloads; in managed cloud sessions it defaults to `CODEX_PROXY_CERT`. Build trust is mounted through BuildKit secrets, with certificate verification enabled.
 
-The runner uses its proxy and CA settings to install JavaScript build dependencies. The Bun fixture blocks external egress on both target hosts before deploying and checks secret initialization, the actual executable path, restart, scale-from-zero, failed hook and readiness rollouts, a missing helper, rollback, and a single hook invocation across both hosts.
+The runner uses its proxy and CA settings to install JavaScript build dependencies. The Bun fixture publishes a secret while one network agent is stopped. It restarts the agent, deploys to both hosts, and checks that each app sees the secret at startup. The fixture blocks external egress on both target hosts before deploying and also checks the actual executable path, restart, scale-from-zero, failed hook and readiness rollouts, a missing helper, rollback, and a single hook invocation across both hosts.
 
 The AlmaLinux image freezes DNF metadata after installing system dependencies. Enrollment runs the real installer against those packages. Container fixtures still use the network to obtain their images and in-container dependencies.
 

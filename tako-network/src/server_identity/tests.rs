@@ -52,7 +52,6 @@ fn load_preserves_identity_and_exposes_the_local_keys_path() {
     assert_eq!(loaded.request(), first.request());
     assert_eq!(loaded.server_info(), first.server_info());
     assert_eq!(loaded.tls_paths(), first.tls_paths());
-    assert_eq!(loaded.gossip_paths(), first.gossip_paths());
     assert_eq!(loaded.keys_path(), first.keys_path());
     assert_eq!(loaded.keys_path(), path.join(DEVICE_KEYS));
     let filename = Path::new(loaded.keys_path().file_name().unwrap());
@@ -142,12 +141,11 @@ fn openssl_verify(paths: &ServerTlsPaths, purpose: &str, name_flag: &str, name: 
 }
 
 #[test]
-fn openssl_verifies_chain_sans_and_distinct_tls_roles() {
+fn openssl_verifies_https_chain_sans_and_server_role() {
     let temp = crate::private_tempdir();
     let identity = prepare(temp.path()).unwrap();
     let names = certificate_names(&identity.prepared.config, identity.request()).unwrap();
     let tls = identity.tls_paths();
-    let gossip = identity.gossip_paths();
     assert!(openssl_verify(
         tls,
         "sslserver",
@@ -159,12 +157,6 @@ fn openssl_verifies_chain_sans_and_distinct_tls_roles() {
         "sslclient",
         "-verify_hostname",
         &names.hostname
-    ));
-    assert!(!openssl_verify(
-        tls,
-        "sslserver",
-        "-verify_hostname",
-        &names.gossip
     ));
     assert!(!openssl_verify(
         tls,
@@ -185,25 +177,11 @@ fn openssl_verifies_chain_sans_and_distinct_tls_roles() {
             "-verify_ip",
             &ip.to_string()
         ));
-        assert!(openssl_verify(
-            gossip,
-            "sslserver",
-            "-verify_ip",
-            &ip.to_string()
-        ));
     }
-    for hostname in [&names.hostname, &names.gossip] {
-        for purpose in ["sslclient", "sslserver"] {
-            assert!(openssl_verify(
-                gossip,
-                purpose,
-                "-verify_hostname",
-                hostname
-            ));
-        }
-    }
+    let other = crate::private_tempdir();
+    let other = prepare(other.path()).unwrap();
     let mut wrong_issuer = tls.clone();
-    wrong_issuer.ca_certificate = gossip.ca_certificate.clone();
+    wrong_issuer.ca_certificate = other.tls_paths().ca_certificate.clone();
     assert!(!openssl_verify(
         &wrong_issuer,
         "sslserver",
@@ -221,34 +199,25 @@ fn all_tls_keys_are_independent_and_match_their_certificates() {
     let mut public_keys = BTreeSet::new();
     for identity in [&first, &second] {
         let info = identity.server_info();
-        for (paths, pin) in [
-            (
-                identity.tls_paths(),
-                info.https_certificate_pem.as_ref().unwrap(),
-            ),
-            (
-                identity.gossip_paths(),
-                info.corrosion_ca_certificate_pem.as_ref().unwrap(),
-            ),
+        let paths = identity.tls_paths();
+        let pin = info.https_certificate_pem.as_ref().unwrap();
+        assert_eq!(fs::read_to_string(&paths.ca_certificate).unwrap(), *pin);
+        assert_eq!(X509::stack_from_pem(pin.as_bytes()).unwrap().len(), 1);
+        for (cert_path, key_path) in [
+            (&paths.ca_certificate, &paths.ca_private_key),
+            (&paths.certificate, &paths.private_key),
         ] {
-            assert_eq!(fs::read_to_string(&paths.ca_certificate).unwrap(), *pin);
-            assert_eq!(X509::stack_from_pem(pin.as_bytes()).unwrap().len(), 1);
-            for (cert_path, key_path) in [
-                (&paths.ca_certificate, &paths.ca_private_key),
-                (&paths.certificate, &paths.private_key),
-            ] {
-                let cert = X509::from_pem(&fs::read(cert_path).unwrap()).unwrap();
-                let key = PKey::private_key_from_pem(&fs::read(key_path).unwrap()).unwrap();
-                assert!(cert.public_key().unwrap().public_eq(&key));
-                assert!(public_keys.insert(key.public_key_to_der().unwrap()));
-            }
-            let ca = X509::from_pem(pin.as_bytes()).unwrap();
-            assert!(ca.verify(&ca.public_key().unwrap()).unwrap());
-            let chain = X509::stack_from_pem(&fs::read(&paths.fullchain).unwrap()).unwrap();
-            assert_eq!(chain.len(), 2);
-            assert_eq!(chain[1].to_pem().unwrap(), pin.as_bytes());
-            assert_ne!(chain[0].to_pem().unwrap(), pin.as_bytes());
+            let cert = X509::from_pem(&fs::read(cert_path).unwrap()).unwrap();
+            let key = PKey::private_key_from_pem(&fs::read(key_path).unwrap()).unwrap();
+            assert!(cert.public_key().unwrap().public_eq(&key));
+            assert!(public_keys.insert(key.public_key_to_der().unwrap()));
         }
+        let ca = X509::from_pem(pin.as_bytes()).unwrap();
+        assert!(ca.verify(&ca.public_key().unwrap()).unwrap());
+        let chain = X509::stack_from_pem(&fs::read(&paths.fullchain).unwrap()).unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[1].to_pem().unwrap(), pin.as_bytes());
+        assert_ne!(chain[0].to_pem().unwrap(), pin.as_bytes());
         assert_eq!(
             info.https_spki_sha256,
             info.https_spki_fingerprint().unwrap()
@@ -289,41 +258,27 @@ fn leaf_renewal_with_the_local_ca_preserves_public_pins() {
     let temp = crate::private_tempdir();
     let identity = prepare(temp.path()).unwrap();
     let names = certificate_names(&identity.prepared.config, identity.request()).unwrap();
-    for (paths, gossip) in [
-        (identity.tls_paths(), false),
-        (identity.gossip_paths(), true),
-    ] {
-        let ca_key_pem = fs::read(&paths.ca_private_key).unwrap();
-        let old_leaf = fs::read(&paths.certificate).unwrap();
-        // An external renewal re-signs the existing leaf key with the local
-        // CA under a new serial and validity. (OpenSSL 3.0's `x509 -CA`
-        // refuses to re-sign a CA-issued certificate, so build it here.)
-        let ca = openssl::x509::X509::from_pem(&fs::read(&paths.ca_certificate).unwrap()).unwrap();
-        let ca_key = openssl::pkey::PKey::private_key_from_pem(&ca_key_pem).unwrap();
-        let leaf_key =
-            openssl::pkey::PKey::private_key_from_pem(&fs::read(&paths.private_key).unwrap())
-                .unwrap();
-        let now = current_time().unwrap();
-        let renewed = issue_leaf(
-            &ca,
-            &ca_key,
-            &leaf_key,
-            &names,
-            gossip,
-            now,
-            now + 364 * 86_400,
-        )
-        .unwrap();
-        let leaf_pem = renewed.to_pem().unwrap();
-        assert_ne!(leaf_pem, old_leaf);
-        fs::write(&paths.certificate, &leaf_pem).unwrap();
-        fs::write(
-            &paths.fullchain,
-            [leaf_pem, fs::read(&paths.ca_certificate).unwrap()].concat(),
-        )
-        .unwrap();
-        assert_eq!(fs::read(&paths.ca_private_key).unwrap(), ca_key_pem);
-    }
+    let paths = identity.tls_paths();
+    let ca_key_pem = fs::read(&paths.ca_private_key).unwrap();
+    let old_leaf = fs::read(&paths.certificate).unwrap();
+    // An external renewal re-signs the existing leaf key with the local
+    // CA under a new serial and validity. (OpenSSL 3.0's `x509 -CA`
+    // refuses to re-sign a CA-issued certificate, so build it here.)
+    let ca = openssl::x509::X509::from_pem(&fs::read(&paths.ca_certificate).unwrap()).unwrap();
+    let ca_key = openssl::pkey::PKey::private_key_from_pem(&ca_key_pem).unwrap();
+    let leaf_key =
+        openssl::pkey::PKey::private_key_from_pem(&fs::read(&paths.private_key).unwrap()).unwrap();
+    let now = current_time().unwrap();
+    let renewed = issue_leaf(&ca, &ca_key, &leaf_key, &names, now, now + 364 * 86_400).unwrap();
+    let leaf_pem = renewed.to_pem().unwrap();
+    assert_ne!(leaf_pem, old_leaf);
+    fs::write(&paths.certificate, &leaf_pem).unwrap();
+    fs::write(
+        &paths.fullchain,
+        [leaf_pem, fs::read(&paths.ca_certificate).unwrap()].concat(),
+    )
+    .unwrap();
+    assert_eq!(fs::read(&paths.ca_private_key).unwrap(), ca_key_pem);
     let renewed = prepare(temp.path()).unwrap();
     assert_eq!(identity.request(), renewed.request());
     assert_eq!(identity.server_info(), renewed.server_info());
@@ -342,14 +297,12 @@ fn public_ipv6_endpoint_is_a_verified_ip_san() {
         443,
     )
     .unwrap();
-    for paths in [identity.tls_paths(), identity.gossip_paths()] {
-        assert!(openssl_verify(
-            paths,
-            "sslserver",
-            "-verify_ip",
-            "2001:db8::42"
-        ));
-    }
+    assert!(openssl_verify(
+        identity.tls_paths(),
+        "sslserver",
+        "-verify_ip",
+        "2001:db8::42"
+    ));
 }
 fn snapshot(path: &Path) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
     std::fs::read_dir(path)
@@ -473,8 +426,12 @@ fn metadata_is_bounded_strict_and_bound_to_keys_and_pins() {
     let mut kind = original.clone();
     kind["request"]["kind"] = "laptop".into();
     let mut pin = original.clone();
+    let other = crate::private_tempdir();
+    let other = prepare(other.path()).unwrap();
     pin["server_info"]["https_certificate_pem"] =
-        original["server_info"]["corrosion_ca_certificate_pem"].clone();
+        serde_json::to_value(&other.server_info().https_certificate_pem).unwrap();
+    pin["server_info"]["https_spki_sha256"] =
+        serde_json::to_value(&other.server_info().https_spki_sha256).unwrap();
     let mut endpoint = original.clone();
     endpoint["server_info"]["https_port"] = 8443.into();
     let mut cases = vec![b"{".to_vec(), vec![b' '; MAX_FILE_BYTES + 1]];
@@ -506,8 +463,8 @@ fn rejects_substituted_device_and_tls_keys() {
             other.tls_paths().private_key.clone(),
         ),
         (
-            first.gossip_paths().ca_private_key.clone(),
-            other.gossip_paths().ca_private_key.clone(),
+            first.tls_paths().ca_private_key.clone(),
+            other.tls_paths().ca_private_key.clone(),
         ),
         (
             first.tls_paths().certificate.clone(),
@@ -623,7 +580,7 @@ fn concurrent_prepare_never_replaces_the_winners_identity() {
         assert_eq!(winner.server_info(), reloaded.server_info());
     }
 }
-fn materials(identity: &ServerIdentity) -> [TlsMaterial; 2] {
+fn material(identity: &ServerIdentity) -> TlsMaterial {
     let dir = secure::Directory::open(identity.keys_path().parent().unwrap(), false).unwrap();
     identity
         .validate_at(&dir, current_time().unwrap(), LeafValidation::Current, None)
@@ -637,12 +594,7 @@ fn assert_immutable_files(
     for (name, bytes) in before {
         if !matches!(
             name.to_str().unwrap(),
-            "https-leaf.pem"
-                | "https-fullchain.pem"
-                | "gossip-leaf.pem"
-                | "gossip-fullchain.pem"
-                | RENEWAL_JOURNAL
-                | RENEWAL_STAGE
+            "https-leaf.pem" | "https-fullchain.pem" | RENEWAL_JOURNAL | RENEWAL_STAGE
         ) {
             assert_eq!(
                 &std::fs::read(path.join(name)).unwrap(),
@@ -660,52 +612,46 @@ fn native_renewal_preserves_keys_pins_and_renews_expiring_or_expired_leaves() {
         let temp = crate::private_tempdir();
         let first = prepare(temp.path()).unwrap();
         let original = snapshot(temp.path());
-        let old = materials(&first);
-        let latest_expiry = old
-            .iter()
-            .map(|tls| timestamp(tls.leaf.not_after()).unwrap())
-            .max()
-            .unwrap();
-        let now = latest_expiry - remaining;
+        let old = material(&first);
+        let now = timestamp(old.leaf.not_after()).unwrap() - remaining;
         let renewed = ServerIdentity::renew_at(temp.path(), now).unwrap();
         assert_eq!(first.request(), renewed.request());
         assert_eq!(first.server_info(), renewed.server_info());
         assert_immutable_files(&original, temp.path());
         let names = certificate_names(&first.prepared.config, first.request()).unwrap();
-        for (paths, gossip) in [(renewed.tls_paths(), false), (renewed.gossip_paths(), true)] {
-            let leaf = X509::from_pem(&fs::read(&paths.certificate).unwrap()).unwrap();
-            assert_eq!(timestamp(leaf.not_before()).unwrap(), now);
-            assert_eq!(timestamp(leaf.not_after()).unwrap(), now + LEAF_LIFETIME);
-            assert_ne!(
-                &fs::read(&paths.certificate).unwrap(),
-                &original[paths.certificate.file_name().unwrap()]
+        let paths = renewed.tls_paths();
+        let leaf = X509::from_pem(&fs::read(&paths.certificate).unwrap()).unwrap();
+        assert_eq!(timestamp(leaf.not_before()).unwrap(), now);
+        assert_eq!(timestamp(leaf.not_after()).unwrap(), now + LEAF_LIFETIME);
+        assert_ne!(
+            &fs::read(&paths.certificate).unwrap(),
+            &original[paths.certificate.file_name().unwrap()]
+        );
+        for purpose in ["sslserver", "sslclient"] {
+            let result = std::process::Command::new("openssl")
+                .args([
+                    "verify",
+                    "-x509_strict",
+                    "-attime",
+                    &now.to_string(),
+                    "-CAfile",
+                ])
+                .arg(&paths.ca_certificate)
+                .args(["-purpose", purpose, "-verify_hostname", &names.hostname])
+                .arg(&paths.certificate)
+                .output()
+                .unwrap();
+            assert_eq!(
+                result.status.success(),
+                purpose == "sslserver",
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
             );
-            for purpose in ["sslserver", "sslclient"] {
-                let result = std::process::Command::new("openssl")
-                    .args([
-                        "verify",
-                        "-x509_strict",
-                        "-attime",
-                        &now.to_string(),
-                        "-CAfile",
-                    ])
-                    .arg(&paths.ca_certificate)
-                    .args(["-purpose", purpose, "-verify_hostname", &names.hostname])
-                    .arg(&paths.certificate)
-                    .output()
-                    .unwrap();
-                assert_eq!(
-                    result.status.success(),
-                    gossip || purpose == "sslserver",
-                    "{}",
-                    String::from_utf8_lossy(&result.stderr)
-                );
-            }
-            let meta = fs::metadata(&paths.certificate).unwrap();
-            assert_eq!(meta.mode() & 0o7777, 0o600);
-            assert_eq!(meta.nlink(), 1);
-            assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
         }
+        let meta = fs::metadata(&paths.certificate).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert_eq!(meta.nlink(), 1);
+        assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
         let before = snapshot(temp.path());
         let meta = fs::metadata(&renewed.tls_paths().fullchain).unwrap();
         ServerIdentity::renew_at(temp.path(), now).unwrap();
@@ -728,11 +674,7 @@ fn renewal_is_read_only_before_threshold_and_never_creates_identity() {
     let before = snapshot(temp.path());
     let renewed = ServerIdentity::renew(temp.path()).unwrap();
     assert_eq!(renewed.server_info(), identity.server_info());
-    let expires = materials(&identity)
-        .iter()
-        .map(|m| timestamp(m.leaf.not_after()).unwrap())
-        .min()
-        .unwrap();
+    let expires = timestamp(material(&identity).leaf.not_after()).unwrap();
     ServerIdentity::renew_at(temp.path(), expires - RENEW_BEFORE - 1).unwrap();
     assert_eq!(snapshot(temp.path()), before);
     ServerIdentity::load(temp.path()).unwrap();
@@ -742,28 +684,19 @@ fn renewal_is_read_only_before_threshold_and_never_creates_identity() {
 fn renewal_caps_leaf_validity_and_refuses_expired_or_future_ca() {
     let temp = crate::private_tempdir();
     let identity = prepare(temp.path()).unwrap();
-    let tls = materials(&identity);
-    let ca_start = tls
-        .iter()
-        .map(|m| timestamp(m.ca.not_before()).unwrap())
-        .max()
-        .unwrap();
-    let ca_end = tls
-        .iter()
-        .map(|m| timestamp(m.ca.not_after()).unwrap())
-        .min()
-        .unwrap();
+    let tls = material(&identity);
+    let ca_start = timestamp(tls.ca.not_before()).unwrap();
+    let ca_end = timestamp(tls.ca.not_after()).unwrap();
     for now in [ca_start - 1, ca_end] {
         let before = snapshot(temp.path());
         assert!(ServerIdentity::renew_at(temp.path(), now).is_err());
         assert_eq!(snapshot(temp.path()), before);
     }
     ServerIdentity::renew_at(temp.path(), ca_end - 10 * DAY).unwrap();
-    for paths in [identity.tls_paths(), identity.gossip_paths()] {
-        let leaf = X509::from_pem(&std::fs::read(&paths.certificate).unwrap()).unwrap();
-        let ca = X509::from_pem(&std::fs::read(&paths.ca_certificate).unwrap()).unwrap();
-        assert_eq!(leaf.not_after(), ca.not_after());
-    }
+    let paths = identity.tls_paths();
+    let leaf = X509::from_pem(&std::fs::read(&paths.certificate).unwrap()).unwrap();
+    let ca = X509::from_pem(&std::fs::read(&paths.ca_certificate).unwrap()).unwrap();
+    assert_eq!(leaf.not_after(), ca.not_after());
     let before = snapshot(temp.path());
     ServerIdentity::renew_at(temp.path(), ca_end - 9 * DAY).unwrap();
     assert_eq!(snapshot(temp.path()), before);
@@ -774,7 +707,7 @@ fn renewal_refuses_corrupt_bindings_and_future_leaf_before_any_writes() {
     let temp = crate::private_tempdir();
     let identity = prepare(temp.path()).unwrap();
     let original = snapshot(temp.path());
-    let [tls, _] = materials(&identity);
+    let tls = material(&identity);
     let names = certificate_names(&identity.prepared.config, identity.request()).unwrap();
     let now = current_time().unwrap();
     let wrong_key = https_key().unwrap();
@@ -789,22 +722,12 @@ fn renewal_refuses_corrupt_bindings_and_future_leaf_before_any_writes() {
         std::fs::write(target, &original[target.file_name().unwrap()]).unwrap();
     }
     for leaf in [
-        issue_leaf(
-            &tls.ca,
-            &wrong_key,
-            &tls.leaf_key,
-            &names,
-            false,
-            now,
-            now + DAY,
-        )
-        .unwrap(),
+        issue_leaf(&tls.ca, &wrong_key, &tls.leaf_key, &names, now, now + DAY).unwrap(),
         issue_leaf(
             &tls.ca,
             &tls.ca_key,
             &tls.leaf_key,
             &names,
-            false,
             now + DAY,
             now + LEAF_LIFETIME,
         )
@@ -858,7 +781,7 @@ fn renewal_recovers_at_every_write_and_sync_boundary_including_recovery_itself()
     let seed = crate::private_tempdir();
     let original = prepare(seed.path()).unwrap();
     let before = snapshot(seed.path());
-    let now = timestamp(materials(&original)[0].leaf.not_after()).unwrap() + DAY;
+    let now = timestamp(material(&original).leaf.not_after()).unwrap() + DAY;
     let mut interrupted = Vec::new();
     let mut failures = 0;
     for boundary in 0..64 {
@@ -893,12 +816,12 @@ fn renewal_recovers_at_every_write_and_sync_boundary_including_recovery_itself()
                 );
             }
             if boundary == 7 || boundary == 8 {
-                interrupted.push((snapshot(case.path()), if boundary == 7 { 24 } else { 17 }));
+                interrupted.push((snapshot(case.path()), if boundary == 7 { 14 } else { 7 }));
             }
         }
         assert_recovered(case.path(), now, &original, &before);
     }
-    assert_eq!(failures, 27); // journal + four certificate replacements + journal removal
+    assert_eq!(failures, 17); // journal, leaf and fullchain replacements, and journal removal
     assert_eq!(interrupted.len(), 2);
     for (interrupted, expected_failures) in interrupted {
         let mut failures = 0;
@@ -920,7 +843,7 @@ fn recovery_discards_only_safe_uncommitted_staging_data() {
     let seed = crate::private_tempdir();
     let original = prepare(seed.path()).unwrap();
     let before = snapshot(seed.path());
-    let now = timestamp(materials(&original)[0].leaf.not_after()).unwrap() + DAY;
+    let now = timestamp(material(&original).leaf.not_after()).unwrap() + DAY;
     for committed in [false, true] {
         for fragment in [
             b"".as_slice(),
@@ -947,7 +870,7 @@ fn recovery_discards_only_safe_uncommitted_staging_data() {
 fn recovery_rejects_journal_tampering_and_unrelated_disk_state_without_writes() {
     let seed = crate::private_tempdir();
     let identity = prepare(seed.path()).unwrap();
-    let now = timestamp(materials(&identity)[0].leaf.not_after()).unwrap() + DAY;
+    let now = timestamp(material(&identity).leaf.not_after()).unwrap() + DAY;
     assert!(interrupt_renewal(seed.path(), now, 4).is_err());
     let baseline = snapshot(seed.path());
     let journal: serde_json::Value =
@@ -964,14 +887,17 @@ fn recovery_rejects_journal_tampering_and_unrelated_disk_state_without_writes() 
                     .into()
             }
             2 => {
-                corrupted["https"]["replacement_pem"] = journal["gossip"]["replacement_pem"].clone()
+                let other = crate::private_tempdir();
+                let other = prepare(other.path()).unwrap();
+                corrupted["https"]["replacement_pem"] =
+                    std::fs::read_to_string(&other.tls_paths().certificate)
+                        .unwrap()
+                        .into();
             }
-            3 => corrupted["gossip"]["previous_pem"] = "bad PEM".into(),
+            3 => corrupted["https"]["previous_pem"] = "bad PEM".into(),
             4 => corrupted["https"]["path"] = "../victim".into(),
             5 => std::fs::write(case.path().join("https-leaf.pem"), b"corrupt leaf").unwrap(),
-            6 => {
-                std::fs::write(case.path().join("gossip-fullchain.pem"), b"corrupt chain").unwrap()
-            }
+            6 => std::fs::write(case.path().join("https-fullchain.pem"), b"corrupt chain").unwrap(),
             7 => std::fs::write(case.path().join(RENEWAL_JOURNAL), b"{").unwrap(),
             8 => std::fs::write(
                 case.path().join(RENEWAL_JOURNAL),
@@ -1015,7 +941,7 @@ fn journal_and_stage_reject_symlinks_hardlinks_and_unsafe_permissions() {
     };
     let seed = crate::private_tempdir();
     let identity = prepare(seed.path()).unwrap();
-    let now = timestamp(materials(&identity)[0].leaf.not_after()).unwrap() + DAY;
+    let now = timestamp(material(&identity).leaf.not_after()).unwrap() + DAY;
     assert!(interrupt_renewal(seed.path(), now, 5).is_err());
     let baseline = snapshot(seed.path());
     for name in [RENEWAL_JOURNAL, RENEWAL_STAGE] {
@@ -1061,7 +987,7 @@ fn concurrent_renewal_uses_exclusive_inode_lock_and_one_leaf_generation() {
     let temp = crate::private_tempdir();
     let identity = prepare(temp.path()).unwrap();
     let before = snapshot(temp.path());
-    let now = timestamp(materials(&identity)[0].leaf.not_after()).unwrap() + DAY;
+    let now = timestamp(material(&identity).leaf.not_after()).unwrap() + DAY;
     let dir = secure::Directory::open(temp.path(), false).unwrap();
     dir.lock().unwrap();
     let other = rustix::fs::open(
@@ -1097,88 +1023,69 @@ fn concurrent_renewal_uses_exclusive_inode_lock_and_one_leaf_generation() {
 fn renewal_refuses_missing_or_wrong_eku_ca_leaf_and_mismatched_sans() {
     let temp = crate::private_tempdir();
     let identity = prepare(temp.path()).unwrap();
-    let tls = materials(&identity);
+    let material = material(&identity);
     let names = certificate_names(&identity.prepared.config, identity.request()).unwrap();
-    for (material, paths, gossip) in [
-        (&tls[0], identity.tls_paths(), false),
-        (&tls[1], identity.gossip_paths(), true),
-    ] {
-        let original = snapshot(temp.path());
-        for corruption in 0..4 {
-            let mut leaf = certificate(&material.leaf_key, "malformed managed leaf", 365).unwrap();
-            leaf.set_not_before(material.ca.not_before()).unwrap();
-            let end = Asn1Time::from_unix(current_time().unwrap() + DAY).unwrap();
-            leaf.set_not_after(&end).unwrap();
-            leaf.set_issuer_name(material.ca.subject_name()).unwrap();
-            let mut constraints = BasicConstraints::new();
-            constraints.critical();
-            if corruption == 2 {
-                constraints.ca();
-            }
-            leaf.append_extension(constraints.build().unwrap()).unwrap();
-            leaf.append_extension(
-                KeyUsage::new()
-                    .critical()
-                    .digital_signature()
-                    .build()
-                    .unwrap(),
-            )
-            .unwrap();
-            if corruption != 0 {
-                let mut eku = ExtendedKeyUsage::new();
-                if corruption == 1 {
-                    if gossip {
-                        eku.server_auth();
-                    } else {
-                        eku.client_auth();
-                    }
-                } else {
-                    eku.server_auth();
-                    if gossip {
-                        eku.client_auth();
-                    }
-                }
-                leaf.append_extension(eku.build().unwrap()).unwrap();
-            }
-            let mut san = SubjectAlternativeName::new();
-            san.dns(if corruption == 3 {
-                "other.tako.internal"
+    let paths = identity.tls_paths();
+    for corruption in 0..4 {
+        let mut leaf = certificate(&material.leaf_key, "malformed managed leaf", 365).unwrap();
+        leaf.set_not_before(material.ca.not_before()).unwrap();
+        let end = Asn1Time::from_unix(current_time().unwrap() + DAY).unwrap();
+        leaf.set_not_after(&end).unwrap();
+        leaf.set_issuer_name(material.ca.subject_name()).unwrap();
+        let mut constraints = BasicConstraints::new();
+        constraints.critical();
+        if corruption == 2 {
+            constraints.ca();
+        }
+        leaf.append_extension(constraints.build().unwrap()).unwrap();
+        leaf.append_extension(
+            KeyUsage::new()
+                .critical()
+                .digital_signature()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        if corruption != 0 {
+            let mut eku = ExtendedKeyUsage::new();
+            if corruption == 1 {
+                eku.client_auth();
             } else {
-                &names.hostname
-            });
-            if gossip {
-                san.dns(&names.gossip);
+                eku.server_auth();
             }
-            for ip in names.ips {
-                san.ip(&ip.to_string());
-            }
-            let san = san
-                .build(&leaf.x509v3_context(Some(&material.ca), None))
-                .unwrap();
-            leaf.append_extension(san).unwrap();
-            let aki = AuthorityKeyIdentifier::new()
-                .keyid(true)
-                .build(&leaf.x509v3_context(Some(&material.ca), None))
-                .unwrap();
-            leaf.append_extension(aki).unwrap();
-            leaf.sign(&material.ca_key, signature_digest(gossip))
-                .unwrap();
-            let pem = leaf.build().to_pem().unwrap();
-            std::fs::write(&paths.certificate, &pem).unwrap();
-            std::fs::write(
-                &paths.fullchain,
-                [pem, material.ca.to_pem().unwrap()].concat(),
-            )
+            leaf.append_extension(eku.build().unwrap()).unwrap();
+        }
+        let mut san = SubjectAlternativeName::new();
+        san.dns(if corruption == 3 {
+            "other.tako.internal"
+        } else {
+            &names.hostname
+        });
+        for ip in names.ips {
+            san.ip(&ip.to_string());
+        }
+        let san = san
+            .build(&leaf.x509v3_context(Some(&material.ca), None))
             .unwrap();
-            let before = snapshot(temp.path());
-            assert!(
-                ServerIdentity::renew(temp.path()).is_err(),
-                "role {gossip}, corruption {corruption}"
-            );
-            assert_eq!(snapshot(temp.path()), before);
-        }
-        for path in [&paths.certificate, &paths.fullchain] {
-            std::fs::write(path, &original[path.file_name().unwrap()]).unwrap();
-        }
+        leaf.append_extension(san).unwrap();
+        let aki = AuthorityKeyIdentifier::new()
+            .keyid(true)
+            .build(&leaf.x509v3_context(Some(&material.ca), None))
+            .unwrap();
+        leaf.append_extension(aki).unwrap();
+        leaf.sign(&material.ca_key, MessageDigest::null()).unwrap();
+        let pem = leaf.build().to_pem().unwrap();
+        std::fs::write(&paths.certificate, &pem).unwrap();
+        std::fs::write(
+            &paths.fullchain,
+            [pem, material.ca.to_pem().unwrap()].concat(),
+        )
+        .unwrap();
+        let before = snapshot(temp.path());
+        assert!(
+            ServerIdentity::renew(temp.path()).is_err(),
+            "corruption {corruption}"
+        );
+        assert_eq!(snapshot(temp.path()), before);
     }
 }

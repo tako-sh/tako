@@ -1,6 +1,6 @@
 //! Serialized native authorization and enrollment state. The parent owns TLS,
 //! the clock, local-operator bootstrap, privileged reconciliation, and readiness.
-use std::{collections::BTreeMap, fs::File, net::Ipv6Addr, path::Path};
+use std::{collections::BTreeMap, fs::File, net::Ipv6Addr, path::Path, sync::Arc};
 
 use redb::{Database, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
@@ -21,10 +21,13 @@ use crate::{
     NetworkDescriptor, NetworkPublicProfile, PendingApprovalProfile, PendingWgChallenge,
     Permissions, RegistrySnapshot, RequestId, Revocation, RevocationId, ServerInfo, SshPublicKey,
     SshUser, WgChallenge, WgPublicKey,
-    api::{ApproveRequest, RpcRequest, RpcResponse, RuntimeError, RuntimeResult, SignedRequest},
-    corrosion::{
-        MAX_RECORD_BYTES, MAX_REGISTRY_BYTES, MAX_REGISTRY_ROWS, RegistryStore, bound_projection,
-        bounded_json_size,
+    api::{
+        ApproveRequest, ReplicaReply, RpcRequest, RpcResponse, RuntimeError, RuntimeResult,
+        SignedRequest,
+    },
+    registry_store::{
+        MAX_RECORD_BYTES, MAX_REGISTRY_BYTES, MAX_REGISTRY_ROWS, RedbStore, RegistryStore,
+        ReplicaSnapshot, bound_projection, bounded_json_size,
     },
 };
 
@@ -107,7 +110,7 @@ pub struct ServerRuntime<S: RegistryStore> {
     store: S,
     keys: LocalDeviceKeys,
     config: RuntimeConfig,
-    db: Database,
+    db: Arc<Database>,
     challenges: BTreeMap<RequestId, ChallengeState>,
     tunnel_leases: BTreeMap<DeviceId, crate::transport::Lease>,
     _lock: File,
@@ -139,20 +142,79 @@ pub struct SshAuthorization {
     pub public_key: SshPublicKey,
 }
 
+impl ServerRuntime<RedbStore> {
+    pub fn open_replica(
+        bootstrap: &RegistrySnapshot,
+        initialized: bool,
+        keys: LocalDeviceKeys,
+        config: RuntimeConfig,
+        state_path: &Path,
+    ) -> RuntimeResult<Self> {
+        Self::open_with_store(keys, config, state_path, |db| {
+            RedbStore::open(db.clone(), bootstrap, initialized)
+        })
+    }
+
+    pub fn merge_replica(&mut self, incoming: ReplicaSnapshot) -> RuntimeResult<()> {
+        let result = self.store.merge_replica_registry(incoming.registry);
+        if matches!(
+            result,
+            Err(RuntimeError::Capacity(_)
+                | RuntimeError::Conflict(_)
+                | RuntimeError::Domain(crate::Error::Conflict(_)))
+        ) {
+            self.latch_registry_failure()?;
+        }
+        result?;
+        self.store.merge_replica_shared(&incoming.shared)
+    }
+
+    pub fn merge_replica_denials(&mut self, revocations: Vec<Revocation>) -> RuntimeResult<()> {
+        let local = self.store.snapshot()?;
+        let mut incoming = RegistrySnapshot {
+            network: self.config.network.clone(),
+            members: local.members,
+            revocations,
+            acks: Vec::new(),
+        };
+        let member = incoming
+            .members
+            .iter()
+            .find(|member| member.device_id == self.config.server_id)
+            .ok_or(RuntimeError::Denied)?;
+        if incoming.revocations.is_empty()
+            || incoming.approval_denials(member, u64::MAX)?.len() != incoming.revocations.len()
+        {
+            return Err(RuntimeError::Invalid("unexpected peer denial"));
+        }
+        incoming.members.clear();
+        self.merge_replica(ReplicaSnapshot {
+            registry: incoming,
+            shared: crate::shared::SharedSnapshot::empty(self.config.network.id.clone()),
+        })
+    }
+}
+
 impl<S: RegistryStore> ServerRuntime<S> {
     /// `state_path` must be inside a protected, owner-only server state directory.
     /// Keep this runtime on a blocking worker; its process lock lasts until drop.
     ///
     /// `state_path` names the journal by its stem: the runtime keeps a redb
-    /// journal at `<stem>.redb`, locks `<stem>.runtime-lock`, and imports a
-    /// legacy SQLite `<stem>.db` once when no `<stem>.redb` exists yet,
-    /// keeping it as `<stem>.db.migrated`. With both present, `<stem>.redb`
-    /// is used and the old file is left alone.
+    /// journal at `<stem>.redb` and locks `<stem>.runtime-lock`.
     pub fn open(
         store: S,
         keys: LocalDeviceKeys,
         config: RuntimeConfig,
         state_path: &Path,
+    ) -> RuntimeResult<Self> {
+        Self::open_with_store(keys, config, state_path, |_| Ok(store))
+    }
+
+    fn open_with_store(
+        keys: LocalDeviceKeys,
+        config: RuntimeConfig,
+        state_path: &Path,
+        build_store: impl FnOnce(&Arc<Database>) -> RuntimeResult<S>,
     ) -> RuntimeResult<Self> {
         config.limits.validate()?;
         if keys.device_id(&config.network.id, DeviceKind::Server)? != config.server_id {
@@ -164,14 +226,15 @@ impl<S: RegistryStore> ServerRuntime<S> {
             .open(state_path.with_extension("runtime-lock"))?;
         lock.try_lock()
             .map_err(|_| RuntimeError::Invalid("runtime database already in use"))?;
-        let db = journal::open(
+        let db = Arc::new(journal::open(
             state_path,
             &journal::Identity {
                 network: serde_json::to_string(&config.network)?,
                 server: config.server_id.to_string(),
                 auth_window: journal_time(config.limits.auth_window_seconds)?,
             },
-        )?;
+        )?);
+        let store = build_store(&db)?;
         let mut runtime = Self {
             store,
             keys,
@@ -211,11 +274,16 @@ impl<S: RegistryStore> ServerRuntime<S> {
             if matches!(operation, RegistryOperation::Snapshot)
                 || (reason != "registry admissions" && reason != "registry record"))
         {
-            let txn = write(&self.db)?;
-            txn.open_table(REGISTRY_FAILURE)?.insert((), ())?;
-            txn.commit()?;
+            self.latch_registry_failure()?;
         }
         result
+    }
+
+    fn latch_registry_failure(&self) -> RuntimeResult<()> {
+        let txn = write(&self.db)?;
+        txn.open_table(REGISTRY_FAILURE)?.insert((), ())?;
+        txn.commit()?;
+        Ok(())
     }
 
     fn observe(&mut self, mut snapshot: RegistrySnapshot) -> RuntimeResult<RegistrySnapshot> {
@@ -354,6 +422,26 @@ impl<S: RegistryStore> ServerRuntime<S> {
             ));
         }
         self.require_server(&snapshot, now)?;
+        // A returning server may still believe its pre-outage grant is valid.
+        // Authenticate its historical identity to return only its own denials.
+        if matches!(signed.request, RpcRequest::Replicate { .. })
+            && !snapshot
+                .effective_members(now)?
+                .contains_key(&signed.signer)
+            && let Some(member) = snapshot.members.iter().find(|member| {
+                member.device_id == signed.signer
+                    && member.wg_verified
+                    && matches!(member.kind, MemberKind::Server(_))
+                    && member.permissions.is_full()
+            })
+        {
+            signed.verify(&member.request)?;
+            let revocations = snapshot.approval_denials(member, now)?;
+            if !revocations.is_empty() {
+                self.consume_nonce(&signed, now)?;
+                return Ok(RpcResponse::Replica(ReplicaReply::Denied { revocations }));
+            }
+        }
         let entitlement = match &signed.request {
             RpcRequest::ClaimInvitation(claim) => {
                 claim.request.verify()?;
@@ -388,6 +476,12 @@ impl<S: RegistryStore> ServerRuntime<S> {
                         | RpcRequest::Revoke { .. }
                         | RpcRequest::WireguardKey { .. }
                 ) && !member.permissions.is_full()
+                {
+                    return Err(RuntimeError::Denied);
+                }
+                if matches!(signed.request, RpcRequest::Replicate { .. })
+                    && (!member.permissions.is_full()
+                        || !matches!(member.kind, MemberKind::Server(_)))
                 {
                     return Err(RuntimeError::Denied);
                 }
@@ -452,6 +546,21 @@ impl<S: RegistryStore> ServerRuntime<S> {
             }
             RpcRequest::ClaimInvitation(claim) => self.claim_invitation(*claim, snapshot, now),
             RpcRequest::Snapshot => Ok(RpcResponse::Snapshot(snapshot)),
+            RpcRequest::Replicate { known } => {
+                let state = ReplicaSnapshot {
+                    registry: RegistrySnapshot {
+                        acks: Vec::new(),
+                        ..snapshot
+                    },
+                    shared: self.store.shared_snapshot()?,
+                };
+                let digest = ReplicaReply::digest(&state)?;
+                Ok(RpcResponse::Replica(ReplicaReply::State {
+                    digest,
+                    state: (known != Some(digest)).then_some(state),
+                    lease: None,
+                }))
+            }
             RpcRequest::AttestPairing { device, binding } => {
                 let effective = snapshot.effective_members(now)?;
                 if !effective.get(&device).is_some_and(|member| {
@@ -853,7 +962,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
         self.check_grant(&entitlement, &updated, now)?;
         let profile = self
             .active_profile(&entitlement, &updated, now)?
-            .ok_or(RuntimeError::Corrosion("admission absent after write"))?;
+            .ok_or(RuntimeError::Invalid("admission absent after write"))?;
         Ok(RpcResponse::Active(profile))
     }
 
@@ -989,20 +1098,28 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 return Err(RuntimeError::Conflict("applied revocation"));
             }
         }
+        let acknowledged: std::collections::BTreeSet<_> = current
+            .acks
+            .iter()
+            .filter(|ack| ack.server == self.config.server_id && ack.boot == self.config.boot_id)
+            .map(|ack| &ack.revocation)
+            .collect();
         for revocation in &applied.revocations {
-            self.with_registry(RegistryOperation::Mutation, |runtime| {
-                runtime.store.append_ack(&Ack {
-                    revocation: revocation.id.clone(),
-                    server: runtime.config.server_id.clone(),
-                    boot: runtime.config.boot_id.clone(),
-                })
-            })?;
+            if !acknowledged.contains(&revocation.id) {
+                self.with_registry(RegistryOperation::Mutation, |runtime| {
+                    runtime.store.append_ack(&Ack {
+                        revocation: revocation.id.clone(),
+                        server: runtime.config.server_id.clone(),
+                        boot: runtime.config.boot_id.clone(),
+                    })
+                })?;
+            }
         }
         Ok(())
     }
 }
 
-/// Journal times stay within the signed 64-bit range the SQLite journal had.
+/// Bound persisted times before comparing them with signed request deadlines.
 fn journal_time(time: u64) -> RuntimeResult<u64> {
     if time > i64::MAX as u64 {
         return Err(RuntimeError::Invalid("timestamp exceeds journal range"));
@@ -1392,6 +1509,146 @@ mod tests {
         assert!(runtime.handle(fresh, "POST", path, 12).is_err());
     }
 
+    #[test]
+    fn only_effective_servers_can_fetch_replica_state() {
+        let fixture = Fixture::new();
+        let keys = LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap();
+        let mut runtime = fixture.open();
+        let request = RpcRequest::Replicate { known: None };
+        assert!(matches!(
+            fixture.call(&mut runtime, &fixture.admin, request.clone(), 10),
+            Err(RuntimeError::Denied)
+        ));
+
+        let exchange = |runtime: &mut ServerRuntime<MemoryStore>, request: RpcRequest, now| {
+            let path = request.path();
+            let signed = SignedRequest::sign(
+                &keys,
+                fixture.config.network.id.clone(),
+                fixture.config.server_id.clone(),
+                DeviceKind::Server,
+                now,
+                request,
+            )
+            .unwrap();
+            runtime.handle(signed, "POST", path, now)
+        };
+        let RpcResponse::Replica(ReplicaReply::State {
+            digest,
+            state: Some(_),
+            ..
+        }) = exchange(&mut runtime, request.clone(), 11).unwrap()
+        else {
+            panic!("expected a replica snapshot");
+        };
+        let RpcResponse::Replica(ReplicaReply::State {
+            digest: unchanged,
+            state: None,
+            ..
+        }) = exchange(
+            &mut runtime,
+            RpcRequest::Replicate {
+                known: Some(digest),
+            },
+            12,
+        )
+        .unwrap()
+        else {
+            panic!("expected a replica digest");
+        };
+        assert_eq!(unchanged, digest);
+        fixture.deny(&fixture.config.server_id, 13);
+        assert!(matches!(
+            exchange(&mut runtime, request, 13),
+            Err(RuntimeError::Denied)
+        ));
+    }
+
+    #[test]
+    fn offline_server_can_fetch_and_persist_its_denial() {
+        assert_offline_server_catches_up_on_denial(false);
+    }
+
+    #[test]
+    fn offline_server_can_fetch_denial_of_its_stale_approver() {
+        assert_offline_server_catches_up_on_denial(true);
+    }
+
+    fn assert_offline_server_catches_up_on_denial(delegated: bool) {
+        let fixture = Fixture::new();
+        let peer_keys = LocalDeviceKeys::generate().unwrap();
+        let network = &fixture.config.network.id;
+        let peer = peer_keys.device_id(network, DeviceKind::Server).unwrap();
+        let mut bootstrap = fixture.store.clone().snapshot().unwrap();
+        let mut member = bootstrap.members[1].clone();
+        member.device_id = peer.clone();
+        member.request = peer_keys
+            .enrollment_request(
+                Some(network.clone()),
+                DeviceKind::Server,
+                "returning-peer".parse().unwrap(),
+            )
+            .unwrap();
+        if delegated {
+            member.approved_by = Some(bootstrap.network.initial_admin.clone());
+            member.independent_root = false;
+            member.created_at = 3;
+        }
+        let MemberKind::Server(info) = &mut member.kind else {
+            unreachable!()
+        };
+        info.wireguard_endpoint = "203.0.113.10:51820".parse().unwrap();
+        info.ssh_host_key = peer_keys.ssh_public_key().unwrap();
+        bootstrap.members.push(member);
+        fixture.store.0.borrow_mut().snapshot = bootstrap.clone();
+        let mut source = fixture.open();
+        let persisted = fixture.dir.path().join("peer.redb");
+        let keys_path = fixture.dir.path().join("peer-keys");
+        peer_keys.save_new(&keys_path).unwrap();
+        let config = RuntimeConfig {
+            server_id: peer.clone(),
+            ..fixture.config.clone()
+        };
+        let open = |initialized| {
+            ServerRuntime::open_replica(
+                &bootstrap,
+                initialized,
+                LocalDeviceKeys::load(&keys_path).unwrap(),
+                config.clone(),
+                &persisted,
+            )
+            .unwrap()
+        };
+
+        let mut returning = open(false);
+        let denial = if delegated {
+            fixture.deny(&bootstrap.network.initial_admin, 2)
+        } else {
+            fixture.deny(&peer, 13)
+        };
+        let request = RpcRequest::Replicate { known: None };
+        let path = request.path();
+        let signed = SignedRequest::sign(
+            &peer_keys,
+            network.clone(),
+            fixture.config.server_id.clone(),
+            DeviceKind::Server,
+            14,
+            request,
+        )
+        .unwrap();
+        let RpcResponse::Replica(ReplicaReply::Denied { revocations }) =
+            source.handle(signed, "POST", path, 14).unwrap()
+        else {
+            panic!("expected only the returning server's denial");
+        };
+        assert_eq!(revocations, vec![denial]);
+        returning.merge_replica_denials(revocations).unwrap();
+        drop(returning);
+        let after = open(true).snapshot().unwrap();
+        assert!(!after.effective_members(14).unwrap().contains_key(&peer));
+    }
+
     struct Fixture {
         dir: tempfile::TempDir,
         store: MemoryStore,
@@ -1443,7 +1700,6 @@ mod tests {
                             ssh_port: 22,
                             https_port: 443,
                             https_certificate_pem: Some(certificate()),
-                            corrosion_ca_certificate_pem: None,
                             https_spki_sha256: None,
                         }),
                         permissions: admin(),

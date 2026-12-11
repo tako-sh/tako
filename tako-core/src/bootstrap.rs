@@ -72,15 +72,14 @@ mod tests {
 
     #[test]
     fn envelope_bytes_produces_token_and_secrets_object() {
-        let secrets =
-            HashMap::from([("DATABASE_URL".to_string(), "postgres://host/db".to_string())]);
+        let secrets = HashMap::from([("DATABASE_URL".to_string(), "libsql://host/db".to_string())]);
         let bytes = envelope_bytes(
             "tok-abc",
             bindings(&secrets, &HashMap::new(), &HashMap::new()),
         );
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed["token"], "tok-abc");
-        assert_eq!(parsed["secrets"]["DATABASE_URL"], "postgres://host/db");
+        assert_eq!(parsed["secrets"]["DATABASE_URL"], "libsql://host/db");
     }
 
     #[test]

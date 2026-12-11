@@ -13,9 +13,6 @@ mod tests;
 /// This worktree's local state: drafts and cached values of the network state.
 const SECRETS_FILE_NAME: &str = "state.local.json";
 pub const SSL_CLOUDFLARE_CREDENTIAL_NAME: &str = "ssl.cloudflare";
-/// Credentials earlier releases used. Existing state still loads with them,
-/// and `tako credential rm` removes them, but they can no longer be set.
-const RETIRED_CREDENTIAL_NAMES: &[&str] = &["postgres_url"];
 
 /// Per-environment secrets with a random key id.
 ///
@@ -35,9 +32,6 @@ pub struct EnvironmentSecrets {
     /// Tako/provider credential name to encrypted value.
     #[serde(default)]
     pub credentials: HashMap<String, EncryptedSecretValue>,
-    /// App data archive keys of earlier releases: read and dropped.
-    #[serde(default, rename = "backup_keys", skip_serializing)]
-    pub(crate) legacy_backup_keys: serde::de::IgnoredAny,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -214,13 +208,6 @@ impl SecretsStore {
     pub fn load_for_key_recovery(project_dir: &Path) -> Result<Self> {
         crate::network::secrets::load_local_with_config(project_dir, None, None)
             .map_err(|error| ConfigError::Validation(error.to_string()))
-    }
-
-    /// Load secrets from a specific file
-    pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let content = fs::read_to_string(path.as_ref())
-            .map_err(|e| ConfigError::FileRead(path.as_ref().to_path_buf(), e))?;
-        Self::parse(&content)
     }
 
     /// Parse secrets from JSON content
@@ -774,24 +761,28 @@ fn validate_secret_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// A credential name that stored state may hold, including retired ones.
+/// Validate names in stored state so obsolete entries remain readable and removable.
 pub fn validate_credential_name(name: &str) -> Result<()> {
-    if RETIRED_CREDENTIAL_NAMES.contains(&name) {
-        return Ok(());
+    if name.is_empty() {
+        return Err(ConfigError::Validation(
+            "Credential name cannot be empty".to_string(),
+        ));
     }
-    validate_settable_credential_name(name)
+    if !name.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+    }) {
+        return Err(ConfigError::Validation(format!(
+            "Invalid credential name '{name}'. Use lowercase letters, digits, dots, underscores, or hyphens."
+        )));
+    }
+    Ok(())
 }
 
-/// A credential name `tako credentials set` accepts.
+/// A credential name `tako credential set` accepts.
 pub fn validate_settable_credential_name(name: &str) -> Result<()> {
+    validate_credential_name(name)?;
     match name {
         SSL_CLOUDFLARE_CREDENTIAL_NAME => Ok(()),
-        "" => Err(ConfigError::Validation(
-            "Credential name cannot be empty".to_string(),
-        )),
-        _ if RETIRED_CREDENTIAL_NAMES.contains(&name) => Err(ConfigError::Validation(format!(
-            "Credential '{name}' is no longer used: workflows and channels keep their state in hosted databases. Remove it with `tako credential rm {name}`."
-        ))),
         _ => Err(ConfigError::Validation(format!(
             "Unknown credential '{name}'. Supported credentials: {SSL_CLOUDFLARE_CREDENTIAL_NAME}"
         ))),

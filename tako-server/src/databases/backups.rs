@@ -16,13 +16,15 @@ use std::time::{Duration, Instant};
 
 use object_store::{ObjectStore, ObjectStoreExt, path::Path as ObjectPath};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tako_backup::{Capture, Point, Replica, Stored, Target};
 use tako_core::{DatabaseBackupStatus, DatabaseSnapshot, SnapshotReason, StorageBinding};
 use tako_db::DatabaseId;
 
 use super::now_unix_secs;
 use super::objects::{METADATA_TIMEOUT, backup_store, put_json_object, with_deadline};
+use super::work::{
+    SpaceReservation, WorkDir, fresh_work_dir, keeping_fresh, remove_stale_work_dirs,
+};
 use crate::ServerState;
 use crate::state_store::StoredDatabase;
 
@@ -43,16 +45,6 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 /// Objects deleted per request when a database's backups are deleted, the
 /// most an S3 `DeleteObjects` request takes.
 const DELETE_BATCH: usize = 1000;
-/// A work directory this old belongs to an operation that a restart or crash
-/// interrupted: restores and exports finish well within it, and import and
-/// export sessions expire after an hour.
-const STALE_WORK_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-/// How often long work refreshes its directory's age, well within
-/// [`STALE_WORK_AGE`].
-const WORK_REFRESH: Duration = Duration::from_secs(60 * 60);
-/// Free space kept on the data disk beyond restores' working files.
-const DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
-
 /// What `status` reports about a database's backups. The object store is
 /// the record; this is what this process last saw.
 #[derive(Clone, Debug, Default)]
@@ -632,7 +624,7 @@ async fn ensure_open(
         if unrestored {
             if newest.is_some() {
                 return Err(format!(
-                    "this copy of {} was created on top of existing backups and is not backed up until it is restored from them (`tako db restore {} --latest`)",
+                    "this copy of {} was created on top of existing backups and is not backed up until it is restored from them (`tako db restore {}`)",
                     stored.name, stored.name
                 ));
             }
@@ -1364,8 +1356,7 @@ pub(crate) async fn stop_all(state: &ServerState) {
         .await;
 }
 
-/// Every full image and named transaction of a database, with the windows of
-/// restorable time.
+/// Every full image and named transaction of a database.
 pub(crate) async fn list_command(
     state: &ServerState,
     id: &str,
@@ -1385,21 +1376,6 @@ pub(crate) async fn list_command(
         Ok((segments, points))
     })
     .await?;
-    // Captures can be uploaded long after they were captured, when storage
-    // was unavailable: the bounds are the capture times `restore --at` goes
-    // by.
-    let windows: Vec<serde_json::Value> = tako_backup::windows(&segments)
-        .iter()
-        .map(|window| {
-            let (first, last) = (window.first(), window.last());
-            serde_json::json!({
-                "from_transaction": first.txid(),
-                "to_transaction": last.txid(),
-                "from_unix_ms": first.captured_at_ms,
-                "to_unix_ms": last.captured_at_ms,
-            })
-        })
-        .collect();
     let mut snapshots = snapshots(&segments, &points);
     snapshots.sort_by(|a, b| {
         (b.created_at_unix_secs, b.id.parse::<u64>().unwrap_or(0))
@@ -1407,27 +1383,8 @@ pub(crate) async fn list_command(
     });
     Ok(serde_json::json!({
         "database": stored.name,
-        "windows": windows,
         "snapshots": snapshots,
     }))
-}
-
-/// A Unix-millisecond time in UTC, for messages.
-fn format_ms(at_ms: i64) -> String {
-    time::OffsetDateTime::from_unix_timestamp(at_ms.div_euclid(1000)).map_or_else(
-        |_| format!("{at_ms} (Unix ms)"),
-        |at| {
-            format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
-                at.year(),
-                at.month() as u8,
-                at.day(),
-                at.hour(),
-                at.minute(),
-                at.second()
-            )
-        },
-    )
 }
 
 /// Full images and named transactions, one entry per transaction and
@@ -1604,12 +1561,11 @@ pub(crate) async fn delete_all(stored: &StoredDatabase) -> Result<usize, String>
     Ok(deleted)
 }
 
-/// Replaces a database with its state at `target`, after naming the current
-/// state with a restore point.
+/// Replaces a database with its latest uploaded state and backs up the
+/// contents it replaces.
 pub(crate) async fn restore(
     state: &ServerState,
     id: &str,
-    target: Target,
     key_override: Option<String>,
 ) -> Result<serde_json::Value, String> {
     state.hosted_database(id)?;
@@ -1655,7 +1611,7 @@ pub(crate) async fn restore(
     };
     let moved = matches!((&previous, &own), (Some(previous), Some(own)) if previous.as_deref() != Some(own.as_str()));
     let holder = own.as_deref().map(|own| (remote.as_ref(), own));
-    let restored = restore_from(state, &stored, &replica, target, moved, holder).await;
+    let restored = restore_from(state, &stored, &replica, moved, holder).await;
     if let (Err(error), Some(previous)) = (&restored, previous)
         && previous != own
     {
@@ -1683,12 +1639,11 @@ pub(crate) async fn restore(
     restored
 }
 
-/// Downloads, verifies, and swaps in the database's state at `target`.
+/// Downloads, verifies, and swaps in the latest backup.
 async fn restore_from(
     state: &ServerState,
     stored: &StoredDatabase,
     replica: &Replica,
-    target: Target,
     moved: bool,
     holder: Option<(&dyn ObjectStore, &str)>,
 ) -> Result<serde_json::Value, String> {
@@ -1699,17 +1654,8 @@ async fn restore_from(
             .map_err(|e| format!("list backups: {e:#}"))
     })
     .await?;
-    let txid = Replica::resolve(&segments, target)
-        .map_err(
-            |error| match error.downcast_ref::<tako_backup::TooEarly>() {
-                Some(early) => format!(
-                    "{error}; the earliest restorable time is {}",
-                    format_ms(early.earliest_ms)
-                ),
-                None => format!("{error:#}"),
-            },
-        )
-        .map_err(|e| format!("Cannot restore {}: {e}.", stored.name))?;
+    let txid = Replica::resolve(&segments, Target::Latest)
+        .map_err(|error| format!("Cannot restore {}: {error:#}.", stored.name))?;
     let plan = Replica::plan(&segments, txid).map_err(|e| format!("{e:#}"))?;
     let captured_at_ms = plan.last().map_or(0, |last| last.captured_at_ms);
     // The downloads and their decrypted forms first; then the restored file,
@@ -1762,20 +1708,6 @@ async fn restore_from(
         },
         "warnings": warnings,
     }))
-}
-
-/// Runs `work` while refreshing `dir`'s age every [`WORK_REFRESH`], so the
-/// cleanup of interrupted work, which goes by age, leaves it alone.
-async fn keeping_fresh<T>(dir: &WorkDir, work: impl std::future::Future<Output = T>) -> T {
-    let mut work = std::pin::pin!(work);
-    let mut refresh = tokio::time::interval(WORK_REFRESH);
-    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            output = &mut work => return output,
-            _ = refresh.tick() => dir.touch(),
-        }
-    }
 }
 
 fn reserve_restore(
@@ -2015,148 +1947,6 @@ fn prepare_runtime_state(current: &Path, path: &Path) -> Result<(), Box<dyn std:
     Ok(())
 }
 
-/// Disk space held for restores, resets, and transfers on disk. Several can
-/// run at once, so each one checks the free space against what the others
-/// still hold.
-#[derive(Default)]
-pub(crate) struct SnapshotSpace {
-    reserved: Arc<parking_lot::Mutex<u64>>,
-}
-
-impl SnapshotSpace {
-    /// Holds `needed` bytes for `purpose` until the returned reservation
-    /// drops, if `available` covers them, the other reservations, and the
-    /// disk reserve. Another reservation counts in full even after its files
-    /// are partly written, so this errs toward refusing.
-    pub(crate) fn reserve(
-        &self,
-        needed: u64,
-        available: u64,
-        purpose: &str,
-    ) -> Result<SpaceReservation, String> {
-        let mut reserved = self.reserved.lock();
-        let required = reserved
-            .saturating_add(needed)
-            .saturating_add(DISK_RESERVE_BYTES);
-        if available < required {
-            return Err(if *reserved == 0 {
-                format!(
-                    "not enough free disk space for {purpose}: {required} bytes needed, {available} available"
-                )
-            } else {
-                format!(
-                    "not enough free disk space for {purpose}: {required} bytes needed, including {} held for other restores and transfers in progress; {available} available",
-                    *reserved
-                )
-            });
-        }
-        *reserved = reserved.saturating_add(needed);
-        Ok(SpaceReservation {
-            reserved: self.reserved.clone(),
-            bytes: needed,
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reserved_bytes(&self) -> u64 {
-        *self.reserved.lock()
-    }
-}
-
-pub(crate) struct SpaceReservation {
-    reserved: Arc<parking_lot::Mutex<u64>>,
-    bytes: u64,
-}
-
-impl Drop for SpaceReservation {
-    fn drop(&mut self) {
-        let mut reserved = self.reserved.lock();
-        *reserved = reserved.saturating_sub(self.bytes);
-    }
-}
-
-/// Removes the work directories under `root` last modified more than
-/// [`STALE_WORK_AGE`] before `now`, and returns how many it removed.
-pub(crate) fn remove_stale_work_dirs(root: &Path, now: std::time::SystemTime) -> usize {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return 0;
-    };
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let stale = entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .is_ok_and(|modified| {
-                now.duration_since(modified)
-                    .is_ok_and(|age| age > STALE_WORK_AGE)
-            });
-        if stale && std::fs::remove_dir_all(entry.path()).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
-}
-
-/// A work directory removed when dropped.
-pub(crate) struct WorkDir {
-    pub path: PathBuf,
-}
-
-impl WorkDir {
-    /// Marks the directory as in use now, so the cleanup of interrupted
-    /// work, which goes by its age, leaves it alone. Writing a file inside
-    /// does not change the directory's own modification time.
-    pub(crate) fn touch(&self) {
-        let touched = std::fs::File::open(&self.path).and_then(|dir| {
-            dir.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()))
-        });
-        if let Err(error) = touched {
-            tracing::debug!(path = %self.path.display(), %error, "Could not refresh a work directory's age");
-        }
-    }
-}
-
-impl Drop for WorkDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-pub(crate) fn fresh_work_dir(
-    state: &ServerState,
-    id: &str,
-    label: &str,
-) -> Result<WorkDir, String> {
-    let root = state.databases.work_dir(id);
-    super::create_private_dir(&root)?;
-    let path = root.join(format!(
-        "{label}-{}",
-        nanoid::nanoid!(12, &nanoid::alphabet::SAFE[..])
-    ));
-    super::create_private_dir(&path)?;
-    Ok(WorkDir { path })
-}
-
-pub(crate) fn sha256_file(path: &Path) -> Result<(String, u64), String> {
-    use std::io::Read;
-    let mut file =
-        std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 256 * 1024];
-    let mut total = 0u64;
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        total += read as u64;
-        hasher.update(&buffer[..read]);
-    }
-    Ok((hex::encode(hasher.finalize()), total))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2179,35 +1969,6 @@ mod tests {
             .map(|snapshot| snapshot.id)
             .collect();
         assert_eq!(order, ["9", "5", "12"]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn long_work_keeps_its_directory_from_the_stale_cleanup() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = WorkDir {
-            path: root.path().join("restore-1"),
-        };
-        std::fs::create_dir(&dir.path).unwrap();
-        let two_days_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
-        let age_dir = |at| {
-            std::fs::File::open(&dir.path)
-                .unwrap()
-                .set_times(std::fs::FileTimes::new().set_modified(at))
-                .unwrap();
-        };
-        age_dir(two_days_ago);
-        // Two hours of work on the paused clock.
-        keeping_fresh(&dir, async {
-            tokio::time::sleep(Duration::from_secs(90 * 60)).await;
-            age_dir(two_days_ago);
-            tokio::time::sleep(Duration::from_secs(40 * 60)).await;
-        })
-        .await;
-        assert_eq!(
-            remove_stale_work_dirs(root.path(), std::time::SystemTime::now()),
-            0
-        );
-        assert!(dir.path.exists());
     }
 
     #[tokio::test]

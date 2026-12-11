@@ -14,11 +14,13 @@ mod host;
 pub mod http;
 pub mod migrate;
 pub mod proto;
+mod response_budget;
 #[cfg(feature = "testing")]
 pub mod testing;
 
 pub use engine::{
-    EngineConfig, Synchronous, replace_database, reset_database_file, verify_database,
+    EngineConfig, Synchronous, local_database_path, replace_database, reset_database_file,
+    verify_database,
 };
 pub use host::{
     AdminQuery, Binding, DatabaseHost, DatabaseId, Home, HostConfig, HostError, PauseGuard,

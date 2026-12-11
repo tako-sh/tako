@@ -11,7 +11,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 fn storage(dir: &std::path::Path, secret: &str) -> LocalStorage {
     LocalStorage {
         root: dir.join("private/storages/objects"),
-        legacy_root: dir.join("app"),
         bindings: HashMap::from([(
             "uploads".into(),
             StorageBinding {
@@ -79,12 +78,6 @@ async fn rust_handler_accepts_sdk_signed_urls_and_streams_large_uploads() {
         fs::read(storage.root.join("storage/uploads/avatars/a b.txt")).unwrap(),
         bytes
     );
-    assert!(
-        !storage
-            .legacy_root
-            .join("storage/uploads/avatars/a b.txt")
-            .exists()
-    );
 }
 
 #[tokio::test]
@@ -142,133 +135,21 @@ async fn authorization_rejects_wrong_method_key_app_and_expiry_before_storage_io
 }
 
 #[tokio::test]
-async fn migration_preserves_existing_objects_and_is_not_repeated_after_publication() {
+async fn local_storage_only_reads_the_private_object_root() {
     let dir = tempfile::tempdir().unwrap();
     let storage = storage(dir.path(), "secret");
-    fs::create_dir_all(storage.legacy_root.join("storage/uploads/nested")).unwrap();
-    fs::write(
-        storage.legacy_root.join("storage/uploads/nested/file"),
-        b"before",
-    )
-    .unwrap();
+    let previous = dir.path().join("app/storage/uploads/nested/file");
+    fs::create_dir_all(previous.parent().unwrap()).unwrap();
+    fs::write(&previous, b"old object").unwrap();
     let get = signed("GET", "nested/file", "secret", 4_102_444_800);
-    assert_eq!(
-        request(&storage, "GET", &get, &[]).await,
-        (200, b"before".to_vec())
-    );
+    assert_eq!(request(&storage, "GET", &get, &[]).await.0, 404);
     let put = signed("PUT", "nested/file", "secret", 4_102_444_800);
-    assert_eq!(request(&storage, "PUT", &put, b"after").await.0, 204);
+    assert_eq!(request(&storage, "PUT", &put, b"new object").await.0, 204);
     assert_eq!(
         request(&storage, "GET", &get, &[]).await,
-        (200, b"after".to_vec())
+        (200, b"new object".to_vec())
     );
-    assert_eq!(
-        fs::read(storage.legacy_root.join("storage/uploads/nested/file")).unwrap(),
-        b"before"
-    );
-    // A different binding's migration cannot block reads of an already published one.
-    let lock = fs::File::options()
-        .read(true)
-        .write(true)
-        .open(
-            storage
-                .root
-                .parent()
-                .unwrap()
-                .join("storage-migrations/migration.lock"),
-        )
-        .unwrap();
-    lock.lock().unwrap();
-    assert_eq!(
-        request(&storage, "GET", &get, &[]).await,
-        (200, b"after".to_vec())
-    );
-}
-
-#[tokio::test]
-async fn overlapping_binding_paths_import_missing_objects_without_replacing_new_writes() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut storage = storage(dir.path(), "secret");
-    fs::create_dir_all(storage.legacy_root.join("storage/uploads/nested#123%raw")).unwrap();
-    fs::write(
-        storage
-            .legacy_root
-            .join("storage/uploads/nested#123%raw/file"),
-        "old",
-    )
-    .unwrap();
-    fs::write(
-        storage.legacy_root.join("storage/uploads/other"),
-        "imported",
-    )
-    .unwrap();
-    storage.bindings.get_mut("uploads").unwrap().path =
-        Some("storage/uploads/nested#123%raw".into());
-    let put = signed("PUT", "file", "secret", 4_102_444_800);
-    assert_eq!(request(&storage, "PUT", &put, b"new").await.0, 204);
-    storage.bindings.get_mut("uploads").unwrap().path = Some("storage/uploads".into());
-    assert_eq!(
-        request(
-            &storage,
-            "GET",
-            &signed("GET", "other", "secret", 4_102_444_800),
-            &[]
-        )
-        .await,
-        (200, b"imported".to_vec())
-    );
-    assert_eq!(
-        request(
-            &storage,
-            "GET",
-            &signed("GET", "nested%23123%25raw/file", "secret", 4_102_444_800),
-            &[]
-        )
-        .await,
-        (200, b"new".to_vec())
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn migration_rejects_hardlinks_to_files_outside_the_app_tree() {
-    let dir = tempfile::tempdir().unwrap();
-    let storage = storage(dir.path(), "secret");
-    let private = dir.path().join("private-file");
-    fs::write(&private, b"private").unwrap();
-    fs::create_dir_all(storage.legacy_root.join("storage/uploads")).unwrap();
-    fs::hard_link(&private, storage.legacy_root.join("storage/uploads/linked")).unwrap();
-    let uri = signed("GET", "linked", "secret", 4_102_444_800);
-    assert_eq!(request(&storage, "GET", &uri, &[]).await.0, 503);
-    assert!(!storage.root.join("storage/uploads/linked").exists());
-    assert_eq!(fs::read(private).unwrap(), b"private");
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn migration_rejects_symlink_escape_and_never_publishes_a_partial_tree() {
-    let dir = tempfile::tempdir().unwrap();
-    let storage = storage(dir.path(), "secret");
-    let outside = tempfile::tempdir().unwrap();
-    fs::write(outside.path().join("private"), "secret").unwrap();
-    fs::create_dir_all(storage.legacy_root.join("storage/uploads")).unwrap();
-    std::os::unix::fs::symlink(
-        outside.path().join("private"),
-        storage.legacy_root.join("storage/uploads/file"),
-    )
-    .unwrap();
-    assert_eq!(
-        request(
-            &storage,
-            "GET",
-            &signed("GET", "file", "secret", 4_102_444_800),
-            &[]
-        )
-        .await
-        .0,
-        503
-    );
-    assert!(!storage.root.join("storage/uploads").exists());
+    assert_eq!(fs::read(previous).unwrap(), b"old object");
 }
 
 #[tokio::test]
