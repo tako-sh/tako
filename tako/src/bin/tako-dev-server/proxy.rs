@@ -573,10 +573,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let routes = Routes::default();
         routes.set_routes("app".into(), vec!["app.test".into()], 0, false);
+        let root = dir.path().join("private/objects");
         routes.set_local_storage(
             "app",
             tako_storage::local_http::LocalStorage {
-                root: dir.path().join("private/objects"),
+                root: root.clone(),
                 bindings: HashMap::from([(
                     "uploads".into(),
                     tako_core::StorageBinding {
@@ -595,12 +596,8 @@ mod tests {
                 )]),
             },
         );
-        std::fs::create_dir_all(dir.path().join("app/storage/uploads/avatars")).unwrap();
-        std::fs::write(
-            dir.path().join("app/storage/uploads/avatars/a b.txt"),
-            "hello",
-        )
-        .unwrap();
+        std::fs::create_dir_all(root.join("storage/uploads/avatars")).unwrap();
+        std::fs::write(root.join("storage/uploads/avatars/a b.txt"), "hello").unwrap();
         let (events, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let proxy = DevProxy {
             routes,

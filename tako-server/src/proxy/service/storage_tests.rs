@@ -55,8 +55,9 @@ async fn storage_uses_the_routed_app_binding_without_starting_a_worker() {
         CloudflareIpRanges::default(),
     );
     let paths = crate::release::app_runtime_data_paths(dir.path(), "app");
-    std::fs::create_dir_all(paths.app.join("storage/uploads/avatars")).unwrap();
-    std::fs::write(paths.app.join("storage/uploads/avatars/a b.txt"), "hello").unwrap();
+    let root = paths.tako.join("storages/objects");
+    std::fs::create_dir_all(root.join("storage/uploads/avatars")).unwrap();
+    std::fs::write(root.join("storage/uploads/avatars/a b.txt"), "hello").unwrap();
     for (host, status) in [("app.test", "200"), ("other.test", "403")] {
         let (mut client, stream) = tokio::io::duplex(8192);
         client.write_all(format!("GET /_tako/storages/uploads/avatars/a%20b.txt?expires=4102444800&token=970ee037d59e09374aca4ce2cea30fe57b397bed8e40ecd921dc49496cf05eb9 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
