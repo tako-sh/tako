@@ -54,18 +54,13 @@ scope, pool bounds and tests. This does not enable TLS handshake offloading.
 - Image source cache: in-memory, scoped to each app release.
 - Image transform cache: system temp directory, usually `/tmp/tako-image-cache`.
 
-### First upgrade from `state.sqlite`
+### Starting with fresh server state
 
-Use a cold restart for this upgrade. During a hot reload, the old primary writes
-its upgrade lock to `state.sqlite`, and the new binary looks for it in `state.redb`.
-
-1. Stop the standby first to prevent promotion, then stop the primary.
-2. Install the new binary. To retain registrations, routes, credentials and grants,
-   migrate the existing state manually while both processes are stopped. To start
-   fresh, leave `state.redb` absent. The new binary creates it on startup and
-   leaves `state.sqlite` available for manual migration.
-3. Start the primary normally, then start the standby. Subsequent upgrades between
-   versions that share this redb format can use the usual hot reload.
+The first boot with redb starts with an empty app registry. Stop the standby
+before stopping the primary, then install and enroll the server with a fresh data
+directory. Start the primary and deploy the apps with a full-access client so
+their routes have owners before granting deploy-only access. Start the standby
+afterward. Servers already sharing the redb state format can use hot reload.
 
 ## Run and Test
 

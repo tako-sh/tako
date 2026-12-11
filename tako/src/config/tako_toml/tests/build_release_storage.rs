@@ -255,31 +255,6 @@ backup = { storage = "r2" }
 }
 
 #[test]
-fn backup_database_lists_point_to_hosted_databases() {
-    for paths in [
-        r#"databases = ["app.sqlite"]"#,
-        r#"shared_databases = ["team/orders.db"]"#,
-    ] {
-        let err = TakoToml::parse(&format!(
-            r#"
-name = "demo"
-[storages.backups]
-provider = "s3"
-bucket = "private"
-endpoint = "https://s3.example.test"
-region = "local"
-[envs.production]
-route = "demo.example.test"
-backup = {{ storage = "backups", {paths} }}
-"#
-        ))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("tako db import"), "{err}");
-    }
-}
-
-#[test]
 fn backup_storage_must_reference_configured_resource() {
     let err = TakoToml::parse(
         r#"
@@ -374,8 +349,13 @@ backup = { storage = "r2" }
 
 #[test]
 fn backup_rejects_unknown_fields() {
-    let err = TakoToml::parse(
-        r#"
+    for (field, value) in [
+        ("retention", r#""30d""#),
+        ("databases", "[]"),
+        ("shared_databases", "[]"),
+    ] {
+        let err = TakoToml::parse(&format!(
+            r#"
 name = "demo"
 
 [storages.r2]
@@ -386,12 +366,13 @@ region = "auto"
 
 [envs.production]
 route = "demo.example.com"
-backup = { storage = "r2", retention = "30d" }
+backup = {{ storage = "r2", {field} = {value} }}
 "#,
-    )
-    .unwrap_err();
-
-    assert!(err.to_string().contains("retention"), "{err}");
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(&format!("unknown field `{field}`")), "{err}");
+    }
 }
 
 #[test]

@@ -168,14 +168,6 @@ impl TakoToml {
         // Parse [envs.*] sections
         if let Some(table) = parse_optional_table(&raw, "envs")? {
             for (env_name, env_value) in table {
-                if let Some(backup) = env_value.get("backup")
-                    && (backup.get("databases").is_some()
-                        || backup.get("shared_databases").is_some())
-                {
-                    return Err(ConfigError::Validation(format!(
-                        "[envs.{env_name}].backup no longer lists SQLite files. Create a hosted database with `tako db create`, load the file with `tako db import`, and bind it in [envs.{env_name}].db. Hosted databases are backed up to the storage set in [db.<name>].backup."
-                    )));
-                }
                 let env_config: EnvConfig = toml::from_str(&toml::to_string(env_value)?)?;
                 if env_value.get("servers").is_some() && env_config.servers.is_empty() {
                     return Err(ConfigError::Validation(format!(

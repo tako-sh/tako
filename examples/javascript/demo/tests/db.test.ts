@@ -1,7 +1,5 @@
 import { createClient, type Client } from "@libsql/client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 
 import type { MissionLogEvent } from "../src/server/types";
@@ -10,13 +8,11 @@ type DbModule = typeof import("../src/server/db");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-let dir = "";
 let sql: Client;
 let db: DbModule;
 
 beforeAll(async () => {
-  dir = await mkdtemp(path.join(tmpdir(), "tako-demo-db-"));
-  sql = createClient({ url: `file:${path.join(dir, "mission.sqlite")}` });
+  sql = createClient({ url: "file::memory:" });
   // Tako applies these before the app starts; tests apply them themselves.
   await sql.executeMultiple(
     await Bun.file(path.join(import.meta.dirname, "..", "migrations", "0001_initial.sql")).text(),
@@ -25,9 +21,8 @@ beforeAll(async () => {
   await db.useClient(sql);
 });
 
-afterAll(async () => {
+afterAll(() => {
   sql.close();
-  await rm(dir, { recursive: true, force: true });
 });
 
 describe("supply requests", () => {

@@ -60,17 +60,17 @@ fn ensure_app_runtime_data_dirs_repairs_existing_app_data_files() {
     let paths = app_runtime_data_paths(temp.path(), "my-app/production");
     std::fs::create_dir_all(&paths.app).unwrap();
     std::fs::create_dir_all(&paths.tako).unwrap();
-    let db_path = paths.app.join("mission.sqlite");
-    let wal_path = paths.app.join("mission.sqlite-wal");
-    std::fs::write(&db_path, "db").unwrap();
-    std::fs::write(&wal_path, "wal").unwrap();
-    std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    std::fs::set_permissions(&wal_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let report = paths.app.join("report.json");
+    let draft = paths.app.join("draft.json");
+    std::fs::write(&report, "{}").unwrap();
+    std::fs::write(&draft, "{}").unwrap();
+    std::fs::set_permissions(&report, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     ensure_app_runtime_data_dirs(temp.path(), "my-app/production").unwrap();
 
-    assert_eq!(mode(&db_path) & 0o660, 0o660);
-    assert_eq!(mode(&wal_path) & 0o660, 0o660);
+    assert_eq!(mode(&report) & 0o660, 0o660);
+    assert_eq!(mode(&draft) & 0o660, 0o660);
 }
 
 #[test]

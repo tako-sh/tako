@@ -532,13 +532,9 @@ impl StateStore {
 }
 
 #[test]
-fn fresh_server_leaves_legacy_state_untouched() {
-    let temp = TempDir::new().unwrap();
-    let legacy = temp.path().join("state.sqlite");
-    std::fs::write(&legacy, b"previous server state").unwrap();
-    let store = StateStore::open(temp.path().join("state.redb"), TEST_KEY).unwrap();
+fn fresh_server_starts_with_an_empty_app_registry() {
+    let (_dir, store) = temp_store();
     assert!(store.load_apps().unwrap().is_empty());
-    assert_eq!(std::fs::read(legacy).unwrap(), b"previous server state");
 }
 
 #[test]
