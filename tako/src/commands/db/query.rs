@@ -3,12 +3,13 @@
 use std::io::Write;
 
 use tako_core::{Command, DatabaseQueryResult};
+use unicode_width::UnicodeWidthStr;
 
 use super::send;
 use super::target::Home;
 use crate::output;
 
-const CELL_WIDTH: usize = 60;
+const MAX_CELL_CHARS: usize = 60;
 
 pub(super) async fn run(
     home: &Home,
@@ -38,21 +39,29 @@ pub(super) async fn run(
         .iter()
         .map(|row| row.iter().map(cell).collect())
         .collect();
-    let mut widths: Vec<usize> = result.columns.iter().map(|c| c.chars().count()).collect();
+    let columns: Vec<_> = result
+        .columns
+        .iter()
+        .map(|name| display_text(name))
+        .collect();
+    let mut widths: Vec<usize> = columns.iter().map(|name| name.as_str().width()).collect();
     for row in &cells {
         for (width, value) in widths.iter_mut().zip(row) {
-            *width = (*width).max(value.chars().count());
+            *width = (*width).max(value.as_str().width());
         }
     }
     let line = |values: &[String]| {
         values
             .iter()
             .zip(&widths)
-            .map(|(value, width)| format!("{value:<width$}"))
+            .map(|(value, width)| {
+                let spaces = width - value.as_str().width();
+                format!("{value}{:spaces$}", "")
+            })
             .collect::<Vec<_>>()
             .join(" │ ")
     };
-    writeln!(out, "{}", line(&result.columns))?;
+    writeln!(out, "{}", line(&columns))?;
     writeln!(
         out,
         "{}",
@@ -76,23 +85,43 @@ pub(super) async fn run(
 }
 
 fn cell(value: &serde_json::Value) -> String {
-    let text = match value {
+    match value {
         serde_json::Value::Null => "NULL".to_string(),
-        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::String(text) => display_text(text),
         serde_json::Value::Object(blob) => match blob.get("base64").and_then(|b| b.as_str()) {
-            Some(base64) => format!("<blob {} bytes>", base64.len() * 3 / 4),
-            None => value.to_string(),
+            Some(base64) => {
+                let bytes = base64.trim_end_matches('=').len() * 3 / 4;
+                let unit = if bytes == 1 { "byte" } else { "bytes" };
+                format!("<blob {bytes} {unit}>")
+            }
+            None => display_text(&value.to_string()),
         },
-        other => other.to_string(),
-    };
-    let text = text.replace('\n', "⏎");
-    if text.chars().count() > CELL_WIDTH {
-        let mut cut: String = text.chars().take(CELL_WIDTH - 1).collect();
-        cut.push('…');
-        cut
-    } else {
-        text
+        other => display_text(&other.to_string()),
     }
+}
+
+fn display_text(text: &str) -> String {
+    let printable = |character: char| match character {
+        '\n' => '⏎',
+        '\r' => '␍',
+        '\t' => '⇥',
+        character if character.is_control() => char::REPLACEMENT_CHARACTER,
+        character => character,
+    };
+    let mut characters = text.chars();
+    let mut display: String = characters
+        .by_ref()
+        .take(MAX_CELL_CHARS - 1)
+        .map(printable)
+        .collect();
+    if let Some(last) = characters.next() {
+        display.push(if characters.next().is_some() {
+            '…'
+        } else {
+            printable(last)
+        });
+    }
+    display
 }
 
 #[cfg(test)]
@@ -106,10 +135,19 @@ mod tests {
             cell(&serde_json::json!({"base64": "AAAA"})),
             "<blob 3 bytes>"
         );
-        assert_eq!(cell(&serde_json::json!("a\nb")), "a⏎b");
+        assert_eq!(
+            cell(&serde_json::json!({"base64": "AQ=="})),
+            "<blob 1 byte>"
+        );
+        assert_eq!(
+            cell(&serde_json::json!({"base64": "AQI="})),
+            "<blob 2 bytes>"
+        );
+        assert_eq!(cell(&serde_json::json!("a\nb\r\tc")), "a⏎b␍⇥c");
+        assert_eq!(display_text("column\nname"), "column⏎name");
         assert_eq!(
             cell(&serde_json::json!("x".repeat(100))).chars().count(),
-            CELL_WIDTH
+            MAX_CELL_CHARS
         );
     }
 }
