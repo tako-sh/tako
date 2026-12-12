@@ -1,18 +1,15 @@
 
-install_podman_runtime() {
-  # Minimal installations can omit the helpers recommended by Podman.
+install_oci_runtime() {
   set --
-  if ! need_cmd podman; then set -- "$@" podman; fi
-  if ! need_cmd crun; then set -- "$@" crun; fi
-  podman_network_helper=pasta
-  if podman_needs_slirp4netns; then
-    podman_network_helper=slirp4netns
-    if ! need_cmd slirp4netns; then set -- "$@" slirp4netns; fi
-  elif ! need_cmd pasta; then
-    set -- "$@" passt
+  for helper in crun slirp4netns skopeo; do
+    if ! need_cmd "$helper"; then set -- "$@" "$helper"; fi
+  done
+  if ! need_cmd bwrap; then set -- "$@" bubblewrap; fi
+  if ! need_cmd unshare || ! need_cmd nsenter || ! need_cmd runuser; then
+    set -- "$@" util-linux
   fi
   for helper in netavark aardvark-dns; do
-    if ! need_cmd "$helper" && [ ! -x "/usr/libexec/podman/$helper" ] && [ ! -x "/usr/lib/podman/$helper" ]; then
+    if ! oci_network_program "$helper" >/dev/null; then
       set -- "$@" "$helper"
     fi
   done
@@ -22,56 +19,134 @@ install_podman_runtime() {
     else set -- "$@" shadow
     fi
   fi
-  if need_cmd apt-get && [ "$SERVICE_MANAGER" = systemd ] && [ ! -e /usr/lib/systemd/user/dbus.socket ]; then
+  if need_cmd apt-get && [ ! -e /usr/lib/systemd/user/dbus.socket ]; then
     set -- "$@" dbus-user-session
   fi
-  if [ "$SERVICE_MANAGER" = systemd ] && ! need_cmd runuser; then set -- "$@" util-linux; fi
-  if [ "$#" -gt 0 ]; then install_pkgs "$@"; fi
-  if [ "$SERVICE_MANAGER" = systemd ]; then
-    for dependency in systemd-run runuser; do
-      need_cmd "$dependency" || { echo "error: missing rootless Podman dependency: $dependency" >&2; exit 1; }
-    done
+  if [ "$#" -gt 0 ]; then
+    if need_cmd apt-get; then
+      apt-get update -y
+      apt-get install -y --no-install-recommends "$@"
+    elif need_cmd dnf; then
+      dnf install -y --setopt=install_weak_deps=False "$@"
+    else
+      install_pkgs "$@"
+    fi
   fi
-  for dependency in podman crun "$podman_network_helper" newuidmap newgidmap; do
-    need_cmd "$dependency" || { echo "error: missing rootless Podman dependency: $dependency" >&2; exit 1; }
+  for dependency in crun slirp4netns skopeo bwrap newuidmap newgidmap unshare nsenter mount umount runuser; do
+    need_cmd "$dependency" || { echo "error: missing rootless runtime dependency: $dependency" >&2; exit 1; }
   done
-  if ! podman --version | awk '$1 == "podman" && $2 == "version" && int($3) >= 5 { found=1 } END { exit !found }'; then
-    echo "error: rootless application networking requires Podman 5 or newer" >&2
+  # Older helpers lack nftables isolation. Check before replacing the proxy.
+  if ! oci_network_program aardvark-dns >/dev/null; then
+    echo "error: missing aardvark-dns" >&2
     exit 1
   fi
-}
-
-# Ubuntu 26.04's AppArmor profile prevents Podman from sending SIGTERM to
-# pasta when the last bridge user exits (https://bugs.launchpad.net/bugs/2154379).
-# Keep AppArmor intact and select Podman's other rootless network helper.
-podman_needs_slirp4netns() {
-  [ -r /etc/os-release ] && (
-    . /etc/os-release
-    [ "${ID:-}:${VERSION_ID:-}" = ubuntu:26.04 ]
-  )
-}
-
-podman_network_config() {
-  printf '%s\n' '# Managed by Tako' '[network]' 'default_rootless_network_cmd = "slirp4netns"'
-}
-
-configure_podman_network() {
-  podman_needs_slirp4netns || return 0
-  # Podman reads this UID's defaults before its user configuration. Existing
-  # service account overrides still win, including for direct SSH commands.
-  podman_conf="$1/60-tako-network.conf"
-  if [ -L "$podman_conf" ] || [ -e "$podman_conf" ]; then
-    if [ -L "$podman_conf" ] || [ ! -f "$podman_conf" ] ||
-        ! podman_network_config | cmp -s - "$podman_conf"; then
-      echo "error: refusing to overwrite existing $podman_conf" >&2
+  if ! netavark_path=$(oci_network_program netavark) ||
+     ! "$netavark_path" --version | awk '
+       $2 ~ /^[0-9]+[.][0-9]+[.]/ {
+         split($2, version, "[.]")
+         ok = version[1] > 1 || (version[1] == 1 && version[2] >= 10)
+       }
+       END { exit !ok }'; then
+    echo "error: install Netavark 1.10 or newer for nftables network isolation" >&2
+    exit 1
+  fi
+  if ! unshare --help | grep -q -- '--map-auto'; then
+    echo "error: install util-linux with unshare --map-auto support" >&2
+    exit 1
+  fi
+  if [ "$SERVICE_MANAGER" = systemd ]; then
+    for dependency in systemd-run loginctl; do
+      need_cmd "$dependency" || { echo "error: missing $dependency" >&2; exit 1; }
+    done
+    if [ ! -c /dev/net/tun ] || [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
+      echo "error: Tako requires /dev/net/tun and cgroup v2" >&2
       exit 1
     fi
-    return 0
   fi
-  podman_network_config | install -D -m 0644 /dev/stdin "$podman_conf"
 }
 
-verify_podman_subids() {
+# Search in the same order as the runtime. Some distributions keep both
+# standalone networking programs under a shared package directory.
+oci_network_program() {
+  for dir in /usr/lib/podman /usr/libexec/podman /usr/bin /usr/local/bin; do
+    if [ -x "$dir/$1" ]; then printf '%s\n' "$dir/$1"; return 0; fi
+  done
+  return 1
+}
+
+# Pin the upstream release by architecture. Signed Tako release archives
+# include this executable. Source builds and isolated fixtures use the same
+# digest and can pre-stage it for a subsequent offline refresh.
+install_umoci() (
+  case "$1" in
+    x86_64|amd64)
+      platform=amd64
+      hash=b51c267ec394499e42c6fde47f240b7b7dba57ea49df0b5acd304378b82a3b71 ;;
+    aarch64|arm64)
+      platform=arm64
+      hash=5cfd17f2e7a4bcf9ed67ea1b955ca893d200349b9ce6a3d3707dba415f458a1f ;;
+    *) echo "error: unsupported umoci architecture $1" >&2; exit 1 ;;
+  esac
+  source_file=$2
+  target=$3
+  if [ -f "$target" ] && [ ! -L "$target" ] && [ -x "$target" ] &&
+     printf '%s  %s\n' "$hash" "$target" | sha256sum -c --status; then
+    exit 0
+  fi
+  if [ ! -f "$source_file" ]; then
+    source_file="$(mktemp)"
+    trap 'rm -f "$source_file"' EXIT
+    url="https://github.com/opencontainers/umoci/releases/download/v0.6.0/umoci.linux.$platform"
+    if command -v curl >/dev/null 2>&1; then
+      curl --proto '=https' --proto-redir '=https' --retry 3 -fsSL "$url" -o "$source_file"
+    else
+      wget --https-only -qO "$source_file" "$url"
+    fi
+  fi
+  if ! printf '%s  %s\n' "$hash" "$source_file" | sha256sum -c --status; then
+    echo "error: umoci checksum mismatch for $platform" >&2
+    exit 1
+  fi
+  install -D -m 0755 "$source_file" "$target.new"
+  mv -f "$target.new" "$target"
+)
+
+# Ubuntu restricts namespace creation and strips capabilities from bubblewrap
+# children. Limit the exception to root-owned, service-group-only copies.
+# Do not relax host-wide policy or replace the distribution's helper profiles.
+runtime_apparmor_profile() {
+  cat <<'APPARMOR'
+abi <abi/4.0>,
+profile tako-runtime-unshare /usr/local/libexec/tako/userns/unshare flags=(unconfined) { userns, }
+profile tako-runtime-nsenter /usr/local/libexec/tako/userns/nsenter flags=(unconfined) { userns, }
+profile tako-runtime-bwrap /usr/local/libexec/tako/userns/bwrap flags=(unconfined) { userns, }
+APPARMOR
+}
+
+install_runtime_userns_helpers() (
+  restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+  [ -r "$restriction" ] && [ "$(cat "$restriction")" = 1 ] || exit 0
+  root=/usr/local/libexec/tako/userns
+  install -d -o root -g "$TAKO_USER" -m 0750 "$root"
+  for program in unshare nsenter bwrap; do
+    install -o root -g "$TAKO_USER" -m 0750 "/usr/bin/$program" "$root/$program.new"
+    mv -f "$root/$program.new" "$root/$program"
+  done
+  # A container's host owns the AppArmor policy. Never change that policy
+  # from inside a fixture. The E2E runner loads this profile on its own host.
+  if [ ! -f /.dockerenv ]; then
+    profile=/etc/apparmor.d/tako-runtime
+    if [ -L "$profile" ] || { [ -e "$profile" ] && ! runtime_apparmor_profile | cmp -s - "$profile"; }; then
+      echo "error: refusing to replace another AppArmor profile at $profile" >&2
+      exit 1
+    fi
+    runtime_apparmor_profile | install -m 0644 /dev/stdin "$profile"
+    apparmor_parser -r "$profile"
+    touch /usr/local/libexec/tako/runtime-apparmor-owner
+  fi
+)
+
+verify_oci_subids() {
   # useradd --add-subids-for-system handles fresh accounts. Never rewrite
   # existing mappings, which can change the ownership of persistent volumes.
   for file in /etc/subuid /etc/subgid; do

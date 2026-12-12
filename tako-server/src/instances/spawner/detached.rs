@@ -126,7 +126,7 @@ mod tests {
         };
         cfg.container_options.sdk = true;
         let replica = DetachedContainer {
-            // Invalid engine ID prevents spawning a Podman client in the test.
+            // Invalid engine ID prevents spawning an OCI runtime client in the test.
             id: String::new(),
             instance_id: "iD_-1234".into(),
             version: cfg.version.clone(),

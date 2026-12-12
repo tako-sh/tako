@@ -1,4 +1,4 @@
-//! Production uses Podman directly. Development keeps the Docker Compose provider.
+//! Production uses the Tako OCI client. Development keeps the Docker Compose provider.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -28,11 +28,11 @@ pub use config::{SDK_DEFAULT_PORT, http_port, ingress_port, load_config};
 mod native_network;
 pub use native_network::NativeNetwork;
 mod plan;
-mod podman;
-pub use podman::check_runtime;
+mod service_plan;
+pub use tako_oci::client::check_runtime;
 mod prepared;
 mod production;
-pub use prepared::remove_release_preparations;
+pub use prepared::{remove_release_preparations, retained_image_aliases};
 mod process_output;
 pub use process_output::with_cancellation as with_command_cancellation;
 mod rollout;
@@ -40,7 +40,9 @@ mod service;
 pub mod service_env;
 pub use service::{Service, ServiceRole};
 mod validation;
-pub use engine::{ServiceContainer, start_detached};
+pub use engine::ServiceContainer;
+mod logs;
+pub use logs::LogFollower;
 pub use plan::{DependencyCondition, UpdateOrder};
 pub use rollout::{ReadinessBackoff, ReadinessGate, Rollout, listener_gone};
 
@@ -54,11 +56,9 @@ pub async fn cleanup_pending_project(project: &str) -> Result<(), String> {
     }
     for container in engine::project_containers(project, false).await? {
         engine::stop_container(&container.id, false).await?;
-        service_env::remove_container(&container.id, 0)
-            .await
-            .map_err(|error| error.to_string())?;
+        tako_oci::client::remove(&container.id).await?;
     }
-    podman::cleanup_project(project).await
+    Ok(())
 }
 
 /// Remove every owned container before deleting its prepared inputs. Named
@@ -99,35 +99,6 @@ fn reserved_client_variable(key: &str) -> bool {
         || key.starts_with("DYLD_")
         || CLIENT_ENV.contains(&key)
         || matches!(key, "EXPERIMENTAL_BUILDKIT_SOURCE_POLICY")
-}
-
-fn engine_command(development: bool) -> Command {
-    if development {
-        return docker_command();
-    }
-    production_command("podman")
-}
-
-// Inherit only the service identity and rootless Podman runtime directories.
-// This policy applies to systemd-run as well as direct Podman commands.
-fn production_command(program: &str) -> Command {
-    let mut command = Command::new(program);
-    command.env_clear().kill_on_drop(true).process_group(0);
-    for key in [
-        "PATH",
-        "HOME",
-        "USER",
-        "XDG_RUNTIME_DIR",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "REGISTRY_AUTH_FILE",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
-    }
-    command
 }
 
 /// Use the same OCI registry exporter for single-image builds and Compose
@@ -271,9 +242,10 @@ impl ComposeRuntime {
             .get(TAKO_APP_DATA_DIR_ENV)
             .ok_or("Compose requires an app data directory")?;
         let project = format!("tako-{}", digest(data));
-        let prepared =
-            prepared::root_for(&directory, &config.file, Path::new(data))?.join("current.json");
-        if !prepared.is_file() {
+        let prepared = prepared::root_for(&directory, &config.file, Path::new(data))?;
+        if !prepared.join(prepared::OCI_RECORD).is_file()
+            && !prepared.join(prepared::PREVIOUS_RECORD).is_file()
+        {
             let file = directory.join(&config.file);
             let canonical = file
                 .canonicalize()
@@ -478,8 +450,8 @@ impl ComposeRuntime {
     }
 
     /// Add the Tako runtime to an `x-tako` service definition, after its
-    /// fingerprint is computed. Values travel to Podman on stdin, never through
-    /// the client environment or a file.
+    /// fingerprint is computed. Values travel over the private runtime socket,
+    /// outside the client environment and argument list.
     fn inject_tako(&self, name: &str, service: &mut Value) -> Result<(), String> {
         let Some(settings) = self.config.services.get(name) else {
             return Ok(());
@@ -748,7 +720,7 @@ impl ComposeRuntime {
         }
         if self
             .preparation_root()?
-            .join("current.json")
+            .join(prepared::OCI_RECORD)
             .try_exists()
             .map_err(|e| e.to_string())?
         {
@@ -757,12 +729,12 @@ impl ComposeRuntime {
             // and validates each pin before use. Only bundle restoration
             // needs to touch the engine during repeat preparation.
             if !runtime.bundled_images.is_empty() {
-                podman::check_runtime().await?;
+                check_runtime().await?;
                 runtime.ensure_bundled_images(&images).await?;
             }
             return Ok(());
         }
-        podman::check_runtime().await?;
+        check_runtime().await?;
         let capture = self.clone();
         let (mut runtime, snapshot) = tokio::task::spawn_blocking(move || capture.snapshot())
             .await
@@ -802,7 +774,7 @@ impl ComposeRuntime {
                         &pulled
                     };
                     let metadata = inspect_prepared_image(target, platform).await?;
-                    let source = metadata["Id"].as_str().ok_or("Missing Podman image ID")?;
+                    let source = metadata["Id"].as_str().ok_or("Missing OCI image ID")?;
                     entry.insert((source.to_owned(), image_fingerprint(&metadata)?))
                 }
             };
@@ -827,25 +799,16 @@ impl ComposeRuntime {
         reference: &str,
         platform: Option<&str>,
     ) -> Result<String, String> {
-        let mut pull = engine_command(false);
-        pull.args(["pull", "--quiet"]);
-        if let Some(platform) = platform {
-            pull.args(["--platform", platform]);
-        }
-        pull.args(["--", &format!("docker://{reference}")]);
-        let result = engine_output(pull, Duration::from_secs(1800)).await;
+        let result = tako_oci::client::pull(reference, platform).await;
         let output = result.map_err(|mut detail| {
             for value in self.env.values().filter(|value| !value.is_empty()) {
                 detail = detail.replace(value, "[redacted]");
             }
             format!("Could not pull Compose release image: {detail}")
         })?;
-        let value = std::str::from_utf8(&output)
-            .map_err(|_| "Invalid Podman pull result")?
-            .trim()
-            .trim_start_matches("sha256:");
+        let value = output.trim_start_matches("sha256:");
         if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Podman did not return a single pulled image ID".into());
+            return Err("Runtime did not return a single pulled image ID".into());
         }
         Ok(value.to_owned())
     }
@@ -858,7 +821,7 @@ impl ComposeRuntime {
         )
     }
 
-    /// A private preparation outlives the Podman image cache. Validate its
+    /// A private preparation outlives the runtime image cache. Validate its
     /// aliases before use and re-create them only from the pinned bundle bytes.
     async fn ensure_bundled_images(
         &self,
@@ -1011,7 +974,7 @@ impl ComposeRuntime {
         }
         // Cleanup must work even when interpolation of a new configuration or
         // rotated secret fails. Select only this stable project's containers.
-        let mut list = engine_command(self.development);
+        let mut list = docker_command();
         list.args(["container", "ls", "--all", "--quiet", "--filter"])
             .arg(format!("label=com.docker.compose.project={}", self.project));
         let ids = engine_output(list, Duration::from_secs(15)).await?;
@@ -1024,7 +987,7 @@ impl ComposeRuntime {
             return Err("Docker returned an invalid container ID".into());
         }
         if !ids.is_empty() {
-            let mut stop = engine_command(self.development);
+            let mut stop = docker_command();
             stop.args(["container", "stop", "--time", "10"]).args(ids);
             engine_output(stop, Duration::from_secs(60)).await?;
         }
@@ -1091,6 +1054,12 @@ fn sdk_mounts(sdk: &SdkRuntime) -> [Value; 2] {
     ]
 }
 
+fn digest_pinned(reference: &str) -> bool {
+    reference.split_once('@').is_some_and(|(name, digest)| {
+        !name.is_empty() && !name.contains('$') && image_bundle::validate_image_id(digest).is_ok()
+    })
+}
+
 fn bundled_image_id(reference: &str) -> Result<Option<String>, String> {
     let Some(reference) = reference.strip_prefix("tako-bundle/") else {
         return Ok(None);
@@ -1108,27 +1077,18 @@ fn bundled_image_id(reference: &str) -> Result<Option<String>, String> {
 }
 
 async fn tag_prepared_image(source: &str, alias: &str) -> Result<(), String> {
-    let mut tag = engine_command(false);
-    tag.args(["image", "tag", "--", source, alias]);
-    engine_output(tag, Duration::from_secs(30))
-        .await
-        .map(|_| ())
+    tako_oci::client::image_tag(source, alias).await
 }
 
 async fn inspect_prepared_image(reference: &str, platform: Option<&str>) -> Result<Value, String> {
-    let mut inspect = engine_command(false);
-    inspect.args(["image", "inspect", "--format", "{{json .}}"]);
-    inspect.args(["--", reference.trim_start_matches("sha256:")]);
-    let metadata = engine_output(inspect, Duration::from_secs(30)).await?;
-    let mut image: Value =
-        serde_json::from_slice(&metadata).map_err(|_| "Podman returned invalid image metadata")?;
+    let mut image = tako_oci::client::inspect_image(reference).await?;
     let id = image["Id"]
         .as_str()
         .or_else(|| image["ID"].as_str())
-        .ok_or("Missing Podman image ID")?
+        .ok_or("Missing OCI image ID")?
         .trim_start_matches("sha256:");
     if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err("Invalid Podman image ID".into());
+        return Err("Invalid OCI image ID".into());
     }
     image["Id"] = json!(id);
     let arch = match std::env::consts::ARCH {
@@ -1153,7 +1113,7 @@ fn image_fingerprint(metadata: &Value) -> Result<String, String> {
         || !metadata["Architecture"].is_string()
         || !metadata["Os"].is_string()
     {
-        return Err("Podman image metadata is missing its runtime configuration".into());
+        return Err("OCI image metadata is missing its runtime configuration".into());
     }
     let identity = json!({
         "config":metadata["Config"], "rootfs":metadata["RootFS"],

@@ -1,4 +1,4 @@
-//! A worker owns a Podman replica slot, while the server owns only its observer.
+//! A worker owns an OCI runtime replica slot, while the server owns only its observer.
 //! Closing the observer channel is a handoff. Only an explicit drain sends a signal.
 use super::{
     ChildEntry, Process, State, SupervisorError, WorkerLane, WorkerLogSink, WorkerSpec,
@@ -373,7 +373,6 @@ async fn follow_logs(id: &str, sink: Option<WorkerLogSink>) {
             forward(stderr, sink, true)
         );
     }
-    let _ = logs.wait().await;
 }
 
 #[cfg(test)]

@@ -25,7 +25,8 @@ def run(*args, input=None):
 
 # The root helper must not need a privileged engine or engine socket.
 assert not shutil.which('docker') and not Path('/var/run/docker.sock').exists()
-run('env', '-i', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin', 'podman', '--version')
+assert not shutil.which('podman')
+run('env', '-i', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin', 'crun', '--version')
 
 ident = 'ab' * 16
 dev = 'tako' + ident[:10]

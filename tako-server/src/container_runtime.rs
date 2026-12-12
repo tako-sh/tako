@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
-use std::process::ExitStatus;
+use tako_oci::client;
 
 use crate::release::{TAKO_APP_DATA_DIR_ENV, TAKO_SHARED_DATA_DIR_ENV};
 pub(crate) use tako_compose::detached::{logs, wait};
-use tako_compose::{Service, ServiceRole, detached, service_env};
+use tako_compose::{Service, ServiceRole, detached};
 use tako_core::bootstrap::{Bindings, TAKO_BOOTSTRAP_DATA_ENV, envelope_string};
 use tako_core::container::{ContainerOptions, validate_registry_image};
 
@@ -21,9 +21,7 @@ pub(crate) async fn remove_container(id: &str) -> std::io::Result<()> {
 }
 
 pub(crate) async fn release_image_exists(image: &str) -> bool {
-    run_image_command(&["image", "exists", "--", image])
-        .await
-        .is_ok()
+    client::inspect_image(image).await.is_ok()
 }
 
 /// Ensure a committed standalone release can start after its local image was pruned.
@@ -105,49 +103,15 @@ pub(crate) async fn prepare_release_image(
     }
     // Entry points use the release-local alias, which is set by the pulled
     // config ID so another pull cannot change this release's image.
-    let source = format!("docker://{name}");
-    let output = run_image_command(&["pull", "--quiet", "--", &source]).await?;
-    let reported_id = output.lines().last().unwrap_or_default().trim();
-    let id = if reported_id.starts_with("sha256:") {
-        reported_id.to_owned()
-    } else {
-        format!("sha256:{reported_id}")
-    };
+    let id = client::pull(name, None).await?;
     tako_compose::image_bundle::validate_image_id(&id)?;
-    run_image_command(&["tag", "--", &id, &tag]).await?;
-    Ok(())
+    client::image_tag(&id, &tag).await
 }
 
 pub(crate) fn is_pinned_registry_reference(reference: &str) -> bool {
     reference
         .rsplit_once('@')
         .is_some_and(|(_, digest)| tako_compose::image_bundle::validate_image_id(digest).is_ok())
-}
-
-pub(crate) async fn run_image_command(args: &[&str]) -> Result<String, String> {
-    crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
-    let child = service_env::podman_command()
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let output =
-        crate::process_output::capture(child, Some(crate::process_output::PREPARATION_TIMEOUT))
-            .await
-            .map_err(|e| e.to_string())?;
-    let status = output
-        .status
-        .ok_or("Container preparation timed out after 600 seconds")?;
-    if !status.success() {
-        return Err(format_process_failure(
-            "prepare container image",
-            status,
-            &output.stdout,
-            &output.stderr,
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 pub(crate) fn release_image(manifest: &ReleaseManifest) -> Result<String, String> {
@@ -247,7 +211,7 @@ fn single_service(
         crate::compose_runtime::NATIVE_NETWORK.get(),
         tako_spawn::APP_DATA_UMASK,
     )
-    .map(Service::podman_args)
+    .map(Service::runtime_args)
 }
 
 pub(crate) fn build_container_run_env(
@@ -387,41 +351,6 @@ pub(crate) async fn cleanup_app_containers(data_path: &str) -> Result<(), String
     Ok(())
 }
 
-fn format_process_failure(
-    context: &str,
-    status: ExitStatus,
-    stdout: &[u8],
-    stderr: &[u8],
-) -> String {
-    let status_text = match status.code() {
-        Some(code) => format!("exit code {code}"),
-        None => "terminated by signal".to_string(),
-    };
-    let stderr_text = String::from_utf8_lossy(stderr).trim().to_string();
-    let stdout_text = String::from_utf8_lossy(stdout).trim().to_string();
-    let detail = if stderr_text.is_empty() {
-        stdout_text
-    } else {
-        stderr_text
-    };
-    if detail.is_empty() {
-        return format!("{context} ({status_text})");
-    }
-    let preview: String = detail
-        .chars()
-        .rev()
-        .take(400)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    if detail.chars().count() > 400 {
-        format!("{context} ({status_text}): ...{preview}")
-    } else {
-        format!("{context} ({status_text}): {preview}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,10 +445,7 @@ mod tests {
         };
         let worker = run(None);
         let hook = run(Some("tako-hook-test"));
-        assert_eq!(&worker[..3], ["--runtime=crun", "container", "create"]);
-        assert_eq!(&http[..3], &worker[..3]);
-        assert!(!worker.contains(&"--rm".into()));
-        assert_eq!(&hook[..3], ["--runtime=crun", "run", "--rm"]);
+        assert!(hook.contains(&"--name=tako-hook-test".into()));
         for args in [&worker, &hook] {
             assert!(args.ends_with(&[
                 r#"--entrypoint=["./task"]"#.into(),
@@ -538,10 +464,9 @@ mod tests {
             assert!(args.contains(
                 &"--mount=type=bind,source=/srv/apps/demo/sdk,target=/run/tako,ro".into()
             ));
-            assert!(args.contains(&"--userns=keep-id:uid=1000,gid=1001".into()));
             assert!(args.contains(&"--user=1000:1001".into()));
             assert!(args.contains(&"--group-add=keep-groups".into()));
-            assert!(args.contains(&"--env-file=/dev/stdin".into()));
+            assert!(!args.contains(&"--env-file=/dev/stdin".into()));
             assert!(
                 !args
                     .iter()

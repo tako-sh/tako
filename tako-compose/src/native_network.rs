@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::{net::Ipv4Addr, path::Path, time::Duration};
 
-use crate::{engine_command, engine_output};
+use crate::engine_output;
 
 const RESOURCE: &str = "tako_native_services";
 
@@ -15,23 +15,12 @@ pub struct NativeNetwork {
 
 impl NativeNetwork {
     pub fn new(network_id: &str) -> Result<Self, String> {
-        if network_id.len() != 32
-            || !network_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err("native network ID must be 32 lowercase hex characters".into());
-        }
-        let bytes = hex::decode(network_id).map_err(|e| e.to_string())?;
-        // Podman reserves 10.88.0.0/16 and starts its automatic pools at
-        // 10.89.0.0. Keep 10.64–87 stable and move 10.88–95 to 10.56–63.
-        let octet = 64 + bytes[6] % 32;
-        let octet = if octet >= 88 { octet - 32 } else { octet };
+        let gateway = tako_oci::network::native_gateway(network_id)?;
         Ok(Self {
             network_id: network_id.into(),
             name: format!("tako-svc-{}", &network_id[..12]),
             bridge: format!("tks{}", &network_id[..12]),
-            gateway: Ipv4Addr::new(10, octet, bytes[7], 1),
+            gateway,
         })
     }
 
@@ -52,11 +41,25 @@ impl NativeNetwork {
         format!("{a}.{b}.{c}.0/24")
     }
 
-    fn relay_command(&self) -> tokio::process::Command {
-        let mut command = engine_command(false);
+    fn relay_command(&self) -> std::io::Result<tokio::process::Command> {
+        let pid = std::fs::read_to_string(tako_oci::run_dir().join("owner.pid"))?
+            .trim()
+            .parse::<u32>()
+            .map_err(std::io::Error::other)?;
+        if pid <= 1 {
+            return Err(std::io::Error::other("Invalid network owner PID"));
+        }
+        let mut command = tokio::process::Command::new("nsenter");
+        command.env_clear().kill_on_drop(true).process_group(0).env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/sbin:/usr/bin:/sbin:/bin".into()),
+        );
         command.args([
-            "unshare",
-            "--rootless-netns",
+            "--target",
+            &pid.to_string(),
+            "--user",
+            "--net",
+            "--",
             "/usr/bin/python3",
             "-I",
             "-c",
@@ -66,14 +69,14 @@ impl NativeNetwork {
             &self.subnet(),
             &self.gateway().to_string(),
         ]);
-        command
+        Ok(command)
     }
 
-    /// Keep the namespace alive while the primary server runs. The relay
+    /// The independent runtime owns this namespace. The relay
     /// watches its parent pipe, including when the server exits abruptly.
     pub async fn run_relay(&self, directory: &Path) -> std::io::Result<std::process::ExitStatus> {
         let mut child = self
-            .relay_command()
+            .relay_command()?
             .arg(directory)
             .arg(std::fs::read_link("/proc/self/ns/net")?)
             .stdin(std::process::Stdio::piped())
@@ -82,69 +85,15 @@ impl NativeNetwork {
         child.wait().await
     }
 
-    fn verify_bridge(&self, network: &Value) -> Result<(), String> {
-        if network["name"] != self.name
-            || network["driver"] != "bridge"
-            || network["network_interface"] != self.bridge
-            || network["labels"]["sh.tako.network"] != self.network_id
-            || network["internal"] != true
-            || network["dns_enabled"] != false
-            || network["ipv6_enabled"] != false
-            || network["subnets"].as_array().map(Vec::len) != Some(1)
-            || network["subnets"][0]["subnet"] != self.subnet()
-            || network["subnets"][0]["gateway"] != self.gateway.to_string()
-        {
-            return Err(format!(
-                "Conflicting Podman network {} (expected managed internal bridge {})",
-                self.name,
-                self.subnet()
-            ));
-        }
-        Ok(())
-    }
-
     pub(crate) async fn ensure_bridge(&self) -> Result<(), String> {
-        // Never attach a service unless the relay has installed isolation
-        // rules in this exact rootless network namespace.
-        let mut check = self.relay_command();
+        // The runtime verifies this abstract socket again in the owner
+        // namespace before allowing a task onto the shared service bridge.
+        let mut check = self.relay_command().map_err(|e| e.to_string())?;
         check.arg("--check");
         engine_output(check, Duration::from_secs(15))
             .await
-            .map_err(|e| format!("Private Podman relay unavailable: {e}"))?;
-        let mut create = engine_command(false);
-        create.args([
-            "network",
-            "create",
-            "--ignore",
-            "--internal",
-            "--disable-dns",
-            "--driver",
-            "bridge",
-            "--interface-name",
-            self.bridge(),
-            "--label",
-            &format!("sh.tako.network={}", self.network_id()),
-            "--gateway",
-            &self.gateway.to_string(),
-            "--subnet",
-            &self.subnet(),
-            self.name(),
-        ]);
-        engine_output(create, Duration::from_secs(60)).await?;
-        // --ignore handles concurrent deploys, but does not verify ownership.
-        self.verify_bridge(&Self::inspect(self.name()).await?)
-    }
-
-    async fn inspect(name: &str) -> Result<Value, String> {
-        let mut inspect = engine_command(false);
-        inspect.args(["network", "inspect", name]);
-        let output = engine_output(inspect, Duration::from_secs(30)).await?;
-        let networks: Vec<Value> =
-            serde_json::from_slice(&output).map_err(|_| "Invalid Podman network inspection")?;
-        networks
-            .into_iter()
-            .next()
-            .ok_or_else(|| "Missing Podman network".into())
+            .map_err(|e| format!("Private service relay unavailable: {e}"))?;
+        Ok(())
     }
 
     pub(crate) fn app_network(&self, data_path: &str) -> String {
@@ -154,39 +103,8 @@ impl NativeNetwork {
         format!("tako-app-{scope}")
     }
 
-    /// Standalone applications also need a routable network. Never put
-    /// unrelated deployments on a shared default bridge.
-    pub async fn ensure_standalone(&self, data_path: &str) -> Result<(), String> {
-        self.ensure_bridge().await?;
-        let name = self.app_network(data_path);
-        let mut create = engine_command(false);
-        create.args([
-            "network",
-            "create",
-            "--ignore",
-            "--disable-dns",
-            "--opt=isolate=true",
-            "--driver",
-            "bridge",
-            "--label",
-            &format!("sh.tako.network={}", self.network_id()),
-            "--label",
-            &format!("sh.tako.app-network={name}"),
-            &name,
-        ]);
-        engine_output(create, Duration::from_secs(60)).await?;
-        let network = Self::inspect(&name).await?;
-        if network["name"] != name
-            || network["driver"] != "bridge"
-            || network["labels"]["sh.tako.network"] != self.network_id
-            || network["labels"]["sh.tako.app-network"] != name
-            || network["internal"] != false
-            || network["dns_enabled"] != false
-            || !matches!(network["options"]["isolate"].as_str(), Some("true" | "1"))
-        {
-            return Err(format!("Conflicting Podman application network {name}"));
-        }
-        Ok(())
+    pub async fn ensure_standalone(&self, _data_path: &str) -> Result<(), String> {
+        self.ensure_bridge().await
     }
 
     pub(crate) fn is_resource(name: &str) -> bool {
@@ -250,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn every_network_selector_avoids_podman_default_and_automatic_pools() {
+    fn every_network_selector_uses_the_reserved_service_subnet_pool() {
         let mut subnets = std::collections::BTreeSet::new();
         for selector in 0..=u8::MAX {
             let id = format!("001122334455{selector:02x}b38899aabbccddeeff");
@@ -261,23 +179,6 @@ mod tests {
             subnets.insert(network.subnet());
         }
         assert_eq!(subnets.len(), 32);
-    }
-
-    #[test]
-    fn bridge_must_be_owned_internal_and_use_the_exact_managed_subnet() {
-        let network = NativeNetwork::new("00112233445566778899aabbccddeeff").unwrap();
-        let actual = json!({
-            "name":network.name(), "driver":"bridge", "network_interface":network.bridge(),
-            "labels":{"sh.tako.network":network.network_id()}, "internal":true,
-            "dns_enabled":false,"ipv6_enabled":false,
-            "subnets":[{"subnet":network.subnet(),"gateway":network.gateway()}]
-        });
-        network.verify_bridge(&actual).unwrap();
-        for key in actual.as_object().unwrap().keys() {
-            let mut changed = actual.clone();
-            changed[key] = Value::Null;
-            assert!(network.verify_bridge(&changed).is_err(), "{key}");
-        }
     }
 
     #[test]

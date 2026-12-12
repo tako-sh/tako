@@ -1,122 +1,31 @@
-//! Direct Podman execution. No shell, Compose provider or daemon socket.
+//! Translate a normalized Compose generation into the shared OCI service request.
 use crate::production::{array, identifier, keys, scalar, target, text};
-use crate::service::{Lifecycle, Limits, Mount, Network, Program, PublishedPort, User};
+use crate::service::{Lifecycle, Limits, Mount, Network, Program, PublishedPort};
 use crate::service_env::ServiceEnv;
-pub(crate) use crate::service_env::remove_secrets;
-use crate::{ComposeRuntime, NativeNetwork, Service, digest, engine_command, engine_output};
+use crate::{ComposeRuntime, NativeNetwork, Service};
 use serde_json::Value;
-use std::time::Duration;
 pub(crate) const PROJECT: &str = "sh.tako.compose.project";
 pub(crate) const GENERATION: &str = "sh.tako.compose.generation";
-pub(crate) const SECRET_COUNT: &str = "sh.tako.compose.secret-count";
-const RESOURCE: &str = "sh.tako.compose.resource";
-const TIMEOUT: Duration = Duration::from_secs(30);
-
 fn scoped(project: &str, name: &str) -> String {
     format!("{project}_{name}")
 }
 
-pub(crate) async fn podman(args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut cmd = engine_command(false);
-    cmd.args(args);
-    engine_output(cmd, TIMEOUT).await
-}
-
-/// Check as the actual service account, including on restart after cache loss.
-pub async fn check_runtime() -> Result<(), String> {
-    let result = podman(&[
-        "--runtime=crun",
-        "info",
-        "--format",
-        "{{.Host.Security.Rootless}}",
-    ])
-    .await
-    .map_err(|e| format!("Production requires rootless Podman with crun: {e}"))?;
-    if result.trim_ascii() != b"true" {
-        return Err("Production requires rootless Podman under the Tako service account".into());
-    }
-    Ok(())
-}
-
-pub(crate) async fn ensure_resources(project: &str, model: &Value) -> Result<(), String> {
-    for (kind, plural) in [("network", "networks"), ("volume", "volumes")] {
-        for (key, spec) in model[plural].as_object().into_iter().flatten() {
-            if kind == "network" && NativeNetwork::is_resource(key) {
+// Volumes and networks are created by the runtime when the service starts.
+// Validate every resource before the rollout can replace a live generation.
+pub(crate) fn validate_resources(model: &Value) -> Result<(), String> {
+    for kind in ["networks", "volumes"] {
+        for (name, spec) in model[kind].as_object().into_iter().flatten() {
+            if kind == "networks" && NativeNetwork::is_resource(name) {
                 continue;
             }
-            identifier(key)?;
-            let name = scoped(project, key);
-            let mut create = engine_command(false);
-            let hash = digest(&spec.to_string());
-            create.args([
-                kind,
-                "create",
-                "--ignore",
-                "--label",
-                &format!("{PROJECT}={project}"),
-                "--label",
-                &format!("{RESOURCE}={hash}"),
-            ]);
-            for (key, val) in spec["labels"].as_object().into_iter().flatten() {
-                check_label(key)?;
-                create.arg(format!("--label={key}={}", text(val)?));
+            identifier(name)?;
+            for (label, value) in spec["labels"].as_object().into_iter().flatten() {
+                check_label(label)?;
+                text(value)?;
             }
-            if kind == "network" {
-                // Netavark isolates traffic between bridges with this flag,
-                // including the per-app bridges of standalone deployments.
-                create.arg("--opt=isolate=true");
-                if spec["internal"] == true {
-                    create.arg("--internal");
-                }
-                if spec["enable_ipv6"] == true {
-                    create.arg("--ipv6");
-                }
-                if spec["enable_ipv4"] == false || spec["attachable"] == true {
-                    return Err("Compose requires IPv4 project networks without attachable".into());
-                }
+            if kind == "networks" && (spec["enable_ipv4"] == false || spec["attachable"] == true) {
+                return Err("Compose requires IPv4 project networks without attachable".into());
             }
-            create.arg(&name);
-            engine_output(create, TIMEOUT).await?;
-            // --ignore alone would allow a project to adopt an unrelated object.
-            let output = podman(&[kind, "inspect", &name]).await?;
-            let details: Value =
-                serde_json::from_slice(&output).map_err(|_| "Invalid Podman resource metadata")?;
-            let labels = if kind == "network" {
-                &details[0]["labels"]
-            } else {
-                &details[0]["Labels"]
-            };
-            if labels[PROJECT] != project || labels[RESOURCE] != hash {
-                return Err(format!(
-                    "Podman {kind} '{name}' already exists with a different owner or configuration"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) async fn cleanup_project(project: &str) -> Result<(), String> {
-    // An interrupted create can leave copied secrets without a container.
-    let secrets = podman(&["secret", "ls", "--format", "{{.Name}}"]).await?;
-    for name in String::from_utf8_lossy(&secrets).split_whitespace() {
-        if name.starts_with(&format!("{project}-")) {
-            podman(&["secret", "rm", "--ignore", name]).await?;
-        }
-    }
-    let filter = format!("label={PROJECT}={project}");
-    let names = podman(&[
-        "network",
-        "ls",
-        "--filter",
-        &filter,
-        "--format",
-        "{{.Name}}",
-    ])
-    .await?;
-    for name in String::from_utf8_lossy(&names).split_whitespace() {
-        if name.starts_with(&format!("{project}_")) {
-            podman(&["network", "rm", name]).await?;
         }
     }
     Ok(())
@@ -129,16 +38,16 @@ fn check_label(key: &str) -> Result<(), String> {
         || key.starts_with("com.docker.compose.")
         || key.starts_with("org.systemd.")
     {
-        return Err("Reserved Compose or Podman label".into());
+        return Err("Reserved Compose label".into());
     }
     Ok(())
 }
 
-// Never derive Debug. Only args are visible to the operating system. Values
-// travel over anonymous pipes, including secrets backed by Tako variables.
+// Never derive Debug. Values include application credentials.
 pub(crate) struct Create {
     args: Vec<String>,
     env: ServiceEnv,
+    job: bool,
 }
 
 impl Create {
@@ -152,7 +61,7 @@ impl Create {
         let s = &model["services"][generation];
         let image = text(&s["image"])?;
         if image.len() != 64 || !image.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Podman requires a pinned image ID".into());
+            return Err("The runtime requires a pinned image ID".into());
         }
         let mut service = Service::new(Lifecycle::Create, image, Some(&name));
         service.labels.extend([
@@ -180,9 +89,14 @@ impl Create {
                     return Err("Invalid managed network".into());
                 }
                 service.networks.push(Network::named(network.name().into()));
+                service
+                    .labels
+                    .push(("sh.tako.network".into(), network.network_id().to_owned()));
                 continue;
             }
             let mut network = Network::named(scoped(project, key));
+            network.internal = spec["internal"] == true;
+            network.ipv6 = spec["enable_ipv6"] == true;
             for alias in array(&definition["aliases"])? {
                 let alias = text(alias)?;
                 identifier(alias)?;
@@ -253,7 +167,7 @@ impl Create {
             };
             service.mounts.push(mount);
         }
-        service.user = s.get("user").map(scalar).transpose()?.map(User::Image);
+        service.user = s.get("user").map(scalar).transpose()?;
         let limit = |key: &str, resource: &str| {
             s.pointer(&format!("/deploy/resources/limits/{resource}"))
                 .or_else(|| s.get(key))
@@ -279,9 +193,8 @@ impl Create {
             .and_then(|service| runtime.config.services.get(service))
             .is_some_and(|settings| settings.sdk);
         for (key, value) in s["environment"].as_object().into_iter().flatten() {
-            env.insert(&mut service.options, project, &name, key, text(value)?, sdk)?;
+            env.insert(&mut service.options, key, text(value)?, sdk)?;
         }
-        service.env_file = !env.environment.is_empty();
         for kind in ["secrets", "configs"] {
             for mount in array(&s[kind])? {
                 let source = &model[kind][text(&mount["source"])?];
@@ -318,7 +231,7 @@ impl Create {
                         }
                     }
                 }
-                env.secret(&mut service.options, project, &name, content, &flags)?;
+                env.secret(&mut service.options, content, &flags);
             }
         }
         service.program = Program {
@@ -329,17 +242,21 @@ impl Create {
                 .transpose()?,
             command: words(&s["command"])?,
         };
-        service
-            .labels
-            .push((SECRET_COUNT.into(), env.secrets.len().to_string()));
+        let args = service.runtime_args();
+        // Reject incompatible mount targets, aliases or options for every
+        // service before a stop-first rollout touches running containers.
+        #[cfg(target_os = "linux")]
+        tako_oci::spec::parse(&args, &env.values)?;
         Ok(Self {
-            args: service.podman_args(),
+            args,
+            job: s["labels"][crate::plan::JOB_LABEL] == "true",
             env,
         })
     }
 
     pub(crate) async fn execute(self) -> Result<String, String> {
-        self.env.execute(&self.args).await
+        crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
+        tako_oci::client::create(&self.args, &self.env.values, self.job).await
     }
 }
 
@@ -348,6 +265,24 @@ fn words(value: &Value) -> Result<Vec<String>, String> {
         .iter()
         .map(|value| text(value).map(str::to_owned))
         .collect()
+}
+
+// Compose accepts human-readable limits. The runtime wire value is bytes.
+fn log_bytes(value: &str) -> Result<u64, String> {
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    let scale = match value[digits..].to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "ki" | "kib" => 1 << 10,
+        "m" | "mb" | "mi" | "mib" => 1 << 20,
+        "g" | "gb" | "gi" | "gib" => 1 << 30,
+        _ => return Err("Invalid Compose logging max-size unit".into()),
+    };
+    value[..digits]
+        .parse::<u64>()
+        .ok()
+        .and_then(|v| v.checked_mul(scale))
+        .filter(|v| *v > 0)
+        .ok_or_else(|| "Invalid Compose logging max-size".into())
 }
 
 fn options(s: &Value, args: &mut Vec<String>) -> Result<(), String> {
@@ -376,7 +311,6 @@ fn options(s: &Value, args: &mut Vec<String>) -> Result<(), String> {
         ("cpu_quota", "cpu-quota"),
         ("cpu_shares", "cpu-shares"),
         ("mem_reservation", "memory-reservation"),
-        ("mem_swappiness", "memory-swappiness"),
         ("shm_size", "shm-size"),
         ("oom_score_adj", "oom-score-adj"),
         (
@@ -398,17 +332,22 @@ fn options(s: &Value, args: &mut Vec<String>) -> Result<(), String> {
             keys(reservations, &["memory"])?;
         }
     }
-    for (key, flag) in [
-        ("read_only", "read-only"),
-        ("init", "init"),
-        ("tty", "tty"),
-        ("stdin_open", "interactive"),
-    ] {
+    for key in ["init", "tty", "stdin_open"] {
         if let Some(v) = s.get(key)
             && v.as_bool().ok_or("Expected a boolean Compose option")?
         {
-            args.push(format!("--{flag}"));
+            return Err(format!(
+                "Compose {key} is unsupported for detached applications"
+            ));
         }
+    }
+    if s.get("mem_swappiness").is_some() {
+        return Err("Compose mem_swappiness requires cgroup v1".into());
+    }
+    if let Some(v) = s.get("read_only")
+        && v.as_bool().ok_or("Expected a boolean Compose option")?
+    {
+        args.push("--read-only".into());
     }
     for (key, flag) in [
         ("dns_opt", "dns-option"),
@@ -435,10 +374,10 @@ fn options(s: &Value, args: &mut Vec<String>) -> Result<(), String> {
     }
     if let Some(value) = s.get("stop_grace_period") {
         let duration = crate::plan::parse_duration(value, "stop_grace_period")?;
-        // Podman accepts whole seconds and uses Go's signed nanosecond duration.
+        // The runtime accepts whole seconds and uses Go's signed nanosecond duration.
         let seconds = duration.as_nanos().div_ceil(1_000_000_000);
         if seconds > i64::MAX as u128 / 1_000_000_000 {
-            return Err("Compose stop_grace_period exceeds Podman's duration range".into());
+            return Err("Compose stop_grace_period exceeds the runtime duration range".into());
         }
         args.push(format!("--stop-timeout={seconds}"));
     }
@@ -493,7 +432,7 @@ fn options(s: &Value, args: &mut Vec<String>) -> Result<(), String> {
     if let Some(log) = s.get("logging") {
         keys(log, &["driver", "options"])?;
         let driver = match log["driver"].as_str().unwrap_or("json-file") {
-            "json-file" => "k8s-file",
+            "json-file" | "local" => "k8s-file",
             "none" => "none",
             _ => return Err("Unsupported production logging driver".into()),
         };
@@ -501,7 +440,7 @@ fn options(s: &Value, args: &mut Vec<String>) -> Result<(), String> {
         if let Some(options) = log.get("options") {
             keys(options, &["max-size"])?;
             if let Some(size) = options.get("max-size") {
-                args.push(format!("--log-opt=max-size={}", scalar(size)?));
+                args.push(format!("--log-opt=max-size={}", log_bytes(&scalar(size)?)?));
             }
         }
     }
@@ -515,6 +454,65 @@ mod tests {
     use serde_json::json;
     use std::collections::HashMap;
     use tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV;
+
+    #[test]
+    fn logging_limits_and_unsupported_detached_options_are_validated() {
+        for (size, expected) in [("512", 512), ("64kb", 65536), ("10MiB", 10485760)] {
+            let mut args = Vec::new();
+            options(
+                &json!({"logging":{"driver":"local","options":{"max-size":size}}}),
+                &mut args,
+            )
+            .unwrap();
+            assert!(args.contains(&format!("--log-opt=max-size={expected}")));
+        }
+        for bad in ["0", "4h", "-1", "18446744073709551615g"] {
+            assert!(log_bytes(bad).is_err());
+        }
+        for key in ["tty", "init", "stdin_open", "mem_swappiness"] {
+            assert!(options(&json!({(key):true}), &mut Vec::new()).is_err());
+        }
+    }
+
+    #[test]
+    fn completed_dependencies_are_jobs_and_change_identity_when_promoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = json!({"services":{
+            "migrate":{"image":"a".repeat(64)},
+            "web":{"image":"b".repeat(64),"x-tako":{"http":true},
+                   "depends_on":{"migrate":{"condition":"service_completed_successfully"}}}
+        }});
+        std::fs::write(dir.path().join("compose.yaml"), model.to_string()).unwrap();
+        let config = crate::load_config(dir.path(), "compose.yaml").unwrap();
+        let runtime = ComposeRuntime::new(
+            dir.path().into(),
+            config,
+            HashMap::from([(
+                crate::TAKO_APP_DATA_DIR_ENV.into(),
+                dir.path().join("data/app").display().to_string(),
+            )]),
+        )
+        .unwrap();
+        let mut model = normalize(model, &runtime.env).unwrap();
+        let plan = Plan::new(model.clone(), &runtime).unwrap();
+        let job = &plan.services[0];
+        let request = Create::new(
+            &runtime,
+            &plan.container_model(job, 0, &runtime).unwrap(),
+            &job.generation(0),
+        )
+        .unwrap();
+        assert!(request.job);
+        assert!(
+            request
+                .args
+                .contains(&"--label=sh.tako.compose.job=true".into())
+        );
+        model["services"]["web"]["depends_on"]["migrate"]["condition"] = json!("service_started");
+        let next = Plan::new(model, &runtime).unwrap();
+        assert_ne!(job.fingerprint, next.services[0].fingerprint);
+        assert!(!next.services[0].completed);
+    }
 
     #[test]
     fn stop_grace_period_is_independent_of_the_rollout_monitor() {
@@ -599,6 +597,19 @@ mod tests {
         let generation = service.generation(2);
         let instance = plan.container_model(service, 2, &runtime).unwrap();
         let request = Create::new(&runtime, &instance, &generation).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let spec = tako_oci::spec::parse(&request.args, &request.env.values).unwrap();
+            assert_eq!(spec.network.ports[0].target, 8080);
+            assert_eq!(spec.network.ports[0].host, 0);
+            assert_eq!(spec.secrets.len(), 2);
+            assert_eq!(spec.env["MULTILINE"], "private\nsecond");
+            assert!(
+                spec.env
+                    .keys()
+                    .all(|k| !k.starts_with("__TAKO_OCI_SECRET_"))
+            );
+        }
         let args = request.args;
         // The same settings on a single-image app must have the same
         // runtime policy, even though it runs attached to the server.
@@ -624,9 +635,8 @@ mod tests {
             0o007,
         )
         .unwrap()
-        .podman_args();
+        .runtime_args();
         for shared in [
-            "--runtime=crun".to_string(),
             "--pull=never".into(),
             "--image-volume=ignore".into(),
             "--log-driver=k8s-file".into(),
@@ -639,7 +649,7 @@ mod tests {
             "--memory-swap=2g".into(),
             "--cpus=2".into(),
             "--pids-limit=512".into(),
-            "--env-file=/dev/stdin".into(),
+            format!("--label=sh.tako.network={}", network.network_id()),
             r#"--entrypoint=["/app/server"]"#.into(),
             format!(
                 "--mount=type=bind,source={},target=/run/tako,ro",
@@ -657,12 +667,9 @@ mod tests {
             }
         }
         assert_eq!(&args[args.len() - 5..], &standalone[standalone.len() - 5..]);
-        assert_eq!(&args[..3], ["--runtime=crun", "container", "create"]);
-        assert_eq!(&standalone[..3], &args[..3]);
         assert!(standalone.contains(&"--publish=127.0.0.1:49200:8080/tcp".to_string()));
         for arg in [
             "--pull=never".into(),
-            "--runtime=crun".into(),
             "--publish=127.0.0.1::8080/tcp".into(),
             format!(
                 "--network={}_default:alias=public,alias=web",
@@ -676,7 +683,7 @@ mod tests {
             ),
             "--group-add=keep-groups".into(),
             "--health-interval=3s".into(),
-            "--env-file=/dev/stdin".into(),
+            format!("--label=sh.tako.network={}", network.network_id()),
             format!("--label={GENERATION}={generation}"),
         ] {
             assert!(args.contains(&arg), "{arg}");
@@ -688,18 +695,15 @@ mod tests {
                 && !a.contains("private")
                 && !a.contains("0.0.0.0"))
         );
-        let env = String::from_utf8(request.env.environment).unwrap();
-        assert!(env.contains("TOKEN=sensitive$DO_NOT_EXPAND\n"));
-        assert!(env.contains("MISSING=hello\n"));
-        assert!(env.contains("TAKO_BOOTSTRAP_DATA=private-envelope\n"));
-        assert!(env.contains("PORT=8080\n"));
-        assert_eq!(request.env.secrets.len(), 3);
+        let env: std::collections::HashMap<_, _> = request.env.values.into_iter().collect();
+        assert_eq!(env["TOKEN"], "sensitive$DO_NOT_EXPAND");
+        assert_eq!(env["MISSING"], "hello");
+        assert_eq!(env["TAKO_BOOTSTRAP_DATA"], "private-envelope");
+        assert_eq!(env["PORT"], "8080");
         assert!(
-            request
-                .env
-                .secrets
-                .iter()
-                .any(|(_, s)| s == "user=sensitive$DO_NOT_EXPAND")
+            env.iter()
+                .any(|(key, s)| key.starts_with("__TAKO_OCI_SECRET_")
+                    && s == "user=sensitive$DO_NOT_EXPAND")
         );
         assert_eq!(args[args.len() - 4], "a".repeat(64));
         assert_eq!(args.last().unwrap(), "echo $TOKEN");
@@ -713,23 +717,12 @@ mod tests {
                 && arg.ends_with(",type=mount,target=/run/tako-bootstrap.json,mode=0444")
         }));
         assert!(request.args.iter().all(|arg| !arg.contains("sensitive")));
-        let env = String::from_utf8(request.env.environment).unwrap();
-        assert!(env.contains("TAKO_BOOTSTRAP_DATA=file:/run/tako-bootstrap.json\n"));
-        assert!(!env.contains(&payload));
+        let env: std::collections::HashMap<_, _> = request.env.values.into_iter().collect();
+        assert_eq!(env["TAKO_BOOTSTRAP_DATA"], "file:/run/tako-bootstrap.json");
         assert!(
-            request
-                .env
-                .secrets
-                .iter()
-                .any(|(_, value)| value == &payload)
+            env.iter()
+                .any(|(key, s)| key.starts_with("__TAKO_OCI_SECRET_") && s == &payload)
         );
-        assert!(request.args.contains(&format!("--label={SECRET_COUNT}=4")));
-        large["services"][&generation]["environment"][TAKO_BOOTSTRAP_DATA_ENV] =
-            json!("x".repeat(512_000));
-        assert!(matches!(
-            Create::new(&runtime, &large, &generation),
-            Err(message) if message.contains("511999")
-        ));
     }
 
     #[test]

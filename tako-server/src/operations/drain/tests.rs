@@ -202,18 +202,9 @@ async fn empty_resume_is_durable_and_idempotent() {
 
 #[tokio::test]
 async fn compose_cleanup_can_finish_during_resume_and_expired_drain_retries() {
-    use std::os::unix::fs::PermissionsExt;
-
     const CHILD: &str = "TAKO_COMPOSE_DRAIN_RETRY_TEST";
     if std::env::var_os(CHILD).is_none() {
         let dir = TempDir::new().unwrap();
-        let podman = dir.path().join("podman");
-        std::fs::write(
-            &podman,
-            "#!/bin/sh\n[ \"$1 $2\" = 'container ls' ] || exit 1\n/bin/sleep 0.05\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o700)).unwrap();
         let output = tokio::time::timeout(
             Duration::from_secs(10),
             tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -223,7 +214,7 @@ async fn compose_cleanup_can_finish_during_resume_and_expired_drain_retries() {
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
-                .env("PATH", dir.path())
+                .env("XDG_RUNTIME_DIR",dir.path())
                 .kill_on_drop(true)
                 .output(),
         )
@@ -239,6 +230,7 @@ async fn compose_cleanup_can_finish_during_resume_and_expired_drain_retries() {
         return;
     }
 
+    crate::compose_runtime::runtime_fixture::delayed_inventory(Duration::from_millis(50)).await;
     for resume in [false, true] {
         let (dir, state) = fixture();
         let application = app(&state, "compose");

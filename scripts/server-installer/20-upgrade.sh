@@ -212,52 +212,33 @@ case "$action" in
       fi
       systemctl stop tako-server tako-server-standby
       systemctl disable tako-server tako-server-standby 2>/dev/null || true
-      if [ -f /etc/systemd/system/tako-podman-runtime.service ]; then
-        # Detached containers outlive the server. Run cleanup as their owner
-        # before stopping the user runtime, even after a reboot or failed start.
+      if [ -f /etc/systemd/user/tako-runtime.service ]; then
         tako_uid="$(id -u "$tako_user")"
         runtime_dir="/run/user/$tako_uid"
         systemctl start "user@$tako_uid.service"
-        runuser -u "$tako_user" -- env XDG_RUNTIME_DIR="$runtime_dir" \
-          DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" \
-          /usr/bin/python3 -I - <<'RESET_PODMAN'
-import json
-import subprocess
-
-def podman(*args):
-    return subprocess.check_output(['podman', *args], text=True)
-
-def batches(ids):
-    for start in range(0, len(ids), 128):
-        yield ids[start:start + 128]
-
-containers = podman('ps', '--all', '--quiet', '--no-trunc', '--filter=label=sh.tako.managed=true')
-for ids in batches(containers.split()):
-    podman('container', 'rm', '--force', '--ignore', '--', *ids)
-
-# Secret listing lacks labels. Inspect metadata only, including orphaned
-# secrets from interrupted creates. Never remove by name or prefix.
-for ids in batches(podman('secret', 'ls', '--quiet').split()):
-    metadata = json.loads(podman('secret', 'inspect', '--', *ids))
-    owned = [s['ID'] for s in metadata if (s['Spec'].get('Labels') or {}).get('sh.tako.managed') == 'true']
-    if owned:
-        podman('secret', 'rm', '--ignore', '--', *owned)
-
-# Only unused Tako bridges. Preserve named volumes and unrelated resources.
-for label in ('sh.tako.network', 'sh.tako.compose.project'):
-    podman('network', 'prune', '--force', '--filter=label=' + label)
-RESET_PODMAN
-        systemctl stop tako-podman-runtime.service
+        runtime_as_user() {
+          runuser -u "$tako_user" -- env XDG_RUNTIME_DIR="$runtime_dir" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" "$@"
+        }
+        # The proxy does not own workload lifetimes. Fail closed on partial
+        # cleanup before stopping the namespace owner or deleting any data.
+        runtime_as_user systemctl --user start tako-runtime.service
+        runtime_as_user /usr/local/bin/tako-server runtime-ctl reset
+        runtime_as_user systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service
         if [ "$action" = implode ]; then
-          rm -f "/etc/systemd/system/user@$tako_uid.service.d/60-tako-podman.conf"
-        fi
-      fi
-      linger_owner=/usr/local/libexec/tako/podman-linger-owner
-      if [ -f "$linger_owner" ] && [ "$(cat "$linger_owner")" = "$tako_user" ]; then
-        if loginctl disable-linger "$tako_user"; then
-          rm -f "$linger_owner"
-        else
-          echo "warning: could not disable lingering for $tako_user" >&2
+          rm -f "/etc/systemd/system/user@$tako_uid.service.d/60-tako-runtime.conf" \
+            /etc/systemd/user/tako-runtime.service /etc/systemd/user/tako-runtime-network.service \
+            /etc/systemd/user/tako-runtime-anchor.service
+          runtime_as_user systemctl --user daemon-reload
+          if [ -f /usr/local/libexec/tako/runtime-apparmor-owner ]; then
+            apparmor_parser -R /etc/apparmor.d/tako-runtime
+            rm -f /etc/apparmor.d/tako-runtime
+          fi
+          linger_owner=/usr/local/libexec/tako/runtime-linger-owner
+          if [ -f "$linger_owner" ] && [ "$(cat "$linger_owner")" = "$tako_user" ]; then
+            loginctl disable-linger "$tako_user"
+            rm -f "$linger_owner"
+          fi
         fi
       fi
       if [ -f /etc/systemd/system/tako-network-agent.service ]; then
@@ -285,17 +266,10 @@ except Exception:
 RESET_NETWORKS
     fi
     if [ "$action" = implode ]; then
-      if [ -d /etc/containers/containers.rootless.conf.d ]; then
-        podman_conf="/etc/containers/containers.rootless.conf.d/$(id -u "$tako_user")/60-tako-network.conf"
-        if [ -f "$podman_conf" ] && [ ! -L "$podman_conf" ] &&
-           printf '%s\n' '# Managed by Tako' '[network]' 'default_rootless_network_cmd = "slirp4netns"' | cmp -s - "$podman_conf"; then
-          rm -f "$podman_conf"
-        fi
-      fi
       rm -f /etc/systemd/system/tako-server.service \
         /etc/systemd/system/tako-server-standby.service \
         /etc/systemd/system/tako-network-agent.service \
-        /etc/systemd/system/tako-podman-runtime.service \
+        /etc/systemd/system/tako-runtime-ready.service \
         /etc/systemd/system/tako-pairing.service \
         /etc/systemd/system/tako-pairing-complete.path \
         /etc/systemd/system/tako-pairing-complete.service

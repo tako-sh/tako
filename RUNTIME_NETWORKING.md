@@ -1,8 +1,8 @@
 # Rootless networking for a direct OCI runtime
 
-Research against [PR #291 at 0040dd9f](https://github.com/tako-sh/tako/tree/0040dd9fccaa4a0555aaabec2532eeebe06de546). The production backend still uses Podman.
+The runtime uses a shared rootless namespace anchor, a separate network broker, Netavark, Aardvark DNS and per-task network namespaces. See [runtime operation](RUNTIME.md) and [migration](scripts/MIGRATION.md) for current behavior.
 
-**Recommendation.** Prototype Netavark and Aardvark DNS directly in one dedicated rootless network namespace per server. Give every running task its own network namespace and veth attachments. Share the uplink and a bounded TCP forwarding service across tasks. This preserves the current bridge model and avoids a forwarding process per HTTP replica. The Debian probe below demonstrates scoped DNS and bridge isolation. It does not establish startup cost, complete security or production readiness.
+## Research before implementation
 
 ## What worked
 
@@ -65,7 +65,7 @@ Measure one change at a time on native hardware. Separate process launch, namesp
 
 ### DNS, Compose and private services
 
-- Preserve the [validated model](tako-compose/src/validation.rs) and [production mapping](tako-compose/src/podman.rs). Project bridges require IPv4, allow additional IPv6, support internal networks and multiple attachments, and retain the service name and explicit aliases across replicas. Preserve hostname, extra hosts, DNS search and options. Continue rejecting host networking, arbitrary external networks, custom IPAM and attachable networks. Keep standalone HTTP, hooks and workers on their own [app-scoped bridge](tako-compose/src/native_network.rs) with project DNS disabled.
+- Preserve the [validated model](tako-compose/src/validation.rs) and [production mapping](tako-compose/src/service_plan.rs). Project bridges require IPv4, allow additional IPv6, support internal networks and multiple attachments, and retain the service name and explicit aliases across replicas. Preserve hostname, extra hosts, DNS search and options. Continue rejecting host networking, arbitrary external networks, custom IPAM and attachable networks. Keep standalone HTTP, hooks and workers on their own [app-scoped bridge](tako-compose/src/native_network.rs) with project DNS disabled.
 - Set isolation on every routed bridge. The [bridge driver](https://github.com/containers/netavark/blob/v1.16.1/src/network/bridge.rs#L284-L297) skips firewall setup for internal bridges. Test internal-only and mixed attachments explicitly. Enforce ingress to owner services, source-address checks and isolation independently of link naming or DNS.
 - Aardvark can serve all project networks in the owner namespace. [Lookup](https://github.com/containers/aardvark-dns/blob/v2.1.0/src/backend/mod.rs#L60-L112) uses requester IP membership and falls back to the receiving network for unknown sources. Restrict DNS to valid interfaces and addresses. Provide the private gateway as the managed upstream via `dns_servers`. [Forwarding](https://github.com/containers/aardvark-dns/blob/v1.16.0/src/dns/coredns.rs#L209-L242) suppresses external lookups for internal-only clients. Test aliases, multi-network membership, duplicate aliases, internal DNS, TCP fallback, dual stack and negative responses. Explicitly preflight the DNS executable because [Netavark can warn and continue when it is missing](https://github.com/containers/netavark/blob/v2.1.0/src/commands/setup.rs#L132-L163).
 - Preserve the separate, deterministic, internal IPv4 service bridge with Aardvark disabled. Install and verify [the relay's bridge and inet filters](tako-compose/src/native_relay.py) before attaching tasks. Permit only DNS over UDP/TCP 53 and HTTP over TCP 80 to the gateway, plus local DNS forwarding. Block peer switching and routing through this bridge. Preserve its subnet mapping and account for its /24 capacity during overlapping rollouts.

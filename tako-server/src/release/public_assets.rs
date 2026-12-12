@@ -1,11 +1,9 @@
 //! Build the proxy's cold static cache from a stopped, verified image.
 use crate::app_command::ReleaseManifest;
-use crate::container_runtime::run_image_command;
+
 use std::fs::{self, File};
 use std::io::{self, Read, Seek};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
-use tokio::io::AsyncReadExt;
 
 const MAX_ARCHIVE: u64 = 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
@@ -40,86 +38,32 @@ pub(super) async fn prepare(dir: &Path, manifest: &ReleaseManifest) -> Result<()
     if root.is_dir() {
         return Ok(());
     }
-    let name = format!("tako-assets-{}", nanoid::nanoid!(16));
     let image = crate::container_runtime::release_image(manifest)?;
     let source = manifest
         .public_dir
         .as_deref()
         .unwrap()
         .trim_end_matches('/');
-    // Supply a dummy command for images without a CMD. Never start it.
-    let result = async {
-        run_image_command(&[
-            "--runtime=crun",
-            "create",
-            "--pull=never",
-            "--image-volume=ignore",
-            "--label=sh.tako.managed=true",
-            "--label=sh.tako.kind=assets",
-            "--name",
-            &name,
-            &image,
-            "/unused",
-        ])
-        .await?;
-        let archive = copy_assets(&format!("{name}:{source}/.")).await?;
-        let stage = tempfile::tempdir_in(dir).map_err(|error| error.to_string())?;
-        tokio::task::spawn_blocking(move || {
-            extract(archive, &stage.path().join("public"))?;
-            Ok::<_, io::Error>(stage)
-        })
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
-    }
-    .await;
-    tako_compose::service_env::remove_container(&name, 10)
-        .await
-        .map_err(|error| error.to_string())?;
-    let stage = result?;
+    let archive = tokio::time::timeout(
+        crate::process_output::PREPARATION_TIMEOUT,
+        tako_oci::client::copy_assets(&image, source),
+    )
+    .await
+    .map_err(|_| "Timed out reading public assets")??;
+    let stage = tempfile::tempdir_in(dir).map_err(|error| error.to_string())?;
+    let stage = tokio::task::spawn_blocking(move || {
+        extract(archive, &stage.path().join("public"))?;
+        Ok::<_, io::Error>(stage)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
     crate::process_output::check_cancellation().map_err(|error| error.to_string())?;
     // Publish only the complete directory. Concurrent prepares have identical content.
     match fs::rename(stage.path(), &root) {
         Ok(()) => Ok(()),
         Err(_) if root.is_dir() => Ok(()),
         Err(error) => Err(error.to_string()),
-    }
-}
-
-async fn copy_assets(source: &str) -> Result<File, String> {
-    let mut child = tako_compose::service_env::podman_command()
-        .args(["cp", source, "-"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    let mut input = child.stdout.take().unwrap().take(MAX_ARCHIVE + 1);
-    let mut archive = tokio::fs::File::from_std(tempfile::tempfile().map_err(|e| e.to_string())?);
-    let copy = async {
-        let size = tokio::io::copy(&mut input, &mut archive).await?;
-        if size > MAX_ARCHIVE {
-            return Err(io::Error::other("Public assets exceed the 1 GiB limit"));
-        }
-        if !child.wait().await?.success() {
-            return Err(io::Error::other(
-                "Podman could not read public_dir from the image",
-            ));
-        }
-        Ok(archive.into_std().await)
-    };
-    let cancelled = async {
-        loop {
-            if let Err(error) = crate::process_output::check_cancellation() {
-                break error;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    };
-    tokio::select! {
-        result = tokio::time::timeout(crate::process_output::PREPARATION_TIMEOUT, copy) =>
-            result.map_err(|_| "Timed out reading public assets")?.map_err(|error| error.to_string()),
-        error = cancelled => Err(error.to_string()),
     }
 }
 

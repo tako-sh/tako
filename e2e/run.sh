@@ -106,7 +106,8 @@ cleanup() {
       "${COMPOSE[@]}" exec -T "$server" sh -c '
         uid=$(id -u tako)
         systemctl --no-pager --failed || true
-        journalctl --no-pager --lines=80 -u "user@$uid.service" -u "user-runtime-dir@$uid.service" -u tako-podman-runtime.service || true
+        journalctl --no-pager --lines=80 -u "user@$uid.service" -u "user-runtime-dir@$uid.service" -u tako-runtime-ready.service || true
+        journalctl --no-pager --lines=80 --user-unit=tako-runtime.service --user-unit=tako-runtime-network.service --user-unit=tako-runtime-anchor.service || true
         systemctl --no-pager --full status e2e-install.service tako-pairing.service tako-pairing-complete.service tako-network-agent.service tako-network-helper.service tako-server.service || true
         journalctl --no-pager --lines=100 -u e2e-install.service -u tako-pairing.service -u tako-pairing-complete.service -u tako-network-agent.service -u tako-network-helper.service || true
         if [ -f /tmp/tako-server.log ]; then tail -100 /tmp/tako-server.log; fi

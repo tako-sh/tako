@@ -1,6 +1,6 @@
 ---
 title: Container Releases
-description: "Deploy Dockerfile-based applications with Tako's routing, TLS, secrets, health checks, and rolling updates using locally built images and Podman on the server."
+description: "Deploy Dockerfile-based applications with Tako's routing, TLS, secrets, health checks, and rolling updates using locally built images and Tako's rootless OCI service."
 ---
 
 For multiple services, see [Docker Compose](/docker-compose/).
@@ -26,9 +26,9 @@ tako status --json
 tako logs --env production --days 1 --json
 ```
 
-Rootless Podman needs non-overlapping subordinate UID and GID ranges for the `tako` service account. The installer allocates ranges for a newly created account when the host supports it. On a host with an existing account, verify its ranges with `getsubids tako` and `getsubids -g tako`.
+The rootless runtime needs at least 65,536 subordinate UIDs and 65,536 subordinate GIDs in non-overlapping ranges for the `tako` service account. The installer allocates ranges for a newly created account when the host supports it. On a host with an existing account, verify its ranges with `getsubids tako` and `getsubids -g tako`.
 
-The server verifies the bundled image, imports it into Podman, starts its default command, and probes the app before routing traffic. If the image is pruned while the app is stopped or scaled to zero, the next start restores it from the [retained image layers](/deployment/#retained-image-layers). The server publishes a private loopback port to container port `3000`; Tako's proxy handles public TLS and routing. See [Deployment](/deployment/#rolling-updates) for rollout behavior.
+The server verifies the bundled image and imports it into its private image store. Tako uses crun to start the default command and probes the app before routing traffic. If the image is pruned while the app is stopped or scaled to zero, the next start restores it from the [retained image layers](/deployment/#retained-image-layers). The server publishes a private loopback port to container port `3000`; Tako's proxy handles public TLS and routing. See [Deployment](/deployment/#rolling-updates) for rollout behavior.
 
 ## Runtime contract
 
@@ -73,7 +73,7 @@ The server pulls the configured registry image. Use a digest to pin the same con
 
 The image must listen on `0.0.0.0` at the configured port. SDK mode defaults to `true`, port to `3000`, health path to `/status`, and data path to `/tako/data`. Plain mode accepts HTTP 2xx or 3xx from the configured path without an internal token. Set `health_host = "app.example.com"` for applications that restrict allowed Host headers. Only names listed in `secret_env` receive secret environment values; SDK mode continues to read secrets through the bootstrap envelope.
 
-`user` uses Podman's `keep-id` mapping so the container UID/GID can write the service-owned data directory without changing its host ownership. Omitting it preserves the image's default user; images with a non-root USER may need the explicit mapping. `command = ["argument", "..."]` overrides the image command, and `entrypoint = "/path/to/program"` overrides its entrypoint.
+`user` sets the numeric UID and GID of the process inside the container. Omitting it preserves the image's default user. The service account's subordinate ID ranges control host ownership. Verify that the configured user can write to mounted directories after migrating data. `command = ["argument", "..."]` overrides the image command, and `entrypoint = "/path/to/program"` overrides its entrypoint.
 
 Pulled images receive a release-specific local tag so rollback uses the prepared image even when the upstream tag changes. Stop and replacement explicitly stop/remove the old container. Persistent files remain in the app data directory.
 
@@ -83,4 +83,4 @@ Pulled images receive a release-specific local tag so rollback uses the prepared
 
 After a deployment, request the real hostname, test an application route, and inspect finite logs. Confirm that the image's SDK handles health checks and private values, and check persistence separately from container lifetime. See [container troubleshooting](/troubleshooting/#container-release-does-not-start).
 
-Shared files use `/tako/shared-data` and `TAKO_SHARED_DATA_DIR`. Tako does not back up this directory. Standalone Podman containers retain the service user's supplementary groups with `keep-groups` (requires crun). Compose adds the shared directory's group to each service. Files must grant group write access when other app identities need to write them.
+Shared files use `/tako/shared-data` and `TAKO_SHARED_DATA_DIR`. Tako does not back up this directory. For managed data mounts, crun preserves the service account's supplementary groups. Files must grant group write access when other app identities need to write them.

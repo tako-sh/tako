@@ -62,7 +62,7 @@ A complete runnable [web/API/Redis example](https://github.com/tako-sh/tako/tree
 
 Existing configurations must move their routes from `[envs.*]` into the selected service's `x-tako.envs.*`, remove `[compose].service`, `port`, `health_path` and `health_host`, and declare exposure/readiness through Compose or the image. Deploy with the matching CLI and server versions; protocol v0 does not keep the previous schema.
 
-Production uses rootless Podman with crun. Tako translates supported Compose services into Podman operations directly. The server needs no Docker Engine, Docker socket, Compose provider, or Podman API socket. Local development continues to use Docker Compose.
+Tako translates the supported Compose settings into one OCI task per replica. The rootless runtime launches each task with crun and manages dependencies, health checks and restart policies. The server needs no Docker Engine, Podman or Compose provider. Local development and preview use Docker Compose.
 
 For services with a `build` section, the deploy machine needs Docker Engine with platform-specific image export (API 1.48 or newer) and the Compose plugin. The CLI builds for the target server and ships each distinct built image once. Services with a registry `image` are pulled on the server. A registry-only stack can be packaged without a local Docker daemon.
 
@@ -75,15 +75,15 @@ tako logs --env production --days 1 --json
 
 Reference variables and secrets in service `environment` values, for example `SERVICE_TOKEN: ${SERVICE_TOKEN:?Set SERVICE_TOKEN}`. Production resolves `$NAME`, `${NAME}`, default values, alternatives and required-value expressions using Tako variables and secrets. Interpolation also works in inline config and secret `content`. Nested substitutions are unsupported. Use literal image references, command arguments and health checks. To let a shell inside the container expand a variable, escape the dollar sign as `$$`.
 
-Client controls are reserved: `DOCKER_*`, `COMPOSE_*`, `BUILDX_*`, `BUILDKIT_*`, `EXPERIMENTAL_BUILDKIT_SOURCE_POLICY`, loader variables, `PATH`, `HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and their lowercase forms). The deploy client uses its own Docker builder and credentials. The server uses the Podman registry credentials of its service account. To configure a container's proxy or CA settings, use explicit service `environment` entries, optionally referencing app variables with different names.
+Client controls are reserved: `DOCKER_*`, `COMPOSE_*`, `BUILDX_*`, `BUILDKIT_*`, `EXPERIMENTAL_BUILDKIT_SOURCE_POLICY`, loader variables, `PATH`, `HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and their lowercase forms). The deploy client uses its own Docker builder and credentials. For private registry images, configure credentials readable by Skopeo under the server's service account. To configure a container's proxy or CA settings, use explicit service `environment` entries, optionally referencing app variables with different names.
 
 Production skips implicit `.env` files. Declare runtime variables in `environment` and use Tako variables and secrets for interpolation.
 
 The release keeps the service definition and image identities. Move runtime files into the image. Bind mounts, `env_file`, and file-backed runtime configs and secrets are rejected. Use named volumes or tmpfs for writable paths, and environment-backed secrets or inline configs for runtime configuration.
 
-If Podman prunes a built service image, Tako restores it from retained image files. Pin third-party services to registry digests to make later deployments reproducible. To promote a CI image, pass `--service-image "api=$API_REF"` to `tako deploy` with a full `repository@sha256:digest` reference. Repeat the flag to override multiple services for one deploy.
+If the runtime cache loses a built service image, Tako restores it from retained image files. Tako can also recover a missing registry image from a pinned digest. It refuses to resolve a mutable tag again during rollback. To promote a CI image, pass `--service-image "api=$API_REF"` to `tako deploy` with a full `repository@sha256:digest` reference. Repeat the flag to override multiple services for one deploy.
 
-Tako keeps the unexpanded service template in private release storage. Podman stores container environment values and manages secrets under the service account. Restrict access to that account and to inspection output. Rotating an environment-backed Compose secret or config replaces its consuming services so their mounted files receive the new value.
+Tako keeps the unexpanded service template in private release storage. The runtime receives environment values, secrets and configs through a private socket. Restrict access to the service account and its runtime files. Environment keys beginning with `__TAKO_OCI_SECRET_` are reserved for mounted files. Rotating an environment-backed Compose secret or config replaces its consuming services so their mounted files receive the new value.
 
 Local build contexts and additional `service:` contexts are builder inputs. Build-only secrets stay on the client.
 
@@ -155,7 +155,7 @@ Compose stays in charge of images, commands, environment, replicas and health ch
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | `TAKO_APP_NAME`        | The group's deployment ID (`<name>/<env>`); in `tako dev`, the dev app name                                        |
 | `TAKO_INTERNAL_SOCKET` | `/run/tako/internal.sock`. The group's socket directory is mounted read-only at `/run/tako`.                       |
-| `TAKO_BOOTSTRAP_DATA`  | SDK bootstrap data or a reference to its read-only file. The SDK loads the group token, secrets and bindings. |
+| `TAKO_BOOTSTRAP_DATA`  | SDK bootstrap data or a reference to its read-only file. The SDK loads the group token, secrets and bindings.      |
 | `TAKO_DATA_DIR`        | `/tako/data`. The group's app data directory is mounted read-write. Production uses crun to preserve group access. |
 | `TAKO_BUILD`, `ENV`    | Release version and environment                                                                                    |
 | `HOST`, `PORT`         | HTTP apps only: `0.0.0.0` and the selected port                                                                    |
@@ -166,7 +166,7 @@ A group is one Tako app. All its SDK services share one app name, token, secret 
 
 A deploy fails when an `sdk: true` service sets `TAKO_APP_NAME`, `TAKO_INTERNAL_SOCKET`, `TAKO_BOOTSTRAP_DATA`, `TAKO_DATA_DIR`, `TAKO_BUILD` or `TAKO_COMPOSE_SERVICE` in its own environment, when an SDK HTTP app sets `HOST` or `PORT`, or when a mount overlaps `/run/tako`, `/run/tako-bootstrap.json` or `/tako/data`.
 
-Production Compose services use a read-only Podman secret for bootstrap data larger than 60 KiB. The serialized group data must be smaller than 512,000 bytes. Use a current Tako SDK in the image to read the file.
+For bootstrap data larger than 60 KiB, Tako mounts a read-only file at `/run/tako-bootstrap.json`. Use a current Tako SDK in the image to read the file.
 
 SDK services are replaced on every deploy and every secret change, which keeps `TAKO_BUILD` the same across the group and re-runs SDK jobs on each deploy. Plain services are replaced only when they change.
 
@@ -185,9 +185,9 @@ Tako installs the new release's workflow runtime before it starts the release's 
 - No scale-to-zero or cold starts, and one server per group.
 - In `tako dev`, SDK services reach the dev server through a mounted Unix socket. This works with Docker Engine on Linux; Docker Desktop on macOS and Windows may not forward host Unix sockets into its VM.
 - Inbound network calls from other apps into a Compose group are unavailable. SDK services can call other apps.
-- Backups do not include Podman named volumes.
+- Backups do not include Compose named volumes.
 - `tako.d.ts` is generated for the project, not per service.
-- Processes inside the container and operators with access to `podman inspect` can see the bootstrap environment. SDK services share the group's secrets. Only mark trusted services with `sdk: true`.
+- Processes in the container and operators with access to the service account can read bootstrap data. SDK services share the group's secrets. Only mark trusted services with `sdk: true`.
 
 ### Migrate an empty `x-tako`
 
@@ -206,9 +206,9 @@ Tako replaces Compose port publications. Each HTTP replica gets a private loopba
 
 Use named volumes for persistent data. The project identity is stable for one app/environment on one server, so new releases reuse the same volumes. Anonymous volumes are rejected in production. If an image declares a volume, mount a named volume there, or explicitly use tmpfs for disposable data. Package read-only files in the image or use inline and environment-backed resources.
 
-Networks, volumes, configs, and secrets are scoped to the app/environment. Tako isolates project bridges from other managed projects. External resources and custom resource names are rejected in production. Podman creates project-scoped bridges and local named volumes. Driver options and custom IPAM settings are unsupported. Use service names and aliases for discovery.
+Networks, volumes, configs, and secrets are scoped to the app/environment. Tako isolates project bridges from other managed projects. External resources and custom resource names are rejected in production. The runtime creates project-scoped bridges and local named volumes. Driver options and custom IPAM settings are unsupported. Use service names and aliases for discovery.
 
-Named volumes survive deployment, stop/start, rollback, and app deletion. Back them up separately. Before a Docker-to-Podman migration, quiesce writes, export data with the service’s backup tooling, restore into the new volume, and verify ownership and data before switching traffic. Docker and rootless Podman have separate volume stores.
+Named volumes survive deployment, stop/start, rollback, and app deletion. Back them up separately. The runtime has a separate volume store from Docker and Podman. When [moving to the new runtime](/deployment/#upgrade-an-existing-application), quiesce writes, export data with the service's backup tooling, restore into the new volume and verify ownership and data before switching traffic.
 
 ## Updates and recovery
 
@@ -263,11 +263,13 @@ Every HTTP replica has an independent health check and routing entry. Tako balan
 
 Production Compose deployments target one server. Each Tako app has a configured count of 1–128 replicas; ordinary services support 0–128, and required dependencies must have at least one configured replica. An explicitly stopped app or group runs zero replicas without changing those counts. The configured replica count applies on a standby server too. HTTP scale-to-zero and automatic cold starts are unsupported for Compose.
 
-`tako status --json` identifies the deployment as `kind: "application_group"`. Its `applications` list contains each tagged service's identity (`<group>/<environment>/<service>`), `kind` (`http` or `worker`), `sdk`, state, routes and instances; `services` reports Podman containers, and `replica_overrides` records overrides. Stopped apps remain in `applications` with `state: "stopped"` and no instances. Human output distinguishes HTTP apps, SDK HTTP apps, SDK workers and ordinary services. Log prefixes include the service name and generation.
+`tako status --json` identifies the deployment as `kind: "application_group"`. Its `applications` list contains each tagged service's identity (`<group>/<environment>/<service>`), `kind` (`http` or `worker`), `sdk`, state, routes and instances. The `services` field reports runtime containers and `replica_overrides` records overrides. Stopped apps remain in `applications` with `state: "stopped"` and no instances. Human output distinguishes HTTP apps, SDK HTTP apps, SDK workers and ordinary services. Log prefixes include the service name and generation.
 
 Production rejects all user-supplied bind mounts, outside build contexts, `container_name`, `network_mode`, profiles, links, `volumes_from`, shared service namespaces, Compose lifecycle hooks, optional dependencies, and `depends_on.restart`. `update_config` supports `order` and `monitor`; `rollback_config` is unsupported. These restrictions keep replacement and recovery behavior explicit.
 
-Tako rejects `privileged`, added capabilities, devices, host namespaces, custom runtimes, engine socket injection and providers. Production enables `no-new-privileges`. By default, Tako keeps up to 10 MiB of container output for its log follower. The supported logging choices are `json-file` (mapped to Podman's `k8s-file`, with optional `max-size`) and `none`. Health checks support `test`, `disable`, `interval`, `timeout`, `start_period` and `retries`. Builds reject SSH forwarding, entitlements, host networking and cache import/export settings. Compose `include` and `extends` are unsupported.
+Tako rejects `privileged`, added capabilities, devices, host namespaces, custom runtimes, engine socket injection and providers. Production enables `no-new-privileges`. Detached tasks reject `tty: true`, `stdin_open: true`, `init: true` and `mem_swappiness`. Include an init program in your image if your process requires one.
+
+Tako keeps up to 10 MiB per stream by default for stdout and stderr. A log subscription starts with up to the latest 64 KiB from each stream. The supported logging choices are `json-file` and `local` with optional `max-size` capped at 64 MiB per stream, or `none` to disable capture. Health checks support `test`, `disable`, `interval`, `timeout`, `start_period` and `retries`. Builds reject SSH forwarding, entitlements, host networking and cache import/export settings. Compose `include` and `extends` are unsupported.
 
 ## Start and stop apps
 
@@ -289,7 +291,7 @@ Only services with `x-tako` support individual start and stop. Routes remain con
 
 Starting the group resumes its ordinary services and apps, except apps that were individually stopped. Start the group before resuming one of those apps. Explicit stops take precedence over `depends_on`: starting or redeploying a consumer does not resume a stopped dependency or wait for it to become healthy. Consumers must handle that dependency being unavailable.
 
-Deployment, rollback, and deletion belong to the group. `tako delete --service api` is rejected. To remove a service, edit the Compose file and redeploy; to remove the whole deployment, use `tako delete --env production`. Podman named volumes remain in either case.
+Deployment, rollback, and deletion belong to the group. `tako delete --service api` is rejected. To remove a service, edit the Compose file and redeploy. To remove the whole deployment, use `tako delete --env production`. Named volumes remain in either case.
 
 ## Verify and develop locally
 

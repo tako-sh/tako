@@ -11,7 +11,7 @@ fi
 test "$(cat /proc/1/cgroup)" = "0::/"
 
 # The AlmaLinux container image masks logind. Use a regular host's user
-# manager so rootless Podman can create systemd scopes for containers.
+# manager so rootless crun can create systemd scopes for containers.
 if [ "$(readlink /etc/systemd/system/systemd-logind.service || true)" = /dev/null ]; then
   systemctl --root=/ unmask systemd-logind.service
 fi
@@ -40,18 +40,21 @@ with open('/etc/tako-e2e.env', 'w') as output:
         if name in os.environ:
             output.write(f'{name}={shlex.quote(os.environ[name])}\n')
 PY
-chown root:root /etc/tako-e2e.env
-chmod 0600 /etc/tako-e2e.env
+chown root:tako /etc/tako-e2e.env
+chmod 0640 /etc/tako-e2e.env
+mkdir -p /etc/systemd/user/tako-runtime.service.d
+printf '[Service]\nEnvironmentFile=/etc/tako-e2e.env\n' >/etc/systemd/user/tako-runtime.service.d/e2e.conf
 
-# A server fixture must exercise the local rootless Podman store only.
-for command in docker dockerd docker-compose podman-compose; do
+# A server fixture must exercise the local rootless crun store only.
+for command in docker dockerd docker-compose podman podman-compose; do
   if command -v "$command" >/dev/null; then
     echo "unexpected server dependency: $command" >&2
     exit 1
   fi
 done
 test ! -S /var/run/docker.sock
-podman --version
+skopeo --version
+/usr/local/libexec/tako/umoci --version
 crun --version
 
 mkdir -p /home/tako/.ssh /var/run/tako /opt/tako /run/sshd
@@ -154,7 +157,7 @@ with open('/etc/ssh/sshd_config', 'a') as output:
     entries = [json.dumps(f'{name}={os.environ[name]}')
                for name in ('HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'CURL_CA_BUNDLE')
                if name in os.environ]
-    # This disposable sshd runs without PAM. Use the same Podman runtime
+    # This disposable sshd runs without PAM. Use the same runtime
     # directory and systemd user manager as the installed proxy.
     runtime = f"/run/user/{pwd.getpwnam('tako').pw_uid}"
     entries.extend([f"XDG_RUNTIME_DIR={runtime}", f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus"])

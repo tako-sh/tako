@@ -41,7 +41,7 @@ impl NativeProxy {
         runtime.spawn(async move {
             while !stop.load(Ordering::Acquire) {
                 let result = network.run_relay(&path).await;
-                tracing::warn!(?result, "Private Podman relay exited");
+                tracing::warn!(?result, "Private OCI runtime relay exited");
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
         });

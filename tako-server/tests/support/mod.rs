@@ -36,7 +36,10 @@ fn apply_coverage_env(cmd: &mut Command) {
 }
 
 pub fn bun_ok() -> bool {
-    Command::new("podman")
+    if !tako_oci::run_dir().join("control.sock").exists() {
+        return false;
+    }
+    Command::new("docker")
         .arg("info")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -387,9 +390,9 @@ pub fn package_bun_fixture(app_dir: &Path, main: &str, idle_timeout: u32) {
     // separate context so mutable files never enter the application image.
     let context = tempfile::tempdir().unwrap();
     fs::copy(app_dir.join(main), context.path().join("index.ts")).unwrap();
-    fs::write(context.path().join("Containerfile"),
+    fs::write(context.path().join("Dockerfile"),
         "FROM docker.io/oven/bun:1-alpine\nCOPY index.ts /index.ts\nENTRYPOINT [\"bun\",\"/index.ts\"]\n").unwrap();
-    let result = Command::new("podman")
+    let result = Command::new("docker")
         .args(["build", "--quiet", "--iidfile", "id", "."])
         .current_dir(context.path())
         .output()
@@ -402,8 +405,8 @@ pub fn package_bun_fixture(app_dir: &Path, main: &str, idle_timeout: u32) {
     let image = fs::read_to_string(context.path().join("id")).unwrap();
     let raw = context.path().join("image.tar");
     assert!(
-        Command::new("podman")
-            .args(["save", "--format", "docker-archive", "--output"])
+        Command::new("docker")
+            .args(["save", "--output"])
             .arg(&raw)
             .arg(image.trim())
             .status()

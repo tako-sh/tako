@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(test)]
 use tokio::process::Command as TokioCommand;
 
 /// Hard cap on a single release-command invocation. The deploy flow
@@ -33,16 +34,34 @@ pub async fn run(
     cwd: &Path,
     env: &HashMap<String, String>,
 ) -> Result<ReleaseCommandOutcome, String> {
-    let (mut cmd, _bootstrap) = tako_compose::service_env::attached_command(args, env)
-        .map_err(|error| error.to_string())?;
-    cmd.current_dir(cwd);
-    let result = run_command(cmd, RELEASE_COMMAND_TIMEOUT).await;
-    // A timeout or drain can terminate the Podman client before its container.
-    if !result.as_ref().is_ok_and(|outcome| !outcome.timed_out) {
-        tako_compose::service_env::remove_container(name, 10)
-            .await
-            .map_err(|error| format!("Could not remove release hook: {error}"))?;
+    use tako_oci::client;
+    use tokio::io::AsyncReadExt;
+    crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
+    let mut args = args.to_vec();
+    if !cwd.is_dir() || !args.contains(&format!("--name={name}")) {
+        return Err("Invalid release hook context".into());
     }
+    let env = tako_compose::service_env::prepare(&mut args, env)?;
+    let id = client::create(&args, &env, true).await?;
+    let result=async {
+        client::start(&id).await?;
+        let exit=tokio::select!{
+            result=tokio::time::timeout(RELEASE_COMMAND_TIMEOUT,client::wait(&id))=>result.ok().transpose()?,
+            ()=crate::process_output::cancelled()=>return Err("Release hook cancelled during drain".to_owned()),
+        };
+        if exit.is_none(){client::stop(&id,10).await?;}
+        async fn output(id:&str,stderr:bool)->Result<String,String>{
+            let mut log=client::log_stream(id,stderr,false).await?;
+            let mut bytes=Vec::new();
+            log.read_to_end(&mut bytes).await.map_err(|e|e.to_string())?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        Ok(ReleaseCommandOutcome{exit_code:exit,stdout:output(&id,false).await?,stderr:output(&id,true).await?,timed_out:exit.is_none()})
+    }.await;
+    if result.is_err() {
+        client::stop(&id, 10).await?;
+    }
+    client::remove(&id).await?;
     result
 }
 
@@ -57,6 +76,7 @@ pub(crate) async fn run_fixture(
     run_command(cmd, RELEASE_COMMAND_TIMEOUT).await
 }
 
+#[cfg(test)]
 async fn run_command(
     mut cmd: TokioCommand,
     timeout_duration: Duration,

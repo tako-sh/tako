@@ -1,4 +1,4 @@
-"""Run only under podman unshare --rootless-netns, never as a host helper.
+"""Run only in the runtime owner namespace, never as a host helper.
 
 The namespace is shared by the service account's Netavark bridges. Only the
 managed bridge may enter the relay. Its ports cannot forward to each other
@@ -29,6 +29,10 @@ table inet {bridge} {{
  chain input {{ type filter hook input priority -100; policy accept;
    iifname "lo" ip daddr {gateway} udp dport 53 accept
    iifname "lo" ip daddr {gateway} tcp dport 53 accept
+   # Aardvark reaches this local gateway via lo. Its ephemeral reply
+   # socket has the gateway address too, so accept the reverse direction.
+   iifname "lo" ip saddr {gateway} ip daddr {gateway} udp sport 53 accept
+   iifname "lo" ip saddr {gateway} ip daddr {gateway} tcp sport 53 accept
    iifname "{bridge}" ip saddr {subnet} ip daddr {gateway} tcp dport {{ 53, 80 }} accept
    iifname "{bridge}" ip saddr {subnet} ip daddr {gateway} udp dport 53 accept
    ip daddr {gateway} drop
@@ -132,7 +136,7 @@ class DNS(asyncio.DatagramProtocol):
 
 async def run(ready, bridge, subnet, gateway, directory, host_ns):
     if os.readlink('/proc/self/ns/net') == host_ns or os.geteuid() != 0:
-        raise RuntimeError('expected Podman rootless network namespace')
+        raise RuntimeError('expected rootless runtime network namespace')
     subprocess.run(['nft', '-f', '-'], input=isolation_rules(bridge, subnet, gateway),
                    text=True, check=True)
     relay = Relay(directory)

@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::ComposeRuntime;
 
+pub(crate) const JOB_LABEL: &str = "sh.tako.compose.job";
 pub(crate) const SERVICE_LABEL: &str = "sh.tako.compose.service";
 pub(crate) const SLOT_LABEL: &str = "sh.tako.compose.slot";
 pub(crate) const FINGERPRINT_LABEL: &str = "sh.tako.compose.fingerprint";
@@ -180,7 +181,7 @@ impl Plan {
             }
             // Dependency conditions live in immutable container labels for
             // rollback. A changed graph therefore needs a new generation too.
-            let mut identity = json!({"service": definition, "dependencies": plan.dependencies});
+            let mut identity = json!({"service": definition, "dependencies": plan.dependencies,"job":plan.completed});
             for kind in ["networks", "volumes", "configs", "secrets"] {
                 let references = referenced_resources(&definition, kind);
                 for reference in references {
@@ -261,12 +262,15 @@ impl Plan {
         runtime.inject_shared_data(&mut definition);
         runtime.inject_tako(&service.name, &mut definition)?;
         definition["labels"][SERVICE_LABEL] = json!(service.name);
+        if service.completed {
+            definition["labels"][JOB_LABEL] = json!("true");
+        }
         definition["labels"][SLOT_LABEL] = json!(slot.to_string());
         definition["labels"][FINGERPRINT_LABEL] = json!(service.fingerprint);
         definition["labels"][RELEASE_LABEL] = json!(runtime.directory);
         definition["labels"][DEPENDENCIES_LABEL] = json!(json!(service.dependencies).to_string());
         if let Some(port) = runtime.ingress_ports.get(&service.name) {
-            // Podman allocates the loopback port atomically; reuse it when adopting
+            // The runtime allocates the loopback port atomically; reuse it when adopting
             // this generation after a restart or an unchanged deployment.
             definition["ports"] =
                 json!([{"host_ip":"127.0.0.1", "published":"0", "target":port, "protocol":"tcp"}]);

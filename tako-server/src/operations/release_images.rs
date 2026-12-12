@@ -1,3 +1,5 @@
+mod runtime_gc;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -371,9 +373,9 @@ impl crate::ServerState {
                 tracing::warn!(%app, %error, "Could not clean up inactive release files");
             }
         }
-        // At most one scan per maintenance tick, outside the management,
-        // release and upload locks. A concurrent deletion queues the next pass.
-        if self.image_gc_pending.swap(false, Ordering::AcqRel) {
+        // Recover abandoned preparations after restarts too. A concurrent
+        // release deletion sets the flag for another blob collection pass.
+        if !self.runtime.standby && self.image_gc_pending.swap(false, Ordering::AcqRel) {
             let data_dir = self.runtime.data_dir.clone();
             if !matches!(
                 tokio::task::spawn_blocking(move || collect_image_store(&data_dir)).await,
@@ -382,6 +384,26 @@ impl crate::ServerState {
                 self.request_image_gc();
             }
         }
+        if let Err(error) = self.collect_runtime_images().await {
+            tracing::warn!(%error, "Could not collect prepared images; will retry");
+        }
+    }
+
+    async fn collect_runtime_images(&self) -> Result<(), String> {
+        let Some(_lease) = self.release_cleanup_lease().await? else {
+            return Ok(());
+        };
+        let Ok(_management) = self.management_lock.try_lock() else {
+            return Ok(());
+        };
+        // A prepared release spans several management requests. Keep pending
+        // archives too, including committed aliases awaiting activation.
+        // Keep the management and drain guards through the daemon's sweep.
+        let data = self.runtime.data_dir.clone();
+        let pins = tokio::task::spawn_blocking(move || runtime_gc::pins(&data))
+            .await
+            .map_err(|error| error.to_string())??;
+        tako_oci::client::gc(&pins).await
     }
 
     pub(crate) async fn compact_app_releases(&self, app_name: &str) -> Result<(), String> {
@@ -673,7 +695,12 @@ pub(crate) fn sweep_release_staging_dirs(data_dir: &Path, mode: RecoveryMode) {
 
 fn collect_image_store(data_dir: &Path) -> bool {
     match retained::collect(&data_dir.join("image-store")) {
-        Ok(_) => true,
+        Ok(removed) => {
+            if let Ok(stored_bytes) = runtime_gc::stored_bytes(&data_dir.join("image-store")) {
+                tracing::debug!(removed, stored_bytes, "Collected retained image blobs");
+            }
+            true
+        }
         Err(error) => {
             tracing::warn!(%error, "Could not collect unreferenced image blobs");
             false
@@ -1124,7 +1151,7 @@ mod tests {
             serde_json::to_vec(&app).unwrap(),
         )
         .unwrap();
-        let pin = prepared.join("current.json");
+        let pin = prepared.join("oci.json");
         let record = br#"{"attempt":"prepared-test","images":{"web":"tako-compose/demo:previously-pulled-image"}}"#;
         std::fs::write(&pin, record).unwrap();
         let source = prepared.join("prepared-test/source/runtime.txt");

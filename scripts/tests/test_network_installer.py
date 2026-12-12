@@ -11,7 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = (ROOT / 'scripts/install-tako-server.sh').read_text()
 HOST_KEY = SOURCE[SOURCE.index('ensure_pairing_host_key() ('):SOURCE.index('install_systemd_pairing_units() {')]
-NATIVE = HOST_KEY + SOURCE[SOURCE.index('install_native_network() {'):SOURCE.index('install_podman_runtime() {')]
+NATIVE = HOST_KEY + SOURCE[SOURCE.index('install_native_network() {'):SOURCE.index('install_oci_runtime() {')]
 IS_ENABLED = SOURCE[SOURCE.index('is_enabled() {'):SOURCE.index('vpn_functions() {')]
 
 

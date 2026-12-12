@@ -34,7 +34,7 @@ impl ServerState {
             .map(|config| (config.deployment_id(), config.version))
             .collect();
         if let Err(error) = self.workflows.reconcile_workers(&active, exclusive).await {
-            // Deterministic Podman names also guard against a predecessor
+            // Deterministic OCI runtime names also guard against a predecessor
             // creating the slot after this scan or a temporarily failed scan.
             tracing::warn!(%error, "Could not list detached workflow workers");
         }

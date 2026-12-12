@@ -1,9 +1,9 @@
 ---
 title: Deployment
-description: "Build production images locally or in CI, deploy with Podman, run release commands, and roll back."
+description: "Build production images locally or in CI, deploy with crun, run release commands, and roll back."
 ---
 
-Tako deploys Linux container images to servers you control. The CLI builds on your machine or CI runner and uploads images over signed, pinned HTTPS. Each server runs the release with rootless Podman and crun.
+Tako deploys Linux container images to servers you control. The CLI builds on your machine or CI runner and uploads images over signed, pinned HTTPS. Each server uses Tako's rootless OCI service to start the release with crun. The same runtime manages HTTP apps, release hooks, workflow workers and Compose services.
 
 ## Server Setup
 
@@ -100,7 +100,7 @@ For each server, `tako deploy` checks for matching layers in retained releases o
 
 Each server stores identical layer bytes once in a private, content-addressed store. Different apps can share those bytes on disk. Uploads can only reuse layers from the authorized app and environment. A new app still uploads its layers even when another app has the same base image.
 
-Each retained release keeps its own image index and hard links to its layers. Rollback can restore an image even after Podman prunes it. Removing an old release frees a layer for garbage collection only after the last release using it is gone. Keep the image store and app archives on the same filesystem with hard link support.
+Each retained release keeps its own image index and hard links to its layers. Rollback can reconstruct an uploaded image after the runtime cache is cleared. Removing an old release frees a layer for garbage collection only after the last release using it is gone. Keep the image store and app archives on the same filesystem with hard link support.
 
 ### Generated images
 
@@ -130,7 +130,16 @@ Press Ctrl+C to stop the containers and remove preview volumes and locally built
 
 ### Upgrade an existing application
 
-Upgrade the CLI, server and SDK together. Back up persistent data and keep a recoverable copy of the previous deployment. Redeploy from source or a registry digest. Earlier binary releases cannot be restored by this server. For Compose, migrate any persistent Docker volumes to Podman before switching traffic. See [Compose storage](/docker-compose/#networking-and-persistence).
+Use matching CLI, server and SDK versions. The installer stops when it finds the old `tako-podman-runtime.service` unit. Containers and named volumes are separate between runtimes. Older binary releases require a new image deployment.
+
+For an image-only Podman host with the default `tako` account, storage and `/opt/tako` layout, follow the [offline migration guide](https://github.com/tako-sh/tako/blob/master/scripts/MIGRATION.md) from the matching release. Take a full snapshot, stop writes and run the migration dry run first. Every active and retained release needs either a retained bundle or an immutable registry digest. The migration copies and verifies named volumes. Tako recreates Compose image pins from the private release inputs. Verify a historical rollback and a return to the active version before reopening traffic.
+
+For a fresh host, plan a maintenance window for stateful services.
+
+1. Record the deployed image digests, source revisions and configuration. Back up databases, app files and [Compose volumes](/docker-compose/#networking-and-persistence) separately. Keep the previous server and its release history available for rollback.
+2. [Enroll a fresh server](/servers/) and select it for the target environment. Pause writes and background jobs on the old deployment before the final backup. Keep scheduled work paused during the cutover.
+3. Redeploy from source or an immutable registry reference. Restore data, verify ownership and exercise an application read and write on the new server. Check the new routes and logs before directing users to the server.
+4. Switch traffic after verification. Run `tako status --json` and check requests, workflow processing and persistence. New rollback history starts with releases deployed to the new runtime.
 
 For a Node.js app, remove `runtime = "node"` and any `preset = "nextjs"`. Set `container = "Dockerfile"`, install Node and the SDK in the image, and configure a local `dev` command. See the [fetch handler](/fetch-handler/) and [Next.js](/nextjs/) examples. For Bun, remove any `workflows.run` override that launches the Bun CLI to use the compiled worker.
 

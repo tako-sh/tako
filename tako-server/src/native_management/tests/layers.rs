@@ -144,7 +144,7 @@ impl Image {
             .join(app)
             .join("archives")
             .join(version);
-        // Complete publication without launching Podman in a transport test.
+        // Complete publication without launching OCI runtime in a transport test.
         fs::remove_file(archive.join("pending")).unwrap();
         self.assert_reconstructs(&archive);
         archive

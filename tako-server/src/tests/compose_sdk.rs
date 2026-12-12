@@ -1,4 +1,5 @@
 use super::*;
+use crate::compose_runtime::runtime_fixture::{self, Cleanup};
 use base64::Engine as _;
 use tako_compose::ComposeRuntime;
 
@@ -159,21 +160,14 @@ async fn container(runtime: &ComposeRuntime, service: &str) -> String {
 }
 
 async fn exec(id: &str, script: &str) -> (bool, String) {
-    let output = tokio::process::Command::new("podman")
-        .args(["exec", id, "sh", "-c", script])
-        .output()
-        .await
-        .unwrap();
-    (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stdout).trim().to_string(),
-    )
+    let (ok, output) = runtime_fixture::exec(id, &["sh", "-c", script]).await;
+    (ok, output.trim().to_owned())
 }
 
 #[tokio::test]
-#[ignore = "requires a Compose image builder and a rootless Podman runtime on the test host"]
+#[ignore = "requires a Compose image builder and the rootless Tako runtime on the test host"]
 async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotation() {
-    let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
+    let dir = crate::isolation::fixture::TestDataDir::for_runtime().unwrap();
     let data = crate::release::ensure_app_runtime_data_dirs(dir.path(), APP).unwrap();
     let compose = tako_core::compose::ComposeConfig {
         file: "compose.yaml".into(),
@@ -235,22 +229,7 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
     )
     .unwrap()
     .with_retained_archive(archive);
-    struct Cleanup(ComposeRuntime);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = StdCommand::new("podman")
-                .args([
-                    "rm",
-                    "--force",
-                    "--filter",
-                    &format!("label=sh.tako.compose.project={}", self.0.project),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-    let _cleanup = Cleanup(runtime.clone());
+    let _cleanup = Cleanup(runtime.project.clone());
     runtime.prepare(&release).await.unwrap();
 
     let server = state(dir.path()).await;

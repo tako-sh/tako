@@ -268,9 +268,7 @@ pub async fn import_image(release: &Path, id: &str) -> Result<String, String> {
     let Some(staged) = staged else {
         return Ok(id.to_owned());
     };
-    let mut load = podman();
-    load.args(["image", "load", "--input"]).arg(staged.path());
-    run(load, "load bundled container image").await?;
+    tako_oci::client::import_archive(staged.path(), id).await?;
     let actual = inspect_image(id, platform).await?;
     if actual != id {
         return Err("Loaded container image does not match its config ID".into());
@@ -292,32 +290,21 @@ fn open_archive(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-fn podman() -> Command {
-    let mut command = Command::new("podman");
-    command.process_group(0).kill_on_drop(true);
-    command
-}
-
 async fn inspect_image(reference: &str, platform: &str) -> Result<String, String> {
-    let mut command = podman();
-    command.args([
-        "image",
-        "inspect",
-        "--format",
-        "{{.Id}} {{.Os}}/{{.Architecture}}",
-        "--",
-        reference,
-    ]);
-    let output = run(command, "inspect container image").await?;
-    let mut fields = output.split_whitespace();
-    let id = fields.next().ok_or("Container image ID is missing")?;
+    let meta = tako_oci::client::inspect_image(reference).await?;
+    let id = meta["Id"].as_str().ok_or("Missing image digest")?;
     let id = if id.starts_with("sha256:") {
         id.to_owned()
     } else {
         format!("sha256:{id}")
     };
     validate_image_id(&id)?;
-    if fields.next() != Some(platform) || fields.next().is_some() {
+    if format!(
+        "{}/{}",
+        meta["Os"].as_str().unwrap_or_default(),
+        meta["Architecture"].as_str().unwrap_or_default()
+    ) != platform
+    {
         return Err(format!(
             "Container image does not match platform '{platform}'"
         ));
@@ -755,7 +742,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    #[ignore = "requires rootless Podman, no registry or builder"]
+    #[ignore = "requires a rootless Tako runtime, no registry or builder"]
     async fn offline_import_from_retained_layers_survives_engine_pruning() {
         crate::check_runtime().await.unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -790,9 +777,7 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(retained::collect(&store).unwrap(), 0);
             assert_eq!(import_image(release.path(), &id).await.unwrap(), id);
-            let mut remove = podman();
-            remove.args(["image", "rm", "--", &id]);
-            run(remove, "remove test image").await.unwrap();
+            tako_oci::client::remove_image(&id).await.unwrap();
         }
         drop(release);
         assert_eq!(retained::collect(&store).unwrap(), 1);

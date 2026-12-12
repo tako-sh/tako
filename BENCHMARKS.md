@@ -101,7 +101,7 @@ unverified end to end.
 
 ## Tako runtime measurements and migration decision
 
-**Use one shared Rust supervisor with direct crun for the next integration step. Keep the production cutover gated.** The prototype already runs without Docker, Podman or conmon. It exercises real containers, rootless networking, image preparation, proxy traffic and failure recovery. These tests do not establish that the full production service model can safely run on this path.
+**Production now uses the [Tako OCI runtime](RUNTIME.md) with direct crun.** The launch and density tables below measure the controlled benchmark harness. They exclude parts of the production path such as per-task network attachment. Use them to compare launch mechanisms. Measure deployed applications separately before making latency or capacity commitments.
 
 The [reproduction guide](benchmarks/runtime/README.md) describes the harness. [Raw measurements](benchmarks/runtime/results/) include failures and limitations where relevant. See the separate [runtime comparison](RUNTIME_OPTIONS.md), [storage analysis](RUNTIME_STORAGE.md) and [networking analysis](RUNTIME_NETWORKING.md).
 
@@ -203,16 +203,23 @@ Eight simultaneous requests produced one launch. PID 739 and kernel start tick 9
 - Each running HTTP generation retains a pidfd and checks Unix peer credentials. The current build verifies the systemd cgroup name and executable inode after opening the descriptor. The control socket has mode 0600 inside a private directory. Apps only see their individual endpoint mounts. One mutex per generation coordinates overlapping wakeups. Socket creation wakes the readiness probe, with bounded retries and process-exit notification.
 - A clean supervisor restart and an abrupt SIGKILL both preserved the workload PID and kernel start ticks. An app SIGKILL triggered replacement on demand. The recovered supervisor could observe death but Linux returned ECHILD for waitid on the adopted process. A pidfd cannot recover a non-child's exit status.
 - For one-shot hooks the systemd user manager owns foreground crun. Before submission the runtime persists a unique claim. ExecStopPost publishes a result for that attempt. Killing the original observer still yielded exit codes 0 and 42 with one execution each. The test removed a receipt and confirmed the runtime refused to replay the job. Losing the receipt still requires intervention.
-- The network probe demonstrated scoped service names, same-network HTTP, cross-network denial and teardown under distinct subordinate IDs. The [layer probe](benchmarks/runtime/LAYERS.md) checked digests, late whiteouts, opaque directories, mapped ownership, HTTP from an overlay and replica isolation. These are separate tests. A multi-service production Compose rollout does not yet run on the new supervisor.
+- The network probe demonstrated scoped service names, same-network HTTP, cross-network denial and teardown under distinct subordinate IDs. The [layer probe](benchmarks/runtime/LAYERS.md) checked digests, late whiteouts, opaque directories, mapped ownership, HTTP from an overlay and replica isolation. These are separate tests. See the [production integration tests](tako-compose/tests/runtime.rs) for the Compose orchestration path.
 
-### Release gate
+### Integrated production path
 
-Startup and memory justify continuing with crun. Switching production today would require trusting host-side bundle arguments and exposing unverified data migrations. The current harness relies on a trusted fixture builder and one service account. It lacks production authorization for arbitrary deployments. Keep the existing production engine as the only production path until the following work passes together.
+On a clean Debian 13 x86-64 guest with 1 GiB of RAM and two emulated CPUs, the installer-generated user services started a debug build of `tako-server` with crun 1.31, Netavark and Aardvark 1.14. Neither Docker nor Podman was installed. The client fixture staged a Go image and retained its Zstd layer. The server restored the release through the management socket and routed HTTPS to the app.
 
-1. Build a closed request protocol from validated service fields. Enforce generation ownership and recovery leases for mounts, network namespaces, tasks, logs and reservations. Reject caller-provided OCI hooks, host paths and runtime arguments. Cover interrupted launches and concurrent upgrades.
-2. Integrate signed distribution blobs, pinned registry pulls and offline rollback with extracted-root leases and disk budgets. Preserve CAS permissions and release pins. Audit sandboxed extraction, symlink handling, directory ownership, writable layers, quotas and cleanup after crashes. The Debian base check alone cannot establish compatibility with arbitrary images.
-3. Reserve subordinate IDs durably per application. Inventory existing named volumes with ownership and backing paths, snapshot and test a reversible copy or mapping while writes are quiesced. Verify contents, group access and rollback before switching. Abort on any missing or ambiguous source. Never create an empty replacement. Keep any importer separate from the new engine.
-4. Integrate TCP forwarding, outbound traffic, WireGuard, DNS and existing Compose orchestration. Run replicas, dependencies, health checks, secrets, tmpfs, shared SQLite, hosted DB, KV, storage, channels, presence, stores, workflows and migrations under the same authorization rules. Verify worker drain, log attribution and bounded rotation across recovery.
-5. Run the complete installer, upgrade, uninstall, traffic, failure and reboot matrix on Ubuntu and AlmaLinux on both architectures. The clean Debian guest exercised the research binary directly. The production installer and existing deployment state still require the current engine.
+The following tests checked functionality under emulation. Each request established a new TLS connection with the route’s SNI and checked for HTTP 200 and the expected body. The caller waited 100 ms between requests. The proxy process changed in every row. Container ID, PID 1712, kernel start tick 59171 and application start time stayed constant.
 
-The ordinary Dockerfile, immutable registry, Compose and SDK worker inputs are [provided separately](benchmarks/runtime/workloads/README.md). Full timing distributions for those workloads, end-to-end deployment latency, isolated namespace and cgroup timings, server-to-server distribution and production engine removal remain outside these results.
+| Proxy operation | Successful requests | Failed requests |
+| --- | ---: | ---: |
+| Graceful reload | 32 | 0 |
+| Binary replacement and graceful reload | 41 | 0 |
+| Full service restart | 7 | 78 |
+| SIGKILL and recovery | 12 | 78 |
+
+A full restart closed the public listener. Killing the proxy also interrupted connections. The graceful handover path is required for continuous traffic. In a separate runtime restart and SIGKILL check, a directly published Go workload kept its ID, PID 1394, start time and port 34225. HTTP succeeded after each recovery. Those checks do not measure availability during the interruption.
+
+After a full guest reboot, the server restored the release from local storage with a new task and PID 711. HTTPS returned the expected body once startup completed. Restarting the runtime and separately killing the network manager preserved this task, its PID and its kernel start time. HTTPS succeeded after each recovery. A transient hook returned the expected exit code 42. Two services on the same private network resolved a service alias and exchanged an HTTP request. An exec command wrote and read a named volume.
+
+The [runner fixtures](benchmarks/runtime/workloads/README.md) cover other application types. Production latency distributions, whole-host memory including the shared networking services, physical ARM64 results and full distro parity still require separate measurements.

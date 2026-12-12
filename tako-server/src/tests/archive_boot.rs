@@ -794,22 +794,15 @@ fn archive_restoration_queues_on_the_blocking_pool_for_upload_and_rollback() {
 }
 
 #[tokio::test]
-async fn release_compaction_bounds_slow_podman_inspection_for_waiting_operators() {
-    const CHILD: &str = "TAKO_TEST_SLOW_COMPACTION_PODMAN";
+async fn release_compaction_bounds_slow_runtime_inspection_for_waiting_operators() {
+    const CHILD: &str = "TAKO_TEST_SLOW_COMPACTION_RUNTIME";
     let temp = TempDir::new().unwrap();
     if std::env::var_os(CHILD).is_none() {
-        use std::os::unix::fs::PermissionsExt;
-        let podman = temp.path().join("podman");
-        std::fs::write(&podman, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
-        std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Isolate PATH from the other parallel tests.
+        // Isolate the fake control socket from parallel tests.
         let output = StdCommand::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::archive_boot::release_compaction_bounds_slow_podman_inspection_for_waiting_operators", "--nocapture"])
+            .args(["--exact", "tests::archive_boot::release_compaction_bounds_slow_runtime_inspection_for_waiting_operators", "--nocapture"])
             .env(CHILD, "1")
-            .env("PATH", std::env::join_paths(
-                std::iter::once(temp.path().to_path_buf())
-                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))
-            ).unwrap())
+            .env("XDG_RUNTIME_DIR",temp.path())
             .output().unwrap();
         assert!(
             output.status.success(),
@@ -818,6 +811,7 @@ async fn release_compaction_bounds_slow_podman_inspection_for_waiting_operators(
         );
         return;
     }
+    crate::compose_runtime::runtime_fixture::delayed_inventory(Duration::from_secs(30)).await;
     let state = ServerState::new(
         temp.path().to_path_buf(),
         Arc::new(CertManager::new(CertManagerConfig {

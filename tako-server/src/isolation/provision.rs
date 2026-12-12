@@ -482,7 +482,7 @@ mod tests {
         let provision = || prepare_filesystem(root, "web/production", None, user.uid, &user);
         symlink(&store, data.join("link")).unwrap();
         provision().unwrap();
-        // A redirected bind source itself must fail before Podman sees it.
+        // A redirected bind source itself must fail before OCI runtime sees it.
         std::fs::rename(&data, app.join("data/old")).unwrap();
         symlink(&archive, &data).unwrap();
         assert!(provision().is_err());

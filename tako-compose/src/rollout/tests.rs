@@ -1,8 +1,8 @@
 use super::*;
-use crate::{engine_command, engine_output};
+use crate::{docker_command, engine_output};
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Stdio;
+use tako_oci::client;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[test]
@@ -135,25 +135,17 @@ async fn prepare_fixture(runtime: &ComposeRuntime) -> Result<(), String> {
 impl Drop for Fixture {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtimes.first() {
-            let filter = format!("label={}={}", crate::podman::PROJECT, runtime.project);
-            let _ = engine_command(false)
-                .into_std()
-                .args(["rm", "--force", "--filter", &filter])
-                .status();
-            for kind in ["volume", "network"] {
-                if let Ok(output) = engine_command(false)
-                    .into_std()
-                    .args([kind, "ls", "--filter", &filter, "--format", "{{.Name}}"])
-                    .output()
-                {
-                    for name in String::from_utf8_lossy(&output.stdout).split_whitespace() {
-                        let _ = engine_command(false)
-                            .into_std()
-                            .args([kind, "rm", name])
-                            .status();
-                    }
-                }
-            }
+            let project = runtime.project.clone();
+            // Drop runs inside the test executor, including on panic. A separate
+            // thread can drive the bounded runtime requests without nesting it.
+            let _ = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(crate::cleanup_pending_project(&project))
+            })
+            .join();
         }
     }
 }
@@ -163,29 +155,16 @@ fn service<'a>(containers: &'a [ServiceContainer], name: &str) -> &'a ServiceCon
 }
 
 async fn exec(container: &ServiceContainer, args: &[&str]) -> String {
-    let mut command = engine_command(false);
-    command.args(["exec", &container.id]).args(args);
-    let child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let argv = args.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+    let result = client::exec(&container.id, &argv, Vec::new())
+        .await
         .unwrap();
-    let output = crate::process_output::capture(
-        child,
-        Some(Duration::from_secs(30)),
-        crate::process_output::StdoutMode::Complete,
-    )
-    .await
-    .unwrap();
-    assert!(
-        output.status.is_some_and(|status| status.success()),
-        "exec {args:?} in {}: status {:?}\nstdout: {}\nstderr: {}",
-        container.service,
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    assert_eq!(
+        result["exit_code"], 0,
+        "exec {args:?} in {}: {}",
+        container.service, result["stderr"]
     );
-    String::from_utf8(output.stdout).unwrap()
+    result["stdout"].as_str().unwrap().to_owned()
 }
 
 async fn http(container: &ServiceContainer) -> String {
@@ -241,7 +220,7 @@ async fn production_rejects_file_assets_outside_the_image() {
 }
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn rollout_uses_private_prepared_inputs_after_release_tampering() {
     let mut fixture = Fixture::new();
     let mut model: Value = serde_yaml_ng::from_str(SMALL_STACK).unwrap();
@@ -276,22 +255,12 @@ async fn rollout_uses_private_prepared_inputs_after_release_tampering() {
             .iter()
             .any(|container| container.service == "redis")
     );
-    let mut inspect = engine_command(false);
-    inspect.args([
-        "inspect",
-        "--format",
-        "{{.HostConfig.Privileged}}",
-        &rollout.ingress().unwrap().id,
-    ]);
-    assert_eq!(
-        String::from_utf8(
-            engine_output(inspect, Duration::from_secs(10))
-                .await
-                .unwrap()
-        )
-        .unwrap()
-        .trim(),
-        "false"
+    // Restricted services cannot gain privileges across exec.
+    let status = exec(rollout.ingress().unwrap(), &["cat", "/proc/1/status"]).await;
+    assert!(
+        status
+            .lines()
+            .any(|line| line.starts_with("NoNewPrivs:") && line.ends_with('1'))
     );
     let redis_id = service(rollout.containers(), "redis").id.clone();
     let web_id = rollout.ingress().unwrap().id.clone();
@@ -343,7 +312,7 @@ async fn rollout_uses_private_prepared_inputs_after_release_tampering() {
 }
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn rollback_restarts_renamed_dependencies_before_waiting_for_consumers() {
     let mut fixture = Fixture::new();
     let model = serde_json::json!({
@@ -419,7 +388,7 @@ async fn rollback_restarts_renamed_dependencies_before_waiting_for_consumers() {
 }
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn rollback_preserves_started_and_completed_dependency_conditions() {
     let mut fixture = Fixture::new();
     let model = serde_json::json!({
@@ -497,7 +466,7 @@ async fn rollback_preserves_started_and_completed_dependency_conditions() {
 }
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn build_inputs_remain_with_the_image_builder() {
     let mut fixture = Fixture::new();
     let runtime = fixture.unprepared_release(
@@ -545,7 +514,7 @@ secrets:
 }
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn production_rollouts_preserve_dependencies_and_recover_interrupted_generations() {
     let mut fixture = Fixture::new();
     let yaml = include_str!("../../../e2e/fixtures/compose/web-worker/compose.yaml").replace(
@@ -557,7 +526,7 @@ async fn production_rollouts_preserve_dependencies_and_recover_interrupted_gener
     first.apply().await.unwrap();
     first.finish().await.unwrap();
     let initial = first.containers().to_vec();
-    // An already passing Podman health check must not bypass an explicitly
+    // An already passing runtime health check must not bypass an explicitly
     // requested observation window (dependency readiness uses a zero window).
     let monitoring_started = Instant::now();
     wait_ready(service(&initial, "web"), None, Duration::from_secs(1))
@@ -580,22 +549,8 @@ async fn production_rollouts_preserve_dependencies_and_recover_interrupted_gener
     )
     .await;
     assert_eq!(reply.lines().next(), Some("+PONG"), "{reply}");
-    let mut inspect = engine_command(false);
-    inspect.args([
-        "inspect",
-        "--format",
-        "{{.HostConfig.RestartPolicy.Name}}",
-        &service(&initial, "web").id,
-    ]);
-    assert_eq!(
-        String::from_utf8_lossy(
-            &engine_output(inspect, Duration::from_secs(10))
-                .await
-                .unwrap()
-        )
-        .trim(),
-        "unless-stopped"
-    );
+    let web = client::inspect(&service(&initial, "web").id).await.unwrap();
+    assert_eq!(web["restart"], "unless-stopped");
     exec(
         service(&initial, "redis"),
         &["redis-cli", "SET", "marker", "retained"],
@@ -611,7 +566,7 @@ async fn production_rollouts_preserve_dependencies_and_recover_interrupted_gener
         .unwrap()
         .unwrap();
     assert!(n > 0);
-    logs.kill().await.unwrap();
+    drop(logs);
     let mut adopted = v1.begin_rollout().await.unwrap();
     assert!(adopted.changes().is_empty());
     adopted.apply().await.unwrap();
@@ -755,7 +710,7 @@ volumes:
 "#;
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn image_volumes_require_an_exact_explicit_mount() {
     async fn prepare(fixture: &mut Fixture, version: &str, yaml: &str) -> ComposeRuntime {
         let runtime = fixture.unprepared_release(version, yaml);
@@ -806,7 +761,7 @@ async fn image_volumes_require_an_exact_explicit_mount() {
 }
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn readiness_rejects_restarts_between_healthy_observations() {
     let mut fixture = Fixture::new();
     let runtime = fixture.release("restart-monitor", SMALL_STACK).await;
@@ -814,15 +769,12 @@ async fn readiness_rejects_restarts_between_healthy_observations() {
     rollout.apply().await.unwrap();
     let before = rollout.ingress().unwrap().clone();
     assert!(before.healthy());
-    let mut command = engine_command(false);
-    command.args(["restart", &before.id]);
-    engine_output(command, Duration::from_secs(30))
-        .await
-        .unwrap();
+    runtime.stop_container(&before.id).await.unwrap();
+    runtime.start_container(&before.id).await.unwrap();
     let after = inspect_container(&before.id, false).await.unwrap().unwrap();
     let after = wait_ready(&after, None, Duration::ZERO).await.unwrap();
     assert!(after.healthy());
-    assert_ne!(before.started_at, after.started_at);
+    assert!(before.started_at != after.started_at || before.restart_count != after.restart_count);
     // Both observations are healthy and the ID is unchanged, but the process
     // did not remain stable. A state-only polling loop would accept this.
     let error = wait_ready(&before, None, Duration::from_secs(1))
@@ -832,7 +784,7 @@ async fn readiness_rejects_restarts_between_healthy_observations() {
 }
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn rebuilt_image_ids_with_identical_runtime_content_keep_running_containers() {
     let mut fixture = Fixture::new();
     let runtime = fixture.unprepared_release(
@@ -848,7 +800,7 @@ services:
 "#,
     );
     let archive = fixture.dir.path().join("rootfs.tar");
-    let mut create = engine_command(false);
+    let mut create = docker_command();
     create.args(["create", "docker.io/library/busybox:1.37", "sh"]);
     let source = String::from_utf8(
         engine_output(create, Duration::from_secs(30))
@@ -856,7 +808,7 @@ services:
             .unwrap(),
     )
     .unwrap();
-    let mut export = engine_command(false);
+    let mut export = docker_command();
     export
         .args(["export", "--output"])
         .arg(&archive)
@@ -864,52 +816,59 @@ services:
     engine_output(export, Duration::from_secs(30))
         .await
         .unwrap();
-    let mut remove = engine_command(false);
+    let mut remove = docker_command();
     remove.args(["rm", source.trim()]);
     engine_output(remove, Duration::from_secs(30))
         .await
         .unwrap();
     let mut previous = None;
     for attempt in 0..2 {
-        // Podman can derive the creation time from the same tarball both
-        // times. Vary only OCI history to force distinct image IDs without
-        // changing the filesystem or runtime configuration.
-        let mut import = engine_command(false);
+        // Generate two client-side images differing only in OCI history.
+        let mut import = docker_command();
         import
-            .args(["import", "--message"])
-            .arg(format!("build {attempt}"))
-            .args(["--change", "CMD [\"sh\"]"])
+            .args(["image", "import", "--message"])
+            .arg(format!("{} {attempt}", runtime.project))
+            .args(["--change", r#"CMD ["sh"]"#])
             .arg(&archive);
-        let id = String::from_utf8(
+        let docker_id = String::from_utf8(
             engine_output(import, Duration::from_secs(30))
                 .await
                 .unwrap(),
         )
         .unwrap();
-        // Podman import may include the digest algorithm. The rollout
-        // uses the full hexadecimal ID returned by inspect.
-        let id = id.trim().trim_start_matches("sha256:");
-        let mut inspect = engine_command(false);
-        inspect.args(["image", "inspect", "--format", "{{json .}}", id]);
-        let metadata: Value = serde_json::from_slice(
-            &engine_output(inspect, Duration::from_secs(30))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        let identity = crate::image_fingerprint(&metadata).unwrap();
-        let tag = runtime.prepared_alias("web", &identity);
-        let mut tag_image = engine_command(false);
-        tag_image.args(["tag", id, &tag]);
-        engine_output(tag_image, Duration::from_secs(30))
+        let docker_id = docker_id.trim();
+        let platform = if cfg!(target_arch = "aarch64") {
+            "linux/arm64"
+        } else {
+            "linux/amd64"
+        };
+        let staging = tempfile::tempdir().unwrap();
+        let result =
+            crate::image_bundle::export_image_by_id(docker_id, platform, staging.path()).await;
+        let mut remove = docker_command();
+        remove.args(["image", "rm", docker_id]);
+        engine_output(remove, Duration::from_secs(30))
             .await
             .unwrap();
+        let expected = result.unwrap();
+        let archive = staging
+            .path()
+            .join("images")
+            .join(format!("{}.tar", expected.trim_start_matches("sha256:")));
+        let id = client::import_archive(&archive, &expected).await.unwrap();
+        let id = id.trim_start_matches("sha256:");
+        let metadata = client::inspect_image(id).await.unwrap();
+        let identity = crate::image_fingerprint(&metadata).unwrap();
+        let tag = runtime.prepared_alias("web", &identity);
+        client::image_tag(id, &tag).await.unwrap();
+        // An equivalent rebuild can retain the first immutable content pin.
+        let pinned_id = client::inspect_image(&tag).await.unwrap()["Id"].clone();
         let (_, snapshot) = runtime.snapshot().unwrap();
         runtime
             .commit_preparation(snapshot, BTreeMap::from([("web".into(), tag)]))
             .unwrap();
         let mut rollout = runtime.begin_rollout().await.unwrap();
-        assert_eq!(rollout.plan.model["services"]["web"]["image"], id);
+        assert_eq!(rollout.plan.model["services"]["web"]["image"], pinned_id);
         if let Some((old_id, old_identity, _)) = &previous {
             assert_ne!(old_id, id);
             assert_eq!(old_identity, &identity);
@@ -927,7 +886,7 @@ services:
 }
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn pruned_bundled_image_recovers_from_the_retained_release_on_prepare_and_start() {
     let mut fixture = Fixture::new();
     let archive = fixture.dir.path().join("retained");
@@ -948,11 +907,22 @@ async fn pruned_bundled_image_recovers_from_the_retained_release_on_prepare_and_
     let store = fixture.dir.path().join("image-store");
     assert!(!release.join("images").exists());
     assert_eq!(crate::image_bundle::retained::collect(&store).unwrap(), 0);
+    // Simulate a host cutover with only the old runtime's private preparation.
+    // The working copy may have disappeared during release compaction.
+    let root = runtime.preparation_root().unwrap();
+    let previous = root.join(crate::prepared::PREVIOUS_RECORD);
+    std::fs::rename(root.join(crate::prepared::OCI_RECORD), &previous).unwrap();
+    let record = std::fs::read(&previous).unwrap();
+    std::fs::remove_file(runtime.directory.join("compose.yaml")).unwrap();
+    client::remove_image(first["Id"].as_str().unwrap())
+        .await
+        .unwrap();
+    runtime.begin_rollout().await.unwrap();
+    assert_eq!(std::fs::read(&previous).unwrap(), record);
+    assert_eq!(runtime.prepared().unwrap().1, pins);
     for start in [false, true] {
         let image = crate::inspect_prepared_image(alias, None).await.unwrap();
-        let mut remove = engine_command(false);
-        remove.args(["image", "rm", "--force", image["Id"].as_str().unwrap()]);
-        engine_output(remove, Duration::from_secs(30))
+        client::remove_image(image["Id"].as_str().unwrap())
             .await
             .unwrap();
         assert!(crate::inspect_prepared_image(alias, None).await.is_err());
@@ -973,7 +943,7 @@ async fn pruned_bundled_image_recovers_from_the_retained_release_on_prepare_and_
 }
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn concurrent_preparations_pin_their_own_images() {
     let mut fixture = Fixture::new();
     let shared_tag = format!(
@@ -1036,7 +1006,7 @@ async fn concurrent_preparations_pin_their_own_images() {
 }
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn stateful_ingress_recovers_without_overlapping_volume_writers() {
     let mut fixture = Fixture::new();
     let yaml = SMALL_STACK.replace(
@@ -1099,7 +1069,7 @@ async fn stateful_ingress_recovers_without_overlapping_volume_writers() {
 }
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn worker_replicas_and_completed_jobs_keep_their_independent_lifecycles() {
     let mut fixture = Fixture::new();
     let job = r#"  migrate:
@@ -1205,7 +1175,7 @@ async fn worker_replicas_and_completed_jobs_keep_their_independent_lifecycles() 
 }
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn multiple_apps_have_independent_endpoints_and_failed_api_update_recovers_group() {
     let mut fixture = Fixture::new();
     let yaml = r#"
@@ -1288,7 +1258,7 @@ volumes:
 }
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn published_port_without_http_listener_is_not_ready() {
     let mut fixture = Fixture::new();
     let runtime = fixture
@@ -1312,7 +1282,7 @@ services:
 }
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn failed_stop_first_update_restores_consumer_of_an_explicitly_stopped_app() {
     let mut fixture = Fixture::new();
     let yaml = r#"
@@ -1371,7 +1341,7 @@ services:
 }
 
 #[tokio::test]
-#[ignore = "requires rootless Podman and a client image builder"]
+#[ignore = "requires a running Tako OCI service and a client image builder"]
 async fn failed_update_that_removes_a_stopped_dependency_restores_its_consumer() {
     let mut fixture = Fixture::new();
     let yaml = r#"

@@ -10,7 +10,7 @@ Tako is a complete, opinionated application platform for solo builders, running 
 
 Local development, rolling deploys, HTTPS, logs, secrets, workflows, channels, storage, and more work together in one platform designed to stay manageable by one person.
 
-Build Linux images locally or in CI and run them with rootless Podman on your servers. Tako generates images for Bun, Go, and Rust. Bun apps compile to standalone executables inside the image build. Use a Dockerfile for [Node.js](https://tako.sh/docs/fetch-handler/) or [Next.js](https://tako.sh/docs/nextjs/). You can also deploy registry images or Compose projects.
+Build Linux images locally or in CI. On your servers, Tako’s rootless OCI service launches containers directly with crun. Tako generates images for Bun, Go, and Rust. Bun apps compile to standalone executables inside the image build. Use a Dockerfile for [Node.js](https://tako.sh/docs/fetch-handler/) or [Next.js](https://tako.sh/docs/nextjs/). You can also deploy registry images or Compose projects.
 
 Tako chooses a simple workflow and thoughtful defaults so you can build and run your application without assembling a platform yourself. Start on one VPS; run the same app on multiple servers when needed.
 

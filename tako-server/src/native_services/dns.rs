@@ -257,7 +257,7 @@ async fn answer(
     encode(&response(&query, ResponseCode::Refused), udp, limit)
 }
 
-/// Only the Podman namespace relay can reach this listener. Its one-query
+/// Only the OCI runtime namespace relay can reach this listener. Its one-query
 /// envelope carries a transport byte followed by ordinary DNS-over-TCP framing.
 #[cfg(target_os = "linux")]
 pub async fn serve_compose_dns(

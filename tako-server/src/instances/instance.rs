@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::process::Child;
 
 use super::logger::{StartupOutput, log_pipe_with_startup};
-use super::{AppLogHandle, LogStream, PreparedInstanceNetwork, log_pipe};
+use super::{AppLogHandle, LogStream, PreparedInstanceNetwork};
 
 pub(super) fn now_unix_millis() -> u64 {
     SystemTime::now()
@@ -81,6 +81,7 @@ pub struct Instance {
     upstream: RwLock<Option<PreparedInstanceNetwork>>,
     /// Process handle
     process: RwLock<Option<Child>>,
+    follower: RwLock<Option<tako_compose::LogFollower>>,
     container: RwLock<Option<StandaloneContainer>>,
     compose: RwLock<Option<ComposeInstance>>,
     stop_lock: tokio::sync::Mutex<()>,
@@ -155,6 +156,7 @@ impl Instance {
             health_probe: RwLock::new(None),
             upstream: RwLock::new(None),
             process: RwLock::new(None),
+            follower: RwLock::new(None),
             container: RwLock::new(None),
             compose: RwLock::new(None),
             stop_lock: tokio::sync::Mutex::new(()),
@@ -270,6 +272,7 @@ impl Instance {
         *self.upstream.write() = Some(PreparedInstanceNetwork::host_loopback(port));
     }
 
+    #[cfg(test)]
     pub fn set_process(&self, child: Child) {
         if let Some(pid) = child.id() {
             self.set_pid(pid);
@@ -290,7 +293,7 @@ impl Instance {
         self.process.write().take()
     }
 
-    /// The Podman log follower is disposable. Only an actual container exit
+    /// The log subscription is disposable. Only an actual container exit
     /// should mark the replica dead, including across a server handover.
     pub(super) fn attach_container(
         self: &Arc<Self>,
@@ -325,9 +328,24 @@ impl Instance {
         });
     }
 
-    pub(super) fn follow_container_logs(&self, child: Child) {
-        *self.process.write() = Some(child);
-        self.drain_pipes_keeping_startup_output();
+    pub(super) fn follow_container_logs(&self, mut child: tako_compose::LogFollower) {
+        let startup = Arc::new(StartupOutput::default());
+        for (pipe, stream) in [
+            (child.stdout.take(), LogStream::Stdout),
+            (child.stderr.take(), LogStream::Stderr),
+        ] {
+            if let Some(pipe) = pipe {
+                startup.add_reader(tokio::spawn(log_pipe_with_startup(
+                    pipe,
+                    self.log_handle.clone(),
+                    self.id.clone(),
+                    stream,
+                    Some(startup.clone()),
+                )));
+            }
+        }
+        *self.startup_output.write() = Some(startup);
+        *self.follower.write() = Some(child);
     }
 
     pub(super) fn own_http_container(&self, owned: bool) {
@@ -504,26 +522,7 @@ impl Instance {
         }
     }
 
-    /// Start forwarding stdout/stderr to the app logger.
-    /// Called after the instance becomes healthy.
-    pub fn drain_pipes(&self) {
-        let mut process = self.process.write();
-        if let Some(ref mut child) = *process {
-            if let Some(stdout) = child.stdout.take() {
-                let lh = self.log_handle.clone();
-                let id = self.id.clone();
-                tokio::spawn(log_pipe(stdout, lh, id, LogStream::Stdout));
-            }
-            if let Some(stderr) = child.stderr.take() {
-                let lh = self.log_handle.clone();
-                let id = self.id.clone();
-                tokio::spawn(log_pipe(stderr, lh, id, LogStream::Stderr));
-            }
-        }
-    }
-
-    /// Forward output to the app log from spawn on, keeping its start for a
-    /// startup error. Call [`Self::finish_startup_output`] once healthy.
+    #[cfg(test)]
     pub(crate) fn drain_pipes_keeping_startup_output(&self) {
         let startup = Arc::new(StartupOutput::default());
         let mut process = self.process.write();
@@ -585,6 +584,7 @@ impl Instance {
                     .map_err(std::io::Error::other)?;
             }
             *self.compose.write() = None;
+            self.follower.write().take();
         }
         let container = self
             .container
@@ -596,12 +596,7 @@ impl Instance {
                 crate::container_runtime::remove_container(&id).await?;
             }
             *self.container.write() = None;
-            // Terminate only the follower. The container has already been
-            // removed or was explicitly left running for another owner.
-            let follower = self.process.write().take();
-            if let Some(mut child) = follower {
-                let _ = child.kill().await;
-            }
+            self.follower.write().take();
         }
         let deadline = {
             let mut process = self.process.write();

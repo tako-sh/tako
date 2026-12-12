@@ -7,9 +7,12 @@ test "$#" = 0
 # and a current service placement. The normal web healthcheck uses localhost.
 runtime="/run/user/$(id -u tako)"
 runuser -u tako -- env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" sh -eu <<'CHECK_RELAY'
-web=$(podman ps --filter label=sh.tako.compose.service=web --format '{{.ID}}' | head -n1)
+web=$(/usr/local/bin/tako-server runtime-ctl list | python3 -c '
+import json, sys
+print(next(item["id"] for item in json.load(sys.stdin) if item["running"]
+           and item["labels"].get("sh.tako.compose.service") == "web"))')
 test -n "$web"
-podman exec "$web" bun -e '
+/usr/local/bin/tako-server runtime-ctl exec "$web" bun -e '
   for (let attempt = 0; attempt < 20; attempt++) {
     try {
       const response = await fetch("http://bun-redis.production.tako/health", {signal: AbortSignal.timeout(1500)});
@@ -17,7 +20,7 @@ podman exec "$web" bun -e '
     } catch {}
     await Bun.sleep(500);
   }
-  throw new Error("private Podman service did not respond");
+  throw new Error("private Compose service did not respond");
 '
 CHECK_RELAY
 app=bun-redis/production

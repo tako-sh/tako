@@ -4,12 +4,13 @@ Research snapshot for [PR #291](https://github.com/tako-sh/tako/pull/291), 12 De
 Versions below are upstream releases checked on that date. Benchmark results
 and the versions actually tested belong in [BENCHMARKS.md](BENCHMARKS.md).
 
-**Prototype one detached crun invocation per instance.** The existing
-[Podman service renderer](https://github.com/tako-sh/tako/blob/0040dd9fccaa4a0555aaabec2532eeebe06de546/tako-compose/src/service.rs#L314-L377)
-already selects crun. Keeping the same low-level runtime lets us measure
-the cost of the engine and observers separately from the cost of isolation.
-Choose a production replacement only after comparing equivalent workloads,
-checking recovery and accounting for the services Tako takes over.
+**Tako uses direct crun for production.** The [service renderer](tako-compose/src/service.rs)
+and [supervisor](tako-oci/src/daemon.rs) serve standalone applications and
+Compose projects. A single detached invocation avoids the former engine's
+create, start and observer processes. Foreground jobs retain a separate exit
+recorder. See [production operation](RUNTIME.md) for the resulting design.
+
+The following comparison records the alternatives considered before cutover.
 
 ## Options
 

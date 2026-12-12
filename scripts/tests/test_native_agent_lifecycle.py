@@ -67,7 +67,7 @@ setcap() { printf 'setcap %s\\n' "$*"; }
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
-        for directory in ('usr/local/bin', 'usr/local/libexec/tako', 'etc/systemd/system',
+        for directory in ('usr/local/bin', 'usr/local/libexec/tako', 'etc/systemd/system', 'etc/systemd/user',
                           'etc/tako', 'etc/sudoers.d', 'opt/tako', 'run/tako'):
             (root / directory).mkdir(parents=True)
         if with_layer:
@@ -79,7 +79,7 @@ setcap() { printf 'setcap %s\\n' "$*"; }
             f'tako\n{root}/opt/tako\n{root}/run/tako/tako.sock\n')
         (root / 'usr/local/bin/tako-server.prev').write_text('previous binary\n')
         (root / 'etc/systemd/system/tako-network-agent.service').write_text('agent\n')
-        (root / 'etc/systemd/system/tako-podman-runtime.service').write_text('runtime\n')
+        (root / 'etc/systemd/user/tako-runtime.service').write_text('runtime\n')
         if standby:
             (root / 'etc/systemd/system/tako-server-standby.service').write_text('standby\n')
         script = MAINTENANCE
@@ -102,7 +102,7 @@ def operation(args):
         result = subprocess.run(['sh', '-s', '--', action], input='''
 systemctl() { printf 'systemctl %s\\n' "$*"; [ "$FAIL_AGENT:$*" != '1:try-restart tako-network-agent' ]; }
 id() { echo 990; }
-runuser() { printf 'runuser %s\\n' "$*"; cat >/dev/null; [ "$FAIL_CLEANUP" != 1 ]; }
+runuser() { printf 'runuser %s\\n' "$*"; cat >/dev/null; case "$*" in *runtime-ctl*reset) [ "$FAIL_CLEANUP" != 1 ];; esac; }
 setcap() { printf 'setcap %s\\n' "$*"; }
 rm() { printf 'rm %s\\n' "$*"; command rm "$@"; }
 ''' + script, text=True, capture_output=True,
@@ -148,19 +148,21 @@ rm() { printf 'rm %s\\n' "$*"; command rm "$@"; }
                 root, result = self.maintenance(action)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 calls = result.stdout.splitlines()
-                cleanup = next(line for line in calls if line.startswith('runuser -u tako -- env '))
+                cleanup = next(line for line in calls if line.endswith('runtime-ctl reset'))
+                self.assertTrue(cleanup.startswith('runuser -u tako -- env '))
+                stop = next(line for line in calls if line.endswith('systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service'))
                 self.assertIn(f'XDG_RUNTIME_DIR={root}/run/user/990', cleanup)
                 self.assertIn(f'DBUS_SESSION_BUS_ADDRESS=unix:path={root}/run/user/990/bus', cleanup)
                 steps = ['systemctl stop tako-server tako-server-standby', 'systemctl start user@990.service',
-                         cleanup, 'systemctl stop tako-podman-runtime.service', f'rm -rf -- {root}/opt/tako']
+                         cleanup, stop, f'rm -rf -- {root}/opt/tako']
                 self.assertEqual([line for line in calls if line in steps], steps)
 
-    def test_failed_podman_cleanup_preserves_runtime_and_data_for_retry(self):
+    def test_failed_runtime_cleanup_preserves_runtime_and_data_for_retry(self):
         root, result = self.maintenance('implode', fail_cleanup=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn('systemctl stop tako-podman-runtime.service', result.stdout)
+        self.assertNotIn('systemctl --user stop tako-runtime.service', result.stdout)
         self.assertTrue((root / 'opt/tako').is_dir())
-        self.assertTrue((root / 'etc/systemd/system/tako-podman-runtime.service').is_file())
+        self.assertTrue((root / 'etc/systemd/user/tako-runtime.service').is_file())
 
     def test_only_explicit_removal_unlinks_both_copies_of_retained_layer(self):
         for action in ('upgrade-companions', 'rollback', 'reset', 'implode'):

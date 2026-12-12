@@ -8,7 +8,7 @@ set -eu
 #
 # What it does:
 # - downloads and installs `tako-server`
-# - installs Podman for container releases
+# - installs the rootless OCI runtime and network services
 # - creates OS user `tako`
 # - installs systemd units for `tako-server`
 # - installs maintenance helpers and sudoers for the tako service user

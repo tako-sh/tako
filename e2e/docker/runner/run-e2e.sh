@@ -828,7 +828,7 @@ PYTHON
     test ! -e '$release_root/bin' &&
     test ! -e '$release_root/package.json' &&
     test ! -e '$release_root/node_modules' &&
-    podman image exists -- '$image'
+    /usr/local/bin/tako-server runtime-ctl image '$image' >/dev/null
   " || return
   if jq -e '.public_dir != null' <<< "$manifest" >/dev/null; then
     release_root="$release_root/.static-${image#sha256:}"
@@ -845,12 +845,12 @@ run_pruned_container_cold_start_check() {
 
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 0 --env production
   # Remove exactly the inactive fixture image and check it really is absent.
-  ssh_exec "$host" "podman image rm -- '$image' && { podman image exists -- '$image'; test \$? -eq 1; }"
+  ssh_exec "$host" "/usr/local/bin/tako-server runtime-ctl image-remove '$image' && ! /usr/local/bin/tako-server runtime-ctl image '$image' >/dev/null 2>&1 && /usr/local/bin/tako-server runtime-ctl check"
   for _ in $(seq 1 10); do
     status=$(fetch_route_path "$host" "$route" / "$TMP_ROOT/pruned-container-headers" "$TMP_ROOT/pruned-container-body" || true)
     if [[ "$status" == 200 ]]; then
       require_file_contains "$TMP_ROOT/pruned-container-body" '<h1>Tako app</h1>' 'cold-started container response'
-      ssh_exec "$host" "podman image exists -- '$image'"
+      ssh_exec "$host" "/usr/local/bin/tako-server runtime-ctl image '$image' >/dev/null"
       return
     fi
     sleep 0.5
@@ -894,9 +894,10 @@ run_bun_image_lifecycle_checks() {
   local image container
   image=$(ssh_exec "$host" "cat '$(resolve_current_release_link "$host")/app.json'" | jq -er '.container_image_id')
   [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
-  container=$(ssh_exec "$host" "podman ps --filter ancestor='$image' --filter label=sh.tako.kind=http --format '{{.ID}}'" | sed -n '1p')
-  [[ "$container" =~ ^[0-9a-f]{12,64}$ ]]
-  ssh_exec "$host" "podman exec -i '$container' sh -eu" <<'SH'
+  container=$(ssh_exec "$host" "/usr/local/bin/tako-server runtime-ctl list" | jq -er --arg image "${image#sha256:}" \
+    'first(.[] | select(.running and .labels["sh.tako.kind"] == "http" and (.image | ltrimstr("sha256:")) == $image) | .id)')
+  [[ "$container" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]
+  ssh_exec "$host" "/usr/local/bin/tako-server runtime-ctl exec --stdin '$container' sh -eu" <<'SH'
     . /etc/os-release
     test "$ID" = debian
     test "$VERSION_CODENAME" = bookworm
@@ -1002,7 +1003,8 @@ run_compose_lifecycle_checks() {
     fi
   }
   compose_container_id() {
-    ssh_exec "$server_host" "podman ps --no-trunc --filter label=sh.tako.compose.service=$1 --format '{{.ID}}'" | sort
+    ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl list" | jq -r --arg service "$1" \
+      '.[] | select(.running and .labels["sh.tako.compose.service"] == $service) | .id' | sort
   }
   compose_assert_web_count() {
     local actual
@@ -1048,8 +1050,9 @@ run_compose_lifecycle_checks() {
   web_id=$(compose_container_id web)
   [[ -n "$redis_id" && -n "$web_id" ]]
   local first_web_image
-  first_web_image=$(ssh_exec "$server_host" "podman container inspect --format '{{.Image}}' $web_id")
-  [[ "$first_web_image" =~ ^[0-9a-f]{64}$ ]]
+  [[ "$web_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]
+  first_web_image=$(ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl inspect '$web_id'" | jq -er '.image')
+  [[ "$first_web_image" =~ ^(sha256:)?[0-9a-f]{64}$ ]]
   compose_assert_response 'Hello from Bun!'
   compose_probe_start
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 5 --env production
@@ -1077,7 +1080,8 @@ run_compose_lifecycle_checks() {
   [[ $(compose_container_id web) != "$web_id" ]]
   web_id=$(compose_container_id web)
   while IFS= read -r replica_id; do
-    [[ $(ssh_exec "$server_host" "podman exec $replica_id printenv ROTATION_TOKEN") == 'rotated$VALUE' ]]
+    [[ "$replica_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]
+    [[ $(ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl exec '$replica_id' printenv ROTATION_TOKEN") == 'rotated$VALUE' ]]
   done <<< "$web_id"
   # Simulate termination after the durable deployment commit but before the
   # client finalizes the derived current symlink. Restart must repair it.
@@ -1091,13 +1095,14 @@ run_compose_lifecycle_checks() {
   compose_assert_response 'Updated Bun release!'
   compose_assert_redis_unchanged
   [[ $(compose_container_id web) == "$web_id" ]]
-  # Simulate Podman image pruning after the old release was compacted.
+  # Simulate prepared image pruning after the old release was compacted.
   # The web service must be recoverable from its retained archive while Redis stays live.
-  if [[ -n $(ssh_exec "$server_host" "podman ps --filter ancestor='$first_web_image' --format '{{.ID}}'") ]]; then
+  if ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl list" | jq -e --arg image "$first_web_image" \
+    'any(.[]; .running and .image == $image)' >/dev/null; then
     echo "The previous Compose web image still has a running container" >&2
     return 1
   fi
-  ssh_exec "$server_host" "podman image rm --force '$first_web_image' >/dev/null && ! podman image inspect '$first_web_image' >/dev/null 2>&1"
+  ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl image-remove '$first_web_image' >/dev/null && ! /usr/local/bin/tako-server runtime-ctl image '$first_web_image' >/dev/null 2>&1 && /usr/local/bin/tako-server runtime-ctl check"
   compose_probe_start
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   compose_probe_finish
@@ -1204,7 +1209,8 @@ run_compose_sdk_checks() {
   local web_id worker_id redis_id nginx_id marker status
   echo "Checking Compose SDK services on $server_host"
   sdk_container_ids() {
-    ssh_exec "$server_host" "podman ps --no-trunc --filter label=sh.tako.compose.service=$1 --format '{{.ID}}'" | sort
+    ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl list" | jq -r --arg service "$1" \
+      '.[] | select(.running and .labels["sh.tako.compose.service"] == $service) | .id' | sort
   }
   sdk_get() {
     status=$(fetch_route_path "$server_host" "$route_host" "$1" "$headers" "$body" || true)

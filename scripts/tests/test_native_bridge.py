@@ -36,14 +36,18 @@ class NativeBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f'oifname "{bridge}" drop', rules)
         self.assertIn('ip daddr 10.70.80.1 drop', rules)
         grants = [line.strip() for line in rules.splitlines() if line.endswith(' accept')]
-        self.assertEqual(len(grants), 4)
-        for rule in grants:
-            self.assertIn('ip daddr 10.70.80.1', rule)
-            if 'iifname "lo"' in rule:
-                self.assertIn('dport 53', rule)
-            else:
-                self.assertIn(f'iifname "{bridge}" ip saddr 10.70.80.0/24', rule)
-                self.assertTrue('udp dport 53' in rule or 'tcp dport { 53, 80 }' in rule)
+        # Aardvark's source and destination are both the gateway. Its DNS
+        # replies must never open an ephemeral destination on the bridge.
+        local = 'iifname "lo"'
+        peer = f'iifname "{bridge}" ip saddr 10.70.80.0/24'
+        self.assertCountEqual(grants, [
+            f'{local} ip daddr 10.70.80.1 udp dport 53 accept',
+            f'{local} ip daddr 10.70.80.1 tcp dport 53 accept',
+            f'{local} ip saddr 10.70.80.1 ip daddr 10.70.80.1 udp sport 53 accept',
+            f'{local} ip saddr 10.70.80.1 ip daddr 10.70.80.1 tcp sport 53 accept',
+            f'{peer} ip daddr 10.70.80.1 tcp dport {{ 53, 80 }} accept',
+            f'{peer} ip daddr 10.70.80.1 udp dport 53 accept',
+        ])
 
     async def test_http_preserves_bytes_across_the_private_socket(self):
         async def echo(reader, writer):

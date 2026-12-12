@@ -3,7 +3,7 @@
 //! interpolated environments remain in memory.
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -11,6 +11,11 @@ use rustix::fs::{self, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::{ComposeRuntime, digest, write_private};
+
+// Preserve the old engine's preparation and its private source for rollback.
+// Its image aliases cannot be used in the independent OCI image store.
+pub(crate) const OCI_RECORD: &str = "oci.json";
+pub(crate) const PREVIOUS_RECORD: &str = "current.json";
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Prepared {
@@ -48,17 +53,32 @@ impl ComposeRuntime {
         Ok(root)
     }
 
+    pub(crate) fn needs_migration(&self) -> Result<bool, String> {
+        let root = self.preparation_root()?;
+        let exists = |name: &str| root.join(name).try_exists().map_err(|e| e.to_string());
+        Ok(!exists(OCI_RECORD)? && exists(PREVIOUS_RECORD)?)
+    }
+
     pub(crate) fn snapshot(&self) -> Result<(Self, tempfile::TempDir), String> {
         let root = self.ensure_preparation_root()?;
         let snapshot = tempfile::Builder::new()
             .prefix("prepared-")
             .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(root)
+            .tempdir_in(&root)
             .map_err(|e| e.to_string())?;
         // An image release has just one Compose template. Never walk or
         // capture the rest of an application-owned directory.
         let source = snapshot.path().to_owned();
-        let path = self.directory.join(&self.config.file);
+        let previous = root
+            .join(PREVIOUS_RECORD)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+            .then(|| read_record(&root, PREVIOUS_RECORD))
+            .transpose()?;
+        let path = match &previous {
+            Some(record) => root.join(&record.attempt).join("compose.json"),
+            None => self.directory.join(&self.config.file),
+        };
         let directory = open_directory(path.parent().ok_or("Missing Compose directory")?)?;
         let file = fs::openat(
             &directory,
@@ -79,12 +99,39 @@ impl ComposeRuntime {
         if bytes.len() > 16 * 1024 * 1024 {
             return Err("Compose source exceeds 16 MiB".into());
         }
-        let mut yaml: serde_yaml_ng::Value =
-            serde_yaml_ng::from_slice(&bytes).map_err(|_| "Invalid Compose YAML")?;
-        yaml.apply_merge()
-            .map_err(|_| "Invalid Compose YAML merge")?;
-        let raw = serde_json::to_value(yaml).map_err(|_| "Invalid Compose YAML model")?;
+        let raw = if previous.is_some() {
+            serde_json::from_slice(&bytes).map_err(|_| "Invalid private Compose model")?
+        } else {
+            let mut yaml: serde_yaml_ng::Value =
+                serde_yaml_ng::from_slice(&bytes).map_err(|_| "Invalid Compose YAML")?;
+            yaml.apply_merge()
+                .map_err(|_| "Invalid Compose YAML merge")?;
+            serde_json::to_value(yaml).map_err(|_| "Invalid Compose YAML model")?
+        };
         crate::validation::validate_source(&raw, &source, Some(&self.env))?;
+        if let Some(record) = previous {
+            // Never resolve a mutable tag to a different release during cutover.
+            // A bundled service must still name its exact retained config ID.
+            let services = raw["services"]
+                .as_object()
+                .ok_or("Missing private services")?;
+            if services.keys().ne(record.images.keys()) {
+                return Err("Private Compose service set changed".into());
+            }
+            for (service, definition) in services {
+                let reference = definition["image"]
+                    .as_str()
+                    .ok_or("Missing private image")?;
+                let bundled = crate::bundled_image_id(reference)?;
+                if bundled.as_ref() != record.bundled_images.get(service)
+                    || (bundled.is_none() && !crate::digest_pinned(reference))
+                {
+                    return Err(format!(
+                        "Cannot migrate Compose service '{service}': redeploy with a retained bundle or a registry digest"
+                    ));
+                }
+            }
+        }
         write_private(
             &snapshot.path().join("compose.json"),
             &serde_json::to_vec(&raw).map_err(|e| e.to_string())?,
@@ -121,7 +168,7 @@ impl ComposeRuntime {
         // Keep the source before publishing; a crash can leave an unused copy,
         // but cannot publish a pointer that TempDir cleanup would invalidate.
         let source = snapshot.keep();
-        match file.persist_noclobber(root.join("current.json")) {
+        match file.persist_noclobber(root.join(OCI_RECORD)) {
             Ok(_) => File::open(root)
                 .and_then(|directory| directory.sync_all())
                 .map_err(|e| e.to_string()),
@@ -138,24 +185,39 @@ impl ComposeRuntime {
 
     pub(crate) fn prepared(&self) -> Result<(Self, BTreeMap<String, String>), String> {
         let root = self.ensure_preparation_root()?;
-        let record: Prepared = serde_json::from_slice(
-            &std::fs::read(root.join("current.json"))
-                .map_err(|e| format!("Compose release was not prepared: {e}"))?,
-        )
-        .map_err(|_| "Invalid private Compose preparation record")?;
-        if !record.attempt.starts_with("prepared-")
-            || !record
-                .attempt
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-        {
-            return Err("Invalid private Compose preparation directory".into());
-        }
+        let record = read_record(&root, OCI_RECORD)?;
         let mut runtime = self.clone();
         runtime.source = Some(root.join(&record.attempt));
         runtime.bundled_images = record.bundled_images;
         Ok((runtime, record.images))
     }
+}
+
+fn read_record(root: &Path, name: &str) -> Result<Prepared, String> {
+    let file = File::from(
+        fs::openat(
+            open_directory(root)?,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("Compose release was not prepared: {e}"))?,
+    );
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
+        return Err("Invalid private Compose preparation record".into());
+    }
+    let record: Prepared = serde_json::from_reader(BufReader::new(file))
+        .map_err(|_| "Invalid private Compose preparation record")?;
+    if !record.attempt.starts_with("prepared-")
+        || !record
+            .attempt
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return Err("Invalid private Compose preparation directory".into());
+    }
+    Ok(record)
 }
 
 pub(crate) fn root_for(directory: &Path, file: &str, data: &Path) -> Result<PathBuf, String> {
@@ -171,6 +233,60 @@ fn app_preparations(app_data: &Path) -> Result<PathBuf, String> {
         .and_then(Path::parent)
         .ok_or("Invalid app data directory")?
         .join("compose"))
+}
+
+/// Every committed Compose preparation is a rollback pin until its release
+/// is deleted. A snapshot without an atomic OCI record has no approved IDs.
+pub fn retained_image_aliases(app_data: &Path) -> Result<Vec<String>, String> {
+    let root = app_preparations(app_data)?;
+    if !root.try_exists().map_err(|e| e.to_string())? {
+        return Ok(Vec::new());
+    }
+    let mut aliases = std::collections::BTreeSet::new();
+    let root_dir = open_directory(&root)?;
+    let private = |file: &File| -> Result<(), String> {
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return Err("Expected a private Compose preparation".into());
+        }
+        Ok(())
+    };
+    private(&root_dir)?;
+    for entry in std::fs::read_dir(&root).map_err(|e| e.to_string())? {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        if name.as_encoded_bytes().starts_with(b".remove-") {
+            continue;
+        }
+        let directory = File::from(
+            fs::openat(
+                &root_dir,
+                &name,
+                OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDONLY,
+                Mode::empty(),
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        private(&directory)?;
+        let file = match fs::openat(
+            &directory,
+            OCI_RECORD,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        private(&file)?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err("Invalid private Compose preparation record".into());
+        }
+        let record: Prepared = serde_json::from_reader(BufReader::new(file))
+            .map_err(|_| "Invalid private Compose preparation record")?;
+        aliases.extend(record.images.into_values());
+    }
+    Ok(aliases.into_iter().collect())
 }
 
 /// Remove private inputs only after the caller has verified that no containers
@@ -288,6 +404,81 @@ mod tests {
     }
 
     #[test]
+    fn migration_uses_private_immutable_inputs_and_preserves_old_pins() {
+        let hex = "a".repeat(64);
+        let image = format!("example.test/web@sha256:{hex}");
+        let bundle = format!("tako-bundle/{hex}:release");
+        for (reference, pin, accepted) in [
+            (image.as_str(), None, true),
+            (bundle.as_str(), Some(format!("sha256:{hex}")), true),
+            (
+                bundle.as_str(),
+                Some(format!("sha256:{}", "b".repeat(64))),
+                false,
+            ),
+            ("example.test/web:latest", None, false),
+            ("example.test/web@sha256:abc", None, false),
+        ] {
+            let (dir, mut runtime) =
+                fixture(&format!("services: {{web: {{image: '{reference}'}}}}"));
+            let (_, old) = runtime.snapshot().unwrap();
+            if let Some(pin) = pin {
+                runtime.bundled_images.insert("web".into(), pin);
+            }
+            let root = runtime.preparation_root().unwrap();
+            let previous = root.join(PREVIOUS_RECORD);
+            runtime
+                .commit_preparation(old, BTreeMap::from([("web".into(), "old".into())]))
+                .unwrap();
+            std::fs::rename(root.join(OCI_RECORD), &previous).unwrap();
+            let bytes = std::fs::read(&previous).unwrap();
+            std::fs::remove_file(runtime.directory.join("compose.yaml")).unwrap();
+            assert!(runtime.needs_migration().unwrap());
+            let snapshot = runtime.snapshot();
+            if accepted {
+                let (captured, snapshot) = snapshot.unwrap();
+                let source = std::fs::read(captured.source.unwrap().join("compose.json")).unwrap();
+                let model: serde_json::Value = serde_json::from_slice(&source).unwrap();
+                assert_eq!(model["services"]["web"]["image"], reference);
+                runtime
+                    .commit_preparation(snapshot, BTreeMap::from([("web".into(), "new".into())]))
+                    .unwrap();
+                assert!(!runtime.needs_migration().unwrap());
+                assert_eq!(
+                    retained_image_aliases(&dir.path().join("data/app")).unwrap(),
+                    ["new"]
+                );
+            } else {
+                assert!(snapshot.is_err());
+                assert!(!root.join(OCI_RECORD).exists());
+            }
+            assert_eq!(std::fs::read(&previous).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn rollback_pins_are_committed_private_records_only() {
+        let (dir, runtime) = fixture("services: {web: {image: busybox}}");
+        let data = dir.path().join("data/app");
+        assert!(retained_image_aliases(&data).unwrap().is_empty());
+        let (_, snapshot) = runtime.snapshot().unwrap();
+        assert!(retained_image_aliases(&data).unwrap().is_empty());
+        runtime
+            .commit_preparation(
+                snapshot,
+                BTreeMap::from([("web".into(), "approved".into())]),
+            )
+            .unwrap();
+        assert_eq!(retained_image_aliases(&data).unwrap(), vec!["approved"]);
+        let current = runtime.preparation_root().unwrap().join(OCI_RECORD);
+        std::fs::write(&current, "malformed").unwrap();
+        assert!(retained_image_aliases(&data).is_err());
+        std::fs::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("other"), &current).unwrap();
+        assert!(retained_image_aliases(&data).is_err());
+    }
+
+    #[test]
     fn a_prepared_release_cannot_be_replaced_by_a_later_attempt() {
         let (_dir, runtime) = fixture("services: {web: {image: busybox}}\n");
         // Both attempts can start before either publishes its record.
@@ -365,7 +556,7 @@ mod tests {
             canonical
         );
         assert_eq!(
-            std::fs::metadata(runtime.preparation_root().unwrap().join("current.json"))
+            std::fs::metadata(runtime.preparation_root().unwrap().join(OCI_RECORD))
                 .unwrap()
                 .mode()
                 & 0o777,

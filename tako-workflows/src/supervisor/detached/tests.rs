@@ -9,9 +9,7 @@ fn spec(token: &str, secret: &str) -> WorkerSpec {
     spec.external = false;
     spec.container = true;
     spec.command = [
-        "--runtime=crun",
-        "container",
-        "create",
+        "--label=sh.tako.managed=true",
         "--",
         "example/image:1",
         "./worker",
@@ -63,27 +61,6 @@ async fn adopted_worker_survives_handoff_and_only_explicit_stop_removes_its_boot
     if std::env::var_os("TAKO_TEST_WORKER_OBSERVER").is_none() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let fake = root.join("podman");
-        fs::write(
-            &fake,
-            r#"#!/bin/sh
-set -eu
-for id in "$@"; do :; done
-case "$1 $2" in
-  "container ls") cat "$HOME/ids" ;;
-  "container inspect") cat "$HOME/$id" ;;
-  "wait --")
-    touch "$HOME/observing-$id"
-    while [ ! -f "$HOME/stop-$id" ]; do sleep 0.02; done
-    echo 0 ;;
-  "kill --signal=TERM") touch "$HOME/stop-$id" ;;
-  "container rm") touch "$HOME/removed-$id" ;;
-  *) touch "$HOME/unexpected"; exit 1 ;;
-esac
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "supervisor::detached::tests::adopted_worker_survives_handoff_and_only_explicit_stop_removes_its_bootstrap", "--nocapture"])
             .env("TAKO_TEST_WORKER_OBSERVER", "1")
@@ -100,6 +77,62 @@ esac
         return;
     }
     let root = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let listener_dir = tako_oci::run_dir();
+    fs::create_dir_all(&listener_dir).unwrap();
+    let socket = tokio::net::UnixListener::bind(listener_dir.join("control.sock")).unwrap();
+    let fixture = root.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = socket.accept().await {
+            let root = fixture.clone();
+            tokio::spawn(async move {
+                use serde_json::Value;
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut request = vec![0; stream.read_u32().await.unwrap() as usize];
+                stream.read_exact(&mut request).await.unwrap();
+                let request: Value = serde_json::from_slice(&request).unwrap();
+                let (method, args) = request.as_object().unwrap().iter().next().unwrap();
+                let id = args
+                    .as_str()
+                    .or_else(|| args[0].as_str())
+                    .unwrap_or_default();
+                let metadata = |id: &str| -> Value {
+                    serde_json::from_slice(&fs::read(root.join(id)).unwrap()).unwrap()
+                };
+                let result = match method.as_str() {
+                    "List" => Value::Array(
+                        fs::read_to_string(root.join("ids"))
+                            .unwrap()
+                            .lines()
+                            .map(metadata)
+                            .collect(),
+                    ),
+                    "Inspect" => metadata(id),
+                    "Wait" => {
+                        fs::write(root.join(format!("observing-{id}")), []).unwrap();
+                        while !root.join(format!("stop-{id}")).exists() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        json!(0)
+                    }
+                    "Stop" | "Terminate" => {
+                        fs::write(root.join(format!("stop-{id}")), []).unwrap();
+                        Value::Null
+                    }
+                    "Remove" => {
+                        fs::write(root.join(format!("removed-{id}")), []).unwrap();
+                        Value::Null
+                    }
+                    _ => {
+                        fs::write(root.join("unexpected"), method).unwrap();
+                        return;
+                    }
+                };
+                let response = serde_json::to_vec(&json!({"Ok":result})).unwrap();
+                let _ = stream.write_u32(response.len() as u32).await;
+                let _ = stream.write_all(&response).await;
+            });
+        }
+    });
     let secret = "x".repeat(128 * 1024);
     let old = spec("original", &secret);
     let id = "a".repeat(64);

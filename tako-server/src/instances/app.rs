@@ -44,8 +44,12 @@ pub struct App {
     pub(super) instance_tx: mpsc::Sender<InstanceEvent>,
     /// Shared log handle for all instances of this app
     pub(super) log_handle: AppLogHandle,
-    pub(super) compose_logs:
-        parking_lot::Mutex<Option<(std::collections::BTreeSet<String>, tokio::process::Child)>>,
+    pub(super) compose_logs: parking_lot::Mutex<
+        Option<(
+            std::collections::BTreeSet<String>,
+            tako_compose::LogFollower,
+        )>,
+    >,
     /// Replicas per Compose service in the last planned rollout: the Compose
     /// default or the operator override. Status reads it, so a worker the
     /// Compose file declares with zero replicas runs as desired.
@@ -511,7 +515,7 @@ impl App {
             let mut follower = self.compose_logs.lock();
             if let Some((current, child)) = follower.as_mut()
                 && *current == ids
-                && matches!(child.try_wait(), Ok(None))
+                && !child.is_finished()
             {
                 return Ok(());
             }

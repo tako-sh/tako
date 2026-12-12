@@ -120,9 +120,9 @@ impl Spawner {
             .logs(std::slice::from_ref(web))
             .await
             .map_err(InstanceError::HealthCheckFailed)?;
-        instance.set_process(child);
+        instance.follow_container_logs(child);
         instance.set_port(port);
-        instance.drain_pipes();
+        instance.finish_startup_output();
         match timeout(
             config.startup_timeout,
             self.wait_for_new_container(app, instance.clone(), &config),

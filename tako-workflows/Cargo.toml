@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+tako-oci = { path = "../tako-oci" }
 serde.workspace = true
 tako-core = { path = "../tako-core" }
 tako-compose = { path = "../tako-compose" }

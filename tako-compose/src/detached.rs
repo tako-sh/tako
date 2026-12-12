@@ -1,29 +1,19 @@
 //! HTTP instances and workflow workers outlive their server-side observers.
 //! Only explicit removal, always by immutable ID, ends a detached generation.
 
+use crate::service_env;
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
-
-use serde::Deserialize;
-use tako_core::bootstrap::{
-    CONTAINER_BOOTSTRAP_INLINE_LIMIT, CONTAINER_BOOTSTRAP_MARKER, TAKO_BOOTSTRAP_DATA_ENV,
-};
-use tokio::process::Child;
-
-use crate::service_env::{self, ServiceEnv, podman_command};
+use tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV;
+use tako_oci::client;
 
 const GENERATION: &str = "sh.tako.detached";
-const SECRETS: &str = "sh.tako.detached.secrets";
-const PROJECT: &str = "tako-instance";
-const TIMEOUT: Duration = Duration::from_secs(30);
-
 // Deliberately no Debug. Neither the SDK token nor the application's
-// environment is included in Podman's labels or diagnostics.
+// environment is included in the runtime's labels or diagnostics.
 #[derive(Deserialize)]
 pub struct Container {
     pub id: String,
@@ -57,29 +47,28 @@ struct Token {
     token: String,
 }
 
+type Prepared = (Vec<String>, Vec<(String, String)>, tempfile::TempDir);
+
 fn prepare(
     args: &[impl AsRef<OsStr>],
     env: &HashMap<String, String>,
     name: &str,
     labels: &HashMap<String, String>,
     root: &Path,
-) -> Result<(Vec<String>, ServiceEnv, tempfile::TempDir), String> {
+) -> Result<Prepared, String> {
     let mut args = args
         .iter()
         .map(|arg| {
             arg.as_ref()
                 .to_str()
                 .map(str::to_owned)
-                .ok_or("Invalid Podman argument")
+                .ok_or("Invalid runtime argument")
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if args.get(1..3).is_none_or(|v| v != ["container", "create"]) {
-        return Err("Expected detached Podman container create".into());
-    }
     let end = args
         .iter()
         .position(|arg| arg == "--")
-        .ok_or("Missing Podman image")?;
+        .ok_or("Missing runtime image")?;
     let mut flags = vec![];
     if let Some(existing) = args[..end]
         .iter()
@@ -116,42 +105,14 @@ fn prepare(
         .and_then(|name| name.strip_prefix("tako-task-"))
         .ok_or("Invalid task directory")?;
     flags.push(format!("--label={GENERATION}={generation}"));
-    let mut transport = ServiceEnv::default();
-    for (key, value) in env {
-        if key != TAKO_BOOTSTRAP_DATA_ENV {
-            transport.insert(&mut flags, PROJECT, generation, key, value, false)?;
-            continue;
-        }
+    if let Some(value) = env.get(TAKO_BOOTSTRAP_DATA_ENV) {
         let token = serde_json::from_str::<Token>(value)
             .map_err(|_| "Invalid SDK bootstrap envelope")?
             .token;
         crate::write_private(&directory.path().join("token"), token.as_bytes())?;
-        if value.len() <= CONTAINER_BOOTSTRAP_INLINE_LIMIT {
-            transport.secret(
-                &mut flags,
-                PROJECT,
-                generation,
-                value,
-                &format!("type=env,target={key}"),
-            )?;
-        } else {
-            // Podman secrets are capped at 511999 bytes. Preserve the SDK's
-            // larger file transport and bind only the file, never its parent.
-            flags.push(
-                service_env::bootstrap_mount(directory.path(), value).map_err(|e| e.to_string())?,
-            );
-            transport.insert(
-                &mut flags,
-                PROJECT,
-                generation,
-                key,
-                CONTAINER_BOOTSTRAP_MARKER,
-                false,
-            )?;
-        }
     }
-    flags.push(format!("--label={SECRETS}={}", transport.secrets.len()));
-    args.splice(3..3, flags);
+    args.splice(end..end, flags);
+    let transport = service_env::prepare(&mut args, env)?;
     Ok((args, transport, directory))
 }
 
@@ -162,8 +123,8 @@ pub async fn start(
     labels: &HashMap<String, String>,
 ) -> Result<String, String> {
     let (args, transport, directory) = prepare(args, env, name, labels, &runtime_dir())?;
-    let id = transport.execute(&args).await?;
-    // Bind the private identity to Podman's immutable ID. Labels alone
+    let id = client::create(&args, &transport, false).await?;
+    // Bind the private identity to the runtime's immutable ID. Labels alone
     // (including any inherited from an image) cannot grant token access.
     if let Err(error) = crate::write_private(&directory.path().join("owner"), id.as_bytes()) {
         remove(&id, 0)
@@ -172,7 +133,7 @@ pub async fn start(
         return Err(error);
     }
     let _ = directory.keep();
-    if let Err(error) = crate::start_detached(&id).await {
+    if let Err(error) = client::start(&id).await {
         remove(&id, 0)
             .await
             .map_err(|e| format!("{error}. Cleanup failed: {e}"))?;
@@ -189,34 +150,17 @@ pub(crate) fn validate_id(id: &str) -> io::Result<()> {
     {
         Ok(())
     } else {
-        Err(io::Error::other("Expected a full Podman container ID"))
+        Err(io::Error::other("Expected a full runtime container ID"))
     }
 }
 
 async fn metadata(id: &str) -> io::Result<Option<Container>> {
     validate_id(id)?;
-    // Never request Config.Env, health logs or the full inspect response.
-    let format = r#"{"id":{{json .ID}},"labels":{{json .Config.Labels}},"running":{{json .State.Running}},"exit_code":{{json .State.ExitCode}},"pid":{{json .State.Pid}},"started_at":{{.State.StartedAt.Unix}}}"#;
-    // Cleanup needs to work even when preparation has been cancelled.
-    let output = tokio::time::timeout(
-        TIMEOUT,
-        podman_command()
-            .args(["container", "inspect", "--format", format, "--", id])
-            .output(),
-    )
-    .await
-    .map_err(|_| io::Error::other("Timed out inspecting container"))??;
-    if !output.status.success() {
-        let message = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-        if message.contains("no such") || message.contains("no container with") {
-            return Ok(None);
-        }
-        return Err(io::Error::other(
-            "Could not inspect detached Podman container",
-        ));
+    let value = client::inspect(id).await.map_err(io::Error::other)?;
+    if value.is_null() {
+        return Ok(None);
     }
-    let item = serde_json::from_slice::<Container>(&output.stdout)
-        .map_err(|_| io::Error::other("Invalid detached container metadata"))?;
+    let item: Container = serde_json::from_value(value).map_err(io::Error::other)?;
     if item.id != id {
         return Err(io::Error::other("Unexpected detached container ID"));
     }
@@ -245,78 +189,59 @@ pub async fn inspect(id: &str) -> Result<Option<Container>, String> {
 /// The scope labels include the server's data path, the role and, for a
 /// worker, the replica identity. Recheck exact values before adopting.
 pub async fn list(labels: &HashMap<String, String>) -> Result<Vec<Container>, String> {
-    let mut command = podman_command();
-    command.args(["container", "ls", "--all", "--quiet", "--no-trunc"]);
-    for (key, value) in labels {
-        command.arg("--filter").arg(format!("label={key}={value}"));
-    }
-    let output = crate::engine_output(command, TIMEOUT).await?;
-    let mut containers = vec![];
-    for id in String::from_utf8(output)
-        .map_err(|_| "Invalid Podman IDs")?
-        .split_whitespace()
-    {
+    let filters = labels
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>();
+    let mut containers = Vec::new();
+    for metadata in client::list(&filters).await? {
+        let id = metadata["id"].as_str().ok_or("Missing task ID")?;
         if let Some(item) = inspect(id).await?
             && labels
                 .iter()
                 .all(|(key, value)| item.labels.get(key) == Some(value))
         {
-            containers.push(item);
+            containers.push(item)
         }
     }
     Ok(containers)
 }
 
-/// Only this Podman client is killed on drop. The container stays detached.
-pub async fn logs(id: &str) -> io::Result<Child> {
+pub async fn logs(id: &str) -> io::Result<crate::LogFollower> {
     validate_id(id)?;
-    podman_command()
-        .args(["logs", "--follow", "--tail", "100", "--", id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    crate::LogFollower::new(&[id.into()])
+        .await
+        .map_err(io::Error::other)
 }
 
 pub async fn wait(id: &str) -> io::Result<i32> {
     validate_id(id)?;
-    let output = podman_command().args(["wait", "--", id]).output().await?;
-    if !output.status.success() {
-        return Err(io::Error::other("Podman container wait failed"));
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .map_err(|_| io::Error::other("Invalid Podman container exit code"))
+    client::wait(id).await.map_err(io::Error::other)
 }
 
-/// Ask a worker to drain without starting Podman's forced-stop timer.
 pub async fn terminate(id: &str) -> io::Result<()> {
     validate_id(id)?;
-    service_env::cleanup(&["kill", "--signal=TERM", "--", id], TIMEOUT).await
+    client::terminate(id).await.map_err(io::Error::other)
 }
 
 pub async fn remove(id: &str, grace_seconds: u64) -> io::Result<()> {
     let Some(item) = metadata(id).await? else {
         return Ok(());
     };
-    service_env::remove_container(id, grace_seconds).await?;
-    if let Some(generation) = item.labels.get(GENERATION) {
-        if let Some(directory) = task_dir(&runtime_dir(), generation) {
-            if std::fs::read_to_string(directory.join("owner")).is_ok_and(|owner| owner != id) {
-                return Ok(());
-            }
-            match std::fs::remove_dir_all(directory) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => (),
-            }
+    client::stop(id, grace_seconds)
+        .await
+        .map_err(io::Error::other)?;
+    client::remove(id).await.map_err(io::Error::other)?;
+    if let Some(generation) = item.labels.get(GENERATION)
+        && let Some(directory) = task_dir(&runtime_dir(), generation)
+    {
+        if std::fs::read_to_string(directory.join("owner")).is_ok_and(|owner| owner != id) {
+            return Ok(());
         }
-        let count = item
-            .labels
-            .get(SECRETS)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        service_env::remove_generation_secrets(PROJECT, generation, count).await?;
+        match std::fs::remove_dir_all(directory) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => (),
+        }
     }
     Ok(())
 }

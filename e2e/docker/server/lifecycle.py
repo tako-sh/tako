@@ -1,4 +1,4 @@
-"""Observe Podman as the service account. Fault injection is Docker-fixture-only."""
+"""Observe the Tako runtime as the service account. Fault injection is Docker-fixture-only."""
 
 import json
 import os
@@ -43,33 +43,24 @@ def workload(kind):
     # Avoid writing inspect data containing application secrets to the runner.
     label = "sh.tako.compose.service" if kind == "compose" else "sh.tako.kind"
     expected = {"web", "worker", "nginx", "redis"} if kind == "compose" else {"http", "worker"}
-    ids = run("podman", "ps", "--no-trunc", "--quiet", "--filter", f"label={label}").split()
-    if not ids:
-        raise RuntimeError(f"No {kind} containers")
-    template = (
-        '{{index .Config.Labels "' + label + '"}} {{.ID}} {{.State.Pid}} '
-        '{{json .State.StartedAt}} {{json .NetworkSettings.Ports}}'
-    )
     rows = {}
-    for row in run("podman", "container", "inspect", "--format", template, *ids).splitlines():
-        role, cid, pid, start, mappings = row.split(maxsplit=4)
-        if role in rows or role not in expected or not re.fullmatch("[0-9a-f]{64}", cid):
+    for record in json.loads(run("/usr/local/bin/tako-server", "runtime-ctl", "list")):
+        role = record["labels"].get(label)
+        if not record["running"] or not role:
+            continue
+        cid = record["id"]
+        if role in rows or role not in expected or not re.fullmatch("[A-Za-z0-9][A-Za-z0-9_-]*", cid):
             raise RuntimeError(f"Unexpected or duplicate {kind} container {role} ({cid})")
-        start = json.loads(start)
-        if int(pid) <= 1 or not Path(f"/proc/{pid}").exists() or start.startswith("0001-"):
+        pid, start = int(record["pid"]), record["started_at"]
+        if pid <= 1 or not Path(f"/proc/{pid}").exists() or not start:
             raise RuntimeError(f"Missing process or start timestamp for {role}")
-        ports = sorted(
-            int(binding["HostPort"])
-            for entries in (json.loads(mappings) or {}).values()
-            for binding in entries or []
-            if binding.get("HostIp", binding.get("HostIP")) == "127.0.0.1"
-        )
+        ports = sorted(int(binding["host"]) for binding in record["ports"])
         if role in ("web", "http", "nginx") and len(ports) != 1:
             raise RuntimeError(f"Missing or ambiguous loopback port for {role}: {ports}")
         rows[role] = dict(id=cid, pid=int(pid), started=start, ports=ports)
     if rows.keys() != expected:
         raise RuntimeError(f"Expected {expected}, got {list(rows)}")
-    if kind == "compose" and run("podman", "exec", rows["redis"]["id"], "redis-cli", "ping") != "PONG":
+    if kind == "compose" and run("/usr/local/bin/tako-server", "runtime-ctl", "exec", rows["redis"]["id"], "redis-cli", "ping") != "PONG":
         raise RuntimeError("Redis did not answer PING")
     return rows
 
@@ -115,32 +106,30 @@ def reload_proxy(old):
     print(f"Upgrade completed inside invocation {before}: {old} -> {new}")
 
 
-def lose_port(kind):
-    # Stop the proxy first, so its recovery loop cannot race fault injection.
-    if run("systemctl", "show", "-p", "ActiveState", "--value", UNIT) != "inactive":
-        raise RuntimeError("Expected an inactive proxy before port fault")
-    port = workload(kind)["web" if kind == "compose" else "http"]["ports"][0]
-    if not 1 <= port <= 65535:
-        raise ValueError("Invalid published port")
-    listener = run("ss", "-H", "-ltnp", f"sport = :{port}")
-    matches = re.findall(rf'127\.0\.0\.1:{port}\s+.*\("rootlessport",pid=(\d+),', listener)
-    if len(matches) != 1:
-        if '"pasta"' in listener or '"passt"' in listener:
-            print("SKIP dedicated helper loss: Podman is using pasta port forwarding")
-            return
-        raise RuntimeError(f"Could not identify the dedicated port helper: {listener}")
-    pid = int(matches[0])
-    proc = Path(f"/proc/{pid}")
-    if (proc.stat().st_uid != os.getuid() or proc.joinpath("comm").read_text().strip() != "rootlessport"
-            or "/user.slice/" not in proc.joinpath("cgroup").read_text()):
-        raise RuntimeError("Refusing to signal an unrelated process")
-    os.kill(pid, signal.SIGKILL)
-    for _ in range(50):
-        if not run("ss", "-H", "-ltn", f"sport = :{port}"):
-            print(f"Lost rootlessport {pid} for {port}")
-            return
-        time.sleep(0.1)
-    raise RuntimeError("Port helper still listening")
+def restart_runtime(service, crash):
+    def pid():
+        return int(run("systemctl", "--user", "show", "-p", "MainPID", "--value", service))
+
+    old = pid()
+    if old <= 1:
+        raise RuntimeError("Expected an active runtime")
+    if crash:
+        run("systemctl", "--user", "kill", "--signal=KILL", "--kill-whom=main", service)
+    else:
+        run("systemctl", "--user", "restart", service)
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        new = pid()
+        if (new > 1 and new != old
+                and run("systemctl", "--user", "show", "-p", "SubState", "--value", service) == "running"):
+            try:
+                run("/usr/local/bin/tako-server", "runtime-ctl", "check")
+                print(f"Recovered {service} {old} -> {new}")
+                return
+            except subprocess.SubprocessError:
+                pass
+        time.sleep(0.25)
+    raise RuntimeError(f"{service} failed to recover")
 
 
 def main(action, *args):
@@ -165,14 +154,18 @@ def main(action, *args):
         old = primary()
         os.kill(old, signal.SIGKILL)
         print(f"systemd recovered primary {old} -> {wait_for_successor(old)}")
-    elif action == "lose-port":
-        lose_port(*args)
+    elif action in {"runtime-restart", "runtime-crash"}:
+        restart_runtime("tako-runtime.service", action == "runtime-crash")
+    elif action == "broker-crash":
+        restart_runtime("tako-runtime-network.service", True)
     elif action == "cold":
         if run("systemctl", "show", "-p", "ActiveState", "--value", UNIT) != "inactive":
             raise RuntimeError("Expected an inactive proxy before stopping containers")
         ids = [row["id"] for row in workload(*args).values()]
-        subprocess.run(["podman", "stop", "--time", "8", *ids], check=True, timeout=50)
-        if "true" in run("podman", "container", "inspect", "--format", "{{.State.Running}}", *ids):
+        for ident in ids:
+            run("/usr/local/bin/tako-server", "runtime-ctl", "stop", ident)
+        records = json.loads(run("/usr/local/bin/tako-server", "runtime-ctl", "list"))
+        if any(record["running"] and record["id"] in ids for record in records):
             raise RuntimeError("Expected all fixture containers stopped")
     else:
         raise ValueError(action)

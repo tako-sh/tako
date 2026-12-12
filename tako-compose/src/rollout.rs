@@ -79,7 +79,7 @@ pub struct Rollout {
     readiness: ReadinessGate,
 }
 
-/// Podman falls back to the image CMD when no arguments or explicit
+/// The OCI launcher falls back to the image CMD when no arguments or explicit
 /// entrypoint are passed. Compose allows an empty command to clear CMD.
 fn resolve_empty_command(service: &mut Value, image: &Value) -> Result<(), String> {
     let cleared = service["command"].as_array().is_some_and(Vec::is_empty);
@@ -99,8 +99,15 @@ impl ComposeRuntime {
         if self.development {
             return Err("Production rollout requested for a development project".into());
         }
+        if self.needs_migration()? {
+            let archive = self
+                .retained_archive
+                .as_deref()
+                .ok_or("Migrating Compose images requires the retained release archive")?;
+            Box::pin(self.prepare(archive)).await?;
+        }
         let (mut runtime, images) = self.prepared()?;
-        crate::podman::check_runtime().await?;
+        crate::check_runtime().await?;
         if let Some(network) = &runtime.native_network {
             network.ensure_bridge().await?;
         }
@@ -117,8 +124,26 @@ impl ComposeRuntime {
             let image = match bundled.remove(name) {
                 Some(metadata) => metadata,
                 None => {
-                    crate::inspect_prepared_image(&images[name], service["platform"].as_str())
-                        .await?
+                    let alias = &images[name];
+                    let platform = service["platform"].as_str();
+                    let reference = service["image"].as_str().ok_or("Missing private image")?;
+                    match crate::inspect_prepared_image(alias, platform).await {
+                        Ok(image) => image,
+                        Err(_) if crate::digest_pinned(reference) => {
+                            let id = runtime.pull_registry_image(reference, platform).await?;
+                            let restored = crate::inspect_prepared_image(&id, platform).await?;
+                            if runtime.prepared_alias(name, &crate::image_fingerprint(&restored)?)
+                                != *alias
+                            {
+                                return Err(format!(
+                                    "Registry image for Compose service '{name}' differs from its prepared fingerprint"
+                                ));
+                            }
+                            crate::tag_prepared_image(&id, alias).await?;
+                            restored
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             };
             if runtime.prepared_alias(name, &crate::image_fingerprint(&image)?) != images[name] {
@@ -179,9 +204,9 @@ impl ComposeRuntime {
         // Render every service before changing running containers.
         for service in &plan.services {
             let model = plan.container_model(service, 0, &runtime)?;
-            crate::podman::Create::new(&runtime, &model, &service.generation(0))?;
+            crate::service_plan::Create::new(&runtime, &model, &service.generation(0))?;
         }
-        crate::podman::ensure_resources(&runtime.project, &plan.model).await?;
+        crate::service_plan::validate_resources(&plan.model)?;
         let before = self.containers().await?;
         Ok(Rollout {
             runtime,

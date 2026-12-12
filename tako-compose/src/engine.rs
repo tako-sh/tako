@@ -4,12 +4,12 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::process::{Child, Command};
+use tako_oci::client;
 
 use crate::plan::{
     DEPENDENCIES_LABEL, FINGERPRINT_LABEL, RELEASE_LABEL, SERVICE_LABEL, SLOT_LABEL,
 };
-use crate::{ComposeRuntime, DependencyCondition, engine_command, engine_output};
+use crate::{ComposeRuntime, DependencyCondition, LogFollower, docker_command, engine_output};
 
 #[derive(Debug, Clone)]
 pub struct ServiceContainer {
@@ -27,7 +27,6 @@ pub struct ServiceContainer {
     pub release: Option<PathBuf>,
     pub writable_volumes: BTreeSet<String>,
     stop_timeout: Duration,
-    pub(crate) secret_count: u16,
     pub(crate) dependencies: BTreeMap<String, DependencyCondition>,
 }
 
@@ -41,42 +40,6 @@ impl ServiceContainer {
     pub fn completed(&self) -> bool {
         self.state == "exited" && self.exit_code == 0
     }
-}
-
-/// Start an already created production container. Conmon and the container
-/// have their own cgroups, but rootlessport inherits the launcher's cgroup.
-/// Give the start operation a user scope that lasts until its helpers exit.
-/// A failed scope must never silently fall back to the server's cgroup.
-pub async fn start_detached(id: &str) -> Result<(), String> {
-    // A hot upgrade can still carry the previous systemd unit's environment.
-    let user_scope = std::env::var_os("TAKO_PODMAN_USER_SCOPE").as_deref() == Some("1".as_ref())
-        || [
-            "INVOCATION_ID",
-            "DBUS_SESSION_BUS_ADDRESS",
-            "XDG_RUNTIME_DIR",
-        ]
-        .iter()
-        .all(|key| std::env::var_os(key).is_some());
-    let command = detached_start_command(id, user_scope)?;
-    engine_output(command, Duration::from_secs(60)).await?;
-    Ok(())
-}
-
-fn detached_start_command(id: &str, user_scope: bool) -> Result<Command, String> {
-    // Only the inspected full ID crosses this boundary, never the app's
-    // arguments, environment, bootstrap, or user-selected unit properties.
-    crate::detached::validate_id(id).map_err(|err| err.to_string())?;
-    let mut command = if user_scope {
-        let mut scope = crate::production_command("systemd-run");
-        scope.args(["--user", "--scope", "--quiet", "--collect", "--", "podman"]);
-        scope
-    } else {
-        engine_command(false)
-    };
-    command
-        .args(["container", "start", "--", id])
-        .stdin(Stdio::null());
-    Ok(command)
 }
 
 impl ComposeRuntime {
@@ -121,32 +84,23 @@ impl ComposeRuntime {
         model: Value,
         generation: &str,
     ) -> Result<ServiceContainer, String> {
-        let id = crate::podman::Create::new(self, &model, generation)?
+        let id = crate::service_plan::Create::new(self, &model, generation)?
             .execute()
             .await?;
         inspect_container(&id, false)
             .await?
             .filter(|c| c.id == id && c.generation == generation)
-            .ok_or_else(|| format!("Podman did not create Compose generation '{generation}'"))
+            .ok_or_else(|| format!("Runtime did not create Compose generation '{generation}'"))
     }
 
-    pub async fn logs(&self, containers: &[ServiceContainer]) -> Result<Child, String> {
-        if containers.is_empty() {
-            return Err("No Compose containers to follow".into());
-        }
-        let mut command = engine_command(self.development);
+    pub async fn logs(&self, containers: &[ServiceContainer]) -> Result<LogFollower, String> {
         if self.development {
-            command.args(["logs", "--follow", "--tail", "100", &containers[0].id]);
-        } else {
-            command
-                .args(["logs", "--names", "--follow", "--tail", "100", "--"])
-                .args(containers.iter().map(|c| &c.id));
+            let first = containers
+                .first()
+                .ok_or("No Compose containers to follow")?;
+            return LogFollower::development(&first.id);
         }
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())
+        LogFollower::compose(containers).await
     }
 
     pub async fn stop_container(&self, id: &str) -> Result<(), String> {
@@ -155,9 +109,9 @@ impl ComposeRuntime {
 
     pub(crate) async fn start_container(&self, id: &str) -> Result<(), String> {
         if !self.development {
-            return start_detached(id).await;
+            return client::start(id).await;
         }
-        let mut command = engine_command(true);
+        let mut command = docker_command();
         command.args(["container", "start", id]);
         engine_output(command, Duration::from_secs(60)).await?;
         Ok(())
@@ -165,16 +119,13 @@ impl ComposeRuntime {
 
     pub(crate) async fn remove_container(&self, id: &str) -> Result<(), String> {
         self.stop_container(id).await?;
-        if let Some(container) = inspect_container(id, self.development).await? {
+        if inspect_container(id, self.development).await?.is_some() {
             if self.development {
-                let mut command = engine_command(true);
+                let mut command = docker_command();
                 command.args(["container", "rm", id]);
                 engine_output(command, Duration::from_secs(60)).await?;
             } else {
-                crate::service_env::remove_container(id, 0)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                crate::podman::remove_secrets(&self.project, &container).await?;
+                client::remove(id).await?;
             }
         }
         Ok(())
@@ -243,7 +194,7 @@ async fn sdk_ready(port: u16, host: &str, token: &str) -> bool {
     .is_ok_and(|result| result.unwrap_or(false))
 }
 
-// Allow Podman to finish the container's own grace period and still have time
+// Allow the engine to finish the container's own grace period and still have time
 // to reap the process and remove its network, including after adoption.
 fn stop_command_deadline(stop_timeout: Duration) -> Duration {
     Duration::from_secs(300).max(stop_timeout.saturating_add(Duration::from_secs(30)))
@@ -253,7 +204,10 @@ pub(crate) async fn stop_container(id: &str, development: bool) -> Result<(), St
     if let Some(container) = inspect_container(id, development).await?
         && (container.running() || container.state == "restarting" || container.state == "paused")
     {
-        let mut command = engine_command(development);
+        if !development {
+            return client::stop(id, container.stop_timeout.as_secs()).await;
+        }
+        let mut command = docker_command();
         // Omitting --time lets the engine use the original container setting.
         command.args(["container", "stop", id]);
         engine_output(command, stop_command_deadline(container.stop_timeout)).await?;
@@ -265,7 +219,22 @@ pub(crate) async fn project_containers(
     project: &str,
     development: bool,
 ) -> Result<Vec<ServiceContainer>, String> {
-    let mut list = engine_command(development);
+    if !development {
+        let filter = format!("{}={project}", crate::service_plan::PROJECT);
+        let values = client::list(&[filter]).await?;
+        let mut containers = Vec::with_capacity(values.len());
+        for value in values {
+            if value["labels"][crate::service_plan::PROJECT] != project
+                || value["labels"]["sh.tako.kind"] != "compose"
+            {
+                return Err("Unexpected container returned for Compose project".into());
+            }
+            containers.push(parse_container(&value, false)?);
+        }
+        containers.sort_by(|a, b| (&a.service, a.slot, &a.id).cmp(&(&b.service, b.slot, &b.id)));
+        return Ok(containers);
+    }
+    let mut list = docker_command();
     list.args([
         "container",
         "ls",
@@ -274,11 +243,7 @@ pub(crate) async fn project_containers(
         "--no-trunc",
         "--filter",
     ])
-    .arg(if development {
-        format!("label=com.docker.compose.project={project}")
-    } else {
-        format!("label={}={project}", crate::podman::PROJECT)
-    });
+    .arg(format!("label=com.docker.compose.project={project}"));
     let ids = engine_output(list, Duration::from_secs(15)).await?;
     let ids = String::from_utf8_lossy(&ids);
     let mut containers = Vec::new();
@@ -298,14 +263,20 @@ pub(crate) async fn inspect_container(
     id: &str,
     development: bool,
 ) -> Result<Option<ServiceContainer>, String> {
-    let mut command = engine_command(development);
+    if !development {
+        let value = client::inspect(id).await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        if value["id"] != id {
+            return Err("Unexpected Compose inspection ID".into());
+        }
+        return parse_container(&value, false).map(Some);
+    }
+    let mut command = docker_command();
     // Restrict inspection output to lifecycle metadata. In particular, do not
     // request Config.Env or health-check output, both of which can hold secrets.
-    let format = if development {
-        r#"{"id":{{json .Id}},"labels":{{json .Config.Labels}},"state":{{json .State.Status}},"health":{{with (index .State "Health")}}{{json .Status}}{{else}}""{{end}},"exit_code":{{json .State.ExitCode}},"restart_count":{{json .RestartCount}},"started_at":{{json .State.StartedAt}},"ports":{{json .NetworkSettings.Ports}},"mounts":{{json .Mounts}}}"#
-    } else {
-        r#"{"id":{{json .ID}},"stop_timeout":{{json .Config.StopTimeout}},"labels":{{json .Config.Labels}},"state":{{json .State.Status}},"health":{{with .State.Health}}{{json .Status}}{{else}}""{{end}},"exit_code":{{json .State.ExitCode}},"restart_count":{{json .RestartCount}},"started_at":{{json .State.StartedAt}},"ports":{{json .NetworkSettings.Ports}},"mounts":{{json .Mounts}}}"#
-    };
+    let format = r#"{"id":{{json .Id}},"labels":{{json .Config.Labels}},"state":{{json .State.Status}},"health":{{with (index .State "Health")}}{{json .Status}}{{else}}""{{end}},"exit_code":{{json .State.ExitCode}},"restart_count":{{json .RestartCount}},"started_at":{{json .State.StartedAt}},"ports":{{json .NetworkSettings.Ports}},"mounts":{{json .Mounts}}}"#;
     command.args(["container", "inspect", "--format", format, id]);
     let child = command
         .stdout(Stdio::piped())
@@ -331,28 +302,42 @@ pub(crate) async fn inspect_container(
     }
     let value: Value =
         serde_json::from_slice(&output.stdout).map_err(|_| "Invalid container metadata")?;
+    parse_container(&value, true).map(Some)
+}
+
+fn parse_container(value: &Value, development: bool) -> Result<ServiceContainer, String> {
+    let id = value["id"].as_str().ok_or("Container metadata has no ID")?;
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid Compose container ID".into());
+    }
     let labels = &value["labels"];
     let generation = labels[if development {
         "com.docker.compose.service"
     } else {
-        crate::podman::GENERATION
+        crate::service_plan::GENERATION
     }]
     .as_str()
     .unwrap_or_default()
     .to_owned();
-    let port = value["ports"]
-        .as_object()
-        .into_iter()
-        .flat_map(|m| m.values())
-        .flat_map(|v| v.as_array().into_iter().flatten())
-        .find(|p| p["HostIp"] == "127.0.0.1" || p["HostIP"] == "127.0.0.1")
-        .and_then(|p| p["HostPort"].as_str())
-        .and_then(|p| p.parse().ok());
-    Ok(Some(ServiceContainer {
-        id: value["id"]
-            .as_str()
-            .ok_or("Container metadata has no ID")?
-            .into(),
+    let port = if development {
+        value["ports"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .flat_map(|v| v.as_array().into_iter().flatten())
+            .find(|p| p["HostIp"] == "127.0.0.1" || p["HostIP"] == "127.0.0.1")
+            .and_then(|p| p["HostPort"].as_str())
+            .and_then(|p| p.parse().ok())
+    } else {
+        value["ports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|port| port["host"].as_u64().and_then(|v| u16::try_from(v).ok()))
+            .find(|port| *port != 0)
+    };
+    Ok(ServiceContainer {
+        id: id.into(),
         service: labels[SERVICE_LABEL].as_str().unwrap_or(&generation).into(),
         generation,
         slot: labels[SLOT_LABEL]
@@ -367,14 +352,14 @@ pub(crate) async fn inspect_container(
         health: value["health"].as_str().unwrap_or_default().into(),
         exit_code: value["exit_code"].as_i64().unwrap_or_default(),
         restart_count: value["restart_count"].as_u64().unwrap_or_default(),
-        started_at: value["started_at"].as_str().unwrap_or_default().into(),
+        started_at: if let Some(ts) = value["started_at"].as_str() {
+            ts.to_owned()
+        } else {
+            value["started_at"].to_string()
+        },
         port,
         release: labels[RELEASE_LABEL].as_str().map(PathBuf::from),
         stop_timeout: Duration::from_secs(value["stop_timeout"].as_u64().unwrap_or_default()),
-        secret_count: labels[crate::podman::SECRET_COUNT]
-            .as_str()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_default(),
         dependencies: labels[DEPENDENCIES_LABEL]
             .as_str()
             .map(serde_json::from_str)
@@ -385,10 +370,20 @@ pub(crate) async fn inspect_container(
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|m| m["Type"] == "volume" && m["RW"] == true)
-            .filter_map(|m| m["Name"].as_str().map(str::to_owned))
+            .filter_map(|m| {
+                if development {
+                    (m["Type"] == "volume" && m["RW"] == true)
+                        .then(|| m["Name"].as_str())
+                        .flatten()
+                } else {
+                    (m["kind"] == "volume" && m["read_only"] != true)
+                        .then(|| m["source"].as_str())
+                        .flatten()
+                }
+            })
+            .map(str::to_owned)
             .collect(),
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -396,35 +391,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detached_scope_only_receives_the_container_id() {
-        let id = "a".repeat(64);
-        let direct = detached_start_command(&id, false).unwrap();
-        let scoped = detached_start_command(&id, true).unwrap();
-        let direct = direct.as_std();
-        let scoped = scoped.as_std();
-        assert_eq!(direct.get_program(), "podman");
-        assert_eq!(scoped.get_program(), "systemd-run");
-        assert_eq!(
-            scoped.get_args().collect::<Vec<_>>(),
-            [
-                "--user",
-                "--scope",
-                "--quiet",
-                "--collect",
-                "--",
-                "podman",
-                "container",
-                "start",
-                "--",
-                &id
-            ]
-        );
-        assert_eq!(
-            scoped.get_envs().collect::<Vec<_>>(),
-            direct.get_envs().collect::<Vec<_>>()
-        );
-        assert!(detached_start_command("--latest", true).is_err());
-        assert!(detached_start_command("deadbeef", false).is_err());
+    fn runtime_metadata_recovers_port_generation_and_writable_volume_ownership() {
+        let value = serde_json::json!({
+            "id":"a".repeat(64),"labels":{"sh.tako.compose.generation":"web-v1","sh.tako.compose.service":"web"},
+            "state":"running","health":"healthy","stop_timeout":180,"started_at":123,
+            "ports":[{"host":43210,"target":80}],
+            "mounts":[{"kind":"bind","source":"private"},{"kind":"volume","source":"data","read_only":false},{"kind":"volume","source":"readonly","read_only":true}]
+        });
+        let service = parse_container(&value, false).unwrap();
+        assert_eq!(service.port, Some(43210));
+        assert_eq!(service.generation, "web-v1");
+        assert_eq!(service.started_at, "123");
+        assert_eq!(service.stop_timeout, Duration::from_secs(180));
+        assert_eq!(service.writable_volumes, BTreeSet::from(["data".into()]));
+        assert!(service.healthy());
     }
 
     #[test]

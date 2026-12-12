@@ -9,7 +9,11 @@ A server is a Linux host running `tako-server`. [Native networks](/networks/) en
 
 Install the server on a Linux host with glibc and systemd, using x86_64 or ARM64. Alpine/musl and OpenRC hosts are not supported.
 
-Production applications run under rootless Podman with crun. The installer checks cgroup v2, subordinate UID and GID mappings, and the Netavark and Aardvark DNS stack. The deploy machine handles image builds. The installer enables lingering for the service account and delegates CPU, memory, and process limits to its systemd user manager. Keep that manager running even when nobody is logged in.
+Tako's rootless OCI service uses crun to launch containers. The deploy machine handles builds. The server uses Skopeo to fetch registry images and Netavark, Aardvark DNS and slirp4netns for rootless networking. Docker Engine, a Compose provider and Podman are unnecessary on the server.
+
+The installer checks cgroup v2 and requires at least 65,536 subordinate UIDs and 65,536 subordinate GIDs for the service account. It enables lingering and delegates CPU, memory and process limits to the account's systemd user manager. Keep the user manager running when nobody is logged in.
+
+An older installation with `tako-podman-runtime.service` requires an [offline migration or a fresh host](/deployment/#upgrade-an-existing-application). The installer stops before replacing that installation.
 
 Run the installer on the server.
 
@@ -33,9 +37,9 @@ curl -fsSL https://tako.sh/install-server.sh | sudo env \
 
 Replace the example addresses with your own. Once enrolled, peers contact the advertised IP for WireGuard and signed HTTPS management. Use brackets around IPv6 addresses with a port. Set `TAKO_SSH_PORT` if your server’s SSH listener uses a port other than 22.
 
-Rootless Podman runs the images under the Tako service account. Each app and environment has its own persistent data directory. The server keeps release metadata outside the containers and mounts a private socket directory into SDK-enabled containers. The socket identifies the app and environment for requests. Image decoding runs under a separate unprivileged account with bounded resources.
+The service account owns the runtime and its private control socket. Each app and environment has its own persistent data directory. The server keeps release metadata outside the containers and mounts a private socket directory into SDK-enabled containers. The socket identifies the app and environment for requests. Image decoding runs under a separate unprivileged account with bounded resources.
 
-Production isolation requires cgroup v2 with CPU, memory, and process controllers. Each standalone HTTP, worker or release hook container is limited to 2 GiB of memory, two CPUs, and 512 processes. Compose services use the limits in their service definitions. The installer restarts an existing service so children launched under an older policy are replaced. If you use `TAKO_RESTART_SERVICE=0` when upgrading, restart the service before relying on the updated isolation policy.
+Production isolation requires cgroup v2 with CPU, memory, and process controllers. Each standalone HTTP, worker or release hook container is limited to 2 GiB of memory, two CPUs, and 512 processes. Compose services use the limits in their service definitions. An existing workload keeps the limits it started with. Verify the replacement containers after changing limits.
 
 ## Add A Server
 
@@ -100,14 +104,16 @@ Use the exact selector shown by `tako network server list --json`, or a bare ser
 
 ### What happens to running apps
 
-Tako starts production containers in separate systemd user scopes. During a graceful upgrade the new proxy takes over traffic and reconnects to healthy HTTP containers, workflow workers, and Compose services. They keep their container IDs, processes, and start times. A forced restart or crash can interrupt the proxy and SDK connections while the server recovers.
+The `tako-runtime-anchor.service` user unit holds the rootless user, mount and network namespaces open. The `tako-runtime-network.service` unit manages networking, and `tako-runtime.service` manages workload lifecycle. They run independently from the `tako-server` proxy. During a graceful upgrade the new proxy takes over traffic and reconnects to healthy HTTP containers, workflow workers, and Compose services. They keep their container IDs, processes, and start times. A forced restart or crash can interrupt the proxy and SDK connections while the server recovers.
 
 Stopping `tako-server` leaves the workloads running. Use **drain** for planned maintenance that requires applications to stop. After a host reboot the server restores the desired workloads from retained releases. Expect new processes and start times. Keep persistent data on volumes or in storage bindings.
 
 To check a handover, run the following as the service account before and after a reload. Compare the IDs, PIDs and start times for the same active replicas and make a request to each public route.
 
 ```bash
-podman ps -q | xargs -r podman inspect --format '{{.Id}} {{.State.Pid}} {{.State.StartedAt}}'
+systemctl --user is-active tako-runtime-anchor.service tako-runtime-network.service tako-runtime.service
+tako-server runtime-ctl check
+tako-server runtime-ctl list | jq '.[] | select(.running) | {name, id, pid, started_at}'
 ```
 
 ### Remove a server

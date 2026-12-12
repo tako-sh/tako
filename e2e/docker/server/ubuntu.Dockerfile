@@ -33,7 +33,7 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
         netcat-openbsd \
         sudo \
         systemd systemd-sysv systemd-resolved libpam-systemd dbus iproute2 wireguard-tools nftables python3 dbus-user-session \
-        podman crun slirp4netns uidmap netavark aardvark-dns \
+        crun slirp4netns uidmap netavark aardvark-dns bubblewrap skopeo util-linux \
         xz-utils \
         zstd; then \
       rm -rf /var/lib/apt/lists/*; rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub; \
@@ -48,13 +48,16 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
 
 # Start Ubuntu with no Tako binaries, units, or enrollment state.
 COPY e2e/docker/server/entrypoint.sh /usr/local/bin/tako-e2e-entrypoint.sh
-RUN --mount=type=secret,id=proxy_ca,mode=0444 \
+RUN --mount=type=bind,source=scripts,target=/source/scripts \
+    --mount=type=secret,id=proxy_ca,mode=0444 \
   if [ -s /run/secrets/proxy_ca ]; then \
     export SSL_CERT_FILE=/run/secrets/proxy_ca CURL_CA_BUNDLE=/run/secrets/proxy_ca NODE_EXTRA_CA_CERTS=/run/secrets/proxy_ca; \
     printf 'Acquire::https::CaInfo "/run/secrets/proxy_ca";\n' > /tmp/e2e-apt.conf; \
     export APT_CONFIG=/tmp/e2e-apt.conf; \
     trap 'rm -f /tmp/e2e-apt.conf' EXIT; \
   fi; \
+  set -eu; . /source/scripts/server-installer/50-dependencies.sh; \
+  install_umoci "$(uname -m)" /tmp/umoci /usr/local/libexec/tako/umoci; \
   chmod +x /usr/local/bin/tako-e2e-entrypoint.sh
 
 EXPOSE 22

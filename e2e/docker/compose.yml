@@ -17,7 +17,7 @@ services:
         APT_MIRROR: ${APT_MIRROR:-}
       dockerfile: e2e/docker/server/ubuntu.Dockerfile
     volumes:
-      # Give Podman non-overlay backing storage inside the test host.
+      # Use a regular filesystem beneath the rootless OCI overlay.
       - ubuntu_home:/home
       - e2e_pair_ubuntu:/var/lib/e2e-pair
       - e2e_ssh_keys:/opt/e2e/keys:ro
@@ -44,7 +44,7 @@ services:
         NO_PROXY: ${NO_PROXY:-}
       dockerfile: e2e/docker/server/alma.Dockerfile
     volumes:
-      # Podman and Buildah require non-overlay backing storage on nested AlmaLinux.
+      # Use a regular filesystem beneath the rootless OCI overlay.
       - alma_home:/home
       - alma_tako:/opt/tako
       - alma_tmp:/var/tmp

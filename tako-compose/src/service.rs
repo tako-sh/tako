@@ -1,11 +1,11 @@
-//! One Podman service specification for each container in a deployment.
+//! One OCI service specification for each container in a deployment.
 //! Compose resolves its model into these fields. A single-image deployment
 //! supplies the same fields from the image settings and the launch role.
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use tako_core::container::{ContainerOptions, ContainerUser};
+use tako_core::container::ContainerOptions;
 
 use crate::{
     NativeNetwork, SDK_SOCKET_MOUNT, SHARED_DATA_MOUNT, TAKO_APP_DATA_DIR_ENV,
@@ -55,14 +55,11 @@ impl Program {
     }
 }
 
-pub(crate) enum User {
-    Image(String),
-    KeepId(ContainerUser),
-}
-
 pub(crate) struct Network {
     pub name: String,
     pub aliases: Vec<String>,
+    pub internal: bool,
+    pub ipv6: bool,
 }
 
 impl Network {
@@ -70,6 +67,8 @@ impl Network {
         Self {
             name,
             aliases: vec![],
+            internal: false,
+            ipv6: false,
         }
     }
 }
@@ -181,10 +180,9 @@ pub struct Service {
     pub(crate) dns: Vec<String>,
     pub(crate) ports: Vec<PublishedPort>,
     pub(crate) mounts: Vec<Mount>,
-    pub(crate) user: Option<User>,
+    pub(crate) user: Option<String>,
     pub(crate) limits: Limits,
     umask: Option<u32>,
-    pub(crate) env_file: bool,
     // Compose-only options (healthcheck, logging, stop policy and secret
     // references) are validated by the Compose translator.
     pub(crate) options: Vec<String>,
@@ -205,7 +203,6 @@ impl Service {
             user: None,
             limits: Limits::default(),
             umask: None,
-            env_file: false,
             options: vec![],
         }
     }
@@ -256,9 +253,11 @@ impl Service {
         let mut service = Self::new(lifecycle, image, name);
         service.program = program;
         service.ports.extend(port);
-        service.env_file = true;
         service.umask = Some(umask);
-        service.user = options.user.clone().map(User::KeepId);
+        service.user = options
+            .user
+            .as_ref()
+            .map(|user| format!("{}:{}", user.uid, user.gid));
         service.limits = Limits {
             cpus: Some("2".into()),
             memory: Some("2g".into()),
@@ -301,23 +300,22 @@ impl Service {
                 .push(Mount::bind(path, SDK_SOCKET_MOUNT, true)?);
         }
         if let Some(network) = network {
-            let path = data.ok_or("Missing application data root for Podman network")?;
+            let path = data.ok_or("Missing application data root for the service network")?;
             service
                 .networks
                 .push(Network::named(network.app_network(path)));
             service.networks.push(Network::named(network.name().into()));
             service.dns.push(network.gateway().to_string());
+            service
+                .labels
+                .push(("sh.tako.network".into(), network.network_id().to_owned()));
         }
         Ok(service)
     }
 
-    /// The only Podman argv renderer for application containers.
-    pub fn podman_args(self) -> Vec<String> {
-        let mut args = vec!["--runtime=crun".into()];
-        match self.lifecycle {
-            Lifecycle::Create => args.extend(["container".into(), "create".into()]),
-            Lifecycle::Hook => args.extend(["run".into(), "--rm".into()]),
-        }
+    /// The common OCI request renderer for application containers.
+    pub fn runtime_args(self) -> Vec<String> {
+        let mut args: Vec<String> = Vec::new();
         args.extend([
             "--label=sh.tako.managed=true".into(),
             "--pull=never".into(),
@@ -333,9 +331,20 @@ impl Service {
         }
         for network in self.networks {
             let mut flag = format!("--network={}", network.name);
-            for (index, alias) in network.aliases.into_iter().enumerate() {
+            let mut options = network
+                .aliases
+                .into_iter()
+                .map(|alias| format!("alias={alias}"))
+                .collect::<Vec<_>>();
+            if network.internal {
+                options.push("internal=true".into());
+            }
+            if network.ipv6 {
+                options.push("ipv6=true".into());
+            }
+            for (index, option) in options.into_iter().enumerate() {
                 flag.push(if index == 0 { ':' } else { ',' });
-                flag.push_str(&format!("alias={alias}"));
+                flag.push_str(&option);
             }
             args.push(flag);
         }
@@ -352,13 +361,8 @@ impl Service {
         if keep_groups {
             args.push("--group-add=keep-groups".into());
         }
-        match self.user {
-            None => {}
-            Some(User::Image(user)) => args.push(format!("--user={user}")),
-            Some(User::KeepId(ContainerUser { uid, gid })) => {
-                args.push(format!("--userns=keep-id:uid={uid},gid={gid}"));
-                args.push(format!("--user={uid}:{gid}"));
-            }
+        if let Some(user) = self.user {
+            args.push(format!("--user={user}"));
         }
         if let Some(umask) = self.umask {
             args.push(format!("--umask={umask:04o}"));
@@ -389,9 +393,6 @@ impl Service {
             args.push("--log-opt=max-size=10485760".into());
         }
         args.extend(self.options);
-        if self.env_file {
-            args.push("--env-file=/dev/stdin".into());
-        }
         if let Some(entrypoint) = self.program.entrypoint {
             args.push(format!("--entrypoint={}", serde_json::json!(entrypoint)));
         }
@@ -412,7 +413,7 @@ mod tests {
             let mut service = Service::new(Lifecycle::Create, "image", Some("web"));
             let flag = format!("--log-driver={driver}");
             service.options.push(flag.clone());
-            let args = service.podman_args();
+            let args = service.runtime_args();
             let logging: Vec<_> = args.iter().filter(|a| a.starts_with("--log-")).collect();
             assert_eq!(logging, [&flag]);
         }
@@ -437,7 +438,7 @@ mod tests {
                 0o007,
             )
             .unwrap()
-            .podman_args()
+            .runtime_args()
         };
         let dir = "/opt/tako/apps/shop/prod/data/app";
         let http = |dir| {
@@ -470,12 +471,12 @@ mod tests {
         assert!(http(dir).contains(&private));
         assert!(hook.contains(&"--name=before".into()));
         assert!(!worker.iter().any(|arg| arg.starts_with("--name=")));
-        assert_eq!(&worker[..3], ["--runtime=crun", "container", "create"]);
+        assert!(worker.contains(&"--label=sh.tako.kind=worker".into()));
         assert!(!worker.contains(&"--rm".into()));
         assert!(worker.contains(&"--log-driver=k8s-file".into()));
         assert!(worker.contains(&"--log-opt=max-size=10485760".into()));
         assert!(!hook.iter().any(|arg| arg.starts_with("--log-")));
-        assert_eq!(&hook[..3], ["--runtime=crun", "run", "--rm"]);
+        assert!(hook.contains(&"--label=sh.tako.kind=hook".into()));
         for args in [worker, hook] {
             assert!(args.contains(&private));
             assert!(args.contains(&format!("--network={}", network.name())));

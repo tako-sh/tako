@@ -88,7 +88,7 @@ pub struct WorkerSpec {
     /// Workers run outside Tako, such as always-on Compose services. The
     /// supervisor never spawns them; they claim work through the socket.
     pub external: bool,
-    /// Run detached workers with release-scoped identities under Podman.
+    /// Run detached workers with release-scoped identities under OCI runtime.
     pub container: bool,
 }
 

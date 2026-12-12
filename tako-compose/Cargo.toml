@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+tako-oci = { path = "../tako-oci" }
 flate2.workspace = true
 tar = "0.4"
 zstd = "0.14"

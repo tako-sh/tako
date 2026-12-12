@@ -1,9 +1,12 @@
 //! Drain subprocess pipes concurrently while retaining only bounded diagnostic tails.
 
 use std::io;
+#[cfg(test)]
 use std::process::ExitStatus;
 use std::time::Duration;
+#[cfg(test)]
 use tokio::io::{AsyncRead, AsyncReadExt};
+#[cfg(test)]
 use tokio::process::Child;
 
 tokio::task_local! {
@@ -24,7 +27,7 @@ pub(crate) fn check_cancellation() -> io::Result<()> {
     }
 }
 
-async fn cancelled() {
+pub(crate) async fn cancelled() {
     let Ok(flag) = DRAIN_REQUESTED.try_with(Clone::clone) else {
         return std::future::pending().await;
     };
@@ -36,6 +39,7 @@ async fn cancelled() {
     }
 }
 
+#[cfg(test)]
 fn owned_process_group(child: &Child) -> Option<i32> {
     #[cfg(unix)]
     if let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
@@ -47,6 +51,7 @@ fn owned_process_group(child: &Child) -> Option<i32> {
     None
 }
 
+#[cfg(test)]
 async fn stop_and_reap(child: &mut Child, group: Option<i32>) -> io::Result<()> {
     #[cfg(unix)]
     let group_error = group.and_then(|group| {
@@ -81,14 +86,17 @@ pub(crate) fn during_preparation<F: std::future::Future>(
 
 pub(crate) const PREPARATION_TIMEOUT: Duration = Duration::from_secs(600);
 
+#[cfg(test)]
 const TAIL_BYTES: usize = 64 * 1024;
 
+#[cfg(test)]
 pub(crate) struct CapturedOutput {
     pub(crate) status: Option<ExitStatus>,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr: Vec<u8>,
 }
 
+#[cfg(test)]
 async fn drain(mut pipe: impl AsyncRead + Unpin, tail: &mut Vec<u8>) -> io::Result<()> {
     // Two of these readers are nested inside try_join!, timeout and select!.
     // Inline arrays inflate every parent future through management dispatch.
@@ -106,6 +114,7 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, tail: &mut Vec<u8>) -> io::Resu
 
 /// A missing status means the deadline elapsed. Kill and reap the child on any
 /// timeout or pipe/wait error; cancellation is covered by the caller's kill_on_drop.
+#[cfg(test)]
 pub(crate) async fn capture(
     mut child: Child,
     deadline: Option<Duration>,

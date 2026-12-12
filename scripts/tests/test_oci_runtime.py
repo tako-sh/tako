@@ -1,0 +1,113 @@
+"""Exercise installer contracts without creating host users or namespaces."""
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SOURCE = (ROOT / 'scripts/install-tako-server.sh').read_text()
+DEPENDENCIES = SOURCE[SOURCE.index('install_oci_runtime() {'):SOURCE.index('missing_runtime_libraries() {')]
+
+
+class OciRuntimeTests(unittest.TestCase):
+    def test_independent_runtime_units(self):
+        def unit(manager, name):
+            start = f'cat > /etc/systemd/{manager}/{name}.service <<EOF\n'
+            content = SOURCE.split(start, 1)[1].split('\nEOF\n', 1)[0]
+            self.assertIn('\n[Service]\n', content)
+            self.assertNotIn('ExecStart=', content.split('\n[Service]\n', 1)[0])
+            return content
+
+        anchor = unit('user', 'tako-runtime-anchor')
+        self.assertIn('--map-auto --map-root-user --mount --propagation private --net', anchor)
+        self.assertIn('NoNewPrivileges=no', anchor)
+        network = unit('user', 'tako-runtime-network')
+        self.assertIn('Requires=tako-runtime-anchor.service', network)
+        self.assertIn('Environment=TAKO_NETWORK_ANCHOR=tako-runtime-anchor.service', network)
+        self.assertIn('Type=notify', network)
+        self.assertIn('ExecStart=/usr/local/bin/tako-server runtime-network', network)
+        runtime = unit('user', 'tako-runtime')
+        self.assertIn('Requires=tako-runtime-network.service', runtime)
+        self.assertIn('After=tako-runtime-network.service', runtime)
+        self.assertIn('ExecStart=/usr/local/libexec/tako/enter-runtime', runtime)
+        self.assertIn('Environment=TAKO_RUNTIME_BINARY=/usr/local/bin/tako-server', runtime)
+        self.assertIn('Environment=TAKO_RUNTIME_NSENTER=$runtime_nsenter', runtime)
+        self.assertIn('ExecStartPost=/usr/local/libexec/tako/check-runtime', runtime)
+        ready = unit('system', 'tako-runtime-ready')
+        self.assertIn('Requires=user@$tako_uid.service', ready)
+        self.assertIn('ExecStart=systemctl --user start tako-runtime.service', ready)
+        for service in [network, runtime, ready]:
+            self.assertNotIn('PartOf=tako-server', service)
+            self.assertIn('Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus', service)
+        for server in ('tako-server', 'tako-server-standby'):
+            service = unit('system', server)
+            self.assertIn('Requires=tako-runtime-ready.service', service)
+            self.assertIn('KillMode=mixed', service)
+
+    def test_no_implicit_legacy_migration(self):
+        start = SOURCE.index('# An old installation')
+        guard = SOURCE[start:SOURCE.index('if [ -z "$TAKO_VPN" ]', start)]
+        with tempfile.TemporaryDirectory() as tmp:
+            unit = Path(tmp) / 'tako-podman-runtime.service'
+            unit.write_text('legacy')
+            result = subprocess.run(['sh', '-eu'], text=True, capture_output=True,
+                                    input=guard.replace('/etc/systemd/system', tmp))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('named volumes', result.stderr)
+            self.assertEqual(unit.read_text(), 'legacy')
+        self.assertLess(start, SOURCE.index('install -m 0755 "$tmp_bin"'))
+
+    def test_install_minimal_dependencies(self):
+        for manager, mapping in [('aptget', 'uidmap'), ('dnf', 'shadow-utils')]:
+            with self.subTest(manager=manager):
+                script = DEPENDENCIES.replace('apt-get', 'aptget') + """
+SERVICE_MANAGER=none
+installed=no
+need_cmd() { [ "$1" = "$manager" ] || [ "$installed" = yes ]; }
+aptget() { printf '%s\\n' "$@"; installed=yes; }
+dnf() { printf '%s\\n' "$@"; installed=yes; }
+oci_network_program() { [ "$installed" = yes ] && echo "$1"; }
+netavark() { echo "netavark ${NETAVARK_VERSION:-1.16.1}"; }
+unshare() { echo --map-auto; }
+install_oci_runtime
+"""
+                result = subprocess.run(['sh', '-eu'], input=script, text=True, capture_output=True,
+                                        env={'manager': manager}, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                packages = set(result.stdout.splitlines())
+                self.assertLessEqual({'crun', 'slirp4netns', 'bubblewrap', 'skopeo', 'util-linux', mapping},
+                                     packages)
+                self.assertTrue(packages.isdisjoint({'docker', 'podman', 'docker-compose'}))
+                for version in ('1.9.9', 'invalid', '1.10.0', '2.1.0'):
+                    result = subprocess.run(['sh', '-eu'], input=script, text=True, capture_output=True,
+                                            env={'manager': manager, 'NETAVARK_VERSION': version}, timeout=5)
+                    self.assertEqual(result.returncode == 0, version in ('1.10.0', '2.1.0'))
+
+    def test_umoci_rejects_replaced_or_wrong_architecture_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, target = Path(tmp) / 'source', Path(tmp) / 'installed'
+            source.write_text('bad executable')
+            target.write_text('old executable')
+            for arch in ['x86_64', 'aarch64', 'mips']:
+                result = subprocess.run(['sh', '-eu', '-s', '--', arch, str(source), str(target)],
+                                        input=DEPENDENCIES + '\ninstall_umoci "$@"\n',
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(target.read_text(), 'old executable')
+
+    def test_fails_on_missing_subordinate_ranges_without_rewriting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = DEPENDENCIES.replace('/etc/sub', tmp + '/sub') + '''
+id() { echo 990; }
+TAKO_USER=tako
+verify_oci_subids
+'''
+            (Path(tmp) / 'subuid').write_text('tako:100000:65536\n')
+            for count in (0, 65535, 65536):
+                contents = f'other:100000:65536\n990:165536:{count}\n'
+                path = Path(tmp) / 'subgid'
+                path.write_text(contents)
+                result = subprocess.run(['sh', '-eu'], input=script, text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode == 0, count == 65536)
+                self.assertEqual(path.read_text(), contents)

@@ -90,7 +90,7 @@ lifecycle_check_sdk() {
 run_lifecycle_checks() {
   local host=$1 route=$2 kind=$3 before after phase
   before=$(lifecycle_host "$host" snapshot "$kind")
-  for phase in upgrade restart crash; do
+  for phase in upgrade restart crash runtime-restart runtime-crash broker-crash; do
     echo "Checking warm $kind $phase on $host"
     if [[ "$phase" == upgrade ]]; then
       upgrade_under_traffic "$host" "$route" "$kind"
@@ -107,25 +107,14 @@ run_lifecycle_checks() {
     fi
   done
 
-  # Exercise loss of one forwarding helper, then loss of every workload
-  # process. This is a cold runtime test, not a host reboot.
+  # Simulate loss of all application processes while the proxy is absent.
   if [[ "$host" != server-ubuntu ]]; then return 0; fi
-  for phase in lose-port cold; do
-    echo "Checking $kind $phase recovery on $host"
-    ssh_admin "$host" sudo -n timeout 90 systemctl stop tako-server.service
-    lifecycle_host "$host" "$phase" "$kind"
-    ssh_admin "$host" sudo -n timeout 90 systemctl start tako-server.service
-    lifecycle_check_sdk "$host" "$route" "$kind"
-    after=$(lifecycle_host "$host" snapshot "$kind")
-    if [[ "$phase" == lose-port ]]; then
-      # The damaged HTTP replica can be repaired or replaced. Its worker,
-      # database, and any other healthy listener must continue uninterrupted.
-      jq -e --argjson before "$before" \
-        'del(.http, .web) == ($before | del(.http, .web))' <<<"$after" >/dev/null
-    else
-      jq -e --argjson before "$before" \
-        'to_entries | all(.value.started != $before[.key].started)' <<<"$after" >/dev/null
-    fi
-    before=$after
-  done
+  echo "Checking $kind cold recovery on $host"
+  ssh_admin "$host" sudo -n timeout 90 systemctl stop tako-server.service
+  lifecycle_host "$host" cold "$kind"
+  ssh_admin "$host" sudo -n timeout 90 systemctl start tako-server.service
+  lifecycle_check_sdk "$host" "$route" "$kind"
+  after=$(lifecycle_host "$host" snapshot "$kind")
+  jq -e --argjson before "$before" \
+    'to_entries | all(.value.started != $before[.key].started)' <<<"$after" >/dev/null
 }
