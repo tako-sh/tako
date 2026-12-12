@@ -63,6 +63,7 @@ async fn registry_release_stages_only_manifest_and_retains_worker_overrides() {
     let project = TempDir::new().unwrap();
     let app = project.path();
     std::fs::write(app.join("source.txt"), "private").unwrap();
+    std::fs::create_dir(app.join("public")).unwrap();
     let config = TakoToml::parse(
         r#"
 image = "registry.example/app:latest"
@@ -100,6 +101,7 @@ run = ["./custom"]
     assert_eq!(std::fs::read_dir(&path).unwrap().count(), 1);
     let manifest: super::super::manifest::ImageReleaseManifest =
         serde_json::from_slice(&std::fs::read(path.join("app.json")).unwrap()).unwrap();
+    assert_eq!(manifest.public_dir, None);
     assert_eq!(manifest.hook.unwrap(), ["./migrate", "a b"]);
     assert_eq!(manifest.workers["default"].command, ["./worker"]);
     assert_eq!(
@@ -110,6 +112,65 @@ run = ["./custom"]
     assert_eq!(manifest.version, result.version);
     drop(result);
     assert!(!path.exists());
+}
+
+#[test]
+fn promoted_generated_image_retains_preset_only_assets() {
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
+
+    let _home = crate::network::tests::TestHome::new();
+    // Pin the real preset locally so this test needs neither GitHub nor a builder.
+    crate::build::preset_cache::write_cached(
+        env!("CARGO_PKG_REPOSITORY").trim_start_matches("https://github.com/"),
+        "abc1234",
+        "presets/javascript.toml",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../presets/javascript.toml"
+        )),
+    )
+    .unwrap();
+    let project = TempDir::new().unwrap();
+    let app = project.path();
+    let mut config = TakoToml::parse("runtime='bun'\npreset='tanstack-start@abc1234'").unwrap();
+    let preset = super::super::config::resolve_build_preset_ref(app, &config).unwrap();
+    let adapter =
+        super::super::config::resolve_effective_build_adapter(app, &config, &preset).unwrap();
+    let digest = format!("registry.example/demo@sha256:{}", "a".repeat(64));
+    let cli = Cli::try_parse_from(["tako", "deploy", "--image", &digest]).unwrap();
+    let Some(Commands::Deploy { images, .. }) = cli.command else {
+        panic!("Expected deploy")
+    };
+    let overrides = images.apply(&mut config).unwrap();
+    let groups = super::super::task_tree::build_image_target_groups(
+        &[("lax".into(), "linux/amd64".into())],
+        true,
+    );
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(prepare_build_phase(
+            app.into(),
+            app.into(),
+            app.into(),
+            "demo".into(),
+            "production".into(),
+            config,
+            preset,
+            adapter,
+            overrides,
+            1,
+            groups,
+            None,
+            None,
+        ))
+        .unwrap();
+    let manifest: super::super::manifest::ImageReleaseManifest = serde_json::from_slice(
+        &std::fs::read(result.images_by_platform["linux/amd64"].join("app.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest.container_image.as_deref(), Some(digest.as_str()));
+    assert_eq!(manifest.public_dir.as_deref(), Some("/tako-public"));
 }
 
 #[test]

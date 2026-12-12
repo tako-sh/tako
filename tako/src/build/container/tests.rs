@@ -127,3 +127,95 @@ run = "finish"
     config.build_stages[0].cwd = Some("../../..".into());
     assert!(render(&config).unwrap_err().contains("workspace"));
 }
+
+#[test]
+fn go_prefetch_requires_a_self_contained_module() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    fs::write(root.join("go.sum"), "").unwrap();
+    let render = |replace: &str| {
+        fs::write(
+            root.join("go.mod"),
+            format!("module example.com/app\ngo 1.24\nrequire example.com/lib v1.0.0\n{replace}\n"),
+        )
+        .unwrap();
+        recipe(BuildAdapter::Go, "web")
+            .render(root, Path::new(""), &TakoToml::default())
+            .unwrap()
+    };
+    let download = r#"["go","mod","download"]"#;
+    let plain = render("");
+    assert!(plain.find(download).unwrap() < plain.find("COPY . .").unwrap());
+    for directive in [
+        "replace example.com/lib => ./lib",
+        "\treplace (\n example.com/lib => ./lib\n)",
+    ] {
+        let file = render(directive);
+        assert!(!file.contains(download));
+        assert!(file.find("COPY . .").unwrap() < file.find(r#"["go","build""#).unwrap());
+    }
+}
+
+#[test]
+fn bun_production_install_skips_project_hooks_but_builds_trusted_dependencies() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let manifest = r#"{
+        "name":"app",
+        "scripts":{"postinstall":"test -f node_modules/dev/package.json"},
+        "dependencies":{"native":"file:./native"},
+        "devDependencies":{"dev":"file:./dev"},
+        "trustedDependencies":["native"]
+    }"#;
+    fs::write(root.join("package.json"), manifest).unwrap();
+    fs::create_dir(root.join("dev")).unwrap();
+    fs::write(
+        root.join("dev/package.json"),
+        r#"{"name":"dev","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::create_dir(root.join("native")).unwrap();
+    fs::write(
+        root.join("native/package.json"),
+        r#"{"name":"native","version":"1.0.0","scripts":{"postinstall":"touch compiled"}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("bun.lock"), "").unwrap();
+    let file = recipe(BuildAdapter::Bun, "index.ts")
+        .render(root, Path::new(""), &TakoToml::default())
+        .unwrap();
+    let run = file
+        .lines()
+        .find(|line| line.contains("bun install --frozen-lockfile --production"))
+        .unwrap();
+    let args: Vec<String> = serde_json::from_str(run.strip_prefix("RUN ").unwrap()).unwrap();
+    assert_eq!(args[0], "bun");
+    assert_eq!(args[3], "/app");
+    assert!(!run.contains("--ignore-scripts"));
+    // Exercise the actual generated command where Bun is available. Everything
+    // is local to the fixture, including both dependencies.
+    fs::remove_file(root.join("bun.lock")).unwrap();
+    let mut bun = std::process::Command::new("bun");
+    bun.current_dir(root).args(["install", "--offline"]);
+    let first = match bun.status() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        result => result.unwrap(),
+    };
+    assert!(first.success());
+    assert!(
+        std::process::Command::new("bun")
+            .current_dir(root)
+            .args(&args[1..3])
+            .arg(root)
+            .arg(&args[4])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!root.join("node_modules/dev").exists());
+    assert!(root.join("node_modules/native/compiled").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("package.json")).unwrap(),
+        manifest
+    );
+}

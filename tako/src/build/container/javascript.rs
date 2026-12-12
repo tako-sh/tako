@@ -107,6 +107,35 @@ pub(super) fn install(
     Ok(Manager { name, root })
 }
 
+// Run inside the build stage only. Project hooks already ran with dev tools;
+// --ignore-scripts would also disable trusted native dependency builds.
+const PRODUCTION_INSTALL: &str = r#"
+const fs = require("node:fs");
+const path = require("node:path");
+const [, root, install] = process.argv;
+const projects = new Set([process.cwd(), root]);
+process.chdir(root);
+if (process.versions.bun && fs.existsSync("bun.lock")) {
+    const lock = Bun.JSONC.parse(fs.readFileSync("bun.lock", "utf8"));
+    for (const dir of Object.keys(lock.workspaces ?? {})) projects.add(path.resolve(dir));
+}
+const originals = new Map();
+try {
+    for (const dir of projects) {
+        const file = path.join(dir, "package.json");
+        if (!fs.existsSync(file)) continue;
+        const raw = fs.readFileSync(file, "utf8");
+        const pkg = process.versions.bun ? Bun.JSONC.parse(raw) : JSON.parse(raw);
+        if (!pkg.scripts) continue;
+        originals.set(file, raw);
+        delete pkg.scripts;
+        fs.writeFileSync(file, JSON.stringify(pkg));
+    }
+    require("node:child_process").execFileSync("sh", ["-ec", install], {stdio: "inherit"});
+} finally {
+    for (const [file, raw] of originals) fs.writeFileSync(file, raw);
+}"#;
+
 pub(super) fn finish(
     file: &mut Dockerfile,
     recipe: &ImageRecipe,
@@ -128,15 +157,24 @@ pub(super) fn finish(
         }
     }
     if let Some(Manager { name, root }) = manager {
-        match name {
-            "npm" => file.stage(&root, "npm prune --omit=dev --no-save"),
-            "bun" => file.stage(&root, "find . -name node_modules -type d -prune -exec rm -rf -- {} + && bun install --frozen-lockfile --production"),
-            "pnpm" => file.stage(&root, "CI=true pnpm install --frozen-lockfile --prod"),
-            "yarn" => file.stage(&root, r#"case "$(yarn --version)" in
+        let reinstall = match name {
+            "npm" => None,
+            "bun" => Some(
+                "find . -name node_modules -type d -prune -exec rm -rf -- {} + && bun install --frozen-lockfile --production",
+            ),
+            "pnpm" => Some("CI=true pnpm install --frozen-lockfile --prod"),
+            "yarn" => Some(
+                r#"case "$(yarn --version)" in
                 1.*) yarn install --frozen-lockfile --production=true ;;
                 *) yarn workspaces focus --all --production ;;
-            esac"#),
+            esac"#,
+            ),
             _ => unreachable!("unsupported package manager"),
+        };
+        if let Some(install) = reinstall {
+            file.run(&[runtime, "-e", PRODUCTION_INSTALL, &root, install]);
+        } else {
+            file.stage(&root, "npm prune --omit=dev --no-save");
         }
     }
     let uses_sdk = config.container_options.sdk

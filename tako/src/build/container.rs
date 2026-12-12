@@ -98,6 +98,11 @@ impl ImageRecipe {
         if self.runtime == BuildAdapter::Go
             && relative.as_os_str().is_empty()
             && context.join("go.sum").is_file()
+            // A replace directive may refer to another module in the source
+            // tree. Let go build resolve it after COPY instead of prefetching.
+            && std::fs::read_to_string(context.join("go.mod")).is_ok_and(|module| {
+                !module.lines().any(|line| line.trim_start().starts_with("replace"))
+            })
             && !context.join("go.work").is_file()
             && !context.join("vendor").exists()
             && config.build_stages.is_empty()

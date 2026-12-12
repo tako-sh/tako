@@ -40,13 +40,14 @@ fn deployment_bindings(config: &TakoToml, env: &str) -> Result<DeploymentBinding
     })
 }
 
-async fn generated_recipe(
+// Both publication and promotion need the same asset roots. Promotion can
+// resolve these without locating an entrypoint or creating a build context.
+async fn generated_preset(
     tako_config: &TakoToml,
     eff_app_dir: &Path,
     preset_ref: &str,
     runtime_adapter: BuildAdapter,
-    roles: &roles::Roles,
-) -> Result<ImageRecipe, String> {
+) -> Result<BuildPreset, String> {
     if runtime_adapter == BuildAdapter::Unknown {
         return Err("Could not determine the production image runtime. Set runtime to bun, node, go or rust, or set container to a Dockerfile that builds and starts your app.".into());
     }
@@ -60,6 +61,21 @@ async fn generated_recipe(
     };
     crate::build::apply_adapter_base_runtime_defaults(&mut preset, runtime_adapter)
         .map_err(|e| e.to_string())?;
+    preset.assets = build_asset_roots(&preset, tako_config)?;
+    if eff_app_dir.join("public").is_dir() && !preset.assets.iter().any(|root| root == "public") {
+        preset.assets.insert(0, "public".into());
+    }
+    Ok(preset)
+}
+
+async fn generated_recipe(
+    tako_config: &TakoToml,
+    eff_app_dir: &Path,
+    preset_ref: &str,
+    runtime_adapter: BuildAdapter,
+    roles: &roles::Roles,
+) -> Result<ImageRecipe, String> {
+    let preset = generated_preset(tako_config, eff_app_dir, preset_ref, runtime_adapter).await?;
     let main = match runtime_adapter {
         BuildAdapter::Rust => tako_config.main.clone().unwrap_or_default(),
         BuildAdapter::Go => {
@@ -79,15 +95,10 @@ async fn generated_recipe(
             preset.main.as_deref(),
         )?,
     };
-    let mut assets = build_asset_roots(&preset, tako_config)?;
-    if eff_app_dir.join("public").is_dir() && !assets.iter().any(|root| root == "public") {
-        assets.insert(0, "public".into());
-    }
-
     Ok(ImageRecipe {
         runtime: runtime_adapter,
         main,
-        assets,
+        assets: preset.assets,
         programs: roles.programs(),
     })
 }
@@ -186,10 +197,14 @@ pub(super) async fn prepare_build_phase(
         manifest.compose = Some(compose.clone());
         container::Plan::Compose(compose, service_images)
     } else if let Some(image) = &tako_config.image {
-        if runtime_adapter != BuildAdapter::Unknown
-            && (!tako_config.assets.is_empty() || eff_app_dir.join("public").is_dir())
-        {
-            manifest.public_dir = Some("/tako-public".into());
+        // The adapter was resolved before --image replaced the build.
+        // An explicit registry image or Dockerfile has no generated asset contract.
+        if runtime_adapter != BuildAdapter::Unknown {
+            let preset =
+                generated_preset(&tako_config, &eff_app_dir, &preset_ref, runtime_adapter).await?;
+            if !preset.assets.is_empty() {
+                manifest.public_dir = Some("/tako-public".into());
+            }
         }
         manifest.container_image = Some(image.clone());
         container::Plan::Registry
