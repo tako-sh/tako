@@ -319,7 +319,11 @@ mod tests {
         become_subreaper().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let crun = dir.path().join("crun");
-        std::os::unix::fs::symlink("/bin/sleep", &crun).unwrap();
+        // Keep the script's comm as "crun" for the zombie identity check.
+        // Multicall coreutils rejects a sleep executable invoked as crun.
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&crun, "#!/bin/sh\nsleep \"$1\"\nexit $?\n").unwrap();
+        fs::set_permissions(&crun, fs::Permissions::from_mode(0o700)).unwrap();
         let mut client = tokio::process::Command::new(&crun)
             .arg("0.01")
             .process_group(0)
