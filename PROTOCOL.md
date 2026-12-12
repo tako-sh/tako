@@ -70,25 +70,36 @@ external environment files and file-based configs or secrets. The server runs
 the supported service model with Podman. No Docker Engine is required on the
 server.
 
-The `prepare_image_upload` RPC returns the server release path and independent
-`upload_required` and `preparation_required` flags. The CLI sends any required
-upload to `POST /v0/management/release-images` over pinned HTTPS. The
-`release_images` authorization action commits to the application and environment
-scope and the SHA-256 of the UTF-8 descriptor
-`release_images_upload\n{app}\n{version}\n{size}\n{sha256}`. The values
-come from `x-tako-app`, `x-tako-version`, `x-tako-images-size` and
-`x-tako-images-sha256`. The size is decimal bytes and the lowercase hex
-digest covers the entire body.
+The `prepare_image_upload` RPC returns the release path, independent
+`upload_required` and `preparation_required` flags, and `cached_layers`.
+Each cache entry maps an OCI layer diff ID (SHA-256 of uncompressed bytes)
+to its compressed length in the active release for this app and environment.
+The CLI sends any required upload to `POST /v0/management/release-images`
+over pinned HTTPS. The `release_images` authorization action commits to
+the application and environment scope and the SHA-256 of the UTF-8 descriptor
+`release_images_upload\n{app}\n{version}\n{size}\n{expanded_size}\n{sha256}`.
+The values come from `x-tako-app`, `x-tako-version`, `x-tako-images-size`,
+`x-tako-images-expanded-size` and `x-tako-images-sha256`. Sizes are decimal
+bytes before and after restoring omitted ranges. The lowercase hex digest
+covers the entire transmitted body.
 
 The `application/vnd.tako.release-images` body begins with a four-byte
 big-endian length followed by that many bytes of JSON containing `manifest`,
-`compose` and `sizes`. The manifest identifies the destination, version,
-images and runtime settings. The Compose model is null for standalone images.
-The rest of the stream contains one untagged image tar per distinct referenced
-config ID in sorted order, with lengths from `sizes`. Registry references
-contribute no image bytes. There is no general file list. The server bounds
-the control record at 4 MiB, the entire body at 512 MiB and the number of
-bundled images at 128. Expanded layers may total up to 2 GiB per release.
+`compose`, `sizes` and `omitted`. The manifest identifies the destination,
+version, images and runtime settings. The Compose model is null for standalone
+images. Each distinct bundled config ID, in sorted order, has one untagged
+image tar with a complete length in `sizes` and a list in `omitted`. Each
+layer uses its own Zstd level 3 frame. Each omitted range describes a complete
+layer by diff ID (`id`), byte `offset` and compressed `length` in that tar.
+The CLI streams the remaining bytes in order, including tar headers and
+padding. The server fills each range from an earlier image in the upload
+or from its retained active release. It verifies the exact member boundaries
+and digests before publication. On a cache miss the CLI retries once without
+relying on retained layers. Registry references contribute no image bytes.
+
+The control record is limited to 4 MiB, the transmitted and reconstructed
+bodies to 512 MiB each, and the number of bundled images to 128. Uncompressed
+layers may total up to 2 GiB per release. Disk reservations use the reconstructed size.
 The server allows four concurrent uploads with a 30-second idle
 limit and an overall limit of five minutes plus six seconds per started MiB.
 

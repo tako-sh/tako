@@ -1,11 +1,17 @@
 //! Image-only release transport. A big-endian u32 length and bounded JSON
-//! control record precede one canonical image per distinct config ID in sorted
-//! order. There is no file list, client-selected image path or extraction step.
+//! control record precede the non-cached ranges of each distinct image, in
+//! config ID order. Only complete, checked layer members can be omitted.
+mod layers;
+mod sender;
+
 use super::{MAX_IMAGE_BYTES, open_archive, validate_image_id, verify_bundle};
+pub use layers::cached_layers;
+
+use layers::{Cache, Layer, cache_miss};
+pub use sender::{Upload, UploadImage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use tako_core::compose::ComposeConfig;
@@ -14,12 +20,18 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 const MAX_CONTROL_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_IMAGES: usize = 128;
 
+/// A client can retry once without the retained layer inventory.
+pub fn is_cache_miss(message: &str) -> bool {
+    message.starts_with(layers::CACHE_MISS)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Control {
     manifest: Manifest,
     compose: Option<Value>,
     sizes: Vec<u64>,
+    omitted: Vec<Vec<Layer>>,
 }
 
 // Only these fields affect framing. The server validates the remaining app
@@ -125,15 +137,38 @@ impl Control {
         Ok(ids)
     }
 
-    fn check_size(&self, header_len: u64) -> Result<u64, String> {
-        let mut size = 4 + header_len;
-        for bytes in &self.sizes {
-            if *bytes == 0 || *bytes > tako_core::MAX_RELEASE_IMAGES_BYTES - size {
+    fn sizes(&self, header_len: u64) -> Result<(u64, u64), String> {
+        if self.omitted.len() != self.sizes.len() {
+            return Err("Invalid image layer list".into());
+        }
+        let mut expanded = 4 + header_len;
+        let mut saved = 0;
+        for (&size, omitted) in self.sizes.iter().zip(&self.omitted) {
+            if size == 0 || size > tako_core::MAX_RELEASE_IMAGES_BYTES - expanded {
                 return Err("Invalid image size or release exceeds the image upload limit".into());
             }
-            size += bytes;
+            expanded += size;
+            if omitted.len() > super::MAX_IMAGE_LAYERS {
+                return Err("Too many omitted image layers".into());
+            }
+            // Even adjacent members have an intervening tar header. The actual
+            // boundaries and identities are rechecked after reconstruction.
+            let mut previous_end = 0;
+            for layer in omitted {
+                validate_image_id(&layer.id)?;
+                if layer.length < 4
+                    || layer.offset < previous_end + 512
+                    || !layer.offset.is_multiple_of(512)
+                    || layer.offset > size
+                    || layer.length > (size - layer.offset).saturating_sub(1024)
+                {
+                    return Err("Invalid image layer offset or length".into());
+                }
+                previous_end = layer.offset + layer.length;
+                saved += layer.length;
+            }
         }
-        Ok(size)
+        Ok((expanded - saved, expanded))
     }
 }
 
@@ -163,46 +198,17 @@ fn read_metadata<T: serde::de::DeserializeOwned>(root: &Path, path: &Path) -> Re
     serde_json::from_slice(&bytes).map_err(|e| format!("Invalid release metadata: {e}"))
 }
 
-/// The exact header and open file handles used for signing and sending.
-pub struct Upload {
-    pub header: Vec<u8>,
-    pub images: Vec<File>,
-    pub size: u64,
-}
-
-impl Upload {
-    /// Sign the exact bytes that will be streamed from the same descriptors.
-    pub fn sha256(&mut self) -> io::Result<String> {
-        use sha2::{Digest, Sha256};
-        use std::io::Seek;
-
-        let mut digest = Sha256::new();
-        digest.update(&self.header);
-        let mut remaining = self.size - self.header.len() as u64;
-        let mut buf = vec![0; 128 * 1024];
-        for file in &mut self.images {
-            loop {
-                let read = file.read(&mut buf)?;
-                if read == 0 {
-                    break;
-                }
-                remaining = remaining
-                    .checked_sub(read as u64)
-                    .ok_or_else(|| io::Error::other("Image grew during upload preparation"))?;
-                digest.update(&buf[..read]);
-            }
-            file.rewind()?;
-        }
-        if remaining != 0 {
-            return Err(io::Error::other(
-                "Image truncated during upload preparation",
-            ));
-        }
-        Ok(hex::encode(digest.finalize()))
-    }
-}
-
 pub fn prepare(root: &Path, app: &str, version: &str) -> Result<Upload, String> {
+    prepare_with_cache(root, app, version, &BTreeMap::new())
+}
+
+pub fn prepare_with_cache(
+    root: &Path,
+    app: &str,
+    version: &str,
+    cached: &BTreeMap<String, u64>,
+) -> Result<Upload, String> {
+    let mut available = cached.clone();
     let manifest: Manifest = read_metadata(root, &root.join("app.json"))?;
     manifest.check(app, version)?;
     let compose = manifest
@@ -214,6 +220,7 @@ pub fn prepare(root: &Path, app: &str, version: &str) -> Result<Upload, String> 
         manifest,
         compose,
         sizes: Vec::new(),
+        omitted: Vec::new(),
     };
     let mut images = Vec::new();
     let ids = control.image_ids(root)?;
@@ -227,35 +234,57 @@ pub fn prepare(root: &Path, app: &str, version: &str) -> Result<Upload, String> 
     }
     for id in ids {
         let file = open_archive(&image_path(root, &id)?)?;
-        control
-            .sizes
-            .push(file.metadata().map_err(|e| e.to_string())?.len());
-        images.push(file);
+        let size = file.metadata().map_err(|e| e.to_string())?.len();
+        let layers = layers::index(&file, &id)?;
+        let mut omitted = Vec::new();
+        for layer in &layers {
+            if available.get(&layer.id) == Some(&layer.length) {
+                omitted.push(layer.clone());
+            }
+        }
+        // An image becomes a layer source only after it has been fully written.
+        available.extend(layers.into_iter().map(|layer| (layer.id, layer.length)));
+        control.sizes.push(size);
+        images.push(UploadImage::new(file, size, &omitted));
+        control.omitted.push(omitted);
     }
     let bytes = serde_json::to_vec(&control).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_CONTROL_BYTES {
         return Err("Image control record too large".into());
     }
-    let size = control.check_size(bytes.len() as u64)?;
+    let (size, expanded_size) = control.sizes(bytes.len() as u64)?;
     let mut header = (bytes.len() as u32).to_be_bytes().to_vec();
     header.extend(bytes);
     Ok(Upload {
         header,
         images,
         size,
+        expanded_size,
     })
 }
 
 /// Private incoming images still require digest, platform and layer checks.
-pub struct PendingImages(BTreeSet<String>);
+pub struct PendingImages {
+    ids: BTreeSet<String>,
+    reused: BTreeSet<String>,
+}
 
 impl PendingImages {
     pub fn verify(self, root: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
         let platform = super::host_platform()?;
         let mut remaining = MAX_IMAGE_BYTES;
-        for id in self.0 {
+        for id in self.ids {
             let file = open_archive(&image_path(root, &id)?)?;
-            remaining = verify_bundle(&file, &id, platform, remaining, Some(cancel))?;
+            remaining =
+                verify_bundle(&file, &id, platform, remaining, Some(cancel)).map_err(|e| {
+                    if self.reused.contains(&id)
+                        && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        cache_miss(e).to_string()
+                    } else {
+                        e
+                    }
+                })?;
         }
         Ok(())
     }
@@ -269,6 +298,8 @@ pub async fn receive(
     app: &str,
     version: &str,
     size: u64,
+    cached_root: Option<&Path>,
+    expanded_size: u64,
 ) -> io::Result<PendingImages> {
     let invalid = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
     let root = staging.path();
@@ -283,7 +314,7 @@ pub async fn receive(
     control.manifest.check(app, version).map_err(invalid)?;
     let ids = control.image_ids(root).map_err(invalid)?;
     if control.sizes.len() != ids.len()
-        || control.check_size(length.into()).map_err(invalid)? != size
+        || control.sizes(length.into()).map_err(invalid)? != (size, expanded_size)
     {
         return Err(invalid(
             "Image count or length does not match release".into(),
@@ -306,224 +337,85 @@ pub async fn receive(
     if !ids.is_empty() {
         tokio::fs::create_dir(root.join("images")).await?;
     }
-    for (id, len) in ids.iter().zip(control.sizes) {
-        let mut image = tokio::fs::File::create_new(image_path(root, id).map_err(invalid)?).await?;
-        if tokio::io::copy(&mut (&mut reader).take(len), &mut image).await? != len {
-            return Err(invalid("Truncated image".into()));
+    let mut body = (&mut reader).take(size - u64::from(length) - 4);
+    let result = receive_images(
+        &mut body,
+        root,
+        ids,
+        control.sizes,
+        control.omitted,
+        cached_root,
+    )
+    .await;
+    if let Err(error) = &result {
+        if !is_cache_miss(&error.to_string()) {
+            return result;
         }
-        image.flush().await?;
+        // A retryable miss can happen before a large upload finishes. Drain
+        // only the signed length, then drive the transport's digest check.
+        tokio::io::copy(&mut body, &mut tokio::io::sink()).await?;
+    }
+    if body.limit() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Truncated image",
+        ));
     }
     if reader.read(&mut [0]).await? != 0 {
         return Err(invalid("Unexpected data after images".into()));
     }
-    Ok(PendingImages(ids))
+    result
+}
+
+async fn receive_images(
+    reader: &mut (impl AsyncRead + Unpin),
+    root: &Path,
+    ids: BTreeSet<String>,
+    sizes: Vec<u64>,
+    omitted: Vec<Vec<Layer>>,
+    mut cached_root: Option<&Path>,
+) -> io::Result<PendingImages> {
+    let invalid = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
+    let differential = omitted.iter().any(|layers| !layers.is_empty());
+    let mut cache = Cache::default();
+    let mut reused = BTreeSet::new();
+    for ((id, len), omitted) in ids.iter().zip(sizes).zip(omitted) {
+        let mut image = tokio::fs::File::create_new(image_path(root, id).map_err(invalid)?).await?;
+        let mut at = 0;
+        for layer in &omitted {
+            copy_range(reader, &mut image, layer.offset - at).await?;
+            cache.restore(&mut cached_root, layer, &mut image).await?;
+            at = layer.offset + layer.length;
+        }
+        copy_range(reader, &mut image, len - at).await?;
+        image.flush().await?;
+        if differential {
+            let restored = !omitted.is_empty();
+            let indexed = cache.remember(root, id, omitted).await;
+            if restored {
+                indexed.map_err(cache_miss)?;
+                reused.insert(id.clone());
+            } else {
+                indexed?;
+            }
+        }
+    }
+    Ok(PendingImages { ids, reused })
+}
+
+async fn copy_range(
+    reader: &mut (impl AsyncRead + Unpin),
+    image: &mut tokio::fs::File,
+    len: u64,
+) -> io::Result<()> {
+    if tokio::io::copy(&mut reader.take(len), image).await? != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Truncated image",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use sha2::{Digest, Sha256};
-    use std::fs;
-    use std::sync::atomic::AtomicBool;
-    use tempfile::TempDir;
-
-    fn image(dir: &Path, layer: &[u8]) -> String {
-        let arch = super::super::host_platform()
-            .unwrap()
-            .strip_prefix("linux/")
-            .unwrap();
-        let config = serde_json::to_vec(&json!({
-            "os": "linux", "architecture": arch,
-            "rootfs": {"type":"layers","diff_ids":[format!("sha256:{}", hex::encode(Sha256::digest(layer)))]}
-        })).unwrap();
-        let digest = hex::encode(Sha256::digest(&config));
-        let manifest = serde_json::to_vec(&[super::super::manifest_for_layers(1)]).unwrap();
-        fs::create_dir_all(dir.join("images")).unwrap();
-        let file = File::create(dir.join(format!("images/{digest}.tar"))).unwrap();
-        let mut builder = tar::Builder::new(&file);
-        for (name, data) in [
-            ("manifest.json", manifest.as_slice()),
-            ("config.json", config.as_slice()),
-            ("layers/0.tar", layer),
-        ] {
-            super::super::append(&mut builder, Path::new(name), data.len() as u64, data).unwrap();
-        }
-        builder.finish().unwrap();
-        digest
-    }
-
-    fn payload(mut upload: Upload) -> Vec<u8> {
-        let expected = upload.sha256().unwrap();
-        let mut data = upload.header;
-        for mut image in upload.images {
-            image.read_to_end(&mut data).unwrap();
-        }
-        assert_eq!(data.len() as u64, upload.size);
-        assert_eq!(expected, hex::encode(Sha256::digest(&data)));
-        data
-    }
-
-    async fn receive_payload(dir: &TempDir, data: &[u8]) -> Result<(), String> {
-        let images = receive(data, dir, "demo/prod", "v1", data.len() as u64)
-            .await
-            .map_err(|e| e.to_string())?;
-        images.verify(dir.path(), &AtomicBool::new(false))
-    }
-
-    fn manifest() -> Value {
-        json!({"protocol_version":0, "release_kind":"container", "app_name":"demo", "environment":"prod",
-            "version":"v1", "idle_timeout":300, "container_image":"registry.example/demo:latest"})
-    }
-
-    #[tokio::test]
-    async fn compose_roundtrip_only_sends_referenced_distinct_images_and_runtime_model() {
-        let source = tempfile::tempdir().unwrap();
-        let root = source.path();
-        let a = image(root, b"service A");
-        let b = image(root, b"service B");
-        let unused = image(root, b"unrelated image");
-        let mut descriptor = manifest();
-        descriptor
-            .as_object_mut()
-            .unwrap()
-            .remove("container_image");
-        descriptor["release_kind"] = json!("compose");
-        descriptor["app_dir"] = json!("app");
-        descriptor["compose"] = json!({"file":"etc/services.yaml"});
-        fs::write(root.join("app.json"), descriptor.to_string()).unwrap();
-        fs::create_dir_all(root.join("app/etc")).unwrap();
-        fs::write(root.join("app/.env"), b"must not be uploaded").unwrap();
-        let model = json!({"services":{
-            "one": {"image": format!("tako-bundle/{b}:release")},
-            "two": {"image": format!("tako-bundle/{a}:release")},
-            "three": {"image": format!("tako-bundle/{b}:release")},
-            "four": {"image": "registry.example/remote:1"}
-        }});
-        fs::write(root.join("app/etc/services.yaml"), model.to_string()).unwrap();
-        let upload = prepare(root, "demo/prod", "v1").unwrap();
-        assert_eq!(upload.images.len(), 2);
-        let data = payload(upload);
-        let dest = tempfile::tempdir().unwrap();
-        receive_payload(&dest, &data).await.unwrap();
-        for digest in [a, b] {
-            let name = format!("images/{digest}.tar");
-            assert_eq!(
-                fs::read(root.join(&name)).unwrap(),
-                fs::read(dest.path().join(name)).unwrap()
-            );
-        }
-        assert_eq!(
-            fs::read_to_string(dest.path().join("app/etc/services.yaml")).unwrap(),
-            model.to_string()
-        );
-        assert!(!dest.path().join(format!("images/{unused}.tar")).exists());
-        assert!(!dest.path().join("app/.env").exists());
-    }
-
-    #[tokio::test]
-    async fn images_must_match_config_layers_and_exact_framing() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let digest = image(root, b"secret-layer-test");
-        let mut contract = manifest();
-        contract.as_object_mut().unwrap().remove("container_image");
-        contract["container_image_id"] = json!(format!("sha256:{digest}"));
-        fs::write(root.join("app.json"), contract.to_string()).unwrap();
-        let mut data = payload(prepare(root, "demo/prod", "v1").unwrap());
-        receive_payload(&tempfile::tempdir().unwrap(), &data)
-            .await
-            .unwrap();
-        let at = data
-            .windows(17)
-            .position(|w| w == b"secret-layer-test")
-            .unwrap();
-        data[at] ^= 1;
-        let err = receive_payload(&tempfile::tempdir().unwrap(), &data)
-            .await
-            .unwrap_err();
-        assert!(err.contains("digest verification"), "{err}");
-        data[at] ^= 1;
-        data.push(0);
-        assert!(
-            receive_payload(&tempfile::tempdir().unwrap(), &data)
-                .await
-                .is_err()
-        );
-        data.truncate(data.len() - 2);
-        assert!(
-            receive_payload(&tempfile::tempdir().unwrap(), &data)
-                .await
-                .is_err()
-        );
-        // Even correctly signed and framed excess data inside a tar is invalid.
-        let path = root.join(format!("images/{digest}.tar"));
-        let mut tar = fs::read(&path).unwrap();
-        tar.extend([0; 512]);
-        fs::write(path, tar).unwrap();
-        let data = payload(prepare(root, "demo/prod", "v1").unwrap());
-        assert!(
-            receive_payload(&tempfile::tempdir().unwrap(), &data)
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_legacy_uploads_unreferenced_files_wrong_destinations_and_server_builds() {
-        let valid = json!({"manifest":manifest(),"compose":null,"sizes":[]});
-        for (pointer, bad) in [
-            ("/manifest/release_kind", json!("native")),
-            ("/manifest/environment", json!("dev")),
-            ("/manifest/version", json!("v2")),
-            ("/manifest/protocol_version", json!(1)),
-            ("/manifest/container_image", json!("")),
-            ("/sizes", json!([123])),
-        ] {
-            let mut control = valid.clone();
-            *control.pointer_mut(pointer).unwrap() = bad;
-            assert_rejected(control).await;
-        }
-        let mut control = valid.clone();
-        control["manifest"]["app_dir"] = json!("../traversal");
-        assert_rejected(control).await;
-        let mut control = valid.clone();
-        control["manifest"]["native"] = json!({"run":["/bin/app"]});
-        assert_rejected(control).await;
-        let mut control = valid.clone();
-        control["files"] = json!({"name":"hello.txt","size":5});
-        assert_rejected(control).await;
-        let mut control = valid;
-        control["manifest"]
-            .as_object_mut()
-            .unwrap()
-            .remove("container_image");
-        control["manifest"]["release_kind"] = json!("compose");
-        control["manifest"]["app_dir"] = json!("app");
-        control["manifest"]["compose"] = json!({"file":"compose.yaml"});
-        control["compose"] = json!({"services":{"api":{"build":".","image":"api"}}});
-        assert_rejected(control.clone()).await;
-        control["manifest"]["compose"]["file"] = json!("../../outside");
-        control["compose"] = json!({"services":{"api":{"image":"api"}}});
-        assert_rejected(control).await;
-        for data in [&b"\x28\xb5\x2f\xfdold archive"[..], b"\x7fELF", &[0xff; 8]] {
-            assert!(
-                receive_payload(&tempfile::tempdir().unwrap(), data)
-                    .await
-                    .is_err()
-            );
-        }
-    }
-
-    async fn assert_rejected(control: Value) {
-        let bytes = serde_json::to_vec(&control).unwrap();
-        let mut data = (bytes.len() as u32).to_be_bytes().to_vec();
-        data.extend(bytes);
-        assert!(
-            receive_payload(&tempfile::tempdir().unwrap(), &data)
-                .await
-                .is_err(),
-            "{control}"
-        );
-    }
-}
+mod tests;

@@ -37,6 +37,7 @@ pub(super) struct Metadata {
     pub app: String,
     version: String,
     size: u64,
+    expanded_size: u64,
     sha256: String,
 }
 
@@ -52,9 +53,15 @@ impl Metadata {
             size: get("x-tako-images-size")?
                 .parse()
                 .map_err(|_| "Invalid image size")?,
+            expanded_size: get("x-tako-images-expanded-size")?
+                .parse()
+                .map_err(|_| "Invalid restored image size")?,
             sha256: get("x-tako-images-sha256")?.into(),
         };
-        if metadata.size == 0 || metadata.size > tako_core::MAX_RELEASE_IMAGES_BYTES {
+        if metadata.size == 0
+            || metadata.expanded_size < metadata.size
+            || metadata.expanded_size > tako_core::MAX_RELEASE_IMAGES_BYTES
+        {
             return Err("Image size exceeds quota");
         }
         if metadata.sha256.len() != 64
@@ -76,6 +83,7 @@ impl Metadata {
             &self.app,
             &self.version,
             self.size,
+            self.expanded_size,
             &self.sha256,
         )
     }
@@ -108,7 +116,7 @@ where
     if confined_directory(&upload_dir).is_err() || std::fs::create_dir_all(&upload_dir).is_err() {
         return error(StatusCode::BAD_REQUEST, "Upload directory unavailable");
     }
-    let slot = match Reservation::acquire(data_dir, &upload_dir, metadata.size) {
+    let slot = match Reservation::acquire(data_dir, &upload_dir, metadata.expanded_size) {
         Ok(reservation) => (slot, reservation),
         Err(reason) => return error(StatusCode::INSUFFICIENT_STORAGE, &reason),
     };
@@ -175,6 +183,8 @@ where
             &metadata.app,
             &metadata.version,
             metadata.size,
+            state.active_image_archive(&metadata.app).as_deref(),
+            metadata.expanded_size,
         )
         .await
     })

@@ -1,3 +1,4 @@
+mod layers;
 mod review;
 
 use super::*;
@@ -339,6 +340,7 @@ async fn upload_verifies_digest_and_accepts_only_image_control_data() {
             "demo/production",
             "v1",
             payload.len() as u64,
+            payload.len() as u64,
             &digest,
         );
         let signed = signed(ManagementAction::ReleaseImages {
@@ -355,6 +357,7 @@ async fn upload_verifies_digest_and_accepts_only_image_control_data() {
             .header("x-tako-app", "demo/production")
             .header("x-tako-version", "v1")
             .header("x-tako-images-size", payload.len())
+            .header("x-tako-images-expanded-size", payload.len())
             .header("x-tako-images-sha256", digest)
             .body(Full::new(Bytes::from(payload.clone())))
             .unwrap();
@@ -468,7 +471,7 @@ async fn disconnected_stream_removes_partial_upload_without_publication() {
     let (dir, state) = state();
     let digest = hex::encode(Sha256::digest(b"complete"));
     let descriptor =
-        tako_core::release_images_upload_auth_body("demo/production", "v1", 8, &digest);
+        tako_core::release_images_upload_auth_body("demo/production", "v1", 8, 8, &digest);
     let signed = signed(ManagementAction::ReleaseImages {
         scope: Some("demo/production".parse().unwrap()),
         sha256: hex::encode(Sha256::digest(&descriptor)),
@@ -484,6 +487,7 @@ async fn disconnected_stream_removes_partial_upload_without_publication() {
         .header("x-tako-app", "demo/production")
         .header("x-tako-version", "v1")
         .header("x-tako-images-size", "8")
+        .header("x-tako-images-expanded-size", "8")
         .header("x-tako-images-sha256", digest)
         .body(QueueBody(rx))
         .unwrap();
@@ -595,6 +599,7 @@ async fn received_upload_cannot_publish_after_authority_is_withdrawn() {
         "demo/production",
         "v1",
         payload.len() as u64,
+        payload.len() as u64,
         &digest,
     );
     let signed = signed(ManagementAction::ReleaseImages {
@@ -612,6 +617,7 @@ async fn received_upload_cannot_publish_after_authority_is_withdrawn() {
         .header("x-tako-app", "demo/production")
         .header("x-tako-version", "v1")
         .header("x-tako-images-size", payload.len())
+        .header("x-tako-images-expanded-size", payload.len())
         .header("x-tako-images-sha256", digest)
         .body(Full::new(Bytes::from(payload)))
         .unwrap();

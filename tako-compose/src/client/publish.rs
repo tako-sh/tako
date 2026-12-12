@@ -63,7 +63,7 @@ pub async fn push_compose_images(
     let metadata = temp.path().join("metadata.json");
     let mut bake = docker_command();
     bake.current_dir(&project)
-        .args(["buildx", "bake", "--push", "--file"])
+        .args(["buildx", "bake", "--file"])
         .arg(file)
         .arg("--metadata-file")
         .arg(&metadata)
@@ -116,7 +116,7 @@ fn publication_targets(
         let name = format!("{base}-{service}");
         definition["tags"] = json!([format!("{name}:{tag}")]);
         definition["platforms"] = json!(platforms);
-        definition["output"] = json!(["type=registry"]);
+        definition["output"] = json!([crate::REGISTRY_OUTPUT]);
         if outputs.insert(service, (target.clone(), name)).is_some() {
             return Err("Duplicate Compose build target".into());
         }
@@ -153,7 +153,14 @@ mod tests {
             plan["target"]["api_v2"]["tags"],
             json!(["localhost:5000/org/app-api.v2:v1"])
         );
-        assert_eq!(plan["target"]["web"]["output"], json!(["type=registry"]));
+        for target in ["web", "api_v2"] {
+            assert_eq!(
+                plan["target"][target]["output"],
+                json!([
+                    "type=registry,oci-mediatypes=true,compression=zstd,compression-level=3,force-compression=true"
+                ])
+            );
+        }
         assert_eq!(plan["target"]["web"]["platforms"], json!(platforms));
         plan["target"].as_object_mut().unwrap().remove("web");
         assert!(publication_targets(&mut plan, &services, repo, &platforms).is_err());

@@ -9,6 +9,7 @@ fn upload_request() -> (Request<Full<Bytes>>, SignedRequest) {
         "demo/production",
         "v1",
         payload.len() as u64,
+        payload.len() as u64,
         &digest,
     );
     let signed = signed(ManagementAction::ReleaseImages {
@@ -24,6 +25,7 @@ fn upload_request() -> (Request<Full<Bytes>>, SignedRequest) {
         .header("x-tako-app", "demo/production")
         .header("x-tako-version", "v1")
         .header("x-tako-images-size", payload.len())
+        .header("x-tako-images-expanded-size", payload.len())
         .header("x-tako-images-sha256", digest)
         .body(Full::new(Bytes::from(payload)))
         .unwrap();

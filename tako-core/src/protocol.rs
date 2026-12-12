@@ -116,9 +116,11 @@ pub fn release_images_upload_auth_body(
     app: &str,
     version: &str,
     size_bytes: u64,
+    expanded_size: u64,
     sha256_hex: &str,
 ) -> Vec<u8> {
-    format!("release_images_upload\n{app}\n{version}\n{size_bytes}\n{sha256_hex}").into_bytes()
+    format!("release_images_upload\n{app}\n{version}\n{size_bytes}\n{expanded_size}\n{sha256_hex}")
+        .into_bytes()
 }
 
 /// Allow five minutes plus six seconds per started MiB of image data.
@@ -146,6 +148,8 @@ pub struct ReleaseUploadPlan {
     pub path: String,
     pub upload_required: bool,
     pub preparation_required: bool,
+    /// Uncompressed layer diff ID to stored Zstd byte length in this deployment.
+    pub cached_layers: std::collections::BTreeMap<String, u64>,
 }
 
 pub fn deployment_app_id(app_name: &str, env_name: &str) -> String {

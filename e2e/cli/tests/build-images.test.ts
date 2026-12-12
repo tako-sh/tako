@@ -34,7 +34,8 @@ test("build publishes the staged recipe without loading or forwarding client cre
       `#!/bin/sh
 set -e
 touch "$HOME/engine-invoked"
-test "$1 $2 $3" = "buildx build --push"
+test "$1 $2 $3" = "buildx build --output"
+test "$4" = "type=registry,oci-mediatypes=true,compression=zstd,compression-level=3,force-compression=true"
 test -z "$TAKO_CLIENT_IDENTITY" 2>/dev/null || exit 1
 test -z "$CI_SECRET" 2>/dev/null || exit 1
 test -f ignored.txt

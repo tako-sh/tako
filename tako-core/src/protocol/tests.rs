@@ -138,11 +138,11 @@ fn release_upload_deadline_scales_with_image_size_and_stays_bounded() {
 
 #[test]
 fn release_images_upload_auth_body_is_stable() {
-    let body = release_images_upload_auth_body("my-app/production", "v1", 42, "abcdef");
+    let body = release_images_upload_auth_body("my-app/production", "v1", 42, 128, "abcdef");
 
     assert_eq!(
         body,
-        b"release_images_upload\nmy-app/production\nv1\n42\nabcdef"
+        b"release_images_upload\nmy-app/production\nv1\n42\n128\nabcdef"
     );
 }
 

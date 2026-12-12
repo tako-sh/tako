@@ -1,5 +1,4 @@
 use std::net::IpAddr;
-use std::path::Path;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -20,6 +19,7 @@ const MANAGEMENT_DEPLOY_RPC_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const HEADER_UPLOAD_APP: &str = "x-tako-app";
 const HEADER_UPLOAD_VERSION: &str = "x-tako-version";
 const HEADER_UPLOAD_SIZE: &str = "x-tako-images-size";
+const HEADER_UPLOAD_EXPANDED_SIZE: &str = "x-tako-images-expanded-size";
 const HEADER_UPLOAD_SHA256: &str = "x-tako-images-sha256";
 const HEADER_LOG_APP: &str = "x-tako-app";
 const HEADER_LOG_PREVIOUS_OFFSET: &str = "x-tako-log-previous-offset";
@@ -238,7 +238,7 @@ impl ManagementClient {
         &mut self,
         app: &str,
         version: &str,
-        staging: &Path,
+        mut upload: tako_compose::image_bundle::transfer::Upload,
     ) -> Result<Response, ManagementError> {
         use futures_util::{StreamExt, stream};
         use tokio_util::io::ReaderStream;
@@ -247,11 +247,7 @@ impl ManagementClient {
                 "Image deployment requires a pinned Tako network connection".into(),
             ));
         };
-        let root = staging.to_owned();
-        let (destination, release) = (app.to_owned(), version.to_owned());
         let (upload, sha256) = tokio::task::spawn_blocking(move || {
-            let mut upload =
-                tako_compose::image_bundle::transfer::prepare(&root, &destination, &release)?;
             let sha256 = upload.sha256().map_err(|e| e.to_string())?;
             Ok::<_, String>((upload, sha256))
         })
@@ -259,20 +255,29 @@ impl ManagementClient {
         .map_err(|e| ManagementError::Message(e.to_string()))?
         .map_err(ManagementError::Message)?;
         let size = upload.size;
-        let auth_body = tako_core::release_images_upload_auth_body(app, version, size, &sha256);
+        let auth_body = tako_core::release_images_upload_auth_body(
+            app,
+            version,
+            size,
+            upload.expanded_size,
+            &sha256,
+        );
         let headers = identity.headers(ManagementAction::ReleaseImages {
             scope: Some(native::scope(app)?),
             sha256: hex::encode(Sha256::digest(&auth_body)),
         })?;
         let prefix = ReaderStream::new(std::io::Cursor::new(upload.header));
-        let images = stream::iter(upload.images).flat_map(|file| {
-            ReaderStream::with_capacity(tokio::fs::File::from_std(file), 128 * 1024)
-        });
+        let images = stream::iter(upload.images)
+            .flat_map(|file| ReaderStream::with_capacity(file.into_reader(), 128 * 1024));
         let response = self
             .request(&self.deploy_http, "release-images", headers)
             .header(HEADER_UPLOAD_APP, app)
             .header(HEADER_UPLOAD_VERSION, version)
             .header(HEADER_UPLOAD_SIZE, size.to_string())
+            .header(
+                HEADER_UPLOAD_EXPANDED_SIZE,
+                upload.expanded_size.to_string(),
+            )
             .header(HEADER_UPLOAD_SHA256, sha256)
             .header("content-type", tako_core::RELEASE_IMAGES_MEDIA_TYPE)
             .header("content-length", size)

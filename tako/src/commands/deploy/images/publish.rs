@@ -91,7 +91,8 @@ impl BuildOptions {
             &context,
             &[
                 "build",
-                "--push",
+                "--output",
+                tako_compose::REGISTRY_OUTPUT,
                 "--tag",
                 &self.push,
                 "--platform",

@@ -205,13 +205,32 @@ async fn prepare_deploy_metadata(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn plan_image_transfer(
+    config: &DeployConfig,
+    staging_dir: &Path,
+    cached_layers: std::collections::BTreeMap<String, u64>,
+) -> Result<tako_compose::image_bundle::transfer::Upload, management_http::ManagementError> {
+    let root = staging_dir.to_owned();
+    let app = config.app_name.clone();
+    let version = config.version.clone();
+    tokio::task::spawn_blocking(move || {
+        tako_compose::image_bundle::transfer::prepare_with_cache(
+            &root,
+            &app,
+            &version,
+            &cached_layers,
+        )
+    })
+    .await
+    .map_err(|e| management_http::ManagementError::Message(e.to_string()))?
+    .map_err(management_http::ManagementError::Message)
+}
+
 async fn upload_release_images(
     client: &mut ManagementClient,
     config: &DeployConfig,
     server_name: &str,
     staging_dir: &Path,
-    upload_size_bytes: u64,
     upload_plan: ReleaseUploadPlan,
     use_spinner: bool,
     task_tree: Option<&DeployTaskTreeController>,
@@ -224,36 +243,41 @@ async fn upload_release_images(
         return Ok(upload_plan);
     }
 
-    let upload_timer = output::timed(&format!(
-        "Upload images ({})",
-        format_size(upload_size_bytes)
-    ));
-    let upload_detail = Some(format_size(upload_size_bytes));
+    let has_server_cache = !upload_plan.cached_layers.is_empty();
+    let upload = plan_image_transfer(config, staging_dir, upload_plan.cached_layers).await?;
+    let upload_detail = format_size(upload.size);
+    let upload_timer = output::timed(&format!("Upload images ({upload_detail})"));
+    let transfer = async {
+        let used_cache = has_server_cache && upload.size < upload.expanded_size;
+        let mut response = client
+            .upload_release_images(&config.app_name, &config.version, upload)
+            .await?;
+        // A concurrent activation can replace the advertised layer inventory.
+        // Retry only this condition, with a fresh body and signature.
+        if used_cache
+            && response
+                .error_message()
+                .is_some_and(tako_compose::image_bundle::transfer::is_cache_miss)
+        {
+            tracing::debug!("Image layer inventory changed, retrying without server cache");
+            let full = plan_image_transfer(config, staging_dir, Default::default()).await?;
+            response = client
+                .upload_release_images(&config.app_name, &config.version, full)
+                .await?;
+        }
+        management_http::parse_ok_data::<ReleaseUploadPlan>(response, "release image upload")
+    };
     let result = if let Some(task_tree) = task_tree {
         run_task_tree_deploy_step_with_detail(
             task_tree,
             server_name,
             "uploading",
-            upload_detail,
-            async {
-                let response = client
-                    .upload_release_images(&config.app_name, &config.version, staging_dir)
-                    .await?;
-                management_http::parse_ok_data::<ReleaseUploadPlan>(
-                    response,
-                    "release image upload",
-                )
-            },
+            Some(upload_detail),
+            transfer,
         )
         .await
     } else {
-        run_deploy_step("Uploading…", "Uploaded", use_spinner, async {
-            let response = client
-                .upload_release_images(&config.app_name, &config.version, staging_dir)
-                .await?;
-            management_http::parse_ok_data::<ReleaseUploadPlan>(response, "release image upload")
-        })
-        .await
+        run_deploy_step("Uploading…", "Uploaded", use_spinner, transfer).await
     };
     drop(upload_timer);
 
@@ -523,14 +547,6 @@ pub(super) async fn deploy_to_server(
     let mut client = ManagementClient::for_server(server)
         .await
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-    let upload_size_bytes = tako_compose::image_bundle::transfer::prepare(
-        staging_dir,
-        &config.app_name,
-        &config.version,
-    )?
-    .size;
-    tracing::debug!("Image upload size: {}", format_size(upload_size_bytes));
-
     let upload_plan = prepare_release_upload_plan(&mut client, config)
         .await
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
@@ -544,7 +560,6 @@ pub(super) async fn deploy_to_server(
             config,
             server_name,
             staging_dir,
-            upload_size_bytes,
             upload_plan,
             use_spinner,
             task_tree.as_ref(),

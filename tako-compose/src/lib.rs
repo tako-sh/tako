@@ -124,6 +124,11 @@ fn engine_command(development: bool) -> Command {
     command
 }
 
+/// Use the same OCI registry exporter for single-image builds and Compose
+/// Bake targets. Recompress existing layers too, including cached base layers.
+pub const REGISTRY_OUTPUT: &str =
+    "type=registry,oci-mediatypes=true,compression=zstd,compression-level=3,force-compression=true";
+
 /// Run a client-side build with the Docker environment and bounded command output.
 pub async fn buildx(context: &Path, args: &[&str]) -> Result<(), String> {
     let mut command = docker_command();

@@ -16,6 +16,13 @@ struct ReleasePaths {
 }
 
 impl crate::ServerState {
+    // Only verified, retained archives for this app and environment can
+    // supply layers. Never consult the mutable runtime directory.
+    pub(crate) fn active_image_archive(&self, app: &str) -> Option<PathBuf> {
+        let version = self.app_manager.get_app(app)?.version();
+        Some(self.release_paths(app, &version).ok()?.archive_root)
+    }
+
     pub(crate) async fn prepare_release_upload(&self, app: &str, version: &str) -> Response {
         let paths = match self.release_paths(app, version) {
             Ok(paths) => paths,
@@ -25,10 +32,19 @@ impl crate::ServerState {
             .app_manager
             .get_app(app)
             .is_some_and(|app| app.version() == version);
-        let result =
-            tokio::task::spawn_blocking(move || prepare_release_upload_inner(paths, active))
-                .await
-                .unwrap_or_else(|error| Err(format!("release restoration worker failed: {error}")));
+        let archive = self.active_image_archive(app);
+        let result = tokio::task::spawn_blocking(move || {
+            let mut plan = prepare_release_upload_inner(paths, active)?;
+            if plan.upload_required
+                && let Some(root) = archive
+            {
+                plan.cached_layers =
+                    tako_compose::image_bundle::transfer::cached_layers(&root).unwrap_or_default();
+            }
+            Ok(plan)
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("release restoration worker failed: {error}")));
         match result {
             Ok(plan) => Response::ok(plan),
             Err(error) => Response::error(error),
@@ -619,6 +635,7 @@ fn release_upload_plan(
         path: release_path.to_string_lossy().to_string(),
         upload_required,
         preparation_required,
+        cached_layers: Default::default(),
     }
 }
 

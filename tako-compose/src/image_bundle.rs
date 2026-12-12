@@ -218,7 +218,7 @@ fn stage_archive_inner(
         source,
         &parts,
         image,
-        &config_bytes,
+        (&config_bytes, &config.rootfs.diff_ids),
         sanitized.as_file(),
         cancel,
     )?;
@@ -553,7 +553,7 @@ fn write_bundle(
     source: &File,
     parts: &BTreeMap<PathBuf, (u64, u64)>,
     image: DockerImage,
-    config_bytes: &[u8],
+    (config_bytes, diff_ids): (&[u8], &[String]),
     destination: &File,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
@@ -577,20 +577,37 @@ fn write_bundle(
         config_bytes.len() as u64,
         config_bytes,
     )?;
-    for (source_path, dest_path) in image.layers.iter().zip(&manifest.layers) {
+    // Docker saves can contain raw, gzip or Zstd layers. Normalize each
+    // separately, preserving the uncompressed OCI diff IDs. Backfill each
+    // tar header so even large layers need no intermediate file or buffer.
+    let mut expanded = MAX_IMAGE_BYTES;
+    for ((source_path, dest_path), expected) in
+        image.layers.iter().zip(&manifest.layers).zip(diff_ids)
+    {
         check_cancellation(cancel)?;
-        let layer = open_member(source, parts, source_path)?;
-        let len = layer.limit();
-        reserve_tar_entry(&mut remaining, len)?;
-        append(
-            &mut tar,
-            dest_path,
-            len,
-            CancellableReader {
-                inner: layer,
-                cancel,
-            },
-        )?;
+        let layer = BufReader::new(CancellableReader {
+            inner: open_member(source, parts, source_path)?,
+            cancel,
+        });
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o644);
+        let entry = tar
+            .append_writer(&mut header, dest_path)
+            .map_err(archive_error)?;
+        let mut encoder = zstd::stream::write::Encoder::new(entry, 3).map_err(archive_error)?;
+        let actual = copy_layer(layer, &mut expanded, cancel, &mut encoder)?;
+        if actual != validate_image_id(expected)? {
+            return Err(format!(
+                "Container image layer '{}' failed digest verification",
+                source_path.display()
+            ));
+        }
+        encoder
+            .finish()
+            .map_err(archive_error)?
+            .finish()
+            .map_err(archive_error)?;
+        reserve_tar_entry(&mut remaining, header.size().map_err(archive_error)?)?;
     }
     tar.finish().map_err(|error| error.to_string())
 }
@@ -646,7 +663,7 @@ fn verify_bundle(
             inner: open_member(file, &parts, path)?,
             cancel,
         });
-        let actual = layer_digest(source, &mut remaining, cancel)?;
+        let actual = copy_layer(source, &mut remaining, cancel, io::sink())?;
         if actual != validate_image_id(expected)? {
             return Err(format!(
                 "Container image layer '{}' failed digest verification",
@@ -657,10 +674,11 @@ fn verify_bundle(
     Ok(remaining)
 }
 
-fn layer_digest(
+fn copy_layer(
     mut source: impl BufRead,
     remaining: &mut u64,
     cancel: Option<&AtomicBool>,
+    mut destination: impl io::Write,
 ) -> Result<String, String> {
     let prefix = source.fill_buf().map_err(archive_error)?;
     let mut unpacked: Box<dyn Read + '_> = if prefix.starts_with(&[0x1f, 0x8b]) {
@@ -687,6 +705,9 @@ fn layer_digest(
         *remaining = remaining
             .checked_sub(read as u64)
             .ok_or("Expanded container image layers exceed the total size limit")?;
+        destination
+            .write_all(&buffer[..read])
+            .map_err(archive_error)?;
         hash.update(&buffer[..read]);
     }
     Ok(hex::encode(hash.finalize()))
@@ -840,6 +861,34 @@ mod tests {
         ] {
             let (source, id) = fixture(&[], &compressed, layer, None);
             verify_bundle(source.as_file(), &id, "linux/amd64", MAX_IMAGE_BYTES, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn staging_normalizes_each_input_encoding_to_zstd_three() {
+        let layer = b"a compressible filesystem layer".repeat(10000);
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(&layer).unwrap();
+        let expected = zstd::stream::encode_all(layer.as_slice(), 3).unwrap();
+        for original in [
+            layer.clone(),
+            gzip.finish().unwrap(),
+            zstd::stream::encode_all(layer.as_slice(), 1).unwrap(),
+        ] {
+            let (source, id) = fixture(&[], &original, &layer, None);
+            let stage = tempfile::tempdir().unwrap();
+            assert_eq!(
+                stage_archive(source.path(), "linux/amd64", stage.path()).unwrap(),
+                id
+            );
+            let name = format!("images/{}.tar", validate_image_id(&id).unwrap());
+            let saved = File::open(stage.path().join(name)).unwrap();
+            let parts = archive_members(&saved, true, None).unwrap();
+            assert_eq!(
+                metadata(&saved, &parts, Path::new("layers/0.tar")).unwrap(),
+                expected
+            );
+            verify_bundle(&saved, &id, "linux/amd64", MAX_IMAGE_BYTES, None).unwrap();
         }
     }
 
