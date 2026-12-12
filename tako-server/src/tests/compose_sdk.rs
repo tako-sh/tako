@@ -4,8 +4,9 @@ use base64::Engine as _;
 use tako_compose::ComposeRuntime;
 
 const APP: &str = "sdk/production";
-/// The group's workflow database, hosted on the test server.
+/// The server stores workflow runs and channel replay in separate databases.
 const WORKFLOWS: &str = "sdk-workflows";
+const CHANNELS: &str = "sdk-channels";
 
 /// A server whose database host is open, as after startup.
 async fn state(dir: &Path) -> Arc<ServerState> {
@@ -118,7 +119,10 @@ async fn deploy(state: &ServerState, dir: &Path, secret: &str) {
                 "command":"deploy", "app":APP, "version":"v1",
                 "path":crate::release::app_release_root(dir, APP, "v1"),
                 "routes":["sdk.localhost"], "secrets_digest":digest,
-                "databases": {"@workflows": {"name": WORKFLOWS, "server": "local"}}
+                "databases": {
+                    "@workflows": {"name": WORKFLOWS, "server": "local"},
+                    "@channels": {"name": CHANNELS, "server": "local"}
+                }
             }))
             .unwrap(),
         )
@@ -233,16 +237,18 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
     runtime.prepare(&release).await.unwrap();
 
     let server = state(dir.path()).await;
-    let created = server
-        .handle_command(Command::CreateDatabase {
-            name: WORKFLOWS.into(),
-            engine: tako_core::DatabaseEngine::Sqlite,
-            generation: "0123456789abcdef0123456789abcdef".into(),
-            backup_key_base64: base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
-            backup: None,
-        })
-        .await;
-    assert!(matches!(created, Response::Ok { .. }), "{created:?}");
+    for (name, key) in [(WORKFLOWS, 7u8), (CHANNELS, 8u8)] {
+        let created = server
+            .handle_command(Command::CreateDatabase {
+                name: name.into(),
+                engine: tako_core::DatabaseEngine::Sqlite,
+                generation: format!("{key:032x}"),
+                backup_key_base64: base64::engine::general_purpose::STANDARD.encode([key; 32]),
+                backup: None,
+            })
+            .await;
+        assert!(matches!(created, Response::Ok { .. }), "{created:?}");
+    }
     deploy(&server, dir.path(), "first").await;
     let token = server.state_store.get_compose_token(APP).unwrap().unwrap();
     assert_eq!(token.len(), 64);
@@ -264,7 +270,8 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
     let socket = crate::compose_runtime::socket_root(dir.path())
         .join(&runtime.project)
         .join("internal.sock");
-    assert_eq!(socket_command(&socket, APP).await["status"], "ok");
+    let published = socket_command(&socket, APP).await;
+    assert_eq!(published["status"], "ok", "{published}");
     let foreign = socket_command(&socket, "other/production").await;
     assert!(
         foreign["message"]
@@ -350,7 +357,8 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
     let app = restarted.app_manager.get_app(APP).unwrap();
     assert_eq!(app.get_instances()[0].internal_token(), token);
     assert_eq!(report(&restarted).await["socket"], "yes");
-    assert_eq!(socket_command(&socket, APP).await["status"], "ok");
+    let published = socket_command(&socket, APP).await;
+    assert_eq!(published["status"], "ok", "{published}");
     // External workers claim from the recovered runtime; nothing is spawned.
     let claimed = socket_send(
         &socket,
