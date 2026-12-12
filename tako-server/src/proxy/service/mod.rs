@@ -182,6 +182,12 @@ impl ProxyHttp for TakoProxy {
     fn init_downstream_modules(&self, _modules: &mut pingora_core::modules::http::HttpModules) {}
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
+        // Arm the downstream write timeout for every path: responses this
+        // server writes itself (static files, image transforms) have no peer
+        // to take one from, and a stalled reader would otherwise hold the
+        // request — and for images one of only 16 permits — forever. The
+        // proxied path overwrites it from peer options with the same value.
+        session.set_write_timeout(Some(Duration::from_secs(30)));
         self.filter_app_request(session, ctx).await
     }
 

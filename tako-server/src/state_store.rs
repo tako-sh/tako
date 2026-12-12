@@ -20,7 +20,6 @@ mod release_routing;
 mod schema;
 pub(crate) use release_routing::ReleaseRouting;
 mod upgrade;
-pub(crate) use upgrade::promotion_allowed;
 
 pub(crate) use app_registry::load_persisted_releases_read_only;
 pub use device_key::load_or_create_device_key;

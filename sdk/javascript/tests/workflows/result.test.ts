@@ -13,7 +13,11 @@ function execution() {
   const client = {
     appName: "parent/staging",
     async saveStep(_id: string, _owner: string, key: string, value: unknown) {
-      history[key] = JSON.parse(JSON.stringify(value));
+      // First write wins, as on the server: the stored value is returned.
+      if (!Object.prototype.hasOwnProperty.call(history, key)) {
+        history[key] = JSON.parse(JSON.stringify(value));
+      }
+      return history[key];
     },
   } as WorkflowsClient;
   return {

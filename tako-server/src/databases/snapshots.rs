@@ -226,26 +226,86 @@ struct Holder {
 /// the deleted history when it comes back.
 const DELETED_HOLDER: &str = "(deleted)";
 
+/// The holder a given-up claim leaves. It names no server and bars none,
+/// like a prefix without a holder. A claim is given up by replacing it
+/// conditionally: a delete could remove a newer claim made after the read.
+const UNCLAIMED_HOLDER: &str = "(none)";
+
+/// A holder object as read: the server it names (a sentinel when no server
+/// holds it) and the object's version, for a write that must not replace a
+/// newer claim.
+struct Claim {
+    /// The server the holder names, or none when it names no server
+    /// (`(none)`), or the object did not parse as a holder.
+    server: Option<String>,
+    version: object_store::UpdateVersion,
+}
+
 async fn read_holder(
     remote: &dyn ObjectStore,
     stored: &StoredDatabase,
 ) -> Result<Option<String>, String> {
     let key = ObjectPath::parse(holder_key(stored)).map_err(|e| e.to_string())?;
-    let bytes = with_deadline(METADATA_TIMEOUT, async {
-        match remote.get(&key).await {
-            Ok(object) => object
-                .bytes()
-                .await
-                .map(Some)
-                .map_err(|e| format!("read the database's holder: {e}")),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(error) => Err(format!("read the database's holder: {error}")),
+    Ok(read_claim(remote, &key)
+        .await?
+        .and_then(|claim| claim.server))
+}
+
+async fn read_claim(remote: &dyn ObjectStore, key: &ObjectPath) -> Result<Option<Claim>, String> {
+    with_deadline(METADATA_TIMEOUT, async {
+        let object = match remote.get(key).await {
+            Ok(object) => object,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(format!("read the database's holder: {error}")),
+        };
+        let version = object_store::UpdateVersion {
+            e_tag: object.meta.e_tag.clone(),
+            version: object.meta.version.clone(),
+        };
+        let bytes = object
+            .bytes()
+            .await
+            .map_err(|e| format!("read the database's holder: {e}"))?;
+        let server = serde_json::from_slice::<Holder>(&bytes)
+            .ok()
+            .map(|holder| holder.server)
+            .filter(|server| server != UNCLAIMED_HOLDER);
+        Ok(Some(Claim { server, version }))
+    })
+    .await
+}
+
+/// Records `server` as the holder in place of `read`: the claim read
+/// before, or no holder at all. Unless the holder is still what was read,
+/// it writes nothing and returns false.
+async fn write_claim(
+    remote: &dyn ObjectStore,
+    key: &ObjectPath,
+    read: Option<Claim>,
+    server: &str,
+) -> Result<bool, String> {
+    let holder = Holder {
+        server: server.to_owned(),
+        since_unix_secs: now_unix_secs(),
+    };
+    let body = serde_json::to_vec(&holder).map_err(|e| e.to_string())?;
+    let options = object_store::PutOptions {
+        mode: read.map_or(object_store::PutMode::Create, |claim| {
+            object_store::PutMode::Update(claim.version)
+        }),
+        ..Default::default()
+    };
+    with_deadline(METADATA_TIMEOUT, async {
+        match remote.put_opts(key, body.into(), options).await {
+            Ok(_) => Ok(true),
+            Err(
+                object_store::Error::Precondition { .. }
+                | object_store::Error::AlreadyExists { .. },
+            ) => Ok(false),
+            Err(error) => Err(format!("record the database's holder: {error}")),
         }
     })
-    .await?;
-    Ok(bytes
-        .and_then(|bytes| serde_json::from_slice::<Holder>(&bytes).ok())
-        .map(|holder| holder.server))
+    .await
 }
 
 /// Fails when another server holds the database.
@@ -281,33 +341,45 @@ pub(crate) async fn release_holder(
         return Ok(());
     };
     let remote = store(backup)?;
-    if read_holder(remote.as_ref(), stored).await?.as_deref() != Some(own.as_str()) {
+    let key = ObjectPath::parse(holder_key(stored)).map_err(|e| e.to_string())?;
+    let Some(claim) = read_claim(remote.as_ref(), &key).await? else {
+        return Ok(());
+    };
+    if claim.server.as_deref() != Some(own.as_str()) {
         return Ok(());
     }
-    let key = ObjectPath::parse(holder_key(stored)).map_err(|e| e.to_string())?;
-    with_deadline(METADATA_TIMEOUT, async {
-        match remote.delete(&key).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(error) => Err(format!("release the snapshots of {}: {error}", stored.name)),
-        }
-    })
-    .await
+    // Replaced conditionally: a delete could erase a newer claim made
+    // after the read above.
+    write_claim(remote.as_ref(), &key, Some(claim), UNCLAIMED_HOLDER)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("release the snapshots of {}: {e}", stored.name))
 }
 
+/// Names `server` the holder, replacing the claim just read. The write is
+/// conditional on that claim's version, so two servers claiming at once
+/// produce one winner and one retryable refusal instead of the later
+/// unconditional write silently overwriting the earlier claim.
 async fn claim_holder(
     remote: &dyn ObjectStore,
     stored: &StoredDatabase,
-    own: &str,
+    server: &str,
 ) -> Result<(), String> {
-    put_json_object(
-        remote,
-        &holder_key(stored),
-        &Holder {
-            server: own.to_owned(),
-            since_unix_secs: now_unix_secs(),
-        },
-    )
-    .await
+    let key = ObjectPath::parse(holder_key(stored)).map_err(|e| e.to_string())?;
+    let read = read_claim(remote, &key).await?;
+    if read
+        .as_ref()
+        .is_some_and(|claim| claim.server.as_deref() == Some(server))
+    {
+        return Ok(());
+    }
+    match write_claim(remote, &key, read, server).await? {
+        true => Ok(()),
+        false => Err(format!(
+            "the snapshots holder of {} changed while claiming it; retry",
+            stored.name
+        )),
+    }
 }
 
 fn key_binding(stored: &StoredDatabase, override_key: Option<&str>) -> BackupKeyBinding {
@@ -1164,13 +1236,24 @@ pub(crate) async fn restore(
     let own = state.databases.server_id();
     let previous = match &own {
         Some(own) => {
-            let previous = read_holder(remote.as_ref(), &stored).await?;
+            let key = ObjectPath::parse(holder_key(&stored)).map_err(|e| e.to_string())?;
+            let claim = read_claim(remote.as_ref(), &key).await?;
+            let previous = claim.as_ref().and_then(|claim| claim.server.clone());
             if previous.as_deref() != Some(own.as_str()) {
-                claim_holder(remote.as_ref(), &stored, own)
+                // Conditional on the holder just read: of two restores that
+                // start together on different servers, one claims and the
+                // other stops here.
+                let claimed = write_claim(remote.as_ref(), &key, claim, own)
                     .await
                     .map_err(|e| {
                         format!("record this server as the holder of {}: {e}", stored.name)
                     })?;
+                if !claimed {
+                    return Err(format!(
+                        "Another server claimed {} as this restore started; nothing was changed. Run the restore again once the other one has finished.",
+                        stored.name
+                    ));
+                }
             }
             Some(previous)
         }
@@ -1217,18 +1300,23 @@ pub(crate) async fn restore(
     if let (Err(error), Some(previous)) = (&restored, previous)
         && previous != own
     {
-        let given_back = match &previous {
-            Some(holder) => claim_holder(remote.as_ref(), &stored, holder).await,
-            None => match ObjectPath::parse(holder_key(&stored)) {
-                Ok(key) => {
-                    with_deadline(METADATA_TIMEOUT, async {
-                        remote.delete(&key).await.map_err(|e| e.to_string())
-                    })
-                    .await
+        // Give the claim back only if it is still ours: an unconditional
+        // rewrite or delete here could erase a newer claim another server
+        // made while this restore ran.
+        let given_back = async {
+            let key = ObjectPath::parse(holder_key(&stored)).map_err(|e| e.to_string())?;
+            let current = read_claim(remote.as_ref(), &key).await?;
+            match &current {
+                Some(claim) if claim.server.as_deref() == own.as_deref() => {
+                    let previous = previous.as_deref().unwrap_or(UNCLAIMED_HOLDER);
+                    write_claim(remote.as_ref(), &key, current, previous)
+                        .await
+                        .map(|_| ())
                 }
-                Err(e) => Err(e.to_string()),
-            },
-        };
+                _ => Ok(()),
+            }
+        }
+        .await;
         if let Err(revert) = given_back {
             return Err(format!(
                 "{error} (and the database's previous holder could not be recorded again: {revert})"
@@ -1294,6 +1382,11 @@ async fn restore_from(
         .await
         .map_err(|e| e.to_string())??;
     }
+    // The claim taken before listing can be lost while downloading and
+    // verifying: recheck it before swapping, so a copy another server now
+    // owns does not replace the data.
+    let own = state.databases.server_id();
+    check_holder(remote, stored, own.as_deref()).await?;
 
     let warnings = replace_locked(state, stored, restored).await?;
     tracing::info!(database = %stored.name, snapshot = %manifest.snapshot.id, "Restored database");
@@ -1507,5 +1600,83 @@ mod tests {
             b"tako".repeat(10_000)
         );
         assert_eq!(sha256_file(&input).unwrap().1, 40_000);
+    }
+
+    #[tokio::test]
+    async fn a_stale_claim_cannot_overwrite_a_newer_holder() {
+        let remote = object_store::memory::InMemory::new();
+        let key = ObjectPath::from("_tako/databases/main/1/holder");
+        let claim = |server: &str| {
+            serde_json::to_vec(&Holder {
+                server: server.into(),
+                since_unix_secs: 0,
+            })
+            .unwrap()
+        };
+        remote.put(&key, claim("server-a").into()).await.unwrap();
+
+        // Another server claims after this one read its own claim: the
+        // conditional write loses instead of overwriting the newer holder.
+        let read = read_claim(&remote, &key).await.unwrap().unwrap();
+        assert_eq!(read.server.as_deref(), Some("server-a"));
+        remote.put(&key, claim("server-b").into()).await.unwrap();
+        assert!(
+            !write_claim(&remote, &key, Some(read), "server-a")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            read_claim(&remote, &key)
+                .await
+                .unwrap()
+                .unwrap()
+                .server
+                .as_deref(),
+            Some("server-b")
+        );
+
+        // A claim made where no holder was read loses to one made meanwhile.
+        assert!(!write_claim(&remote, &key, None, "server-c").await.unwrap());
+        assert_eq!(
+            read_claim(&remote, &key)
+                .await
+                .unwrap()
+                .unwrap()
+                .server
+                .as_deref(),
+            Some("server-b")
+        );
+
+        // Unchanged, the claim is given back as (none), which reads as no holder.
+        let read = read_claim(&remote, &key).await.unwrap().unwrap();
+        assert!(
+            write_claim(&remote, &key, Some(read), UNCLAIMED_HOLDER)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            read_claim(&remote, &key).await.unwrap().unwrap().server,
+            None
+        );
+
+        // An unreadable holder names no server, but its version still
+        // conditions an overwrite.
+        remote.put(&key, b"not json".to_vec().into()).await.unwrap();
+        let read = read_claim(&remote, &key).await.unwrap().unwrap();
+        assert_eq!(read.server, None);
+        assert!(
+            write_claim(&remote, &key, Some(read), "server-a")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            read_claim(&remote, &key)
+                .await
+                .unwrap()
+                .unwrap()
+                .server
+                .as_deref(),
+            Some("server-a")
+        );
     }
 }

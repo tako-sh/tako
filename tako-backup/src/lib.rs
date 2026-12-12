@@ -644,20 +644,8 @@ impl Replica {
         stream::iter(segments)
             .map(|(segment, key)| {
                 let spool = spool.clone();
-                async move {
-                    let bytes = self
-                        .store
-                        .get_opts(&key, GetOptions::default())
-                        .await?
-                        .bytes()
-                        .await?;
-                    tokio::task::spawn_blocking(move || -> Result<()> {
-                        let mut writer = spool.create(&segment)?;
-                        writer.write_all(&bytes)?;
-                        writer.commit()
-                    })
-                    .await?
-                }
+                let store = self.store.clone();
+                async move { Self::download_segment(store, key, spool, segment).await }
             })
             .buffer_unordered(DOWNLOADS)
             .try_collect::<Vec<()>>()
@@ -665,6 +653,37 @@ impl Replica {
         let last = plan.last().context("empty restore plan")?.segment;
         let header = *terse_ltx::Decoder::new(spool.open(&last)?)?.header();
         Ok(u64::from(header.commit) * u64::from(header.page_size))
+    }
+
+    /// Streams one segment from the remote store into the spool, chunk by
+    /// chunk. A level-9 base segment is the size of the whole database:
+    /// collecting it in memory (times up to `DOWNLOADS` concurrent) OOMs
+    /// the restoring server, which serves every other app too.
+    async fn download_segment(
+        store: Arc<dyn ObjectStore>,
+        key: ObjectPath,
+        spool: FileStore,
+        segment: Segment,
+    ) -> Result<()> {
+        let mut stream = store
+            .get_opts(&key, GetOptions::default())
+            .await?
+            .into_stream();
+        let mut writer = Some(spool.create(&segment)?);
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            let current = writer.take().expect("writer restored every chunk");
+            writer = Some(
+                tokio::task::spawn_blocking(move || -> Result<Box<dyn SegmentWriter>> {
+                    let mut current = current;
+                    current.write_all(&bytes)?;
+                    Ok(current)
+                })
+                .await??,
+            );
+        }
+        let writer = writer.expect("writer restored every chunk");
+        tokio::task::spawn_blocking(move || writer.commit()).await?
     }
 
     /// Restores transaction `txid` to `output`, which must not exist, from

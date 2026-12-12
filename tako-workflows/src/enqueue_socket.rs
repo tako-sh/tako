@@ -700,7 +700,7 @@ fn handle_command(
             result,
             ..
         } => match db.save_step(&id, &worker_id, &step_name, &result) {
-            Ok(()) => Response::ok(serde_json::json!({})),
+            Ok(stored) => Response::ok(serde_json::json!({"result": stored})),
             Err(e) => e.into_socket_error("save_step").into(),
         },
         Command::GetRunResult { name, id, .. } => match db.result(&name, &id) {

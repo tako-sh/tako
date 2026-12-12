@@ -54,7 +54,16 @@
       },
       "reply": {
         "status": "ok",
-        "data": {}
+        "data": {
+          "result": {
+            "timeoutAt": {
+              "$var": "timeout_at",
+              "is": {
+                "$ms_from_now": [599000, 600000]
+              }
+            }
+          }
+        }
       }
     },
     {

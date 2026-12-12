@@ -445,15 +445,25 @@ fn parse_duration(value: &Value) -> Result<Duration, String> {
     let text = value
         .as_str()
         .ok_or("update_config.monitor must be a duration")?;
+    let seconds = duration_seconds(text, "Invalid update monitor duration")?;
+    if !seconds.is_finite() || !(0.0..=120.0).contains(&seconds) {
+        return Err("update_config.monitor must be between 0s and 2m".into());
+    }
+    Ok(Duration::from_secs_f64(seconds))
+}
+
+/// Parses a compose-go normalized duration string ("1m30s") into seconds.
+fn duration_seconds(text: &str, invalid: &str) -> Result<f64, String> {
+    if text.is_empty() {
+        return Err(invalid.to_owned());
+    }
     let mut rest = text;
     let mut seconds = 0.0f64;
     while !rest.is_empty() {
         let end = rest
             .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .ok_or("Invalid update monitor duration")?;
-        let count: f64 = rest[..end]
-            .parse()
-            .map_err(|_| "Invalid update monitor duration")?;
+            .ok_or_else(|| invalid.to_owned())?;
+        let count: f64 = rest[..end].parse().map_err(|_| invalid.to_owned())?;
         rest = &rest[end..];
         let (unit, multiplier) = [
             ("ms", 0.001),
@@ -466,14 +476,29 @@ fn parse_duration(value: &Value) -> Result<Duration, String> {
         ]
         .into_iter()
         .find(|(unit, _)| rest.starts_with(unit))
-        .ok_or("Invalid update monitor duration")?;
+        .ok_or_else(|| invalid.to_owned())?;
         seconds += count * multiplier;
         rest = &rest[unit.len()..];
     }
-    if !seconds.is_finite() || !(0.0..=120.0).contains(&seconds) {
-        return Err("update_config.monitor must be between 0s and 2m".into());
+    Ok(seconds)
+}
+
+/// A service's stop grace period in seconds, bounded well under the fixed
+/// 300s stop timeout in engine.rs: a grace period past that timeout kills
+/// the Docker CLI mid-stop, aborts the rollout, and still lets the
+/// predecessor exit at grace expiry after rollback reported it restored.
+pub(crate) fn grace_period_seconds(value: &Value) -> Result<f64, String> {
+    let seconds = match value {
+        Value::String(text) => duration_seconds(text, "Invalid stop_grace_period duration")?,
+        Value::Number(number) => number
+            .as_f64()
+            .ok_or("Invalid stop_grace_period duration")?,
+        _ => return Err("stop_grace_period must be a duration".into()),
+    };
+    if !seconds.is_finite() || !(0.0..=240.0).contains(&seconds) {
+        return Err("stop_grace_period must be between 0s and 4m".into());
     }
-    Ok(Duration::from_secs_f64(seconds))
+    Ok(seconds)
 }
 
 fn mounted_input_hash<'a>(

@@ -442,6 +442,80 @@ async fn new_streams_beyond_the_limit_are_refused() {
     pipeline(&h, Value::Null, vec![execute("SELECT 1")]).await;
 }
 
+#[tokio::test]
+async fn committed_writes_are_reported_when_the_stream_limit_is_hit() {
+    let h = harness(HostConfig {
+        max_streams_per_database: 1,
+        ..HostConfig::default()
+    });
+    let setup = pipeline(&h, Value::Null, vec![execute("CREATE TABLE t (x)")]).await;
+    // Occupy the only stream slot.
+    let begin = pipeline(&h, setup["baton"].clone(), vec![execute("BEGIN")]).await;
+    assert!(begin["baton"].is_string(), "{begin}");
+    // A new stream-holding pipeline whose autocommit write commits but whose
+    // stream cannot be retained (limit) must still report its results: a
+    // refusal would invite a retry that applies the insert twice.
+    let (status, body) = post(
+        &h,
+        "/v3/pipeline",
+        json!({"baton": null, "requests": [execute("INSERT INTO t VALUES (2)"), execute("BEGIN")]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"].as_array().unwrap().len(), 2, "{body}");
+    assert!(body["baton"].is_null(), "{body}");
+    let counted = pipeline(&h, Value::Null, vec![execute("SELECT x FROM t")]).await;
+    assert_eq!(
+        rows(&counted["results"][0]),
+        &json!([[{"type": "integer", "value": "2"}]])
+    );
+}
+
+#[tokio::test]
+async fn committed_batch_and_sequence_steps_are_reported_when_the_stream_limit_is_hit() {
+    let h = harness(HostConfig {
+        max_streams_per_database: 1,
+        ..HostConfig::default()
+    });
+    let setup = pipeline(&h, Value::Null, vec![execute("CREATE TABLE t (x)")]).await;
+    pipeline(&h, setup["baton"].clone(), vec![execute("BEGIN")]).await;
+    // One batch request whose INSERT commits mid-batch but which ends inside
+    // a transaction: retention fails (limit), yet the committed insert must
+    // be reported, not refused for a retry that would apply it twice.
+    let steps = vec![
+        json!({"stmt": {"sql": "INSERT INTO t VALUES (3)"}}),
+        json!({"stmt": {"sql": "BEGIN"}}),
+    ];
+    let (status, body) = post(
+        &h,
+        "/v3/pipeline",
+        json!({"baton": null, "requests": [{"type": "batch", "batch": {"steps": steps}}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["baton"].is_null(), "{body}");
+    let result = &body["results"][0]["response"]["result"];
+    assert_eq!(result["step_errors"], json!([null, null]), "{body}");
+    assert!(result["step_results"][0].is_object(), "{body}");
+    // Same for a sequence whose INSERT commits before its BEGIN.
+    let (status, body) = post(
+        &h,
+        "/v3/pipeline",
+        json!({"baton": null, "requests": [{"type": "sequence", "sql": "INSERT INTO t VALUES (4); BEGIN;"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["baton"].is_null(), "{body}");
+    let counted = pipeline(&h, Value::Null, vec![execute("SELECT x FROM t")]).await;
+    assert_eq!(
+        rows(&counted["results"][0]),
+        &json!([
+            [{"type": "integer", "value": "3"}],
+            [{"type": "integer", "value": "4"}]
+        ])
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cursors_whose_client_stops_reading_give_up_their_slot() {
     let h = harness(HostConfig {
@@ -906,10 +980,12 @@ async fn a_batch_stops_once_its_step_results_reach_the_response_limit() {
     assert!(stopped > 0 && stopped < 199, "stopped at step {stopped}");
     assert!(result["step_results"][stopped + 1].is_null());
     let rows = pipeline(&h, Value::Null, vec![execute("SELECT count(*) FROM t")]).await;
+    // The failing step rolled back (its insert is not committed behind the
+    // reported error), and the steps after it did not run.
     assert_eq!(
         rows["results"][0]["response"]["result"]["rows"][0][0]["value"],
-        (stopped + 1).to_string(),
-        "the steps after it did not run"
+        stopped.to_string(),
+        "the steps after the failing step did not run"
     );
 }
 
