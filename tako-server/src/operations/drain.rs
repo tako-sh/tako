@@ -433,7 +433,7 @@ impl crate::ServerState {
             self.routes.write().remove_app_routes(&name);
             self.cold_start.reset(&name);
         }
-        if let Err(error) = self.restore_apps_from_state_store(true).await {
+        if let Err(error) = self.resume_apps_from_state_store().await {
             let cleanup = self.retry_runtime_drain().await;
             return Err(format!(
                 "Server remains drained; restore failed: {error}; cleanup completed: {}",

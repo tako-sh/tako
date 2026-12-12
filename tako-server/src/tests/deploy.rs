@@ -188,7 +188,7 @@ server.serve_forever()
     state.app_manager.shutdown_all().await;
     drop(state);
     let restarted = open_server();
-    restarted.restore_apps_from_state_store(true).await.unwrap();
+    restarted.resume_apps_from_state_store().await.unwrap();
     let restored = restarted.app_manager.get_app(app_id).unwrap();
     assert_eq!(restored.version(), "v1");
     assert_eq!(restored.config.read().secrets["secret"], "v1");

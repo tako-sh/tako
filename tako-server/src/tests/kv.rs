@@ -797,24 +797,7 @@ async fn release_commands_reach_their_kv_stores_through_the_internal_socket() {
         json: "true".into(),
         ttl_ms: None,
     };
-    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-    let mut bytes = serde_json::to_vec(&Command::Kv {
-        app: app.to_owned(),
-        token: token.clone(),
-        request,
-    })
-    .unwrap();
-    bytes.push(b'\n');
-    stream.write_all(&bytes).await.unwrap();
-    let mut line = String::new();
-    tokio::io::BufReader::new(stream)
-        .read_line(&mut line)
-        .await
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&line).unwrap()["status"],
-        "ok"
-    );
+    socket_request(Path::new(socket), app, &token, request).await;
     std::fs::write(release_dir.join("done"), "").unwrap();
 
     match release.await.unwrap() {
@@ -831,4 +814,189 @@ async fn release_commands_reach_their_kv_stores_through_the_internal_socket() {
         "{}",
         error.message
     );
+}
+
+async fn socket_request(socket: &Path, app: &str, token: &str, request: KvRequest) -> Value {
+    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let mut bytes = serde_json::to_vec(&Command::Kv {
+        app: app.to_owned(),
+        token: token.to_owned(),
+        request,
+    })
+    .unwrap();
+    bytes.push(b'\n');
+    stream.write_all(&bytes).await.unwrap();
+    let mut line = String::new();
+    tokio::io::BufReader::new(stream)
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    let response = serde_json::from_str::<Value>(&line).unwrap();
+    assert_eq!(response["status"], "ok");
+    response["data"].clone()
+}
+
+#[tokio::test]
+async fn standby_borrows_primary_sdk_sockets_until_it_opens_the_stores() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = TempDir::new().unwrap();
+    let primary = state(&temp);
+    create(&primary, "shop", DatabaseEngine::Sqlite).await;
+    create(&primary, "sessions", DatabaseEngine::Kv).await;
+    let app = "web/production";
+    let release = crate::release::app_release_root(temp.path(), app, "v1");
+    std::fs::create_dir_all(&release).unwrap();
+    std::fs::write(
+        release.join("app.json"),
+        json!({
+            "protocol_version": tako_core::PROTOCOL_VERSION,
+            "release_kind": "container",
+            "container_image_id": format!("sha256:{}", "a".repeat(64)),
+            "container_options": {"sdk":true}, "idle_timeout":300,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    retain_test_release(&release);
+    let mut config = AppConfig {
+        name: "web".into(),
+        environment: "production".into(),
+        version: "v1".into(),
+        path: release,
+        stopped: true,
+        ..Default::default()
+    };
+    config.databases = primary
+        .databases
+        .prepare_bindings(
+            &HashMap::new(),
+            HashMap::from([
+                ("main".into(), binding("shop", DatabaseEngine::Sqlite)),
+                ("auth".into(), binding("sessions", DatabaseEngine::Kv)),
+            ]),
+            &config,
+        )
+        .unwrap();
+    primary.databases.apply_bindings(app, &[&config.databases]);
+    primary.prepare_container_sdk(&mut config).unwrap();
+    primary
+        .state_store
+        .commit_deployment(&config, &[], None, None)
+        .unwrap();
+
+    // A second app is transitioning to Compose. The primary still owns
+    // that rollout while the standby starts.
+    let pending_app = "api/production";
+    let pending_path = crate::release::app_release_root(temp.path(), pending_app, "v1");
+    std::fs::create_dir_all(&pending_path).unwrap();
+    std::fs::copy(config.path.join("app.json"), pending_path.join("app.json")).unwrap();
+    retain_test_release(&pending_path);
+    let pending = AppConfig {
+        name: "api".into(),
+        environment: "production".into(),
+        version: "v1".into(),
+        path: pending_path,
+        stopped: true,
+        ..Default::default()
+    };
+    primary.state_store.upsert_app(&pending, &[]).unwrap();
+    let project = tako_compose::production_project(
+        &crate::release::app_runtime_data_paths(temp.path(), pending_app).app,
+    );
+    primary
+        .state_store
+        .begin_compose_deployment(pending_app, &project)
+        .unwrap();
+
+    let mount = config.sdk_socket_dir.as_ref().unwrap();
+    let shared = primary.workflows.socket_path();
+    let internal = mount.join("internal.sock");
+    let sql = mount.join("db.sock");
+    let inodes = || [&shared, &internal, &sql].map(|p| p.metadata().unwrap().ino());
+    let before = inodes();
+    let standby = Arc::new(
+        ServerState::new_with_runtime(
+            temp.path().into(),
+            primary.cert_manager.clone(),
+            None,
+            empty_challenge_tokens(),
+            ServerRuntimeConfig {
+                standby: true,
+                ..ServerRuntimeConfig::for_defaults(temp.path().into())
+            },
+        )
+        .unwrap(),
+    );
+    standby.ensure_internal_socket_started().unwrap();
+    standby.restore_from_state_store().await.unwrap();
+    assert!(standby.app_manager.get_app(pending_app).is_none());
+    assert_eq!(
+        standby.state_store.pending_compose_deployments().unwrap(),
+        vec![(pending_app.to_owned(), project)]
+    );
+    primary
+        .state_store
+        .clear_compose_deployment(pending_app)
+        .unwrap();
+    let restored = standby.app_manager.get_app(app).unwrap();
+    assert_eq!(restored.config.read().sdk_socket_dir.as_ref(), Some(mount));
+    assert!(standby.workflows.pinned_socket_path(app).is_none());
+    assert_eq!(inodes(), before);
+
+    let query = || async {
+        let status = reqwest::Client::builder()
+            .no_proxy()
+            .unix_socket(sql.clone())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .post("http://localhost/v3/pipeline")
+            .bearer_auth(&config.databases["main"].token)
+            .json(&json!({"requests":[{"type":"execute","stmt":{"sql":"select 1"}}]}))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, reqwest::StatusCode::OK);
+    };
+    let token = &config.databases["auth"].token;
+    query().await;
+    socket_request(
+        &internal,
+        app,
+        token,
+        KvRequest::Put {
+            key: "ready".into(),
+            json: "true".into(),
+            ttl_ms: None,
+        },
+    )
+    .await;
+    assert_eq!(get(&primary, "sessions", "ready").await, json!("true"));
+
+    primary.shutdown_runtime(Duration::ZERO).await;
+    standby.promote_standby_services().await.unwrap();
+    assert!(standby.app_manager.get_app(pending_app).is_some());
+    assert_eq!(
+        standby.workflows.pinned_socket_path(app).as_ref(),
+        Some(&internal)
+    );
+    query().await;
+    assert_eq!(
+        socket_request(
+            &internal,
+            app,
+            token,
+            KvRequest::Get {
+                key: "ready".into()
+            }
+        )
+        .await,
+        json!("true")
+    );
+    let promoted = inodes();
+    standby.promote_standby_services().await.unwrap();
+    assert_eq!(inodes(), promoted);
+    standby.shutdown_runtime(Duration::ZERO).await;
 }

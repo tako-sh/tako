@@ -269,6 +269,9 @@ impl ServerState {
     }
 
     pub(crate) fn ensure_internal_socket_started(&self) -> Result<(), StateStoreError> {
+        if !self.owns_sdk_sockets() {
+            return Ok(());
+        }
         self.workflows
             .start_socket()
             .map_err(|error| StateStoreError::InvalidData(error.to_string()))

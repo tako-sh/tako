@@ -456,6 +456,11 @@ impl crate::ServerState {
         let project = tako_compose::production_project(&data.app);
         let directory =
             crate::compose_runtime::prepare_socket_dir(&self.runtime.data_dir, &project)?;
+        // Standby containers use the primary's listeners through the same
+        // mount. Republishing either path would steal live SQL or KV calls.
+        if !self.owns_sdk_sockets() {
+            return Ok(directory);
+        }
         self.workflows
             .start_pinned_socket(app, &directory.join(tako_compose::SDK_SOCKET_FILE), 0o666)
             .map_err(|e| format!("Could not start the app internal socket: {e}"))?;

@@ -271,7 +271,7 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         // One app that cannot start must not keep the server, and so every
         // other app and the management API, down: it stays in the error
         // state with its last error until a deploy or start fixes it.
-        state.restore_from_state_store().await
+        state.restore_at_startup(recovery_mode).await
     }) {
         tracing::error!("Failed to restore server state: {}", e);
         return Err(e.into());

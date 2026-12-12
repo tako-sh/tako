@@ -223,7 +223,7 @@ impl ServerState {
             }));
         }
 
-        if tokio::runtime::Handle::try_current().is_ok() {
+        if !runtime.standby && tokio::runtime::Handle::try_current().is_ok() {
             workflows
                 .start_socket()
                 .map_err(|error| StateStoreError::InvalidData(error.to_string()))?;

@@ -754,6 +754,17 @@ impl ServerState {
         }
     }
 
+    /// A standby restores the same mount paths as the primary. Its copy of
+    /// the SQL and KV hosts stays closed until in-process promotion. Native
+    /// promotion instead launches a fresh primary without the standby flag.
+    pub(crate) fn owns_sdk_sockets(&self) -> bool {
+        !self.runtime.standby
+            || self
+                .databases
+                .started
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Starts what needs the network: other servers' addresses, grants for
     /// apps on other servers, the peer listener, and snapshots. A promoted
     /// standby runs this, with [`Self::open_databases`], on promotion.

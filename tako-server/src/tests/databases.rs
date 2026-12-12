@@ -447,7 +447,7 @@ async fn committed_replay_bindings_survive_restart_without_authorizing_applicati
         keep_snapshots: false,
     };
     assert!(error(&restored, delete()).await.contains(&scope));
-    restored.restore_apps_from_state_store(true).await.unwrap();
+    restored.resume_apps_from_state_store().await.unwrap();
     assert_eq!(
         restored.channel_replay_database(APP).unwrap().unwrap(),
         connection

@@ -1,23 +1,61 @@
 use super::*;
+use crate::operations::RecoveryMode;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Restore {
+    Startup(RecoveryMode),
+    Promotion,
+    Resume,
+}
 
 impl ServerState {
+    #[cfg(test)]
     pub async fn restore_from_state_store(&self) -> Result<(), StateStoreError> {
-        if self.is_draining() {
-            return Ok(());
-        }
-        self.restore_apps_from_state_store(false).await
+        self.restore_at_startup(if self.runtime.standby {
+            RecoveryMode::Standby
+        } else {
+            RecoveryMode::Primary
+        })
+        .await
     }
 
-    pub(crate) async fn restore_apps_from_state_store(
+    pub(crate) async fn restore_at_startup(
         &self,
-        strict: bool,
+        mode: RecoveryMode,
     ) -> Result<(), StateStoreError> {
+        self.restore_apps(Restore::Startup(mode)).await
+    }
+
+    pub(crate) async fn restore_deferred_apps(&self) -> Result<(), StateStoreError> {
+        self.restore_apps(Restore::Promotion).await
+    }
+
+    pub(crate) async fn resume_apps_from_state_store(&self) -> Result<(), StateStoreError> {
+        self.restore_apps(Restore::Resume).await
+    }
+
+    async fn restore_apps(&self, mode: Restore) -> Result<(), StateStoreError> {
+        let strict = mode == Restore::Resume;
+        if !strict && self.is_draining() {
+            return Ok(());
+        }
         let mut errors = Vec::new();
         // Interrupted Compose deployments whose candidates could not be
         // removed. Their app is not started over containers left running.
         let mut pending_cleanup_errors = HashMap::new();
-        let apps = self.state_store.load_apps()?;
-        for (app, project) in self.state_store.pending_compose_deployments()? {
+        let mut apps = self.state_store.load_apps()?;
+        let mut pending = self.state_store.pending_compose_deployments()?;
+        if !self.owns_sdk_sockets() {
+            // The primary may still be rolling out these projects. Even
+            // reconciling their committed versions could remove candidates.
+            apps.retain(|app| {
+                !pending
+                    .iter()
+                    .any(|(id, _)| *id == app.config.deployment_id())
+            });
+            pending.clear();
+        }
+        for (app, project) in pending {
             self.restore_failures.write().remove(&app);
             let existing = apps
                 .iter()
@@ -57,6 +95,15 @@ impl ServerState {
                     }
                 }
             }
+        }
+        if mode == Restore::Promotion {
+            // Re-read deferred releases after the handover, preserving
+            // already restored apps and their running instances.
+            apps.retain(|app| {
+                self.app_manager
+                    .get_app(&app.config.deployment_id())
+                    .is_none()
+            });
         }
         if apps.is_empty() {
             if strict && !errors.is_empty() {
@@ -122,7 +169,10 @@ impl ServerState {
                 errors.push(format!("{app_name}: {e}"));
                 HashMap::new()
             });
-            if matches!(config.launch, crate::instances::AppLaunch::Container { .. })
+            // The data-directory label covers every process's containers.
+            // Only a cold start can treat all of them as orphans.
+            if mode == Restore::Startup(RecoveryMode::Primary)
+                && matches!(config.launch, crate::instances::AppLaunch::Container { .. })
                 && let Some(path) = config.env_vars.get(crate::release::TAKO_APP_DATA_DIR_ENV)
                 && let Err(error) = crate::container_runtime::cleanup_app_containers(path).await
             {
@@ -250,7 +300,7 @@ impl ServerState {
                         {
                             tracing::warn!(app = %app_name, %error, "Could not finalize restored release");
                         }
-                        if config.compose.is_some() {
+                        if config.compose.is_some() && self.owns_sdk_sockets() {
                             self.state_store.clear_compose_deployment(&app_name)?;
                         }
                         tracing::info!(app = %app_name, "Restored and started app");
