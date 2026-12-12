@@ -104,13 +104,19 @@ impl crate::ServerState {
             .stop(app_name, Duration::from_secs(120))
             .await;
 
-        match self.app_manager.stop_app_locked(&app).await {
-            Ok(()) => Response::ok(serde_json::json!({
-                "status": "stopped",
-                "app": app_name
-            })),
-            Err(e) => Response::error(format!("Stop failed: {}", e)),
+        if let Err(error) = self.app_manager.stop_app_locked(&app).await {
+            return Response::error(format!("Stop failed: {error}"));
         }
+        if !previous.http_generation.is_empty()
+            && let Some(path) = previous.env_vars.get(crate::release::TAKO_APP_DATA_DIR_ENV)
+            && let Err(error) = crate::container_runtime::cleanup_app_containers(path).await
+        {
+            return Response::error(format!("Stop failed: {error}"));
+        }
+        Response::ok(serde_json::json!({
+            "status": "stopped",
+            "app": app_name
+        }))
     }
 
     pub(crate) async fn scale_app(
@@ -316,18 +322,41 @@ impl crate::ServerState {
                 return Response::error(format!("Delete failed: {}", e));
             }
         }
+        // A failed restore or interrupted first deployment can leave no
+        // in-memory app. Resolve ownership from durable state before removing
+        // the files backing any detached HTTP or worker container.
+        let owns_http = match self.state_store.load_apps() {
+            Ok(apps) => apps.iter().any(|stored| {
+                stored.config.deployment_id() == app_name
+                    && !stored.config.http_generation.is_empty()
+            }),
+            Err(error) => return Response::error(format!("Delete failed: {error}")),
+        };
+        let pending_http = match self.state_store.pending_http_deployments() {
+            Ok(entries) => entries.iter().any(|(name, _)| name == app_name),
+            Err(error) => return Response::error(format!("Delete failed: {error}")),
+        };
+        if (owns_http || pending_http)
+            && let Err(error) = crate::container_runtime::cleanup_app_containers(
+                &app_root.join("data/app").to_string_lossy(),
+            )
+            .await
+        {
+            return Response::error(format!("Delete failed: {error}"));
+        }
         if owns_compose {
             if let Err(error) =
                 tako_compose::remove_app_containers(&app_root.join("data/app")).await
             {
                 return Response::error(format!("Delete failed: {error}"));
             }
-            self.retire_compose_socket(app_name).await;
-            let project = tako_compose::production_project(&app_root.join("data/app"));
-            let _ = std::fs::remove_dir_all(
-                crate::compose_runtime::socket_root(&self.runtime.data_dir).join(project),
-            );
         }
+        self.retire_sdk_socket(app_name).await;
+        // Remove a stale directory even if this process never restored the app.
+        let project = tako_compose::production_project(&app_root.join("data/app"));
+        let _ = std::fs::remove_dir_all(
+            crate::compose_runtime::socket_root(&self.runtime.data_dir).join(project),
+        );
         self.app_manager.remove_app(app_name);
         self.databases.remove_bindings(app_name);
         if let Ok(scope) = crate::native_channel_client::app_scope(app_name) {
@@ -352,7 +381,9 @@ impl crate::ServerState {
         }
         self.channel_credentials_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        if let Err(e) = std::fs::remove_dir_all(&app_root)
+        let removed = std::fs::remove_dir_all(&app_root);
+        self.request_image_gc();
+        if let Err(e) = removed
             && e.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(

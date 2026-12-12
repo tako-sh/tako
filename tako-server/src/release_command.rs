@@ -7,8 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-#[cfg(unix)]
-use tako_spawn::ProcessIsolation;
+#[cfg(test)]
 use tokio::process::Command as TokioCommand;
 
 /// Hard cap on a single release-command invocation. The deploy flow
@@ -30,106 +29,66 @@ impl ReleaseCommandOutcome {
 }
 
 pub async fn run(
-    command_line: &str,
+    name: &str,
+    args: &[String],
     cwd: &Path,
     env: &HashMap<String, String>,
-    #[cfg(unix)] isolation: Option<ProcessIsolation>,
 ) -> Result<ReleaseCommandOutcome, String> {
-    run_with_timeout(
-        command_line,
-        cwd,
-        env,
-        RELEASE_COMMAND_TIMEOUT,
-        #[cfg(unix)]
-        isolation,
-    )
-    .await
+    use tako_oci::client;
+    use tokio::io::AsyncReadExt;
+    crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
+    let mut args = args.to_vec();
+    if !cwd.is_dir() || !args.contains(&format!("--name={name}")) {
+        return Err("Invalid release hook context".into());
+    }
+    let env = tako_compose::service_env::prepare(&mut args, env)?;
+    let id = client::create(&args, &env, true).await?;
+    let result=async {
+        client::start(&id).await?;
+        let exit=tokio::select!{
+            result=tokio::time::timeout(RELEASE_COMMAND_TIMEOUT,client::wait(&id))=>result.ok().transpose()?,
+            ()=crate::process_output::cancelled()=>return Err("Release hook cancelled during drain".to_owned()),
+        };
+        if exit.is_none(){client::stop(&id,10).await?;}
+        async fn output(id:&str,stderr:bool)->Result<String,String>{
+            let mut log=client::log_stream(id,stderr,false).await?;
+            let mut bytes=Vec::new();
+            log.read_to_end(&mut bytes).await.map_err(|e|e.to_string())?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        Ok(ReleaseCommandOutcome{exit_code:exit,stdout:output(&id,false).await?,stderr:output(&id,true).await?,timed_out:exit.is_none()})
+    }.await;
+    if result.is_err() {
+        client::stop(&id, 10).await?;
+    }
+    client::remove(&id).await?;
+    result
 }
 
-async fn run_with_timeout(
-    command_line: &str,
+#[cfg(test)]
+pub(crate) async fn run_fixture(
+    hook: &[String],
     cwd: &Path,
     env: &HashMap<String, String>,
-    timeout_duration: Duration,
-    #[cfg(unix)] isolation: Option<ProcessIsolation>,
 ) -> Result<ReleaseCommandOutcome, String> {
-    let mut cmd = TokioCommand::new("sh");
-    cmd.args(["-c", command_line]);
-    run_command(
-        cmd,
-        cwd,
-        env,
-        timeout_duration,
-        #[cfg(unix)]
-        isolation,
-        #[cfg(unix)]
-        None,
-    )
-    .await
+    let mut cmd = TokioCommand::new(&hook[0]);
+    cmd.args(&hook[1..]).current_dir(cwd).env_clear().envs(env);
+    run_command(cmd, RELEASE_COMMAND_TIMEOUT).await
 }
 
-#[cfg(unix)]
-pub async fn run_executable(
-    command: &[String],
-    cwd: &Path,
-    env: &HashMap<String, String>,
-    payload: Vec<u8>,
-    isolation: ProcessIsolation,
-) -> Result<ReleaseCommandOutcome, String> {
-    let (executable, args) = command.split_first().ok_or("Release command is empty")?;
-    let mut cmd = TokioCommand::new(executable);
-    cmd.args(args);
-    let (read, _writer) = tako_spawn::create_payload_pipe(payload)
-        .map_err(|error| format!("Could not create release hook bootstrap pipe: {error}"))?;
-    run_command(
-        cmd,
-        cwd,
-        env,
-        RELEASE_COMMAND_TIMEOUT,
-        Some(isolation),
-        Some(read),
-    )
-    .await
-}
-
+#[cfg(test)]
 async fn run_command(
     mut cmd: TokioCommand,
-    cwd: &Path,
-    env: &HashMap<String, String>,
     timeout_duration: Duration,
-    #[cfg(unix)] isolation: Option<ProcessIsolation>,
-    #[cfg(unix)] bootstrap: Option<std::os::fd::OwnedFd>,
 ) -> Result<ReleaseCommandOutcome, String> {
     crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    cmd.process_group(0);
-    cmd.current_dir(cwd)
-        .env_clear()
-        .envs(env)
+    cmd.process_group(0)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    unsafe {
-        use std::os::fd::AsRawFd;
-        let descriptor = bootstrap.as_ref().map(AsRawFd::as_raw_fd);
-        cmd.pre_exec(move || {
-            if let Some(fd) = descriptor {
-                tako_spawn::inherit_fd(fd, 3)?;
-            }
-            if let Some(isolation) = &isolation {
-                tako_spawn::install_process_isolation(isolation)?;
-            }
-            Ok(())
-        });
-    }
-
     let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn release command: {e}"))?;
-
-    #[cfg(unix)]
-    drop(bootstrap);
     let output = crate::process_output::capture(child, Some(timeout_duration))
         .await
         .map_err(|e| format!("Failed to collect release command output: {e}"))?;
@@ -146,6 +105,20 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use tempfile::TempDir;
+
+    async fn run(
+        script: &str,
+        cwd: &Path,
+        env: &HashMap<String, String>,
+        timeout: Option<Duration>,
+    ) -> Result<ReleaseCommandOutcome, String> {
+        let mut cmd = TokioCommand::new("sh");
+        cmd.args(["-c", script])
+            .current_dir(cwd)
+            .env_clear()
+            .envs(env);
+        run_command(cmd, timeout.unwrap_or(RELEASE_COMMAND_TIMEOUT)).await
+    }
 
     #[tokio::test]
     async fn noisy_binary_output_keeps_bounded_tails_and_status() {
@@ -225,12 +198,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let marker = dir.path().join("marker.txt");
         let command = format!("sleep 0.2; touch {}", marker.display());
-        let outcome = run_with_timeout(
+        let outcome = run(
             &command,
             dir.path(),
             &empty_env(),
-            Duration::from_millis(25),
-            None,
+            Some(Duration::from_millis(25)),
         )
         .await
         .unwrap();
@@ -253,25 +225,5 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome.stdout, "EMPTY");
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn applies_release_command_umask() {
-        let dir = TempDir::new().unwrap();
-        let isolation = ProcessIsolation {
-            resource_limits: tako_spawn::ResourceLimits {
-                open_files: None,
-                processes: None,
-                address_space_bytes: None,
-            },
-            umask: Some(0o027),
-            ..Default::default()
-        };
-        let outcome = run("umask", dir.path(), &empty_env(), Some(isolation))
-            .await
-            .unwrap();
-        assert!(outcome.succeeded());
-        assert_eq!(outcome.stdout.trim(), "0027");
     }
 }

@@ -96,21 +96,25 @@ tako network server list
 
 Tako resolves `main` from `tako.toml`, then the runtime manifest field such as `package.json` `main`, then the preset. If none resolve, deploy and dev fail with guidance.
 
-For JS frameworks, make sure your preset matches the build output. TanStack Start expects `dist/server/tako-entry.mjs`. The Next.js Dockerfile should build and serve `.next/tako-entry.mjs` through the Node.js SDK entrypoint. Those files are emitted by the corresponding Tako adapters/plugins.
+Check the framework build output. TanStack Start should emit `dist/server/tako-entry.mjs` before Bun compiles the app. For [Next.js](/nextjs/), check that the Dockerfile builds and serves `.next/tako-entry.mjs` through the Node.js SDK entrypoint. Remove `runtime = "node"` and `preset = "nextjs"` from older configs and set `container = "Dockerfile"` and a local `dev` command.
+
+A generated Bun image has no Bun CLI or dependency tree. For missing files, check `[build].include` and the paths your app reads under `/app`. If startup requires a package script or a runtime flag, supply a [Dockerfile](/dockerfile/).
 
 ## Container Release Does Not Start
 
-Standalone container releases require rootless Podman on the target server. The Linux server installer installs Podman, and server upgrades install it when missing. The `tako-podman-runtime.service` unit initializes the rootless namespace used by the server.
+On the server, run these checks in the service account's login session. The runtime must be reachable through its private socket.
 
-If Podman reports insufficient UIDs or GIDs, check `getsubids tako` and `getsubids -g tako` on the host. For an existing Tako service account without mappings, assign unused subordinate UID and GID ranges using your distribution's account tools, then restart `tako-podman-runtime.service`. Use the configured service account name if it differs from `tako`.
+```bash
+systemctl --user is-active tako-runtime-anchor.service tako-runtime-network.service tako-runtime.service
+tako-server runtime-ctl check
+journalctl --user -u tako-runtime-anchor.service -u tako-runtime-network.service -u tako-runtime.service -n 50 --no-pager
+```
 
-The container must:
+For missing subordinate IDs, check `getsubids tako` and `getsubids -g tako` on the host. Substitute the configured service account name. A new account needs at least 65,536 unused IDs in each file. Preserve existing mappings because persistent file ownership depends on them. For an earlier Podman installation, follow the [migration guide](/deployment/#upgrade-an-existing-application).
 
-- Listen on `HOST=0.0.0.0` and `PORT=3000`.
-- Use a Tako SDK so `/status` handles the internal health probe.
-- Read secrets and storage bindings through SDK bootstrap, not individual env vars.
-
-In v0, container HTTP instances do not receive fd 3, fd 4, or the internal socket. They do receive the app data directory, mounted at `container_options.data_dir` (`/tako/data` by default), with `TAKO_DATA_DIR` set to that path. Files written elsewhere in the container are lost when it is replaced.
+- Standalone HTTP containers must listen on `0.0.0.0` at the configured `PORT` (default `3000`). SDK mode requires the authenticated `/status` probe. Plain mode checks the configured health path.
+- SDK-enabled containers receive bootstrap data and `/run/tako/internal.sock`. Check that the SDK version in your image handles file-backed bootstrap data. Standalone images can also receive secrets explicitly named in `container_options.secret_env`.
+- Production HTTP containers do not receive fd 3 or fd 4. Use `TAKO_DATA_DIR` for persistent app files. It points to `container_options.data_dir` (`/tako/data` by default). Files outside persistent mounts can disappear on replacement.
 
 ## App Keeps Restarting
 
@@ -197,7 +201,7 @@ For a hosted database, check `backup.last_error` and `backup.replicated_at_unix_
 
 ## KV Store Requests Fail
 
-`tako.kv.<binding>` is `undefined` (or `GetKV` reports false, or `tako::kv` returns `None`) when the environment does not bind that name: check `[envs.<env>].kv` and deploy. `tako.kv requires a Tako runtime with an internal socket` (Go and Rust: `KV stores require the Tako runtime`) means the process has no internal socket: run it under `tako dev`, `tako run`, or a native deploy; container and Compose releases cannot use KV stores yet.
+`tako.kv.<binding>` is `undefined` (or `GetKV` reports false, or `tako::kv` returns `None`) when the environment does not bind that name: check `[envs.<env>].kv` and deploy. `tako.kv requires a Tako runtime with an internal socket` (Go and Rust: `KV stores require the Tako runtime`) means the process has no internal socket: run it under `tako dev` or `tako run` locally. In production, check that the image uses the SDK and `TAKO_INTERNAL_SOCKET` points to `/run/tako/internal.sock`. In Compose, set `x-tako.sdk: true` on the service.
 
 Rejections carry a reason (`TakoError.reason` in JavaScript, `errors.Is` in Go, `ErrorCode::of` in Rust):
 

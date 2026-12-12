@@ -199,6 +199,7 @@ impl ServiceTrait for ProxyProtocolService {
             }
         }
 
+        crate::boot::sd_notify_ready();
         for handler in handlers {
             let _ = handler.await;
         }

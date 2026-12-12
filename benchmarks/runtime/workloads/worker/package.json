@@ -1,0 +1,8 @@
+{
+  "name": "tako-runtime-bench-worker",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "tako.sh": "file:tako-sdk.tgz"
+  }
+}

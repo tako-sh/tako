@@ -21,7 +21,7 @@ fn rust_project_ignores_an_ancestor_bun_workspace() {
 }
 
 #[test]
-fn a_local_javascript_manifest_wins_over_a_mixed_cargo_project() {
+fn a_local_bun_manifest_wins_over_a_mixed_cargo_project() {
     let temp = TempDir::new().unwrap();
     std::fs::write(
         temp.path().join("Cargo.toml"),
@@ -29,6 +29,7 @@ fn a_local_javascript_manifest_wins_over_a_mixed_cargo_project() {
     )
     .unwrap();
     std::fs::write(temp.path().join("package.json"), r#"{"name":"users"}"#).unwrap();
+    std::fs::write(temp.path().join("bun.lock"), "").unwrap();
     let cfg = TakoToml {
         container: Some("Dockerfile".to_string()),
         ..Default::default()
@@ -36,7 +37,7 @@ fn a_local_javascript_manifest_wins_over_a_mixed_cargo_project() {
 
     assert_eq!(
         resolve_dev_build_adapter(temp.path(), &cfg).unwrap(),
-        BuildAdapter::Node
+        BuildAdapter::Bun
     );
 }
 
@@ -157,7 +158,7 @@ fn explicit_command_still_uses_a_configured_runtime_or_preset() {
     let command = vec!["cargo".to_string(), "run".to_string()];
     for cfg in [
         TakoToml {
-            runtime: Some("node".to_string()),
+            runtime: Some("bun".to_string()),
             ..Default::default()
         },
         TakoToml {
@@ -186,11 +187,11 @@ fn resolve_dev_preset_ref_uses_build_adapter_override_when_preset_is_missing() {
     let temp = TempDir::new().unwrap();
     std::fs::write(temp.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
     let cfg = TakoToml {
-        runtime: Some("node".to_string()),
+        runtime: Some("bun".to_string()),
         ..Default::default()
     };
 
-    assert_eq!(resolve_dev_preset_ref(temp.path(), &cfg).unwrap(), "node");
+    assert_eq!(resolve_dev_preset_ref(temp.path(), &cfg).unwrap(), "bun");
 }
 
 #[test]
@@ -269,33 +270,47 @@ main = "src/index.ts"
 }
 
 #[test]
-fn resolve_dev_run_command_uses_sdk_entrypoint_for_node() {
-    let preset = parse_and_validate_preset(
-        r#"
-main = "dist/server/tako-entry.mjs"
-"#,
-        "tanstack-start",
+fn docker_node_apps_require_an_explicit_dev_command() {
+    let project = TempDir::new().unwrap();
+    std::fs::write(project.path().join(".git"), "").unwrap();
+    std::fs::write(project.path().join("package.json"), "{}").unwrap();
+    let cfg = TakoToml::parse(r#"container = "Dockerfile""#).unwrap();
+    let hint = resolve_dev_preset_ref(project.path(), &cfg).unwrap_err();
+    assert!(hint.contains("tako dev -- node server.js"), "{hint}");
+
+    let explicit = vec!["node".to_string(), "server.js".to_string()];
+    assert!(
+        uses_explicit_command_without_runtime_preset(project.path(), &cfg, Some(&explicit))
+            .unwrap()
+    );
+    let command = resolve_dev_run_command(
+        &cfg,
+        &crate::build::BuildPreset::default(),
+        "",
+        BuildAdapter::Unknown,
+        false,
+        project.path(),
+        Some(&explicit),
     )
     .unwrap();
+    assert_eq!(command, explicit);
+}
 
-    let pd = Path::new("/project");
-    let cmd = resolve_dev_run_command(
-        &TakoToml::default(),
-        &preset,
-        "src/index.ts",
-        BuildAdapter::Node,
-        true,
-        pd,
-        None,
+#[test]
+fn explicit_docker_dev_command_ignores_a_parent_bun_workspace() {
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("bun.lock"), "").unwrap();
+    let project = workspace.path().join("app");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("package.json"), "{}").unwrap();
+    let cfg = TakoToml::parse(
+        r#"
+container = "Dockerfile"
+dev = ["node", "node_modules/tako.sh/dist/entrypoints/node-dev.mjs", "src/index.js"]
+"#,
     )
-    .expect("runtime default dev command");
-
-    assert_eq!(cmd[0], "node");
-    assert!(
-        cmd.iter()
-            .any(|a| a.contains("entrypoints/node-server.mjs"))
-    );
-    assert!(cmd.last().unwrap().ends_with("src/index.ts"));
+    .unwrap();
+    assert!(uses_explicit_command_without_runtime_preset(&project, &cfg, None).unwrap());
 }
 
 #[test]
@@ -420,12 +435,12 @@ dev = ["bunx", "--bun", "vite", "dev"]
         &TakoToml::default(),
         &preset,
         "src/index.ts",
-        BuildAdapter::Node,
+        BuildAdapter::Unknown,
         true,
         pd,
         None,
     )
-    .expect("preset default dev command for node");
+    .expect("preset default dev command without a runtime override");
 
     assert_eq!(cmd, vec!["vite", "dev"]);
 }

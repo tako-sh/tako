@@ -30,8 +30,8 @@ pub use health::*;
 pub(crate) use instance::HealthyInstance;
 pub use instance::Instance;
 pub use logger::{
-    AppLogHandle, LogStream, app_log_tracing_layer, log_pipe, register_app_logger,
-    spawn_app_logger, unregister_app_logger,
+    AppLogHandle, LogStream, app_log_tracing_layer, register_app_logger, spawn_app_logger,
+    unregister_app_logger,
 };
 pub use manager::AppManager;
 pub use network::*;

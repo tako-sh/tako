@@ -8,6 +8,66 @@ use crate::engine::inspect_container;
 use crate::plan::Plan;
 use crate::{ComposeRuntime, DependencyCondition, ServiceContainer, UpdateOrder};
 
+/// Probe immediately, then back off between failed attempts. Engine inspections
+/// are substantially heavier than loopback HTTP, so callers choose the ceiling.
+pub struct ReadinessBackoff {
+    delay: Duration,
+    ceiling: Duration,
+}
+
+impl ReadinessBackoff {
+    pub fn new(ceiling: Duration) -> Self {
+        Self {
+            delay: Duration::from_millis(1),
+            ceiling: ceiling.max(Duration::from_millis(1)),
+        }
+    }
+
+    pub fn next_delay(&mut self) -> Duration {
+        let current = self.delay;
+        self.delay = current.saturating_mul(2).min(self.ceiling);
+        current
+    }
+}
+
+/// Shared by one server's production launches. Cancellation interrupts only
+/// readiness checks, leaving container creation, rollback and cleanup intact.
+#[derive(Clone)]
+pub struct ReadinessGate(tokio::sync::watch::Sender<bool>);
+
+impl Default for ReadinessGate {
+    fn default() -> Self {
+        Self(tokio::sync::watch::Sender::new(false))
+    }
+}
+
+impl ReadinessGate {
+    pub fn suspend(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn resume(&self) {
+        self.0.send_replace(false);
+    }
+
+    pub fn suspended(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub async fn cancelled(&self) {
+        let mut state = self.0.subscribe();
+        let _ = state.wait_for(|suspended| *suspended).await;
+    }
+
+    async fn check<T>(&self, check: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => Err("Compose readiness cancelled during server drain".into()),
+            result = check => result,
+        }
+    }
+}
+
 /// A pending production update. The caller owns commit/rollback; dropping this
 /// value does not delete containers. Durable server state and labels make an
 /// interrupted update recoverable without executing asynchronous work in Drop.
@@ -16,6 +76,22 @@ pub struct Rollout {
     plan: Plan,
     before: Vec<ServiceContainer>,
     selected: Vec<ServiceContainer>,
+    readiness: ReadinessGate,
+}
+
+/// The OCI launcher falls back to the image CMD when no arguments or explicit
+/// entrypoint are passed. Compose allows an empty command to clear CMD.
+fn resolve_empty_command(service: &mut Value, image: &Value) -> Result<(), String> {
+    let cleared = service["command"].as_array().is_some_and(Vec::is_empty);
+    if cleared && service["entrypoint"].is_null() {
+        service["entrypoint"] = image["Config"]["Entrypoint"].clone();
+    }
+    if (cleared || (service["command"].is_null() && !service["entrypoint"].is_null()))
+        && service["entrypoint"][0].as_str().is_none_or(str::is_empty)
+    {
+        return Err("Clearing the image command leaves no executable entrypoint".into());
+    }
+    Ok(())
 }
 
 impl ComposeRuntime {
@@ -23,7 +99,15 @@ impl ComposeRuntime {
         if self.development {
             return Err("Production rollout requested for a development project".into());
         }
+        if self.needs_migration()? {
+            let archive = self
+                .retained_archive
+                .as_deref()
+                .ok_or("Migrating Compose images requires the retained release archive")?;
+            Box::pin(self.prepare(archive)).await?;
+        }
         let (mut runtime, images) = self.prepared()?;
+        crate::check_runtime().await?;
         if let Some(network) = &runtime.native_network {
             network.ensure_bridge().await?;
         }
@@ -40,10 +124,33 @@ impl ComposeRuntime {
             let image = match bundled.remove(name) {
                 Some(metadata) => metadata,
                 None => {
-                    crate::inspect_prepared_image(&images[name], service["platform"].as_str())
-                        .await?
+                    let alias = &images[name];
+                    let platform = service["platform"].as_str();
+                    let reference = service["image"].as_str().ok_or("Missing private image")?;
+                    match crate::inspect_prepared_image(alias, platform).await {
+                        Ok(image) => image,
+                        Err(_) if crate::digest_pinned(reference) => {
+                            let id = runtime.pull_registry_image(reference, platform).await?;
+                            let restored = crate::inspect_prepared_image(&id, platform).await?;
+                            if runtime.prepared_alias(name, &crate::image_fingerprint(&restored)?)
+                                != *alias
+                            {
+                                return Err(format!(
+                                    "Registry image for Compose service '{name}' differs from its prepared fingerprint"
+                                ));
+                            }
+                            crate::tag_prepared_image(&id, alias).await?;
+                            restored
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             };
+            if runtime.prepared_alias(name, &crate::image_fingerprint(&image)?) != images[name] {
+                return Err(format!(
+                    "Prepared image for Compose service '{name}' changed after preparation"
+                ));
+            }
             let id = image["Id"].as_str().ok_or("Prepared image has no ID")?;
             if runtime.is_ingress(name) {
                 let port = crate::http_port(
@@ -59,9 +166,8 @@ impl ComposeRuntime {
                 .into_iter()
                 .flat_map(|v| v.keys())
             {
-                // Docker matches image VOLUME declarations by exact target. A
-                // mount on the parent directory still permits an automatically
-                // created anonymous child volume, which replacement would lose.
+                // Require exact image VOLUME coverage. A parent mount alone
+                // does not express whether the child data should persist.
                 let covered = service["volumes"]
                     .as_array()
                     .into_iter()
@@ -83,6 +189,8 @@ impl ComposeRuntime {
                     ));
                 }
             }
+            resolve_empty_command(service, &image)
+                .map_err(|error| format!("Compose service '{name}': {error}"))?;
             creation_images.insert(name.clone(), id.to_owned());
             service["image"] = Value::String(images[name].clone());
         }
@@ -93,17 +201,28 @@ impl ComposeRuntime {
         for (service, id) in creation_images {
             plan.model["services"][service]["image"] = Value::String(id);
         }
+        // Render every service before changing running containers.
+        for service in &plan.services {
+            let model = plan.container_model(service, 0, &runtime)?;
+            crate::service_plan::Create::new(&runtime, &model, &service.generation(0))?;
+        }
+        crate::service_plan::validate_resources(&plan.model)?;
         let before = self.containers().await?;
         Ok(Rollout {
             runtime,
             plan,
             before,
             selected: Vec::new(),
+            readiness: ReadinessGate::default(),
         })
     }
 }
 
 impl Rollout {
+    pub fn set_readiness_gate(&mut self, gate: ReadinessGate) {
+        self.readiness = gate;
+    }
+
     pub fn containers(&self) -> &[ServiceContainer] {
         &self.selected
     }
@@ -139,11 +258,24 @@ impl Rollout {
     }
 
     pub async fn apply(&mut self) -> Result<(), String> {
+        self.apply_inner(false).await
+    }
+
+    /// Only the first primary after a shutdown can repair the previous
+    /// server's port helpers. A standby must leave live peers alone.
+    pub async fn restore_after_shutdown(&mut self) -> Result<(), String> {
+        self.apply_inner(true).await
+    }
+
+    async fn apply_inner(&mut self, cold_start: bool) -> Result<(), String> {
         if !self.selected.is_empty() {
             return Err("A Compose rollout can only be applied once".into());
         }
         for service in &self.plan.services {
             for slot in 0..service.replicas {
+                if self.readiness.suspended() {
+                    return Err("Compose readiness cancelled during server drain".into());
+                }
                 let existing = self.runtime.containers().await?;
                 let matched = existing.iter().find(|c| {
                     c.service == service.name
@@ -163,7 +295,9 @@ impl Rollout {
                             continue;
                         }
                         for container in self.selected.iter().filter(|c| &c.service == dependency) {
-                            wait_ready(container, Some(*condition), Duration::ZERO).await?;
+                            self.readiness
+                                .check(wait_ready(container, Some(*condition), Duration::ZERO))
+                                .await?;
                         }
                     }
                 }
@@ -194,11 +328,20 @@ impl Rollout {
                         }
                     }
                 }
-                if !(candidate.running() || (service.completed && candidate.completed())) {
-                    let model = self.plan.container_model(service, slot, &self.runtime)?;
-                    self.runtime
-                        .start_service(&model, &candidate.generation)
-                        .await?;
+                // A helper can fail independently of the container. Only
+                // repair a missing listener during cold recovery. A healthy
+                // scope retains its ID, start time and published port.
+                if cold_start
+                    && matched.is_some()
+                    && candidate.running()
+                    && self.runtime.is_ingress(&candidate.service)
+                    && let Some(port) = candidate.port
+                    && listener_gone(port).await
+                {
+                    self.runtime.stop_container(&candidate.id).await?;
+                    self.runtime.start_container(&candidate.id).await?;
+                } else if !(candidate.running() || (service.completed && candidate.completed())) {
+                    self.runtime.start_container(&candidate.id).await?;
                 }
                 candidate = inspect_container(&candidate.id, false)
                     .await?
@@ -236,12 +379,16 @@ impl Rollout {
         // Observe replicas concurrently so a service's monitor window does not
         // grow with its desired replica count. Dropping the set cancels probes
         // before the caller rolls back any failed attempt.
-        while let Some(result) = readiness.join_next().await {
-            let (index, container) =
-                result.map_err(|e| format!("Compose readiness task failed: {e}"))?;
-            self.selected[index] = container?;
-        }
-        Ok(())
+        self.readiness
+            .check(async {
+                while let Some(result) = readiness.join_next().await {
+                    let (index, container) =
+                        result.map_err(|e| format!("Compose readiness task failed: {e}"))?;
+                    self.selected[index] = container?;
+                }
+                Ok(())
+            })
+            .await
     }
 
     /// Roll back only this attempt's changes. Unchanged containers are neither
@@ -408,6 +555,25 @@ impl Rollout {
     }
 }
 
+/// Only a cold primary may act on a missing forwarder. A live TCP listener
+/// is independent of application readiness and must survive a handover.
+pub async fn listener_gone(port: u16) -> bool {
+    // Timeouts and HTTP errors do not establish that the forwarder exited.
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let probe = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(1), probe).await,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 async fn wait_ready(
     container: &ServiceContainer,
     condition: Option<DependencyCondition>,
@@ -416,6 +582,8 @@ async fn wait_ready(
     let started = Instant::now();
     let deadline = started + Duration::from_secs(120) + monitor;
     let mut ready_since = None;
+    let inspection_interval = Duration::from_millis(200);
+    let mut retry = ReadinessBackoff::new(inspection_interval);
     loop {
         let current = inspect_container(&container.id, false)
             .await?
@@ -488,7 +656,13 @@ async fn wait_ready(
                 current.service
             ));
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Keep the monitor window intact. Once healthy, inspect at the normal
+        // cadence and once more exactly at the end of the stability window.
+        let next = match ready_since {
+            Some(since) => (since + monitor).min(Instant::now() + inspection_interval),
+            None => Instant::now() + retry.next_delay(),
+        };
+        tokio::time::sleep_until(next.min(deadline)).await;
     }
 }
 

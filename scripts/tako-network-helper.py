@@ -313,23 +313,6 @@ def route_type(route):
     return {'1': 'unicast', '2': 'local', '3': 'broadcast', '5': 'multicast'}.get(value, value)
 
 
-def bridge_config(ident):
-    network_id(ident)
-    raw = bytes.fromhex(ident)
-    # Stay inside 10.64.0.0/11: clear of the ranges clouds and container
-    # platforms hand out by default (10.0.0.0/16, 10.42-43.0.0/16, 10.96.0.0/12,
-    # 10.128.0.0/9), which the host route check would otherwise refuse.
-    second, third = 64 + raw[6] % 32, raw[7]
-    return {'name': 'tako-svc-' + ident[:12], 'interface': 'tks' + ident[:12],
-            'subnet': f'10.{second}.{third}.0/24', 'gateway': f'10.{second}.{third}.1'}
-
-
-def bridge_options(ident):
-    return {'com.docker.network.bridge.name': bridge_config(ident)['interface'],
-            'com.docker.network.bridge.enable_icc': 'false',
-            'com.docker.network.bridge.enable_ip_masquerade': 'false'}
-
-
 def firewall(state):
     lines = [f'table inet {TABLE} {{', f'comment "{state["owner"]}"']
     # Kernel deadlines continue to deny expired keys even if both userspace
@@ -368,21 +351,10 @@ def firewall(state):
             lines.append(f'{match} udp dport 53 accept')
             lines.append(f'{match} meta l4proto ipv6-icmp accept')
         lines.append(f'iifname "{dev}" drop')
-        if config.get('compose_bridge'):
-            bridge = bridge_config(ident)
-            name, gateway, subnet = bridge['interface'], bridge['gateway'], bridge['subnet']
-            lines.append(f'ip daddr {gateway} iifname != "{name}" drop')
-            match = f'iifname "{name}" ip saddr {subnet} ip daddr {gateway}'
-            lines.append(f'{match} tcp dport {{ 53, 80 }} accept')
-            lines.append(f'{match} udp dport 53 accept')
-            lines.append(f'iifname "{name}" drop')
     lines.extend(['tcp dport { 9847, 9848, 9850 } drop', '}',
                   'chain forward { type filter hook forward priority -10; policy accept;'])
     for ident in state['networks']:
         lines.extend([f'iifname "{interface(ident)}" drop', f'oifname "{interface(ident)}" drop'])
-        if state['networks'][ident].get('compose_bridge'):
-            bridge = bridge_config(ident)['interface']
-            lines.extend([f'iifname "{bridge}" drop', f'oifname "{bridge}" drop'])
     lines.extend(['}', 'chain output { type filter hook output priority -10; policy accept;'])
     for ident in state['networks']:
         lines.append(f'oifname "{interface(ident)}" ip6 daddr != @live_{ident} drop')
@@ -540,133 +512,6 @@ class Host:
                 self.runner.run('firewall-cmd', '--add-rich-rule=' + rule)
                 self.runner.run('firewall-cmd', '--permanent', '--add-rich-rule=' + rule)
 
-    def docker(self, *args):
-        require(self.runner.available('docker'), 'Docker is required for native Compose applications')
-        return self.runner.run('docker', '--host', 'unix:///var/run/docker.sock',
-                               '--config', str(STATE / 'docker'), 'network', *args)
-
-    def docker_networks(self):
-        ids = self.docker('ls', '--quiet', '--no-trunc').split()
-        require(len(ids) <= 256 and len(ids) == len(set(ids)) and
-                all(re.fullmatch('[0-9a-f]{12,64}', value) for value in ids), 'invalid Docker network inventory')
-        if not ids:
-            return []
-        networks = json.loads(self.docker('inspect', *ids))
-        require(isinstance(networks, list) and len(networks) == len(ids) and
-                {item.get('Id') for item in networks} == set(ids), 'incomplete Docker network inventory')
-        return networks
-
-    def bridge_network(self, ident, networks):
-        expected = bridge_config(ident)
-        matches = [n for n in networks if n.get('Name') == expected['name']]
-        require(len(matches) <= 1, 'ambiguous native bridge')
-        for network in networks:
-            if network in matches:
-                continue
-            for ipam in network.get('IPAM', {}).get('Config') or []:
-                subnet = ipaddress.ip_network(ipam['Subnet'], strict=False)
-                require(not subnet.overlaps(ipaddress.ip_network(expected['subnet'])), 'Docker subnet collision')
-        if not matches:
-            return None
-        network = matches[0]
-        labels = network.get('Labels') or {}
-        require(labels.get('sh.tako.network') == ident and labels.get('sh.tako.owner') == self.state['owner'],
-                'foreign Docker network')
-        require(network.get('Driver') == 'bridge' and network.get('Scope') == 'local' and
-                network.get('Internal') is True and network.get('EnableIPv6') is False and
-                network.get('EnableIPv4', True) is True and not network.get('Ingress') and
-                network.get('Options') == bridge_options(ident), 'native bridge settings changed')
-        ipam = network.get('IPAM', {})
-        require(ipam.get('Driver') == 'default' and not ipam.get('Options') and
-                ipam.get('Config') == [{'Subnet': expected['subnet'], 'Gateway': expected['gateway']}],
-                'native bridge IPAM changed')
-        return network
-
-    def inspect_bridge_host(self, ident, network):
-        expected = bridge_config(ident)
-        subnet = ipaddress.ip_network(expected['subnet'])
-        dev = expected['interface']
-        links = json.loads(self.runner.run('ip', '-j', '-d', 'link', 'show'))
-        link = next((link for link in links if link['ifname'] == dev), None)
-        require((link is None and network is None) or (link is not None and network is not None and
-                link.get('linkinfo', {}).get('info_kind') == 'bridge'), 'foreign or missing native bridge interface')
-        has_gateway = False
-        for interface_state in json.loads(self.runner.run('ip', '-j', 'address', 'show')):
-            for address_state in interface_state.get('addr_info', []):
-                ip = ipaddress.ip_interface(f'{address_state["local"]}/{address_state["prefixlen"]}')
-                if interface_state['ifname'] == dev:
-                    owned = network is not None and (
-                        (str(ip.ip) == expected['gateway'] and ip.network == subnet) or
-                        (ip.version == 6 and ip.ip.is_link_local and ip.network.prefixlen == 64))
-                    require(owned, 'foreign native bridge address')
-                    has_gateway |= str(ip.ip) == expected['gateway']
-                else:
-                    require(not ip.network.overlaps(subnet), 'host address overlaps native bridge')
-        require(network is None or has_gateway, 'native bridge gateway is missing')
-        routes = json.loads(self.runner.run('ip', '-j', '-N', '-4', 'route', 'show', 'table', 'all'))
-        for route in routes:
-            destination = route.get('dst', 'default')
-            touches = route.get('dev') == dev or route.get('iif') == dev or any(
-                hop.get('dev') == dev for hop in route.get('nexthops', []))
-            if destination == 'default':
-                require(not touches, 'foreign default route on native bridge')
-                continue
-            prefix = ipaddress.ip_network(destination, strict=False)
-            if not prefix.overlaps(subnet) and not touches:
-                continue
-            owned = network is not None and route.get('dev') == dev and prefix.subnet_of(subnet)
-            owned = (owned and str(route.get('protocol')) == '2' and
-                     str(route.get('table', '254')) in ('254', 'main', '255', 'local') and
-                     route_type(route) in ('unicast', 'local', 'broadcast') and
-                     not any(field in route for field in ('gateway', 'via', 'encap', 'nexthops', 'nhid', 'iif')))
-            require(owned, 'host route overlaps native bridge')
-
-    def open_bridge_firewall(self, ident):
-        config = bridge_config(ident)
-        if self.runner.available('ufw') and self.runner.run('ufw', 'status').startswith('Status: active'):
-            for port, protocol in ((80, 'tcp'), (53, 'tcp'), (53, 'udp')):
-                self.runner.run('ufw', 'allow', 'in', 'on', config['interface'], 'from', config['subnet'],
-                                'to', config['gateway'], 'port', str(port), 'proto', protocol,
-                                'comment', 'tako-network-' + ident)
-        if self.runner.available('firewall-cmd'):
-            active = self.runner.run('systemctl', 'show', 'firewalld', '--property=ActiveState', '--value').strip()
-            if active == 'active':
-                for port, protocol in ((80, 'tcp'), (53, 'tcp'), (53, 'udp')):
-                    rule = (f'rule family="ipv4" source address="{config["subnet"]}" '
-                            f'destination address="{config["gateway"]}" port port="{port}" protocol="{protocol}" accept')
-                    self.runner.run('firewall-cmd', '--add-rich-rule=' + rule)
-                    self.runner.run('firewall-cmd', '--permanent', '--add-rich-rule=' + rule)
-
-    def bridge(self, ident):
-        require(ident in self.state['networks'] and self.owned_link(ident) is not None,
-                'native WireGuard link is not ready')
-        self.firewall_exists()
-        expected = bridge_config(ident)
-        network = self.bridge_network(ident, self.docker_networks())
-        self.inspect_bridge_host(ident, network)
-        self.state['networks'][ident]['compose_bridge'] = True
-        self.save(self.state)
-        self.install_firewall()
-        if network is None:
-            options = [item for key, value in bridge_options(ident).items() for item in ('--opt', key + '=' + value)]
-            self.docker('create', '--driver', 'bridge', '--internal', '--subnet', expected['subnet'],
-                        '--gateway', expected['gateway'], '--label', 'sh.tako.network=' + ident,
-                        '--label', 'sh.tako.owner=' + self.state['owner'], *options, expected['name'])
-            network = self.bridge_network(ident, self.docker_networks())
-            require(network is not None, 'native bridge creation was not acknowledged')
-            self.inspect_bridge_host(ident, network)
-        self.open_bridge_firewall(ident)
-        return expected
-
-    def remove_bridge(self, ident):
-        if not self.state['networks'][ident].get('compose_bridge'):
-            return
-        network = self.bridge_network(ident, self.docker_networks())
-        self.inspect_bridge_host(ident, network)
-        if network is not None:
-            require(not network.get('Containers'), 'stop Compose containers before removing their native network')
-            self.docker('rm', network['Id'])
-
     def dns_values(self, dev, setting):
         text = self.runner.run('resolvectl', setting, dev).strip()
         heading, separator, value = text.partition(':')
@@ -756,7 +601,7 @@ class Host:
                            for peer in desired['peers']]
         for saved_peer, peer in zip(config['peers'], desired['peers']):
             saved_peer['key_fingerprint'] = hashlib.sha256(peer['preshared_key'].encode()).hexdigest()
-        for retained in ('dns_settings', 'compose_bridge', 'creation_group'):
+        for retained in ('dns_settings', 'creation_group'):
             if previous and retained in previous:
                 config[retained] = previous[retained]
         config['alias'] = previous['alias'] if previous else 'tako-network:' + ident + ':' + secrets.token_hex(16)
@@ -838,7 +683,6 @@ class Host:
         if ident not in self.state['networks']:
             return {'applied_device_ids': []}
         self.inspect_host_state(ident, link, self.state['networks'][ident])
-        self.remove_bridge(ident)
         if link:
             self.restore_dns(ident, self.state['networks'][ident])
             self.runner.run('ip', 'link', 'set', 'dev', interface(ident), 'down')
@@ -877,20 +721,13 @@ def operation(args, payload=None):
                     desired = read_desired(ident)
                     desired['peers'] = []
                 result = host.apply(ident, desired)
-            elif action == 'bridge':
-                with directory(STATE / 'docker'):
-                    result = host.bridge(ident)
             else:
-                if state['networks'].get(ident, {}).get('compose_bridge'):
-                    with directory(STATE / 'docker'):
-                        result = host.remove(ident)
-                else:
-                    result = host.remove(ident)
+                result = host.remove(ident)
     return dict(result, ok=True, action=action, network_id=ident, interface=interface(ident))
 
 
 def request_args(args):
-    require(len(args) == 2 and args[1] in ('apply', 'isolate', 'remove', 'bridge'), 'expected NETWORK_ID apply|isolate|remove|bridge')
+    require(len(args) == 2 and args[1] in ('apply', 'isolate', 'remove'), 'expected NETWORK_ID apply|isolate|remove')
     return network_id(args[0]), args[1]
 
 
@@ -919,7 +756,7 @@ def handle_connection(connection, tako_uid):
         require(peer_uid(connection) in (0, tako_uid), 'unauthorized local caller')
         request = receive(connection, MAX_BYTES + 41)
         header, separator, payload = request.partition(b'\n')
-        require(separator and re.fullmatch(rb'[0-9a-f]{32} (apply|isolate|remove|bridge)', header), 'invalid request frame')
+        require(separator and re.fullmatch(rb'[0-9a-f]{32} (apply|isolate|remove)', header), 'invalid request frame')
         args = header.decode('ascii').split(' ')
         if args[1] == 'apply':
             require(0 < len(payload) <= MAX_BYTES, 'missing or oversized private apply payload')

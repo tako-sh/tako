@@ -1,15 +1,19 @@
-use super::super::{Instance, InstanceError, InstanceState};
-#[cfg(unix)]
+use super::super::Instance;
+#[cfg(test)]
+use super::super::{InstanceError, InstanceState};
+#[cfg(test)]
 use std::os::fd::OwnedFd;
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(test)]
 use tokio::io::AsyncBufReadExt;
 
 const STARTUP_TIMEOUT_OUTPUT_WAIT: Duration = Duration::from_secs(1);
 
 /// Wait for the SDK to report the bound port on fd 4.
 /// Sets the instance upstream once the port is learned.
+#[cfg(test)]
 pub(super) async fn wait_for_ready(
     instance: Arc<Instance>,
     readiness_fd: Option<OwnedFd>,
@@ -65,6 +69,7 @@ pub(super) async fn wait_for_ready(
 }
 
 /// Resolves when the instance process is no longer alive.
+#[cfg(test)]
 async fn check_process_alive(instance: &Instance) {
     let mut interval = tokio::time::interval(Duration::from_millis(100));
     loop {
@@ -75,7 +80,11 @@ async fn check_process_alive(instance: &Instance) {
     }
 }
 
-async fn startup_exit_detail(instance: Arc<Instance>) -> String {
+pub(super) async fn startup_exit_detail(instance: Arc<Instance>) -> String {
+    if let Some(status) = instance.container_exit() {
+        let (stdout, stderr) = instance.startup_output(STARTUP_TIMEOUT_OUTPUT_WAIT).await;
+        return format_startup_exit_error(status, &stdout, &stderr);
+    }
     let Some(child) = instance.take_process() else {
         return "Process exited during startup".to_string();
     };
@@ -113,7 +122,7 @@ async fn startup_output(
 
 pub(super) async fn startup_timeout_detail(instance: Arc<Instance>, timeout: Duration) -> String {
     let Some(mut child) = instance.take_process() else {
-        return format!("exceeded {timeout:?} while waiting for fd 4 readiness");
+        return format!("exceeded {timeout:?} while waiting for application readiness");
     };
 
     let _ = child.start_kill();
@@ -124,10 +133,10 @@ pub(super) async fn startup_timeout_detail(instance: Arc<Instance>, timeout: Dur
             format_startup_timeout_error(timeout, &stdout, &stderr)
         }
         Ok(Err(error)) => format!(
-            "exceeded {timeout:?} while waiting for fd 4 readiness; failed to read output: {error}"
+            "exceeded {timeout:?} while waiting for application readiness; failed to read output: {error}"
         ),
         Err(_) => format!(
-            "exceeded {timeout:?} while waiting for fd 4 readiness; timed out reading startup output"
+            "exceeded {timeout:?} while waiting for application readiness; timed out reading startup output"
         ),
     }
 }
@@ -172,11 +181,11 @@ pub(super) fn format_startup_timeout_error(
     };
 
     if detail.is_empty() {
-        return format!("exceeded {timeout:?} while waiting for fd 4 readiness");
+        return format!("exceeded {timeout:?} while waiting for application readiness");
     }
 
     let preview = truncate_chars(&detail, 400);
-    format!("exceeded {timeout:?} while waiting for fd 4 readiness: {preview}")
+    format!("exceeded {timeout:?} while waiting for application readiness: {preview}")
 }
 
 pub(super) fn truncate_chars(value: &str, max_chars: usize) -> String {

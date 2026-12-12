@@ -1,0 +1,18 @@
+services:
+  web:
+    build:
+      context: ../go
+      dockerfile: Dockerfile.scratch
+    depends_on: [api]
+    environment:
+      UPSTREAM_URL: http://api:3000/
+    ports: ["127.0.0.1:3000:3000"]
+    x-tako:
+      envs:
+        production:
+          route: bench-compose.example.com
+  api:
+    build:
+      context: ../go
+      dockerfile: Dockerfile.scratch
+    expose: ["3000"]

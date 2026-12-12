@@ -17,7 +17,6 @@ use crate::ServerState;
 use crate::management_http::{json_response, log_bytes_response};
 use crate::native_management_policy::{self as policy, PolicyContext, ProvisionedApp};
 
-mod archive;
 mod logs;
 #[cfg(test)]
 mod tests;
@@ -120,7 +119,7 @@ where
     let path = parts.uri.path();
     if !matches!(
         path,
-        "/v0/management/rpc" | "/v0/management/release-artifact" | "/v0/management/logs"
+        "/v0/management/rpc" | "/v0/management/release-images" | "/v0/management/logs"
     ) {
         return error(StatusCode::NOT_FOUND, "Unknown management endpoint");
     }
@@ -149,7 +148,7 @@ where
             };
             Operation::Rpc(command)
         }
-        ("/v0/management/release-artifact", ManagementAction::ReleaseArtifact { .. }) => {
+        ("/v0/management/release-images", ManagementAction::ReleaseImages { .. }) => {
             let metadata = match upload::Metadata::parse(&parts.headers) {
                 Ok(metadata) => metadata,
                 Err(message) => return error(StatusCode::BAD_REQUEST, message),

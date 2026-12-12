@@ -1,0 +1,355 @@
+//! Resolve mutable names once, then copy an immutable manifest with skopeo.
+//! Never echo source URLs, credentials or registry responses into logs.
+use super::parse_id;
+use std::{fs, io, path::Path, process::Stdio, time::Duration};
+use tokio::{process::Command, time::timeout};
+
+fn reference(source: &str) -> Result<(&str, Option<&str>), String> {
+    let name = source.strip_prefix("docker://").unwrap_or(source);
+    if name.is_empty()
+        || name.len() > 1024
+        || name.starts_with(['-', '.', '/'])
+        || name.contains("://")
+        || !name
+            .bytes()
+            .all(|v| v.is_ascii_alphanumeric() || b"./_:@-[]".contains(&v))
+    {
+        return Err("invalid image registry reference".into());
+    }
+    let Some((path, digest)) = name.split_once('@') else {
+        return Ok((name, None));
+    };
+    if path.is_empty() || !digest.starts_with("sha256:") || parse_id(digest).is_err() {
+        return Err("invalid registry manifest digest".into());
+    }
+    Ok((path, Some(digest)))
+}
+
+fn pinned(name: &str, pin: &str) -> String {
+    // A port in a registry authority is not an image tag.
+    let repo = match name.rsplit_once(':') {
+        Some((repo, tag)) if !tag.contains('/') => repo,
+        _ => name,
+    };
+    format!("docker://{repo}@{pin}")
+}
+
+fn skopeo(arch: &str, stage: &Path, seconds: u64) -> Command {
+    // The supervisor is UID 0 inside the mapped namespace. Registry tools
+    // must see the real service account for its policy, credentials and
+    // cache paths. Only the verified local layout enters the unpacker.
+    let mut cmd = Command::new("/usr/bin/systemd-run");
+    cmd.kill_on_drop(true)
+        .current_dir(stage)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .args([
+            "--user",
+            "--wait",
+            "--pipe",
+            "--quiet",
+            "--collect",
+            "--service-type=exec",
+            "--same-dir",
+            "--expand-environment=no",
+            "--property=NoNewPrivileges=yes",
+            "--property=UMask=0077",
+            "--property=LimitFSIZE=536870912",
+        ])
+        .arg(format!("--property=RuntimeMaxSec={seconds}"))
+        .arg(format!("--setenv=TMPDIR={}", stage.display()))
+        .args([
+            "--",
+            "/usr/bin/skopeo",
+            "--override-os",
+            "linux",
+            "--override-arch",
+            arch,
+        ]);
+    cmd
+}
+
+// The dir: transport preserves original config bytes, including Docker
+// health checks. Repack only the local object names, never blob contents.
+fn arrange(layout: &Path, digest: &str) -> io::Result<()> {
+    let objects = layout.join("blobs/sha256");
+    fs::create_dir_all(&objects)?;
+    for file in fs::read_dir(layout)? {
+        let file = file?;
+        let name = file.file_name();
+        if let Some(hex) = name
+            .to_str()
+            .filter(|s| s.len() == 64 && parse_id(s).is_ok())
+        {
+            super::check(file.file_type()?.is_file(), "invalid registry object")?;
+            fs::rename(file.path(), objects.join(hex))?;
+        }
+    }
+    let manifest = super::read(&layout.join("manifest.json"), super::admission::METADATA)?;
+    let hex = parse_id(digest)?;
+    super::check(
+        super::sha(&manifest) == hex,
+        "registry manifest digest mismatch",
+    )?;
+    fs::rename(layout.join("manifest.json"), objects.join(hex))
+}
+
+fn check_budget(layout: &Path) -> io::Result<()> {
+    let files = match fs::read_dir(layout) {
+        Ok(files) => files,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut budget = (512u64 << 20) + 2 * super::admission::METADATA;
+    for (index, file) in files.enumerate() {
+        let meta = file?.metadata()?;
+        super::check(
+            index < 1056 && meta.is_file() && meta.len() <= budget,
+            "registry image exceeds storage budget",
+        )?;
+        budget -= meta.len();
+    }
+    Ok(())
+}
+
+// External errors can contain registry credentials, signed blob URLs and
+// attacker-controlled response text. Only expose known failure categories.
+fn copy_failure(stderr: &[u8]) -> &'static str {
+    let detail = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    for (pattern, reason) in [
+        ("policy.json", "image trust policy unavailable"),
+        ("rejected by policy", "image rejected by trust policy"),
+        ("toomanyrequests", "registry rate limit"),
+        ("429 too many requests", "registry rate limit"),
+        ("unauthorized", "registry authentication required"),
+        (
+            "authentication required",
+            "registry authentication required",
+        ),
+        ("manifest unknown", "manifest missing"),
+        ("no such host", "registry name resolution failed"),
+        ("certificate", "registry certificate validation failed"),
+        ("permission denied", "permission denied"),
+        ("no space left", "insufficient storage"),
+        ("no such file", "file unavailable"),
+        ("timeout", "network timeout"),
+        ("connection", "network connection failed"),
+        (
+            "initializing destination",
+            "destination initialization failed",
+        ),
+        ("initializing source", "source initialization failed"),
+        ("writing blob", "blob write failed"),
+        ("reading blob", "blob read failed"),
+        ("digest", "digest verification failed"),
+    ] {
+        if detail.contains(pattern) {
+            return reason;
+        }
+    }
+    "registry copy error"
+}
+
+pub(super) async fn copy(
+    source: &str,
+    platform: Option<&str>,
+    layout: &Path,
+) -> Result<String, String> {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        _ => return Err("unsupported server image architecture".into()),
+    };
+    if let Some(p) = platform
+        && p != format!("linux/{arch}")
+        && !(arch == "arm64" && p == "linux/arm64/v8")
+    {
+        return Err(format!("image platform must be linux/{arch}"));
+    }
+    let stage = layout.parent().ok_or("invalid image staging directory")?;
+    let (name, requested) = reference(source)?;
+    let pin = match requested {
+        Some(pin) => pin.to_owned(),
+        None => {
+            let output = timeout(
+                Duration::from_secs(90),
+                skopeo(arch, stage, 90)
+                    .args([
+                        "inspect",
+                        "--no-tags",
+                        "--format",
+                        "{{.Digest}}",
+                        "--",
+                        &format!("docker://{name}"),
+                    ])
+                    .output(),
+            )
+            .await
+            .map_err(|_| "registry lookup timed out")?
+            .map_err(|e| format!("could not start skopeo: {e}"))?;
+            if !output.status.success() {
+                return Err("could not resolve registry image digest".into());
+            }
+            String::from_utf8(output.stdout)
+                .map_err(|_| "invalid registry response")?
+                .trim()
+                .to_owned()
+        }
+    };
+    if !pin.starts_with("sha256:") || parse_id(&pin).is_err() {
+        return Err("unsupported registry digest".into());
+    }
+    // Work with fixed local names, independent of colons in user paths.
+    let file = layout
+        .file_name()
+        .and_then(|p| p.to_str())
+        .ok_or("invalid layout name")?;
+    let mut child = skopeo(arch, stage, 1200)
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .args([
+            "copy",
+            "--preserve-digests",
+            "--digestfile",
+            "digest",
+            "--",
+            &pinned(name, &pin),
+            &format!("dir:{file}"),
+        ])
+        .spawn()
+        .map_err(|e| format!("could not start skopeo: {e}"))?;
+    let mut stderr = child.stderr.take().expect("piped copy stderr");
+    let mut diagnostic = Vec::new();
+    let capture = async {
+        use tokio::io::AsyncReadExt;
+        (&mut stderr)
+            .take(16 * 1024)
+            .read_to_end(&mut diagnostic)
+            .await?;
+        tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
+        Ok::<_, io::Error>(())
+    };
+    let wait = async {
+        loop {
+            tokio::select! {
+                status=child.wait()=>break status,
+                _=tokio::time::sleep(Duration::from_millis(500))=>check_budget(layout)?,
+            }
+        }
+    };
+    let (status, ()) = timeout(Duration::from_secs(1200), async {
+        tokio::try_join!(wait, capture)
+    })
+    .await
+    .map_err(|_| "registry download timed out")?
+    .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!(
+            "failed to copy the pinned registry image ({status}, {})",
+            copy_failure(&diagnostic)
+        ));
+    }
+    let digest = super::read(&stage.join("digest"), 256).map_err(|e| e.to_string())?;
+    let value = std::str::from_utf8(&digest)
+        .map_err(|_| "invalid destination digest")?
+        .trim();
+    if !value.starts_with("sha256:") || parse_id(value).is_err() {
+        return Err("invalid copied manifest digest".into());
+    }
+    check_budget(layout)
+        .and_then(|()| arrange(layout, value))
+        .map_err(|e| e.to_string())?;
+    Ok(value.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn registry_diagnostics_omit_remote_text_and_credentials() {
+        assert_eq!(
+            copy_failure(b"reading blob https://host/private?token=secret: unauthorized"),
+            "registry authentication required"
+        );
+        assert_eq!(
+            copy_failure(b"private.example/secrets"),
+            "registry copy error"
+        );
+        assert_eq!(
+            copy_failure(b"open /etc/containers/policy.json: no such file"),
+            "image trust policy unavailable"
+        );
+    }
+
+    #[test]
+    fn docker_dir_transport_preserves_config_identity_and_healthcheck() -> io::Result<()> {
+        use super::super::{Mapping, admission, sha};
+        use serde_json::json;
+        use std::io::Write;
+
+        let stage = tempfile::tempdir()?;
+        let layout = stage.path().join("registry");
+        fs::create_dir(&layout)?;
+        let raw = [0u8; 1024];
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        gzip.write_all(&raw)?;
+        let layer = gzip.finish()?;
+        let config = serde_json::to_vec(&json!({
+            "architecture":if cfg!(target_arch="aarch64") {"arm64"} else {"amd64"},
+            "os":"linux",
+            "rootfs":{"type":"layers","diff_ids":[format!("sha256:{}",sha(&raw))]},
+            "config":{"Healthcheck":{"Test":["CMD","true"]}}
+        }))?;
+        fs::write(layout.join(sha(&config)), &config)?;
+        fs::write(layout.join(sha(&layer)), &layer)?;
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion":2,
+            "mediaType":"application/vnd.docker.distribution.manifest.v2+json",
+            "config":{
+                "mediaType":"application/vnd.docker.container.image.v1+json",
+                "digest":format!("sha256:{}",sha(&config)), "size":config.len()
+            },
+            "layers":[{
+                "mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip",
+                "digest":format!("sha256:{}",sha(&layer)), "size":layer.len()
+            }]
+        }))?;
+        fs::write(layout.join("manifest.json"), &manifest)?;
+        let digest = format!("sha256:{}", sha(&manifest));
+        check_budget(&layout)?;
+        assert!(arrange(&layout, &format!("sha256:{}", sha(&layer))).is_err());
+        arrange(&layout, &digest)?;
+        let admitted = admission::stage(
+            &layout,
+            &stage.path().join("prepared"),
+            &digest,
+            &Mapping {
+                uid: "0 1000 1".into(),
+                gid: "0 1000 1".into(),
+            },
+        )?;
+        assert_eq!(config, admitted);
+        Ok(())
+    }
+
+    #[test]
+    fn pin_preserves_registry_authority_and_forbids_other_transports() {
+        assert_eq!(
+            pinned("registry:5000/app:tag", "sha256:d"),
+            "docker://registry:5000/app@sha256:d"
+        );
+        assert_eq!(
+            pinned("registry:5000/app", "sha256:d"),
+            "docker://registry:5000/app@sha256:d"
+        );
+        for name in [
+            "file:///etc",
+            "docker://--authfile",
+            "r@sha256:zzz",
+            "user:pass@registry/repo",
+            "docker://a\n",
+        ] {
+            assert!(reference(name).is_err(), "{name}");
+        }
+    }
+}

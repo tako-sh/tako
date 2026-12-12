@@ -1,9 +1,22 @@
 use super::*;
 
 impl Spawner {
+    /// A drain can interrupt a candidate. Finish restoring its predecessor
+    /// before releasing the deployment lock to the drain operation.
+    pub(crate) async fn restore_previous_compose(&self, app: &App) -> Result<(), InstanceError> {
+        Self::new()
+            .with_data_dir(self.data_dir.clone())
+            .reconcile_compose(app, false)
+            .await
+    }
+
     /// Reconcile the committed stack once, adopting every HTTP replica. Used
     /// at startup, after health failures, and to restore a failed deployment.
-    pub(crate) async fn reconcile_compose(&self, app: &App) -> Result<(), InstanceError> {
+    pub(crate) async fn reconcile_compose(
+        &self,
+        app: &App,
+        cold_start: bool,
+    ) -> Result<(), InstanceError> {
         let mut config = app.config.read().clone();
         let runtime = crate::compose_runtime::for_config(&config)
             .map_err(InstanceError::HealthCheckFailed)?;
@@ -11,6 +24,7 @@ impl Spawner {
             .begin_rollout()
             .await
             .map_err(InstanceError::HealthCheckFailed)?;
+        rollout.set_readiness_gate(self.readiness.clone());
         config.min_instances = runtime.ingress_count(&rollout.replicas());
         app.set_compose_desired_replicas(rollout.replicas());
         app.update_config(config.clone());
@@ -18,10 +32,11 @@ impl Spawner {
         let mut attached = Vec::new();
         let mut adopted_ids = std::collections::BTreeSet::new();
         let result: Result<(), InstanceError> = async {
-            rollout
-                .apply()
-                .await
-                .map_err(InstanceError::HealthCheckFailed)?;
+            if cold_start {
+                rollout.restore_after_shutdown().await
+            } else {
+                rollout.apply().await
+            }.map_err(InstanceError::HealthCheckFailed)?;
             for web in rollout.ingresses() {
                 let mut adopted = false;
                 for instance in &old {
@@ -39,6 +54,9 @@ impl Spawner {
                 }
                 if adopted {
                     continue;
+                }
+                if cold_start {
+                    tracing::info!(app = %app.name(), service = %web.service, port = ?web.port, "Checking restored Compose ingress");
                 }
                 let instance = app.allocate_compose_instance(&runtime, &web.service);
                 attached.push(instance.clone());
@@ -102,17 +120,16 @@ impl Spawner {
             .logs(std::slice::from_ref(web))
             .await
             .map_err(InstanceError::HealthCheckFailed)?;
-        instance.set_process(child);
+        instance.follow_container_logs(child);
         instance.set_port(port);
-        instance.drain_pipes();
+        instance.finish_startup_output();
         match timeout(
             config.startup_timeout,
-            wait_for_container_health(app, instance.clone(), &config),
+            self.wait_for_new_container(app, instance.clone(), &config),
         )
         .await
         {
             Ok(Ok(())) => {
-                app.set_instance_state(&instance, InstanceState::Healthy);
                 let _ = app
                     .instance_tx
                     .send(InstanceEvent::Ready {

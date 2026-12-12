@@ -1,0 +1,18 @@
+setup bench1-2 1541185 us
+setup bench1-3 999760 us
+setup bench2-2 959627 us
+{"manifest": "sha256:c76e981792063187f991b63b4705032b0c32ce74768f4df5037084920cd237b0", "image_id": "189fdc07c2215cc48bab4269ea552540053557001044ea0643b3054296e370dd"}
+{"ready_ns":1797085827289373975,"pid":1}
+{"first_request_ns":1797085827409353479}
+10.120.1.2 200 b'ok'
+{"ready_ns":1797085829122544357,"pid":1}
+{"first_request_ns":1797085830810296221}
+10.120.1.3 200 b'ok'
+{"ready_ns":1797085831120267695,"pid":1}
+{"first_request_ns":1797085831153608466}
+10.120.2.2 502 b'Get "http://10.120.1.2:3000/": context deadline exceeded (Client.Timeout exceeded while awaiting headers)'
+10.120.1.3 200 b'ok'
+teardown bench2-2 1030254 us
+teardown bench1-3 471012 us
+teardown bench1-2 1183853 us
+PASS direct crun DNS, HTTP, cross-network denial, teardown

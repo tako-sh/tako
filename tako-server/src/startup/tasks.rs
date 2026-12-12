@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::ServerState;
-use crate::instances::{HealthChecker, HealthConfig};
+use crate::instances::{App, AppManager, HealthChecker, HealthConfig};
 use crate::runtime_events::{
     handle_health_event, handle_idle_event, handle_instance_event, reconcile_instances,
 };
@@ -35,41 +35,45 @@ pub(super) fn spawn_instance_event_bridge(rt: &Runtime, state: Arc<ServerState>)
     }
 }
 
+/// Promotion or a quick delete and redeploy may replace an app under the
+/// same name between ticks. Move both monitors to the new registry object.
+async fn monitor_apps(
+    manager: Arc<AppManager>,
+    start: impl Fn(Arc<App>) -> tokio::task::JoinHandle<()>,
+) {
+    let mut tasks: HashMap<String, (Arc<App>, tokio::task::JoinHandle<()>)> = HashMap::new();
+    loop {
+        tasks.retain(|name, (previous, task)| {
+            if manager
+                .get_app(name)
+                .is_some_and(|current| Arc::ptr_eq(previous, &current))
+                && !task.is_finished()
+            {
+                true
+            } else {
+                task.abort();
+                false
+            }
+        });
+        for name in manager.list_apps() {
+            if !tasks.contains_key(&name)
+                && let Some(app) = manager.get_app(&name)
+            {
+                let task = start(app.clone());
+                tasks.insert(name, (app, task));
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 pub(super) fn spawn_health_monitoring(rt: &Runtime, state: Arc<ServerState>) {
     let (health_event_tx, mut health_event_rx) = mpsc::channel(256);
     let health_checker = Arc::new(HealthChecker::new(HealthConfig::default(), health_event_tx));
-    let app_manager = state.app_manager();
-    let health_checker_clone = health_checker.clone();
-    rt.spawn(async move {
-        let mut app_tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-
-        loop {
-            let app_set: HashSet<_> = app_manager.list_apps().into_iter().collect();
-
-            for app_name in &app_set {
-                if !app_tasks.contains_key(app_name)
-                    && let Some(app) = app_manager.get_app(app_name)
-                {
-                    let checker = health_checker_clone.clone();
-                    let task = tokio::spawn(async move {
-                        checker.monitor_app(app).await;
-                    });
-                    app_tasks.insert(app_name.clone(), task);
-                }
-            }
-
-            app_tasks.retain(|app_name, task| {
-                if !app_set.contains(app_name) {
-                    task.abort();
-                    false
-                } else {
-                    true
-                }
-            });
-
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    });
+    rt.spawn(monitor_apps(state.app_manager(), move |app| {
+        let monitor = health_checker.clone();
+        tokio::spawn(async move { monitor.monitor_app(app).await })
+    }));
 
     let health_state = state.clone();
     rt.spawn(async move {
@@ -122,38 +126,10 @@ pub(super) fn spawn_workflow_retries(rt: &Runtime, state: Arc<ServerState>) {
 pub(super) fn spawn_idle_monitoring(rt: &Runtime, state: Arc<ServerState>) {
     let (idle_event_tx, mut idle_event_rx) = mpsc::channel(256);
     let idle_monitor = Arc::new(IdleMonitor::new(IdleConfig::default(), idle_event_tx));
-    let app_manager = state.app_manager();
-    let idle_monitor_clone = idle_monitor.clone();
-    rt.spawn(async move {
-        let mut app_tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-
-        loop {
-            let app_set: HashSet<_> = app_manager.list_apps().into_iter().collect();
-
-            for app_name in &app_set {
-                if !app_tasks.contains_key(app_name)
-                    && let Some(app) = app_manager.get_app(app_name)
-                {
-                    let monitor = idle_monitor_clone.clone();
-                    let task = tokio::spawn(async move {
-                        monitor.monitor_app(app).await;
-                    });
-                    app_tasks.insert(app_name.clone(), task);
-                }
-            }
-
-            app_tasks.retain(|app_name, task| {
-                if !app_set.contains(app_name) {
-                    task.abort();
-                    false
-                } else {
-                    true
-                }
-            });
-
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    });
+    rt.spawn(monitor_apps(state.app_manager(), move |app| {
+        let monitor = idle_monitor.clone();
+        tokio::spawn(async move { monitor.monitor_app(app).await })
+    }));
 
     let idle_state = state.clone();
     rt.spawn(async move {

@@ -5,8 +5,8 @@ use super::release::{
     should_use_self_signed_route_cert, validate_app_name, validate_deploy_routes,
 };
 use super::{
-    Args, SIGNAL_PARENT_ON_READY_ENV, ServerRuntimeConfig, ServerState, extract_zstd_archive,
-    run_extract_archive_mode, run_protocol_compatibility_mode,
+    Args, SIGNAL_PARENT_ON_READY_ENV, ServerRuntimeConfig, ServerState,
+    run_protocol_compatibility_mode,
 };
 use crate::instances::AppConfig;
 use crate::runtime_events::{handle_idle_event, handle_instance_event};
@@ -15,7 +15,6 @@ use crate::tls::{CertManager, CertManagerConfig, ChallengeTokens};
 use clap::Parser;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::path::Path;
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -35,14 +34,7 @@ fn retain_test_release(release: &Path) {
         .with_file_name("archives")
         .join(release.file_name().unwrap());
     std::fs::create_dir_all(&root).unwrap();
-    let encoder = zstd::stream::write::Encoder::new(
-        std::fs::File::create(root.join("release.tar.zst")).unwrap(),
-        3,
-    )
-    .unwrap();
-    let mut archive = tar::Builder::new(encoder);
-    archive.append_dir_all(".", release).unwrap();
-    archive.into_inner().unwrap().finish().unwrap();
+    std::fs::write(root.join("image-release"), b"oci").unwrap();
     std::fs::copy(release.join("app.json"), root.join("app.json")).unwrap();
 }
 
@@ -99,28 +91,24 @@ fn write_release_manifest_with_app_dir(
     } else {
         "/bin/false"
     };
-    let executable = app.join("fixture-http");
-    let source = program
-        .strip_prefix("./")
-        .map_or_else(|| std::path::PathBuf::from(program), |path| app.join(path));
-    std::fs::copy(source, &executable).unwrap();
+    args.insert(0, program.to_string());
+    std::fs::write(
+        release_dir.join("test-command.json"),
+        serde_json::to_vec(&args).unwrap(),
+    )
+    .unwrap();
     let mut manifest = serde_json::json!({
         "protocol_version": tako_core::PROTOCOL_VERSION,
-        "release_kind": "native",
-        "native": {
-            "target": tako_core::native_release::NativeTarget::host().unwrap(),
-            "http": {
-                "executable": executable.strip_prefix(release_dir).unwrap(),
-                "args": args,
-            }
-        },
+        "release_kind": "container",
+        "container_image_id": format!("sha256:{}", "f".repeat(64)),
+        "container_options": {"sdk": true},
         "idle_timeout": idle_timeout,
         "app_dir": app_dir,
     });
     let worker = app.join("fixture-worker");
     if worker.is_file() {
-        manifest["native"]["workers"]["default"] = serde_json::json!({
-            "command": { "executable": worker.strip_prefix(release_dir).unwrap(), "args": ["600"] },
+        manifest["workers"]["default"] = serde_json::json!({
+            "command": ["./fixture-worker", "600"],
             "workers": 0, "concurrency": 10,
         });
     }
@@ -216,10 +204,10 @@ fn server_json_log_format_includes_release_identity_fields() {
     assert!(value.get("server_name").is_none());
 }
 
-fn write_test_release_archive(archive_path: &Path) {
-    let release = TempDir::new().unwrap();
+fn write_test_release_images(archive_path: &Path) {
+    std::fs::create_dir_all(archive_path).unwrap();
     std::fs::write(
-        release.path().join("app.json"),
+        archive_path.join("app.json"),
         serde_json::json!({
             "protocol_version": tako_core::PROTOCOL_VERSION,
             "release_kind": "container",
@@ -229,11 +217,6 @@ fn write_test_release_archive(archive_path: &Path) {
         .to_string(),
     )
     .unwrap();
-    let file = std::fs::File::create(archive_path).unwrap();
-    let encoder = zstd::stream::write::Encoder::new(file, 3).unwrap();
-    let mut archive = tar::Builder::new(encoder);
-    archive.append_dir_all(".", release.path()).unwrap();
-    archive.into_inner().unwrap().finish().unwrap();
 }
 
 fn signal_parent_env_lock() -> &'static Mutex<()> {

@@ -30,7 +30,7 @@ pub struct AppSdk {
 
 /// Detect the Tako SDK used by the app in `app_dir`.
 ///
-/// `runtime_id` picks the language for native runtimes (`bun`, `node`, `go`).
+/// `runtime_id` picks the language for Bun and Go projects.
 /// Any other value, such as a container release or an explicit start command,
 /// tries Go, then Rust, then JavaScript, so a backend SDK wins over a
 /// JavaScript package that only serves the browser. Files are looked up in
@@ -38,7 +38,7 @@ pub struct AppSdk {
 pub fn detect_app_sdk(runtime_id: &str, app_dir: &Path, source_root: &Path) -> Option<AppSdk> {
     let dirs = search_dirs(app_dir, source_root);
     match runtime_id {
-        "bun" | "node" => detect_js(&dirs),
+        "bun" => detect_js(&dirs),
         "go" => detect_go(&dirs),
         _ => detect_go(&dirs)
             .or_else(|| detect_rust(&dirs))
@@ -288,7 +288,7 @@ mod tests {
             "package-lock.json",
             r#"{"packages":{"node_modules/tako.sh":{"version":"1.4.0"}}}"#,
         );
-        for runtime in ["bun", "node", "container"] {
+        for runtime in ["bun", "container"] {
             assert_eq!(
                 detect_app_sdk(runtime, temp.path(), temp.path()),
                 sdk("javascript", "tako.sh", "1.4.2"),
@@ -509,7 +509,7 @@ mod tests {
     fn an_app_without_any_sdk_is_unknown() {
         let temp = TempDir::new().unwrap();
         write(temp.path(), "Dockerfile", "FROM nginx\n");
-        for runtime in ["bun", "node", "go", "container", "unknown"] {
+        for runtime in ["bun", "go", "container", "unknown"] {
             assert_eq!(detect_app_sdk(runtime, temp.path(), temp.path()), None);
         }
     }

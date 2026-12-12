@@ -9,6 +9,8 @@
 //! Single integration surface for `operations.rs` to call from
 //! deploy / stop / delete handlers, plus shutdown_all on server shutdown.
 
+mod workers;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,6 +126,10 @@ pub struct WorkflowManager {
     /// one silently overwrite the other (leaking the loser's children).
     ensure_gate: tokio::sync::Mutex<()>,
     retired: parking_lot::Mutex<Vec<RetiredRuntime>>,
+    /// Live workers discovered at authoritative takeover. A store may still
+    /// be offline, so hold these until that app installs or explicitly stops.
+    pending_workers: parking_lot::Mutex<HashMap<String, workers::Pending>>,
+    draining_workers: parking_lot::Mutex<Vec<crate::supervisor::detached::Worker>>,
     store_gate: Arc<parking_lot::Mutex<StoreGate>>,
 }
 
@@ -236,6 +242,13 @@ struct OperatorStore {
 
 impl WorkflowManager {
     pub fn begin_server_drain(&self) {
+        let pending = std::mem::take(&mut *self.pending_workers.lock());
+        self.draining_workers.lock().extend(
+            pending
+                .into_values()
+                .flat_map(|entry| entry.workers)
+                .map(|container| crate::supervisor::detached::Worker::draining(container.id)),
+        );
         for entry in self.apps.write().values_mut() {
             entry.accepting_new_work.store(false, Ordering::SeqCst);
             if let Some(cron) = entry.cron.as_mut() {
@@ -253,6 +266,11 @@ impl WorkflowManager {
 
     pub fn server_drain_status(&self) -> DrainStatus {
         let mut status = DrainStatus::default();
+        {
+            let mut waiting = self.draining_workers.lock();
+            waiting.retain_mut(|worker| worker.try_wait().is_none());
+            status.workers += waiting.len();
+        }
         for entry in self.apps.read().values() {
             status.workers += entry.supervisor.remaining_children();
             status.background_tasks +=
@@ -272,6 +290,10 @@ impl WorkflowManager {
     /// Returns kill requests and failures. Process exits remain observable separately.
     pub fn force_server_drain(&self) -> (usize, usize) {
         let mut result = (0, 0);
+        for worker in self.draining_workers.lock().iter() {
+            worker.force_stop();
+            result.0 += 1;
+        }
         let apps = self.apps.read();
         let retired = self.retired.lock();
         for supervisor in apps
@@ -300,6 +322,8 @@ impl WorkflowManager {
             network_call: Arc::new(RwLock::new(None)),
             ensure_gate: tokio::sync::Mutex::new(()),
             retired: parking_lot::Mutex::new(Vec::new()),
+            pending_workers: Default::default(),
+            draining_workers: Default::default(),
             store_gate: Arc::default(),
         }
     }
@@ -503,7 +527,11 @@ impl WorkflowManager {
         if let Ok(snapshot) = in_flight {
             limiter.rehydrate(snapshot);
         }
-        let supervisor = Arc::new(WorkerSupervisor::new(spec));
+        let supervisor = Arc::new(WorkerSupervisor::managed(
+            spec,
+            &self.data_dir,
+            db.schedule_revision(),
+        ));
         Ok(PreparedWorkflow {
             db,
             limiter,
@@ -520,6 +548,8 @@ impl WorkflowManager {
             retention_ms,
         } = prepared;
         let mut apps = self.apps.write();
+        let pending = self.take_workers(app);
+        supervisor.activate(pending.workers, pending.exclusive);
         let sup_for_dispatcher = supervisor.clone();
         let sup_for_registration = supervisor.clone();
         let db_for_dispatcher = db.clone();
@@ -623,6 +653,9 @@ impl WorkflowManager {
     /// Stop the app's workflow runtime (the app is paused). Its runs stay in
     /// the store.
     pub async fn stop(&self, app: &str, drain_timeout: Duration) {
+        for container in self.take_workers(app).workers {
+            crate::supervisor::detached::remove(container.id, drain_timeout.as_secs()).await;
+        }
         let Some(entry) = self.begin_draining(app) else {
             return;
         };
@@ -730,6 +763,12 @@ impl WorkflowManager {
     /// drain, and can still write lifecycle updates through the retained
     /// handlers until they exit.
     pub fn retire(&self, app: &str) {
+        let pending = self.take_workers(app);
+        if pending.exclusive {
+            for container in pending.workers {
+                tokio::spawn(crate::supervisor::detached::remove(container.id, 10));
+            }
+        }
         let mut active = self.apps.write();
         let Some(mut entry) = active.remove(app) else {
             return;
@@ -924,6 +963,15 @@ impl WorkflowManager {
 
     /// Shut down every app, then the socket. Called on server shutdown.
     pub async fn shutdown_all(&self, drain_timeout: Duration) {
+        let draining = std::mem::take(&mut *self.draining_workers.lock());
+        for mut worker in draining {
+            worker.force_stop();
+            worker.wait().await;
+        }
+        let pending = std::mem::take(&mut *self.pending_workers.lock());
+        for container in pending.into_values().flat_map(|entry| entry.workers) {
+            crate::supervisor::detached::remove(container.id, drain_timeout.as_secs()).await;
+        }
         let names: Vec<String> = self.apps.read().keys().cloned().collect();
         let apps: Vec<(String, AppWorkflow)> = names
             .into_iter()
@@ -1022,6 +1070,7 @@ pub fn worker_spec_for_command(
         isolation,
         lanes: Vec::new(),
         external: false,
+        container: false,
     }
 }
 
@@ -1063,6 +1112,7 @@ mod tests {
             isolation: None,
             lanes: Vec::new(),
             external: false,
+            container: false,
         }
     }
 

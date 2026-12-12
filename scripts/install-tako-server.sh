@@ -8,7 +8,7 @@ set -eu
 #
 # What it does:
 # - downloads and installs `tako-server`
-# - installs Podman for container releases
+# - installs the rootless OCI runtime and network services
 # - creates OS user `tako`
 # - installs systemd units for `tako-server`
 # - installs maintenance helpers and sudoers for the tako service user
@@ -891,15 +891,33 @@ case "$action" in
       fi
       systemctl stop tako-server tako-server-standby
       systemctl disable tako-server tako-server-standby 2>/dev/null || true
-      if [ -f /etc/systemd/system/tako-podman-runtime.service ]; then
-        systemctl stop tako-podman-runtime.service
-      fi
-      linger_owner=/usr/local/libexec/tako/podman-linger-owner
-      if [ -f "$linger_owner" ] && [ "$(cat "$linger_owner")" = "$tako_user" ]; then
-        if loginctl disable-linger "$tako_user"; then
-          rm -f "$linger_owner"
-        else
-          echo "warning: could not disable lingering for $tako_user" >&2
+      if [ -f /etc/systemd/user/tako-runtime.service ]; then
+        tako_uid="$(id -u "$tako_user")"
+        runtime_dir="/run/user/$tako_uid"
+        systemctl start "user@$tako_uid.service"
+        runtime_as_user() {
+          runuser -u "$tako_user" -- env XDG_RUNTIME_DIR="$runtime_dir" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" "$@"
+        }
+        # The proxy does not own workload lifetimes. Fail closed on partial
+        # cleanup before stopping the namespace owner or deleting any data.
+        runtime_as_user systemctl --user start tako-runtime.service
+        runtime_as_user /usr/local/bin/tako-server runtime-ctl reset
+        runtime_as_user systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service
+        if [ "$action" = implode ]; then
+          rm -f "/etc/systemd/system/user@$tako_uid.service.d/60-tako-runtime.conf" \
+            /etc/systemd/user/tako-runtime.service /etc/systemd/user/tako-runtime-network.service \
+            /etc/systemd/user/tako-runtime-anchor.service
+          runtime_as_user systemctl --user daemon-reload
+          if [ -f /usr/local/libexec/tako/runtime-apparmor-owner ]; then
+            apparmor_parser -R /etc/apparmor.d/tako-runtime
+            rm -f /etc/apparmor.d/tako-runtime
+          fi
+          linger_owner=/usr/local/libexec/tako/runtime-linger-owner
+          if [ -f "$linger_owner" ] && [ "$(cat "$linger_owner")" = "$tako_user" ]; then
+            loginctl disable-linger "$tako_user"
+            rm -f "$linger_owner"
+          fi
         fi
       fi
       if [ -f /etc/systemd/system/tako-network-agent.service ]; then
@@ -930,7 +948,7 @@ RESET_NETWORKS
       rm -f /etc/systemd/system/tako-server.service \
         /etc/systemd/system/tako-server-standby.service \
         /etc/systemd/system/tako-network-agent.service \
-        /etc/systemd/system/tako-podman-runtime.service \
+        /etc/systemd/system/tako-runtime-ready.service \
         /etc/systemd/system/tako-pairing.service \
         /etc/systemd/system/tako-pairing-complete.path \
         /etc/systemd/system/tako-pairing-complete.service
@@ -982,6 +1000,14 @@ ensure_privileged_bind_capability() {
 
 if is_enabled "$TAKO_RESTART_SERVICE" && [ "$SERVICE_MANAGER" = "none" ]; then
   echo "error: systemd must be running to start tako-server" >&2
+  exit 1
+fi
+
+# An old installation can own live containers and volumes outside the data
+# directory. Never replace its executable, units, or rollback state in place.
+if [ -e /etc/systemd/system/tako-podman-runtime.service ] ||
+   [ -L /etc/systemd/system/tako-podman-runtime.service ]; then
+  echo "error: this server uses Podman. Migrate its applications, named volumes and rollback history before installing the OCI runtime." >&2
   exit 1
 fi
 
@@ -1101,7 +1127,7 @@ install_native_network() {
     cp "$native_source" "$tmp_extract/native-helper.py"
     native_source="$tmp_extract/native-helper.py"
   else
-    native_expected="dec4171b62505798759fc506f59501be2aabcd3a1ea5e9db7ef74cca68ae362d"
+    native_expected="dca5957bb69812d72be65be2c6f9a9adc74e4c8b392479f37fbd065698d657f1"
     native_source="$tmp_extract/scripts/tako-network-helper.py"
     if [ ! -f "$native_source" ] || [ -L "$native_source" ]; then
       native_source="$tmp_extract/native-helper.py"
@@ -1117,7 +1143,7 @@ import os
 import pwd
 uid = pwd.getpwnam('tako').pw_uid
 gid = pwd.getpwnam('tako').pw_gid
-for path in ('/opt/tako/networks', '/var/lib/tako-network-helper', '/var/lib/tako-network-helper/docker',
+for path in ('/opt/tako/networks', '/var/lib/tako-network-helper',
              '/etc/ssh/tako-network', '/etc/wireguard/tako'):
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -1446,32 +1472,164 @@ After=tako-network.target'
   echo 'OK native network agent installed; activation requires native-network.json and service-start mode.'
 }
 
-
-install_podman_runtime() {
-  if ! need_cmd podman; then
-    echo "Installing Podman runtime"
-    install_pkgs podman
+install_oci_runtime() {
+  set --
+  for helper in crun slirp4netns skopeo; do
+    if ! need_cmd "$helper"; then set -- "$@" "$helper"; fi
+  done
+  if ! need_cmd bwrap; then set -- "$@" bubblewrap; fi
+  if ! need_cmd unshare || ! need_cmd nsenter || ! need_cmd runuser; then
+    set -- "$@" util-linux
   fi
-  if ! need_cmd podman; then
-    echo "error: podman not found after installing package" >&2
+  for helper in netavark aardvark-dns; do
+    if ! oci_network_program "$helper" >/dev/null; then
+      set -- "$@" "$helper"
+    fi
+  done
+  if ! need_cmd newuidmap || ! need_cmd newgidmap; then
+    if need_cmd apt-get; then set -- "$@" uidmap
+    elif need_cmd dnf || need_cmd yum; then set -- "$@" shadow-utils
+    else set -- "$@" shadow
+    fi
+  fi
+  if need_cmd apt-get && [ ! -e /usr/lib/systemd/user/dbus.socket ]; then
+    set -- "$@" dbus-user-session
+  fi
+  if [ "$#" -gt 0 ]; then
+    if need_cmd apt-get; then
+      apt-get update -y
+      apt-get install -y --no-install-recommends "$@"
+    elif need_cmd dnf; then
+      dnf install -y --setopt=install_weak_deps=False "$@"
+    else
+      install_pkgs "$@"
+    fi
+  fi
+  for dependency in crun slirp4netns skopeo bwrap newuidmap newgidmap unshare nsenter mount umount runuser; do
+    need_cmd "$dependency" || { echo "error: missing rootless runtime dependency: $dependency" >&2; exit 1; }
+  done
+  # Older helpers lack nftables isolation. Check before replacing the proxy.
+  if ! oci_network_program aardvark-dns >/dev/null; then
+    echo "error: missing aardvark-dns" >&2
     exit 1
   fi
-  if need_cmd apt-get; then
-    # Minimal Debian and Ubuntu installations can omit Podman's recommended packages.
-    set --
-    if ! need_cmd newuidmap || ! need_cmd newgidmap; then
-      set -- "$@" uidmap
-    fi
-    case "$(podman --version)" in
-      'podman version '[0-4].*)
-        if ! need_cmd slirp4netns; then set -- "$@" slirp4netns; fi
-        ;;
-      *)
-        if ! need_cmd pasta; then set -- "$@" passt; fi
-        ;;
-    esac
-    if [ "$#" -gt 0 ]; then install_pkgs "$@"; fi
+  if ! netavark_path=$(oci_network_program netavark) ||
+     ! "$netavark_path" --version | awk '
+       $2 ~ /^[0-9]+[.][0-9]+[.]/ {
+         split($2, version, "[.]")
+         ok = version[1] > 1 || (version[1] == 1 && version[2] >= 10)
+       }
+       END { exit !ok }'; then
+    echo "error: install Netavark 1.10 or newer for nftables network isolation" >&2
+    exit 1
   fi
+  if ! unshare --help | grep -q -- '--map-auto'; then
+    echo "error: install util-linux with unshare --map-auto support" >&2
+    exit 1
+  fi
+  if [ "$SERVICE_MANAGER" = systemd ]; then
+    for dependency in systemd-run loginctl; do
+      need_cmd "$dependency" || { echo "error: missing $dependency" >&2; exit 1; }
+    done
+    if [ ! -c /dev/net/tun ] || [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
+      echo "error: Tako requires /dev/net/tun and cgroup v2" >&2
+      exit 1
+    fi
+  fi
+}
+
+# Search in the same order as the runtime. Some distributions keep both
+# standalone networking programs under a shared package directory.
+oci_network_program() {
+  for dir in /usr/lib/podman /usr/libexec/podman /usr/bin /usr/local/bin; do
+    if [ -x "$dir/$1" ]; then printf '%s\n' "$dir/$1"; return 0; fi
+  done
+  return 1
+}
+
+# Pin the upstream release by architecture. Signed Tako release archives
+# include this executable. Source builds and isolated fixtures use the same
+# digest and can pre-stage it for a subsequent offline refresh.
+install_umoci() (
+  case "$1" in
+    x86_64|amd64)
+      platform=amd64
+      hash=b51c267ec394499e42c6fde47f240b7b7dba57ea49df0b5acd304378b82a3b71 ;;
+    aarch64|arm64)
+      platform=arm64
+      hash=5cfd17f2e7a4bcf9ed67ea1b955ca893d200349b9ce6a3d3707dba415f458a1f ;;
+    *) echo "error: unsupported umoci architecture $1" >&2; exit 1 ;;
+  esac
+  source_file=$2
+  target=$3
+  if [ -f "$target" ] && [ ! -L "$target" ] && [ -x "$target" ] &&
+     printf '%s  %s\n' "$hash" "$target" | sha256sum -c --status; then
+    exit 0
+  fi
+  if [ ! -f "$source_file" ]; then
+    source_file="$(mktemp)"
+    trap 'rm -f "$source_file"' EXIT
+    url="https://github.com/opencontainers/umoci/releases/download/v0.6.0/umoci.linux.$platform"
+    if command -v curl >/dev/null 2>&1; then
+      curl --proto '=https' --proto-redir '=https' --retry 3 -fsSL "$url" -o "$source_file"
+    else
+      wget --https-only -qO "$source_file" "$url"
+    fi
+  fi
+  if ! printf '%s  %s\n' "$hash" "$source_file" | sha256sum -c --status; then
+    echo "error: umoci checksum mismatch for $platform" >&2
+    exit 1
+  fi
+  install -D -m 0755 "$source_file" "$target.new"
+  mv -f "$target.new" "$target"
+)
+
+# Ubuntu restricts namespace creation and strips capabilities from bubblewrap
+# children. Limit the exception to root-owned, service-group-only copies.
+# Do not relax host-wide policy or replace the distribution's helper profiles.
+runtime_apparmor_profile() {
+  cat <<'APPARMOR'
+abi <abi/4.0>,
+profile tako-runtime-unshare /usr/local/libexec/tako/userns/unshare flags=(unconfined) { userns, }
+profile tako-runtime-nsenter /usr/local/libexec/tako/userns/nsenter flags=(unconfined) { userns, }
+profile tako-runtime-bwrap /usr/local/libexec/tako/userns/bwrap flags=(unconfined) { userns, }
+APPARMOR
+}
+
+install_runtime_userns_helpers() (
+  restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+  [ -r "$restriction" ] && [ "$(cat "$restriction")" = 1 ] || exit 0
+  root=/usr/local/libexec/tako/userns
+  install -d -o root -g "$TAKO_USER" -m 0750 "$root"
+  for program in unshare nsenter bwrap; do
+    install -o root -g "$TAKO_USER" -m 0750 "/usr/bin/$program" "$root/$program.new"
+    mv -f "$root/$program.new" "$root/$program"
+  done
+  # A container's host owns the AppArmor policy. Never change that policy
+  # from inside a fixture. The E2E runner loads this profile on its own host.
+  if [ ! -f /.dockerenv ]; then
+    profile=/etc/apparmor.d/tako-runtime
+    if [ -L "$profile" ] || { [ -e "$profile" ] && ! runtime_apparmor_profile | cmp -s - "$profile"; }; then
+      echo "error: refusing to replace another AppArmor profile at $profile" >&2
+      exit 1
+    fi
+    runtime_apparmor_profile | install -m 0644 /dev/stdin "$profile"
+    apparmor_parser -r "$profile"
+    touch /usr/local/libexec/tako/runtime-apparmor-owner
+  fi
+)
+
+verify_oci_subids() {
+  # useradd --add-subids-for-system handles fresh accounts. Never rewrite
+  # existing mappings, which can change the ownership of persistent volumes.
+  for file in /etc/subuid /etc/subgid; do
+    if ! awk -F: -v user="$TAKO_USER" -v uid="$(id -u "$TAKO_USER")" '
+      ($1 == user || $1 == uid) && $2 > 0 { total += $3 }
+      END { exit (total < 65536) }' "$file"; then
+      echo "error: allocate at least 65536 subordinate IDs for $TAKO_USER in $file and rerun the installer" >&2
+      exit 1
+    fi
+  done
 }
 
 missing_runtime_libraries() {
@@ -1632,7 +1790,7 @@ fi
 if ! need_cmd tar; then
   install_pkgs tar
 fi
-if ! need_cmd sha256sum && ! need_cmd shasum; then
+if ! need_cmd sha256sum; then
   install_pkgs coreutils
 fi
 if ! need_cmd sudo; then
@@ -1651,7 +1809,7 @@ if ! need_cmd python3; then
   if need_cmd pacman; then install_pkgs python; else install_pkgs python3; fi
 fi
 ensure_nc
-install_podman_runtime
+install_oci_runtime
 
 download_url="${TAKO_SERVER_URL:-}"
 if [ -z "$download_url" ]; then
@@ -1819,6 +1977,8 @@ if [ -z "$tmp_bin" ]; then
   exit 1
 fi
 
+install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
+
 if ! need_cmd cmp || ! cmp -s "$tmp_bin" /usr/local/bin/tako-server; then
   install -m 0755 "$tmp_bin" /usr/local/bin/tako-server.new
   mv -f /usr/local/bin/tako-server.new /usr/local/bin/tako-server
@@ -1831,7 +1991,7 @@ ensure_privileged_bind_capability
 if ! id -u "$TAKO_USER" >/dev/null 2>&1; then
   if need_cmd useradd; then
     groupadd --system "$TAKO_USER" 2>/dev/null || true
-    # Rootless Podman needs subordinate IDs to unpack image ownership.
+    # Rootless containers need subordinate IDs to unpack image ownership.
     system_subids=
     if useradd --help 2>&1 | grep -q -- '--add-subids-for-system'; then
       system_subids=--add-subids-for-system
@@ -1853,6 +2013,7 @@ if ! need_cmd useradd || ! need_cmd groupadd; then
 fi
 getent group tako-app >/dev/null 2>&1 || groupadd --system tako-app
 usermod -a -G tako-app "$TAKO_USER"
+verify_oci_subids
 if ! id -u tako-images >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tako-images
 fi
@@ -2094,45 +2255,143 @@ configure_server_name() {
 configure_server_name
 
 configure_public_ports
-install_systemd_podman_runtime_unit() {
+install_systemd_runtime_units() {
   tako_uid="$(id -u "$TAKO_USER")"
-  # Keep the service account's runtime directory across its last SSH logout.
-  # The reset helper must only undo linger enabled by this installer.
-  if need_cmd loginctl && [ "$(loginctl show-user --property=Linger --value "$TAKO_USER" 2>/dev/null || true)" != yes ]; then
-    if loginctl enable-linger "$TAKO_USER"; then
-      printf '%s\n' "$TAKO_USER" > /usr/local/libexec/tako/podman-linger-owner
-      chmod 0644 /usr/local/libexec/tako/podman-linger-owner
-    else
-      echo "warning: could not enable lingering for rootless Podman user $TAKO_USER" >&2
-    fi
+  user_dropin="/etc/systemd/system/user@$tako_uid.service.d"
+  install -d -m 0755 "$user_dropin" /etc/systemd/user
+  printf '[Service]\nDelegate=cpu memory pids\n' > "$user_dropin/60-tako-runtime.conf"
+  chmod 0644 "$user_dropin/60-tako-runtime.conf"
+  systemctl daemon-reload
+  # Keep the user manager active across logout. Undo only our own change.
+  if [ "$(loginctl show-user --property=Linger --value "$TAKO_USER" 2>/dev/null || true)" != yes ]; then
+    loginctl enable-linger "$TAKO_USER"
+    printf '%s\n' "$TAKO_USER" > /usr/local/libexec/tako/runtime-linger-owner
+    chmod 0644 /usr/local/libexec/tako/runtime-linger-owner
   fi
-  cat > /etc/systemd/system/tako-podman-runtime.service <<EOF
+
+  cat > /usr/local/libexec/tako/enter-runtime <<'PY'
+#!/usr/bin/python3 -I
+import grp
+import os
+from pathlib import Path
+
+# Run as the service account only. The namespace owner announces readiness
+# after publishing its PID and bringing up the private network.
+root = Path(os.environ['XDG_RUNTIME_DIR']) / 'tako-oci'
+if os.geteuid() == 0 or root.is_symlink() or root.stat().st_uid != os.geteuid():
+    raise SystemExit('invalid Tako runtime directory')
+if (Path('/usr/local/libexec/tako/install-settings').is_file()
+        and grp.getgrnam('tako-app').gr_gid not in os.getgroups()):
+    raise SystemExit('The service account user manager must include the tako-app group')
+pid = int((root / 'owner.pid').read_text())
+if pid < 2 or Path(f'/proc/{pid}').stat().st_uid != os.geteuid():
+    raise SystemExit('invalid Tako namespace owner')
+for ns in ('user', 'net', 'mnt'):
+    if os.path.samefile(f'/proc/self/ns/{ns}', f'/proc/{pid}/ns/{ns}'):
+        raise SystemExit(f'namespace owner lacks a private {ns} namespace')
+os.execv(os.environ['TAKO_RUNTIME_NSENTER'], ['nsenter', '--target', str(pid), '--user', '--net', '--mount', '--preserve-credentials',
+                     '--', '/usr/local/bin/tako-server', 'runtime'])
+PY
+  cat > /usr/local/libexec/tako/check-runtime <<'SH_CHECK'
+#!/bin/sh
+set -eu
+for retry in $(seq 1 300); do
+  if /usr/local/bin/tako-server runtime-ctl check >/dev/null 2>&1; then exit 0; fi
+  sleep 0.1
+done
+exec /usr/local/bin/tako-server runtime-ctl check
+SH_CHECK
+  chmod 0755 /usr/local/libexec/tako/enter-runtime /usr/local/libexec/tako/check-runtime
+  cat > /etc/systemd/user/tako-runtime-anchor.service <<EOF
 [Unit]
-Description=Tako Rootless Podman Namespace
-Wants=user-runtime-dir@$tako_uid.service
-After=user-runtime-dir@$tako_uid.service
+Description=Tako rootless user, mount and network namespaces
+ConditionUser=$TAKO_USER
+
+[Service]
+Type=exec
+# newuidmap and newgidmap require their packaged set-ID privileges.
+NoNewPrivileges=no
+Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/env unshare --map-auto --map-root-user --mount --propagation private --net /usr/bin/sleep infinity
+EOF
+  cat > /etc/systemd/user/tako-runtime-network.service <<EOF
+[Unit]
+Description=Tako rootless network broker
+Requires=tako-runtime-anchor.service
+After=tako-runtime-anchor.service
+ConditionUser=$TAKO_USER
+
+[Service]
+Type=notify
+NotifyAccess=main
+Environment=TAKO_NETWORK_ANCHOR=tako-runtime-anchor.service
+Environment=TAKO_DATA_DIR=$TAKO_HOME
+Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/bin/tako-server runtime-network
+Restart=on-failure
+RestartSec=1
+TimeoutStartSec=60s
+LimitNOFILE=1048576
+EOF
+  runtime_nsenter=/usr/bin/nsenter
+  if [ -x /usr/local/libexec/tako/userns/nsenter ]; then
+    runtime_nsenter=/usr/local/libexec/tako/userns/nsenter
+  fi
+  cat > /etc/systemd/user/tako-runtime.service <<EOF
+[Unit]
+Description=Tako OCI runtime
+ConditionUser=$TAKO_USER
+Requires=tako-runtime-network.service
+After=tako-runtime-network.service
+
+[Service]
+Type=exec
+# Keep future task launches and completion recorders on the stable installed
+# path, even when an upgrade replaces the running daemon's executable.
+Environment=TAKO_RUNTIME_BINARY=/usr/local/bin/tako-server
+Environment=TAKO_RUNTIME_NSENTER=$runtime_nsenter
+Environment=TAKO_DATA_DIR=$TAKO_HOME
+Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/libexec/tako/enter-runtime
+ExecStartPost=/usr/local/libexec/tako/check-runtime
+Restart=always
+RestartSec=1
+TimeoutStartSec=60s
+LimitNOFILE=1048576
+EOF
+  # Start the user services before either proxy, without tying the lifetime
+  # of the namespace or workload scopes to any proxy process or reload.
+  cat > /etc/systemd/system/tako-runtime-ready.service <<EOF
+[Unit]
+Description=Start the Tako runtime in the service account's user manager
+Requires=user@$tako_uid.service
+After=user@$tako_uid.service network.target
 
 [Service]
 Type=oneshot
-RemainAfterExit=yes
 User=$TAKO_USER
 Group=$TAKO_USER
-SupplementaryGroups=tako-app
-TimeoutStartSec=15s
-# Keep Podman's pause process alive for CLI calls from the capability-bounded server.
-ExecStart=podman unshare /bin/true
+Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+ExecStart=systemctl --user daemon-reload
+ExecStart=systemd-run --user --quiet --wait --collect --service-type=exec -- /usr/bin/true
+ExecStart=systemctl --user start tako-runtime.service
+ExecStart=/usr/local/bin/tako-server runtime-ctl check
+TimeoutStartSec=150s
 EOF
-  chmod 0644 /etc/systemd/system/tako-podman-runtime.service
+  chmod 0644 /etc/systemd/user/tako-runtime-anchor.service /etc/systemd/user/tako-runtime.service /etc/systemd/user/tako-runtime-network.service /etc/systemd/system/tako-runtime-ready.service
 }
-
-
 install_systemd_service_unit() {
   mkdir -p /etc/systemd/system
   cat > /etc/systemd/system/tako-server.service <<EOF
 [Unit]
 Description=Tako Server
-After=network.target tako-podman-runtime.service
-Wants=tako-podman-runtime.service
+After=network.target tako-runtime-ready.service
+Requires=tako-runtime-ready.service
 $TAKO_NETWORK_UNIT_ARGS
 
 [Service]
@@ -2144,9 +2403,12 @@ Group=$TAKO_USER
 # DAC_READ_SEARCH stays bounding-only for PAM shadow reads by those helpers.
 NoNewPrivileges=false
 SupplementaryGroups=tako-app
+Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+Delegate=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
-Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/local/bin/tako-server --socket $TAKO_SOCKET --data-dir $TAKO_HOME $TAKO_PUBLIC_PORT_ARGS $TAKO_MANAGEMENT_ARGS
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=always
@@ -2166,8 +2428,8 @@ install_systemd_standby_unit() {
   cat > /etc/systemd/system/tako-server-standby.service <<EOF
 [Unit]
 Description=Tako Server Standby
-After=network.target tako-podman-runtime.service
-Wants=tako-podman-runtime.service
+After=network.target tako-runtime-ready.service
+Requires=tako-runtime-ready.service
 $TAKO_NETWORK_UNIT_ARGS
 
 [Service]
@@ -2177,9 +2439,12 @@ User=$TAKO_USER
 Group=$TAKO_USER
 NoNewPrivileges=false
 SupplementaryGroups=tako-app
+Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+Delegate=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
-Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/local/bin/tako-server --standby --socket $TAKO_SOCKET --data-dir $TAKO_HOME $TAKO_PUBLIC_PORT_ARGS --instance-port-offset 1000
 Restart=always
 RestartSec=1
@@ -2195,7 +2460,8 @@ EOF
 }
 
 if [ "$SERVICE_MANAGER" = "systemd" ]; then
-  install_systemd_podman_runtime_unit
+  install_runtime_userns_helpers
+  install_systemd_runtime_units
   install_systemd_service_unit
   install_systemd_standby_unit
   install_systemd_pairing_units
@@ -2221,7 +2487,7 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
     echo 'This server is already enrolled. Using its existing network membership.'
     systemctl enable tako-server
     if systemctl is-active --quiet tako-server; then
-      # Restart also replaces children started under the previous security policy.
+      # Leave the independent OCI runtime and existing user scopes running.
       echo "Restarting tako-server service"
       systemctl restart tako-server
       echo "OK tako-server restarted with updated service settings"

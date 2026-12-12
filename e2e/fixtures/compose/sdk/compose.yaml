@@ -31,9 +31,8 @@ services:
     x-tako:
       sdk: true
   nginx:
-    image: docker.io/library/nginx:1.27-alpine
+    build: ./nginx
     expose: ["80"]
-    volumes: ["./nginx/index.html:/usr/share/nginx/html/index.html:ro"]
     x-tako:
       envs:
         production:

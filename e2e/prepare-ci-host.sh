@@ -22,3 +22,9 @@ if [ -f /etc/apparmor.d/unix-chkpwd ]; then
   printf '%s\n' 'capability dac_read_search,' | sudo tee -a /etc/apparmor.d/local/unix-chkpwd >/dev/null
   sudo apparmor_parser -r /etc/apparmor.d/unix-chkpwd
 fi
+
+# Use exactly the service-specific namespace policy from the installer.
+if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true)" = 1 ]; then
+  . "$(dirname "$0")/../scripts/server-installer/50-dependencies.sh"
+  runtime_apparmor_profile | sudo apparmor_parser -r
+fi

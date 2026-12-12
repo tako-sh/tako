@@ -19,13 +19,17 @@ Verify installation:
 tako --version
 ```
 
-From an existing app directory, initialize the project:
+For [Node.js](/fetch-handler/) and [Next.js](/nextjs/), create a Dockerfile before initialization. Tako generates production images for Bun, Go and Rust.
+
+Initialize the project from the app directory.
 
 ```bash
 tako init
 ```
 
-`tako init` detects the runtime and preset, writes `tako.toml`, and updates `.gitignore` so `.tako/` stays local. It asks for an app name and production route, offers SSL credential setup for wildcard routes, and offers coding-agent setup. For Rust, use the [Rust SDK skill](https://tako.sh/.well-known/agent-skills/tako-sdk-rust/SKILL.md). Follow [Framework Integration](/framework-guides/) if your framework needs an adapter.
+`tako init` checks for supported runtimes and presets, writes `tako.toml`, and updates `.gitignore` so `.tako/` stays local. It asks for an app name and production route, offers SSL credential setup for wildcard routes, and offers coding-agent setup. For Rust, use the [Rust SDK skill](https://tako.sh/.well-known/agent-skills/tako-sdk-rust/SKILL.md). Follow [Framework Integration](/framework-guides/) if your framework needs an adapter.
+
+For a Node.js project, configure a local `dev` command in `tako.toml` to launch the SDK entrypoint.
 
 Install the Tako SDK and other dependencies with your project toolchain before starting the app.
 

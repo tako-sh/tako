@@ -15,6 +15,7 @@ let takoHome: string;
 
 beforeEach(async () => {
   tempDir = await mkdtemp(join(tmpdir(), "tako-cli-test-"));
+  await writeFile(join(tempDir, "bun.lock"), "");
   takoHome = join(tempDir, ".tako");
   await seedPresets(takoHome);
 });

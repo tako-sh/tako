@@ -23,15 +23,18 @@ pub(in crate::commands::deploy) fn needs_workflows<'a>(
     if has_command(&tako_config.workflows) {
         return true;
     }
-    if tako_config.container.is_some() || tako_config.image.is_some() {
-        return false;
-    }
     if server_names
         .into_iter()
         .filter_map(|name| tako_config.servers.per_server.get(name))
         .any(|server| server.workflows.as_ref().is_some_and(has_command))
     {
         return true;
+    }
+    if tako_config.container.is_some()
+        || (tako_config.image.is_some() && adapter == BuildAdapter::Unknown)
+        || adapter == BuildAdapter::Rust
+    {
+        return false;
     }
     if adapter == BuildAdapter::Go {
         return project_dir.join("cmd/worker/main.go").is_file();

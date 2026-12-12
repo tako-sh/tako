@@ -1,0 +1,2 @@
+{"exit_code": 0, "attempts": 1, "recovered": "while-running", "missing_receipt_rejected": true}
+{"exit_code": 42, "attempts": 1, "recovered": "after-collection", "missing_receipt_rejected": true}

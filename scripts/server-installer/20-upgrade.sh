@@ -212,15 +212,33 @@ case "$action" in
       fi
       systemctl stop tako-server tako-server-standby
       systemctl disable tako-server tako-server-standby 2>/dev/null || true
-      if [ -f /etc/systemd/system/tako-podman-runtime.service ]; then
-        systemctl stop tako-podman-runtime.service
-      fi
-      linger_owner=/usr/local/libexec/tako/podman-linger-owner
-      if [ -f "$linger_owner" ] && [ "$(cat "$linger_owner")" = "$tako_user" ]; then
-        if loginctl disable-linger "$tako_user"; then
-          rm -f "$linger_owner"
-        else
-          echo "warning: could not disable lingering for $tako_user" >&2
+      if [ -f /etc/systemd/user/tako-runtime.service ]; then
+        tako_uid="$(id -u "$tako_user")"
+        runtime_dir="/run/user/$tako_uid"
+        systemctl start "user@$tako_uid.service"
+        runtime_as_user() {
+          runuser -u "$tako_user" -- env XDG_RUNTIME_DIR="$runtime_dir" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" "$@"
+        }
+        # The proxy does not own workload lifetimes. Fail closed on partial
+        # cleanup before stopping the namespace owner or deleting any data.
+        runtime_as_user systemctl --user start tako-runtime.service
+        runtime_as_user /usr/local/bin/tako-server runtime-ctl reset
+        runtime_as_user systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service
+        if [ "$action" = implode ]; then
+          rm -f "/etc/systemd/system/user@$tako_uid.service.d/60-tako-runtime.conf" \
+            /etc/systemd/user/tako-runtime.service /etc/systemd/user/tako-runtime-network.service \
+            /etc/systemd/user/tako-runtime-anchor.service
+          runtime_as_user systemctl --user daemon-reload
+          if [ -f /usr/local/libexec/tako/runtime-apparmor-owner ]; then
+            apparmor_parser -R /etc/apparmor.d/tako-runtime
+            rm -f /etc/apparmor.d/tako-runtime
+          fi
+          linger_owner=/usr/local/libexec/tako/runtime-linger-owner
+          if [ -f "$linger_owner" ] && [ "$(cat "$linger_owner")" = "$tako_user" ]; then
+            loginctl disable-linger "$tako_user"
+            rm -f "$linger_owner"
+          fi
         fi
       fi
       if [ -f /etc/systemd/system/tako-network-agent.service ]; then
@@ -251,7 +269,7 @@ RESET_NETWORKS
       rm -f /etc/systemd/system/tako-server.service \
         /etc/systemd/system/tako-server-standby.service \
         /etc/systemd/system/tako-network-agent.service \
-        /etc/systemd/system/tako-podman-runtime.service \
+        /etc/systemd/system/tako-runtime-ready.service \
         /etc/systemd/system/tako-pairing.service \
         /etc/systemd/system/tako-pairing-complete.path \
         /etc/systemd/system/tako-pairing-complete.service

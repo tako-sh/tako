@@ -435,7 +435,7 @@ async fn restore_reports_an_interrupted_compose_deployment_it_cannot_remove() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
-async fn restore_uses_the_packaged_executable_for_http_instances() {
+async fn restore_uses_the_image_command_for_http_instances() {
     let temp = TempDir::new().unwrap();
     let cert_manager = Arc::new(CertManager::new(CertManagerConfig {
         cert_dir: temp.path().join("certs"),
@@ -450,7 +450,7 @@ async fn restore_uses_the_packaged_executable_for_http_instances() {
     .unwrap();
     let release_dir = temp.path().join("apps/demo/production/releases/v1");
     write_release_manifest(&release_dir, "native", "", &["/bin/true"], None, 300);
-    let runtime_bin = release_dir.join("fixture-http").canonicalize().unwrap();
+    let command = release_dir.join("test-command.json");
     state
         .state_store
         .upsert_app(
@@ -468,11 +468,11 @@ async fn restore_uses_the_packaged_executable_for_http_instances() {
     state.restore_from_state_store().await.unwrap();
 
     let app = state.app_manager.get_app("demo/production").unwrap();
-    assert_eq!(app.config.read().command[0], runtime_bin.to_string_lossy());
+    assert_eq!(app.config.read().command[0], "/bin/true");
     assert_eq!(app.state(), AppState::Idle);
 
-    // A missing packaged executable prevents this release from being restored.
-    std::fs::remove_file(runtime_bin).unwrap();
+    // A missing image command prevents this release from being restored.
+    std::fs::remove_file(command).unwrap();
     drop(state);
     let state = ServerState::new(
         temp.path().to_path_buf(),

@@ -7,6 +7,7 @@ fn test_init_creates_tako_toml() {
     fs::create_dir_all(&project_dir).unwrap();
 
     // Create a minimal package.json
+    fs::write(project_dir.join("bun.lock"), "").unwrap();
     fs::write(
         project_dir.join("package.json"),
         r#"{"name": "test-app", "version": "1.0.0"}"#,
@@ -55,6 +56,7 @@ fn test_init_accepts_config_flag_for_subdirectory() {
     fs::create_dir_all(&project_dir).unwrap();
 
     // Create a minimal package.json + entry point inside the target dir
+    fs::write(project_dir.join("bun.lock"), "").unwrap();
     fs::write(
         project_dir.join("package.json"),
         r#"{"name": "dir-flag-app", "version": "1.0.0"}"#,
@@ -90,6 +92,7 @@ fn test_init_accepts_config_flag_without_toml_suffix() {
     let temp = TempDir::new().unwrap();
     let project_dir = temp.path().to_path_buf();
 
+    fs::write(project_dir.join("bun.lock"), "").unwrap();
     fs::write(
         project_dir.join("package.json"),
         r#"{"name": "suffixless-config-app", "version": "1.0.0"}"#,

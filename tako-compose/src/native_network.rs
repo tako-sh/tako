@@ -1,5 +1,7 @@
 use serde_json::{Value, json};
-use std::net::Ipv4Addr;
+use std::{net::Ipv4Addr, path::Path, time::Duration};
+
+use crate::engine_output;
 
 const RESOURCE: &str = "tako_native_services";
 
@@ -13,22 +15,12 @@ pub struct NativeNetwork {
 
 impl NativeNetwork {
     pub fn new(network_id: &str) -> Result<Self, String> {
-        if network_id.len() != 32
-            || !network_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err("native network ID must be 32 lowercase hex characters".into());
-        }
-        let bytes = hex::decode(network_id).map_err(|e| e.to_string())?;
-        // Mirrors tako-network-helper.py: 10.64.0.0/11 stays clear of the private
-        // ranges clouds and container platforms hand out by default, which the
-        // helper's host route check would otherwise refuse.
+        let gateway = tako_oci::network::native_gateway(network_id)?;
         Ok(Self {
             network_id: network_id.into(),
             name: format!("tako-svc-{}", &network_id[..12]),
             bridge: format!("tks{}", &network_id[..12]),
-            gateway: Ipv4Addr::new(10, 64 + bytes[6] % 32, bytes[7], 1),
+            gateway,
         })
     }
 
@@ -49,47 +41,70 @@ impl NativeNetwork {
         format!("{a}.{b}.{c}.0/24")
     }
 
+    fn relay_command(&self) -> std::io::Result<tokio::process::Command> {
+        let pid = std::fs::read_to_string(tako_oci::run_dir().join("owner.pid"))?
+            .trim()
+            .parse::<u32>()
+            .map_err(std::io::Error::other)?;
+        if pid <= 1 {
+            return Err(std::io::Error::other("Invalid network owner PID"));
+        }
+        let mut command = tokio::process::Command::new("nsenter");
+        command.env_clear().kill_on_drop(true).process_group(0).env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/sbin:/usr/bin:/sbin:/bin".into()),
+        );
+        command.args([
+            "--target",
+            &pid.to_string(),
+            "--user",
+            "--net",
+            "--",
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            include_str!("native_relay.py"),
+            self.network_id(),
+            self.bridge(),
+            &self.subnet(),
+            &self.gateway().to_string(),
+        ]);
+        Ok(command)
+    }
+
+    /// The independent runtime owns this namespace. The relay
+    /// watches its parent pipe, including when the server exits abruptly.
+    pub async fn run_relay(&self, directory: &Path) -> std::io::Result<std::process::ExitStatus> {
+        let mut child = self
+            .relay_command()?
+            .arg(directory)
+            .arg(std::fs::read_link("/proc/self/ns/net")?)
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        let _keepalive = child.stdin.take();
+        child.wait().await
+    }
+
     pub(crate) async fn ensure_bridge(&self) -> Result<(), String> {
-        let mut command =
-            tokio::process::Command::new("/usr/local/libexec/tako/tako-network-helper");
-        command
-            .args([self.network_id(), "bridge"])
-            .env_clear()
-            .kill_on_drop(true)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
-        let child = command
-            .spawn()
-            .map_err(|_| "Could not provision the native Compose bridge".to_string())?;
-        let output = crate::process_output::capture(
-            child,
-            Some(std::time::Duration::from_secs(60)),
-            crate::process_output::StdoutMode::Complete,
-        )
-        .await
-        .map_err(|_| "Could not provision the native Compose bridge".to_string())?;
-        // The helper answers with JSON on both outcomes. A refusal names the host
-        // conflict (such as a route overlapping this bridge's subnet) so the
-        // operator can act on it instead of a generic failure.
-        let response: Value = serde_json::from_slice(&output.stdout)
-            .map_err(|_| "Invalid native bridge helper response".to_string())?;
-        if response["ok"] == false
-            && let Some(reason) = response["error"].as_str()
-        {
-            return Err(format!(
-                "Native Compose bridge {} was refused: {reason}",
-                self.subnet()
-            ));
-        }
-        if !output.status.is_some_and(|status| status.success())
-            || response["ok"] != true
-            || response["network_id"] != self.network_id
-            || response["action"] != "bridge"
-        {
-            return Err("Native Compose bridge was not acknowledged".into());
-        }
+        // The runtime verifies this abstract socket again in the owner
+        // namespace before allowing a task onto the shared service bridge.
+        let mut check = self.relay_command().map_err(|e| e.to_string())?;
+        check.arg("--check");
+        engine_output(check, Duration::from_secs(15))
+            .await
+            .map_err(|e| format!("Private service relay unavailable: {e}"))?;
         Ok(())
+    }
+
+    pub(crate) fn app_network(&self, data_path: &str) -> String {
+        // Use the same service-owned app/environment data root for HTTP
+        // replicas, hooks and workers. No app path is passed to the engine.
+        let scope = crate::digest(&format!("{}:{data_path}", self.network_id));
+        format!("tako-app-{scope}")
+    }
+
+    pub async fn ensure_standalone(&self, _data_path: &str) -> Result<(), String> {
+        self.ensure_bridge().await
     }
 
     pub(crate) fn is_resource(name: &str) -> bool {
@@ -150,6 +165,20 @@ mod tests {
         assert_eq!(network.subnet(), "10.70.119.0/24");
         assert!(NativeNetwork::new("../../evil").is_err());
         assert!(NativeNetwork::new("00112233445566778899AABBCCDDEEFF").is_err());
+    }
+
+    #[test]
+    fn every_network_selector_uses_the_reserved_service_subnet_pool() {
+        let mut subnets = std::collections::BTreeSet::new();
+        for selector in 0..=u8::MAX {
+            let id = format!("001122334455{selector:02x}b38899aabbccddeeff");
+            let network = NativeNetwork::new(&id).unwrap();
+            let [first, second, third, host] = network.gateway().octets();
+            assert_eq!((first, third, host), (10, 179, 1));
+            assert!((56..88).contains(&second), "{}", network.subnet());
+            subnets.insert(network.subnet());
+        }
+        assert_eq!(subnets.len(), 32);
     }
 
     #[test]

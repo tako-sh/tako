@@ -48,7 +48,7 @@ install_native_network() {
     cp "$native_source" "$tmp_extract/native-helper.py"
     native_source="$tmp_extract/native-helper.py"
   else
-    native_expected="dec4171b62505798759fc506f59501be2aabcd3a1ea5e9db7ef74cca68ae362d"
+    native_expected="dca5957bb69812d72be65be2c6f9a9adc74e4c8b392479f37fbd065698d657f1"
     native_source="$tmp_extract/scripts/tako-network-helper.py"
     if [ ! -f "$native_source" ] || [ -L "$native_source" ]; then
       native_source="$tmp_extract/native-helper.py"
@@ -64,7 +64,7 @@ import os
 import pwd
 uid = pwd.getpwnam('tako').pw_uid
 gid = pwd.getpwnam('tako').pw_gid
-for path in ('/opt/tako/networks', '/var/lib/tako-network-helper', '/var/lib/tako-network-helper/docker',
+for path in ('/opt/tako/networks', '/var/lib/tako-network-helper',
              '/etc/ssh/tako-network', '/etc/wireguard/tako'):
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
     try:

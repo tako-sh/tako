@@ -188,15 +188,16 @@ async fn sync_app_workflows_injects_release_env_and_app_data_dir_into_worker() {
     std::fs::write(
         &worker_entry,
         format!(
-            "cat <&3 >/dev/null\nprintf '%s\\n' \"$TAKO_BUILD|$CUSTOM_ENV|$TAKO_DATA_DIR|$TAKO_APP_NAME\" > {}\n",
+            "printf '%s\\n' \"$TAKO_BUILD|$CUSTOM_ENV|$TAKO_DATA_DIR|$TAKO_APP_NAME\" > {}\n",
             env_capture.display()
         ),
-    ).unwrap();
+    )
+    .unwrap();
     std::fs::copy("/bin/sh", release.join("fixture-worker")).unwrap();
     write_release_manifest(&release, "native", "", &["/bin/true"], None, 300);
     mutate_release_manifest(&release, |manifest| {
-        manifest["native"]["workers"]["default"]["command"]["args"] =
-            serde_json::json!(["worker.sh"]);
+        manifest["workers"]["default"]["command"] =
+            serde_json::json!(["./fixture-worker", "worker.sh"]);
         manifest["env_vars"] =
             serde_json::json!({"TAKO_BUILD": "v1", "CUSTOM_ENV": "worker-visible"});
     });
@@ -270,12 +271,9 @@ async fn sync_app_workflows_selects_the_worker_for_the_network_member_name() {
     write_js_workflow_scaffold(&release);
     write_release_manifest(&release, "go", "", &["/bin/true"], None, 300);
     mutate_release_manifest(&release, |manifest| {
-        let workers = manifest["native"]["workers"].take();
-        manifest["native"]
-            .as_object_mut()
-            .unwrap()
-            .remove("workers");
-        manifest["native"]["server_workers"]["production-worker"] = workers;
+        let workers = manifest["workers"].take();
+        manifest.as_object_mut().unwrap().remove("workers");
+        manifest["server_workers"]["production-worker"] = workers;
     });
     state.sync_app_workflows(app_id, &release).await;
 
@@ -358,7 +356,7 @@ async fn a_restored_release_outranks_the_failed_candidates_schedules() {
     let _workflow_db = serve_workflows(&state);
     let release = temp.path().join("apps/go-app/production/releases/v1");
     std::fs::create_dir_all(&release).unwrap();
-    std::fs::write(release.join("worker"), "cat <&3 >/dev/null\nsleep 600\n").unwrap();
+    std::fs::write(release.join("worker"), "sleep 600\n").unwrap();
     write_js_workflow_scaffold(&release);
     write_release_manifest(&release, "native", "", &["/bin/true"], None, 300);
     // A candidate deployment took a revision, and its workers may have

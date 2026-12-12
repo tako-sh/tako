@@ -19,11 +19,10 @@ import { closeSync, readFileSync, writeSync } from "node:fs";
 
 const port = Number(process.env.PORT ?? "3000");
 const host = process.env.HOST ?? "127.0.0.1";
-const bootstrap = JSON.parse(readFileSync(3, "utf-8"));
-closeSync(3);
+const bootstrap = JSON.parse(process.env.TAKO_BOOTSTRAP_DATA);
 const internalToken = bootstrap.token;
 if (!internalToken) {
-  throw new Error("bootstrap envelope on fd 3 did not provide a token");
+  throw new Error("bootstrap envelope did not provide a token");
 }
 
 const server = Bun.serve({

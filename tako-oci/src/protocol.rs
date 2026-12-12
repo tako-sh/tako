@@ -1,0 +1,76 @@
+//! Single request per connection. Control messages carry secrets and are never logged.
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{io, path::PathBuf};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+};
+
+#[derive(Deserialize, Serialize)]
+pub(crate) enum Request {
+    Check,
+    Create {
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        job: bool,
+    },
+    Start(String),
+    Wait(String),
+    Stop(String, u64),
+    Terminate(String),
+    Remove(String),
+    Inspect(String),
+    List(Vec<String>),
+    Import(PathBuf, String),
+    Pull(String, Option<String>),
+    Tag(String, String),
+    Image(String),
+    Evict(String),
+    Gc(Vec<String>),
+    Assets(String, String),
+    Exec(String, Vec<String>, Vec<u8>),
+}
+
+pub(crate) type Reply = Result<serde_json::Value, String>;
+const LIMIT: usize = 16 * 1024 * 1024;
+
+pub(crate) async fn send(stream: &mut UnixStream, msg: &impl Serialize) -> io::Result<()> {
+    let bytes = serde_json::to_vec(msg)?;
+    if bytes.len() > LIMIT {
+        return Err(io::Error::other("Runtime control message too large"));
+    }
+    stream.write_u32(bytes.len() as u32).await?;
+    stream.write_all(&bytes).await
+}
+pub(crate) async fn receive<T: DeserializeOwned>(stream: &mut UnixStream) -> io::Result<T> {
+    let size = stream.read_u32().await? as usize;
+    if size > LIMIT {
+        return Err(io::Error::other("Runtime control message too large"));
+    }
+    let mut bytes = vec![0; size];
+    stream.read_exact(&mut bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|_| io::Error::other("Invalid runtime message"))
+}
+
+pub(crate) fn check_peer(stream: &UnixStream) -> io::Result<()> {
+    // SO_PEERCRED is translated into the receiving user namespace.
+    if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unexpected runtime peer",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn framing_refuses_oversize_before_reading_payload() {
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        check_peer(&a).unwrap();
+        a.write_u32(u32::MAX).await.unwrap();
+        assert!(receive::<Request>(&mut b).await.is_err());
+    }
+}

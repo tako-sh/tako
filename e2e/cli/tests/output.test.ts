@@ -70,7 +70,7 @@ describe("servers ls (warning output)", () => {
     await writeFile(join(tempDir, "package.json"), JSON.stringify({ name: "test-app" }));
     await writeFile(
       join(tempDir, "tako.toml"),
-      'name = "test-app"\nruntime = "node"\n\n[envs.production]\nroute = "test.example.com"\n',
+      'name = "test-app"\nruntime = "bun"\n\n[envs.production]\nroute = "test.example.com"\n',
     );
 
     const { term, screen, exitCode } = await run(["network", "server", "ls"], {
@@ -102,7 +102,7 @@ describe("servers ls (warning output)", () => {
     await writeFile(join(tempDir, "package.json"), JSON.stringify({ name: "test-app" }));
     await writeFile(
       join(tempDir, "tako.toml"),
-      'name = "test-app"\nruntime = "node"\n\n[envs.production]\nroute = "test.example.com"\n',
+      'name = "test-app"\nruntime = "bun"\n\n[envs.production]\nroute = "test.example.com"\n',
     );
 
     const { term, screen } = await run(["network", "server", "ls"], {
@@ -131,7 +131,7 @@ describe("--ci vs normal mode", () => {
     await writeFile(join(tempDir, "package.json"), JSON.stringify({ name: "test-app" }));
     await writeFile(
       join(tempDir, "tako.toml"),
-      'name = "test-app"\nruntime = "node"\n\n[envs.production]\nroute = "test.example.com"\n',
+      'name = "test-app"\nruntime = "bun"\n\n[envs.production]\nroute = "test.example.com"\n',
     );
 
     // Normal mode (PTY = colors enabled)
@@ -164,7 +164,7 @@ describe("--verbose mode", () => {
     await writeFile(join(tempDir, "package.json"), JSON.stringify({ name: "test-app" }));
     await writeFile(
       join(tempDir, "tako.toml"),
-      'name = "test-app"\nruntime = "node"\n\n[envs.production]\nroute = "test.example.com"\n',
+      'name = "test-app"\nruntime = "bun"\n\n[envs.production]\nroute = "test.example.com"\n',
     );
 
     const { term, screen: _screen } = await run(["-v", "network", "server", "ls"], {
@@ -183,7 +183,7 @@ describe("error output", () => {
     await writeFile(join(tempDir, "package.json"), JSON.stringify({ name: "test-app" }));
     await writeFile(
       join(tempDir, "tako.toml"),
-      'name = "test-app"\nruntime = "node"\n\n[envs.production]\nroute = "test.example.com"\nservers = ["nonexistent"]\n',
+      'name = "test-app"\nruntime = "bun"\n\n[envs.production]\nroute = "test.example.com"\nservers = ["nonexistent"]\n',
     );
 
     const { term, exitCode } = await run(["deploy", "--env", "production", "-y"], {
@@ -213,7 +213,7 @@ describe("terminal width handling", () => {
     await writeFile(join(tempDir, "package.json"), JSON.stringify({ name: "test-app" }));
     await writeFile(
       join(tempDir, "tako.toml"),
-      'name = "test-app"\nruntime = "node"\n\n[envs.production]\nroute = "test.example.com"\n',
+      'name = "test-app"\nruntime = "bun"\n\n[envs.production]\nroute = "test.example.com"\n',
     );
 
     // Spawn with narrow terminal

@@ -1,9 +1,7 @@
-use std::path::Path;
-
 use crate::config::{ServerEntry, ServerInventory};
 use crate::output;
 
-use super::task_tree::ArtifactBuildGroup;
+use super::task_tree::ImageBuildGroup;
 
 /// A label + value pair for the deploy summary. The label is rendered in accent
 /// color and the value in the default (normal) color.
@@ -13,7 +11,7 @@ pub(super) struct SummaryLine {
     pub(super) value: String,
 }
 
-pub(super) fn format_build_plan_target_label(group: &ArtifactBuildGroup) -> String {
+pub(super) fn format_build_plan_target_label(group: &ImageBuildGroup) -> String {
     group
         .display_target_label
         .as_deref()
@@ -123,29 +121,15 @@ pub(super) fn format_build_stages_summary(
     }
 }
 
-pub(super) fn format_prepare_artifact_message(target_label: Option<&str>) -> String {
+pub(super) fn format_prepare_image_message(target_label: Option<&str>) -> String {
     match target_label {
-        Some(label) => format!("Preparing artifact for {}", label),
-        None => "Preparing artifact".to_string(),
-    }
-}
-
-pub(super) fn format_artifact_ready_message(
-    target_label: Option<&str>,
-    artifact_path: &str,
-    artifact_size: &str,
-) -> String {
-    match target_label {
-        Some(label) => format!(
-            "Artifact ready for {}: {} ({})",
-            label, artifact_path, artifact_size
-        ),
-        None => format!("Artifact ready: {} ({})", artifact_path, artifact_size),
+        Some(label) => format!("Preparing image for {}", label),
+        None => "Preparing image".to_string(),
     }
 }
 
 pub(super) fn format_deploy_main_message(main: &str, target_label: &str) -> String {
-    format!("Deploy main: {} (artifact target: {})", main, target_label)
+    format!("Deploy main: {} (image platform: {})", main, target_label)
 }
 
 pub(super) fn format_parallel_deploy_step(server_count: usize) -> String {
@@ -195,74 +179,33 @@ pub(super) fn format_partial_failure_error(failed_servers: usize) -> String {
     format!("{} server(s) failed", failed_servers)
 }
 
-pub(super) fn format_entry_point_summary(entry_point: &Path) -> String {
-    format!("Entry point: {}", entry_point.display())
-}
-
 pub(super) fn format_servers_summary(server_names: &[String]) -> String {
     format!("Servers: {}", server_names.join(", "))
 }
 
-pub(super) fn format_server_target_metadata_error(
-    missing: &[String],
-    invalid: &[String],
-) -> String {
-    let mut details = Vec::new();
-    if !missing.is_empty() {
-        details.push(format!("missing targets for: {}", missing.join(", ")));
-    }
-    if !invalid.is_empty() {
-        details.push(format!("invalid targets for: {}", invalid.join(", ")));
-    }
-
-    format!(
-        "Deploy target metadata check failed: {}. Remove and add each affected server again (`tako network server remove <name>` then `tako network server add --name <name>`). Deploy does not probe server targets.",
-        details.join("; ")
-    )
-}
-
 pub(super) fn format_server_targets_summary(
-    server_targets: &[(String, crate::config::ServerTarget)],
-    shared_artifact: bool,
+    server_targets: &[(String, String)],
+    shared_image: bool,
 ) -> Option<String> {
-    if shared_artifact {
+    if shared_image {
         return None;
     }
     let mut labels = server_targets
         .iter()
-        .map(|(_, target)| target.label())
+        .map(|(_, target)| target.clone())
         .collect::<Vec<_>>();
     labels.sort();
     labels.dedup();
     Some(format!("Server targets: {}", labels.join(", ")))
 }
 
-pub(super) fn shorten_commit(commit: &str) -> &str {
-    &commit[..commit.len().min(12)]
-}
-
 pub(super) fn should_use_per_server_spinners(server_count: usize, interactive: bool) -> bool {
     interactive && server_count == 1
-}
-
-pub(super) fn format_stage_label(stage_number: usize, stage_name: Option<&str>) -> String {
-    match stage_name.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(name) => format!("Stage '{name}'"),
-        None => format!("Stage {stage_number}"),
-    }
 }
 
 /// Alias for the shared size formatter.
 pub(super) fn format_size(bytes: u64) -> String {
     output::format_size(bytes)
-}
-
-pub(super) fn format_path_relative_to(project_dir: &Path, path: &Path) -> String {
-    match path.strip_prefix(project_dir) {
-        Ok(relative) if !relative.as_os_str().is_empty() => relative.display().to_string(),
-        Ok(_) => ".".to_string(),
-        Err(_) => path.display().to_string(),
-    }
 }
 
 #[cfg(test)]

@@ -571,3 +571,34 @@ fn primary_and_standby_share_upgrade_state_across_processes() {
     assert!(primary.release_upgrade_lock("primary").unwrap());
     assert!(promotion_allowed(&primary.path).unwrap());
 }
+
+#[test]
+fn http_generation_commits_atomically_and_only_clears_the_matching_candidate() {
+    let (_dir, store) = temp_store();
+    let mut config = sample_config();
+    let app = config.deployment_id();
+    config.http_generation = "committed".into();
+    store.commit_deployment(&config, &[], None, None).unwrap();
+    config.http_generation = "replacement".into();
+    store
+        .begin_http_deployment(&app, &config.http_generation)
+        .unwrap();
+    store.fail_app_commits(true);
+    assert!(store.commit_deployment(&config, &[], None, None).is_err());
+    store.fail_app_commits(false);
+    store.clear_http_deployment(&app, "earlier").unwrap();
+    assert_eq!(
+        store.load_apps().unwrap()[0].config.http_generation,
+        "committed"
+    );
+    assert_eq!(
+        store.pending_http_deployments().unwrap(),
+        vec![(app.clone(), "replacement".into())]
+    );
+    store.commit_deployment(&config, &[], None, None).unwrap();
+    assert_eq!(
+        store.load_apps().unwrap()[0].config.http_generation,
+        "replacement"
+    );
+    assert!(store.pending_http_deployments().unwrap().is_empty());
+}

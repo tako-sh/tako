@@ -152,7 +152,7 @@ route = "prod.example.com"
 #[test]
 fn test_deploy_requires_network_before_building() {
     let temp = TempDir::new().unwrap();
-    fs::write(temp.path().join("tako.toml"), "name='app'\nmain='missing.js'\nruntime='node'\n[envs.production]\nroute='app.example.com'\n").unwrap();
+    fs::write(temp.path().join("tako.toml"), "name='app'\nmain='missing.js'\nruntime='bun'\n[envs.production]\nroute='app.example.com'\n").unwrap();
     let output = run_tako_with_env(
         &["deploy", "--env", "production"],
         temp.path(),
@@ -392,7 +392,7 @@ fn test_deploy_shows_validation_messages() {
         project_dir.join("tako.toml"),
         r#"
 name = "test-app"
-runtime = "node"
+runtime = "bun"
 main = "index.js"
 
 [envs.production]

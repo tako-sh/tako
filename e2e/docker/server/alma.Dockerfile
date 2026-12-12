@@ -1,5 +1,3 @@
-FROM docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679 AS docker
-
 FROM almalinux:10@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375 AS installed
 
 RUN --mount=type=secret,id=proxy_ca,mode=0444 \
@@ -10,7 +8,7 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
     trap 'cp /tmp/e2e-dnf.conf /etc/dnf/dnf.conf; rm -f /tmp/e2e-dnf.conf' EXIT; \
   fi; \
   sed -i -e 's/^mirrorlist=/#mirrorlist=/' -e 's/^# *baseurl=/baseurl=/' /etc/yum.repos.d/almalinux*.repo \
-    && dnf install -y \
+    && dnf install -y --setopt=install_weak_deps=False \
       git \
       iptables \
       nmap-ncat \
@@ -19,17 +17,12 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
       openssh-clients \
       procps-ng \
       sudo \
-      systemd systemd-resolved dbus iproute wireguard-tools \
+      systemd systemd-resolved dbus iproute wireguard-tools nftables python3 \
+      crun slirp4netns netavark aardvark-dns shadow-utils bubblewrap skopeo util-linux \
       xz \
       zstd \
     && dnf clean all \
     && rm -rf /var/cache/dnf
-
-# The disposable host runs its own engine; never mount the executor's socket.
-# Docker 29 dind ships no containerd binary; dockerd starts its embedded one.
-COPY --from=docker /usr/local/bin/docker /usr/bin/docker
-COPY --from=docker /usr/local/bin/docker-proxy /usr/local/bin/docker-init /usr/local/bin/dockerd /usr/local/bin/containerd-shim-runc-v2 /usr/local/bin/runc /usr/local/bin/
-COPY --from=docker /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 
 # Pre-install tako-server (with dummy binary, installer creates user/service)
 COPY scripts/install-tako-server.sh /tmp/install-tako-server.sh

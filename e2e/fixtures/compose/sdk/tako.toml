@@ -1,8 +1,5 @@
 name = "compose-sdk"
 
-[build]
-include = ["nginx/index.html"]
-
 [compose]
 file = "compose.yaml"
 

@@ -43,7 +43,7 @@ async function setupProject(
   const serverEntries = opts.servers ?? {};
   const serverNames = Object.keys(serverEntries);
 
-  let takoToml = `name = "dry-run-app"\nruntime = "${runtime}"\npreset = "${runtime}"\nmain = "index.ts"\n\n[envs.${envName}]\nroute = "dry-run-app.example.com"\n`;
+  let takoToml = `name = "dry-run-app"\nruntime = "${runtime}"\nmain = "index.ts"\n\n[envs.${envName}]\nroute = "dry-run-app.example.com"\n`;
   if (serverNames.length > 0) {
     const network = networkFixture(takoHome, serverEntries);
     takoToml += `servers = [${serverNames.map((n) => `"${n}"`).join(", ")}]\n`;
@@ -232,7 +232,7 @@ describe("deploy --dry-run", () => {
     expect(screen).toContain("✘");
   });
 
-  test("directs native Node projects to Docker, Compose, or Bun", async () => {
+  test("directs legacy Node apps to a Dockerfile before checking the builder", async () => {
     await setupProject({ runtime: "node", servers: { prod: { host: "10.0.0.1" } } });
 
     const { screen, exitCode } = await run(["--ci", "--dry-run", "deploy"], {
@@ -241,10 +241,9 @@ describe("deploy --dry-run", () => {
       cols: 160,
     });
 
-    expect(exitCode).toBe(1);
-    expect(screen).toContain('runtime = "node" cannot produce a native release');
+    expect(exitCode).not.toBe(0);
+    expect(screen).toContain("Node.js and Next.js apps need a Dockerfile");
     expect(screen).toContain('container = "Dockerfile"');
-    expect(screen).toContain("Compose");
   });
 
   test("skip markers are colored in dry-run", async () => {

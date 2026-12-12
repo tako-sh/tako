@@ -1,7 +1,6 @@
 name = "nextjs-e2e"
-runtime = "node"
 container = "Dockerfile"
-preset = "nextjs"
+dev = ["node", "node_modules/tako.sh/dist/entrypoints/node-dev.mjs", "dev.mjs"]
 
 [envs.production]
 route = "nextjs-e2e.example.com"

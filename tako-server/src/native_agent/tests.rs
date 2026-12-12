@@ -536,7 +536,7 @@ fn trusted_authority_recheck_does_not_replay_or_consume_the_original_nonce() {
         DeviceKind::Laptop,
         2,
         RpcRequest::Authorize {
-            action: ManagementAction::ReleaseArtifact {
+            action: ManagementAction::ReleaseImages {
                 scope: Some("api/prod".parse().unwrap()),
                 sha256: "a".repeat(64),
             },

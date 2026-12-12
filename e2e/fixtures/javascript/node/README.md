@@ -1,17 +1,9 @@
 # E2E Node Fixture
 
-Minimal Node API-style fixture app used by Docker deploy e2e tests.
-
-## Run Deploy E2E Test
-
-From repo root:
+Run from the repository root.
 
 ```bash
 just e2e e2e/fixtures/javascript/node
 ```
 
-## Notes
-
-- This fixture is source-only (no local build step).
-- `tako.toml main` points at `index.ts`, and `tako-server` launches it through the Tako SDK wrapper.
-- The app root returns minimal HTML (`<h1>Tako app</h1>`), and internal health is handled via `Host: node-e2e.tako` + `/status`.
+The runner stages the built SDK under `tako-sdk/`. The Dockerfile uses `npm ci --install-links` and Node.js 24 to load `index.ts` through the SDK server entrypoint. The checks cover HTTP, signed storage URLs and a cold start after pruning the server's image cache.

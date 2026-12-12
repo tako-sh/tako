@@ -6,7 +6,6 @@ compile_error!("tako-server requires Unix (management commands use Unix sockets)
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod app_command;
-mod archive;
 mod boot;
 mod channels;
 mod compose_runtime;
@@ -87,7 +86,6 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 
-pub(crate) use crate::archive::extract_zstd_archive;
 pub(crate) use crate::release::is_private_local_hostname;
 pub use server_state::{ServerRuntimeConfig, ServerState};
 
@@ -288,14 +286,6 @@ pub struct Args {
     #[arg(long)]
     pub management_host: Option<String>,
 
-    /// Extract a `.tar.zst` archive into a destination directory and exit.
-    #[arg(long, hide = true)]
-    pub extract_zstd_archive: Option<String>,
-
-    /// Destination directory used with `--extract-zstd-archive`.
-    #[arg(long, hide = true)]
-    pub extract_dest: Option<String>,
-
     /// Run the isolated image transform worker protocol on stdin/stdout.
     #[arg(long, hide = true)]
     pub image_worker: bool,
@@ -311,18 +301,6 @@ pub struct Args {
     /// Allow the compatibility check to continue after a protocol mismatch.
     #[arg(long, hide = true)]
     pub allow_incompatible_protocol: bool,
-}
-
-fn run_extract_archive_mode(args: &Args) -> Result<(), String> {
-    let archive = args
-        .extract_zstd_archive
-        .as_deref()
-        .ok_or_else(|| "Extraction mode requires --extract-zstd-archive <path>".to_string())?;
-    let dest = args
-        .extract_dest
-        .as_deref()
-        .ok_or_else(|| "Extraction mode requires --extract-dest <dir>".to_string())?;
-    extract_zstd_archive(Path::new(archive), Path::new(dest))
 }
 
 fn run_protocol_compatibility_mode(args: &Args) -> Result<(), String> {
@@ -344,6 +322,34 @@ fn run_protocol_compatibility_mode(args: &Args) -> Result<(), String> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "linux")]
+    if let Some(mode) = std::env::args().nth(1)
+        && matches!(
+            mode.as_str(),
+            "runtime" | "runtime-network" | "runtime-record" | "runtime-ctl"
+        )
+    {
+        let args = std::env::args().skip(2).collect::<Vec<_>>();
+        if mode == "runtime-record" {
+            return tako_oci::task::record(&args).map_err(|e| std::io::Error::other(e).into());
+        }
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .init();
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        executor
+            .block_on(async {
+                match mode.as_str() {
+                    "runtime-network" => tako_oci::network::serve_owner(&tako_oci::run_dir()).await,
+                    "runtime" => tako_oci::serve().await,
+                    _ => tako_oci::control::run(&args).await,
+                }
+            })
+            .map_err(std::io::Error::other)?;
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some("--provision-app") {
         return isolation::run_helper(&std::env::args().skip(2).collect::<Vec<_>>())
@@ -401,10 +407,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    if args.extract_zstd_archive.is_some() || args.extract_dest.is_some() {
-        run_extract_archive_mode(&args)?;
-        return Ok(());
-    }
     if args.check_protocol_compatibility {
         run_protocol_compatibility_mode(&args)?;
         return Ok(());

@@ -16,7 +16,7 @@ TAKO_SERVER_URL=file:///tmp/tako-isolation.tar.zst TAKO_RESTART_SERVICE=0 TAKO_S
 
 for app in first second; do
   mkdir -p "/opt/tako/apps/$app/production/releases/v1" "/opt/tako/apps/$app/production/data/app" "/opt/tako/apps/$app/production/data/tako" "/opt/tako/apps/$app/production/shared/logs"
-  printf '%s\n' '{"protocol_version":0}' > "/opt/tako/apps/$app/production/releases/v1/app.json"
+  printf '%s\n' '{"protocol_version":0,"release_kind":"container","container_image_id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","idle_timeout":300}' > "/opt/tako/apps/$app/production/releases/v1/app.json"
   mkdir -p "/opt/tako/apps/$app/production/data/app/legacy"
   printf 'old-data' > "/opt/tako/apps/$app/production/data/app/legacy/database"
   chmod 0700 "/opt/tako/apps/$app/production/data/app/legacy"
@@ -42,8 +42,10 @@ setpriv --reuid="$first_group" --regid="$first_group" --groups=tako-app --no-new
   test "$(cat ../../data/app/legacy/database)" = old-data
   mkdir -m 0700 ../../data/app/nested
   printf nested-data > ../../data/app/nested/file
-  mkdir node_modules
-  printf "{}" > package-lock.json
+  # Runtime dependencies live in the image. Only app data is writable.
+  test ! -w .
+  test ! -e node_modules
+  if mkdir release-write-test 2>/dev/null; then exit 7; fi
   if { printf bad > app.json; } 2>/dev/null; then exit 1; fi
   if rm app.json 2>/dev/null; then exit 2; fi
   if mv app.json replaced.json 2>/dev/null; then exit 3; fi

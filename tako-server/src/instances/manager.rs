@@ -27,14 +27,9 @@ pub struct AppManager {
 impl AppManager {
     pub fn new(data_dir: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel(1024);
-        let internal_socket = tako_workflows::internal_socket_path(&data_dir);
         Self {
             apps: DashMap::new(),
-            spawner: Arc::new(
-                Spawner::new()
-                    .with_data_dir(data_dir.clone())
-                    .with_internal_socket(internal_socket),
-            ),
+            spawner: Arc::new(Spawner::new().with_data_dir(data_dir.clone())),
             event_tx: tx,
             event_rx: RwLock::new(Some(rx)),
             data_dir,
@@ -90,17 +85,25 @@ impl AppManager {
     }
 
     /// Start an app (spawn minimum instances)
-    pub async fn start_app(&self, name: &str) -> Result<(), InstanceError> {
+    pub async fn restore_app(&self, name: &str, cold_start: bool) -> Result<(), InstanceError> {
         let app = self
             .get_app(name)
             .ok_or_else(|| InstanceError::AppNotFound(name.to_string()))?;
 
         let _lifecycle = app.lifecycle_gate.write().await;
-        self.start_app_locked(&app).await
+        let config = app.config.read().clone();
+        if matches!(config.launch, super::AppLaunch::Container { .. }) {
+            self.spawner.adopt_http(&app, &config, cold_start).await?;
+        }
+        self.start_locked(&app, cold_start).await
     }
 
     /// Caller must hold the app's lifecycle write guard.
     pub(crate) async fn start_app_locked(&self, app: &Arc<App>) -> Result<(), InstanceError> {
+        self.start_locked(app, false).await
+    }
+
+    async fn start_locked(&self, app: &Arc<App>, cold_start: bool) -> Result<(), InstanceError> {
         let min_instances = app.config.read().min_instances;
         app.set_state(if app.config.read().stopped {
             AppState::Stopped
@@ -109,10 +112,14 @@ impl AppManager {
         });
 
         if app.config.read().compose.is_some() {
-            return self.spawner.reconcile_compose(app).await;
+            return self.spawner.reconcile_compose(app, cold_start).await;
         }
 
-        if app.config.read().stopped {
+        let skip_http = {
+            let config = app.config.read();
+            config.stopped || config.observe_http
+        };
+        if skip_http {
             return Ok(());
         }
         for _ in app.get_instances().len() as u32..min_instances {
@@ -166,7 +173,16 @@ impl AppManager {
         Ok(())
     }
 
-    /// Stop every app instance owned by this server process.
+    /// Relinquish ownership without changing the retiring proxy's routing.
+    pub(crate) fn detach_containers(&self) {
+        for app in self.apps.iter() {
+            for instance in app.get_instances() {
+                instance.detach_containers();
+            }
+        }
+    }
+
+    /// Close local observers only after the proxy has finished serving.
     pub async fn shutdown_all(&self) {
         let apps: Vec<(String, Arc<App>)> = self
             .apps
@@ -179,9 +195,8 @@ impl AppManager {
             app.stop_compose_logs();
             for instance in app.get_instances() {
                 app.set_instance_state(&instance, InstanceState::Draining);
-                // Docker owns these processes across Tako server restarts.
-                // Detach log clients and adopt the same containers on startup.
-                instance.own_compose_container(false);
+                // Detached replicas belong to the deployment, not this process.
+                instance.detach_containers();
                 if let Err(error) = instance.kill().await {
                     tracing::warn!(
                         app = %name,

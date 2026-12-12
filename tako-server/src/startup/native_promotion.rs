@@ -1,7 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tako_core::{AppState, InstanceState, UpgradeMode};
@@ -75,7 +74,7 @@ async fn promote(state: Arc<ServerState>, startup_exe: Option<PathBuf>) -> Resul
     }
     reject_reload_marker(&state.runtime_config().data_dir)?;
 
-    state.drain_flag().store(true, Ordering::Release);
+    state.signal_drain();
     state.proxy_requests.begin_drain();
     let deadline = Instant::now() + RETIREMENT_TIMEOUT;
     if let Err(error) = retire_local_runtime(&state, deadline).await {
@@ -121,6 +120,7 @@ async fn retire_local_runtime(state: &ServerState, deadline: Instant) -> Result<
         .map_err(|_| {
             "Local instance spawns did not settle before the retirement deadline".to_string()
         })?;
+    state.workflows.detach_workers();
     state.workflows.begin_server_drain();
     let forced_transports = state.proxy_requests.force_drain();
     let (forced_workers, worker_errors) = state.workflows.force_server_drain();
@@ -142,8 +142,8 @@ async fn retire_local_runtime(state: &ServerState, deadline: Instant) -> Result<
         app.set_state(AppState::Stopped);
         for instance in app.get_instances() {
             app.set_instance_state(&instance, InstanceState::Draining);
-            // Compose containers survive this process; the fresh primary adopts them.
-            instance.own_compose_container(false);
+            // The fresh primary adopts the detached containers.
+            instance.detach_containers();
             tokio::time::timeout_at(deadline, instance.kill())
                 .await
                 .map_err(|_| format!("Local instance retirement timed out: {name}"))?

@@ -69,14 +69,7 @@ fn can_bind_localhost() -> bool {
 }
 
 fn bun_available() -> bool {
-    if tako_core::native_release::NativeTarget::host().is_none() {
-        return false;
-    }
-    Command::new("bun")
-        .arg("--version")
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
+    support::bun_ok()
 }
 
 fn e2e_enabled() -> bool {
@@ -104,11 +97,10 @@ fn bun_app_source(body: &str) -> String {
 
 const port = Number(process.env.PORT ?? "3000");
 const host = process.env.HOST ?? "127.0.0.1";
-const bootstrap = JSON.parse(readFileSync(3, "utf-8"));
-closeSync(3);
+const bootstrap = JSON.parse(process.env.TAKO_BOOTSTRAP_DATA);
 const internalToken = bootstrap.token;
 if (!internalToken) {{
-  throw new Error("bootstrap envelope on fd 3 did not provide a token");
+  throw new Error("bootstrap envelope did not provide a token");
 }}
 const internalAppName = (process.env.TAKO_APP_NAME ?? "app").split("/")[0] || "app";
 const internalHost = `${{internalAppName}}.tako`;

@@ -1,0 +1,8 @@
+FROM golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
+WORKDIR /build
+COPY main.go ./
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o /go-http main.go
+FROM scratch
+COPY --from=build /go-http /go-http
+EXPOSE 3000
+ENTRYPOINT ["/go-http"]

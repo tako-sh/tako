@@ -12,6 +12,7 @@
  * ```
  */
 
+import { databaseUrl } from "./tako/database-relay";
 import { getDatabaseBindings } from "./tako/secrets";
 
 /** Connection to a Tako-hosted database. */
@@ -85,8 +86,8 @@ function createDatabase(name: string, raw: Record<string, unknown>): TakoDbConne
   if (typeof url !== "string" || typeof authToken !== "string") {
     throw new Error(`Tako: database binding "${name}" must have a url and an authToken`);
   }
-  const database = { url, authToken };
-  const redacted = () => ({ url, authToken: REDACTED });
+  const database = { url: databaseUrl(url), authToken };
+  const redacted = () => ({ url: database.url, authToken: REDACTED });
   // Logging or serializing a connection must not print its token.
   Object.defineProperties(database, {
     toJSON: { value: redacted, enumerable: false },

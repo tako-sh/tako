@@ -19,7 +19,7 @@ export default async function fetch(request: Request): Promise<Response> {
 
 A default object with a `fetch` method also works. Return a `Response` or `Promise<Response>` and leave listening, bootstrap, and internal status handling to the SDK entrypoint.
 
-Install `tako.sh`, use ES modules, and select your runtime:
+Install `tako.sh` as a production dependency and use ES modules. Choose a generated Bun image or supply a Dockerfile for Node.js.
 
 <CodeGroup>
 
@@ -31,16 +31,30 @@ main = "src/index.ts"
 
 ```toml Node.js
 name = "fetch-app"
-runtime = "node"
-main = "src/index.ts"
+container = "Dockerfile"
+dev = ["node", "node_modules/tako.sh/dist/entrypoints/node-dev.mjs", "src/index.ts"]
 ```
 
 </CodeGroup>
 
-Use a Node.js version compatible with the app's TypeScript syntax, or compile to JavaScript and point `main` at the build output. Plain fetch apps do not need Vite or a framework preset. Access private values server-side through [Secrets](/secrets/); runtime features are on `tako` from `tako.sh`.
+For Bun, commit `bun.lock` or `bun.lockb`. The [image build](/deployment/#generated-images) compiles your handler with the SDK. A plain fetch app needs no framework preset. Access private values server-side through [Secrets](/secrets/) and import `tako` from `tako.sh` to use other runtime features.
+
+## Node.js Dockerfile
+
+This example uses Node.js 24 and npm with a committed `package-lock.json`. Set `"type": "module"` in `package.json`. The SDK entrypoint loads the handler and starts the server. Keep local dependencies and environment files out of the [build context](/dockerfile/#control-build-inputs).
+
+```dockerfile Dockerfile
+FROM node:24-bookworm-slim
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+COPY src ./src
+ENV NODE_ENV=production
+CMD ["node", "node_modules/tako.sh/dist/entrypoints/node-server.mjs", "src/index.ts"]
+```
+
+Use Node.js 24 locally as well. If your TypeScript uses syntax that Node cannot strip, compile it to JavaScript and point both SDK commands at the emitted file. For a local script, pass the executable explicitly, for example `tako run -- node scripts/example.mjs`.
 
 ## Develop and deploy
 
-Start with `tako dev --background --json`, request `/` and a missing route through the returned HTTPS URL, and inspect finite logs. Add production routes and servers to `tako.toml`, then follow [Deployment](/deployment/). The SDK uses Bun or Node.js according to `runtime`; do not start a separate hard-coded listener inside the handler.
-
-For Docker, use the packaged SDK HTTP entrypoint rather than running a fetch module as a standalone program; see [Dockerfiles](/dockerfile/).
+Start with `tako dev --background --json`. Request `/` and a missing route through the returned HTTPS URL. Expect a greeting and a 404 respectively. Check the production image with `tako preview`. Add production routes and servers to `tako.toml`, then follow [Deployment](/deployment/).

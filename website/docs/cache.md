@@ -59,7 +59,7 @@ The server keeps up to eight write handles (512 KiB page cache each) and 64 read
 
 Include the tenant, user, data version, and other authorization-relevant inputs in keys when results differ by reader. Authorize the request before returning private cached data. Do not treat a cache key as an access check.
 
-Native processes, container workers with an internal socket, and Compose services with `x-tako: { sdk: true }` can use the cache. Standalone HTTP container releases have no internal socket. An app data mount alone does not grant access. Browser code cannot use this cache.
+SDK-enabled HTTP and worker containers access the cache over the app’s internal socket. For Compose, set `x-tako: { sdk: true }` on each service that needs the cache. An app data mount alone does not grant access. Browser code cannot use this cache.
 
 ## Choose the right cache
 

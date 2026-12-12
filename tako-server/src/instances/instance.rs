@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::process::Child;
 
 use super::logger::{StartupOutput, log_pipe_with_startup};
-use super::{AppLogHandle, LogStream, PreparedInstanceNetwork, log_pipe};
+use super::{AppLogHandle, LogStream, PreparedInstanceNetwork};
 
 pub(super) fn now_unix_millis() -> u64 {
     SystemTime::now()
@@ -55,6 +55,18 @@ pub(super) fn decode_instance_state(encoded: u8) -> InstanceState {
     }
 }
 
+struct StandaloneContainer {
+    id: String,
+    owned: bool,
+    wait: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for StandaloneContainer {
+    fn drop(&mut self) {
+        self.wait.abort();
+    }
+}
+
 /// A running instance of an app
 pub struct Instance {
     /// Unique instance ID
@@ -69,7 +81,8 @@ pub struct Instance {
     upstream: RwLock<Option<PreparedInstanceNetwork>>,
     /// Process handle
     process: RwLock<Option<Child>>,
-    container: RwLock<Option<(crate::container_runtime::ContainerEngine, String)>>,
+    follower: RwLock<Option<tako_compose::LogFollower>>,
+    container: RwLock<Option<StandaloneContainer>>,
     compose: RwLock<Option<ComposeInstance>>,
     stop_lock: tokio::sync::Mutex<()>,
     terminate_at: RwLock<Option<tokio::time::Instant>>,
@@ -77,6 +90,8 @@ pub struct Instance {
     pid: AtomicU32,
     /// Current state
     state: AtomicU8,
+    lifecycle: tokio::sync::Notify,
+    stopping: AtomicBool,
     /// Set once the instance has been healthy; tells a crash from a failed start.
     was_healthy: AtomicBool,
     /// Exit status and wall-clock time of the process, where its exit was observed.
@@ -141,12 +156,15 @@ impl Instance {
             health_probe: RwLock::new(None),
             upstream: RwLock::new(None),
             process: RwLock::new(None),
+            follower: RwLock::new(None),
             container: RwLock::new(None),
             compose: RwLock::new(None),
             stop_lock: tokio::sync::Mutex::new(()),
             terminate_at: RwLock::new(None),
             pid: AtomicU32::new(0),
             state: AtomicU8::new(encode_instance_state(InstanceState::Starting)),
+            lifecycle: tokio::sync::Notify::new(),
+            stopping: AtomicBool::new(false),
             was_healthy: AtomicBool::new(false),
             observed_exit: RwLock::new(None),
             started_at: RwLock::new(None),
@@ -171,15 +189,33 @@ impl Instance {
         }
         let encoded = encode_instance_state(state);
         let previous = self.state.swap(encoded, Ordering::AcqRel);
+        if encoded != previous {
+            self.lifecycle.notify_waiters();
+        }
         decode_instance_state(previous)
+    }
+
+    /// Register before reading state so even a transition before the first
+    /// poll wakes the waiter. A notification never authorizes routing.
+    pub(super) fn lifecycle_changed(&self) -> impl Future<Output = ()> {
+        self.lifecycle.notified()
+    }
+
+    pub(super) fn cancel_startup(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.lifecycle.notify_waiters();
+    }
+
+    pub(super) fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
     }
 
     /// Describe the loss of this instance for status reporting. Call before
     /// `kill`, which detaches Compose containers.
     pub(crate) fn exit_report(&self) -> tako_core::InstanceExit {
         let observed = *self.observed_exit.read();
-        // A Compose instance's process is its log follower, whose status says
-        // nothing about the container; `AppStatus.services` reports that.
+        // Compose task status is reported by AppStatus.services. The log
+        // subscription can be replaced independently of the running task.
         let status = observed
             .map(|(status, _)| status)
             .filter(|_| self.compose.read().is_none());
@@ -236,6 +272,7 @@ impl Instance {
         *self.upstream.write() = Some(PreparedInstanceNetwork::host_loopback(port));
     }
 
+    #[cfg(test)]
     pub fn set_process(&self, child: Child) {
         if let Some(pid) = child.id() {
             self.set_pid(pid);
@@ -244,16 +281,84 @@ impl Instance {
         *self.started_at.write() = Some(Instant::now());
     }
 
+    pub(super) fn container_exit(&self) -> Option<std::process::ExitStatus> {
+        self.container.read().as_ref()?;
+        self.observed_exit
+            .read()
+            .as_ref()
+            .map(|(status, _)| *status)
+    }
+
     pub fn take_process(&self) -> Option<Child> {
         self.process.write().take()
     }
 
-    pub(crate) fn set_container(
-        &self,
-        engine: crate::container_runtime::ContainerEngine,
-        name: String,
+    /// The log subscription is disposable. Only an actual container exit
+    /// should mark the replica dead, including across a server handover.
+    pub(super) fn attach_container(
+        self: &Arc<Self>,
+        container: &crate::container_runtime::DetachedContainer,
+        owned: bool,
     ) {
-        *self.container.write() = Some((engine, name));
+        self.set_port(container.port);
+        self.set_pid(container.pid);
+        let now = Instant::now();
+        *self.started_at.write() = Some(now.checked_sub(container.uptime).unwrap_or(now));
+        let instance = Arc::downgrade(self);
+        let id = container.id.clone();
+        let wait = tokio::spawn(async move {
+            match crate::container_runtime::wait(&id).await {
+                Ok(code) =>
+                {
+                    #[cfg(unix)]
+                    if let Some(instance) = instance.upgrade() {
+                        use std::os::unix::process::ExitStatusExt;
+                        instance.note_exit(std::process::ExitStatus::from_raw((code & 0xff) << 8));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%id, %error, "Container wait failed, continuing HTTP health probes")
+                }
+            }
+        });
+        *self.container.write() = Some(StandaloneContainer {
+            id: container.id.clone(),
+            owned,
+            wait,
+        });
+    }
+
+    pub(super) fn follow_container_logs(&self, mut child: tako_compose::LogFollower) {
+        let startup = Arc::new(StartupOutput::default());
+        for (pipe, stream) in [
+            (child.stdout.take(), LogStream::Stdout),
+            (child.stderr.take(), LogStream::Stderr),
+        ] {
+            if let Some(pipe) = pipe {
+                startup.add_reader(tokio::spawn(log_pipe_with_startup(
+                    pipe,
+                    self.log_handle.clone(),
+                    self.id.clone(),
+                    stream,
+                    Some(startup.clone()),
+                )));
+            }
+        }
+        *self.startup_output.write() = Some(startup);
+        *self.follower.write() = Some(child);
+    }
+
+    pub(super) fn own_http_container(&self, owned: bool) {
+        if let Some(container) = self.container.write().as_mut() {
+            container.owned = owned;
+        }
+    }
+
+    /// A server shutdown only closes this process's wait/log clients. App
+    /// stop, delete and drain retain the default destructive ownership.
+    pub(crate) fn detach_containers(&self) {
+        self.own_compose_container(false);
+        self.own_http_container(false);
     }
 
     pub(crate) fn set_sdk_health(&self, enabled: bool) {
@@ -390,14 +495,29 @@ impl Instance {
 
     /// Keep the first exit this server observed without having stopped the
     /// process itself.
-    fn note_exit(&self, status: std::process::ExitStatus) {
+    pub(super) fn note_exit(&self, status: std::process::ExitStatus) {
         self.observed_exit
             .write()
             .get_or_insert((status, now_unix_millis()));
+        self.lifecycle.notify_waiters();
     }
 
     /// Check if process is still running
     pub async fn is_alive(&self) -> bool {
+        let compose = self.compose.read().clone();
+        if let Some(compose) = compose {
+            // A runtime restart can interrupt inspection. Only a confirmed
+            // stop or removal proves an exit. Readiness still requires a
+            // successful inspection and HTTP probe before admitting traffic.
+            return compose
+                .runtime
+                .container_running(&compose.container_id)
+                .await
+                .unwrap_or(true);
+        }
+        if self.container.read().is_some() {
+            return self.observed_exit.read().is_none();
+        }
         let mut process = self.process.write();
         if let Some(ref mut child) = *process {
             match child.try_wait() {
@@ -413,26 +533,7 @@ impl Instance {
         }
     }
 
-    /// Start forwarding stdout/stderr to the app logger.
-    /// Called after the instance becomes healthy.
-    pub fn drain_pipes(&self) {
-        let mut process = self.process.write();
-        if let Some(ref mut child) = *process {
-            if let Some(stdout) = child.stdout.take() {
-                let lh = self.log_handle.clone();
-                let id = self.id.clone();
-                tokio::spawn(log_pipe(stdout, lh, id, LogStream::Stdout));
-            }
-            if let Some(stderr) = child.stderr.take() {
-                let lh = self.log_handle.clone();
-                let id = self.id.clone();
-                tokio::spawn(log_pipe(stderr, lh, id, LogStream::Stderr));
-            }
-        }
-    }
-
-    /// Forward output to the app log from spawn on, keeping its start for a
-    /// startup error. Call [`Self::finish_startup_output`] once healthy.
+    #[cfg(test)]
     pub(crate) fn drain_pipes_keeping_startup_output(&self) {
         let startup = Arc::new(StartupOutput::default());
         let mut process = self.process.write();
@@ -482,6 +583,7 @@ impl Instance {
     }
 
     pub(super) async fn kill_with_grace(&self, grace: Duration) -> Result<(), std::io::Error> {
+        self.cancel_startup();
         let _guard = self.stop_lock.lock().await;
         let compose = self.compose.read().clone();
         if let Some(compose) = compose {
@@ -493,11 +595,19 @@ impl Instance {
                     .map_err(std::io::Error::other)?;
             }
             *self.compose.write() = None;
+            self.follower.write().take();
         }
-        let container = self.container.read().clone();
-        if let Some((engine, name)) = container {
-            crate::container_runtime::remove_container(engine, &name).await?;
+        let container = self
+            .container
+            .read()
+            .as_ref()
+            .map(|c| (c.owned, c.id.clone()));
+        if let Some((owned, id)) = container {
+            if owned {
+                crate::container_runtime::remove_container(&id).await?;
+            }
             *self.container.write() = None;
+            self.follower.write().take();
         }
         let deadline = {
             let mut process = self.process.write();

@@ -45,6 +45,16 @@ impl TakoProxy {
         let host = request_host(session.req_header());
         match &self.native_services {
             Some(services) => {
+                #[cfg(target_os = "linux")]
+                if let Some(local) = session
+                    .digest()
+                    .and_then(|d| d.socket_digest.as_ref())
+                    .and_then(|socket| socket.kernel_local_addr())
+                    && let Some(path) = local.as_unix().and_then(|s| s.as_pathname())
+                    && services.relay_socket().as_deref() == Some(path)
+                {
+                    return services.route_relay(host);
+                }
                 let (destination, peer) = socket_addresses(session);
                 services.route(host, destination, peer)
             }

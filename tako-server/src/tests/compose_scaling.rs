@@ -1,4 +1,5 @@
 use super::*;
+use crate::compose_runtime::runtime_fixture::{Cleanup, exec};
 use std::collections::BTreeSet;
 use tako_compose::ComposeRuntime;
 
@@ -33,7 +34,7 @@ fn scale(count: Option<u8>, service: Option<&str>) -> Command {
 fn ok(response: Response) -> Value {
     match response {
         Response::Ok { data } => data,
-        Response::Error { .. } => panic!("Compose command should succeed"),
+        Response::Error { .. } => panic!("Compose command failed: {response:?}"),
     }
 }
 
@@ -117,20 +118,14 @@ async fn assert_dependency_logs(state: &ServerState, runtime: &ComposeRuntime, m
         .into_iter()
         .find(|c| c.service == "database")
         .unwrap();
-    let output = tokio::process::Command::new("docker")
-        .args([
-            "exec",
+    assert!(
+        exec(
             &container.id,
-            "sh",
-            "-c",
-            "echo \"$1\" > /proc/1/fd/1",
-            "fixture",
-            marker,
-        ])
-        .output()
+            &["sh", "-c", "echo \"$1\" > /proc/1/fd/1", "fixture", marker]
+        )
         .await
-        .unwrap();
-    assert!(output.status.success());
+        .0
+    );
     let path = state
         .runtime
         .data_dir
@@ -194,19 +189,15 @@ async fn rotate_dependency_secret(
         .into_iter()
         .find(|c| c.service == "database")
         .unwrap();
-    let output = tokio::process::Command::new("docker")
-        .args(["exec", &container.id, "printenv", "ROTATION"])
-        .output()
-        .await
-        .unwrap();
-    assert!(output.status.success());
-    assert!(output.stdout == format!("{value}\n").as_bytes());
+    let (success, output) = exec(&container.id, &["printenv", "ROTATION"]).await;
+    assert!(success);
+    assert_eq!(output, format!("{value}\n"));
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose with shared host/container loopback and project paths"]
+#[ignore = "requires the rootless Tako runtime and registry access"]
 async fn compose_service_scaling_survives_deploy_restart_and_failed_commit() {
-    let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
+    let dir = crate::isolation::fixture::TestDataDir::for_runtime().unwrap();
     let data = crate::release::ensure_app_runtime_data_dirs(dir.path(), APP).unwrap();
     let compose = tako_core::compose::ComposeConfig {
         file: "compose.yaml".into(),
@@ -266,20 +257,7 @@ volumes:
         runtime.prepare(&runtime.directory).await.unwrap();
         runtimes.push(runtime);
     }
-    struct Cleanup(ComposeRuntime);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = self
-                .0
-                .command(false)
-                .into_std()
-                .args(["down", "--volumes", "--remove-orphans"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-    let _cleanup = Cleanup(runtimes[0].clone());
+    let _cleanup = Cleanup(runtimes[0].project.clone());
     let runtime = &runtimes[0];
     let server = state(dir.path(), false);
     deploy(&server, dir.path(), "v1").await;
@@ -292,18 +270,9 @@ volumes:
         .find(|c| c.service == "worker")
         .unwrap();
     assert!(
-        tokio::process::Command::new("docker")
-            .args([
-                "exec",
-                &worker.id,
-                "sh",
-                "-c",
-                "echo retained > /data/marker"
-            ])
-            .status()
+        exec(&worker.id, &["sh", "-c", "echo retained > /data/marker"])
             .await
-            .unwrap()
-            .success()
+            .0
     );
 
     let result = ok(server.handle_command(scale(Some(5), None)).await);
@@ -405,12 +374,9 @@ volumes:
         .into_iter()
         .find(|c| c.service == "worker")
         .unwrap();
-    let marker = tokio::process::Command::new("docker")
-        .args(["exec", &worker.id, "cat", "/data/marker"])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(String::from_utf8(marker.stdout).unwrap().trim(), "retained");
+    let (success, marker) = exec(&worker.id, &["cat", "/data/marker"]).await;
+    assert!(success);
+    assert_eq!(marker.trim(), "retained");
 
     deploy(&server, dir.path(), "v2").await;
     // Both retiring replicas must leave routing together, while each keeps
@@ -476,9 +442,9 @@ volumes:
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose with shared host/container loopback and project paths"]
+#[ignore = "requires the rootless Tako runtime and registry access"]
 async fn compose_group_routes_status_scaling_and_restart_keep_app_identity() {
-    let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
+    let dir = crate::isolation::fixture::TestDataDir::for_runtime().unwrap();
     let data = crate::release::ensure_app_runtime_data_dirs(dir.path(), APP).unwrap();
     let release = crate::release::app_release_root(dir.path(), APP, "v1");
     std::fs::create_dir_all(&release).unwrap();
@@ -531,20 +497,7 @@ services:
         )]),
     )
     .unwrap();
-    struct Cleanup(ComposeRuntime);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = self
-                .0
-                .command(false)
-                .into_std()
-                .args(["down", "--volumes", "--remove-orphans"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-    let _cleanup = Cleanup(runtime.clone());
+    let _cleanup = Cleanup(runtime.project.clone());
     runtime.prepare(&runtime.directory).await.unwrap();
     let server = state(dir.path(), false);
     ok(server
@@ -874,7 +827,7 @@ services:
         3
     );
 
-    // A Docker-only group has no app routes/backends, but still recovers its services.
+    // A dependency-only group has no app routes/backends, but still recovers its services.
     let private_release = crate::release::app_release_root(dir.path(), APP, "v2");
     std::fs::create_dir_all(&private_release).unwrap();
     std::fs::write(
@@ -957,11 +910,11 @@ services:
     let containers = private_runtime.containers().await.unwrap();
     assert_eq!(containers.len(), 1);
     assert!(containers.iter().all(|c| c.running() && c.port.is_none()));
-    rotate_dependency_secret(&private_server, &private_runtime, &[], "docker-only").await;
+    rotate_dependency_secret(&private_server, &private_runtime, &[], "private-only").await;
     assert_dependency_logs(
         &private_server,
         &private_runtime,
-        "docker-only-dependencies",
+        "private-only-dependencies",
     )
     .await;
     ok(private_server.rollback_app(APP, "v1").await);

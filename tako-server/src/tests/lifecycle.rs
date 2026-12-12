@@ -401,16 +401,10 @@ async fn rollback_extracts_a_removed_release_from_its_archive() {
         None,
         300,
     );
-    let archive_path = temp.path().join("original.tar.zst");
-    let encoder =
-        zstd::stream::write::Encoder::new(std::fs::File::create(&archive_path).unwrap(), 3)
-            .unwrap();
-    let mut archive = tar::Builder::new(encoder);
-    archive.append_dir_all(".", &release).unwrap();
-    archive.into_inner().unwrap().finish().unwrap();
-    std::fs::remove_dir_all(&release).unwrap();
+    let archive_path = temp.path().join("original");
+    std::fs::rename(&release, &archive_path).unwrap();
     state
-        .store_uploaded_release_artifact(app_id, "v1", &archive_path)
+        .store_uploaded_release_images(app_id, "v1", &archive_path)
         .unwrap();
     std::fs::remove_dir_all(&release).unwrap();
     state.app_manager.register_app(AppConfig {
@@ -435,10 +429,10 @@ async fn rollback_extracts_a_removed_release_from_its_archive() {
     assert_eq!(
         std::fs::read(
             temp.path()
-                .join("apps/my-app/production/archives/v1/release.tar.zst")
+                .join("apps/my-app/production/archives/v1/app.json")
         )
         .unwrap(),
-        std::fs::read(&archive_path).unwrap(),
+        std::fs::read(archive_path.join("app.json")).unwrap(),
     );
     state.app_manager.stop_app(app_id).await.unwrap();
 }

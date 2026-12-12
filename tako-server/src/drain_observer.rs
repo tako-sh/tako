@@ -40,7 +40,7 @@ impl ServerState {
             .drain_requested()
             .map_err(|error| error.to_string())?;
         if requested {
-            self.drain_requested.store(true, Ordering::Release);
+            self.signal_drain();
             self.proxy_requests.begin_drain();
         }
         if !self.drain_requested.load(Ordering::Acquire) {

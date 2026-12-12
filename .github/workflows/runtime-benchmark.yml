@@ -1,0 +1,109 @@
+name: Runtime benchmark
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - benchmarks/runtime/**
+      - .github/workflows/runtime-benchmark.yml
+      - tako-server/src/proxy/server/runtime_benchmark.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify pinned runtime executables
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir engines
+          curl -fsSL --retry 3 https://github.com/containers/crun/releases/download/1.31/crun-1.31-linux-amd64 -o engines/crun
+          curl -fsSL --retry 3 https://github.com/youki-dev/youki/releases/download/v0.8.0/youki-0.8.0-x86_64-musl.tar.gz -o youki.tar.gz
+          echo '8cacae171bb0e5f9e275adac2eeb2c6ec8c69fdedff7b008eadd8cdd25b0d349  engines/crun' | sha256sum -c
+          echo 'e3ec521c90b4885b8e9a32494d98cf95e742957a6f010bccac78090ed69186ca  youki.tar.gz' | sha256sum -c
+          tar xzf youki.tar.gz -C engines youki
+          # Ubuntu restricts user namespace creation to named executables.
+          # Match the distro's runtime exceptions for these two root-owned
+          # pinned binaries only. Leave system-wide restrictions enabled.
+          sudo install -d -m 755 /opt/tako-bench
+          sudo install -m 755 engines/crun engines/youki /opt/tako-bench/
+          if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
+            for engine in crun youki; do
+              printf 'abi <abi/4.0>,\nprofile tako-bench-%s /opt/tako-bench/%s flags=(unconfined) {\n  userns,\n}\n' "$engine" "$engine" |
+                sudo apparmor_parser -r
+            done
+          fi
+          echo "/opt/tako-bench" >> "$GITHUB_PATH"
+          echo "TAKO_BENCH_CRUN=/opt/tako-bench/crun" >> "$GITHUB_ENV"
+      - name: Build and test the runtime supervisor
+        working-directory: benchmarks/runtime/supervisor
+        run: |
+          cargo fmt --check
+          cargo test --release --locked
+          cargo build --release --locked
+      - name: Check the rootless environment
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/results"
+          systemctl --user show-environment >/dev/null
+          user_cg=$(systemctl show "user@$(id -u).service" --property=ControlGroup --value)
+          for controller in cpu memory pids; do
+            grep -qw "$controller" "/sys/fs/cgroup$user_cg/cgroup.controllers"
+          done
+          {
+            git rev-parse HEAD
+            lscpu
+            uname -a
+            head /proc/meminfo
+            crun --version
+            youki --version
+            go version
+            rustc --version
+          } | tee "$RUNNER_TEMP/results/host.txt"
+      - name: Measure launch, recovery and shared supervisor memory
+        run: |
+          set -euo pipefail
+          cd benchmarks/runtime
+          results="$RUNNER_TEMP/results"
+          out="$RUNNER_TEMP/workloads"
+          mkdir -p "$out"
+          runtime="$PWD/supervisor/target/release/tako-runtime-bench"
+          for app in go rust job; do
+            "./workloads/build-$app.sh" "$out"
+          done
+          python3 workloads/smoke.py "$out/go-http" "$out/rust-http"
+          engines=(native crun youki crun-split youki-split)
+          # Historical comparison is opt-in. Normal runtime CI uses no engine.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            podman --version | tee -a "$results/host.txt"
+            for app in go rust; do
+              podman load -i "$out/$app-image.tar"
+            done
+            engines+=(podman-cli podman-run)
+          fi
+          for app in go rust; do
+            python3 -B launch.py "$out/$app-oci" --workload "$app" --engines "${engines[@]}" --samples 32 |
+              tee "$results/$app.jsonl"
+            python3 -B report.py "$results/$app.jsonl"
+          done
+          python3 -B jobs.py "$out/job-oci" "$runtime" | tee "$results/jobs.jsonl"
+          python3 -B lifecycle.py "$out/go-oci" "$runtime" --samples 32 | tee "$results/supervisor.jsonl"
+          python3 -B fleet.py "$out/go-oci" "$runtime" --counts 1 10 50 | tee "$results/fleet.jsonl"
+      - name: Retain raw measurements, including partial runs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: runtime-benchmark
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: warn

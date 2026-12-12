@@ -1,6 +1,6 @@
 //! Agent-owned discovery projection and signed local service leases.
 use super::{AgentError, Result};
-use crate::native_services::{ComposeGateway, LocalServices, ServiceDirectory, ServiceSnapshot};
+use crate::native_services::{LocalServices, ServiceDirectory, ServiceSnapshot};
 use parking_lot::{Mutex, RwLock};
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 use tako_network::{
@@ -17,6 +17,7 @@ pub(super) const MAX_SNAPSHOT_BYTES: usize = MAX_REGISTRY_BYTES + 256 * MAX_LEAS
 
 pub(super) struct Shared {
     pub directory: Arc<RwLock<ServiceDirectory>>,
+    dns_socket: std::path::PathBuf,
     files: Directory,
     // Serialize disk publication/invalidation with the in-process projection.
     publication: Mutex<()>,
@@ -24,10 +25,10 @@ pub(super) struct Shared {
 impl Shared {
     pub fn open(config: &NodeConfig, data_dir: &Path) -> Result<Arc<Self>> {
         let shared = Arc::new(Self {
+            dns_socket: config.network_dir(data_dir).join("compose-dns.sock"),
             directory: Arc::new(RwLock::new(ServiceDirectory::new(
                 config.network.id.clone(),
                 config.server_id.clone(),
-                Some(ComposeGateway::for_network(&config.network.id)),
             ))),
             files: Directory::open(&config.network_dir(data_dir), true)?,
             publication: Mutex::new(()),
@@ -188,7 +189,7 @@ pub(super) async fn run(
     shutdown: tokio::sync::watch::Receiver<bool>,
     control: super::lifecycle::Control,
 ) -> std::io::Result<()> {
-    use crate::native_services::{DnsView, host_nameservers, serve_dns};
+    use crate::native_services::{DnsView, host_nameservers, serve_compose_dns, serve_dns};
     use std::net::{IpAddr, SocketAddr};
     if !wait_enforced(&mut membership, shutdown.clone()).await {
         return Ok(());
@@ -200,16 +201,16 @@ pub(super) async fn run(
         .find(|member| member.device_id == config.server_id)
         .ok_or_else(|| std::io::Error::other("DNS server absent from prepared identity"))?;
     let address = config.network.id.address(&member.request.wg_public_key);
-    let gateway = ComposeGateway::for_network(&config.network.id).address();
+    let gateway = tako_compose::NativeNetwork::new(&config.network.id.to_string())
+        .map_err(std::io::Error::other)?
+        .gateway();
     let native = serve_dns(
         shared.directory.clone(),
         SocketAddr::new(address.into(), 53),
         DnsView::Native,
         shutdown.clone(),
     );
-    let compose = retry_compose(shutdown.clone(), || {
-        let directory = shared.directory.clone();
-        let shutdown = shutdown.clone();
+    let read_upstreams = || {
         // Do not feed a gateway/native peer back into the host forwarding path.
         let mut excluded = vec![IpAddr::V4(gateway), IpAddr::V6(address)];
         if let Some(snapshot) = membership.borrow().as_ref() {
@@ -220,28 +221,18 @@ pub(super) async fn run(
                     .map(|m| IpAddr::V6(config.network.id.address(&m.request.wg_public_key))),
             );
         }
-        async move {
-            let upstreams = host_nameservers()
-                .ok()
-                .map(|mut upstreams| {
-                    upstreams.retain(|ip| !excluded.contains(ip));
-                    upstreams
-                })
-                .filter(|upstreams| !upstreams.is_empty())
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::AddrNotAvailable,
-                        "Compose DNS waiting for usable host nameservers",
-                    )
-                })?;
-            serve_dns(
-                directory,
-                SocketAddr::new(gateway.into(), 53),
-                DnsView::Compose { gateway, upstreams },
-                shutdown,
-            )
-            .await
-        }
+        let mut upstreams = host_nameservers().unwrap_or_default();
+        upstreams.retain(|ip| !excluded.contains(ip));
+        upstreams
+    };
+    let compose = retry_compose(shutdown.clone(), || {
+        serve_compose_dns(
+            shared.directory.clone(),
+            &shared.dns_socket,
+            gateway,
+            read_upstreams,
+            shutdown.clone(),
+        )
     });
     let (native, compose) = tokio::join!(
         supervise_dns(native, &control),

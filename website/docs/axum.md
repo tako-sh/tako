@@ -116,12 +116,12 @@ stores router with `router_with_handlers` to compose adapters, or use
 
 Run `cargo check` and `cargo test`. Package the binary with the Rust [Dockerfile](/dockerfile/) and configure a [Docker release](/docker/). The SDK handles `0.0.0.0:3000` inside the container.
 
-There is no `runtime = "rust"` value or built-in Rust preset. Run the app in development with an explicit command, which still receives Tako's `HOST`, `PORT`, bootstrap, and readiness pipes:
+Select `runtime = "rust"` for a generated production image and commit `Cargo.lock`. For development, use an explicit command with Tako’s local runtime bindings.
 
 ```bash
 tako dev -- cargo run
 ```
 
-Set `dev = ["cargo", "run"]` in `tako.toml` to make plain `tako dev` use the same command. Native binary deployments use explicit build/start commands; do not select an unrelated runtime to make detection succeed. Container deployment supplies a consistent build environment for the guide's example.
+Set `dev = ["cargo", "run"]` in `tako.toml` to make plain `tako dev` use the same command. A custom Dockerfile can supply additional system dependencies.
 
 After deployment, request the public route and inspect finite logs. Check protected Presence/Store routes when used. Upstream: [Axum](https://docs.rs/axum/latest/axum/).

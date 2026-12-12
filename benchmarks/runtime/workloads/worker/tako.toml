@@ -1,0 +1,14 @@
+name = "bench-worker"
+runtime = "bun"
+main = "index.ts"
+
+[workflows]
+workers = 1
+concurrency = 1
+
+[envs.production]
+route = "bench-worker.example.com"
+servers = ["prod"]
+
+[envs.production.workflows]
+db = "bench-workflows"

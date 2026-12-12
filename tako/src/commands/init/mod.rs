@@ -9,7 +9,7 @@ mod wizard;
 use std::fs;
 use std::path::Path;
 
-use crate::build::{PresetGroup, detect_build_adapter};
+use crate::build::{BuildAdapter, PresetGroup, detect_build_adapter};
 use crate::config::TakoToml;
 use crate::output;
 use generated::write_init_generated_file;
@@ -57,7 +57,7 @@ pub fn run(config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
         }
     }
 
-    let detected_adapter = detect_build_adapter(&project_dir);
+    let detected_adapter = init_adapter(&project_dir, existing.as_ref())?;
     if !output::is_interactive() {
         return run_non_interactive(
             &project_dir,
@@ -100,7 +100,7 @@ pub fn run(config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
         app_root: app_root_for_toml,
         main: main_entry.as_deref().map(str::trim),
         production_route: &production_route,
-        runtime: Some(adapter.id()),
+        runtime: (adapter != BuildAdapter::Unknown).then(|| adapter.id()),
         preset_ref: selected_preset_for_toml.as_deref(),
         assets: &assets,
         excludes: &excludes,
@@ -170,6 +170,26 @@ pub fn run(config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
     ));
 
     Ok(())
+}
+
+/// Unknown selects the project's own Dockerfile and skips runtime generation.
+fn init_adapter(project_dir: &Path, existing: Option<&TakoToml>) -> Result<BuildAdapter, String> {
+    if let Some(runtime) = existing.and_then(|config| config.runtime.as_deref())
+        && let Some(adapter) = BuildAdapter::from_id(runtime.trim())
+    {
+        return Ok(adapter);
+    }
+    let detected = detect_build_adapter(project_dir);
+    if detected != BuildAdapter::Unknown {
+        return Ok(detected);
+    }
+    if project_dir.join("Dockerfile").is_file() {
+        return Ok(BuildAdapter::Unknown);
+    }
+    if project_dir.join("package.json").is_file() {
+        return Err(crate::build::NODE_DOCKER_HINT.to_string());
+    }
+    Ok(BuildAdapter::Bun)
 }
 
 #[cfg(test)]

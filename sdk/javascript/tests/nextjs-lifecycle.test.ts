@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -64,6 +64,7 @@ describe("managed Next.js lifecycle", () => {
             response.writeHead(200, { "content-encoding": "gzip", "content-length": body.length });
             response.end(body);
           },
+          mounted: (response) => response.end(process.env.TAKO_BOOTSTRAP_DATA),
           // App code reads secrets through the SDK, as Next server code does.
           bootstrap: async (response) => {
             const { loadSecrets } = await import(${JSON.stringify(path.resolve(import.meta.dir, "../src/tako/secrets.ts"))});
@@ -204,6 +205,24 @@ describe("managed Next.js lifecycle", () => {
       // The child's SDK consumed the envelope from its own environment.
       expect(await response.json()).toEqual({ secret: "next-secret", env: null });
       expect(process.env["TAKO_BOOTSTRAP_DATA"]).toBeUndefined();
+    } finally {
+      injectBootstrap({ token: null, secrets: {} });
+    }
+  });
+
+  test("Next receives only the mount marker for oversized bootstrap data", async () => {
+    const marker = "file:/run/tako-bootstrap.json";
+    const read = spyOn(process.getBuiltinModule("node:fs"), "readFileSync").mockReturnValueOnce(
+      JSON.stringify({ token: "next-token", secrets: { API_KEY: "x".repeat(150000) } }),
+    );
+    try {
+      injectBootstrap(marker);
+    } finally {
+      read.mockRestore();
+    }
+    try {
+      const response = await handler("mounted")(new Request("https://example.com/"), {});
+      expect(await response.text()).toBe(marker);
     } finally {
       injectBootstrap({ token: null, secrets: {} });
     }

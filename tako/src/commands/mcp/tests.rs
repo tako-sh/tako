@@ -270,6 +270,7 @@ fn dev_tools_expose_environment_selection() {
 #[test]
 fn dev_start_is_finite_and_dry_run_is_exposed_only_where_supported() {
     let catalog = catalog::catalog();
+    assert!(!catalog.contains_key("tako_preview"));
     assert_eq!(
         catalog["tako_dev"].arguments(&Default::default()).unwrap(),
         ["dev", "--background"]

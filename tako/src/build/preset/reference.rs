@@ -44,6 +44,9 @@ pub fn parse_preset_reference(value: &str) -> Result<PresetReference, String> {
     };
 
     validate_official_alias(trimmed, &name)?;
+    if super::is_node_preset(&name) {
+        return Err(crate::build::NODE_DOCKER_HINT.into());
+    }
     Ok(PresetReference::OfficialAlias { name, commit })
 }
 
@@ -299,7 +302,7 @@ mod tests {
         );
         assert_eq!(
             infer_adapter_from_preset_reference("node"),
-            BuildAdapter::Node
+            BuildAdapter::Unknown
         );
         assert_eq!(
             infer_adapter_from_preset_reference("python"),

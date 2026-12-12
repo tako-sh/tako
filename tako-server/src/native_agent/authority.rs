@@ -76,7 +76,7 @@ mod tests {
             DeviceKind::Laptop,
             2,
             RpcRequest::Authorize {
-                action: ManagementAction::ReleaseArtifact {
+                action: ManagementAction::ReleaseImages {
                     scope: Some("api/prod".parse().unwrap()),
                     sha256: "a".repeat(64),
                 },
@@ -206,7 +206,7 @@ mod tests {
         signed.request = RpcRequest::Snapshot;
         assert!(validate(&f.config, &signed).is_err());
         signed.request = RpcRequest::Authorize {
-            action: ManagementAction::ReleaseArtifact {
+            action: ManagementAction::ReleaseImages {
                 scope: None,
                 sha256: "a".repeat(64),
             },

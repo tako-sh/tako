@@ -1,12 +1,10 @@
 use std::net::IpAddr;
-use std::path::Path;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use tako_core::HelloResponse;
 use tako_core::{Command, Response};
-use tokio::io::AsyncReadExt;
 
 mod auth;
 mod native;
@@ -20,8 +18,9 @@ const MANAGEMENT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const MANAGEMENT_DEPLOY_RPC_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const HEADER_UPLOAD_APP: &str = "x-tako-app";
 const HEADER_UPLOAD_VERSION: &str = "x-tako-version";
-const HEADER_UPLOAD_SIZE: &str = "x-tako-artifact-size";
-const HEADER_UPLOAD_SHA256: &str = "x-tako-artifact-sha256";
+const HEADER_UPLOAD_SIZE: &str = "x-tako-images-size";
+const HEADER_UPLOAD_EXPANDED_SIZE: &str = "x-tako-images-expanded-size";
+const HEADER_UPLOAD_SHA256: &str = "x-tako-images-sha256";
 const HEADER_LOG_APP: &str = "x-tako-app";
 const HEADER_LOG_PREVIOUS_OFFSET: &str = "x-tako-log-previous-offset";
 const HEADER_LOG_CURRENT_OFFSET: &str = "x-tako-log-current-offset";
@@ -235,60 +234,59 @@ impl ManagementClient {
         ))
     }
 
-    pub(crate) async fn upload_release_artifact(
+    pub(crate) async fn upload_release_images(
         &mut self,
         app: &str,
         version: &str,
-        artifact_path: &Path,
+        mut upload: tako_compose::image_bundle::transfer::Upload,
     ) -> Result<Response, ManagementError> {
-        let metadata = tokio::fs::metadata(artifact_path)
+        use futures_util::{StreamExt, stream};
+        use tokio_util::io::ReaderStream;
+        let ManagementAuth::Native(identity) = &self.signer else {
+            return Err(ManagementError::Message(
+                "Image deployment requires a pinned Tako network connection".into(),
+            ));
+        };
+        let (upload, sha256) = tokio::task::spawn_blocking(move || {
+            let sha256 = upload.sha256().map_err(|e| e.to_string())?;
+            Ok::<_, String>((upload, sha256))
+        })
+        .await
+        .map_err(|e| ManagementError::Message(e.to_string()))?
+        .map_err(ManagementError::Message)?;
+        let size = upload.size;
+        let auth_body = tako_core::release_images_upload_auth_body(
+            app,
+            version,
+            size,
+            upload.expanded_size,
+            &sha256,
+        );
+        let headers = identity.headers(ManagementAction::ReleaseImages {
+            scope: Some(native::scope(app)?),
+            sha256: hex::encode(Sha256::digest(&auth_body)),
+        })?;
+        let prefix = ReaderStream::new(std::io::Cursor::new(upload.header));
+        let images = stream::iter(upload.images)
+            .flat_map(|file| ReaderStream::with_capacity(file.into_reader(), 128 * 1024));
+        let response = self
+            .request(&self.deploy_http, "release-images", headers)
+            .header(HEADER_UPLOAD_APP, app)
+            .header(HEADER_UPLOAD_VERSION, version)
+            .header(HEADER_UPLOAD_SIZE, size.to_string())
+            .header(
+                HEADER_UPLOAD_EXPANDED_SIZE,
+                upload.expanded_size.to_string(),
+            )
+            .header(HEADER_UPLOAD_SHA256, sha256)
+            .header("content-type", tako_core::RELEASE_IMAGES_MEDIA_TYPE)
+            .header("content-length", size)
+            .timeout(tako_core::release_images_upload_timeout(size) + MANAGEMENT_DEPLOY_RPC_TIMEOUT)
+            .body(reqwest::Body::wrap_stream(prefix.chain(images)))
+            .send()
             .await
             .map_err(|error| ManagementError::Message(error.to_string()))?;
-        let size = metadata.len();
-        let sha256 = sha256_file_hex(artifact_path).await?;
-        let auth_body = tako_core::release_artifact_upload_auth_body(app, version, size, &sha256);
-        let signed_headers = self
-            .signed_headers(&auth_body, || {
-                Ok(ManagementAction::ReleaseArtifact {
-                    scope: Some(native::scope(app)?),
-                    sha256: hex::encode(Sha256::digest(&auth_body)),
-                })
-            })
-            .await?;
-        let mut last_auth_error = None;
-
-        for headers in signed_headers {
-            let file = tokio::fs::File::open(artifact_path)
-                .await
-                .map_err(|error| ManagementError::Message(error.to_string()))?;
-            let response = self
-                .request(&self.deploy_http, "release-artifact", headers)
-                .header(HEADER_UPLOAD_APP, app)
-                .header(HEADER_UPLOAD_VERSION, version)
-                .header(HEADER_UPLOAD_SIZE, size.to_string())
-                .header(HEADER_UPLOAD_SHA256, sha256.as_str())
-                .header("content-type", "application/zstd")
-                // The primary still verifies and extracts the archive after receiving its bytes.
-                .timeout(
-                    tako_core::release_artifact_upload_timeout(size)
-                        + MANAGEMENT_DEPLOY_RPC_TIMEOUT,
-                )
-                .body(reqwest::Body::from(file))
-                .send()
-                .await
-                .map_err(|error| ManagementError::Message(error.to_string()))?;
-
-            let parsed = parse_response(response).await?;
-            if is_auth_error(&parsed) {
-                last_auth_error = parsed.error_message().map(str::to_string);
-                continue;
-            }
-            return Ok(parsed);
-        }
-
-        Err(ManagementError::Message(
-            last_auth_error.unwrap_or_else(|| "management auth failed".to_string()),
-        ))
+        parse_response(response).await
     }
 
     pub(crate) async fn fetch_log_bytes(
@@ -350,11 +348,6 @@ impl ManagementClient {
 #[cfg(test)]
 fn rpc_url(host: &str) -> String {
     management_url(host, "rpc")
-}
-
-#[cfg(test)]
-fn release_artifact_url(host: &str) -> String {
-    management_url(host, "release-artifact")
 }
 
 fn management_url(host: &str, path: &str) -> String {
@@ -565,25 +558,6 @@ fn is_auth_error(response: &Response) -> bool {
     )
 }
 
-async fn sha256_file_hex(path: &Path) -> Result<String, ManagementError> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|error| ManagementError::Message(error.to_string()))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 128 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .await
-            .map_err(|error| ManagementError::Message(error.to_string()))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
 pub(crate) fn parse_ok_data<T>(response: Response, context: &str) -> Result<T, ManagementError>
 where
     T: serde::de::DeserializeOwned,
@@ -609,14 +583,6 @@ mod tests {
         assert_eq!(
             rpc_url("fd7a:115c:a1e0::1"),
             "http://[fd7a:115c:a1e0::1]:9844/rpc"
-        );
-    }
-
-    #[test]
-    fn release_artifact_url_uses_management_port() {
-        assert_eq!(
-            release_artifact_url("prod.internal"),
-            "http://prod.internal:9844/release-artifact"
         );
     }
 

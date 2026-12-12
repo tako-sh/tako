@@ -1,9 +1,10 @@
-mod artifacts;
-mod cache;
 mod config;
 mod databases;
 mod format;
+mod images;
 mod manifest;
+mod overrides;
+pub(crate) use overrides::ImageOverrides;
 mod preflight;
 mod project;
 mod remote;
@@ -17,7 +18,7 @@ use std::time::Duration;
 use crate::app::require_app_name_from_config_path;
 use crate::build::BuildAdapter;
 use crate::commands::project_context;
-use crate::config::{SecretsStore, ServerEntry, ServerInventory, ServerTarget, TakoToml};
+use crate::config::{SecretsStore, ServerEntry, ServerInventory, TakoToml};
 use crate::output;
 use crate::validation::{
     validate_full_config, validate_secrets_for_deployment, validate_ssl_for_deployment,
@@ -25,12 +26,10 @@ use crate::validation::{
 };
 use tracing::Instrument;
 
-use artifacts::prepare_build_phase;
 use config::{
     confirm_production_deploy, has_multiple_deploy_targets, required_env_routes,
     resolve_build_preset_ref, resolve_deploy_environment, resolve_deploy_server_names,
-    resolve_deploy_server_names_with_setup, resolve_deploy_server_targets,
-    resolve_effective_build_adapter,
+    resolve_deploy_server_names_with_setup, resolve_effective_build_adapter,
 };
 use format::{
     common_https_port_for_servers, format_build_plan_target_label, format_parallel_deploy_step,
@@ -38,14 +37,14 @@ use format::{
     format_server_deploy_success, format_server_not_found_error, format_server_targets_summary,
     format_servers_summary, print_deploy_summary_with_https_port, should_use_per_server_spinners,
 };
+use images::prepare_build_phase;
+pub(crate) use images::{BuildOptions, PreviewOptions};
 use preflight::run_server_preflight_checks;
 #[cfg(test)]
 use project::deploy_lock_path;
 use project::{acquire_project_deploy_lock, source_bundle_root};
 use remote::deploy_to_server;
-use task_tree::{
-    DeployTaskTreeController, build_artifact_target_groups, should_use_deploy_task_tree,
-};
+use task_tree::{DeployTaskTreeController, build_image_target_groups, should_use_deploy_task_tree};
 
 pub(crate) use config::{project_needs_channel_replay, project_needs_workflows};
 pub(crate) use manifest::resolve_deploy_main;
@@ -86,7 +85,6 @@ struct DeployConfig {
     workflows_database: Option<tako_core::DatabaseBinding>,
     force: bool,
     main: String,
-    is_container_release: bool,
 
     /// Configured release command, used to schedule the leader hook.
     release_command: Option<String>,
@@ -104,7 +102,7 @@ struct ServerDeployTarget {
     name: String,
     server: ServerEntry,
     target_label: String,
-    archive_path: PathBuf,
+    staging_dir: PathBuf,
 }
 
 struct ServerCheck {
@@ -117,11 +115,12 @@ struct PreflightPhaseResult {
 }
 
 struct BuildPhaseResult {
+    _staging: Vec<tempfile::TempDir>,
     version: String,
     manifest_main: String,
     deploy_storages: HashMap<String, tako_core::StorageBinding>,
     deploy_ssl: tako_core::SslBinding,
-    artifacts_by_target: HashMap<String, PathBuf>,
+    images_by_platform: HashMap<String, PathBuf>,
 }
 
 struct ValidationResult {
@@ -171,12 +170,11 @@ impl DeployConfig {
     }
 
     fn release_command_payload(&self, release_dir: &str) -> Option<tako_core::Command> {
-        let command_line = self.release_command.as_ref()?;
+        self.release_command.as_ref()?;
         Some(tako_core::Command::RunRelease {
             app: self.app_name.clone(),
             version: self.version.clone(),
             path: release_dir.to_string(),
-            command_line: self.is_container_release.then(|| command_line.clone()),
             vars: HashMap::new(),
             secrets_digest: self.secrets_digest.clone(),
             storages: self.configure_bindings.then(|| self.storages.clone()),
@@ -187,6 +185,7 @@ impl DeployConfig {
 }
 
 pub fn run(
+    images: ImageOverrides,
     env: Option<&str>,
     assume_yes: bool,
     force: bool,
@@ -194,10 +193,18 @@ pub fn run(
     config_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_async(env, assume_yes, force, description, config_path))
+    rt.block_on(run_async(
+        images,
+        env,
+        assume_yes,
+        force,
+        description,
+        config_path,
+    ))
 }
 
 async fn run_async(
+    images: ImageOverrides,
     requested_env: Option<&str>,
     assume_yes: bool,
     force: bool,
@@ -258,14 +265,15 @@ async fn run_async(
         env,
         warnings,
     } = validation;
+    let mut tako_config = tako_config;
     let mut servers = super::helpers::load_management_servers(Some(vec![network.clone()])).await?;
 
     let eff_app_dir = project_dir.clone();
 
-    let is_container_release = tako_config.container.is_some()
+    let explicit_image = tako_config.container.is_some()
         || tako_config.image.is_some()
         || tako_config.compose.is_some();
-    let (preflight_preset_ref, preflight_runtime_adapter) = if is_container_release {
+    let (preflight_preset_ref, preflight_runtime_adapter) = if explicit_image {
         ("container".to_string(), BuildAdapter::Unknown)
     } else {
         let preset_ref = resolve_build_preset_ref(&eff_app_dir, &tako_config)
@@ -276,24 +284,10 @@ async fn run_async(
         (preset_ref, runtime_adapter)
     };
 
+    // Promoting a generated image changes only where its bytes come from.
+    // Resolve the app's runtime first so its hooks and worker lanes stay intact.
+    let service_images = images.apply(&mut tako_config)?;
     let source_root = source_bundle_root(&project_dir, preflight_runtime_adapter.id());
-
-    if !is_container_release
-        && tako_config
-            .preset
-            .as_deref()
-            .is_some_and(|preset| preset.split('@').next() == Some("nextjs"))
-    {
-        return Err("The nextjs preset requires a Node.js image for deployment. Set container = \"Dockerfile\" or configure Compose.".into());
-    }
-    if !is_container_release && preflight_runtime_adapter == BuildAdapter::Node {
-        let setting = if tako_config.runtime.is_some() {
-            "runtime = \"node\""
-        } else {
-            "Detected Node.js"
-        };
-        return Err(format!("{setting} cannot produce a native release. Set container = \"Dockerfile\" or configure Compose, or port to Bun and set runtime = \"bun\".").into());
-    }
 
     // Skip confirmation when the target is unambiguous: the user passed
     // --env production or --yes, or there is no other environment the
@@ -379,8 +373,14 @@ async fn run_async(
             .map(|name| workflow_server_name(&servers, name)),
     );
     let environment = &tako_config.envs[&env];
-    if (!environment.databases.is_empty() || !environment.kv.is_empty()) && is_container_release {
-        return Err("Database and KV store bindings are available to native releases only; container and Compose releases cannot use them yet.".into());
+    let sdk_enabled = tako_config
+        .compose
+        .as_ref()
+        .map_or(tako_config.container_options.sdk, |compose| {
+            compose.has_sdk_services()
+        });
+    if (!environment.databases.is_empty() || !environment.kv.is_empty()) && !sdk_enabled {
+        return Err("Enable the Tako SDK in the container or Compose service to use database and KV bindings.".into());
     }
     // Only deploys that bind, select, provision or revoke a database read the
     // directory, so an unreadable record cannot block unrelated apps.
@@ -466,14 +466,7 @@ async fn run_async(
         return Ok(());
     }
 
-    config::refresh_native_build_targets(
-        &mut servers,
-        &server_names,
-        preflight_runtime_adapter == BuildAdapter::Bun,
-    )
-    .await?;
-    let server_targets = resolve_deploy_server_targets(&servers, &server_names)
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let server_targets = config::resolve_image_platforms(&mut servers, &server_names).await?;
     tracing::debug!("{}", format_servers_summary(&server_names));
 
     if configure_bindings {
@@ -489,13 +482,13 @@ async fn run_async(
         }
     }
 
-    let share_artifact = tako_config.image.is_some();
+    let share_image = tako_config.image.is_some();
     if let Some(server_targets_summary) =
-        format_server_targets_summary(&server_targets, share_artifact)
+        format_server_targets_summary(&server_targets, share_image)
     {
         tracing::debug!("{}", server_targets_summary);
     }
-    let build_groups = build_artifact_target_groups(&server_targets, share_artifact);
+    let build_groups = build_image_target_groups(&server_targets, share_image);
 
     // Check the secrets key now, before starting the task tree, so missing-key
     // errors are shown against a clean terminal instead of being overpainted by
@@ -545,15 +538,6 @@ async fn run_async(
         force,
         deploy_task_tree.clone(),
     ));
-    let build_server_targets = server_targets
-        .iter()
-        .map(|(key, target)| {
-            (
-                workflow_server_name(&servers, key).to_owned(),
-                target.clone(),
-            )
-        })
-        .collect();
     let build = prepare_build_phase(
         project_dir.clone(),
         source_root.clone(),
@@ -563,7 +547,8 @@ async fn run_async(
         tako_config.clone(),
         preflight_preset_ref.clone(),
         preflight_runtime_adapter,
-        build_server_targets,
+        service_images,
+        server_names.len(),
         build_groups.clone(),
         deploy_task_tree.clone(),
         description.map(str::to_owned),
@@ -673,11 +658,12 @@ async fn run_async(
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
     let BuildPhaseResult {
+        _staging,
         version,
         manifest_main,
         deploy_storages,
         deploy_ssl,
-        artifacts_by_target,
+        images_by_platform,
     } = build_result.expect("build result should be present");
 
     // ===== Deploy =====
@@ -780,13 +766,12 @@ async fn run_async(
             .map(|workflows| workflows.binding),
         force,
         main: manifest_main,
-        is_container_release,
         release_command,
         configure_bindings,
         leader_server,
         server_count: server_names.len(),
     });
-    let target_by_server: HashMap<String, ServerTarget> = server_targets.into_iter().collect();
+    let target_by_server: HashMap<String, String> = server_targets.into_iter().collect();
 
     // Build per-server deploy targets (includes per-server scaling settings)
     let mut targets = Vec::new();
@@ -798,18 +783,15 @@ async fn run_async(
                 server_name
             )
         })?;
-        let target_label = target.label();
-        let archive_path = artifacts_by_target.get(&target_label).ok_or_else(|| {
-            format!(
-                "Missing build artifact for server target '{}'; expected artifact for {}",
-                target_label, server_name
-            )
-        })?;
+        let target_label = target.clone();
+        let staging_dir = images_by_platform
+            .get(&target_label)
+            .ok_or_else(|| format!("Missing image for {} on {}", target_label, server_name))?;
         targets.push(ServerDeployTarget {
             name: server_name.clone(),
             server,
             target_label,
-            archive_path: archive_path.clone(),
+            staging_dir: staging_dir.clone(),
         });
     }
     if deploy_task_tree.is_none() && targets.len() > 1 {
@@ -837,7 +819,7 @@ async fn run_async(
         let server = target.server.clone();
         let server_name = target.name.clone();
         let target_label = target.target_label.clone();
-        let archive_path = target.archive_path.clone();
+        let staging_dir = target.staging_dir.clone();
         let deploy_config = deploy_config.clone();
         let use_spinner = use_per_server_spinners;
         let task_tree = deploy_task_tree.clone();
@@ -864,7 +846,7 @@ async fn run_async(
                     &deploy_config,
                     &server_name,
                     &server,
-                    &archive_path,
+                    &staging_dir,
                     &target_label,
                     use_spinner,
                     task_tree,

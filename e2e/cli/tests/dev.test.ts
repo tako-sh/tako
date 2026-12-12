@@ -447,30 +447,28 @@ export default async function fetch(request: Request) {
     }
   }, 120_000);
 
-  for (const runtime of ["bun", "node"]) {
-    test(`${runtime}: starts and serves HTTP`, async () => {
-      const { tempDir, pd, lf } = prepareFixture(runtime);
-      const proc = startDev(pd, lf);
+  test("bun: starts and serves HTTP", async () => {
+    const { tempDir, pd, lf } = prepareFixture("bun");
+    const proc = startDev(pd, lf);
 
+    try {
+      const devUrl = await waitForApp(lf);
+
+      // Fixtures serve HTML at /.
+      const resp = await fetch(devUrl, {
+        // @ts-ignore - Bun extension: skip TLS verification for the self-signed dev CA.
+        tls: { rejectUnauthorized: false },
+      });
+      expect(resp.status).toBe(200);
+      const body = await resp.text();
+      expect(body).toContain("Tako app");
+    } finally {
       try {
-        const devUrl = await waitForApp(lf);
-
-        // Fixtures serve HTML at /.
-        const resp = await fetch(devUrl, {
-          // @ts-ignore - Bun extension: skip TLS verification for the self-signed dev CA.
-          tls: { rejectUnauthorized: false },
-        });
-        expect(resp.status).toBe(200);
-        const body = await resp.text();
-        expect(body).toContain("Tako app");
-      } finally {
-        try {
-          process.kill(proc.pid, "SIGKILL");
-        } catch {}
-        rmSync(tempDir, { recursive: true, force: true });
-      }
-    }, 90_000);
-  }
+        process.kill(proc.pid, "SIGKILL");
+      } catch {}
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }, 90_000);
 
   test("bun: detects process exit", async () => {
     const { tempDir, pd, lf } = prepareFixture("bun");

@@ -133,7 +133,7 @@ impl crate::ServerState {
                 "Could not persist server drain: {error}"
             )));
         }
-        self.drain_requested.store(true, Ordering::Release);
+        self.signal_drain();
         self.proxy_requests.begin_drain();
         Ok((operation, deadline))
     }
@@ -222,6 +222,7 @@ impl crate::ServerState {
         cleanup_deadline: Instant,
     ) -> DrainReport {
         self.drain_requested.store(true, Ordering::Release);
+        self.app_manager.spawner().readiness.suspend();
         self.proxy_requests.begin_drain();
         // In-flight cold starts and replacements finish under the read side first;
         // later ones observe the flag and never spawn. A spawn still waiting for
@@ -433,7 +434,8 @@ impl crate::ServerState {
             self.routes.write().remove_app_routes(&name);
             self.cold_start.reset(&name);
         }
-        if let Err(error) = self.restore_apps_from_state_store(true).await {
+        self.app_manager.spawner().readiness.resume();
+        if let Err(error) = self.resume_apps_from_state_store().await {
             let cleanup = self.retry_runtime_drain().await;
             return Err(format!(
                 "Server remains drained; restore failed: {error}; cleanup completed: {}",

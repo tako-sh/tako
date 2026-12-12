@@ -3,11 +3,11 @@ title: Next.js
 description: "Run Next.js with Tako's adapter, standalone build, local HTTPS, and image optimizer, then verify the generated server entry before deployment."
 ---
 
-Use the `nextjs` preset with the `withTako()` SDK adapter. The repository's example uses Next.js 16.3; the adapter expects the top-level `adapterPath` configuration supported by current Next.js. Keep the app's framework and SDK versions compatible.
+Build Next.js in your own Node.js Dockerfile and use `withTako()` from the JavaScript SDK. The [example app](https://github.com/tako-sh/tako/tree/master/examples/javascript/nextjs) uses Next.js 16.3 with top-level [`adapterPath`](https://nextjs.org/docs/app/api-reference/config/next-config-js/adapterPath) support.
 
 ## Configure the adapter
 
-Install `tako.sh` with your package manager, then wrap the existing configuration:
+Install `tako.sh` as a production dependency and wrap the existing Next.js configuration.
 
 ```ts next.config.ts
 import { withTako } from "tako.sh/nextjs";
@@ -17,38 +17,61 @@ export default withTako({
 });
 ```
 
+`withTako()` enables standalone output, the Tako adapter, local development origins, and Tako's `next/image` loader. Keep routes, React components and Server Actions in Next.js. Access [secrets](/secrets/) only on the server. The loader uses Tako's default [image widths](/images/).
+
+Set the Dockerfile and a local development command in `tako.toml`. Remove any previous `runtime` and `preset` entries.
+
 ```toml tako.toml
 name = "next-app"
-runtime = "node"
-preset = "nextjs"
 container = "Dockerfile"
+dev = ["node", "node_modules/tako.sh/dist/entrypoints/node-dev.mjs", "dev.mjs"]
 
 [envs.production]
 route = "next.example.com"
 servers = ["prod"]
 ```
 
-Keep a `build` script that runs `next build`. `withTako()` configures standalone output, the Tako adapter, local development origins, and Tako's `next/image` loader. Deploy Next.js in a Node.js image. Build the app in the Dockerfile and use `CMD ["node", "node_modules/tako.sh/dist/entrypoints/node-server.mjs", ".next/tako-entry.mjs"]` so the image uses the Tako adapter.
+## Build the production image
 
-The adapter writes the Tako entrypoint. In the Dockerfile, copy the compiled static assets and public directory after Next builds the standalone server. For an app built from its own directory with the default `.next` output, use this build step.
+Keep a `build` script that runs `next build` with your project's bundler settings. This Dockerfile assumes a single npm project with a committed `package-lock.json`, a `public` directory and the default `.next` output. Omit the last `COPY` if the app has no `public` directory. Exclude `node_modules`, `.next` and local environment files from the [build context](/dockerfile/#control-build-inputs).
 
-```dockerfile
-RUN npm run build \
-  && mkdir -p .next/standalone/.next/static \
-  && cp -R .next/static/. .next/standalone/.next/static/ \
-  && if [ -d public ]; then \
-       mkdir -p .next/standalone/public && cp -R public/. .next/standalone/public/; \
-     fi
+```dockerfile Dockerfile
+FROM node:24-bookworm-slim AS build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+
+FROM node:24-bookworm-slim
+WORKDIR /app
+ENV NODE_ENV=production
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+COPY --from=build /app/.next/tako-entry.mjs ./.next/tako-entry.mjs
+COPY --from=build /app/.next/standalone ./.next/standalone
+COPY --from=build /app/.next/static ./.next/standalone/.next/static
+COPY --from=build /app/public ./.next/standalone/public
+CMD ["node", "node_modules/tako.sh/dist/entrypoints/node-server.mjs", ".next/tako-entry.mjs"]
 ```
 
-Existing application routes, React components, and Server Actions stay in Next.js. Use `tako.secrets` only in server-side code. The image loader uses the default Tako widths. [Secrets](/secrets/) · [Images](/images/)
+The adapter generates `.next/tako-entry.mjs`. The SDK loads this wrapper, starts the standalone server and handles authenticated health requests. The static and public files belong under `.next/standalone` so the server can find them.
 
 ## Develop and verify
+
+Create `dev.mjs` beside `tako.toml`. The SDK starts `next dev` and reports readiness to the local Tako proxy. This example uses webpack.
+
+```js dev.mjs
+import { createNextjsFetchHandler } from "tako.sh/nextjs";
+
+export default createNextjsFetchHandler(new URL(import.meta.resolve("next/dist/bin/next")), {
+  argv: ["dev", "--webpack", "--hostname", "127.0.0.1"],
+  cwd: new URL(".", import.meta.url),
+});
+```
 
 ```bash
 tako dev --background --json
 ```
 
-Request the returned HTTPS URL. Test a server-rendered route, a client navigation, a static asset, and an image. Preserve the project's selected bundler settings; the repository example uses `next build --webpack` and `tako dev next dev --webpack`.
-
-Before deploying, run the build script and confirm `.next/tako-entry.mjs` exists. Deploy the image through [Container releases](/docker/) and check the same routes on the public hostname. Local development example: [examples/javascript/nextjs](https://github.com/tako-sh/tako/tree/master/examples/javascript/nextjs). Upstream: [Next.js adapterPath](https://nextjs.org/docs/app/api-reference/config/next-config-js/adapterPath).
+Request the returned HTTPS URL. Test a server-rendered route, client navigation, a static asset and an image. Run [`tako preview`](/deployment/#preview-locally) to check the production image, then follow [Container Releases](/docker/) to deploy. Repeat the checks on the public hostname.

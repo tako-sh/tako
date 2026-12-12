@@ -61,19 +61,23 @@ fn main() {
         crate::output::set_cursor_globally_hidden();
     }
 
-    ctrlc::set_handler(|| {
-        crate::output::restore_cursor();
-        crate::output::clear_interrupt_output();
-        let handled_in_ui = crate::ui::interrupt_with_message(crate::output::OPERATION_CANCELLED);
-        let finalized_ui = crate::ui::finalize_active_session();
-        if !handled_in_ui && !finalized_ui {
-            crate::ui::cleanup_on_interrupt();
-            crate::output::operation_cancelled();
-        }
-        crate::telemetry::flush();
-        std::process::exit(130);
-    })
-    .expect("failed to install Ctrl-C handler");
+    // Preview owns SIGINT while it takes down its Docker resources.
+    if !matches!(cli.command, Some(cli::Commands::Preview(_))) {
+        ctrlc::set_handler(|| {
+            crate::output::restore_cursor();
+            crate::output::clear_interrupt_output();
+            let handled_in_ui =
+                crate::ui::interrupt_with_message(crate::output::OPERATION_CANCELLED);
+            let finalized_ui = crate::ui::finalize_active_session();
+            if !handled_in_ui && !finalized_ui {
+                crate::ui::cleanup_on_interrupt();
+                crate::output::operation_cancelled();
+            }
+            crate::telemetry::flush();
+            std::process::exit(130);
+        })
+        .expect("failed to install Ctrl-C handler");
+    }
 
     // Tracing subscriber: only installed in verbose/CI/JSON mode.
     // In normal mode, tracing calls are no-ops (no subscriber).

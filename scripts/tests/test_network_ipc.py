@@ -49,7 +49,7 @@ class NetworkIpcTests(unittest.TestCase):
 
     def test_tako_and_operator_can_request_only_fixed_operations(self):
         for uid in (0, 1001):
-            for action in ('apply', 'isolate', 'remove', 'bridge'):
+            for action in ('apply', 'isolate', 'remove'):
                 with self.subTest(uid=uid, action=action):
                     payload = json.dumps(desired()).encode() if action == 'apply' else b''
                     result, operation, _ = self.dispatch(f'{ID} {action}\n'.encode() + payload, uid)
@@ -60,7 +60,7 @@ class NetworkIpcTests(unittest.TestCase):
                         operation.assert_called_once_with([ID, action])
 
     def test_bounded_protocol_rejects_injection_extra_requests_and_trailing_bytes(self):
-        for frame in (f'{ID} apply'.encode(), f'{ID} shell\n'.encode(),
+        for frame in (f'{ID} apply'.encode(), f'{ID} shell\n'.encode(), f'{ID} bridge\n'.encode(),
                       f'{ID} apply /tmp/secret\n'.encode(), f'{ID} apply\n\n'.encode(),
                       f'{ID} apply\n{ID} remove\n'.encode(), b'../etc apply\n', b'x' * 1000,
                       f'{ID.upper()} apply\n'.encode(), b'\xff\n'):

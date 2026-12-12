@@ -25,7 +25,7 @@ pub struct TakoToml {
     pub runtime: Option<String>,
 
     /// Containerfile used for container releases. When set, production releases
-    /// are built from this file instead of the native runtime artifact flow.
+    /// use this file instead of a generated Dockerfile.
     pub container: Option<String>,
     pub image: Option<String>,
     pub compose: Option<tako_core::compose::ComposeConfig>,
@@ -40,7 +40,7 @@ pub struct TakoToml {
     #[serde(default)]
     pub dev: Vec<String>,
 
-    /// Production command to start a prebuilt native artifact.
+    /// Production command to start the generated image.
     #[serde(default)]
     pub start: Vec<String>,
 
@@ -51,11 +51,11 @@ pub struct TakoToml {
     /// Runtime entrypoint override relative to project root
     pub main: Option<String>,
 
-    /// Asset directories to include in the deploy artifact (e.g. ["dist/client"]).
+    /// Asset directories to include in the production image (e.g. ["dist/client"]).
     #[serde(default)]
     pub assets: Vec<String>,
 
-    /// Build settings for deploy artifact generation.
+    /// Build settings for production image generation.
     #[serde(default)]
     pub build: BuildConfig,
 
@@ -122,11 +122,11 @@ pub struct BuildConfig {
     /// Working directory for build commands, relative to the project root.
     pub cwd: Option<String>,
 
-    /// Project-relative file globs to include in the native archive after the build.
+    /// Project-relative file globs to include in the image after the build.
     #[serde(default)]
     pub include: Vec<String>,
 
-    /// File globs to exclude from the deploy artifact.
+    /// File globs to exclude from the production image.
     #[serde(default)]
     pub exclude: Vec<String>,
 }
@@ -152,7 +152,7 @@ pub struct BuildStage {
     /// Required stage command.
     pub run: String,
 
-    /// File globs to exclude from the deploy artifact.
+    /// File globs to exclude from the production image.
     #[serde(default)]
     pub exclude: Vec<String>,
 }
@@ -391,9 +391,7 @@ impl Default for EffectiveWorkflowsConfig {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowWorkerConfig {
-    /// Command that runs this workflow worker group, for runtimes that need
-    /// one. Container releases translate it to an entrypoint override, while
-    /// native releases run it directly.
+    /// Image entrypoint and literal arguments for this workflow worker group.
     #[serde(default)]
     #[cfg_attr(test, schemars(length(min = 1)))]
     pub run: Option<Vec<String>>,

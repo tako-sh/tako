@@ -40,19 +40,6 @@ fn resolve_dev_worker_command_bun_points_at_sdk_worker_entrypoint() {
 }
 
 #[test]
-fn resolve_dev_worker_command_node_uses_strip_types_and_worker_entrypoint() {
-    let temp = TempDir::new().unwrap();
-    std::fs::create_dir_all(temp.path().join("src").join("workflows")).unwrap();
-    let cmd = resolve_dev_worker_command(temp.path(), "src", BuildAdapter::Node).unwrap();
-    assert_eq!(cmd[0], "node");
-    assert!(cmd.iter().any(|a| a == "--experimental-strip-types"));
-    assert!(
-        cmd.iter()
-            .any(|a| a.contains("entrypoints/node-worker.mjs"))
-    );
-}
-
-#[test]
 fn resolve_dev_worker_command_uses_configured_app_root() {
     let temp = TempDir::new().unwrap();
     std::fs::create_dir_all(temp.path().join("app").join("workflows")).unwrap();

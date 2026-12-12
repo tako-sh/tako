@@ -343,9 +343,8 @@ dev = ["old", "command"]
         let path = "presets/javascript.toml";
         let sha = "abc1234567890";
         let manifest = r#"
-[nextjs]
-main = ".next/tako-entry.mjs"
-dev = ["next", "dev"]
+[vite]
+dev = ["vite", "dev"]
 "#;
         crate::build::preset_cache::write_cached(repo, sha, path, manifest).unwrap();
 

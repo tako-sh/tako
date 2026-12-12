@@ -262,4 +262,6 @@ Run the SDK tests from the repository root with `cargo test -p tako --all-featur
 Secrets are available through `tako::secret("NAME")` or
 `tako::bootstrap()?.secret("NAME")`. Native and container releases use the same
 SDK API. The SDK checks fd 3 first for native processes, then falls back to
-`TAKO_BOOTSTRAP_DATA` for containers.
+`TAKO_BOOTSTRAP_DATA` for containers. When a bootstrap envelope exceeds 60 KiB,
+Tako sets this variable to `file:/run/tako-bootstrap.json` and the SDK reads
+the payload from the read-only mount.

@@ -202,18 +202,9 @@ async fn empty_resume_is_durable_and_idempotent() {
 
 #[tokio::test]
 async fn compose_cleanup_can_finish_during_resume_and_expired_drain_retries() {
-    use std::os::unix::fs::PermissionsExt;
-
     const CHILD: &str = "TAKO_COMPOSE_DRAIN_RETRY_TEST";
     if std::env::var_os(CHILD).is_none() {
         let dir = TempDir::new().unwrap();
-        let docker = dir.path().join("docker");
-        std::fs::write(
-            &docker,
-            "#!/bin/sh\n[ \"$1 $2\" = 'container ls' ] || exit 1\n/bin/sleep 0.05\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
         let output = tokio::time::timeout(
             Duration::from_secs(10),
             tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -223,7 +214,7 @@ async fn compose_cleanup_can_finish_during_resume_and_expired_drain_retries() {
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
-                .env("PATH", dir.path())
+                .env("XDG_RUNTIME_DIR",dir.path())
                 .kill_on_drop(true)
                 .output(),
         )
@@ -239,6 +230,7 @@ async fn compose_cleanup_can_finish_during_resume_and_expired_drain_retries() {
         return;
     }
 
+    crate::compose_runtime::runtime_fixture::delayed_inventory(Duration::from_millis(50)).await;
     for resume in [false, true] {
         let (dir, state) = fixture();
         let application = app(&state, "compose");
@@ -560,6 +552,10 @@ async fn competing_operation_returns_without_waiting_under_local_management_lock
 async fn prelock_drain_persists_and_closes_gate_while_preparation_owns_management() {
     let (_dir, state) = fixture();
     let management = state.management_lock.lock().await;
+    let gate = state.app_manager.spawner().readiness.clone();
+    let cancel = gate.cancelled();
+    tokio::pin!(cancel);
+    assert!(futures_util::poll!(&mut cancel).is_pending());
     let response = tokio::time::timeout(
         Duration::from_millis(100),
         state.drain_server_before_management(0),
@@ -571,6 +567,7 @@ async fn prelock_drain_persists_and_closes_gate_while_preparation_owns_managemen
     assert!(state.state_store.drain_requested().unwrap());
     assert!(state.drain_flag().load(Ordering::Acquire));
     assert!(state.drain_activity.lock().is_some());
+    assert!(futures_util::poll!(&mut cancel).is_ready());
     // A preparation already admitted can finish unwinding before observer cleanup.
     let app = app(&state, "finishing-preparation");
     app.allocate_instance();

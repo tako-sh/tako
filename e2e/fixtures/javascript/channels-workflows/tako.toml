@@ -1,6 +1,10 @@
 name = "cw-e2e"
 runtime = "bun"
 
+# Keep the worker warm for process identity checks across proxy handover.
+[workflows]
+workers = 1
+
 [envs.development]
 db = { messages = "messages" }
 

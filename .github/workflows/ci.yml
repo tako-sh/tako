@@ -60,15 +60,35 @@ jobs:
       - name: Verify installed native helper
         run: |
           set -euo pipefail
+          # Exercise the same filesystem layout as the E2E servers.
           fixture=$(docker run --detach --privileged --cgroupns=private --stop-signal SIGRTMIN+3 \
+            --volume /home \
+            -v "$PWD/scripts/server-installer/50-dependencies.sh:/opt/e2e/runtime-deps.sh:ro" \
             -v "$PWD/e2e/docker/server/verify-native-helper.py:/opt/e2e/verify-native-helper.py:ro" \
             tako-host-fixture /sbin/init)
           cleanup() {
             docker exec "$fixture" journalctl --no-pager --lines=50 -u tako-network-helper.service || true
-            docker rm --force "$fixture" >/dev/null
+            docker rm --force --volumes "$fixture" >/dev/null
           }
           trap cleanup EXIT
           docker exec "$fixture" python3 /opt/e2e/verify-native-helper.py
+          # This stage contains a dummy proxy. Check the actual runtime
+          # executables, ID mappings and delegated scopes before compiling Rust.
+          docker exec "$fixture" sh -eu -c '
+            . /opt/e2e/runtime-deps.sh
+            TAKO_USER=tako
+            install_runtime_userns_helpers
+            uid=$(id -u tako)
+            systemctl unmask systemd-logind.service
+            systemctl start "user@$uid.service"
+            runuser -u tako -- env PATH="/usr/local/libexec/tako/userns:$PATH" XDG_RUNTIME_DIR="/run/user/$uid" \
+              DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+              systemd-run --user --scope --collect --quiet -- \
+              unshare --map-auto --map-root-user --mount --net -- nft list tables
+            for tool in crun slirp4netns bwrap skopeo; do "$tool" --version; done
+            /usr/local/libexec/tako/umoci --version
+            ! command -v podman
+          '
 
   detect-changes:
     name: Detect changes
@@ -123,7 +143,8 @@ jobs:
     name: Rust
     needs: [detect-changes]
     if: needs.detect-changes.outputs.docs_only != 'true'
-    runs-on: ubuntu-latest
+    # Match the server fixture and its nftables-capable Netavark.
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -149,6 +170,7 @@ jobs:
           cargo test --workspace --locked --lib --bins
           cargo test -p tako-cli --locked --test cli_integration -- --test-threads=1
           cargo test -p tako-network --locked --test '*'
+          cargo test -p tako-compose --locked --test runtime --test detached
           cargo test -p tako-db --locked
           cargo test -p tako-backup --locked --test recovery
           cargo test --locked --manifest-path vendor/terse-litestream/Cargo.toml
@@ -166,10 +188,22 @@ jobs:
 
       - name: Run container and Compose integration tests
         run: |
+          set -euo pipefail
+          cargo build --locked -p tako-server --bin tako-server
+          export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"
+          export TAKO_DATA_DIR="$TAKO_TEST_RUNTIME_DATA"
+          mkdir -m 700 "$TAKO_DATA_DIR"
+          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/debug/tako-server" "$TAKO_DATA_DIR"
+          export PATH="/usr/local/libexec/tako/userns:$PATH"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          trap 'tako-server runtime-ctl reset; systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service' EXIT
+          tako-server runtime-ctl check
           cargo test -p tako-cli --locked --bin tako dockerfile_archives_use_each_target_image -- --ignored
-          cargo test -p tako-compose --locked --lib -- --ignored --test-threads=1
+          cargo test -p tako-compose --locked --lib --test runtime --test detached -- --ignored --test-threads=1
           cargo test -p tako-server --locked --bin tako-server compose_runtime::tests -- --ignored --test-threads=1
           cargo test -p tako-server --locked --bin tako-server tests::compose_scaling -- --ignored --test-threads=1
+          cargo test -p tako-server --locked --bin tako-server tests::compose_sdk -- --ignored --test-threads=1
           cargo test -p tako-cli --locked --bin tako-dev-server tests::compose -- --ignored --test-threads=1
 
       - name: Test patched Pingora buffering and protocols

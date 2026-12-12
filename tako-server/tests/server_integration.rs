@@ -68,14 +68,7 @@ fn require_localhost_bind() -> bool {
 }
 
 fn bun_available() -> bool {
-    if tako_core::native_release::NativeTarget::host().is_none() {
-        return false;
-    }
-    Command::new("bun")
-        .arg("--version")
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
+    support::bun_ok()
 }
 
 fn e2e_enabled() -> bool {

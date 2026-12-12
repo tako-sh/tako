@@ -1,6 +1,6 @@
 use super::super::task_tree::{
-    ArtifactBuildGroup, DeployTaskTreeController, SHARED_CONTAINER_CACHE_TARGET_LABEL,
-    build_deploy_tree, deploy_target_task_id, deploy_task_step_id,
+    DeployTaskTreeController, ImageBuildGroup, build_deploy_tree, deploy_target_task_id,
+    deploy_task_step_id,
 };
 use super::*;
 use crate::ui;
@@ -71,10 +71,9 @@ fn deploy_error_cleanup_runs_only_before_start_rpc_attempt() {
     ));
 }
 
-fn sample_shared_build_group() -> ArtifactBuildGroup {
-    ArtifactBuildGroup {
+fn sample_shared_build_group() -> ImageBuildGroup {
+    ImageBuildGroup {
         build_target_label: "linux-aarch64-glibc".to_string(),
-        cache_target_label: SHARED_CONTAINER_CACHE_TARGET_LABEL.to_string(),
         target_labels: vec!["linux-aarch64-glibc".to_string()],
         display_target_label: None,
     }

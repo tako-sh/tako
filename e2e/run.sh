@@ -88,25 +88,43 @@ current_e2e_build_stamp() {
 
 }
 
+remove_fixture() {
+  local remaining
+  "${COMPOSE[@]}" down --volumes --remove-orphans || return 1
+  # Compose can warn about an in-use volume and still exit successfully.
+  remaining=$(docker volume ls --quiet --filter "label=com.docker.compose.project=$PROJECT_NAME") || return 1
+  if [[ -n "$remaining" ]]; then
+    printf 'E2E project volumes still in use after teardown:\n%s\n' "$remaining" >&2
+    return 1
+  fi
+}
+
 cleanup() {
   local exit_code=$?
   if [[ $exit_code -ne 0 ]]; then
     for server in server-ubuntu server-alma; do
       "${COMPOSE[@]}" exec -T "$server" sh -c '
+        uid=$(id -u tako)
+        systemctl --no-pager --failed || true
+        journalctl --no-pager --lines=80 -u "user@$uid.service" -u "user-runtime-dir@$uid.service" -u tako-runtime-ready.service || true
+        journalctl --no-pager --lines=80 --user-unit=tako-runtime.service --user-unit=tako-runtime-network.service --user-unit=tako-runtime-anchor.service || true
         systemctl --no-pager --full status e2e-install.service tako-pairing.service tako-pairing-complete.service tako-network-agent.service tako-network-helper.service tako-server.service || true
         journalctl --no-pager --lines=100 -u e2e-install.service -u tako-pairing.service -u tako-pairing-complete.service -u tako-network-agent.service -u tako-network-helper.service || true
         if [ -f /tmp/tako-server.log ]; then tail -100 /tmp/tako-server.log; fi
       ' || true
     done
-    "${COMPOSE[@]}" logs --no-color --tail=200 server-ubuntu server-alma runner || true
+    "${COMPOSE[@]}" logs --no-color --tail=200 server-ubuntu server-alma runner image-builder || true
+    "${COMPOSE[@]}" exec -T image-builder df -h /var/lib/docker || true
   fi
   if [[ $exit_code -ne 0 && "${E2E_KEEP_FAILED:-0}" == 1 ]]; then
     echo "Keeping failed E2E servers for inspection (E2E_KEEP_FAILED=1)." >&2
-  else
-    "${COMPOSE[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
+  elif ! remove_fixture; then
+    echo "Failed to remove disposable E2E project $PROJECT_NAME" >&2
+    if [[ $exit_code -eq 0 ]]; then exit_code=1; fi
   fi
   if [[ -n "$TRUST_OVERRIDE" ]]; then rm -f "$TRUST_OVERRIDE"; fi
   if [[ -n "$CACHE_OVERRIDE" ]]; then rm -f "$CACHE_OVERRIDE"; fi
+  exit "$exit_code"
 }
 trap cleanup EXIT
 
@@ -151,7 +169,7 @@ if [[ "$E2E_USE_PREBUILT" != 1 ]] && { [[ ! -f "$E2E_BIN_DIR/glibc/tako" ]] || [
   printf '%s\n' "$EXPECTED_E2E_BIN_STAMP" > "$E2E_BIN_STAMP_FILE"
 fi
 
-"${COMPOSE[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
+remove_fixture
 if [[ "$E2E_USE_PREBUILT" == 1 ]]; then
   for binary in tako tako-dev-server tako-server; do
     test -x "$E2E_BIN_DIR/glibc/$binary"
@@ -165,7 +183,7 @@ fi
 "${COMPOSE[@]}" run --rm --no-deps --entrypoint sh runner \
   -c "rm -f /opt/e2e/keys/id_ed25519 /opt/e2e/keys/id_ed25519.pub && ssh-keygen -t ed25519 -N '' -f /opt/e2e/keys/id_ed25519 -q"
 "${COMPOSE[@]}" up -d --force-recreate server-ubuntu server-alma
-if grep -Eq '^[[:space:]]*(container[[:space:]]*=|\[compose\])' "$REPO_ROOT/$FIXTURE/tako.toml"; then
-  "${COMPOSE[@]}" up -d --wait image-builder
-fi
+# Generated runtime images and user Dockerfiles use the same client-side builder.
+"${COMPOSE[@]}" up -d --wait image-builder
+"${COMPOSE[@]}" exec -T image-builder docker --host=unix:///builder/docker.sock info --format 'E2E builder storage driver: {{.Driver}}'
 "${COMPOSE[@]}" run --rm runner "$FIXTURE"

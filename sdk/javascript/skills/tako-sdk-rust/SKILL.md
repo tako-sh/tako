@@ -156,9 +156,10 @@ Tako tests the JavaScript drivers; use a Rust client that speaks Hrana over
 HTTP with JSON. `tako dev` and `tako run` serve bindings from
 `.tako/data/databases/<database>.sqlite`. Put SQL migrations in `migrations/`
 (`migrations/<binding>/` for several bindings); Tako applies pending ones on
-deploy, in `tako dev`, and in `tako run`. A migration tool of your own runs as
-the release command; the endpoint is loopback-only on the server. Container
-releases cannot bind databases yet.
+deploy, in `tako dev`, and in `tako run`. Run a custom migration tool
+as a release hook with temporary credentials. Use the current SDK in production.
+It forwards a process-local libSQL HTTP URL to the deployment’s private socket.
+In Compose, set `x-tako.sdk: true` on each service that needs the group’s bindings.
 
 ## KV stores
 
@@ -207,7 +208,9 @@ disk before it is acknowledged, and stores are backed up like databases
 (`[envs.<env>].backup.storage` or `[kv.<name>].backup`;
 `tako kv backup|backups|restore|export|import`). `tako dev` and `tako run`
 serve bindings from `.tako/data/kv/<store>/` through their internal
-sockets. Container releases cannot bind KV stores yet.
+sockets. SDK-enabled containers reach KV over the deployment’s private
+internal socket. In Compose, set `x-tako.sdk: true` on each service that needs
+the group’s bindings.
 
 ## Presence
 

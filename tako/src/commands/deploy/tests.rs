@@ -31,7 +31,6 @@ fn release_command_payload_pins_the_secret_snapshot() {
         ssl: tako_core::SslBinding::default(),
         force: true,
         main: "index.ts".to_string(),
-        is_container_release: false,
         release_command: Some("migrations/run.ts".to_string()),
         configure_bindings: true,
         server_count: 1,
@@ -42,7 +41,6 @@ fn release_command_payload_pins_the_secret_snapshot() {
         app,
         version,
         path,
-        command_line,
         secrets_digest,
         databases,
         force,
@@ -55,7 +53,6 @@ fn release_command_payload_pins_the_secret_snapshot() {
     assert_eq!(app, "my-app/production");
     assert_eq!(version, "v1");
     assert_eq!(path, "/opt/tako/apps/my-app/production/releases/v1");
-    assert_eq!(command_line, None);
     assert!(force);
     assert_eq!(secrets_digest.as_deref(), Some("digest"));
     assert_eq!(
@@ -228,7 +225,7 @@ fn multi_server_js_config() -> TakoToml {
 }
 
 #[test]
-fn native_releases_need_channel_replay_only_with_a_tako_sdk() {
+fn generated_images_need_channel_replay_only_with_a_tako_sdk() {
     let temp = TempDir::new().unwrap();
     let config = TakoToml::parse("name = 'api'\nruntime = 'go'\n").unwrap();
     let needs = || config::needs_channel_replay(temp.path(), &config, BuildAdapter::Go);

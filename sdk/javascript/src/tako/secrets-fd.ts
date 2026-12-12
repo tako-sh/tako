@@ -5,7 +5,7 @@
  * envelope `{"token": ..., "secrets": {...}, "storages": {...}, "databases": {...}, "kv": {...}}`, or with
  * `TAKO_BOOTSTRAP_DATA` when the app is packaged as a container.
  * Server/worker entrypoints call `initBootstrapFromFd(reader)` at startup
- * — before the user's module is imported — to populate the pure
+ * — before the user's module is imported — to populate the shared
  * `secrets.ts` state.
  *
  * Kept separate from `./secrets.ts` so that `tako.sh/internal`'s
@@ -13,17 +13,9 @@
  */
 
 import { closeSync, fstatSync, readFileSync } from "node:fs";
-import { injectBootstrap, parseBootstrapEnvelope, type BootstrapEnvelope } from "./secrets";
+import { injectBootstrap, readViaBootstrapEnv } from "./secrets";
 
-const BOOTSTRAP_ENV = "TAKO_BOOTSTRAP_DATA";
-
-/** Read the envelope from the container bootstrap environment variable. */
-export function readViaBootstrapEnv(): string | null {
-  const data = process.env[BOOTSTRAP_ENV];
-  if (typeof data !== "string" || data.length === 0) return null;
-  delete process.env[BOOTSTRAP_ENV];
-  return data;
-}
+export { readViaBootstrapEnv };
 
 /** Read the envelope from the inherited fd 3 directly. */
 export function readViaInheritedFd(): string | null {
@@ -48,12 +40,10 @@ export function readBootstrapData(): string | null {
 export function initBootstrapFromFd(reader: () => string | null): void {
   const data = reader();
   if (data === null) return;
-  let envelope: BootstrapEnvelope;
   try {
-    envelope = parseBootstrapEnvelope(data);
+    injectBootstrap(data);
   } catch (error) {
     console.error((error as Error).message);
     process.exit(1);
   }
-  injectBootstrap(envelope);
 }

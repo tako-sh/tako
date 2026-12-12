@@ -1,0 +1,254 @@
+//! Only a listening IPv4 loopback socket crosses from host to network owner.
+//! No task can request a host-side connect or select a host address.
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+};
+use std::{
+    collections::HashMap,
+    io::{self, IoSlice, IoSliceMut, Read, Write},
+    mem::MaybeUninit,
+    net::{Ipv4Addr, SocketAddrV4, TcpListener},
+    os::{fd::AsFd, unix::net::UnixStream},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::Semaphore,
+    task::JoinSet,
+};
+
+pub(super) const SOCKET: &str = "listeners.sock";
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+type Reservations = HashMap<[u8; 32], HashMap<u16, TcpListener>>;
+
+fn send(
+    stream: &impl AsFd,
+    reserved: &mut HashMap<u16, TcpListener>,
+    slot: u16,
+    port: u16,
+) -> io::Result<()> {
+    if (1..1024).contains(&port) {
+        return Err(io::Error::other("privileged port"));
+    }
+    let socket = match reserved.entry(slot) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+            socket.set_nonblocking(true)?;
+            entry.insert(socket)
+        }
+        std::collections::hash_map::Entry::Occupied(entry) => {
+            let socket = entry.into_mut();
+            if port != 0 && socket.local_addr()?.port() != port {
+                return Err(io::Error::other("Conflicting listener lease"));
+            }
+            socket
+        }
+    };
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut buffer = SendAncillaryBuffer::new(&mut space);
+    let fds = [socket.as_fd()];
+    if !buffer.push(SendAncillaryMessage::ScmRights(&fds)) {
+        return Err(io::Error::other("listener descriptor buffer"));
+    }
+    sendmsg(
+        stream,
+        &[IoSlice::new(b"L")],
+        &mut buffer,
+        SendFlags::NOSIGNAL,
+    )?;
+    Ok(())
+}
+
+// v0, operation, task digest, slot and requested port (network byte order).
+const FRAME: usize = 38;
+
+pub(super) async fn broker(listener: tokio::net::UnixListener) -> io::Result<()> {
+    let uid = rustix::process::geteuid().as_raw();
+    // Retain the original file descriptions across a supervisor crash. The
+    // kernel keeps pending connections queued until the new accept loop runs.
+    let mut bank = Reservations::new();
+    loop {
+        let (mut request, _) = listener.accept().await?;
+        let mut frame = [0; FRAME];
+        if !request.peer_cred().is_ok_and(|cred| cred.uid() == uid)
+            || !matches!(
+                tokio::time::timeout(TIMEOUT, request.read_exact(&mut frame)).await,
+                Ok(Ok(_))
+            )
+            || frame[0] != 0
+        {
+            continue;
+        }
+        let mut id = [0; 32];
+        id.copy_from_slice(&frame[2..34]);
+        match frame[1] {
+            b'B' => {
+                let port = u16::from_be_bytes([frame[36], frame[37]]);
+                let slot = u16::from_be_bytes([frame[34], frame[35]]);
+                if let Err(e) = send(&request, bank.entry(id).or_default(), slot, port) {
+                    tracing::warn!(port, error = %e, "Cannot reserve loopback listener");
+                }
+            }
+            b'R' => {
+                bank.remove(&id);
+                let _ = request.write_all(b"R").await;
+            }
+            _ => continue,
+        }
+    }
+}
+
+fn request(path: &Path, id: &str, op: u8, slot: u16, port: u16) -> io::Result<UnixStream> {
+    let mut frame = [0; FRAME];
+    frame[1] = op;
+    hex::decode_to_slice(id, &mut frame[2..34]).map_err(io::Error::other)?;
+    frame[34..36].copy_from_slice(&slot.to_be_bytes());
+    frame[36..].copy_from_slice(&port.to_be_bytes());
+    let mut stream = UnixStream::connect(path.join(SOCKET))?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.write_all(&frame)?;
+    Ok(stream)
+}
+
+pub(super) fn release(path: &Path, id: &str) -> io::Result<()> {
+    let mut stream = request(path, id, b'R', 0, 0)?;
+    let mut reply = [0];
+    stream.read_exact(&mut reply)?;
+    if reply != *b"R" {
+        return Err(io::Error::other("Listener release not acknowledged"));
+    }
+    Ok(())
+}
+
+pub(super) fn reserve(path: &Path, id: &str, slot: u16, port: u16) -> io::Result<TcpListener> {
+    let stream = request(path, id, b'B', slot, port)?;
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut buffer = RecvAncillaryBuffer::new(&mut space);
+    let mut reply = [0];
+    recvmsg(
+        &stream,
+        &mut [IoSliceMut::new(&mut reply)],
+        &mut buffer,
+        RecvFlags::CMSG_CLOEXEC,
+    )?;
+    let fd = buffer
+        .drain()
+        .find_map(|msg| match msg {
+            RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
+            _ => None,
+        })
+        .ok_or_else(|| io::Error::other(format!("loopback listener {port} unavailable")))?;
+    let socket = TcpListener::from(fd);
+    let addr = socket.local_addr()?;
+    if reply != *b"L" || addr.ip() != Ipv4Addr::LOCALHOST || (port != 0 && port != addr.port()) {
+        return Err(io::Error::other("unexpected listener address"));
+    }
+    Ok(socket)
+}
+
+pub(super) type Route = (TcpListener, SocketAddrV4);
+
+/// Dropping the task's JoinSet cancels the listener and all copies before an
+/// address can be reused. Existing requests drain at the proxy before removal.
+pub(super) fn forward(routes: Vec<Route>) -> io::Result<JoinSet<()>> {
+    let mut listeners = JoinSet::new();
+    let permits = Arc::new(Semaphore::new(1024));
+    for (listener, target) in routes {
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let permits = permits.clone();
+        listeners.spawn(async move {
+            let mut active = JoinSet::new();
+            loop {
+                tokio::select! {
+                    Some(_) = active.join_next(), if !active.is_empty() => {},
+                    accepted = listener.accept() => {
+                        let Ok((mut incoming, _)) = accepted else {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        };
+                        let Ok(permit) = permits.clone().try_acquire_owned() else {
+                            continue;
+                        };
+                        active.spawn(async move {
+                            let _permit = permit;
+                            let connect = tokio::net::TcpStream::connect(target);
+                            let Ok(Ok(mut upstream)) = tokio::time::timeout(TIMEOUT, connect).await else {
+                                return;
+                            };
+                            let _ = incoming.set_nodelay(true);
+                            let _ = upstream.set_nodelay(true);
+                            let _ = tokio::io::copy_bidirectional(&mut incoming, &mut upstream).await;
+                        });
+                    }
+                }
+            }
+        });
+    }
+    Ok(listeners)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn broker_hands_off_only_loopback_and_forwards_half_close() {
+        use tokio::{
+            io::AsyncWriteExt,
+            net::{TcpStream, UnixListener},
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let socket = UnixListener::bind(directory.path().join(SOCKET)).unwrap();
+        let job = tokio::spawn(broker(socket));
+        let task = "a".repeat(64);
+        let client = reserve(directory.path(), &task, 0, 0).unwrap();
+        let port = client.local_addr().unwrap().port();
+        assert!(reserve(directory.path(), &"b".repeat(64), 0, port).is_err());
+        assert!(reserve(directory.path(), &task, 1, 80).is_err());
+        let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, peer.local_addr().unwrap().port());
+        let mut listeners = forward(vec![(client, target)]).unwrap();
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        stream.write_all(b"hello").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let (mut server, _) = peer.accept().await.unwrap();
+        let mut data = Vec::new();
+        server.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"hello");
+        server.write_all(b"world").await.unwrap();
+        let mut response = [0; 5];
+        stream.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"world");
+        listeners.shutdown().await;
+        job.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reservation_survives_runtime_exit_with_queued_connection() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let socket = tokio::net::UnixListener::bind(root.join(SOCKET)).unwrap();
+        let job = tokio::spawn(broker(socket));
+        let task = "c".repeat(64);
+        let first = reserve(root, &task, 0, 0).unwrap();
+        let address = first.local_addr().unwrap();
+        drop(first);
+        assert!(TcpListener::bind(address).is_err());
+        let pending = tokio::net::TcpStream::connect(address).await.unwrap();
+        let recovered = reserve(root, &task, 0, address.port()).unwrap();
+        assert_eq!(recovered.local_addr().unwrap(), address);
+        let (accepted, peer) = recovered.accept().unwrap();
+        assert_eq!(peer, pending.local_addr().unwrap());
+        drop((accepted, pending, recovered));
+        release(root, &task).unwrap();
+        release(root, &task).unwrap();
+        assert!(reserve(root, &"d".repeat(64), 0, address.port()).is_ok());
+        job.abort();
+    }
+}

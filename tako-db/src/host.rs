@@ -413,6 +413,8 @@ pub(crate) struct StreamEntry {
 }
 
 pub(crate) struct HostInner {
+    #[cfg(unix)]
+    pub(crate) app_connections: Arc<Semaphore>,
     pub(crate) config: HostConfig,
     databases: RwLock<HashMap<DatabaseId, Arc<Database>>>,
     /// Bindings of apps on this server, by app environment scope.
@@ -486,6 +488,8 @@ impl DatabaseHost {
         let buffered = Arc::new(Semaphore::new(config.max_buffered_bytes));
         Self {
             inner: Arc::new(HostInner {
+                #[cfg(unix)]
+                app_connections: Arc::new(Semaphore::new(config.max_connections)),
                 config,
                 databases: RwLock::new(HashMap::new()),
                 bindings: RwLock::new(HashMap::new()),
@@ -992,9 +996,12 @@ impl DatabaseHost {
             .ok_or_else(|| HostError::UnknownDatabase(id.clone()))
     }
 
-    pub(crate) fn resolve_token(&self, token: &str) -> Option<Resolved> {
+    pub(crate) fn resolve_token(&self, token: &str, app: Option<&str>) -> Option<Resolved> {
         let hash = hash_token(token);
         let ScopedBinding { scope, binding } = self.inner.by_token.read().get(&hash).cloned()?;
+        if app.is_some_and(|app| scope != app && scope.strip_suffix("#release") != Some(app)) {
+            return None;
+        }
         match binding.home {
             Home::Local => Some(match self.database(&binding.database) {
                 Ok(database) => Resolved::Serve {

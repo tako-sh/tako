@@ -146,7 +146,7 @@ A TTL makes a key expire that long after the `put`. An expired key is never retu
 - Tako embeds Limebase on the selected server. Each live store has an encrypted database and a private key. Idle stores release their engine memory.
 - Keys are 1 byte to 1 KiB of UTF-8. Values are at most 256 KiB as JSON text. A TTL must be longer than zero.
 - `get`, `put`, and `delete` are the whole API: there are no atomic counters, compare-and-set, scans, transactions, or pub/sub, so two servers that read, change, and put the same key can overwrite each other. Use a [hosted database](/databases/) for queries and transactions, [Workflows](/workflows/) for queues, and [Channels](/channels/) for pub/sub.
-- KV bindings are available to native releases and their workflow workers. [Container and Compose releases](/docker/) cannot use them yet.
+- SDK-enabled HTTP containers, workflow workers and release hooks receive KV bindings. The SDK uses `/run/tako/internal.sock`, which accepts requests only for the deployment that owns it. Release hook tokens expire when the hook ends. In [Compose](/docker-compose/), only services with `x-tako.sdk: true` receive the group’s bindings.
 
 ## Backups
 

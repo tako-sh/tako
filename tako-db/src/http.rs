@@ -78,6 +78,8 @@ pub const KEY_HEADER: &str = "x-tako-database-key";
 pub enum Access {
     /// Apps on this server. Requests carry their binding token.
     Apps,
+    /// A container socket accepts only this deployment's app or release tokens.
+    App(Arc<str>),
     /// Other servers forwarding for their apps. `allow` decides which peer
     /// addresses are servers of this network.
     Peers {
@@ -91,8 +93,6 @@ pub async fn serve(host: DatabaseHost, listener: TcpListener, access: Access) {
     // Connections that never send a request reach none of the request
     // limits, so their number and idle time are bounded here.
     let connections = Arc::new(tokio::sync::Semaphore::new(config.max_connections));
-    let idle_timeout = config.idle_connection_timeout;
-    let stall_timeout = config.write_stall_timeout;
     loop {
         let Ok(slot) = connections.clone().acquire_owned().await else {
             return;
@@ -106,45 +106,73 @@ pub async fn serve(host: DatabaseHost, listener: TcpListener, access: Access) {
             }
         };
         let _ = socket.set_nodelay(true);
-        let host_closings = host.inner.closings.clone();
-        let host = host.clone();
-        let access = access.clone();
-        tokio::spawn(async move {
-            let _slot = slot;
-            let service = hyper::service::service_fn(move |request| {
-                let host = host.clone();
-                let access = access.clone();
-                async move { Ok::<_, Infallible>(handle(&host, &access, peer, request).await) }
-            });
-            // When this host stops serving its databases (a reload hands
-            // them over), the connection closes after its current request,
-            // so the client reconnects to the process that serves them now.
-            let mut closings = host_closings.subscribe();
-            let opened = *closings.borrow_and_update();
-            let mut builder = hyper::server::conn::http1::Builder::new();
-            builder
-                .keep_alive(true)
-                .timer(TokioTimer::new())
-                .header_read_timeout(idle_timeout);
-            let connection = builder.serve_connection(
-                TokioIo::new(WriteStall::new(socket, stall_timeout)),
-                service,
-            );
-            tokio::pin!(connection);
-            let result = tokio::select! {
-                result = connection.as_mut() => result,
-                closed = async { closings.wait_for(|count| *count != opened).await.is_ok() } => {
-                    if closed {
-                        connection.as_mut().graceful_shutdown();
-                    }
-                    connection.await
-                }
-            };
-            if let Err(error) = result {
-                tracing::debug!(%error, "database connection ended");
-            }
-        });
+        spawn_connection(host.clone(), access.clone(), socket, peer, slot);
     }
+}
+
+/// Serve libSQL over a deployment's private mount. All such listeners share
+/// the host's connection budget. An idle listener never holds a permit.
+#[cfg(unix)]
+pub async fn serve_app(host: DatabaseHost, listener: tokio::net::UnixListener, app: String) {
+    let access = Access::App(app.into());
+    let peer = SocketAddr::from(([127, 0, 0, 1], 0));
+    loop {
+        let Ok((socket, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let Ok(slot) = host.inner.app_connections.clone().try_acquire_owned() else {
+            continue;
+        };
+        spawn_connection(host.clone(), access.clone(), socket, peer, slot);
+    }
+}
+
+fn spawn_connection(
+    host: DatabaseHost,
+    access: Access,
+    socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    peer: SocketAddr,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) {
+    let idle_timeout = host.config().idle_connection_timeout;
+    let stall_timeout = host.config().write_stall_timeout;
+    let host_closings = host.inner.closings.clone();
+    tokio::spawn(async move {
+        let _slot = slot;
+        let service = hyper::service::service_fn(move |request| {
+            let host = host.clone();
+            let access = access.clone();
+            async move { Ok::<_, Infallible>(handle(&host, &access, peer, request).await) }
+        });
+        // When this host stops serving its databases (a reload hands
+        // them over), the connection closes after its current request,
+        // so the client reconnects to the process that serves them now.
+        let mut closings = host_closings.subscribe();
+        let opened = *closings.borrow_and_update();
+        let mut builder = hyper::server::conn::http1::Builder::new();
+        builder
+            .keep_alive(true)
+            .timer(TokioTimer::new())
+            .header_read_timeout(idle_timeout);
+        let connection = builder.serve_connection(
+            TokioIo::new(WriteStall::new(socket, stall_timeout)),
+            service,
+        );
+        tokio::pin!(connection);
+        let result = tokio::select! {
+            result = connection.as_mut() => result,
+            closed = async { closings.wait_for(|count| *count != opened).await.is_ok() } => {
+                if closed {
+                    connection.as_mut().graceful_shutdown();
+                }
+                connection.await
+            }
+        };
+        if let Err(error) = result {
+            tracing::debug!(%error, "database connection ended");
+        }
+    });
 }
 
 /// Fails writes that make no progress for `timeout`, which closes the
@@ -265,11 +293,16 @@ where
     };
 
     let resolved = match access {
-        Access::Apps => {
+        Access::Apps | Access::App(_) => {
+            let app = if let Access::App(app) = access {
+                Some(app.as_ref())
+            } else {
+                None
+            };
             let Some(token) = bearer(&request) else {
                 return error(StatusCode::UNAUTHORIZED, "missing bearer token");
             };
-            match host.resolve_token(token) {
+            match host.resolve_token(token, app) {
                 Some(resolved) => resolved,
                 None => return error(StatusCode::UNAUTHORIZED, "invalid database token"),
             }

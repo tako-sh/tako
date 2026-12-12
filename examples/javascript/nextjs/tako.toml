@@ -1,5 +1,3 @@
 name = "nextjs-example"
-# This example is configured for local development. Use the Next.js guide to deploy a Node.js image.
-# https://tako.sh/docs/nextjs/
-runtime = "node"
-preset = "nextjs"
+container = "Dockerfile"
+dev = ["node", "node_modules/tako.sh/dist/entrypoints/node-dev.mjs", "dev.mjs"]

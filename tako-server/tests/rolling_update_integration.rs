@@ -29,22 +29,12 @@ fn write_flapping_health_bun_app(app_dir: &Path, body: &str) {
 
 const port = Number(process.env.PORT ?? "3000");
 const host = process.env.HOST ?? "127.0.0.1";
-const bootstrap = JSON.parse(readFileSync(3, "utf-8"));
-closeSync(3);
+const bootstrap = JSON.parse(process.env.TAKO_BOOTSTRAP_DATA);
 const internalToken = bootstrap.token;
 const internalAppName = (process.env.TAKO_APP_NAME ?? "app").split("/")[0] || "app";
 const internalHost = `${{internalAppName}}.tako`;
 const startedAt = Date.now();
 
-function signalReady(port) {{
-  try {{
-    const stat = fstatSync(4);
-    if (!stat.isFIFO()) return;
-    writeSync(4, `${{port}}\n`);
-    closeSync(4);
-  }} catch {{}}
-    support::package_bun_fixture(app_dir, "src/index.ts", 300);
-}}
 
 const server = Bun.serve({{
   hostname: host,
@@ -82,11 +72,11 @@ const server = Bun.serve({{
   }},
 }});
 
-signalReady(server.port);
 "#,
         ),
     )
     .unwrap();
+    support::package_bun_fixture(app_dir, "src/index.ts", 300);
 }
 
 #[test]
@@ -154,26 +144,27 @@ fn rolling_update_deploy_updates_version_and_serves_new_code() {
     );
 
     let new_host = "next-test.localhost";
-    write_bun_app(&app_dir_v2, "v2");
-    // Hold the candidate immediately before fd-4 readiness so both kinds of
+    fs::create_dir_all(&app_dir_v2).unwrap();
+    // Hold the candidate immediately before binding so both kinds of
     // public request are exercised while the replacement is definitely staged.
-    let entry = app_dir_v2.join("src/index.ts");
-    let source = fs::read_to_string(&entry).unwrap();
+    let entry = app_dir_v2.join("index.ts");
+    let source = support::bun_app_source("v2");
     fs::write(
         &entry,
         source.replace(
-            "signalReady(server.port);",
+            "const server = Bun.serve(",
             r#"
 const { existsSync, writeFileSync } = await import("node:fs");
 const dir = process.env.TAKO_DATA_DIR;
 writeFileSync(dir + "/candidate-started", "");
 while (!existsSync(dir + "/allow-ready")) await Bun.sleep(20);
-signalReady(server.port);
+const server = Bun.serve(
 "#,
         ),
     )
     .unwrap();
 
+    support::package_bun_fixture(&app_dir_v2, "index.ts", 300);
     let resp = std::thread::scope(|scope| {
         let candidate = scope.spawn(|| {
             server.send_command(&serde_json::json!({

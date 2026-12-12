@@ -11,7 +11,7 @@ fi
 test "$(cat /proc/1/cgroup)" = "0::/"
 
 # The AlmaLinux container image masks logind. Use a regular host's user
-# manager so rootless Podman can create systemd scopes for containers.
+# manager so rootless crun can create systemd scopes for containers.
 if [ "$(readlink /etc/systemd/system/systemd-logind.service || true)" = /dev/null ]; then
   systemctl --root=/ unmask systemd-logind.service
 fi
@@ -40,22 +40,22 @@ with open('/etc/tako-e2e.env', 'w') as output:
         if name in os.environ:
             output.write(f'{name}={shlex.quote(os.environ[name])}\n')
 PY
-chown root:root /etc/tako-e2e.env
-chmod 0600 /etc/tako-e2e.env
+chown root:tako /etc/tako-e2e.env
+chmod 0640 /etc/tako-e2e.env
+mkdir -p /etc/systemd/user/tako-runtime.service.d
+printf '[Service]\nEnvironmentFile=/etc/tako-e2e.env\n' >/etc/systemd/user/tako-runtime.service.d/e2e.conf
 
-# A separate engine and systemd exercise the same native-agent service lifecycle
-# as production. Never mount the executor's Docker socket or host cgroup tree.
-cat > /etc/systemd/system/e2e-docker.service <<'UNIT'
-[Unit]
-After=network.target
-[Service]
-EnvironmentFile=/etc/tako-e2e.env
-ExecStart=/usr/local/bin/dockerd --storage-driver=vfs --host=unix:///var/run/docker.sock --group=tako
-Delegate=yes
-Restart=on-failure
-[Install]
-WantedBy=multi-user.target
-UNIT
+# A server fixture must exercise the local rootless crun store only.
+for command in docker dockerd docker-compose podman podman-compose; do
+  if command -v "$command" >/dev/null; then
+    echo "unexpected server dependency: $command" >&2
+    exit 1
+  fi
+done
+test ! -S /var/run/docker.sock
+skopeo --version
+/usr/local/libexec/tako/umoci --version
+crun --version
 
 mkdir -p /home/tako/.ssh /var/run/tako /opt/tako /run/sshd
 chmod 700 /home/tako/.ssh
@@ -122,7 +122,7 @@ StandardOutput=append:/tmp/tako-server.log
 StandardError=append:/tmp/tako-server.log
 UNIT
 
-# Fixed fixture commands restart the managed proxy and inspect app-owned Compose inputs.
+# Fixed fixture commands restart the managed proxy and inspect service-owned Compose inputs.
 install -o root -g root -m 0755 /opt/e2e/start-server.sh /usr/local/bin/tako-e2e-start-server
 install -o root -g root -m 0755 /opt/e2e/verify-compose-inputs.sh /usr/local/bin/tako-e2e-verify-compose-inputs
 printf '%s\n' \
@@ -151,11 +151,16 @@ CFG
 python3 - <<'PY'
 import json
 import os
+import pwd
 with open('/etc/ssh/sshd_config', 'a') as output:
     # OpenSSH uses the first SetEnv directive, so keep all entries on one line.
     entries = [json.dumps(f'{name}={os.environ[name]}')
                for name in ('HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'CURL_CA_BUNDLE')
                if name in os.environ]
+    # This disposable sshd runs without PAM. Use the same runtime
+    # directory and systemd user manager as the installed proxy.
+    runtime = f"/run/user/{pwd.getpwnam('tako').pw_uid}"
+    entries.extend([f"XDG_RUNTIME_DIR={runtime}", f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus"])
     if entries:
         output.write('SetEnv ' + ' '.join(entries) + '\n')
 PY
@@ -172,7 +177,6 @@ WantedBy=multi-user.target
 UNIT
 mkdir -p /etc/systemd/system/multi-user.target.wants
 ln -sf ../e2e-sshd.service /etc/systemd/system/multi-user.target.wants/e2e-sshd.service
-ln -sf ../e2e-docker.service /etc/systemd/system/multi-user.target.wants/e2e-docker.service
 systemctl mask --force ssh.service ssh.socket sshd.service getty.target console-getty.service systemd-udevd.service
 # The real installer runs locally after systemd starts. Each host's root-only
 # token file is mounted read-only on the disposable workstation.

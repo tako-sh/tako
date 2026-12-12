@@ -54,7 +54,7 @@ CMD ["/app/app"]
 
 </CodeGroup>
 
-The JavaScript example is a Bun app with a committed `bun.lock`, `tako.sh` as a production dependency, and a fetch handler at `src/index.ts`. The SDK entrypoint loads bootstrap and serves internal status requests before application routes. Node.js apps use the corresponding packaged `node-server.mjs` entrypoint and compatible JavaScript output. Framework apps must build and launch their Tako-compatible server entry; a plain fetch-module command is not a universal framework Dockerfile.
+The JavaScript example is a Bun app with a committed `bun.lock`, `tako.sh` as a production dependency, and a fetch handler at `src/index.ts`. The SDK entrypoint loads bootstrap and serves internal status requests before application routes. See the [Node.js Dockerfile](/fetch-handler/#nodejs-dockerfile) for the corresponding `node-server.mjs` entrypoint. Framework apps must build and launch their Tako-compatible server entry; a plain fetch-module command is not a universal framework Dockerfile.
 
 For Go, use the project's required compiler version and CGO/runtime libraries. For Rust, replace `my-app` with the Cargo binary name and include a committed lockfile. Build and runtime stages must provide compatible native libraries; add any required runtime packages. The examples keep build tools out of the final Go/Rust images.
 

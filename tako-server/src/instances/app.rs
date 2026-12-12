@@ -44,8 +44,12 @@ pub struct App {
     pub(super) instance_tx: mpsc::Sender<InstanceEvent>,
     /// Shared log handle for all instances of this app
     pub(super) log_handle: AppLogHandle,
-    pub(super) compose_logs:
-        parking_lot::Mutex<Option<(std::collections::BTreeSet<String>, tokio::process::Child)>>,
+    pub(super) compose_logs: parking_lot::Mutex<
+        Option<(
+            std::collections::BTreeSet<String>,
+            tako_compose::LogFollower,
+        )>,
+    >,
     /// Replicas per Compose service in the last planned rollout: the Compose
     /// default or the operator override. Status reads it, so a worker the
     /// Compose file declares with zero replicas runs as desired.
@@ -192,10 +196,18 @@ impl App {
         state: InstanceState,
     ) -> bool {
         let _transition = self.instance_transitions.lock();
-        if matches!(
-            instance.state(),
-            InstanceState::Draining | InstanceState::Stopped
-        ) {
+        // A probe may finish after removal or replacement under a reused ID.
+        // Only the exact replica that started the check can become routable.
+        if instance.stopping()
+            || !self
+                .get_instance(&instance.id)
+                .is_some_and(|current| Arc::ptr_eq(&current, instance))
+            || (state == InstanceState::Healthy && instance.container_exit().is_some())
+            || matches!(
+                instance.state(),
+                InstanceState::Draining | InstanceState::Stopped
+            )
+        {
             return false;
         }
         self.set_instance_state_locked(instance, state);
@@ -260,7 +272,10 @@ impl App {
         let _transition = self.instance_transitions.lock();
         for instance in candidates {
             let state = instance.state();
-            if state != InstanceState::Healthy {
+            if state != InstanceState::Healthy
+                || instance.stopping()
+                || instance.container_exit().is_some()
+            {
                 return Err(format!(
                     "Health check failed: Instance {} became {state} before rollout cutover",
                     instance.id
@@ -441,6 +456,19 @@ impl App {
         instance
     }
 
+    /// A detached HTTP replica retains both its SDK identity and the ID
+    /// already visible in logs, status and the container environment.
+    pub(super) fn adopt_http_instance(&self, id: &str, token: Option<String>) -> Arc<Instance> {
+        let instance = Arc::new(Instance::new_inner_with_token(
+            id.to_owned(),
+            self.version(),
+            self.log_handle.clone(),
+            token,
+        ));
+        self.instances.insert(id.to_owned(), instance.clone());
+        instance
+    }
+
     pub(super) fn allocate_instance_for(&self, version: &str) -> Arc<Instance> {
         let id = generate_instance_id();
         let instance = Arc::new(Instance::new_inner(
@@ -454,8 +482,10 @@ impl App {
 
     /// Remove an instance
     pub fn remove_instance(&self, id: &str) -> Option<Arc<Instance>> {
+        let _transition = self.instance_transitions.lock();
         let removed = self.instances.remove(id).map(|(_, v)| v);
-        if removed.is_some() {
+        if let Some(instance) = &removed {
+            instance.cancel_startup();
             self.routing_suppressed_instances.write().remove(id);
             self.remove_healthy_instance(id);
         }
@@ -485,7 +515,7 @@ impl App {
             let mut follower = self.compose_logs.lock();
             if let Some((current, child)) = follower.as_mut()
                 && *current == ids
-                && matches!(child.try_wait(), Ok(None))
+                && !child.is_finished()
             {
                 return Ok(());
             }

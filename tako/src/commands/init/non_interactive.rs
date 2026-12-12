@@ -16,15 +16,16 @@ use super::scaffold::{
 pub(super) fn run_non_interactive(
     project_dir: &Path,
     tako_toml_path: &Path,
-    detected_adapter: BuildAdapter,
+    adapter: BuildAdapter,
     existing: Option<&TakoToml>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let adapter = resolve_adapter(detected_adapter, existing);
     let preset = adapter.default_preset().to_string();
     let preset_dm = preset_default_main(&preset, adapter, &[]);
 
     let inferred_main = adapter.infer_main_entrypoint(project_dir);
-    let main = if let Some(inferred) = inferred_main {
+    let main = if adapter == BuildAdapter::Unknown {
+        None
+    } else if let Some(inferred) = inferred_main {
         if preset_dm.as_deref() == Some(inferred.as_str()) {
             None
         } else {
@@ -63,7 +64,7 @@ pub(super) fn run_non_interactive(
         app_root: app_root.as_deref(),
         main: main.as_deref().map(str::trim),
         production_route: &sanitize_route(&production_route),
-        runtime: Some(adapter.id()),
+        runtime: (adapter != BuildAdapter::Unknown).then(|| adapter.id()),
         preset_ref: None,
         assets: &[],
         excludes: &[],
@@ -82,18 +83,4 @@ pub(super) fn run_non_interactive(
     }
 
     Ok(())
-}
-
-pub(super) fn resolve_adapter(
-    detected_adapter: BuildAdapter,
-    existing: Option<&TakoToml>,
-) -> BuildAdapter {
-    let preferred = existing
-        .and_then(|c| c.runtime.as_deref())
-        .and_then(BuildAdapter::from_id)
-        .unwrap_or(detected_adapter);
-    match preferred {
-        BuildAdapter::Unknown => BuildAdapter::Bun,
-        other => other,
-    }
 }

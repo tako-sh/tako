@@ -20,6 +20,30 @@ pub(super) struct StandbyPromotionConfig {
     pub(super) challenge_tokens: ChallengeTokens,
 }
 
+impl ServerState {
+    /// The management listener is bound but not serving yet. Publish the
+    /// shared socket and all existing SDK mounts after opening their stores.
+    /// A retry can reuse listeners that already started successfully.
+    pub(crate) async fn promote_standby_services(self: &Arc<Self>) -> Result<(), String> {
+        let _management = self.management_lock.lock().await;
+        self.start_databases(None).await?;
+        self.ensure_internal_socket_started()
+            .map_err(|e| e.to_string())?;
+        for app in self.app_manager.list_apps() {
+            if self
+                .app_manager
+                .get_app(&app)
+                .is_some_and(|app| app.config.read().sdk_socket_dir.is_some())
+            {
+                self.prepare_sdk_socket(&app)?;
+            }
+        }
+        self.restore_deferred_apps()
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
 pub(super) fn spawn_standby_monitor(rt: &Runtime, config: StandbyPromotionConfig) {
     rt.spawn(async move {
         const PROBE_INTERVAL: Duration = Duration::from_secs(5);
@@ -67,6 +91,11 @@ pub(super) fn spawn_standby_monitor(rt: &Runtime, config: StandbyPromotionConfig
                         let server = SocketServer::new(&config.socket_path);
                         match server.bind() {
                             Ok(listener) => {
+                                if let Err(error) = config.state.promote_standby_services().await {
+                                    tracing::error!(%error, "Failed to activate standby services; retrying promotion");
+                                    consecutive_failures = 0;
+                                    continue;
+                                }
                                 let socket_state = config.state.clone();
                                 tokio::spawn(async move {
                                     if let Err(e) = SocketServer::serve(listener, move |cmd| {
@@ -117,10 +146,6 @@ pub(super) fn spawn_standby_monitor(rt: &Runtime, config: StandbyPromotionConfig
                                     tracing::error!("Failed to init ACME after promotion: {e}");
                                 }
                             }
-                        }
-
-                        if let Err(error) = config.state.start_databases(None).await {
-                            tracing::error!(%error, "Failed to start hosted databases after promotion");
                         }
 
                         promoted = true;

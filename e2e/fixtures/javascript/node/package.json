@@ -3,6 +3,6 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "tako.sh": "*"
+    "tako.sh": "file:tako-sdk"
   }
 }

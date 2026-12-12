@@ -12,14 +12,19 @@ sources:
 
 # Tako SDK (`tako.sh`)
 
-Runtime SDK for JavaScript/TypeScript apps deployed with Tako. Native Bun
-releases bundle the HTTP app, discovered channels, stores, workflows, and any
-configured JavaScript hook in a Linux executable. The SDK initializes bindings
-before loading the selected role. Declare files read by path in `[build]`
-`include` and served asset directories in `assets`. Use Docker or Compose for
-Node.js.
+Runtime SDK for JavaScript/TypeScript apps deployed with Tako. With
+`runtime = "bun"` the image build compiles the fetch handler, workflows
+and selected JavaScript or TypeScript release hook into `/usr/local/bin/tako-app`.
+The SDK initializes bindings before loading each role. Hook modules must
+default-export a function. The final image omits the Bun CLI and `node_modules`.
+Use `[build].include` for files the app reads from disk.
 
-> **CRITICAL**: The `tako.sh` package is **required** — it provides the entrypoint binaries that tako-server launches to run your app. Tako v0 uses plain ES modules everywhere — no `Tako` global. Runtime state (env, secrets, logger, build info) is accessed through the `tako` object from `tako.sh`; channels and workflows are imported from their own files.
+Node.js apps use a project Dockerfile with Node and `tako.sh` installed.
+Set `container = "Dockerfile"` and an explicit `dev` command. Omit `runtime`
+and `preset`. For a fetch handler at `src/index.js`, run
+`node node_modules/tako.sh/dist/entrypoints/node-server.mjs src/index.js`.
+
+> **CRITICAL**: The `tako.sh` package is **required** — it provides the SDK entrypoints for the image and local development. Tako v0 uses plain ES modules everywhere — no `Tako` global. Runtime state (env, secrets, logger, build info) is accessed through the `tako` object from `tako.sh`; channels and workflows are imported from their own files.
 
 > **CRITICAL**: Framework helpers are opt-in. Use `tako.sh/vite` for TanStack Start or another Vite build whose server entry exports a fetch handler, and `tako.sh/nextjs` for Next.js. Vite alone does not establish framework compatibility. Plain fetch-handler apps do not need either helper. Select the matching guide at https://tako.sh/docs/framework-guides/.
 
@@ -244,12 +249,12 @@ await db.batch([{ sql: "INSERT INTO events (kind) VALUES (?)", args: ["signup"] 
 - `tako.db.<binding>` is `undefined` when the environment does not bind that name. Bindings come from `[envs.<env>].db = { <binding> = "<database>" }` in `tako.toml`. A database's name identifies it in the network, which records its server; `tako db list` shows them. Apps on every server of the network can bind it. Its backups go to the environment's `backup.storage`, or to `[db.<database>].backup`.
 - Logging or serializing a connection redacts `authToken`. Never return it to the browser; database access is server-only.
 - `tako dev` and `tako run` serve bindings from `.tako/data/databases/<database>.sqlite`, created on first use. `tako run --env <other>` gets no databases: hosted databases are reachable only from deployed apps.
-- Migrations: put numbered SQL files in `migrations/` (`migrations/<binding>/` when the project binds several names), such as `0001_initial.sql`; `tako db migration new <name>` creates one named by the UTC time. Tako applies pending ones on deploy (before the release command and rollout), in `tako dev`, and in `tako run`, each once in its own transaction. Never edit an applied file; add a new one. Keep them compatible with the running release. A tool's own migrator can instead run as the `release` command (it receives temporary bindings); workstation tools cannot connect to the server's loopback endpoint.
+- Migrations: put numbered SQL files in `migrations/` (`migrations/<binding>/` when the project binds several names), such as `0001_initial.sql`; `tako db migration new <name>` creates one named by the UTC time. Tako applies pending ones on deploy (before the release command and rollout), in `tako dev`, and in `tako run`, each once in its own transaction. Never edit an applied file; add a new one. Keep them compatible with the running release. A tool's own migrator can instead run as the `release` command (it receives temporary bindings); the SDK’s loopback URL works only inside the container.
 - `tako db reset <name> --local` empties the local database and re-applies migrations; without `--local` it resets the hosted one after backing it up (a database the production environment binds also needs `--force`). `tako db migration list` shows what is pending.
 - Drizzle: `drizzle(createClient(tako.db.main))` from `drizzle-orm/libsql`. Prisma: `@prisma/adapter-libsql` with the same `url` and `authToken`.
 - Use a write transaction (`db.transaction("write")`) for read-modify-write logic. Idle transactions roll back after 10 seconds; statements stop after 30 seconds.
 - `ATTACH`, `VACUUM INTO`, `load_extension`, and `PRAGMA` writes other than connection settings, `user_version`, `application_id`, and `auto_vacuum` are refused. Tako manages WAL and `synchronous`; `foreign_keys` is on.
-- Container and Compose releases cannot bind databases yet.
+- Use the current SDK for SQL bindings in production. The SDK forwards a process-local libSQL HTTP URL to the deployment’s private socket. In Compose, set `x-tako.sdk: true` on each service that needs the group’s bindings.
 - In Docker Compose, a service gets secrets, channels, workflows and `tako.dataDir` only with `x-tako: { sdk: true }`; without it those calls throw an error that names the setting. Run a Compose workflow worker as its own service with `bun node_modules/tako.sh/dist/entrypoints/bun-worker.mjs` (or the Node worker).
 
 ## KV stores
@@ -284,7 +289,7 @@ await sessions.delete(`challenge:${userId}`);
 - Every write is on disk before it is acknowledged. With `[envs.<env>].backup.storage` or `[kv.<store>].backup`, the server snapshots a changing store hourly, before release commands, before restores and imports, and on demand (`tako kv backup`), like hosted databases. `tako kv restore <store> --latest`, `export`, and `import` replace or copy every key at once; `restore --latest --server <server>` recovers a lost server's store.
 - `tako dev` and `tako run` serve bindings from `.tako/data/kv/<store>/` through their internal sockets. Development uses `[envs.development].kv`, else every `kv` binding of any environment. `tako run --env <other>` gets no KV stores.
 - On another server than the store's, the app's own server forwards each request over the private network, adding a round trip; place a store where most of its traffic runs.
-- Container and Compose releases cannot bind KV stores yet. `tako.cache` stays the per-server, evicting JSON cache for recomputable values.
+- SDK-enabled containers reach KV over the deployment’s private internal socket. In Compose, set `x-tako.sdk: true` on each service that needs the group’s bindings. `tako.cache` stays the per-server, evicting JSON cache for recomputable values.
 - Verify with `tako kv status <store> --json` (`backup`, `bindings`, `remote_grants`), `tako kv put <store> tako:check '"ok"' --ttl 60` and `tako kv get <store> tako:check`, and from the app by putting a key through one server and getting it through another.
 
 ## Vite Plugin
@@ -330,7 +335,7 @@ On `next build`, the adapter:
 
 The generated wrapper prefers `.next/standalone/server.js` when it exists. Otherwise it falls back to `next start`.
 
-In a Node.js container, launch `.next/tako-entry.mjs` through the SDK’s `node-server.mjs` entrypoint. Use the `nextjs` preset for local development.
+In a Node.js container, launch `.next/tako-entry.mjs` through the SDK’s `node-server.mjs` entrypoint. Copy `.next/static` and `public` into the standalone output. For local readiness, use `node-dev.mjs` with a module exporting `createNextjsFetchHandler` for `next dev`. See https://tako.sh/docs/nextjs/ for the Dockerfile and local command.
 
 ### Enabling runtime operations inside Next.js routes
 
@@ -892,7 +897,7 @@ Run-addressed signals are first-value-wins per event name (a step name holds one
 
 ### tako.toml configuration
 
-Native Bun releases supervise each worker group selected by `worker: "name"`. The default concurrency is 10 runs per process. With `workers = 0`, a worker starts on demand and exits after 300 seconds idle. A positive count sets how many worker processes to start.
+Generated Bun images support each worker group selected by `worker: "name"`. The default concurrency is 10 runs per process. With `workers = 0`, a worker starts on demand and exits after 300 seconds idle. A positive count sets how many worker processes to start.
 
 ```toml
 [workflows]

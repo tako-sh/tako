@@ -1,0 +1,8 @@
+{"manifest": "sha256:c76e981792063187f991b63b4705032b0c32ce74768f4df5037084920cd237b0", "prepare_ms": 320.114769}
+{"sleeping_supervisor_pss_kib": 1276, "proxy": false}
+{"sample": 0, "first_http_ms": 785.319608, "warm_http_ms": 14.067632, "running_supervisor_pss_kib": 1348, "app_pss_kib": 7636, "cgroup_bytes": 2682880, "memory_limit": "134217728", "cpu_limit": "100000 100000", "pids_limit": "64", "stop_cleanup_ms": 333.043659}
+{"sample": 1, "first_http_ms": 414.718308, "warm_http_ms": 11.669331, "running_supervisor_pss_kib": 1348, "app_pss_kib": 9548, "cgroup_bytes": 4775936, "memory_limit": "134217728", "cpu_limit": "100000 100000", "pids_limit": "64", "stop_cleanup_ms": 208.5159}
+{"sample": 2, "first_http_ms": 496.624401, "warm_http_ms": 8.234217, "running_supervisor_pss_kib": 1348, "app_pss_kib": 9540, "cgroup_bytes": 4739072, "memory_limit": "134217728", "cpu_limit": "100000 100000", "pids_limit": "64", "stop_cleanup_ms": 300.058359}
+{"concurrent_ms": [560.101308, 562.762543, 570.265049, 567.320895, 558.993284, 546.75264, 539.80104, 516.010115], "identity": [6795, "180348"]}
+{"adoption_ms": 354.398118, "identity": [6795, "180348"], "adopted_waitid": "ECHILD"}
+{"crash_adoption_ms": 328.717863, "identity": [6795, "180348"], "adopted_waitid": "ECHILD"}

@@ -2,6 +2,7 @@ package internal
 
 import (
 	"os"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -163,6 +164,23 @@ func TestBootstrapFromEnvRemovesEnv(t *testing.T) {
 	}
 	if got := os.Getenv(BootstrapDataEnv); got != "" {
 		t.Errorf("%s still set after read: %q", BootstrapDataEnv, got)
+	}
+}
+
+func TestBootstrapFromMountedEnvelope(t *testing.T) {
+	t.Setenv(BootstrapDataEnv, "file:/run/tako-bootstrap.json")
+	secret := strings.Repeat("界", 65536)
+	b := readContainerBootstrap(func(path string) ([]byte, error) {
+		if path != "/run/tako-bootstrap.json" {
+			t.Fatalf("unexpected mount path %s", path)
+		}
+		return []byte(`{"token":"mounted","secrets":{"KEY":"` + secret + `"}}`), nil
+	})
+	if b == nil || b.Token != "mounted" || b.Secrets["KEY"] != secret {
+		t.Fatal("mounted bootstrap was not delivered intact")
+	}
+	if _, ok := os.LookupEnv(BootstrapDataEnv); ok {
+		t.Fatal("bootstrap marker was inherited")
 	}
 }
 

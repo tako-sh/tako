@@ -14,6 +14,7 @@ PARTS = (
     "50-dependencies.sh",
     "60-install.sh",
     "70-config.sh",
+    "75-runtime.sh",
     "80-services.sh",
 )
 

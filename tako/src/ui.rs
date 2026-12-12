@@ -62,11 +62,6 @@ impl TaskItemState {
         self
     }
 
-    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
-        self.detail = Some(detail.into());
-        self
-    }
-
     pub fn with_icon(mut self, icon: TaskIcon) -> Self {
         self.icon = icon;
         self

@@ -30,6 +30,7 @@ pub(super) fn catalog() -> BTreeMap<String, CommandTool> {
             "init",
             "agents",
             "mcp",
+            "preview", // Foreground container session, no finite MCP operation.
             "completions",
             "upgrade",
             "uninstall",

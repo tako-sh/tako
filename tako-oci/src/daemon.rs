@@ -1,0 +1,553 @@
+//! The runtime, its namespace owner and the reverse proxy have separate lifetimes.
+//! Only the runtime holds image leases, controls crun and reconciles task bundles.
+mod monitor;
+
+use crate::{
+    data_dir,
+    images::{self, Image},
+    network::{NetworkManager, PublishedPort},
+    protocol::{self, Reply, Request},
+    run_dir,
+    spec::{self, Spec},
+    task::Task,
+    volume_root,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::AsyncReadExt,
+    net::{UnixListener, UnixStream},
+    sync::Mutex as Gate,
+};
+
+type Result<T> = std::result::Result<T, String>;
+fn error(e: io::Error) -> String {
+    e.to_string()
+}
+
+#[derive(Default)]
+struct Inventory {
+    tasks: HashMap<String, Arc<Instance>>,
+    names: HashMap<String, String>,
+    // Do not recycle a task slot or collect any image while its ownership
+    // is uncertain. Other verified tasks can still be inspected and stopped.
+    quarantine: std::collections::HashSet<String>,
+}
+
+struct Runtime {
+    network: NetworkManager,
+    inventory: Mutex<Inventory>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    spec: Spec,
+    job: bool,
+    image_id: String,
+}
+
+struct Instance {
+    id: String,
+    bundle: PathBuf,
+    record: Record,
+    image: Image,
+    ports: Vec<PublishedPort>,
+    task: Task,
+    control: Gate<()>,
+    monitor: Mutex<monitor::State>,
+}
+
+impl Instance {
+    fn new(
+        id: String,
+        bundle: PathBuf,
+        record: Record,
+        image: Image,
+        ports: Vec<PublishedPort>,
+    ) -> Result<Arc<Self>> {
+        let mut task = Task::new(
+            bundle.clone(),
+            id.clone(),
+            record.job,
+            record.spec.options.get("log-opt").map(String::as_str),
+        )?;
+        if record
+            .spec
+            .options
+            .get("log-driver")
+            .is_some_and(|v| v == "none")
+        {
+            task = task.with_disabled_logs();
+        }
+        if let Some(signal) = record
+            .spec
+            .options
+            .get("stop-signal")
+            .map(String::as_str)
+            .or_else(|| image.config["StopSignal"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            task = task.with_stop_signal(signal)?;
+        }
+        Ok(Arc::new(Self {
+            id,
+            bundle,
+            record,
+            image,
+            ports,
+            task,
+            control: Gate::new(()),
+            monitor: Mutex::default(),
+        }))
+    }
+
+    fn inspect(&self) -> Value {
+        let spec = &self.record.spec;
+        let status = self.task.inspect();
+        let monitor = self.monitor.lock().unwrap();
+        let state = if status.running {
+            "running"
+        } else if monitor.restarting {
+            "restarting"
+        } else if status.exit_code.is_some() {
+            "exited"
+        } else {
+            "created"
+        };
+        let mounts=spec.mounts.iter().map(|m|json!({"kind":m.kind,"source":m.source,"target":m.target,"read_only":m.read_only})).collect::<Vec<_>>();
+        json!({
+            "id":self.id,"name":spec.name,"image":self.image.id,"labels":spec.labels,
+            "pid":status.pid,"running":status.running,"started_at":status.started_at,
+            "exit_code":status.exit_code.unwrap_or_default(),"state":state,
+            "restart":spec.options.get("restart").map_or("no",String::as_str),"health":monitor.health,"restart_count":monitor.restarts,
+            "stop_timeout":spec.options.get("stop-timeout").and_then(|s|s.parse::<u64>().ok()).unwrap_or(10),
+            "mounts":mounts,"ports":self.ports,
+        })
+    }
+
+    async fn start(self: &Arc<Self>) -> Result<()> {
+        let _control = self.control.lock().await;
+        if !self.bundle.join("record.json").is_file() {
+            return Err("Task is being removed".into());
+        }
+        self.start_monitored().await
+    }
+
+    async fn stop(&self, grace: u64) -> Result<()> {
+        let _control = self.control.lock().await;
+        self.cancel_monitor()?;
+        self.task.stop(Duration::from_secs(grace)).await
+    }
+}
+
+fn private(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(error)?;
+    let stat = path.symlink_metadata().map_err(error)?;
+    if !stat.is_dir()
+        || stat.uid() != rustix::process::geteuid().as_raw()
+        || stat.mode() & 0o077 != 0
+    {
+        return Err(format!("Insecure runtime directory {}", path.display()));
+    }
+    Ok(())
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn save(bundle: &Path, record: &Record) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(bundle).map_err(error)?;
+    file.write_all(&serde_json::to_vec(record).map_err(|_| "Invalid service record")?)
+        .map_err(error)?;
+    file.persist(bundle.join("record.json"))
+        .map_err(|e| error(e.error))?;
+    Ok(())
+}
+
+impl Runtime {
+    fn find(&self, id: &str) -> Option<Arc<Instance>> {
+        self.inventory.lock().unwrap().tasks.get(id).cloned()
+    }
+
+    fn task(&self, id: &str) -> Result<Arc<Instance>> {
+        self.find(id).ok_or_else(|| "No such task".to_string())
+    }
+
+    fn snapshot(&self) -> Vec<Arc<Instance>> {
+        self.inventory
+            .lock()
+            .unwrap()
+            .tasks
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    async fn clean(&self, id: &str, bundle: &Path) -> Result<()> {
+        self.network.remove(id).await?;
+        spec::cleanup(bundle)?;
+        // Never recurse into a live rootfs mount. Only tear down our own bundle.
+        if bundle.join("rootfs").exists() {
+            fs::remove_dir(bundle.join("rootfs")).map_err(error)?;
+        }
+        let logs = data_dir().join("logs").join(id);
+        if let Err(e) = fs::remove_dir_all(logs)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error(e));
+        }
+        fs::remove_dir_all(bundle).map_err(error)
+    }
+
+    async fn remove(&self, id: &str) -> Result<()> {
+        let Some(item) = self.find(id) else {
+            return Ok(());
+        };
+        let _control = item.control.lock().await;
+        if self.find(id).is_none() {
+            return Ok(());
+        }
+        item.cancel_monitor()?;
+        item.task.remove().await?;
+        let record = item.bundle.join("record.json");
+        if record.exists() {
+            fs::remove_file(record).map_err(error)?;
+        }
+        self.clean(id, &item.bundle).await?;
+        let mut inv = self.inventory.lock().unwrap();
+        inv.tasks.remove(id);
+        inv.names.remove(&item.record.spec.name);
+        Ok(())
+    }
+
+    async fn create(
+        &self,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        job: bool,
+    ) -> Result<String> {
+        let spec = spec::parse(&args, &env)?;
+        if spec.name.is_empty()
+            || spec.labels.get("sh.tako.managed").map(String::as_str) != Some("true")
+        {
+            return Err("Unmanaged container request".into());
+        }
+        let image = images::resolve(&spec.image)?;
+        let mut entropy = [0; 32];
+        io::Read::read_exact(
+            &mut fs::File::open("/dev/urandom").map_err(error)?,
+            &mut entropy,
+        )
+        .map_err(error)?;
+        let id = hex::encode(entropy);
+        let name = spec.name.clone();
+        let bundle = run_dir().join("tasks").join(&id);
+        {
+            let mut inv = self.inventory.lock().unwrap();
+            if inv.names.contains_key(&name) {
+                return Err("Container name already in use".into());
+            }
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&bundle)
+                .map_err(error)?;
+            inv.names.insert(name.clone(), id.clone());
+        }
+        let result = async {
+            // Store the reservation independently of the record. Even a
+            // damaged record cannot make a live worker name available again.
+            fs::write(bundle.join("name"), &name).map_err(error)?;
+            let network = self.network.setup(&id, &spec.network).await?;
+            let record = Record {
+                spec,
+                job,
+                image_id: image.id.clone(),
+            };
+            let item = Instance::new(
+                id.clone(),
+                bundle.clone(),
+                record,
+                image,
+                network.ports.clone(),
+            )?;
+            let service = item.clone();
+            tokio::task::spawn_blocking(move || {
+                spec::prepare(
+                    &service.record.spec,
+                    &service.id,
+                    &service.bundle,
+                    &service.image,
+                    &network,
+                )?;
+                save(&service.bundle, &service.record)
+            })
+            .await
+            .map_err(|_| "OCI preparation failed")??;
+            self.inventory
+                .lock()
+                .unwrap()
+                .tasks
+                .insert(id.clone(), item);
+            Ok(id.clone())
+        }
+        .await;
+        if result.is_err() {
+            if let Err(e) = self.clean(&id, &bundle).await {
+                tracing::error!(%id,%e,"Incomplete OCI rollback");
+            }
+            self.inventory.lock().unwrap().names.remove(&name);
+        }
+        result
+    }
+
+    async fn recover_task(&self, id: &str, bundle: &Path) -> Result<()> {
+        private(bundle)?;
+        let bytes = match fs::read(bundle.join("record.json")) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if bundle.join("states").join(id).try_exists().map_err(error)?
+                    || bundle.join("pid").try_exists().map_err(error)?
+                {
+                    return Err("Task state without an ownership record".into());
+                }
+                return self.clean(id, bundle).await;
+            }
+            Err(e) => return Err(error(e)),
+        };
+        let record: Record = serde_json::from_slice(&bytes).map_err(|_| "Invalid task record")?;
+        {
+            let mut inv = self.inventory.lock().unwrap();
+            if inv.names.contains_key(&record.spec.name) {
+                return Err("Duplicate task name".into());
+            }
+            inv.names.insert(record.spec.name.clone(), id.to_owned());
+        }
+        let image = images::resolve(&record.image_id)?;
+        let network = self.network.restore(id).await?;
+        let item = Instance::new(
+            id.to_owned(),
+            bundle.to_owned(),
+            record,
+            image,
+            network.ports,
+        )?;
+        let status = item.task.adopt().await?;
+        item.recover_monitor(&status)?;
+
+        self.inventory
+            .lock()
+            .unwrap()
+            .tasks
+            .insert(id.to_owned(), item);
+        Ok(())
+    }
+
+    async fn recover(&self) -> Result<()> {
+        let tasks = run_dir().join("tasks");
+        for entry in fs::read_dir(&tasks).map_err(error)? {
+            let dir = entry.map_err(error)?;
+            let Some(id) = dir.file_name().into_string().ok().filter(|s| valid_id(s)) else {
+                tracing::error!("Unexpected entry in runtime task directory");
+                continue;
+            };
+            if !dir.file_type().map_err(error)?.is_dir() {
+                continue;
+            }
+            let bundle = dir.path();
+            if let Err(err) = self.recover_task(&id, &bundle).await {
+                tracing::error!(%id,%err,"Quarantined task. Inspect its state before retrying recovery");
+                let mut inv = self.inventory.lock().unwrap();
+                if let Ok(name) = fs::read_to_string(bundle.join("name")) {
+                    inv.names.entry(name).or_insert_with(|| id.clone());
+                }
+                inv.quarantine.insert(id);
+            }
+        }
+        // XDG_RUNTIME_DIR disappears on host reboot. Never sweep persistent volumes.
+        for kind in ["writable", "logs"] {
+            for dir in fs::read_dir(data_dir().join(kind)).map_err(error)? {
+                let dir = dir.map_err(error)?;
+                let name = dir.file_name();
+                if name.to_str().is_some_and(valid_id)
+                    && !tasks.join(name).try_exists().map_err(error)?
+                    && let Err(e) = fs::remove_dir_all(dir.path())
+                {
+                    tracing::warn!(%e,"Could not reclaim stale task directory");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle(&self, request: Request) -> Reply {
+        {
+            let inventory = self.inventory.lock().unwrap();
+            match &request {
+                Request::Evict(_) | Request::Gc(_) if !inventory.quarantine.is_empty() => {
+                    return Err("Image collection suspended for unreconciled tasks".into());
+                }
+                Request::Inspect(id) | Request::Remove(id) | Request::Stop(id, _)
+                    if inventory.quarantine.contains(id) =>
+                {
+                    return Err("Task recovery incomplete".into());
+                }
+                _ => (),
+            }
+        }
+        match request {
+            Request::Check => (),
+            Request::Create { args, env, job } => {
+                return self.create(args, env, job).await.map(Value::String);
+            }
+            Request::Start(id) => self.task(&id)?.start().await?,
+            Request::Wait(id) => return self.task(&id)?.task.wait().await.map(Value::from),
+            Request::Terminate(id) => self.task(&id)?.task.terminate()?,
+            Request::Stop(id, grace) => {
+                if let Some(item) = self.find(&id) {
+                    item.stop(grace).await?
+                }
+            }
+            Request::Remove(id) => self.remove(&id).await?,
+            Request::Inspect(id) => {
+                return Ok(self.find(&id).map_or(Value::Null, |item| item.inspect()));
+            }
+            Request::List(labels) => {
+                return Ok(Value::Array(
+                    self.snapshot()
+                        .iter()
+                        .filter(|item| {
+                            labels.iter().all(|label| {
+                                label.split_once('=').is_some_and(|(key, value)| {
+                                    item.record.spec.labels.get(key).is_some_and(|v| v == value)
+                                })
+                            })
+                        })
+                        .map(|item| item.inspect())
+                        .collect(),
+                ));
+            }
+            Request::Import(path, id) => {
+                return images::import_archive(&path, &id).await.map(Value::String);
+            }
+            Request::Pull(reference, platform) => {
+                return images::pull(&reference, platform.as_deref())
+                    .await
+                    .map(Value::String);
+            }
+            Request::Tag(source, alias) => images::tag(&source, &alias).await?,
+            Request::Image(reference) => return images::inspect(&reference).await,
+            Request::Evict(reference) => images::remove(&reference, &self.pins()).await?,
+            Request::Gc(mut pins) => {
+                pins.extend(self.pins());
+                images::gc(&pins).await?
+            }
+            Request::Exec(id, args, input) => {
+                let result = self.task(&id)?.task.exec_input(&args, input).await?;
+                return Ok(
+                    json!({"exit_code":result.status.code().unwrap_or(-1),"stdout":String::from_utf8_lossy(&result.stdout),"stderr":String::from_utf8_lossy(&result.stderr)}),
+                );
+            }
+            Request::Assets(..) => unreachable!(),
+        }
+        Ok(Value::Null)
+    }
+
+    fn pins(&self) -> Vec<String> {
+        self.snapshot()
+            .iter()
+            .flat_map(|i| [i.image.id.clone(), i.record.spec.image.clone()])
+            .collect()
+    }
+
+    async fn connection(&self, mut stream: UnixStream) -> io::Result<()> {
+        protocol::check_peer(&stream)?;
+        let request = tokio::time::timeout(
+            Duration::from_secs(10),
+            protocol::receive::<Request>(&mut stream),
+        )
+        .await??;
+        if let Request::Assets(reference, source) = request {
+            match images::copy_assets(&reference, &source).await {
+                Ok(file) => {
+                    protocol::send(&mut stream, &Reply::Ok(json!(file.metadata()?.len()))).await?;
+                    tokio::io::copy(&mut tokio::fs::File::from_std(file), &mut stream).await?;
+                }
+                Err(e) => protocol::send(&mut stream, &Reply::Err(e)).await?,
+            }
+            return Ok(());
+        }
+        // Drop abandoned observers promptly. Mutations run to completion even
+        // if the proxy is upgraded while writing the reply.
+        let response = if matches!(request, Request::Wait(_)) {
+            tokio::select! {response=self.handle(request)=>response,_=stream.read_u8()=>return Ok(())}
+        } else {
+            self.handle(request).await
+        };
+        protocol::send(&mut stream, &response).await
+    }
+}
+
+pub async fn serve() -> Result<()> {
+    let root = run_dir();
+    let mapping = fs::read_to_string("/proc/self/uid_map").map_err(error)?;
+    let mut fields = mapping.split_whitespace();
+    if !rustix::process::geteuid().is_root()
+        || fields.next() != Some("0")
+        || fields.next().is_none_or(|s| s == "0")
+        || fields.next() != Some("1")
+    {
+        return Err("Runtime requires a mapped rootless user namespace".into());
+    }
+    private(&root)?;
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("control.lock"))
+        .map_err(error)?;
+    lock.try_lock().map_err(|_| "Runtime is already running")?;
+    for path in [
+        root.join("tasks"),
+        data_dir(),
+        volume_root(),
+        data_dir().join("writable"),
+        data_dir().join("logs"),
+    ] {
+        private(&path)?
+    }
+    let runtime = Arc::new(Runtime {
+        network: NetworkManager::new(root.clone())?,
+        inventory: Mutex::default(),
+    });
+    runtime.recover().await?;
+    let path = root.join("control.sock");
+    if path.exists() {
+        fs::remove_file(&path).map_err(error)?;
+    }
+    let listener = UnixListener::bind(&path).map_err(error)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(error)?;
+    loop {
+        let (stream, _) = listener.accept().await.map_err(error)?;
+        let runtime = runtime.clone();
+        tokio::spawn(async move {
+            let _ = runtime.connection(stream).await;
+        });
+    }
+}

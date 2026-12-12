@@ -81,7 +81,7 @@ fi
 if ! need_cmd tar; then
   install_pkgs tar
 fi
-if ! need_cmd sha256sum && ! need_cmd shasum; then
+if ! need_cmd sha256sum; then
   install_pkgs coreutils
 fi
 if ! need_cmd sudo; then
@@ -100,7 +100,7 @@ if ! need_cmd python3; then
   if need_cmd pacman; then install_pkgs python; else install_pkgs python3; fi
 fi
 ensure_nc
-install_podman_runtime
+install_oci_runtime
 
 download_url="${TAKO_SERVER_URL:-}"
 if [ -z "$download_url" ]; then
@@ -182,6 +182,8 @@ if [ -z "$tmp_bin" ]; then
   exit 1
 fi
 
+install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
+
 if ! need_cmd cmp || ! cmp -s "$tmp_bin" /usr/local/bin/tako-server; then
   install -m 0755 "$tmp_bin" /usr/local/bin/tako-server.new
   mv -f /usr/local/bin/tako-server.new /usr/local/bin/tako-server
@@ -194,7 +196,7 @@ ensure_privileged_bind_capability
 if ! id -u "$TAKO_USER" >/dev/null 2>&1; then
   if need_cmd useradd; then
     groupadd --system "$TAKO_USER" 2>/dev/null || true
-    # Rootless Podman needs subordinate IDs to unpack image ownership.
+    # Rootless containers need subordinate IDs to unpack image ownership.
     system_subids=
     if useradd --help 2>&1 | grep -q -- '--add-subids-for-system'; then
       system_subids=--add-subids-for-system
@@ -216,6 +218,7 @@ if ! need_cmd useradd || ! need_cmd groupadd; then
 fi
 getent group tako-app >/dev/null 2>&1 || groupadd --system tako-app
 usermod -a -G tako-app "$TAKO_USER"
+verify_oci_subids
 if ! id -u tako-images >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tako-images
 fi

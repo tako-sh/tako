@@ -29,8 +29,9 @@ async fn run_release_executes_command_in_release_dir() {
     let manifest = serde_json::json!({
         "protocol_version": tako_core::PROTOCOL_VERSION,
         "release_kind": "container",
-        "container_image": "docker.io/library/alpine:latest",
-        "main": "index.ts",
+        "container_image_id": format!("sha256:{}", "f".repeat(64)),
+        "container_options": {"secret_env": ["DATABASE_URL"]},
+        "hook": ["/bin/sh", "-c", "printf %s \"$NODE_ENV-$DATABASE_URL\" > out.txt"],
         "idle_timeout": 300,
         "app_dir": "",
         "env_vars": {"NODE_ENV": "production"},
@@ -57,7 +58,6 @@ async fn run_release_executes_command_in_release_dir() {
             app: "my-app/production".to_string(),
             version: "abc1234".to_string(),
             path: release_dir.to_string_lossy().to_string(),
-            command_line: Some("printf %s \"$NODE_ENV-$DATABASE_URL\" > out.txt".to_string()),
             storages: None,
             vars: HashMap::new(),
             secrets_digest: Some(crate::secret_snapshot::test_file::pin(
@@ -110,8 +110,9 @@ async fn run_release_returns_error_on_nonzero_exit() {
     let manifest = serde_json::json!({
         "protocol_version": tako_core::PROTOCOL_VERSION,
         "release_kind": "container",
-        "container_image": "docker.io/library/alpine:latest",
-        "main": "index.ts",
+        "container_image_id": format!("sha256:{}", "f".repeat(64)),
+        "container_options": {"secret_env": ["DATABASE_URL"]},
+        "hook": ["/bin/sh", "-c", "echo boom 1>&2; exit 3"],
         "idle_timeout": 300,
         "app_dir": "",
     });
@@ -126,7 +127,6 @@ async fn run_release_returns_error_on_nonzero_exit() {
             app: "my-app/production".to_string(),
             version: "abc1234".to_string(),
             path: release_dir.to_string_lossy().to_string(),
-            command_line: Some("echo boom 1>&2; exit 3".to_string()),
             storages: None,
             vars: HashMap::new(),
             secrets_digest: None,
@@ -171,7 +171,6 @@ async fn run_release_rejects_path_outside_release_root() {
             app: "my-app/production".to_string(),
             version: "abc1234".to_string(),
             path: "/etc/passwd".to_string(),
-            command_line: Some("true".to_string()),
             storages: None,
             vars: HashMap::new(),
             secrets_digest: None,
@@ -210,8 +209,9 @@ async fn run_release_rejects_protocol_mismatch_before_executing_command() {
         serde_json::to_vec_pretty(&serde_json::json!({
             "protocol_version": tako_core::PROTOCOL_VERSION + 1,
             "release_kind": "container",
-            "container_image": "docker.io/library/alpine:latest",
-            "main": "index.ts",
+            "container_image_id": format!("sha256:{}", "f".repeat(64)),
+        "container_options": {"secret_env": ["DATABASE_URL"]},
+        "hook": ["/bin/sh", "-c", "touch should-not-exist"],
             "idle_timeout": 300,
             "app_dir": "",
         }))
@@ -224,7 +224,6 @@ async fn run_release_rejects_protocol_mismatch_before_executing_command() {
             app: "my-app/production".to_string(),
             version: "abc1234".to_string(),
             path: release_dir.to_string_lossy().to_string(),
-            command_line: Some("touch should-not-exist".to_string()),
             storages: None,
             vars: HashMap::new(),
             secrets_digest: None,
@@ -272,8 +271,9 @@ async fn run_release_force_attempts_protocol_mismatch() {
         serde_json::to_vec_pretty(&serde_json::json!({
             "protocol_version": tako_core::PROTOCOL_VERSION + 1,
             "release_kind": "container",
-            "container_image": "docker.io/library/alpine:latest",
-            "main": "index.ts",
+            "container_image_id": format!("sha256:{}", "f".repeat(64)),
+        "container_options": {"secret_env": ["DATABASE_URL"]},
+        "hook": ["/bin/sh", "-c", "touch forced"],
             "idle_timeout": 300,
             "app_dir": "",
         }))
@@ -286,7 +286,6 @@ async fn run_release_force_attempts_protocol_mismatch() {
             app: "my-app/production".to_string(),
             version: "abc1234".to_string(),
             path: release_dir.to_string_lossy().to_string(),
-            command_line: Some("touch forced".to_string()),
             storages: None,
             vars: HashMap::new(),
             secrets_digest: None,
@@ -304,7 +303,7 @@ async fn run_release_force_attempts_protocol_mismatch() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
-async fn native_hook_uses_packaged_arguments_and_validates_every_role_even_with_force() {
+async fn image_hook_uses_packaged_arguments_and_validates_every_role_even_with_force() {
     let temp = TempDir::new().unwrap();
     let state = ServerState::new(
         temp.path().into(),
@@ -320,44 +319,36 @@ async fn native_hook_uses_packaged_arguments_and_validates_every_role_even_with_
     let app = "native-hook/production";
     let release = crate::release::app_release_root(temp.path(), app, version);
     write_release_manifest(&release, "native", "", &["/bin/true"], None, 300);
-    std::fs::copy("/bin/sh", release.join("hook")).unwrap();
     mutate_release_manifest(&release, |manifest| {
-        manifest["native"]["hook"] = serde_json::json!({
-            "executable": "hook",
-            "args": ["-c", r#"printf '%s\n' "$1""#, "hook", "a b; $literal"],
-        });
+        manifest["hook"] = serde_json::json!([
+            "/bin/sh",
+            "-c",
+            r#"printf '%s\n' "$1""#,
+            "hook",
+            "a b; $literal"
+        ]);
     });
-    let request = |command_line| Command::RunRelease {
+    let request = || Command::RunRelease {
         app: app.into(),
         version: version.into(),
         path: release.to_string_lossy().into(),
-        command_line,
         vars: Default::default(),
         secrets_digest: None,
         databases: Default::default(),
         storages: None,
         force: true,
     };
-    let response = state.handle_command(request(None)).await;
+    let response = state.handle_command(request()).await;
     let Response::Ok { data } = response else {
         panic!("packaged hook failed");
     };
     assert_eq!(data["stdout_tail"], "a b; $literal\n");
 
-    let rejected = state
-        .handle_command(request(Some("echo request command".into())))
-        .await;
-    assert!(
-        rejected
-            .error_message()
-            .unwrap()
-            .contains("packaged in app.json")
-    );
     mutate_release_manifest(&release, |manifest| {
-        manifest["native"]["workers"]["background"] = serde_json::json!({
-            "command": {"executable":"missing-worker","args":[]}, "workers":0,"concurrency":1
+        manifest["workers"]["background"] = serde_json::json!({
+            "command": [], "workers":0,"concurrency":1
         });
     });
-    let rejected = state.handle_command(request(None)).await;
-    assert!(rejected.error_message().unwrap().contains("missing-worker"));
+    let rejected = state.handle_command(request()).await;
+    assert!(rejected.error_message().unwrap().contains("worker"));
 }

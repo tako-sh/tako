@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::config::ServerTarget;
 use crate::output;
 use crate::ui::{TaskIcon, TaskItemState, TaskState, TaskTreeSession, TreeNode, TreeTextTone};
 
@@ -11,25 +10,10 @@ use super::format::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ArtifactBuildGroup {
+pub(super) struct ImageBuildGroup {
     pub(super) build_target_label: String,
-    pub(super) cache_target_label: String,
     pub(super) target_labels: Vec<String>,
     pub(super) display_target_label: Option<String>,
-}
-
-pub(super) const SHARED_CONTAINER_CACHE_TARGET_LABEL: &str = "shared-container";
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct LocalArtifactCacheCleanupSummary {
-    pub(super) removed_target_artifacts: usize,
-    pub(super) removed_target_metadata: usize,
-}
-
-impl LocalArtifactCacheCleanupSummary {
-    pub(super) fn total_removed(self) -> usize {
-        self.removed_target_artifacts + self.removed_target_metadata
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -55,7 +39,7 @@ pub(super) enum DeployCompletionKind {
 }
 
 impl DeployTaskTreeController {
-    pub(super) fn new(server_names: &[String], build_groups: &[ArtifactBuildGroup]) -> Self {
+    pub(super) fn new(server_names: &[String], build_groups: &[ImageBuildGroup]) -> Self {
         let state = DeployTaskTreeState {
             builds: build_groups
                 .iter()
@@ -63,13 +47,10 @@ impl DeployTaskTreeController {
                     let label = format_build_plan_target_label(group);
                     TaskItemState::pending(build_target_task_id(&label), label.clone())
                         .with_children(vec![
+                            boxed_task(build_task_step_id(&label, "build-image"), "Build image"),
                             boxed_task(
-                                build_task_step_id(&label, "build-artifact"),
-                                "Build artifact",
-                            ),
-                            boxed_task(
-                                build_task_step_id(&label, "package-artifact"),
-                                "Package artifact",
+                                build_task_step_id(&label, "package-image"),
+                                "Prepare image transfer",
                             ),
                         ])
                 })
@@ -127,19 +108,6 @@ impl DeployTaskTreeController {
         );
     }
 
-    pub(super) fn skip_build_step(
-        &self,
-        target_label: &str,
-        step: &str,
-        detail: impl Into<String>,
-    ) {
-        self.complete_by_id(
-            &build_task_step_id(target_label, step),
-            Some(detail.into()),
-            DeployCompletionKind::Skipped,
-        );
-    }
-
     pub(super) fn fail_build_step(
         &self,
         target_label: &str,
@@ -151,24 +119,6 @@ impl DeployTaskTreeController {
             Some(detail.into()),
             DeployCompletionKind::Failed,
         );
-    }
-
-    pub(super) fn append_cached_artifact_step(&self, target_label: &str, detail: Option<String>) {
-        let parent_id = build_target_task_id(target_label);
-        let child_id = build_task_step_id(target_label, "use-cached-artifact");
-        let mut state = self.state.lock().unwrap();
-        let parent = find_task_mut(&mut state.builds, &parent_id)
-            .unwrap_or_else(|| panic!("missing build task {parent_id}"));
-        if parent.find(&child_id).is_none() {
-            let mut child = boxed_task(child_id.clone(), "Use cached artifact");
-            if let Some(detail) = &detail {
-                child = child.with_detail(detail.clone());
-            }
-            parent.append_child(child);
-        }
-        self.refresh_locked(&state);
-        drop(state);
-        self.succeed_build_step(target_label, "use-cached-artifact", detail);
     }
 
     pub(super) fn succeed_build_target(&self, target_label: &str, detail: Option<String>) {
@@ -632,13 +582,13 @@ fn cancel_pending_children(parent: &mut TaskItemState) {
     }
 }
 
-pub(super) fn build_artifact_target_groups(
-    server_targets: &[(String, ServerTarget)],
-    shared_artifact: bool,
-) -> Vec<ArtifactBuildGroup> {
+pub(super) fn build_image_target_groups(
+    server_targets: &[(String, String)],
+    shared_image: bool,
+) -> Vec<ImageBuildGroup> {
     let unique_targets: Vec<String> = server_targets
         .iter()
-        .map(|(_, target)| target.label())
+        .map(|(_, target)| target.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -647,11 +597,10 @@ pub(super) fn build_artifact_target_groups(
         return Vec::new();
     }
 
-    if shared_artifact {
+    if shared_image {
         let build_target_label = unique_targets[0].clone();
-        return vec![ArtifactBuildGroup {
+        return vec![ImageBuildGroup {
             build_target_label,
-            cache_target_label: SHARED_CONTAINER_CACHE_TARGET_LABEL.to_string(),
             target_labels: unique_targets,
             display_target_label: None,
         }];
@@ -659,9 +608,8 @@ pub(super) fn build_artifact_target_groups(
 
     unique_targets
         .into_iter()
-        .map(|label| ArtifactBuildGroup {
+        .map(|label| ImageBuildGroup {
             build_target_label: label.clone(),
-            cache_target_label: label.clone(),
             target_labels: vec![label.clone()],
             display_target_label: Some(label),
         })

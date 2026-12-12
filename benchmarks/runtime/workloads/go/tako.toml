@@ -1,0 +1,10 @@
+name = "bench-go"
+runtime = "go"
+main = "go-http"
+
+[build]
+run = "CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o go-http main.go"
+
+[envs.production]
+route = "bench-go.example.com"
+servers = ["prod"]

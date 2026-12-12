@@ -1,104 +1,70 @@
 use super::super::remote::run_task_tree_deploy_step;
 use super::super::remote::run_task_tree_deploy_step_with_detail_and_error_cleanup;
 use super::*;
-use crate::config::ServerTarget;
 use crate::ui;
 use std::time::Duration;
 
-fn sample_shared_build_group() -> ArtifactBuildGroup {
-    ArtifactBuildGroup {
-        build_target_label: "linux-aarch64-glibc".to_string(),
-        cache_target_label: SHARED_CONTAINER_CACHE_TARGET_LABEL.to_string(),
-        target_labels: vec!["linux-aarch64-glibc".to_string()],
+fn sample_shared_build_group() -> ImageBuildGroup {
+    ImageBuildGroup {
+        build_target_label: "linux/amd64".to_string(),
+        target_labels: vec!["linux/amd64".to_string()],
         display_target_label: None,
     }
 }
 
-fn sample_multi_build_groups() -> Vec<ArtifactBuildGroup> {
+fn sample_multi_build_groups() -> Vec<ImageBuildGroup> {
     vec![
-        ArtifactBuildGroup {
-            build_target_label: "linux-aarch64-glibc".to_string(),
-            cache_target_label: "linux-aarch64-glibc".to_string(),
-            target_labels: vec!["linux-aarch64-glibc".to_string()],
-            display_target_label: Some("linux-aarch64-glibc".to_string()),
+        ImageBuildGroup {
+            build_target_label: "linux/amd64".to_string(),
+            target_labels: vec!["linux/amd64".to_string()],
+            display_target_label: Some("linux/amd64".to_string()),
         },
-        ArtifactBuildGroup {
-            build_target_label: "linux-x86_64-glibc".to_string(),
-            cache_target_label: "linux-x86_64-glibc".to_string(),
-            target_labels: vec!["linux-x86_64-glibc".to_string()],
-            display_target_label: Some("linux-x86_64-glibc".to_string()),
+        ImageBuildGroup {
+            build_target_label: "linux/arm64".to_string(),
+            target_labels: vec!["linux/arm64".to_string()],
+            display_target_label: Some("linux/arm64".to_string()),
         },
     ]
 }
 
 #[test]
-fn build_artifact_target_groups_unifies_targets_when_requested() {
+fn build_image_target_groups_unifies_targets_when_requested() {
     let server_targets = vec![
-        (
-            "a".to_string(),
-            ServerTarget {
-                arch: "x86_64".to_string(),
-                libc: "glibc".to_string(),
-            },
-        ),
-        (
-            "b".to_string(),
-            ServerTarget {
-                arch: "aarch64".to_string(),
-                libc: "glibc".to_string(),
-            },
-        ),
+        ("a".to_string(), "linux/amd64".to_string()),
+        ("b".to_string(), "linux/arm64".to_string()),
     ];
 
-    let groups = build_artifact_target_groups(&server_targets, true);
+    let groups = build_image_target_groups(&server_targets, true);
     assert_eq!(
         groups,
-        vec![ArtifactBuildGroup {
-            build_target_label: "linux-aarch64-glibc".to_string(),
-            cache_target_label: SHARED_CONTAINER_CACHE_TARGET_LABEL.to_string(),
-            target_labels: vec![
-                "linux-aarch64-glibc".to_string(),
-                "linux-x86_64-glibc".to_string()
-            ],
+        vec![ImageBuildGroup {
+            build_target_label: "linux/amd64".to_string(),
+            target_labels: vec!["linux/amd64".to_string(), "linux/arm64".to_string()],
             display_target_label: None,
         }]
     );
 }
 
 #[test]
-fn build_artifact_target_groups_keeps_per_target_groups_when_not_unified() {
+fn build_image_target_groups_keeps_per_target_groups_when_not_unified() {
     let server_targets = vec![
-        (
-            "a".to_string(),
-            ServerTarget {
-                arch: "x86_64".to_string(),
-                libc: "glibc".to_string(),
-            },
-        ),
-        (
-            "b".to_string(),
-            ServerTarget {
-                arch: "aarch64".to_string(),
-                libc: "glibc".to_string(),
-            },
-        ),
+        ("a".to_string(), "linux/amd64".to_string()),
+        ("b".to_string(), "linux/arm64".to_string()),
     ];
 
-    let groups = build_artifact_target_groups(&server_targets, false);
+    let groups = build_image_target_groups(&server_targets, false);
     assert_eq!(
         groups,
         vec![
-            ArtifactBuildGroup {
-                build_target_label: "linux-aarch64-glibc".to_string(),
-                cache_target_label: "linux-aarch64-glibc".to_string(),
-                target_labels: vec!["linux-aarch64-glibc".to_string()],
-                display_target_label: Some("linux-aarch64-glibc".to_string()),
+            ImageBuildGroup {
+                build_target_label: "linux/amd64".to_string(),
+                target_labels: vec!["linux/amd64".to_string()],
+                display_target_label: Some("linux/amd64".to_string()),
             },
-            ArtifactBuildGroup {
-                build_target_label: "linux-x86_64-glibc".to_string(),
-                cache_target_label: "linux-x86_64-glibc".to_string(),
-                target_labels: vec!["linux-x86_64-glibc".to_string()],
-                display_target_label: Some("linux-x86_64-glibc".to_string()),
+            ImageBuildGroup {
+                build_target_label: "linux/arm64".to_string(),
+                target_labels: vec!["linux/arm64".to_string()],
+                display_target_label: Some("linux/arm64".to_string()),
             },
         ]
     );
@@ -136,8 +102,8 @@ fn deploy_task_tree_initial_lines_include_multi_target_builds_and_multi_server_c
     let lines = ui::render_plain_lines(&build_deploy_tree(&snapshot));
 
     assert!(lines.iter().any(|line| line == "Building…"));
-    assert!(lines.iter().any(|line| line == "  □ linux-aarch64-glibc…"));
-    assert!(lines.iter().any(|line| line == "  □ linux-x86_64-glibc…"));
+    assert!(lines.iter().any(|line| line == "  □ linux/amd64…"));
+    assert!(lines.iter().any(|line| line == "  □ linux/arm64…"));
     assert!(lines.iter().any(|line| line == "Deploying to prod-a…"));
     assert!(lines.iter().any(|line| line == "Deploying to prod-b…"));
     assert_eq!(
@@ -200,42 +166,6 @@ fn deploy_task_tree_marks_build_as_running_before_build_steps_start() {
             .iter()
             .all(|child| matches!(child.state, TaskState::Pending))
     );
-}
-
-#[test]
-fn deploy_task_tree_cache_hit_appends_completed_cached_artifact_step() {
-    let controller =
-        DeployTaskTreeController::new(&["prod-a".to_string()], &[sample_shared_build_group()]);
-
-    controller.skip_build_step("shared target", "build-artifact", "skipped");
-    controller.skip_build_step("shared target", "package-artifact", "skipped");
-    controller.append_cached_artifact_step("shared target", Some("72 MB".to_string()));
-    controller.succeed_build_target("shared target", Some("72 MB (cached)".to_string()));
-
-    let snapshot = controller.snapshot();
-    let cached_step = snapshot
-        .builds
-        .iter()
-        .find_map(|task| task.find(&build_task_step_id("shared target", "use-cached-artifact")))
-        .unwrap();
-    assert!(matches!(cached_step.state, TaskState::Succeeded { .. }));
-    let lines = ui::render_plain_lines(&build_deploy_tree(&snapshot));
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("■ Built") && line.contains("72 MB (cached)")),
-        "built line should show detail: {lines:?}"
-    );
-    let built_index = lines
-        .iter()
-        .position(|line| line.starts_with("■ Built"))
-        .unwrap();
-    assert_eq!(lines.get(built_index + 1), Some(&String::new()));
-    assert_eq!(
-        lines.get(built_index + 2),
-        Some(&"Deploying to prod-a…".to_string())
-    );
-    assert_eq!(lines.last(), Some(&"  □ Finalizing…".to_string()));
 }
 
 #[test]
@@ -479,7 +409,7 @@ fn deploy_task_tree_build_failure_aborts_deploy_work() {
         DeployTaskTreeController::new(&["prod-a".to_string()], &[sample_shared_build_group()]);
 
     controller.mark_deploy_step_running("prod-a", "connecting");
-    controller.fail_build_step("shared target", "build-artifact", "Local build failed");
+    controller.fail_build_step("shared target", "build-image", "Local build failed");
     controller.fail_build_target("shared target", "Local build failed");
     controller.cancel_pending_build_children("shared target");
     controller.abort_incomplete("Aborted");

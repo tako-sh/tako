@@ -28,7 +28,7 @@ route = "start.example.com"
 servers = ["prod"]
 ```
 
-Keep the React plugin after `tanstackStart()`. The Tako preset supplies `main = "dist/server/tako-entry.mjs"`, `assets = ["dist/client"]`, and the Vite dev command. Keep a `build` script that runs `vite build`; no manual server entry override is needed for this output layout.
+Keep the React plugin after `tanstackStart()`. The Tako preset supplies `main = "dist/server/tako-entry.mjs"`, `assets = ["dist/client"]`, and the Vite dev command. Keep a `build` script that runs `vite build`. The generated Bun image compiles the emitted server entry with the SDK and copies the client assets into `/tako-public`.
 
 The Tako plugin wraps the compiled fetch-compatible server entry, preserves internal status/auth endpoints, externalizes the server SDK, and reports dev readiness. It initializes the server runtime for [Secrets](/secrets/), [Stores](/stores/), and [Workflows](/workflows/). Keep server SDK access out of client components.
 

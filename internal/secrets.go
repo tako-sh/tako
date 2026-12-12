@@ -10,6 +10,7 @@ import (
 )
 
 const BootstrapDataEnv = "TAKO_BOOTSTRAP_DATA"
+const bootstrapMount = "/run/tako-bootstrap.json"
 
 // Bootstrap is the envelope delivered on fd 3 by tako-server.
 //
@@ -17,8 +18,8 @@ const BootstrapDataEnv = "TAKO_BOOTSTRAP_DATA"
 // Host:<app>.tako traffic. Secrets are the user-configured secrets
 // for this app. Native processes receive the envelope on fd 3 so it
 // is not inherited through env/args. Container processes receive the
-// same envelope through TAKO_BOOTSTRAP_DATA because fd 3 does not
-// cross the container boundary in v0.
+// same envelope through TAKO_BOOTSTRAP_DATA, inline or through a
+// read-only file mount for large payloads.
 type Bootstrap struct {
 	Token     string                        `json:"token"`
 	Secrets   map[string]string             `json:"secrets"`
@@ -57,11 +58,23 @@ func bootstrapFromRuntimeFd(fd int) *Bootstrap {
 }
 
 func bootstrapFromEnv() *Bootstrap {
+	return readContainerBootstrap(os.ReadFile)
+}
+
+func readContainerBootstrap(readFile func(string) ([]byte, error)) *Bootstrap {
 	data := os.Getenv(BootstrapDataEnv)
 	if data == "" {
 		return nil
 	}
 	clearBootstrapEnv()
+	if data == "file:"+bootstrapMount {
+		payload, err := readFile(bootstrapMount)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "tako: failed to read mounted bootstrap: %v\n", err)
+			os.Exit(1)
+		}
+		return parseBootstrap(payload, bootstrapMount)
+	}
 	return parseBootstrap([]byte(data), BootstrapDataEnv)
 }
 

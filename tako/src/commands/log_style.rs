@@ -75,7 +75,6 @@ fn scope_gradient(scope: &str) -> Option<&'static [(u8, u8, u8)]> {
 fn runtime_gradient(runtime: &str) -> Option<&'static [(u8, u8, u8)]> {
     match runtime {
         "bun" => Some(&[(251, 240, 223), (244, 113, 181)]),
-        "node" => Some(&[(60, 135, 58), (140, 200, 75)]),
         "go" => Some(&[(0, 173, 216), (93, 201, 226)]),
         _ => None,
     }

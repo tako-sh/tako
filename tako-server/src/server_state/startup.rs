@@ -223,7 +223,7 @@ impl ServerState {
             }));
         }
 
-        if tokio::runtime::Handle::try_current().is_ok() {
+        if !runtime.standby && tokio::runtime::Handle::try_current().is_ok() {
             workflows
                 .start_socket()
                 .map_err(|error| StateStoreError::InvalidData(error.to_string()))?;
@@ -249,6 +249,8 @@ impl ServerState {
             drain_activity,
             standby_lock: parking_lot::Mutex::new(standby_lock),
             drain_observer_started: AtomicBool::new(false),
+            image_gc_pending: Arc::new(AtomicBool::new(false)),
+            retiring: AtomicBool::new(false),
             proxy_requests,
             server_mode: AsyncRwLock::new(server_mode),
             databases,
