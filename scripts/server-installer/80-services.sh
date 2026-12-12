@@ -1,5 +1,12 @@
 install_systemd_podman_runtime_unit() {
   tako_uid="$(id -u "$TAKO_USER")"
+  # Rootless containers run in the service account's user manager. Many
+  # distributions delegate only memory and pids to that manager by default.
+  user_dropin="/etc/systemd/system/user@$tako_uid.service.d"
+  mkdir -p "$user_dropin"
+  printf '[Service]\nDelegate=cpu memory pids\n' > "$user_dropin/60-tako-podman.conf"
+  chmod 0644 "$user_dropin/60-tako-podman.conf"
+  systemctl daemon-reload
   # Keep the service account's runtime directory across its last SSH logout.
   # The reset helper must only undo linger enabled by this installer.
   if need_cmd loginctl && [ "$(loginctl show-user --property=Linger --value "$TAKO_USER" 2>/dev/null || true)" != yes ]; then
@@ -10,11 +17,34 @@ install_systemd_podman_runtime_unit() {
       echo "warning: could not enable lingering for rootless Podman user $TAKO_USER" >&2
     fi
   fi
+  cat > /usr/local/libexec/tako/check-podman <<'PY'
+#!/usr/bin/python3 -I
+import grp
+import json
+import os
+import subprocess
+
+host = json.loads(subprocess.check_output(
+    ['podman', '--runtime=crun', 'info', '--format=json']))['host']
+checks = {
+    'rootless Podman': host.get('security', {}).get('rootless'),
+    'crun': host.get('ociRuntime', {}).get('name') == 'crun',
+    'Netavark': host.get('networkBackend') == 'netavark',
+    'Aardvark DNS': host.get('networkBackendInfo', {}).get('dns', {}).get('path'),
+    'cgroup v2': host.get('cgroupVersion') == 'v2',
+    'systemd cgroup manager': host.get('cgroupManager') == 'systemd',
+    'tako-app group': grp.getgrnam('tako-app').gr_gid in os.getgroups(),
+}
+missing = [name for name, available in checks.items() if not available]
+if missing:
+    raise SystemExit('Missing application runtime prerequisites: ' + ', '.join(missing))
+PY
+  chmod 0755 /usr/local/libexec/tako/check-podman
   cat > /etc/systemd/system/tako-podman-runtime.service <<EOF
 [Unit]
 Description=Tako Rootless Podman Namespace
-Wants=user-runtime-dir@$tako_uid.service
-After=user-runtime-dir@$tako_uid.service
+Requires=user@$tako_uid.service
+After=user@$tako_uid.service
 
 [Service]
 Type=oneshot
@@ -22,9 +52,15 @@ RemainAfterExit=yes
 User=$TAKO_USER
 Group=$TAKO_USER
 SupplementaryGroups=tako-app
-TimeoutStartSec=15s
+Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+Delegate=yes
+TimeoutStartSec=60s
+ExecStartPre=/usr/local/libexec/tako/check-podman
+# Verify the user manager accepts scopes from a system service before deploy.
+ExecStartPre=systemd-run --user --scope --quiet --collect -- /usr/bin/true
 # Keep Podman's pause process alive for CLI calls from the capability-bounded server.
-ExecStart=podman unshare /bin/true
+ExecStart=podman unshare --rootless-netns nft list tables
 EOF
   chmod 0644 /etc/systemd/system/tako-podman-runtime.service
 }
@@ -36,7 +72,7 @@ install_systemd_service_unit() {
 [Unit]
 Description=Tako Server
 After=network.target tako-podman-runtime.service
-Wants=tako-podman-runtime.service
+Requires=tako-podman-runtime.service
 $TAKO_NETWORK_UNIT_ARGS
 
 [Service]
@@ -48,6 +84,10 @@ Group=$TAKO_USER
 # DAC_READ_SEARCH stays bounding-only for PAM shadow reads by those helpers.
 NoNewPrivileges=false
 SupplementaryGroups=tako-app
+Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+Environment=TAKO_PODMAN_USER_SCOPE=1
+Delegate=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -71,7 +111,7 @@ install_systemd_standby_unit() {
 [Unit]
 Description=Tako Server Standby
 After=network.target tako-podman-runtime.service
-Wants=tako-podman-runtime.service
+Requires=tako-podman-runtime.service
 $TAKO_NETWORK_UNIT_ARGS
 
 [Service]
@@ -81,6 +121,10 @@ User=$TAKO_USER
 Group=$TAKO_USER
 NoNewPrivileges=false
 SupplementaryGroups=tako-app
+Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+Environment=TAKO_PODMAN_USER_SCOPE=1
+Delegate=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -125,7 +169,7 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
     echo 'This server is already enrolled. Using its existing network membership.'
     systemctl enable tako-server
     if systemctl is-active --quiet tako-server; then
-      # Restart also replaces children started under the previous security policy.
+      # Leave the independent Podman runtime and existing user scopes running.
       echo "Restarting tako-server service"
       systemctl restart tako-server
       echo "OK tako-server restarted with updated service settings"

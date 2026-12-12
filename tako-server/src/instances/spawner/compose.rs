@@ -3,7 +3,11 @@ use super::*;
 impl Spawner {
     /// Reconcile the committed stack once, adopting every HTTP replica. Used
     /// at startup, after health failures, and to restore a failed deployment.
-    pub(crate) async fn reconcile_compose(&self, app: &App) -> Result<(), InstanceError> {
+    pub(crate) async fn reconcile_compose(
+        &self,
+        app: &App,
+        cold_start: bool,
+    ) -> Result<(), InstanceError> {
         let mut config = app.config.read().clone();
         let runtime = crate::compose_runtime::for_config(&config)
             .map_err(InstanceError::HealthCheckFailed)?;
@@ -18,10 +22,11 @@ impl Spawner {
         let mut attached = Vec::new();
         let mut adopted_ids = std::collections::BTreeSet::new();
         let result: Result<(), InstanceError> = async {
-            rollout
-                .apply()
-                .await
-                .map_err(InstanceError::HealthCheckFailed)?;
+            if cold_start {
+                rollout.restore_after_shutdown().await
+            } else {
+                rollout.apply().await
+            }.map_err(InstanceError::HealthCheckFailed)?;
             for web in rollout.ingresses() {
                 let mut adopted = false;
                 for instance in &old {
@@ -39,6 +44,9 @@ impl Spawner {
                 }
                 if adopted {
                     continue;
+                }
+                if cold_start {
+                    tracing::info!(app = %app.name(), service = %web.service, port = ?web.port, "Checking restored Compose ingress");
                 }
                 let instance = app.allocate_compose_instance(&runtime, &web.service);
                 attached.push(instance.clone());

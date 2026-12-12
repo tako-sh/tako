@@ -2,6 +2,17 @@
 
 use serde::{Deserialize, Serialize};
 
+pub const TAKO_RELEASE_ROLE: &str = "TAKO_RELEASE_ROLE";
+
+/// Worker group launched with an entrypoint override in the release image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerWorker {
+    pub command: Vec<String>,
+    pub workers: u32,
+    pub concurrency: u32,
+}
+
 /// Validate a standalone container image and return its registry name.
 pub fn validate_registry_image(reference: &str) -> Result<&str, String> {
     let name = reference.strip_prefix("docker://").unwrap_or(reference);

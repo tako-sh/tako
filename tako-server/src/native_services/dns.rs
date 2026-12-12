@@ -257,6 +257,88 @@ async fn answer(
     encode(&response(&query, ResponseCode::Refused), udp, limit)
 }
 
+/// Only the Podman namespace relay can reach this listener. Its one-query
+/// envelope carries a transport byte followed by ordinary DNS-over-TCP framing.
+#[cfg(target_os = "linux")]
+pub async fn serve_compose_dns(
+    directory: Arc<RwLock<ServiceDirectory>>,
+    path: &std::path::Path,
+    gateway: Ipv4Addr,
+    read_upstreams: impl Fn() -> Vec<IpAddr>,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    let read_view = || {
+        let upstreams = read_upstreams();
+        if upstreams.len() > 3
+            || upstreams.iter().any(|ip| {
+                !valid_upstream(*ip)
+                    || ip.to_canonical() == IpAddr::V4(gateway)
+                    || directory
+                        .read()
+                        .view
+                        .as_ref()
+                        .is_some_and(|v| v.peers.contains(ip))
+            })
+        {
+            return Err(io::Error::other("invalid Compose DNS upstream"));
+        }
+        Ok(DnsView::Compose { gateway, upstreams })
+    };
+    // A host may have only a loopback stub. Keep authoritative .tako answers
+    // available while public queries return SERVFAIL and we retry discovery.
+    let mut view = read_view()?;
+    let needs_upstreams =
+        |view: &DnsView| matches!(view, DnsView::Compose { upstreams, .. } if upstreams.is_empty());
+    if needs_upstreams(&view) {
+        tracing::warn!(
+            "Compose DNS is answering private names only until a host nameserver is available"
+        );
+    }
+    let mut retry = tokio::time::interval(Duration::from_secs(2));
+    retry.reset();
+    let uid = unsafe { libc::geteuid() };
+    // The agent holds its exclusive lock and has already verified the directory.
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if !metadata.file_type().is_socket() || metadata.uid() != uid {
+            return Err(io::Error::other("foreign DNS relay socket"));
+        }
+        std::fs::remove_file(path)?;
+    }
+    let listener = tokio::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let mut jobs = JoinSet::new();
+    while !*shutdown.borrow() {
+        tokio::select! {
+            changed = shutdown.changed() => { if changed.is_err() { break; } }
+            _ = retry.tick(), if needs_upstreams(&view) => { view = read_view()?; }
+            _ = jobs.join_next(), if !jobs.is_empty() => {}
+            result = listener.accept(), if jobs.len() < CONNECTIONS => {
+                let (mut stream, _) = result?;
+                if !stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) { continue; }
+                let (directory, view) = (directory.clone(), view.clone());
+                jobs.spawn(async move {
+                    let _ = tokio::time::timeout(TIMEOUT, async {
+                        let udp = match stream.read_u8().await? {
+                            0 => false, 1 => true,
+                            _ => return Err(io::Error::other("invalid DNS transport")),
+                        };
+                        let length = usize::from(stream.read_u16().await?);
+                        if length > MAX_QUERY { return Err(io::Error::other("DNS query too large")); }
+                        let mut query = vec![0; length];
+                        stream.read_exact(&mut query).await?;
+                        let reply = answer(&query, &directory, &view, udp).await?;
+                        stream.write_u16(reply.len() as u16).await?;
+                        stream.write_all(&reply).await
+                    }).await;
+                });
+            }
+        }
+    }
+    jobs.shutdown().await;
+    std::fs::remove_file(path)
+}
+
 pub async fn serve_dns(
     directory: Arc<RwLock<ServiceDirectory>>,
     bind: SocketAddr,
@@ -266,21 +348,10 @@ pub async fn serve_dns(
     if bind.ip().is_unspecified() {
         return Err(io::Error::other("DNS requires an exact private address"));
     }
-    if let DnsView::Compose { gateway, upstreams } = &view
-        && (bind.ip() != IpAddr::V4(*gateway)
-            || upstreams.is_empty()
-            || upstreams.len() > 3
-            || upstreams.iter().any(|ip| {
-                !valid_upstream(*ip)
-                    || ip.to_canonical() == bind.ip().to_canonical()
-                    || directory
-                        .read()
-                        .view
-                        .as_ref()
-                        .is_some_and(|v| v.peers.contains(ip))
-            }))
-    {
-        return Err(io::Error::other("invalid Compose DNS gateway or upstream"));
+    if !matches!(view, DnsView::Native) {
+        return Err(io::Error::other(
+            "Compose DNS requires an authenticated relay",
+        ));
     }
     let tcp = TcpListener::bind(bind).await?;
     let bind = tcp.local_addr()?;
@@ -297,17 +368,17 @@ pub async fn serve_dns(
             result = udp.recv_from(&mut buffer) => {
                 let (length, peer) = result?;
                 if length > MAX_QUERY || jobs.len() >= CONNECTIONS
-                    || !directory.read().admits_dns(bind.ip(), peer.ip(), now()) { continue; }
+                    || !directory.read().admits(bind.ip(), peer.ip(), now()) { continue; }
                 let query = buffer[..length].to_vec();
                 let (directory, view, udp) = (directory.clone(), view.clone(), udp.clone());
                 jobs.spawn(async move {
                     if let Ok(Ok(reply)) = tokio::time::timeout(TIMEOUT, answer(&query, &directory, &view, true)).await
-                        && directory.read().admits_dns(bind.ip(), peer.ip(), now()) { let _ = udp.send_to(&reply, peer).await; }
+                        && directory.read().admits(bind.ip(), peer.ip(), now()) { let _ = udp.send_to(&reply, peer).await; }
                 });
             }
             result = tcp.accept(), if jobs.len() < CONNECTIONS => {
                 let (mut stream, peer) = result?;
-                if !directory.read().admits_dns(bind.ip(), peer.ip(), now()) { continue; }
+                if !directory.read().admits(bind.ip(), peer.ip(), now()) { continue; }
                 let (directory, view) = (directory.clone(), view.clone());
                 jobs.spawn(async move {
                     let _ = tokio::time::timeout(TIMEOUT, async {
@@ -316,7 +387,7 @@ pub async fn serve_dns(
                         let mut query = vec![0; length];
                         stream.read_exact(&mut query).await?;
                         let reply = answer(&query, &directory, &view, false).await?;
-                        if !directory.read().admits_dns(bind.ip(), peer.ip(), now()) { return Ok(()); }
+                        if !directory.read().admits(bind.ip(), peer.ip(), now()) { return Ok(()); }
                         stream.write_u16(reply.len() as u16).await?;
                         stream.write_all(&reply).await
                     }).await;

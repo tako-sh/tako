@@ -16,15 +16,14 @@ runtime = "bun"
 preset = "tanstack-start"
 ```
 
-Supported built-in JavaScript aliases are:
+Bun supports these built-in aliases.
 
 | Preset           | Defaults                                                                                   |
 | ---------------- | ------------------------------------------------------------------------------------------ |
 | `vite`           | `dev = ["vite", "dev"]`                                                                    |
 | `tanstack-start` | `main = "dist/server/tako-entry.mjs"`, `assets = ["dist/client"]`, `dev = ["vite", "dev"]` |
-| `nextjs`         | `dev = ["next", "dev"]`. Production uses the generated entry inside a Node.js container.   |
 
-Go currently has a base runtime preset rather than framework-specific entries. Rust apps typically use an explicit native `start` command or container release flow.
+Go and Rust apps can use generated images without a framework preset. For [Node.js](/fetch-handler/) or [Next.js](/nextjs/), set `container = "Dockerfile"` and supply a local `dev` command.
 
 Do not use namespaced aliases such as `js/tanstack-start` in `tako.toml`. Choose the runtime with the top-level `runtime` field and keep `preset` runtime-local. `github:` preset references are not supported in project config.
 
@@ -56,7 +55,7 @@ GitHub preset fetches use `GH_TOKEN` when set, falling back to `GITHUB_TOKEN`.
 
 Preset `main` is used only when `tako.toml main` and the runtime manifest main field are missing. For JavaScript presets whose `main` is an index-style path, Tako checks existing root and `src/` index files before falling back to the preset path.
 
-Preset `assets` are merged with top-level `assets` and copied into deployed `public/` after build. Later asset roots overwrite earlier ones.
+Tako merges preset `assets` and top-level `assets` into the image under `/tako-public` after the build. Later asset roots overwrite earlier ones.
 
 Preset `dev` is used by `tako dev` unless a command is passed on the CLI or top-level `dev` overrides it. Set production build commands in `[build]` or `[[build_stages]]`. Bun runs the project’s build script when present, and Go builds the executable by default.
 
@@ -76,4 +75,4 @@ dev = ["vite", "dev"]
 dev = ["bun", "--bun", "./node_modules/.bin/vite", "dev"]
 ```
 
-Fields are optional. Use `main` only when the framework emits a stable server entrypoint. Use `assets` for directories that should be merged into deployed `public/`. Use `dev` when the framework needs a specific development server command.
+Fields are optional. Use `main` only when the framework emits a stable server entrypoint. Use `assets` for directories that should be merged into the public asset directory. Use `dev` when the framework needs a specific development server command.

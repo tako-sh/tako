@@ -1,12 +1,11 @@
-//! Validate source references before Compose may read files, then validate the
-//! normalized model again before it can reach the privileged Docker socket.
+//! Validate the release before capture, then recheck the normalized production model.
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub(crate) fn validate_source(
     model: &Value,
-    root: &Path,
+    _root: &Path,
     env: Option<&HashMap<String, String>>,
 ) -> Result<(), String> {
     let object = model.as_object().ok_or("Compose must be an object")?;
@@ -23,8 +22,12 @@ pub(crate) fn validate_source(
     validate_resources(model, true, env)?;
     for kind in ["configs", "secrets"] {
         for resource in model[kind].as_object().into_iter().flat_map(|v| v.values()) {
-            if let Some(file) = resource.get("file") {
-                source_path(file, root, root, "config/secret file")?;
+            if resource.get("file").is_some()
+                || resource.get("environment").is_some() == resource.get("content").is_some()
+            {
+                return Err(format!(
+                    "Compose {kind} require exactly one environment or content source in image releases"
+                ));
             }
         }
     }
@@ -34,32 +37,39 @@ pub(crate) fn validate_source(
     {
         validate_service(name, service)?;
         validate_image_only(name, service)?;
-        if let Some(files) = service.get("env_file") {
-            let files = files
-                .as_array()
-                .cloned()
-                .unwrap_or_else(|| vec![files.clone()]);
-            for file in files {
-                source_path(file.get("path").unwrap_or(&file), root, root, "env_file")?;
-            }
+        if service.get("env_file").is_some() {
+            return Err("Compose image releases require environment instead of env_file".into());
         }
         for volume in service["volumes"].as_array().into_iter().flatten() {
-            if let Some(short) = volume.as_str() {
-                let parts: Vec<_> = short.split(':').collect();
-                if parts.len() > 1
-                    && (parts[0].starts_with('.')
-                        || parts[0].starts_with('/')
-                        || parts[0].contains('$')
-                        || parts[0].contains('/'))
-                {
-                    source_path(&Value::String(parts[0].into()), root, root, "bind mount")?;
-                }
-            } else if volume["type"] == "bind" {
-                source_path(&volume["source"], root, root, "bind mount")?;
+            if volume["type"] == "bind"
+                || volume.as_str().is_some_and(|s| {
+                    s.split_once(':')
+                        .is_some_and(|(source, _)| crate::production::identifier(source).is_err())
+                })
+            {
+                return Err(
+                    "Compose image releases require named volumes or tmpfs instead of bind mounts"
+                        .into(),
+                );
             }
         }
     }
     Ok(())
+}
+
+/// Check every path the user can mount over the SDK socket and data.
+pub(crate) fn mount_targets(service: &Value) -> impl Iterator<Item = &str> {
+    ["volumes", "configs", "secrets"]
+        .into_iter()
+        .flat_map(|kind| service[kind].as_array().into_iter().flatten())
+        .filter_map(|v| v["target"].as_str())
+        .chain(
+            service["tmpfs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str()?.split(':').next()),
+        )
 }
 
 /// Variables Tako owns in every `sdk: true` service.
@@ -71,8 +81,12 @@ pub(crate) const SDK_RESERVED_ENV: &[&str] = &[
     "TAKO_BUILD",
     "TAKO_COMPOSE_SERVICE",
 ];
-/// Paths Tako mounts into every `sdk: true` service.
-pub(crate) const SDK_MOUNTS: &[&str] = &[crate::SDK_SOCKET_MOUNT, crate::SDK_DATA_MOUNT];
+/// Paths reserved for the runtime, including the optional bootstrap file.
+pub(crate) const SDK_MOUNTS: &[&str] = &[
+    crate::SDK_SOCKET_MOUNT,
+    crate::SDK_DATA_MOUNT,
+    tako_core::bootstrap::CONTAINER_BOOTSTRAP_PATH,
+];
 
 /// Tako owns the runtime contract of `x-tako` services: a service cannot set
 /// it itself or mount over it.
@@ -110,14 +124,11 @@ pub(crate) fn validate_tako_services(
                 }
             }
         }
-        for volume in service["volumes"].as_array().into_iter().flatten() {
-            let Some(target) = volume["target"].as_str() else {
-                continue;
-            };
+        for target in mount_targets(service) {
             for mount in SDK_MOUNTS {
                 if Path::new(target).starts_with(mount) || Path::new(mount).starts_with(target) {
                     return Err(format!(
-                        "Compose service '{name}' is marked sdk: true; its volumes must not overlap the managed {mount} mount"
+                        "Compose service '{name}' is marked sdk: true; its mounts must not overlap the managed {mount} mount"
                     ));
                 }
             }
@@ -350,57 +361,6 @@ pub(crate) fn validate_image_only(name: &str, service: &Value) -> Result<(), Str
     Ok(())
 }
 
-fn source_path(value: &Value, base: &Path, root: &Path, kind: &str) -> Result<PathBuf, String> {
-    checked_path(value, base, root, kind, true)
-}
-
-pub(crate) fn validate_resource_files(model: &Value, root: &Path) -> Result<(), String> {
-    for kind in ["configs", "secrets"] {
-        for resource in model[kind].as_object().into_iter().flat_map(|v| v.values()) {
-            if let Some(path) = resource.get("file") {
-                checked_path(path, root, root, "config/secret file", false)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn checked_path(
-    value: &Value,
-    base: &Path,
-    root: &Path,
-    kind: &str,
-    source: bool,
-) -> Result<PathBuf, String> {
-    let path = value
-        .as_str()
-        .ok_or_else(|| format!("Compose {kind} requires a file path"))?;
-    if source
-        && (Path::new(path).is_absolute()
-            || path.contains('$')
-            || path.starts_with('~')
-            || path.contains('\\')
-            || path.contains("://"))
-    {
-        return Err(format!(
-            "Compose {kind} must be a literal relative path inside the app directory"
-        ));
-    }
-    let path = base.join(path).canonicalize().map_err(|_| {
-        if source {
-            format!(
-                "Cannot read Compose {kind} '{path}'. Include this runtime path in [build].include."
-            )
-        } else {
-            format!("Cannot read Compose {kind} '{path}'")
-        }
-    })?;
-    if !path.starts_with(root.canonicalize().map_err(|e| e.to_string())?) {
-        return Err(format!("Compose {kind} must stay inside the app directory"));
-    }
-    Ok(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,6 +401,14 @@ mod tests {
             )
             .is_err()
         );
+        for mount in [
+            json!({"tmpfs":["/run/tako:ro"]}),
+            json!({"configs":[{"target":"/tako/data"}]}),
+            json!({"secrets":[{"target":"/run/tako/internal.sock"}]}),
+            json!({"configs":[{"target":"/run/tako-bootstrap.json"}]}),
+        ] {
+            assert!(check("worker", mount).is_err());
+        }
         for target in ["/run/tako", "/run", "/tako/data/cache", "/tako"] {
             let error = check(
                 "worker",

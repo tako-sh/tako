@@ -13,7 +13,8 @@ use crate::storage::StorageBinding;
 pub const PROTOCOL_VERSION: u32 = 0;
 pub const UPGRADE_RELOAD_MARKER_FILE: &str = ".upgrade-reload";
 pub const MANAGEMENT_AUTH_NAMESPACE: &str = "tako-management-rpc-v0";
-pub const MAX_RELEASE_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_RELEASE_IMAGES_BYTES: u64 = 512 * 1024 * 1024;
+pub const RELEASE_IMAGES_MEDIA_TYPE: &str = "application/vnd.tako.release-images";
 /// Operations on the authenticated caller's server-local cache.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
@@ -111,19 +112,21 @@ pub fn management_auth_message(timestamp: &str, nonce: &str, body: &[u8]) -> Vec
     message
 }
 
-pub fn release_artifact_upload_auth_body(
+pub fn release_images_upload_auth_body(
     app: &str,
     version: &str,
     size_bytes: u64,
+    expanded_size: u64,
     sha256_hex: &str,
 ) -> Vec<u8> {
-    format!("release_artifact_upload\n{app}\n{version}\n{size_bytes}\n{sha256_hex}").into_bytes()
+    format!("release_images_upload\n{app}\n{version}\n{size_bytes}\n{expanded_size}\n{sha256_hex}")
+        .into_bytes()
 }
 
-/// Allow five minutes plus six seconds per started MiB of compressed data.
+/// Allow five minutes plus six seconds per started MiB of image data.
 /// Bound the total even if an unauthenticated sender advertises a larger size.
-pub fn release_artifact_upload_timeout(size_bytes: u64) -> std::time::Duration {
-    let size = size_bytes.min(MAX_RELEASE_ARTIFACT_BYTES);
+pub fn release_images_upload_timeout(size_bytes: u64) -> std::time::Duration {
+    let size = size_bytes.min(MAX_RELEASE_IMAGES_BYTES);
     std::time::Duration::from_secs(5 * 60 + 6 * size.div_ceil(1024 * 1024))
 }
 
@@ -145,6 +148,8 @@ pub struct ReleaseUploadPlan {
     pub path: String,
     pub upload_required: bool,
     pub preparation_required: bool,
+    /// Uncompressed layer diff ID to stored Zstd byte length in this deployment.
+    pub cached_layers: std::collections::BTreeMap<String, u64>,
 }
 
 pub fn deployment_app_id(app_name: &str, env_name: &str) -> String {
@@ -171,7 +176,7 @@ pub enum Command {
     /// Query protocol version and supported capabilities.
     Hello { protocol_version: u32 },
 
-    /// Validate a native executable release or prepare its container image.
+    /// Prepare the images in a container or Compose release.
     /// Called before `Deploy`, which registers the app and starts its instances.
     PrepareRelease {
         app: String,
@@ -186,8 +191,8 @@ pub enum Command {
         force: bool,
     },
 
-    /// Plan a release artifact upload. Returns the server-side release path and
-    /// whether the artifact still needs to be uploaded.
+    /// Return the release path and whether its images still need to be uploaded.
+    #[serde(rename = "prepare_image_upload")]
     PrepareReleaseUpload { app: String, version: String },
 
     /// Validate and stage deploy metadata that the server must use before the
@@ -210,10 +215,10 @@ pub enum Command {
         force: bool,
     },
 
-    /// Clear staged deploy metadata without deleting the release artifact.
+    /// Clear staged deploy metadata without deleting the release images.
     CleanupPreparedDeploy { app: String, version: String },
 
-    /// Remove a partially uploaded/extracted release.
+    /// Remove a partially uploaded or prepared release.
     CleanupRelease { app: String, version: String },
 
     /// Point the app's current symlink at a successfully deployed release and
@@ -231,15 +236,10 @@ pub enum Command {
         app: String,
         version: String,
         path: String,
-        /// Native releases resolve their hook from app.json. Container and
-        /// Compose releases can supply their existing shell command.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        command_line: Option<String>,
         /// Non-secret env vars (matches the env that HTTP instances receive).
         #[serde(default)]
         vars: HashMap<String, String>,
-        /// The snapshot to resolve through [`Command::SecretsDigest`]. Native
-        /// hooks receive their bindings on fd 3.
+        /// The snapshot to resolve through [`Command::SecretsDigest`].
         #[serde(default)]
         secrets_digest: Option<String>,
         /// Storage declarations without credentials, resolved on the host.
@@ -1151,9 +1151,6 @@ pub struct ServerRuntimeInfo {
     pub pid: u32,
     pub arch: String,
     pub libc: String,
-    /// Standalone Bun target this host can execute, when supported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bun_executable_target: Option<String>,
     pub mode: UpgradeMode,
     #[serde(default)]
     pub process_started_at_unix_secs: Option<i64>,

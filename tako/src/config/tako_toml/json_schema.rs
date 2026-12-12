@@ -59,8 +59,9 @@ pub(super) fn generate() -> Value {
 
     let worker_count = json!({ "type": "integer", "minimum": 0, "maximum": u32::MAX });
     let base_workflow_properties = json!({
-        "workers": merge(worker_count.clone(), json!({ "description": "Number of always-on worker processes. `0` means scale-to-zero. Parsed, but does not yet control production supervision." })),
-        "concurrency": merge(worker_count, json!({ "description": "Max parallel task slots per worker. Parsed, but does not yet control production supervision." })),
+        "run": definitions["WorkflowWorkerConfig"]["properties"]["run"].clone(),
+        "workers": merge(worker_count.clone(), json!({ "description": "Number of always-on worker processes. `0` means scale-to-zero." })),
+        "concurrency": merge(worker_count, json!({ "description": "Max parallel task slots per worker." })),
     });
     let mut app_workflow_properties = base_workflow_properties.clone();
     app_workflow_properties["retention"] = json!({
@@ -108,20 +109,21 @@ pub(super) fn generate() -> Value {
         "schemas": merge(string_array("External `tako-schema.json` files or HTTP(S) URLs. File paths are relative to `tako.toml`. `tako gen` compiles them into native types."), json!({ "default": [] })),
         "runtime": {
             "type": "string",
-            "pattern": "^\\s*(bun|node|go)\\s*$",
-            "description": "Build and development adapter. Use `bun`, `node`, or `go` without a version suffix. Node production deploys through a container or Compose.",
-            "examples": ["bun", "node", "go"],
+            "pattern": "^\\s*(bun|go|rust)\\s*$",
+            "description": "Production image runtime. Use `bun`, `go`, or `rust` without a version suffix. For Node.js, set `container` to a Dockerfile path instead.",
+            "examples": ["bun", "go", "rust"],
         },
         "preset": {
             "type": "string",
             "pattern": "^[^:/]*\\S[^:/]*$",
-            "description": "Runtime-local preset alias such as `vite`, `tanstack-start`, or `nextjs`. Provides `main` and `assets` defaults.",
-            "examples": ["vite", "tanstack-start", "nextjs"],
+            "not": { "pattern": "^\\s*(node|nextjs)\\s*(@.*)?$" },
+            "description": "Runtime-local preset alias such as `vite` or `tanstack-start`. Provides `main` and `assets` defaults.",
+            "examples": ["vite", "tanstack-start"],
         },
         "main": {
             "type": "string",
             "pattern": NON_BLANK_PATTERN,
-            "description": "Project-relative source entry for Bun or executable path for Go and other native builds.",
+            "description": "JavaScript entry file, Go executable path or Cargo binary name.",
         },
         "app_root": {
             "type": "string",
@@ -133,7 +135,7 @@ pub(super) fn generate() -> Value {
             "type": "array",
             "items": { "type": "string" },
             "minItems": 1,
-            "description": "Native HTTP command. The first item is a path to a packaged executable relative to the project. Remaining items are literal arguments.",
+            "description": "Generated image command. The first item names the program. Remaining items are literal arguments.",
         },
         "assets": string_array("Additional asset directories merged into deployed `public/`, relative to the project root."),
         "container": {
@@ -145,16 +147,16 @@ pub(super) fn generate() -> Value {
             "description": "Prebuilt container image reference, such as `registry/name:tag`. `container`, `image`, and `[compose]` are mutually exclusive.",
         },
         "compose": merge(compose, json!({ "description": "Docker Compose application group on one server. Services with x-tako are apps; other services are managed only by Compose." })),
-        "container_options": merge(container_options, json!({ "description": "Container release options. Require `container` or `image`." })),
+        "container_options": merge(container_options, json!({ "description": "Runtime options for generated and explicit images." })),
         "release": {
             "type": "string",
-            "description": "One-shot release hook run on the leader before activation. Native releases use a packaged executable or a Bun hook module, followed by arguments. Can be overridden per environment.",
+            "description": "One-shot release hook run on the leader before activation. Use an image executable or a Bun hook module, followed by arguments. Can be overridden per environment.",
         },
-        "build": merge(build, json!({ "description": "Simple build and native artifact settings. Use `include` with either build mode. When using `[[build_stages]]`, set `run` and `exclude` on the individual stages." })),
+        "build": merge(build, json!({ "description": "Generated image build settings. Use `include` with either build mode. When using `[[build_stages]]`, set `run` and `exclude` on the individual stages." })),
         "build_stages": {
             "type": "array",
             "items": build_stage,
-            "description": "Multi-stage build, run in order. Use `[build].include` to add private runtime files to the native archive.",
+            "description": "Multi-stage build, run in order. Use `[build].include` to add private runtime files to the image.",
         },
         "workflows": { "$ref": "#/$defs/Workflows" },
         "images": merge(images, json!({ "description": "Public image optimizer allowlists. Each array replaces its default and must be non-empty." })),

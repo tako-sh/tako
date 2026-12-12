@@ -108,7 +108,6 @@ fn apply_release_runtime_to_config_sets_container_launch() {
             port: 3000
         }
     );
-    assert!(config.command.is_empty());
 }
 
 #[test]

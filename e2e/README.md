@@ -39,6 +39,8 @@ From repo root:
 ```bash
 just e2e e2e/fixtures/javascript/bun
 just e2e e2e/fixtures/javascript/channels-workflows
+just e2e e2e/fixtures/compose/sdk
+just e2e e2e/fixtures/javascript/node
 just e2e e2e/fixtures/javascript/nextjs
 just e2e e2e/fixtures/javascript/tanstack-start
 just e2e examples/go/basic
@@ -51,15 +53,37 @@ The runner disables CLI telemetry so local and CI test runs do not send usage st
 Both hosts run the installer locally and provide separate root-only, one-time token files to the runner. The workstation runs `tako network server add --token-stdin` with an empty SSH home, then verifies membership, management readiness, and signed drain/resume. An ephemeral fixture SSH key in a separate volume is used for harness diagnostics and host recovery.
 Server containers run systemd with privileged access and private cgroup namespaces so the production service lifecycle and cgroup limits can be exercised. No host cgroup filesystem is bind-mounted. A separate disposable administrator account exercises host recovery. App checks use the production `tako` account and its restricted sudo policy.
 
-Each test host also runs its own Docker Engine for Compose releases. The executor's Docker socket is not mounted into the test hosts. `E2E_PROXY_CA` optionally supplies a CA bundle for build and runtime downloads; in managed cloud sessions it defaults to `CODEX_PROXY_CERT`. Build trust is mounted through BuildKit secrets, with certificate verification enabled.
+The runner uses an isolated Docker builder. Both server fixtures run released images with rootless Podman and crun, including Compose services. The Node.js and Next.js fixtures build explicit Dockerfiles using the checked-out SDK and their own npm lockfiles. `E2E_PROXY_CA` optionally supplies a CA bundle for build and runtime downloads; in managed cloud sessions it defaults to `CODEX_PROXY_CERT`. Build trust is mounted through BuildKit secrets, with certificate verification enabled.
 
-The runner uses its proxy and CA settings to install JavaScript build dependencies. The Bun fixture publishes a secret while one network agent is stopped. It restarts the agent, deploys to both hosts, and checks that each app sees the secret at startup. The fixture blocks external egress on both target hosts before deploying and also checks the actual executable path, restart, scale-from-zero, failed hook and readiness rollouts, a missing helper, rollback, and a single hook invocation across both hosts.
+The runner uses its proxy and CA settings to install JavaScript build dependencies. The Bun fixture publishes a secret while one network agent is stopped. It restarts the agent, deploys to both hosts, and checks that each app sees the secret at startup. The fixture blocks external egress on both target hosts before deploying and also checks that the deployed PID 1 is the compiled `/usr/local/bin/tako-app` on Debian Bookworm with no Bun command, JS source or installed dependencies. It exercises restart, scale-from-zero, failed hook and readiness rollouts, a missing helper, rollback, and a single hook invocation across both hosts.
 
 The AlmaLinux image freezes DNF metadata after installing system dependencies. Enrollment runs the real installer against those packages. Container fixtures still use the network to obtain their images and in-container dependencies.
 
-The Bun + Redis example checks first deployment, service status, logs, code updates, server restart, explicit rollback, and recovery after a failed HTTP health check. The Redis counter must increase across every transition. `just test e2e` includes this example after the native fixtures.
+The Bun + Redis example checks first deployment, service status, logs, code updates, server restart, explicit rollback, and recovery after a failed HTTP health check. The Redis counter must increase across every transition. `just test e2e` includes this example after the generated-image fixtures.
 
-Additional Compose lifecycle tests can run directly on a development machine with Docker Compose 2.24.4 or newer:
+### Proxy and workload lifecycle
+
+The `javascript/channels-workflows` and `compose/sdk` fixtures run three checks on Ubuntu and AlmaLinux. Each records live Podman container IDs, PIDs, start timestamps and loopback ports for the HTTP and workflow processes. The Compose check also covers nginx and Redis. Each transition must preserve those values, complete a new SDK workflow, and deliver events to a new channel subscription.
+
+- **Graceful upgrade** uses the server upgrade lock, the real installer with `TAKO_RESTART_SERVICE=0`, the reload marker, the installed reload helper and the companion refresh. The test uses the same verified local build for both processes. It checks that systemd keeps the same service invocation while the primary PID changes and the predecessor exits. Every fresh HTTP connection must return the expected response during the installer refresh and handover.
+- **Service restart** runs the installed restart helper. The proxy may be briefly unavailable while systemd starts its replacement.
+- **Proxy crash** sends SIGKILL to the primary PID alone and waits for systemd to recover it. The runner never manually starts a replacement during this check.
+
+Ubuntu also tests recovery after losing an individual `rootlessport` listener while the proxy is stopped. Healthy peers must survive. Hosts using pasta’s own port forwarding skip this fault. A separate cold start stops every fixture container with the proxy offline, then checks that all processes start again and serve new work. The Docker hosts share the outer kernel, so neither check exercises a machine reboot.
+
+### Disposable VM reboot
+
+Use a dedicated Linux VM with the installed service, its default `tako` account and **one** deployed fixture. Use `standalone` for `e2e/fixtures/javascript/channels-workflows` or `compose` for `e2e/fixtures/compose/sdk`. Point a valid HTTPS hostname directly at this VM. Ensure no other host can claim the test workflows. From a workstation with Bash, GNU `timeout`, SSH, curl and jq, use a trusted SSH host alias with passwordless sudo access for the service account.
+
+```bash
+e2e/verify-host-reboot.sh standalone admin@disposable-vm https://cw.example.com
+```
+
+After the baseline succeeds, reboot the VM from its console. The script observes the host for five minutes. It requires a changed kernel boot ID, an active systemd service, fresh container start times, and a result from a newly enqueued workflow via HTTPS. A proxy restart alone cannot pass this check.
+
+### Production integration tests
+
+Production Compose tests use rootless Podman on Linux. Local development tests use Docker Compose 2.24.4 or newer.
 
 ```bash
 cargo test -p tako-compose -- --ignored --test-threads=1
@@ -68,11 +92,11 @@ cargo test -p tako-server --bin tako-server tests::compose_scaling -- --ignored 
 cargo test -p tako-cli --bin tako-dev-server tests::compose -- --ignored
 ```
 
-When running these tests inside a container, its temporary project paths and loopback must be shared with its Docker engine. These tests use unique projects and remove their own test volumes afterward.
+When running these tests inside a container, share its temporary project paths and loopback with the corresponding engine. These tests use unique projects and remove their own test volumes afterward.
 
 For `on_demand_integration` and `rolling_update_integration`, an installed disposable Linux host can set `TAKO_E2E_DISPOSABLE_HOST=1` and `TAKO_TEST_SERVER_WRAPPER=/workspace/e2e/docker/server/test-wrapper.sh`. Run the test executables as root with `--test-threads=1`, with Bun on the test runner's PATH to compile the executable fixtures. The wrapper installs the test binary with production capabilities, points the real isolation helper at each temporary data directory, and starts the service as `tako`. The fixture uploader reproduces the ownership of an SSH upload. The wrapper refuses to run outside a root Docker test container.
 
-On disposable GitHub Actions runners, `e2e/prepare-ci-host.sh` loads the host's WireGuard module and verifies interface creation and IPv6 addressing in a temporary network namespace. It also permits DAC reads in the host's `unix-chkpwd` AppArmor profile. That host profile attaches to AlmaLinux's PAM helper inside privileged containers, where the mode-000 shadow file needs this permission. The fixture check verifies sudo before and after the correction; production PAM policy, shadow permissions, and server capabilities are unchanged.
+On disposable GitHub Actions runners, `e2e/prepare-ci-host.sh` loads the host's WireGuard module and verifies interface creation and IPv6 addressing in a temporary network namespace. The runner's AppArmor profiles also apply inside the privileged AlmaLinux fixture. The script permits DAC reads by `unix-chkpwd` for the mode-000 shadow file and lets `pasta` receive SIGTERM from Podman during namespace teardown ([runner issue 15182](https://github.com/actions/runner-images/issues/15182)). These changes apply only to the disposable runner.
 
 The native host jobs also boot Ubuntu and AlmaLinux fixtures with systemd and run `e2e/docker/server/verify-native-helper.py`. This checks the installed helper's real socket, restricted service permissions, WireGuard configuration, IPv6 addressing, repeated reconciliation, isolation, removal, and temporary key-file cleanup before the Rust build finishes. WireGuard temporary configuration lives in the root-only `/etc/wireguard/tako` directory accepted by Ubuntu's default `wg` AppArmor profile.
 
@@ -91,11 +115,9 @@ Verify the standalone Bun SDK bootstraps using Bun 1.4.4 on Linux:
 ```sh
 bun run --filter tako.sh build
 python3 e2e/verify-bun-executable.py
-cargo test --locked -p tako-cli --bin tako native_bun_archive_loads_all_roles_with_server_code -- --ignored
 ```
 
-The Rust test builds a native archive with the CLI builder and validates its
-three executable roles with the server's manifest reader.
+The Bun deploy fixture checks the compiled executable inside the deployed image.
 
 Cargo registry and Git caches use the Docker volumes `tako-e2e-cargo-registry` and `tako-e2e-cargo-git`. The builder writes Cargo output under `.e2e-bin/build-target` and copies runnable binaries to `.e2e-bin/glibc`. Set `E2E_BIN_DIR` to move both.
 

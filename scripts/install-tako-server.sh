@@ -892,7 +892,44 @@ case "$action" in
       systemctl stop tako-server tako-server-standby
       systemctl disable tako-server tako-server-standby 2>/dev/null || true
       if [ -f /etc/systemd/system/tako-podman-runtime.service ]; then
+        # Detached containers outlive the server. Run cleanup as their owner
+        # before stopping the user runtime, even after a reboot or failed start.
+        tako_uid="$(id -u "$tako_user")"
+        runtime_dir="/run/user/$tako_uid"
+        systemctl start "user@$tako_uid.service"
+        runuser -u "$tako_user" -- env XDG_RUNTIME_DIR="$runtime_dir" \
+          DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" \
+          /usr/bin/python3 -I - <<'RESET_PODMAN'
+import json
+import subprocess
+
+def podman(*args):
+    return subprocess.check_output(['podman', *args], text=True)
+
+def batches(ids):
+    for start in range(0, len(ids), 128):
+        yield ids[start:start + 128]
+
+containers = podman('ps', '--all', '--quiet', '--no-trunc', '--filter=label=sh.tako.managed=true')
+for ids in batches(containers.split()):
+    podman('container', 'rm', '--force', '--ignore', '--', *ids)
+
+# Secret listing lacks labels. Inspect metadata only, including orphaned
+# secrets from interrupted creates. Never remove by name or prefix.
+for ids in batches(podman('secret', 'ls', '--quiet').split()):
+    metadata = json.loads(podman('secret', 'inspect', '--', *ids))
+    owned = [s['ID'] for s in metadata if (s['Spec'].get('Labels') or {}).get('sh.tako.managed') == 'true']
+    if owned:
+        podman('secret', 'rm', '--ignore', '--', *owned)
+
+# Only unused Tako bridges. Preserve named volumes and unrelated resources.
+for label in ('sh.tako.network', 'sh.tako.compose.project'):
+    podman('network', 'prune', '--force', '--filter=label=' + label)
+RESET_PODMAN
         systemctl stop tako-podman-runtime.service
+        if [ "$action" = implode ]; then
+          rm -f "/etc/systemd/system/user@$tako_uid.service.d/60-tako-podman.conf"
+        fi
       fi
       linger_owner=/usr/local/libexec/tako/podman-linger-owner
       if [ -f "$linger_owner" ] && [ "$(cat "$linger_owner")" = "$tako_user" ]; then
@@ -927,6 +964,13 @@ except Exception:
 RESET_NETWORKS
     fi
     if [ "$action" = implode ]; then
+      if [ -d /etc/containers/containers.rootless.conf.d ]; then
+        podman_conf="/etc/containers/containers.rootless.conf.d/$(id -u "$tako_user")/60-tako-network.conf"
+        if [ -f "$podman_conf" ] && [ ! -L "$podman_conf" ] &&
+           printf '%s\n' '# Managed by Tako' '[network]' 'default_rootless_network_cmd = "slirp4netns"' | cmp -s - "$podman_conf"; then
+          rm -f "$podman_conf"
+        fi
+      fi
       rm -f /etc/systemd/system/tako-server.service \
         /etc/systemd/system/tako-server-standby.service \
         /etc/systemd/system/tako-network-agent.service \
@@ -1101,7 +1145,7 @@ install_native_network() {
     cp "$native_source" "$tmp_extract/native-helper.py"
     native_source="$tmp_extract/native-helper.py"
   else
-    native_expected="dec4171b62505798759fc506f59501be2aabcd3a1ea5e9db7ef74cca68ae362d"
+    native_expected="dca5957bb69812d72be65be2c6f9a9adc74e4c8b392479f37fbd065698d657f1"
     native_source="$tmp_extract/scripts/tako-network-helper.py"
     if [ ! -f "$native_source" ] || [ -L "$native_source" ]; then
       native_source="$tmp_extract/native-helper.py"
@@ -1117,7 +1161,7 @@ import os
 import pwd
 uid = pwd.getpwnam('tako').pw_uid
 gid = pwd.getpwnam('tako').pw_gid
-for path in ('/opt/tako/networks', '/var/lib/tako-network-helper', '/var/lib/tako-network-helper/docker',
+for path in ('/opt/tako/networks', '/var/lib/tako-network-helper',
              '/etc/ssh/tako-network', '/etc/wireguard/tako'):
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -1446,32 +1490,89 @@ After=tako-network.target'
   echo 'OK native network agent installed; activation requires native-network.json and service-start mode.'
 }
 
-
 install_podman_runtime() {
-  if ! need_cmd podman; then
-    echo "Installing Podman runtime"
-    install_pkgs podman
+  # Minimal installations can omit the helpers recommended by Podman.
+  set --
+  if ! need_cmd podman; then set -- "$@" podman; fi
+  if ! need_cmd crun; then set -- "$@" crun; fi
+  podman_network_helper=pasta
+  if podman_needs_slirp4netns; then
+    podman_network_helper=slirp4netns
+    if ! need_cmd slirp4netns; then set -- "$@" slirp4netns; fi
+  elif ! need_cmd pasta; then
+    set -- "$@" passt
   fi
-  if ! need_cmd podman; then
-    echo "error: podman not found after installing package" >&2
+  for helper in netavark aardvark-dns; do
+    if ! need_cmd "$helper" && [ ! -x "/usr/libexec/podman/$helper" ] && [ ! -x "/usr/lib/podman/$helper" ]; then
+      set -- "$@" "$helper"
+    fi
+  done
+  if ! need_cmd newuidmap || ! need_cmd newgidmap; then
+    if need_cmd apt-get; then set -- "$@" uidmap
+    elif need_cmd dnf || need_cmd yum; then set -- "$@" shadow-utils
+    else set -- "$@" shadow
+    fi
+  fi
+  if need_cmd apt-get && [ "$SERVICE_MANAGER" = systemd ] && [ ! -e /usr/lib/systemd/user/dbus.socket ]; then
+    set -- "$@" dbus-user-session
+  fi
+  if [ "$SERVICE_MANAGER" = systemd ] && ! need_cmd runuser; then set -- "$@" util-linux; fi
+  if [ "$#" -gt 0 ]; then install_pkgs "$@"; fi
+  if [ "$SERVICE_MANAGER" = systemd ]; then
+    for dependency in systemd-run runuser; do
+      need_cmd "$dependency" || { echo "error: missing rootless Podman dependency: $dependency" >&2; exit 1; }
+    done
+  fi
+  for dependency in podman crun "$podman_network_helper" newuidmap newgidmap; do
+    need_cmd "$dependency" || { echo "error: missing rootless Podman dependency: $dependency" >&2; exit 1; }
+  done
+  if ! podman --version | awk '$1 == "podman" && $2 == "version" && int($3) >= 5 { found=1 } END { exit !found }'; then
+    echo "error: rootless application networking requires Podman 5 or newer" >&2
     exit 1
   fi
-  if need_cmd apt-get; then
-    # Minimal Debian and Ubuntu installations can omit Podman's recommended packages.
-    set --
-    if ! need_cmd newuidmap || ! need_cmd newgidmap; then
-      set -- "$@" uidmap
+}
+
+# Ubuntu 26.04's AppArmor profile prevents Podman from sending SIGTERM to
+# pasta when the last bridge user exits (https://bugs.launchpad.net/bugs/2154379).
+# Keep AppArmor intact and select Podman's other rootless network helper.
+podman_needs_slirp4netns() {
+  [ -r /etc/os-release ] && (
+    . /etc/os-release
+    [ "${ID:-}:${VERSION_ID:-}" = ubuntu:26.04 ]
+  )
+}
+
+podman_network_config() {
+  printf '%s\n' '# Managed by Tako' '[network]' 'default_rootless_network_cmd = "slirp4netns"'
+}
+
+configure_podman_network() {
+  podman_needs_slirp4netns || return 0
+  # Podman reads this UID's defaults before its user configuration. Existing
+  # service account overrides still win, including for direct SSH commands.
+  podman_conf="$1/60-tako-network.conf"
+  if [ -L "$podman_conf" ] || [ -e "$podman_conf" ]; then
+    if [ -L "$podman_conf" ] || [ ! -f "$podman_conf" ] ||
+        ! podman_network_config | cmp -s - "$podman_conf"; then
+      echo "error: refusing to overwrite existing $podman_conf" >&2
+      exit 1
     fi
-    case "$(podman --version)" in
-      'podman version '[0-4].*)
-        if ! need_cmd slirp4netns; then set -- "$@" slirp4netns; fi
-        ;;
-      *)
-        if ! need_cmd pasta; then set -- "$@" passt; fi
-        ;;
-    esac
-    if [ "$#" -gt 0 ]; then install_pkgs "$@"; fi
+    return 0
   fi
+  podman_network_config | install -D -m 0644 /dev/stdin "$podman_conf"
+}
+
+verify_podman_subids() {
+  # useradd --add-subids-for-system handles fresh accounts. Never rewrite
+  # existing mappings, which can change the ownership of persistent volumes.
+  for file in /etc/subuid /etc/subgid; do
+    if ! awk -F: -v user="$TAKO_USER" -v uid="$(id -u "$TAKO_USER")" '
+      ($1 == user || $1 == uid) && $2 > 0 { total += $3 }
+      END { exit (total < 65536) }' "$file"; then
+      echo "error: allocate at least 65536 subordinate IDs for $TAKO_USER in $file and rerun the installer" >&2
+      exit 1
+    fi
+  done
 }
 
 missing_runtime_libraries() {
@@ -1853,6 +1954,8 @@ if ! need_cmd useradd || ! need_cmd groupadd; then
 fi
 getent group tako-app >/dev/null 2>&1 || groupadd --system tako-app
 usermod -a -G tako-app "$TAKO_USER"
+verify_podman_subids
+configure_podman_network "/etc/containers/containers.rootless.conf.d/$(id -u "$TAKO_USER")"
 if ! id -u tako-images >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tako-images
 fi
@@ -2096,6 +2199,13 @@ configure_server_name
 configure_public_ports
 install_systemd_podman_runtime_unit() {
   tako_uid="$(id -u "$TAKO_USER")"
+  # Rootless containers run in the service account's user manager. Many
+  # distributions delegate only memory and pids to that manager by default.
+  user_dropin="/etc/systemd/system/user@$tako_uid.service.d"
+  mkdir -p "$user_dropin"
+  printf '[Service]\nDelegate=cpu memory pids\n' > "$user_dropin/60-tako-podman.conf"
+  chmod 0644 "$user_dropin/60-tako-podman.conf"
+  systemctl daemon-reload
   # Keep the service account's runtime directory across its last SSH logout.
   # The reset helper must only undo linger enabled by this installer.
   if need_cmd loginctl && [ "$(loginctl show-user --property=Linger --value "$TAKO_USER" 2>/dev/null || true)" != yes ]; then
@@ -2106,11 +2216,34 @@ install_systemd_podman_runtime_unit() {
       echo "warning: could not enable lingering for rootless Podman user $TAKO_USER" >&2
     fi
   fi
+  cat > /usr/local/libexec/tako/check-podman <<'PY'
+#!/usr/bin/python3 -I
+import grp
+import json
+import os
+import subprocess
+
+host = json.loads(subprocess.check_output(
+    ['podman', '--runtime=crun', 'info', '--format=json']))['host']
+checks = {
+    'rootless Podman': host.get('security', {}).get('rootless'),
+    'crun': host.get('ociRuntime', {}).get('name') == 'crun',
+    'Netavark': host.get('networkBackend') == 'netavark',
+    'Aardvark DNS': host.get('networkBackendInfo', {}).get('dns', {}).get('path'),
+    'cgroup v2': host.get('cgroupVersion') == 'v2',
+    'systemd cgroup manager': host.get('cgroupManager') == 'systemd',
+    'tako-app group': grp.getgrnam('tako-app').gr_gid in os.getgroups(),
+}
+missing = [name for name, available in checks.items() if not available]
+if missing:
+    raise SystemExit('Missing application runtime prerequisites: ' + ', '.join(missing))
+PY
+  chmod 0755 /usr/local/libexec/tako/check-podman
   cat > /etc/systemd/system/tako-podman-runtime.service <<EOF
 [Unit]
 Description=Tako Rootless Podman Namespace
-Wants=user-runtime-dir@$tako_uid.service
-After=user-runtime-dir@$tako_uid.service
+Requires=user@$tako_uid.service
+After=user@$tako_uid.service
 
 [Service]
 Type=oneshot
@@ -2118,9 +2251,15 @@ RemainAfterExit=yes
 User=$TAKO_USER
 Group=$TAKO_USER
 SupplementaryGroups=tako-app
-TimeoutStartSec=15s
+Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+Delegate=yes
+TimeoutStartSec=60s
+ExecStartPre=/usr/local/libexec/tako/check-podman
+# Verify the user manager accepts scopes from a system service before deploy.
+ExecStartPre=systemd-run --user --scope --quiet --collect -- /usr/bin/true
 # Keep Podman's pause process alive for CLI calls from the capability-bounded server.
-ExecStart=podman unshare /bin/true
+ExecStart=podman unshare --rootless-netns nft list tables
 EOF
   chmod 0644 /etc/systemd/system/tako-podman-runtime.service
 }
@@ -2132,7 +2271,7 @@ install_systemd_service_unit() {
 [Unit]
 Description=Tako Server
 After=network.target tako-podman-runtime.service
-Wants=tako-podman-runtime.service
+Requires=tako-podman-runtime.service
 $TAKO_NETWORK_UNIT_ARGS
 
 [Service]
@@ -2144,6 +2283,10 @@ Group=$TAKO_USER
 # DAC_READ_SEARCH stays bounding-only for PAM shadow reads by those helpers.
 NoNewPrivileges=false
 SupplementaryGroups=tako-app
+Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+Environment=TAKO_PODMAN_USER_SCOPE=1
+Delegate=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -2167,7 +2310,7 @@ install_systemd_standby_unit() {
 [Unit]
 Description=Tako Server Standby
 After=network.target tako-podman-runtime.service
-Wants=tako-podman-runtime.service
+Requires=tako-podman-runtime.service
 $TAKO_NETWORK_UNIT_ARGS
 
 [Service]
@@ -2177,6 +2320,10 @@ User=$TAKO_USER
 Group=$TAKO_USER
 NoNewPrivileges=false
 SupplementaryGroups=tako-app
+Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+Environment=TAKO_PODMAN_USER_SCOPE=1
+Delegate=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -2221,7 +2368,7 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
     echo 'This server is already enrolled. Using its existing network membership.'
     systemctl enable tako-server
     if systemctl is-active --quiet tako-server; then
-      # Restart also replaces children started under the previous security policy.
+      # Leave the independent Podman runtime and existing user scopes running.
       echo "Restarting tako-server service"
       systemctl restart tako-server
       echo "OK tako-server restarted with updated service settings"

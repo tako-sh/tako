@@ -33,7 +33,16 @@ impl crate::ServerState {
         self.deploy_app_locked(request).await
     }
 
-    pub(super) async fn deploy_app_locked(&self, request: DeployRequest<'_>) -> Response {
+    // Deployment is also nested under rollback. Keep both paths small on
+    // the default Tokio worker stack, including unoptimized server builds.
+    pub(super) fn deploy_app_locked(
+        &self,
+        request: DeployRequest<'_>,
+    ) -> impl Future<Output = Response> {
+        Box::pin(self.perform_deployment(request))
+    }
+
+    async fn perform_deployment(&self, request: DeployRequest<'_>) -> Response {
         let DeployRequest {
             app_name,
             version,
@@ -158,6 +167,14 @@ impl crate::ServerState {
         {
             return Response::error(format!("Release preparation failed: {error}"));
         }
+        if let Err(error) = crate::process_output::during_preparation(
+            self.drain_flag(),
+            crate::release::restore_public_cache(&self.runtime.data_dir, &config),
+        )
+        .await
+        {
+            return Response::error(format!("Static asset preparation failed: {error}"));
+        }
         inject_app_data_dir_env(&mut config.env_vars, &data_paths);
         config.secrets = secrets;
         config.storages = storages;
@@ -210,9 +227,17 @@ impl crate::ServerState {
                 })
                 .await;
         }
+        if matches!(config.launch, AppLaunch::Container { .. }) {
+            // The generation changes even when an operator redeploys a
+            // version in place with new secrets or database bindings.
+            config.http_generation = nanoid::nanoid!(24);
+        }
         if let Err(error) = validate_requested_instances(config.min_instances, config.max_instances)
         {
             return Response::error(format!("Deploy failed: {error}"));
+        }
+        if let Err(error) = self.prepare_container_sdk(&mut config) {
+            return Response::error(error);
         }
         config.apply_internal_defaults();
         let database_connections = self.databases.connections(&config.databases);
@@ -248,7 +273,7 @@ impl crate::ServerState {
         if config.stopped {
             // A release may advance while paused, but must not start HTTP or
             // workflow processes. Start will use this newly committed release.
-            // Stop with the previous configuration so a Compose -> native
+            // Stop with the previous configuration so a Compose -> standalone image
             // transition also tears down untagged dependency containers.
             if existing.is_some()
                 && let Err(error) = self.app_manager.stop_app(app_name).await
@@ -283,6 +308,9 @@ impl crate::ServerState {
             self.workflows
                 .stop(app_name, std::time::Duration::from_secs(120))
                 .await;
+            if config.sdk_socket_dir.is_none() {
+                self.retire_sdk_socket(app_name).await;
+            }
             app.set_state(AppState::Stopped);
             for route in &routes {
                 self.ensure_route_certificate(app_name, route.split('/').next().unwrap_or(route))
@@ -303,6 +331,15 @@ impl crate::ServerState {
             .await;
         }
 
+        if matches!(config.launch, AppLaunch::Container { .. })
+            && let Err(error) = self
+                .state_store
+                .begin_http_deployment(app_name, &config.http_generation)
+        {
+            self.databases
+                .apply_bindings(app_name, &[&previous_databases]);
+            return Response::error(format!("Could not record pending HTTP deployment: {error}"));
+        }
         let first_deploy = existing.is_none();
         let app = existing.unwrap_or_else(|| self.app_manager.prepare_app(config.clone()));
         let previous_compose = app.config.read().compose.is_some();
@@ -313,6 +350,12 @@ impl crate::ServerState {
                 self.databases
                     .apply_bindings(app_name, &[&previous_databases]);
                 app.set_state(AppState::Error);
+                if let Err(error) = self
+                    .state_store
+                    .clear_http_deployment(app_name, &config.http_generation)
+                {
+                    tracing::warn!(%app_name, %error, "Failed to clear unused HTTP deployment marker");
+                }
                 app.set_last_error(format!("Failed to stop the previous stack: {error}"));
                 return Response::error(format!("Failed to stop the previous stack: {error}"));
             }
@@ -369,7 +412,16 @@ impl crate::ServerState {
                 result
             }
             failed => {
-                let served = if committed.load(std::sync::atomic::Ordering::Acquire) {
+                let committed = committed.load(std::sync::atomic::Ordering::Acquire);
+                if !committed
+                    && !config.http_generation.is_empty()
+                    && let Err(error) = self
+                        .discard_http_deployment(app_name, &config.http_generation)
+                        .await
+                {
+                    tracing::warn!(%app_name, %error, "HTTP rollback cleanup will retry at startup");
+                }
+                let served = if committed {
                     &config.databases
                 } else {
                     &previous_databases
@@ -411,6 +463,9 @@ impl crate::ServerState {
             }
         };
 
+        if config.sdk_socket_dir.is_none() {
+            self.retire_sdk_socket(app_name).await;
+        }
         app.set_state(AppState::Running);
         let mut response =
             serde_json::json!({ "status": "deployed", "app": app_name, "version": version });
@@ -492,7 +547,7 @@ mod signing_key_tests {
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[tokio::test]
-    async fn native_hook_uses_the_signing_key_the_next_release_will_keep() {
+    async fn image_hook_uses_the_signing_key_the_next_release_will_keep() {
         let temp = crate::isolation::fixture::TestDataDir::new().unwrap();
         let state = crate::ServerState::new(
             temp.path().to_path_buf(),
@@ -524,13 +579,13 @@ mod signing_key_tests {
             )
             .unwrap();
         let path = crate::release::app_release_root(temp.path(), app_id, version);
-        crate::tests::write_release_manifest(&path, "native", "", &["/bin/true"], None, 300);
-        std::fs::copy("/bin/sh", path.join("hook")).unwrap();
+        crate::tests::write_release_manifest(&path, "container", "", &["/bin/true"], None, 300);
         crate::tests::mutate_release_manifest(&path, |manifest| {
-            manifest["native"]["hook"] = serde_json::json!({
-                "executable": "hook",
-                "args": ["-c", r#"case "$(cat <&3)" in *'"signing_key":"previous"'*) exit 0;; *) exit 1;; esac"#],
-            });
+            manifest["hook"] = serde_json::json!([
+                "/bin/sh",
+                "-c",
+                r#"case "$TAKO_BOOTSTRAP_DATA" in *'"signing_key":"previous"'*) exit 0;; *) exit 1;; esac"#,
+            ]);
         });
 
         let result = state
@@ -538,7 +593,6 @@ mod signing_key_tests {
                 app_name: app_id,
                 version,
                 path: path.to_str().unwrap(),
-                command_line: None,
                 vars: HashMap::new(),
                 secrets: HashMap::new(),
                 databases: HashMap::new(),

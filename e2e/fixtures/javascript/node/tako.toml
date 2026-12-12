@@ -1,6 +1,6 @@
 name = "node-e2e"
-runtime = "node"
 container = "Dockerfile"
+dev = ["node", "node_modules/tako.sh/dist/entrypoints/node-dev.mjs", "index.ts"]
 
 [envs.production]
 route = "node-e2e.example.com"

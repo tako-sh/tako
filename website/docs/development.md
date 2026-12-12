@@ -44,7 +44,7 @@ Local startup has no readiness deadline, so native builds such as `cargo run` ca
 
 ## Routes
 
-If `container = "Dockerfile"` is set for deploys, `tako dev` still runs the CLI command override, configured dev command, preset dev command, or native runtime default. It does not build or run the container file locally. If deploy uses `start` for a built native artifact, set `dev` separately for the local development command.
+For a Dockerfile project, `tako dev` runs a local command. Select it on the command line or set `dev` in `tako.toml`. For example, a [Node.js fetch handler](/fetch-handler/) can use `dev = ["node", "node_modules/tako.sh/dist/entrypoints/node-dev.mjs", "src/index.js"]`. Use `tako preview` to test the production image.
 
 Pass a command after `tako dev` to wrap it in the Tako dev lifecycle for one run:
 
@@ -257,7 +257,7 @@ tako run --eval 'console.log(tako.env)'
 tako run -- cargo run --bin migrate
 ```
 
-`--env` defaults to `development`. Script files use the selected runtime's local rule, such as Bun/Node for JS/TS and `go run` for `.go` files. `--eval` runs inline source when the runtime supports it; JS runtimes support inline TypeScript. Use `-- {command...}` for exact commands.
+`--env` defaults to `development`. Bun runs JavaScript and TypeScript files and accepts inline TypeScript with `--eval`. Go runs `.go` files with `go run`. Use `--` followed by the executable and its arguments for other commands, such as `tako run -- node scripts/example.mjs`.
 
 The command runs from the app directory, sets `ENV`, `TAKO_BUILD=local`, `TAKO_DATA_DIR`, `TAKO_SHARED_DATA_DIR`, runtime defaults, and JS `TAKO_APP_ROOT`, then passes app secrets, storage bindings, and database and KV store bindings through `TAKO_BOOTSTRAP_DATA`. SDK-aware scripts use the same app SDK surfaces; JS/TS scripts can import `tako` and read `tako.secrets`, `tako.db`, and `tako.kv`.
 

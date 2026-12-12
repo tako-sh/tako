@@ -18,12 +18,28 @@ pub struct Rollout {
     selected: Vec<ServiceContainer>,
 }
 
+/// Podman falls back to the image CMD when no arguments or explicit
+/// entrypoint are passed. Compose allows an empty command to clear CMD.
+fn resolve_empty_command(service: &mut Value, image: &Value) -> Result<(), String> {
+    let cleared = service["command"].as_array().is_some_and(Vec::is_empty);
+    if cleared && service["entrypoint"].is_null() {
+        service["entrypoint"] = image["Config"]["Entrypoint"].clone();
+    }
+    if (cleared || (service["command"].is_null() && !service["entrypoint"].is_null()))
+        && service["entrypoint"][0].as_str().is_none_or(str::is_empty)
+    {
+        return Err("Clearing the image command leaves no executable entrypoint".into());
+    }
+    Ok(())
+}
+
 impl ComposeRuntime {
     pub async fn begin_rollout(&self) -> Result<Rollout, String> {
         if self.development {
             return Err("Production rollout requested for a development project".into());
         }
         let (mut runtime, images) = self.prepared()?;
+        crate::podman::check_runtime().await?;
         if let Some(network) = &runtime.native_network {
             network.ensure_bridge().await?;
         }
@@ -44,6 +60,11 @@ impl ComposeRuntime {
                         .await?
                 }
             };
+            if runtime.prepared_alias(name, &crate::image_fingerprint(&image)?) != images[name] {
+                return Err(format!(
+                    "Prepared image for Compose service '{name}' changed after preparation"
+                ));
+            }
             let id = image["Id"].as_str().ok_or("Prepared image has no ID")?;
             if runtime.is_ingress(name) {
                 let port = crate::http_port(
@@ -59,9 +80,8 @@ impl ComposeRuntime {
                 .into_iter()
                 .flat_map(|v| v.keys())
             {
-                // Docker matches image VOLUME declarations by exact target. A
-                // mount on the parent directory still permits an automatically
-                // created anonymous child volume, which replacement would lose.
+                // Require exact image VOLUME coverage. A parent mount alone
+                // does not express whether the child data should persist.
                 let covered = service["volumes"]
                     .as_array()
                     .into_iter()
@@ -83,6 +103,8 @@ impl ComposeRuntime {
                     ));
                 }
             }
+            resolve_empty_command(service, &image)
+                .map_err(|error| format!("Compose service '{name}': {error}"))?;
             creation_images.insert(name.clone(), id.to_owned());
             service["image"] = Value::String(images[name].clone());
         }
@@ -93,6 +115,12 @@ impl ComposeRuntime {
         for (service, id) in creation_images {
             plan.model["services"][service]["image"] = Value::String(id);
         }
+        // Render every service before changing running containers.
+        for service in &plan.services {
+            let model = plan.container_model(service, 0, &runtime)?;
+            crate::podman::Create::new(&runtime, &model, &service.generation(0))?;
+        }
+        crate::podman::ensure_resources(&runtime.project, &plan.model).await?;
         let before = self.containers().await?;
         Ok(Rollout {
             runtime,
@@ -139,6 +167,16 @@ impl Rollout {
     }
 
     pub async fn apply(&mut self) -> Result<(), String> {
+        self.apply_inner(false).await
+    }
+
+    /// Only the first primary after a shutdown can repair the previous
+    /// server's port helpers. A standby must leave live peers alone.
+    pub async fn restore_after_shutdown(&mut self) -> Result<(), String> {
+        self.apply_inner(true).await
+    }
+
+    async fn apply_inner(&mut self, cold_start: bool) -> Result<(), String> {
         if !self.selected.is_empty() {
             return Err("A Compose rollout can only be applied once".into());
         }
@@ -194,11 +232,20 @@ impl Rollout {
                         }
                     }
                 }
-                if !(candidate.running() || (service.completed && candidate.completed())) {
-                    let model = self.plan.container_model(service, slot, &self.runtime)?;
-                    self.runtime
-                        .start_service(&model, &candidate.generation)
-                        .await?;
+                // A helper can fail independently of the container. Only
+                // repair a missing listener during cold recovery. A healthy
+                // scope retains its ID, start time and published port.
+                if cold_start
+                    && matched.is_some()
+                    && candidate.running()
+                    && self.runtime.is_ingress(&candidate.service)
+                    && let Some(port) = candidate.port
+                    && listener_gone(port).await
+                {
+                    self.runtime.stop_container(&candidate.id).await?;
+                    self.runtime.start_container(&candidate.id).await?;
+                } else if !(candidate.running() || (service.completed && candidate.completed())) {
+                    self.runtime.start_container(&candidate.id).await?;
                 }
                 candidate = inspect_container(&candidate.id, false)
                     .await?
@@ -406,6 +453,25 @@ impl Rollout {
             .map(|s| (s.name.clone(), s.order))
             .collect()
     }
+}
+
+/// Only a cold primary may act on a missing forwarder. A live TCP listener
+/// is independent of application readiness and must survive a handover.
+pub async fn listener_gone(port: u16) -> bool {
+    // Timeouts and HTTP errors do not establish that the forwarder exited.
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let probe = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(1), probe).await,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 async fn wait_ready(

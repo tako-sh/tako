@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createServer } from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { inspect } from "node:util";
 import { createDbBag, loadDb } from "../src/db";
+import { listen } from "../src/tako/database-relay";
 import { injectBootstrap } from "../src/tako/secrets";
 import { initBootstrapFromFd } from "../src/tako/secrets-fd";
 
@@ -20,6 +25,43 @@ describe("tako.db", () => {
     expect({ ...databases.main }).toEqual(MAIN);
     expect(Object.isFrozen(databases.main)).toBe(true);
     expect(databases.main).toBe(databases.main);
+  });
+
+  test("container bindings share one process-local HTTP listener", () => {
+    const url = "unix:///run/tako/db.sock";
+    const databases = createDbBag(() => ({
+      main: { url, authToken: "first" },
+      audit: { url, authToken: "second" },
+    }));
+    expect(databases["main"]!.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(databases["audit"]!.url).toBe(databases["main"]!.url);
+    expect(databases["audit"]!.authToken).toBe("second");
+  });
+
+  test("forwards libSQL requests across the container socket", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tako-db-"));
+    const socket = join(dir, "db.sock");
+    const server = createServer((request, response) => {
+      response.setHeader("x-path", request.url!);
+      response.setHeader("x-auth", request.headers.authorization!);
+      request.pipe(response);
+    });
+    try {
+      await new Promise<void>((resolve) => server.listen(socket, resolve));
+      const url = listen(socket);
+      expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      const response = await fetch(url + "/v3/pipeline", {
+        method: "POST",
+        headers: { Authorization: "Bearer token" },
+        body: "select 1",
+      });
+      expect(response.headers.get("x-path")).toBe("/v3/pipeline");
+      expect(response.headers.get("x-auth")).toBe("Bearer token");
+      expect(await response.text()).toBe("select 1");
+    } finally {
+      server.close();
+      rmSync(dir, { force: true, recursive: true });
+    }
   });
 
   test("redacts the token when logged or serialized", () => {

@@ -15,6 +15,8 @@ use crate::instances::AppConfig;
 #[derive(Serialize, Deserialize)]
 struct AppRecord {
     version: String,
+    #[serde(default)]
+    http_generation: String,
     min_instances: u32,
     max_instances: u32,
     source_ip: SourceIpMode,
@@ -63,6 +65,7 @@ impl StateStore {
             }
             tx.open_table(REVISIONS)?.remove(app.as_str())?;
             tx.open_table(PENDING)?.remove(app.as_str())?;
+            tx.open_table(PENDING_HTTP)?.remove(app.as_str())?;
             // Tuple keys sort by app first. Appending NUL gives the next string
             // after this exact app ID, so the range includes all its versions.
             let next_app = format!("{app}\0");
@@ -85,6 +88,7 @@ impl StateStore {
                     name: name.into(),
                     environment: environment.into(),
                     version: row.version,
+                    http_generation: row.http_generation,
                     min_instances: row.min_instances,
                     max_instances: row.max_instances,
                     source_ip: row.source_ip,
@@ -133,6 +137,7 @@ pub(super) fn upsert_app_on(
     }
     let row = AppRecord {
         version: config.version.clone(),
+        http_generation: config.http_generation.clone(),
         min_instances: config.min_instances,
         max_instances: config.max_instances,
         source_ip: config.source_ip,

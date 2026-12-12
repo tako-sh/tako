@@ -93,6 +93,9 @@ cleanup() {
   if [[ $exit_code -ne 0 ]]; then
     for server in server-ubuntu server-alma; do
       "${COMPOSE[@]}" exec -T "$server" sh -c '
+        uid=$(id -u tako)
+        systemctl --no-pager --failed || true
+        journalctl --no-pager --lines=80 -u "user@$uid.service" -u "user-runtime-dir@$uid.service" -u tako-podman-runtime.service || true
         systemctl --no-pager --full status e2e-install.service tako-pairing.service tako-pairing-complete.service tako-network-agent.service tako-network-helper.service tako-server.service || true
         journalctl --no-pager --lines=100 -u e2e-install.service -u tako-pairing.service -u tako-pairing-complete.service -u tako-network-agent.service -u tako-network-helper.service || true
         if [ -f /tmp/tako-server.log ]; then tail -100 /tmp/tako-server.log; fi
@@ -165,7 +168,6 @@ fi
 "${COMPOSE[@]}" run --rm --no-deps --entrypoint sh runner \
   -c "rm -f /opt/e2e/keys/id_ed25519 /opt/e2e/keys/id_ed25519.pub && ssh-keygen -t ed25519 -N '' -f /opt/e2e/keys/id_ed25519 -q"
 "${COMPOSE[@]}" up -d --force-recreate server-ubuntu server-alma
-if grep -Eq '^[[:space:]]*(container[[:space:]]*=|\[compose\])' "$REPO_ROOT/$FIXTURE/tako.toml"; then
-  "${COMPOSE[@]}" up -d --wait image-builder
-fi
+# Generated runtime images and user Dockerfiles use the same client-side builder.
+"${COMPOSE[@]}" up -d --wait image-builder
 "${COMPOSE[@]}" run --rm runner "$FIXTURE"

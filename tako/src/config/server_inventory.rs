@@ -10,13 +10,9 @@ pub struct ServerInventory {
     /// Map of server name to server entry
     #[serde(default)]
     pub servers: HashMap<String, ServerEntry>,
-
-    /// Optional detected runtime build targets by server name.
-    #[serde(default)]
-    pub server_targets: HashMap<String, ServerTarget>,
 }
 
-/// Detected server target metadata used for runtime-specific build planning.
+/// Transient platform information used to select the Tako server upgrade binary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerTarget {
     /// CPU architecture (for example: x86_64, aarch64).
@@ -205,15 +201,6 @@ impl ServerInventory {
             }
         }
 
-        for name in self.server_targets.keys() {
-            if !self.servers.contains_key(name) {
-                return Err(ConfigError::Validation(format!(
-                    "Target metadata references unknown server '{}'",
-                    name
-                )));
-            }
-        }
-
         Ok(())
     }
 
@@ -258,7 +245,6 @@ impl ServerInventory {
             .servers
             .remove(name)
             .ok_or_else(|| ConfigError::ServerNotFound(name.to_string()))?;
-        self.server_targets.remove(name);
         Ok(removed)
     }
 
@@ -276,26 +262,6 @@ impl ServerInventory {
         }
 
         self.servers.insert(name.to_string(), entry);
-        Ok(())
-    }
-
-    /// Read detected target metadata for a server.
-    pub fn get_target(&self, name: &str) -> Option<&ServerTarget> {
-        self.server_targets.get(name)
-    }
-
-    /// Set detected target metadata for a server.
-    pub fn set_target(&mut self, name: &str, target: ServerTarget) -> Result<()> {
-        if !self.servers.contains_key(name) {
-            return Err(ConfigError::ServerNotFound(name.to_string()));
-        }
-        let normalized = ServerTarget::normalized(&target.arch, &target.libc).map_err(|e| {
-            ConfigError::Validation(format!(
-                "Invalid target metadata for server '{}': {}",
-                name, e
-            ))
-        })?;
-        self.server_targets.insert(name.to_string(), normalized);
         Ok(())
     }
 

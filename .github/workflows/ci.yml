@@ -60,15 +60,27 @@ jobs:
       - name: Verify installed native helper
         run: |
           set -euo pipefail
+          # Give rootless Podman the same non-overlay home as the E2E servers.
           fixture=$(docker run --detach --privileged --cgroupns=private --stop-signal SIGRTMIN+3 \
+            --volume /home \
             -v "$PWD/e2e/docker/server/verify-native-helper.py:/opt/e2e/verify-native-helper.py:ro" \
             tako-host-fixture /sbin/init)
           cleanup() {
             docker exec "$fixture" journalctl --no-pager --lines=50 -u tako-network-helper.service || true
-            docker rm --force "$fixture" >/dev/null
+            docker rm --force --volumes "$fixture" >/dev/null
           }
           trap cleanup EXIT
           docker exec "$fixture" python3 /opt/e2e/verify-native-helper.py
+          # The installed image has a service account but no live installer
+          # run yet. Exercise the Podman startup probe before compiling Rust.
+          docker exec "$fixture" sh -eu -c '
+            uid=$(id -u tako)
+            systemctl unmask systemd-logind.service
+            systemctl start "user@$uid.service"
+            runuser -u tako -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+              DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+              podman unshare --rootless-netns nft list tables
+          '
 
   detect-changes:
     name: Detect changes
@@ -149,6 +161,7 @@ jobs:
           cargo test --workspace --locked --lib --bins
           cargo test -p tako-cli --locked --test cli_integration -- --test-threads=1
           cargo test -p tako-network --locked --test '*'
+          cargo test -p tako-compose --locked --test podman --test detached
           cargo test -p tako-db --locked
           cargo test -p tako-backup --locked --test recovery
           cargo test --locked --manifest-path vendor/terse-litestream/Cargo.toml
@@ -166,6 +179,20 @@ jobs:
 
       - name: Run container and Compose integration tests
         run: |
+          set -euo pipefail
+          source scripts/server-installer/50-dependencies.sh
+          if podman_needs_slirp4netns; then
+            if ! command -v slirp4netns >/dev/null; then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends slirp4netns
+            fi
+            XDG_CONFIG_HOME="$(mktemp -d "$RUNNER_TEMP/tako-podman.XXXXXXXX")"
+            export XDG_CONFIG_HOME
+            configure_podman_network "$XDG_CONFIG_HOME/containers/containers.conf.d"
+          fi
+          # Exercise the complete rootless namespace lifecycle, including
+          # teardown, before running the longer rollout tests.
+          podman unshare --rootless-netns true
           cargo test -p tako-cli --locked --bin tako dockerfile_archives_use_each_target_image -- --ignored
           cargo test -p tako-compose --locked --lib -- --ignored --test-threads=1
           cargo test -p tako-server --locked --bin tako-server compose_runtime::tests -- --ignored --test-threads=1

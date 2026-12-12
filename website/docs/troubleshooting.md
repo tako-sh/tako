@@ -96,7 +96,9 @@ tako network server list
 
 Tako resolves `main` from `tako.toml`, then the runtime manifest field such as `package.json` `main`, then the preset. If none resolve, deploy and dev fail with guidance.
 
-For JS frameworks, make sure your preset matches the build output. TanStack Start expects `dist/server/tako-entry.mjs`. The Next.js Dockerfile should build and serve `.next/tako-entry.mjs` through the Node.js SDK entrypoint. Those files are emitted by the corresponding Tako adapters/plugins.
+Check the framework build output. TanStack Start should emit `dist/server/tako-entry.mjs` before Bun compiles the app. For [Next.js](/nextjs/), check that the Dockerfile builds and serves `.next/tako-entry.mjs` through the Node.js SDK entrypoint. Remove `runtime = "node"` and `preset = "nextjs"` from older configs and set `container = "Dockerfile"` and a local `dev` command.
+
+A generated Bun image has no Bun CLI or dependency tree. For missing files, check `[build].include` and the paths your app reads under `/app`. If startup requires a package script or a runtime flag, supply a [Dockerfile](/dockerfile/).
 
 ## Container Release Does Not Start
 
@@ -197,7 +199,7 @@ For a hosted database, check `backup.last_error` and `backup.replicated_at_unix_
 
 ## KV Store Requests Fail
 
-`tako.kv.<binding>` is `undefined` (or `GetKV` reports false, or `tako::kv` returns `None`) when the environment does not bind that name: check `[envs.<env>].kv` and deploy. `tako.kv requires a Tako runtime with an internal socket` (Go and Rust: `KV stores require the Tako runtime`) means the process has no internal socket: run it under `tako dev`, `tako run`, or a native deploy; container and Compose releases cannot use KV stores yet.
+`tako.kv.<binding>` is `undefined` (or `GetKV` reports false, or `tako::kv` returns `None`) when the environment does not bind that name: check `[envs.<env>].kv` and deploy. `tako.kv requires a Tako runtime with an internal socket` (Go and Rust: `KV stores require the Tako runtime`) means the process has no internal socket: run it under `tako dev` or `tako run` locally. In production, check that the image uses the SDK and `TAKO_INTERNAL_SOCKET` points to `/run/tako/internal.sock`. In Compose, set `x-tako.sdk: true` on the service.
 
 Rejections carry a reason (`TakoError.reason` in JavaScript, `errors.Is` in Go, `ErrorCode::of` in Rust):
 

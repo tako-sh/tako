@@ -128,21 +128,21 @@ fn management_auth_message_includes_context_and_body() {
 }
 
 #[test]
-fn release_upload_deadline_scales_with_compressed_size_and_stays_bounded() {
+fn release_upload_deadline_scales_with_image_size_and_stays_bounded() {
     let mib = 1024 * 1024;
-    assert_eq!(release_artifact_upload_timeout(1).as_secs(), 306);
-    assert_eq!(release_artifact_upload_timeout(mib + 1).as_secs(), 312);
-    assert_eq!(release_artifact_upload_timeout(102 * mib).as_secs(), 912);
-    assert_eq!(release_artifact_upload_timeout(u64::MAX).as_secs(), 3372);
+    assert_eq!(release_images_upload_timeout(1).as_secs(), 306);
+    assert_eq!(release_images_upload_timeout(mib + 1).as_secs(), 312);
+    assert_eq!(release_images_upload_timeout(102 * mib).as_secs(), 912);
+    assert_eq!(release_images_upload_timeout(u64::MAX).as_secs(), 3372);
 }
 
 #[test]
-fn release_artifact_upload_auth_body_is_stable() {
-    let body = release_artifact_upload_auth_body("my-app/production", "v1", 42, "abcdef");
+fn release_images_upload_auth_body_is_stable() {
+    let body = release_images_upload_auth_body("my-app/production", "v1", 42, 128, "abcdef");
 
     assert_eq!(
         body,
-        b"release_artifact_upload\nmy-app/production\nv1\n42\nabcdef"
+        b"release_images_upload\nmy-app/production\nv1\n42\n128\nabcdef"
     );
 }
 
@@ -178,6 +178,17 @@ fn test_prepare_release_command_roundtrip() {
         }
         _ => panic!("Expected PrepareRelease command"),
     }
+}
+
+#[test]
+fn prepare_image_upload_rejects_the_old_command() {
+    let mut wire =
+        serde_json::json!({"command": "prepare_image_upload", "app": "demo/prod", "version": "v1"});
+    let cmd: Command = serde_json::from_value(wire.clone()).unwrap();
+    assert!(matches!(cmd, Command::PrepareReleaseUpload { .. }));
+    assert_eq!(serde_json::to_value(cmd).unwrap(), wire);
+    wire["command"] = serde_json::json!("prepare_release_upload");
+    assert!(serde_json::from_value::<Command>(wire).is_err());
 }
 
 #[test]
@@ -747,7 +758,6 @@ fn parses_run_release_command() {
             "app": "my-app",
             "version": "abc1234",
             "path": "/var/lib/tako/my-app/releases/abc1234",
-            "command_line": "bun run db:migrate",
             "vars": {"NODE_ENV": "production"},
             "secrets_digest": "digest"
         }"#;
@@ -757,7 +767,6 @@ fn parses_run_release_command() {
             app,
             version,
             path,
-            command_line,
             vars,
             secrets_digest,
             databases,
@@ -768,7 +777,6 @@ fn parses_run_release_command() {
             assert_eq!(app, "my-app");
             assert_eq!(version, "abc1234");
             assert!(path.contains("releases"));
-            assert_eq!(command_line.as_deref(), Some("bun run db:migrate"));
             assert_eq!(vars.get("NODE_ENV").map(String::as_str), Some("production"));
             assert_eq!(secrets_digest.as_deref(), Some("digest"));
             assert!(!force);
@@ -782,7 +790,6 @@ fn test_server_runtime_info_pid_roundtrip() {
     let info = ServerRuntimeInfo {
         pid: 42,
         arch: "x86_64".into(),
-        bun_executable_target: None,
         libc: "glibc".into(),
         mode: UpgradeMode::Normal,
         process_started_at_unix_secs: Some(1_778_220_000),

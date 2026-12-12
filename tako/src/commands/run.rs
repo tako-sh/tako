@@ -396,9 +396,9 @@ API_URL = "https://preview.example.com"
 
     #[test]
     fn command_env_uses_development_runtime_defaults_for_development() {
-        let config = TakoToml::parse("runtime = \"node\"\n").unwrap();
+        let config = TakoToml::parse("runtime = \"bun\"\n").unwrap();
 
-        let env = build_command_env(&config, "development", BuildAdapter::Node);
+        let env = build_command_env(&config, "development", BuildAdapter::Bun);
 
         assert_eq!(env.get("ENV").map(String::as_str), Some("development"));
         assert_eq!(env.get("NODE_ENV").map(String::as_str), Some("development"));
@@ -447,32 +447,19 @@ API_URL = "https://preview.example.com"
     }
 
     #[test]
-    fn run_command_wraps_bare_node_typescript_script_with_strip_types() {
-        let command = vec!["scripts/foo.ts".to_string()];
-        let def = runtime_def(BuildAdapter::Node);
+    fn docker_node_project_requires_explicit_script_runner() {
         let temp = tempfile::TempDir::new().unwrap();
-
-        let resolved =
-            resolve_run_command(BuildAdapter::Node, Some(&def), None, &command, temp.path())
-                .unwrap();
-
-        assert_eq!(
-            resolved.command,
-            vec!["node", "--experimental-strip-types", "scripts/foo.ts"]
-        );
-    }
-
-    #[test]
-    fn run_command_wraps_bare_node_javascript_script_without_strip_types() {
-        let command = vec!["scripts/foo.mjs".to_string()];
-        let def = runtime_def(BuildAdapter::Node);
-        let temp = tempfile::TempDir::new().unwrap();
-
-        let resolved =
-            resolve_run_command(BuildAdapter::Node, Some(&def), None, &command, temp.path())
-                .unwrap();
-
-        assert_eq!(resolved.command, vec!["node", "scripts/foo.mjs"]);
+        std::fs::write(temp.path().join(".git"), "").unwrap();
+        std::fs::write(temp.path().join("package.json"), "{}").unwrap();
+        let config = TakoToml::parse(r#"container = "Dockerfile""#).unwrap();
+        let adapter = resolve_run_build_adapter(&config, temp.path());
+        assert_eq!(adapter, BuildAdapter::Unknown);
+        let command = vec!["node".to_string(), "scripts/foo.mjs".to_string()];
+        let error =
+            resolve_run_command(adapter, None, None, &command[1..], temp.path()).unwrap_err();
+        assert!(error.to_string().contains("explicit command"));
+        let resolved = resolve_run_command(adapter, None, None, &command, temp.path()).unwrap();
+        assert_eq!(resolved.command, command);
     }
 
     #[test]
@@ -554,11 +541,11 @@ API_URL = "https://preview.example.com"
     #[test]
     fn run_command_eval_uses_runtime_inline_rule() {
         let args = vec!["--dry".to_string()];
-        let def = runtime_def(BuildAdapter::Node);
+        let def = runtime_def(BuildAdapter::Bun);
         let temp = tempfile::TempDir::new().unwrap();
 
         let resolved = resolve_run_command(
-            BuildAdapter::Node,
+            BuildAdapter::Bun,
             Some(&def),
             Some("console.log(tako.env);"),
             &args,
@@ -566,12 +553,11 @@ API_URL = "https://preview.example.com"
         )
         .unwrap();
 
-        assert_eq!(resolved.command[0], "node");
-        assert_eq!(resolved.command[1], "--experimental-strip-types");
-        assert!(resolved.command[2].ends_with(".ts"));
-        assert_eq!(resolved.command[3], "--dry");
+        assert_eq!(resolved.command[0], "bun");
+        assert!(resolved.command[1].ends_with(".ts"));
+        assert_eq!(resolved.command[2], "--dry");
         assert_eq!(
-            std::fs::read_to_string(&resolved.command[2]).unwrap(),
+            std::fs::read_to_string(&resolved.command[1]).unwrap(),
             "console.log(tako.env);"
         );
     }

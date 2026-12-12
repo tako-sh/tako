@@ -1,9 +1,36 @@
 use super::*;
-use crate::{docker_command, engine_output};
+use crate::{engine_command, engine_output};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[test]
+fn clearing_compose_command_never_restores_image_cmd() {
+    use serde_json::json;
+    let image = json!({"Config": {"Entrypoint":["/app", "--prod"], "Cmd":["migrate"]}});
+    for command in [json!([]), json!(""), Value::Null, json!(["serve"])] {
+        let mut model = crate::production::normalize(
+            json!({"services":{"web":{"image":"example/app","command":command}}}),
+            &HashMap::new(),
+        )
+        .unwrap();
+        let web = &mut model["services"]["web"];
+        resolve_empty_command(web, &image).unwrap();
+        if command == json!([]) || command == "" {
+            assert_eq!(web["entrypoint"], image["Config"]["Entrypoint"]);
+            assert_eq!(web["command"], json!([]));
+        } else {
+            assert!(web["entrypoint"].is_null());
+            assert_eq!(web["command"], command);
+        }
+    }
+    let mut explicit = json!({"entrypoint":["run"], "command":[]});
+    resolve_empty_command(&mut explicit, &image).unwrap();
+    assert_eq!(explicit["entrypoint"], json!(["run"]));
+    assert!(resolve_empty_command(&mut json!({"command":[]}), &json!({})).is_err());
+    assert!(resolve_empty_command(&mut json!({"entrypoint":[]}), &image).is_err());
+}
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -80,6 +107,19 @@ async fn package_and_prepare_fixture(
     .await?;
     std::fs::remove_file(runtime.directory.join("Dockerfile"))
         .map_err(|error| error.to_string())?;
+    if release_root.join("images").is_dir() {
+        let fixture = release_root.parent().unwrap();
+        let staging = tempfile::tempdir_in(fixture).map_err(|e| e.to_string())?;
+        std::fs::rename(release_root.join("images"), staging.path().join("images"))
+            .map_err(|e| e.to_string())?;
+        let archive = runtime.retained_archive.as_deref().unwrap_or(release_root);
+        std::fs::create_dir_all(archive).map_err(|e| e.to_string())?;
+        crate::image_bundle::retained::retain(
+            staging.path(),
+            archive,
+            &fixture.join("image-store"),
+        )?;
+    }
     runtime.prepare(release_root).await
 }
 
@@ -94,16 +134,26 @@ async fn prepare_fixture(runtime: &ComposeRuntime) -> Result<(), String> {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if let Some(runtime) = self.runtimes.first()
-            && let Ok((runtime, _)) = runtime.prepared()
-        {
-            let _ = runtime
-                .command(false)
+        if let Some(runtime) = self.runtimes.first() {
+            let filter = format!("label={}={}", crate::podman::PROJECT, runtime.project);
+            let _ = engine_command(false)
                 .into_std()
-                .args(["down", "--volumes", "--remove-orphans"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .args(["rm", "--force", "--filter", &filter])
                 .status();
+            for kind in ["volume", "network"] {
+                if let Ok(output) = engine_command(false)
+                    .into_std()
+                    .args([kind, "ls", "--filter", &filter, "--format", "{{.Name}}"])
+                    .output()
+                {
+                    for name in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+                        let _ = engine_command(false)
+                            .into_std()
+                            .args([kind, "rm", name])
+                            .status();
+                    }
+                }
+            }
         }
     }
 }
@@ -113,7 +163,7 @@ fn service<'a>(containers: &'a [ServiceContainer], name: &str) -> &'a ServiceCon
 }
 
 async fn exec(container: &ServiceContainer, args: &[&str]) -> String {
-    let mut command = docker_command(false);
+    let mut command = engine_command(false);
     command.args(["exec", &container.id]).args(args);
     let child = command
         .stdout(Stdio::piped())
@@ -159,7 +209,6 @@ async fn http(container: &ServiceContainer) -> String {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared Docker build paths; run with the Docker integration harness"]
 async fn compose_model_preserves_large_environment_values() {
     let mut fixture = Fixture::new();
     let value = "x".repeat(96 * 1024);
@@ -182,59 +231,17 @@ async fn compose_model_preserves_large_environment_values() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared Docker build paths; run with the Docker integration harness"]
-async fn unchanged_non_root_service_keeps_its_private_mount_across_releases() {
-    use std::os::unix::fs::PermissionsExt;
+async fn production_rejects_file_assets_outside_the_image() {
     let mut fixture = Fixture::new();
-    let mut model: serde_json::Value = serde_yaml_ng::from_str(SMALL_STACK).unwrap();
-    model["services"]["reader"] = serde_json::json!({
-        "image":"docker.io/library/busybox:1.37", "user":"12345:12345",
-        "command":["sh", "-c", "cat /input/settings.txt; sleep 3600"],
-        "volumes":["./input:/input:ro"], "deploy":{"update_config":{"monitor":"0s"}}
-    });
-    let yaml = model.to_string();
-    let mut original = None;
-    let script = "#!/bin/sh\necho stable-input\n";
-    for (version, mode) in [
-        ("mount-v1", 0o644),
-        ("mount-v2", 0o644),
-        ("mount-v3", 0o755),
-    ] {
-        let runtime = fixture.unprepared_release(version, &yaml);
-        std::fs::create_dir(runtime.directory.join("input")).unwrap();
-        let path = runtime.directory.join("input/settings.txt");
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-        prepare_fixture(&runtime).await.unwrap();
-        let mut rollout = runtime.begin_rollout().await.unwrap();
-        rollout.apply().await.unwrap();
-        let reader = service(rollout.containers(), "reader");
-        assert_eq!(exec(reader, &["cat", "/input/settings.txt"]).await, script);
-        assert_eq!(
-            exec(reader, &["stat", "-c", "%a", "/input/settings.txt"])
-                .await
-                .trim(),
-            format!("{mode:o}")
-        );
-        if let Some(id) = &original {
-            if mode == 0o755 {
-                assert_ne!(&reader.id, id);
-                assert_eq!(
-                    exec(reader, &["/input/settings.txt"]).await.trim(),
-                    "stable-input"
-                );
-            } else {
-                assert_eq!(&reader.id, id);
-            }
-        } else {
-            original = Some(reader.id.clone());
-        }
-        rollout.finish().await.unwrap();
-    }
+    let runtime = fixture.unprepared_release(
+        "bind",
+        "services: {web: {image: busybox, volumes: ['./input:/input:ro']}}",
+    );
+    assert!(runtime.snapshot().err().unwrap().contains("bind mounts"));
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared Docker build paths; run with the Docker integration harness"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn rollout_uses_private_prepared_inputs_after_release_tampering() {
     let mut fixture = Fixture::new();
     let mut model: Value = serde_yaml_ng::from_str(SMALL_STACK).unwrap();
@@ -269,11 +276,11 @@ async fn rollout_uses_private_prepared_inputs_after_release_tampering() {
             .iter()
             .any(|container| container.service == "redis")
     );
-    let mut inspect = docker_command(false);
+    let mut inspect = engine_command(false);
     inspect.args([
         "inspect",
         "--format",
-        "{{.HostConfig.Privileged}}:{{.HostConfig.PidMode}}",
+        "{{.HostConfig.Privileged}}",
         &rollout.ingress().unwrap().id,
     ]);
     assert_eq!(
@@ -284,7 +291,7 @@ async fn rollout_uses_private_prepared_inputs_after_release_tampering() {
         )
         .unwrap()
         .trim(),
-        "false:"
+        "false"
     );
     let redis_id = service(rollout.containers(), "redis").id.clone();
     let web_id = rollout.ingress().unwrap().id.clone();
@@ -336,7 +343,7 @@ async fn rollout_uses_private_prepared_inputs_after_release_tampering() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared Docker build paths; run with the Docker integration harness"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn rollback_restarts_renamed_dependencies_before_waiting_for_consumers() {
     let mut fixture = Fixture::new();
     let model = serde_json::json!({
@@ -412,7 +419,7 @@ async fn rollback_restarts_renamed_dependencies_before_waiting_for_consumers() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared Docker build paths; run with the Docker integration harness"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn rollback_preserves_started_and_completed_dependency_conditions() {
     let mut fixture = Fixture::new();
     let model = serde_json::json!({
@@ -490,7 +497,7 @@ async fn rollback_preserves_started_and_completed_dependency_conditions() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared Docker build paths; run with the Docker integration harness"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn build_inputs_remain_with_the_image_builder() {
     let mut fixture = Fixture::new();
     let runtime = fixture.unprepared_release(
@@ -538,7 +545,7 @@ secrets:
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared Docker build paths; run with the Docker integration harness"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn production_rollouts_preserve_dependencies_and_recover_interrupted_generations() {
     let mut fixture = Fixture::new();
     let yaml = include_str!("../../../e2e/fixtures/compose/web-worker/compose.yaml").replace(
@@ -550,7 +557,7 @@ async fn production_rollouts_preserve_dependencies_and_recover_interrupted_gener
     first.apply().await.unwrap();
     first.finish().await.unwrap();
     let initial = first.containers().to_vec();
-    // An already passing Docker health check must not bypass an explicitly
+    // An already passing Podman health check must not bypass an explicitly
     // requested observation window (dependency readiness uses a zero window).
     let monitoring_started = Instant::now();
     wait_ready(service(&initial, "web"), None, Duration::from_secs(1))
@@ -564,19 +571,16 @@ async fn production_rollouts_preserve_dependencies_and_recover_interrupted_gener
             .trim(),
         "literal$VALUE/${UNKNOWN}/$$"
     );
-    // This IPv4 fixture uses Docker's service alias, independently of the CI
-    // host's search domains or upstream IPv6 DNS configuration.
-    assert!(
-        exec(
-            service(&initial, "web"),
-            &["nslookup", "-type=A", "redis", "127.0.0.11"]
-        )
-        .await
-        .matches("redis")
-        .count()
-            > 0
-    );
-    let mut inspect = docker_command(false);
+    // Resolve the service name through the app's resolver and check the
+    // actual peer. BusyBox nslookup also queries unrelated host search domains
+    // and can exit nonzero despite a successful answer from Aardvark.
+    let reply = exec(
+        service(&initial, "web"),
+        &["sh", "-c", r"printf 'PING\r\nQUIT\r\n' | nc redis 6379"],
+    )
+    .await;
+    assert_eq!(reply.lines().next(), Some("+PONG"), "{reply}");
+    let mut inspect = engine_command(false);
     inspect.args([
         "inspect",
         "--format",
@@ -751,7 +755,7 @@ volumes:
 "#;
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared build paths"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn image_volumes_require_an_exact_explicit_mount() {
     async fn prepare(fixture: &mut Fixture, version: &str, yaml: &str) -> ComposeRuntime {
         let runtime = fixture.unprepared_release(version, yaml);
@@ -802,7 +806,7 @@ async fn image_volumes_require_an_exact_explicit_mount() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared build paths"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn readiness_rejects_restarts_between_healthy_observations() {
     let mut fixture = Fixture::new();
     let runtime = fixture.release("restart-monitor", SMALL_STACK).await;
@@ -810,7 +814,7 @@ async fn readiness_rejects_restarts_between_healthy_observations() {
     rollout.apply().await.unwrap();
     let before = rollout.ingress().unwrap().clone();
     assert!(before.healthy());
-    let mut command = docker_command(false);
+    let mut command = engine_command(false);
     command.args(["restart", &before.id]);
     engine_output(command, Duration::from_secs(30))
         .await
@@ -828,7 +832,7 @@ async fn readiness_rejects_restarts_between_healthy_observations() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared build paths"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn rebuilt_image_ids_with_identical_runtime_content_keep_running_containers() {
     let mut fixture = Fixture::new();
     let runtime = fixture.unprepared_release(
@@ -844,7 +848,7 @@ services:
 "#,
     );
     let archive = fixture.dir.path().join("rootfs.tar");
-    let mut create = docker_command(false);
+    let mut create = engine_command(false);
     create.args(["create", "docker.io/library/busybox:1.37", "sh"]);
     let source = String::from_utf8(
         engine_output(create, Duration::from_secs(30))
@@ -852,7 +856,7 @@ services:
             .unwrap(),
     )
     .unwrap();
-    let mut export = docker_command(false);
+    let mut export = engine_command(false);
     export
         .args(["export", "--output"])
         .arg(&archive)
@@ -860,19 +864,21 @@ services:
     engine_output(export, Duration::from_secs(30))
         .await
         .unwrap();
-    let mut remove = docker_command(false);
+    let mut remove = engine_command(false);
     remove.args(["rm", source.trim()]);
     engine_output(remove, Duration::from_secs(30))
         .await
         .unwrap();
     let mut previous = None;
     for attempt in 0..2 {
-        // Import exactly the same filesystem and configuration twice. The
-        // creation timestamp changes the image ID, like new attestations do,
-        // without changing anything that a running container consumes.
-        let mut import = docker_command(false);
+        // Podman can derive the creation time from the same tarball both
+        // times. Vary only OCI history to force distinct image IDs without
+        // changing the filesystem or runtime configuration.
+        let mut import = engine_command(false);
         import
-            .args(["import", "--change", "CMD [\"sh\"]"])
+            .args(["import", "--message"])
+            .arg(format!("build {attempt}"))
+            .args(["--change", "CMD [\"sh\"]"])
             .arg(&archive);
         let id = String::from_utf8(
             engine_output(import, Duration::from_secs(30))
@@ -880,8 +886,10 @@ services:
                 .unwrap(),
         )
         .unwrap();
-        let id = id.trim();
-        let mut inspect = docker_command(false);
+        // Podman import may include the digest algorithm. The rollout
+        // uses the full hexadecimal ID returned by inspect.
+        let id = id.trim().trim_start_matches("sha256:");
+        let mut inspect = engine_command(false);
         inspect.args(["image", "inspect", "--format", "{{json .}}", id]);
         let metadata: Value = serde_json::from_slice(
             &engine_output(inspect, Duration::from_secs(30))
@@ -890,8 +898,8 @@ services:
         )
         .unwrap();
         let identity = crate::image_fingerprint(&metadata).unwrap();
-        let tag = format!("tako-compose/{}:{identity}", runtime.project);
-        let mut tag_image = docker_command(false);
+        let tag = runtime.prepared_alias("web", &identity);
+        let mut tag_image = engine_command(false);
         tag_image.args(["tag", id, &tag]);
         engine_output(tag_image, Duration::from_secs(30))
             .await
@@ -919,20 +927,13 @@ services:
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn pruned_bundled_image_recovers_from_the_retained_release_on_prepare_and_start() {
-    fn extract(archive: &Path, dest: &Path) -> Result<(), String> {
-        let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
-        let decoder = zstd::stream::Decoder::new(file).map_err(|e| e.to_string())?;
-        tar::Archive::new(decoder)
-            .unpack(dest)
-            .map_err(|e| e.to_string())
-    }
     let mut fixture = Fixture::new();
-    let archive = fixture.dir.path().join("retained.tar.zst");
+    let archive = fixture.dir.path().join("retained");
     let runtime = fixture
         .unprepared_release("pruned", "services: {web: {build: .}}")
-        .with_retained_archive(archive.clone(), extract);
+        .with_retained_archive(archive.clone());
     let release = runtime.directory.parent().unwrap();
     std::fs::write(
         runtime.directory.join("Dockerfile"),
@@ -944,16 +945,12 @@ async fn pruned_bundled_image_recovers_from_the_retained_release_on_prepare_and_
     let alias = &pins["web"];
     let first = crate::inspect_prepared_image(alias, None).await.unwrap();
     let first_fingerprint = crate::image_fingerprint(&first).unwrap();
-    let output = std::fs::File::create(&archive).unwrap();
-    let mut tar = tar::Builder::new(zstd::stream::write::Encoder::new(output, 1).unwrap());
-    tar.append_dir_all("images", release.join("images"))
-        .unwrap();
-    tar.into_inner().unwrap().finish().unwrap();
-    // A pruned or modified expanded release is never a recovery source.
-    std::fs::remove_dir_all(release.join("images")).unwrap();
+    let store = fixture.dir.path().join("image-store");
+    assert!(!release.join("images").exists());
+    assert_eq!(crate::image_bundle::retained::collect(&store).unwrap(), 0);
     for start in [false, true] {
         let image = crate::inspect_prepared_image(alias, None).await.unwrap();
-        let mut remove = docker_command(false);
+        let mut remove = engine_command(false);
         remove.args(["image", "rm", "--force", image["Id"].as_str().unwrap()]);
         engine_output(remove, Duration::from_secs(30))
             .await
@@ -971,12 +968,12 @@ async fn pruned_bundled_image_recovers_from_the_retained_release_on_prepare_and_
         );
     }
     // A healthy alias requires no archive access.
-    std::fs::remove_file(&archive).unwrap();
+    std::fs::remove_dir_all(&archive).unwrap();
     runtime.prepare(release).await.unwrap();
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared build paths"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn concurrent_preparations_pin_their_own_images() {
     let mut fixture = Fixture::new();
     let shared_tag = format!(
@@ -1039,7 +1036,7 @@ async fn concurrent_preparations_pin_their_own_images() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared build paths"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn stateful_ingress_recovers_without_overlapping_volume_writers() {
     let mut fixture = Fixture::new();
     let yaml = SMALL_STACK.replace(
@@ -1102,7 +1099,7 @@ async fn stateful_ingress_recovers_without_overlapping_volume_writers() {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared build paths"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn worker_replicas_and_completed_jobs_keep_their_independent_lifecycles() {
     let mut fixture = Fixture::new();
     let job = r#"  migrate:
@@ -1208,7 +1205,7 @@ async fn worker_replicas_and_completed_jobs_keep_their_independent_lifecycles() 
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose with shared host/container loopback and project paths"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn multiple_apps_have_independent_endpoints_and_failed_api_update_recovers_group() {
     let mut fixture = Fixture::new();
     let yaml = r#"
@@ -1291,7 +1288,7 @@ volumes:
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared host/container loopback and project paths"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn published_port_without_http_listener_is_not_ready() {
     let mut fixture = Fixture::new();
     let runtime = fixture
@@ -1315,7 +1312,7 @@ services:
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared host/container loopback and project paths"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn failed_stop_first_update_restores_consumer_of_an_explicitly_stopped_app() {
     let mut fixture = Fixture::new();
     let yaml = r#"
@@ -1374,7 +1371,7 @@ services:
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose and shared host/container loopback and project paths"]
+#[ignore = "requires rootless Podman and a client image builder"]
 async fn failed_update_that_removes_a_stopped_dependency_restores_its_consumer() {
     let mut fixture = Fixture::new();
     let yaml = r#"

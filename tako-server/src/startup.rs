@@ -1,4 +1,4 @@
-use crate::boot::{read_server_config, sd_notify_ready, should_signal_parent_on_ready};
+use crate::boot::{read_server_config, should_signal_parent_on_ready};
 use crate::identity::load_or_create_server_identity;
 use crate::metrics;
 use crate::proxy::{self, ProxyConfig};
@@ -248,6 +248,15 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     });
     // Apps restored below reach their databases as soon as they start.
     if !standby {
+        #[cfg(target_os = "linux")]
+        if let Some(config) = &native_config {
+            crate::native_proxy::NativeProxy::start_relay(
+                &rt,
+                config,
+                &data_dir,
+                state.drain_flag(),
+            )?;
+        }
         let server_id = native_config
             .as_ref()
             .map(|config| config.server_id.to_string());
@@ -262,7 +271,7 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         // One app that cannot start must not keep the server, and so every
         // other app and the management API, down: it stays in the error
         // state with its last error until a deploy or start fixes it.
-        state.restore_from_state_store().await
+        state.restore_at_startup(recovery_mode).await
     }) {
         tracing::error!("Failed to restore server state: {}", e);
         return Err(e.into());
@@ -408,13 +417,11 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         channel_registry: state.channel_registry.clone(),
     })?;
 
-    sd_notify_ready();
+    let apps = state.app_manager();
     server.run(RunArgs {
-        shutdown_signal: Box::new(TakoShutdownSignalWatch::new(
-            state,
-            Duration::from_secs(120),
-        )),
+        shutdown_signal: Box::new(TakoShutdownSignalWatch::new(state)),
     });
+    rt.block_on(apps.shutdown_all());
 
     Ok(())
 }

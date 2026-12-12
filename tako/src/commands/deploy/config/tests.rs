@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{EnvConfig, ServerEntry, ServerInventory, ServerTarget, TakoToml};
+use crate::config::{EnvConfig, ServerEntry, ServerInventory, TakoToml};
 use tempfile::TempDir;
 
 #[test]
@@ -147,13 +147,19 @@ fn resolve_build_preset_ref_errors_when_runtime_is_unknown_for_local_alias() {
 }
 
 #[test]
-fn resolve_build_preset_ref_falls_back_to_detected_adapter_default() {
+fn package_json_alone_does_not_select_a_runtime() {
     let temp = TempDir::new().unwrap();
     std::fs::write(temp.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
     let config = TakoToml::default();
+    let preset = resolve_build_preset_ref(temp.path(), &config).unwrap();
+    assert_eq!(
+        resolve_effective_build_adapter(temp.path(), &config, &preset).unwrap(),
+        BuildAdapter::Unknown
+    );
+    std::fs::write(temp.path().join("bun.lock"), "").unwrap();
     assert_eq!(
         resolve_build_preset_ref(temp.path(), &config).unwrap(),
-        "node"
+        "bun"
     );
 }
 
@@ -162,13 +168,24 @@ fn resolve_build_preset_ref_uses_build_adapter_override_when_preset_is_missing()
     let temp = TempDir::new().unwrap();
     std::fs::write(temp.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
     let config = TakoToml {
-        runtime: Some("node".to_string()),
+        runtime: Some("bun".to_string()),
         ..Default::default()
     };
     assert_eq!(
         resolve_build_preset_ref(temp.path(), &config).unwrap(),
-        "node"
+        "bun"
     );
+}
+
+#[test]
+fn node_requires_an_explicit_container() {
+    let temp = TempDir::new().unwrap();
+    let config = TakoToml {
+        runtime: Some("node".to_string()),
+        ..Default::default()
+    };
+    let error = resolve_build_preset_ref(temp.path(), &config).unwrap_err();
+    assert!(error.contains("Dockerfile"));
 }
 
 #[test]
@@ -195,12 +212,12 @@ fn resolve_effective_build_adapter_uses_preset_group_when_detection_is_unknown()
 fn resolve_effective_build_adapter_prefers_runtime_override() {
     let temp = TempDir::new().unwrap();
     let config = TakoToml {
-        runtime: Some("node".to_string()),
+        runtime: Some("bun".to_string()),
         ..Default::default()
     };
 
-    let adapter = resolve_effective_build_adapter(temp.path(), &config, "tanstack-start").unwrap();
-    assert_eq!(adapter, BuildAdapter::Node);
+    let adapter = resolve_effective_build_adapter(temp.path(), &config, "go").unwrap();
+    assert_eq!(adapter, BuildAdapter::Bun);
 }
 
 #[test]
@@ -496,45 +513,14 @@ async fn resolve_deploy_servers_with_setup_reports_the_error_without_a_network()
 }
 
 #[test]
-fn resolve_deploy_server_targets_requires_metadata_for_each_server() {
-    let mut servers = ServerInventory::default();
-    servers.servers.insert(
-        "prod-1".to_string(),
-        ServerEntry {
-            host: "10.0.0.1".to_string(),
-            port: 22,
-            description: None,
-            ..Default::default()
-        },
-    );
-
-    let err = resolve_deploy_server_targets(&servers, &["prod-1".to_string()]).unwrap_err();
-    assert!(err.contains("missing targets"));
-    assert!(err.contains("prod-1"));
-    assert!(err.contains("does not probe"));
-}
-
-#[test]
-fn resolve_deploy_server_targets_rejects_invalid_values() {
-    let mut servers = ServerInventory::default();
-    servers.servers.insert(
-        "prod-1".to_string(),
-        ServerEntry {
-            host: "10.0.0.1".to_string(),
-            port: 22,
-            description: None,
-            ..Default::default()
-        },
-    );
-    servers.server_targets.insert(
-        "prod-1".to_string(),
-        ServerTarget {
-            arch: "sparc".to_string(),
-            libc: "glibc".to_string(),
-        },
-    );
-
-    let err = resolve_deploy_server_targets(&servers, &["prod-1".to_string()]).unwrap_err();
-    assert!(err.contains("invalid targets"));
-    assert!(err.contains("sparc"));
+fn image_platform_accepts_oci_and_kernel_names() {
+    for (arch, platform) in [
+        ("x86_64", "linux/amd64"),
+        ("amd64", "linux/amd64"),
+        ("aarch64", "linux/arm64"),
+        ("arm64", "linux/arm64"),
+    ] {
+        assert_eq!(image_platform(arch).unwrap(), platform);
+    }
+    assert!(image_platform("sparc").is_err());
 }

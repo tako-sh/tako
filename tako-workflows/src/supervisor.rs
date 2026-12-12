@@ -11,6 +11,8 @@
 //! `shutdown(timeout)` SIGTERMs all workers, waits, and SIGKILLs anything
 //! still alive after the timeout. Used by the drain path.
 
+pub(crate) mod detached;
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 #[cfg(unix)]
@@ -86,6 +88,8 @@ pub struct WorkerSpec {
     /// Workers run outside Tako, such as always-on Compose services. The
     /// supervisor never spawns them; they claim work through the socket.
     pub external: bool,
+    /// Run detached workers with release-scoped identities under Podman.
+    pub container: bool,
 }
 
 impl WorkerSpec {
@@ -109,6 +113,7 @@ impl WorkerSpec {
             isolation: None,
             lanes: Vec::new(),
             external: true,
+            container: false,
         }
     }
 
@@ -160,16 +165,64 @@ pub enum SupervisorError {
 pub struct WorkerSupervisor {
     spec: WorkerSpec,
     state: Arc<Mutex<State>>,
+    generation: Option<detached::Generation>,
 }
 
 struct ChildEntry {
-    child: Child,
+    process: Process,
     lane: String,
+    replica: u32,
     spawned_at: Instant,
-    /// Value of `health.runs_claimed_total` at spawn time. If the child
-    /// exits and this counter hasn't advanced, the worker never managed
-    /// to claim a single run — a strong signal its bootstrap is broken.
+    /// A worker that dies before claiming any runs likely failed to bootstrap.
     claimed_snapshot: u64,
+}
+
+enum Process {
+    Native(Child),
+    Container(detached::Worker),
+}
+
+impl Process {
+    fn terminate(&self) {
+        match self {
+            Self::Container(worker) => worker.terminate(),
+            Self::Native(child) =>
+            {
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGTERM);
+                    }
+                }
+            }
+        }
+    }
+
+    fn force_stop(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Native(child) => child.start_kill(),
+            Self::Container(worker) => {
+                worker.force_stop();
+                Ok(())
+            }
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<Option<i32>>> {
+        match self {
+            Self::Native(child) => child.try_wait().map(|status| status.map(|s| s.code())),
+            Self::Container(worker) => Ok(worker.try_wait().map(Some)),
+        }
+    }
+
+    async fn wait(&mut self) {
+        match self {
+            Self::Native(child) => {
+                let _ = child.wait().await;
+            }
+            Self::Container(worker) => worker.wait().await,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -203,12 +256,7 @@ impl WorkerSupervisor {
         }
         state.shutting_down = true;
         for entry in &state.children {
-            #[cfg(unix)]
-            unsafe {
-                if let Some(pid) = entry.child.id() {
-                    libc::kill(pid as i32, libc::SIGTERM);
-                }
-            }
+            entry.process.terminate();
         }
     }
 
@@ -216,7 +264,7 @@ impl WorkerSupervisor {
         let mut state = self.state.lock();
         state
             .children
-            .retain_mut(|entry| !matches!(entry.child.try_wait(), Ok(Some(_))));
+            .retain_mut(|entry| !matches!(entry.process.try_wait(), Ok(Some(_))));
         state.children.len()
     }
 
@@ -226,7 +274,7 @@ impl WorkerSupervisor {
         let mut signalled = 0;
         let mut errors = 0;
         for entry in &mut state.children {
-            match entry.child.start_kill() {
+            match entry.process.force_stop() {
                 Ok(()) => signalled += 1,
                 Err(_) => errors += 1,
             }
@@ -241,7 +289,11 @@ impl WorkerSupervisor {
             health: WorkerHealth::default(),
         }));
         Self::spawn_reaper(Arc::downgrade(&state), spec.log_sink.clone());
-        Self { spec, state }
+        Self {
+            spec,
+            state,
+            generation: None,
+        }
     }
 
     /// Launch all always-on workers. No-op when `workers == 0`
@@ -364,10 +416,9 @@ impl WorkerSupervisor {
         let mut still_live = Vec::with_capacity(entries.len());
         let mut cold_crashes: Vec<(Option<i32>, Duration)> = Vec::new();
         for mut entry in entries {
-            match entry.child.try_wait() {
+            match entry.process.try_wait() {
                 Ok(None) => still_live.push(entry),
-                Ok(Some(status)) => {
-                    let code = status.code();
+                Ok(Some(code)) => {
                     let crashed = code != Some(0);
                     let claimed = state
                         .health
@@ -433,19 +484,12 @@ impl WorkerSupervisor {
         };
 
         for entry in &children {
-            #[cfg(unix)]
-            unsafe {
-                if let Some(pid) = entry.child.id() {
-                    libc::kill(pid as i32, libc::SIGTERM);
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = entry;
+            entry.process.terminate();
         }
 
         let deadline = tokio::time::Instant::now() + drain_timeout;
         loop {
-            children.retain_mut(|entry| matches!(entry.child.try_wait(), Ok(None)));
+            children.retain_mut(|entry| matches!(entry.process.try_wait(), Ok(None)));
             if children.is_empty() {
                 return;
             }
@@ -457,10 +501,10 @@ impl WorkerSupervisor {
 
         if !children.is_empty() {
             for entry in &mut children {
-                let _ = entry.child.start_kill();
+                let _ = entry.process.force_stop();
             }
             for entry in &mut children {
-                let _ = entry.child.wait().await;
+                entry.process.wait().await;
             }
         }
     }
@@ -504,14 +548,33 @@ impl WorkerSupervisor {
         state: &mut State,
         lane: &WorkerLane,
     ) -> Result<(), SupervisorError> {
-        let mut iter = lane.command.as_ref().unwrap_or(&self.spec.command).iter();
-        let program = iter.next().ok_or(SupervisorError::EmptyCommand)?;
-        let args: Vec<&OsString> = iter.collect();
-
-        let mut cmd = Command::new(program);
+        let command = lane.command.as_ref().unwrap_or(&self.spec.command);
+        if self.spec.container {
+            let slot = (0..lane.workers.max(1)).find(|replica| {
+                !state
+                    .children
+                    .iter()
+                    .any(|child| child.lane == lane.name && child.replica == *replica)
+            });
+            if let Some(replica) = slot {
+                self.monitor_worker(state, lane, replica, None)?;
+            }
+            return Ok(());
+        }
+        let (program, args) = command.split_first().ok_or(SupervisorError::EmptyCommand)?;
+        let mut cmd = {
+            let mut cmd = Command::new(program);
+            cmd.stdin(Stdio::null()).env_clear();
+            for key in ["PATH", "HOME"] {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+            cmd.args(args).envs(self.spec.effective_env(lane));
+            cmd
+        };
         let piped = self.spec.log_sink.is_some();
-        cmd.args(args)
-            .current_dir(&self.spec.cwd)
+        cmd.current_dir(&self.spec.cwd)
             .stdout(if piped {
                 Stdio::piped()
             } else {
@@ -521,86 +584,79 @@ impl WorkerSupervisor {
                 Stdio::piped()
             } else {
                 Stdio::inherit()
-            })
-            .stdin(Stdio::null())
-            .env_clear();
-        // Preserve PATH and HOME for application code and development workers.
-        for key in ["PATH", "HOME"] {
-            if let Ok(v) = std::env::var(key) {
-                cmd.env(key, v);
-            }
-        }
-        for (k, v) in self.spec.effective_env(lane) {
-            cmd.env(k, v);
-        }
-
-        // Bootstrap ABI: the SDK reads a JSON `{token, secrets, storages}` envelope
-        // from fd 3 at startup. The pipe is always created — workers don't
-        // currently serve inbound HTTP, but the envelope shape is pinned by
-        // `tako_core::bootstrap` and the SDK's fd-3 parser rejects anything
-        // else. A unique per-spawn token is cheap and keeps the contract
-        // identical to the HTTP instance spawner. The read end must stay
-        // alive through `spawn()` so the fork copies a valid fd; the writer
-        // thread drains on its own so the parent doesn't deadlock on the
-        // pipe buffer.
-        #[cfg(unix)]
-        let bootstrap_token = nanoid::nanoid!(32);
-        #[cfg(unix)]
-        let (bootstrap_read_end, bootstrap_writer) = create_bootstrap_pipe(
-            &bootstrap_token,
-            tako_core::bootstrap::Bindings {
-                secrets: &self.spec.secrets,
-                storages: &self.spec.storages,
-                databases: &self.spec.databases,
-                kv: &self.spec.kv,
-            },
-        )
-        .map_err(SupervisorError::Spawn)?;
-        #[cfg(unix)]
-        let bootstrap_fd: RawFd = bootstrap_read_end.as_raw_fd();
-        #[cfg(unix)]
-        let isolation = self.spec.isolation.clone();
-
-        #[cfg(unix)]
-        unsafe {
-            cmd.pre_exec(move || {
-                tako_spawn::inherit_fd(bootstrap_fd, 3)?;
-                if let Some(isolation) = &isolation {
-                    tako_spawn::install_process_isolation(isolation)?;
-                }
-                Ok(())
             });
-        }
 
-        tracing::info!(
-            app = %self.spec.app,
-            workers = self.spec.workers,
-            "Spawning worker process"
-        );
+        let mut child = {
+            // Bootstrap ABI: the SDK reads a JSON `{token, secrets, storages}` envelope
+            // from fd 3 at startup. The pipe is always created — workers don't
+            // currently serve inbound HTTP, but the envelope shape is pinned by
+            // `tako_core::bootstrap` and the SDK's fd-3 parser rejects anything
+            // else. A unique per-spawn token is cheap and keeps the contract
+            // identical to the HTTP instance spawner. The read end must stay
+            // alive through `spawn()` so the fork copies a valid fd; the writer
+            // thread drains on its own so the parent doesn't deadlock on the
+            // pipe buffer.
+            #[cfg(unix)]
+            let bootstrap_token = nanoid::nanoid!(32);
+            #[cfg(unix)]
+            let (bootstrap_read_end, bootstrap_writer) = create_bootstrap_pipe(
+                &bootstrap_token,
+                tako_core::bootstrap::Bindings {
+                    secrets: &self.spec.secrets,
+                    storages: &self.spec.storages,
+                    databases: &self.spec.databases,
+                    kv: &self.spec.kv,
+                },
+            )
+            .map_err(SupervisorError::Spawn)?;
+            #[cfg(unix)]
+            let bootstrap_fd: RawFd = bootstrap_read_end.as_raw_fd();
+            #[cfg(unix)]
+            let isolation = self.spec.isolation.clone();
 
-        let spawn_result = cmd.spawn();
-        // Parent-owned read end drops here after spawn, keeping the child's
-        // fd 3 alive but releasing our end. The writer thread owns the write
-        // end; we join it to surface write errors (or reap it on spawn
-        // failure once the read end is dropped and the writer sees EPIPE).
-        #[cfg(unix)]
-        let mut child = match spawn_result {
-            Ok(child) => {
-                drop(bootstrap_read_end);
-                join_secrets_writer_after_spawn(bootstrap_writer)?;
-                child
+            #[cfg(unix)]
+            unsafe {
+                cmd.pre_exec(move || {
+                    tako_spawn::inherit_fd(bootstrap_fd, 3)?;
+                    if let Some(isolation) = &isolation {
+                        tako_spawn::install_process_isolation(isolation)?;
+                    }
+                    Ok(())
+                });
             }
-            Err(error) => {
-                // Dropping the read end gives the writer thread EPIPE so it
-                // exits instead of wedging on a full pipe buffer. Detaching
-                // the JoinHandle is fine — the thread will exit on its own.
-                drop(bootstrap_read_end);
-                let _ = bootstrap_writer.join();
-                return Err(SupervisorError::Spawn(error));
-            }
+
+            tracing::info!(
+                app = %self.spec.app,
+                workers = self.spec.workers,
+                "Spawning worker process"
+            );
+
+            let spawn_result = cmd.spawn();
+            // Parent-owned read end drops here after spawn, keeping the child's
+            // fd 3 alive but releasing our end. The writer thread owns the write
+            // end; we join it to surface write errors (or reap it on spawn
+            // failure once the read end is dropped and the writer sees EPIPE).
+            #[cfg(unix)]
+            let child = match spawn_result {
+                Ok(child) => {
+                    drop(bootstrap_read_end);
+                    join_secrets_writer_after_spawn(bootstrap_writer)?;
+                    child
+                }
+                Err(error) => {
+                    // Dropping the read end gives the writer thread EPIPE so it
+                    // exits instead of wedging on a full pipe buffer. Detaching
+                    // the JoinHandle is fine — the thread will exit on its own.
+                    drop(bootstrap_read_end);
+                    let _ = bootstrap_writer.join();
+                    return Err(SupervisorError::Spawn(error));
+                }
+            };
+            #[cfg(not(unix))]
+            let child = spawn_result?;
+
+            child
         };
-        #[cfg(not(unix))]
-        let mut child = spawn_result?;
 
         if let Some(sink) = &self.spec.log_sink {
             if let Some(stdout) = child.stdout.take() {
@@ -624,7 +680,8 @@ impl WorkerSupervisor {
         }
 
         state.children.push(ChildEntry {
-            child,
+            process: Process::Native(child),
+            replica: 0,
             lane: lane.name.clone(),
             spawned_at: Instant::now(),
             claimed_snapshot: state.health.runs_claimed_total,

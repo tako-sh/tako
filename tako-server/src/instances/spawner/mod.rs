@@ -1,17 +1,21 @@
 //! Instance spawner - spawns and monitors app processes
 
+#[cfg(test)]
 mod bootstrap;
 mod compose;
+mod detached;
 mod health_probe;
 mod readiness;
 mod spawn_command;
 
 use super::{App, AppConfig, AppLaunch, Instance, InstanceError, InstanceEvent, InstanceState};
 use health_probe::probe_endpoint_tcp;
-use readiness::{startup_timeout_detail, wait_for_ready};
-use spawn_command::{
-    build_container_env, build_instance_env, spawn_child_process, spawn_container_process,
-};
+#[cfg(test)]
+use readiness::wait_for_ready;
+use readiness::{startup_exit_detail, startup_timeout_detail};
+use spawn_command::{build_container_env, spawn_container_process};
+#[cfg(test)]
+use spawn_command::{build_instance_env, spawn_child_process};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,27 +25,17 @@ use tokio::time::timeout;
 pub struct Spawner {
     /// Server data directory used to derive app cgroup paths.
     data_dir: PathBuf,
-    /// Path to the shared Tako internal socket. When present, injected into
-    /// every spawned instance as `TAKO_INTERNAL_SOCKET` so workflow `.enqueue()`
-    /// and channel `.publish()` from app code work. `None` in tests.
-    internal_socket: Option<PathBuf>,
 }
 
 impl Spawner {
     pub fn new() -> Self {
         Self {
             data_dir: PathBuf::new(),
-            internal_socket: None,
         }
     }
 
     pub fn with_data_dir(mut self, path: PathBuf) -> Self {
         self.data_dir = path;
-        self
-    }
-
-    pub fn with_internal_socket(mut self, path: PathBuf) -> Self {
-        self.internal_socket = Some(path);
         self
     }
 }
@@ -69,11 +63,32 @@ impl Spawner {
             ));
         }
         if let AppLaunch::Container { image, port } = config.launch.clone() {
+            if config.observe_http {
+                return Err(InstanceError::HealthCheckFailed(
+                    "Standby cannot launch HTTP replicas".into(),
+                ));
+            }
             return self
                 .spawn_container(app, instance, config, image, port)
                 .await;
         }
 
+        #[cfg(test)]
+        if !config.command.is_empty() {
+            return self.spawn_test_process(app, instance, config).await;
+        }
+        Err(InstanceError::HealthCheckFailed(
+            "Missing release image".into(),
+        ))
+    }
+
+    #[cfg(test)]
+    async fn spawn_test_process(
+        &self,
+        app: &App,
+        instance: Arc<Instance>,
+        config: &AppConfig,
+    ) -> Result<(), InstanceError> {
         let app_name = config.deployment_id();
         let instance_id = instance.id.clone();
 
@@ -83,7 +98,8 @@ impl Spawner {
             "Spawning instance"
         );
 
-        let env = build_instance_env(config, &instance, self.internal_socket.as_deref());
+        let socket = tako_workflows::internal_socket_path(&self.data_dir);
+        let env = build_instance_env(config, &instance, Some(&socket));
 
         #[cfg(unix)]
         let isolation = crate::isolation::app_process_isolation(&self.data_dir, &app_name)
@@ -204,23 +220,19 @@ impl Spawner {
         .map_err(|error| InstanceError::SpawnError(std::io::Error::other(error)))?;
         let instance_id = instance.id.clone();
         let host_port = allocate_loopback_port().map_err(InstanceError::SpawnError)?;
-        let env = build_container_env(config, container_port);
+        let mut env = build_container_env(config, container_port);
+        env.insert("TAKO_INSTANCE_ID".into(), instance.id.clone());
+        env.insert(
+            tako_core::container::TAKO_RELEASE_ROLE.into(),
+            "http".into(),
+        );
         instance.set_sdk_health(config.container_options.sdk);
-        let child = spawn_container_process(
-            config,
-            &image,
-            container_port,
-            host_port,
-            &env,
-            &config.secrets,
-            &instance,
-        )
-        .map_err(InstanceError::SpawnError)?;
+        let container =
+            spawn_container_process(config, &image, container_port, host_port, &env, &instance)
+                .await
+                .map_err(|error| InstanceError::SpawnError(std::io::Error::other(error)))?;
 
-        instance.set_process(child);
-        instance.drain_pipes();
-        instance.set_port(host_port);
-        app.set_instance_state(&instance, InstanceState::Starting);
+        Self::attach_http(app, &instance, &container, true).await;
 
         let _ = app
             .instance_tx
@@ -238,7 +250,7 @@ impl Spawner {
         {
             Ok(Ok(())) => {
                 app.set_instance_state(&instance, InstanceState::Healthy);
-                instance.drain_pipes();
+                instance.finish_startup_output();
                 let _ = app
                     .instance_tx
                     .send(InstanceEvent::Ready {
@@ -255,11 +267,9 @@ impl Spawner {
             }
             Err(_) => {
                 app.set_instance_state(&instance, InstanceState::Unhealthy);
+                let detail = startup_timeout_detail(instance.clone(), config.startup_timeout).await;
                 let _ = instance.kill().await;
-                Err(InstanceError::StartupTimeoutWithDetail(format!(
-                    "exceeded {:?} while waiting for container HTTP health; inspect app logs",
-                    config.startup_timeout
-                )))
+                Err(InstanceError::StartupTimeoutWithDetail(detail))
             }
         }
     }
@@ -324,7 +334,7 @@ async fn wait_for_container_health(
     loop {
         if !instance.is_alive().await {
             return Err(InstanceError::HealthCheckFailed(
-                "container exited before becoming healthy".to_string(),
+                startup_exit_detail(instance).await,
             ));
         }
         let healthy = if let Some(healthy) = instance.compose_healthy().await {

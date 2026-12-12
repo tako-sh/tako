@@ -124,7 +124,7 @@ func enqueueOrder(ctx context.Context, orderID string) (string, error) {
 
 </CodeGroup>
 
-You can enqueue from a request handler, another workflow, or a script running with Tako's server runtime. Go producers also need the Tako internal socket, and container HTTP processes do not receive it in v0; see [Container Workflows](/docker-workflows/). In a Docker Compose group, every `sdk: true` service can enqueue; see [Compose workflows](/docker-compose/#channels-and-workflows). Browser code cannot enqueue directly and throws `TakoError("TAKO_UNAVAILABLE")` if it reaches `.enqueue()`.
+You can enqueue from a request handler, another workflow, or a script running with Tako's server runtime. SDK-enabled HTTP and worker containers share the Tako internal socket. See [Container Workflows](/docker-workflows/). In a Docker Compose group, every `sdk: true` service can enqueue; see [Compose workflows](/docker-compose/#channels-and-workflows). Browser code cannot enqueue directly and throws `TakoError("TAKO_UNAVAILABLE")` if it reaches `.enqueue()`.
 
 Set options for a delayed run with a stable ID and seven total attempts:
 
@@ -452,9 +452,9 @@ Workflow and step lifecycle logs appear in the normal Tako log stream. Use `ctx.
 
 When a scale-to-zero workflow runtime starts, Tako launches a worker to register schedules, even with an empty queue. The worker exits after its idle window. Enqueue, cron, a signal, a due retry or sleep, and reclaimed work can wake workers again.
 
-Native releases use a separate worker pool per group, with optional per-server overrides. In Bun, workflows with `worker: "email"` are claimed by that group. Container releases support one managed worker lane. See the [workflow configuration reference](/tako-toml/#workflows) for executable commands and worker settings.
+Standalone apps use a separate worker pool per group, with optional per-server overrides. Generated Bun images run the compiled SDK worker. Workflows with `worker: "email"` are claimed by that group. See the [workflow configuration reference](/tako-toml/#workflows) for executable commands and worker settings.
 
-JavaScript and Go workers honor the runtime-provided concurrency. The default is 10 per native worker and 500 per managed container worker. Go workers stop claiming on cancellation and wait for active handlers to finish, continuing their lease heartbeats while draining. Concurrency is a worker setting. `defineWorkflow` has no per-workflow concurrency or handler timeout option.
+JavaScript and Go workers honor the runtime-provided concurrency. The default is 10 runs per worker. Go workers stop claiming on cancellation and wait for active handlers to finish, continuing their lease heartbeats while draining. Concurrency is a worker setting. `defineWorkflow` has no per-workflow concurrency or handler timeout option.
 
 Docker Compose groups are the exception: their workers are always-on Compose services that Tako never spawns or scales to zero. See [Compose workflows](/docker-compose/#channels-and-workflows).
 

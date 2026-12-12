@@ -335,17 +335,14 @@ pub(super) fn resolve_dev_build_adapter(
         .filter(|value| !value.is_empty())
     {
         return BuildAdapter::from_id(adapter_override).ok_or_else(|| {
-            format!(
-                "Invalid runtime '{}'; expected one of: bun, node, go",
-                adapter_override
-            )
+            format!("Invalid runtime '{adapter_override}'. Choose bun, go, or rust.")
         });
     }
 
     // A Cargo project owns its runtime even inside a Bun workspace. Otherwise
     // an ancestor `bun.lock` would make `tako dev` generate JavaScript files
     // and delete the Rust app's schema. A local JavaScript manifest still wins
-    // for mixed projects such as a Node app with a native addon.
+    // for mixed projects such as a Bun app with a native addon.
     if crate::build::schemas::has_rust_schema_exporter(project_dir, cfg)
         || crate::build::schemas::is_rust_native_project(project_dir, cfg)
     {
@@ -384,6 +381,9 @@ pub(super) fn resolve_dev_preset_ref(project_dir: &Path, cfg: &TakoToml) -> Resu
         return qualify_runtime_local_preset_ref(runtime, preset_ref);
     }
     if runtime == BuildAdapter::Unknown {
+        if project_dir.join("package.json").is_file() {
+            return Err("Set `dev` in tako.toml or pass an explicit command such as `tako dev -- node server.js`.".to_string());
+        }
         return Err(unknown_runtime_dev_command_hint());
     }
     Ok(runtime.default_preset().to_string())
@@ -454,18 +454,13 @@ pub(super) fn resolve_dev_worker_command(
             "run".to_string(),
             format!("{base}/bun-worker.mjs"),
         ]),
-        BuildAdapter::Node => Some(vec![
-            "node".to_string(),
-            "--experimental-strip-types".to_string(),
-            format!("{base}/node-worker.mjs"),
-        ]),
         BuildAdapter::Go if project_dir.join("cmd/worker/main.go").is_file() => Some(vec![
             "go".to_string(),
             "run".to_string(),
             "./cmd/worker".to_string(),
         ]),
         BuildAdapter::Go => None,
-        BuildAdapter::Unknown => None,
+        BuildAdapter::Rust | BuildAdapter::Unknown => None,
     }
 }
 
@@ -494,6 +489,11 @@ pub(super) fn uses_explicit_command_without_runtime_preset(
             .is_some_and(|runtime| !runtime.trim().is_empty())
     {
         return Ok(false);
+    }
+    // An explicit command owns local startup for a supplied production
+    // image. An ancestor workspace lockfile must not inject a Bun preset.
+    if cfg.container.is_some() || cfg.image.is_some() {
+        return Ok(true);
     }
     Ok(resolve_dev_build_adapter(project_dir, cfg)? == BuildAdapter::Unknown)
 }

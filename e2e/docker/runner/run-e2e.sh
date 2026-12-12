@@ -39,6 +39,10 @@ fi
 TMP_ROOT=$(mktemp -d)
 cleanup() {
   local exit_code=$?
+  if [[ -n "${HANDOVER_PROBE_PID:-}" ]]; then
+    kill "$HANDOVER_PROBE_PID" >/dev/null 2>&1 || true
+    wait "$HANDOVER_PROBE_PID" >/dev/null 2>&1 || true
+  fi
   if [[ -n "${COMPOSE_PROBE_PID:-}" ]]; then
     kill "$COMPOSE_PROBE_PID" >/dev/null 2>&1 || true
     wait "$COMPOSE_PROBE_PID" >/dev/null 2>&1 || true
@@ -56,6 +60,8 @@ cleanup() {
   rm -rf "$TMP_ROOT"
 }
 trap cleanup EXIT
+
+source "$WORKSPACE/e2e/docker/runner/lifecycle.sh"
 
 HOME_DIR="$TMP_ROOT/home"
 TAKO_HOME="$TMP_ROOT/tako-home"
@@ -329,30 +335,6 @@ post_route_json() {
     cat "$body_file" >&2 || true
     exit 1
   fi
-}
-
-# After a restart, a group's workflows start once the private network
-# reaches the server that holds its workflow database; until then enqueues fail.
-wait_for_workflow_enqueue() {
-  local server_host=$1
-  local route_host=$2
-  local body_file="$TMP_ROOT/workflow-probe.json"
-  local status payload
-  for _ in $(seq 1 60); do
-    payload="{\"message\":\"probe\",\"id\":\"probe-${server_host}-$(date +%s%N)\"}"
-    status=$(curl -sS --http1.1 --connect-timeout 3 --max-time 10 \
-      -H "Host: ${route_host}" -H "X-Forwarded-Proto: https" -H "Forwarded: proto=https" \
-      -H "Connection: close" -H "Content-Type: application/json" \
-      -o "$body_file" -w "%{http_code}" -d "$payload" \
-      "http://${server_host}:8080/enqueue" || true)
-    if [[ "$status" == 200 ]] && jq -e '.ok == true' "$body_file" >/dev/null 2>&1; then
-      return 0
-    fi
-    sleep 0.5
-  done
-  echo "Workflows did not start after the server restart (last status=$status)" >&2
-  cat "$body_file" >&2 || true
-  exit 1
 }
 
 fixture_has_secrets_for_env() {
@@ -808,33 +790,51 @@ run_cli_post_deploy_checks() {
   require_file_contains "$logs_log" '"source":"e2e"' "tako logs --json"
 }
 
-verify_bun_release_layout() {
+verify_image_release_layout() {
   local host=$1 release_root=$2
-  local manifest app_dir release_dir executable unexpected
+  local image manifest archive
   manifest=$(ssh_exec "$host" "cat '$release_root/app.json'") || return
-  app_dir=$(jq -r '.app_dir // empty' <<< "$manifest") || return
-  release_dir="$release_root${app_dir:+/$app_dir}"
-  executable=$(jq -er '.native.http.executable' <<< "$manifest") || return
-  if ! ssh_exec "$host" "
-    test -x '$release_root/$executable' &&
-    test -f '$release_dir/migrations/input.txt' &&
-    test ! -e '$release_dir/index.ts' &&
-    test ! -e '$release_dir/migrations/run.ts' &&
-    test ! -e '$release_dir/package.json' &&
+  archive="${release_root%/releases/*}/archives/${release_root##*/}"
+  # Release directories carry control data and an optional static cache.
+  # All test projects build at least one local image, including Compose stacks.
+  ssh_exec "$host" "python3 - '$archive' '$release_root'" <<'PYTHON' || return
+from pathlib import Path
+import re
+import sys
+archive, release = map(Path, sys.argv[1:])
+assert (archive / "image-release").is_file()
+assert not (release / "images").exists()
+images = list((archive / "images").iterdir())
+assert images, "No bundled images"
+for image in images:
+    assert re.fullmatch("[0-9a-f]{64}", image.name) and image.is_dir(), image
+    assert (image / "index.json").stat().st_size and (image / "metadata").stat().st_size
+    layers = [pin for pin in image.iterdir() if pin.name not in ("index.json", "metadata")]
+    assert layers, f"No layer pins for {image}"
+    for pin in layers:
+        assert re.fullmatch("[0-9a-f]{64}", pin.name) and not pin.is_symlink(), pin
+        assert pin.is_file() and pin.samefile(Path("/opt/tako/image-store") / pin.name), pin
+PYTHON
+  if jq -e '.release_kind == "compose"' <<< "$manifest" >/dev/null; then
+    printf '%s\n' "$release_root"
+    return
+  fi
+  image=$(jq -er 'select(.release_kind == "container" and (has("native") | not)) | .container_image_id' <<< "$manifest") || return
+  [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  ssh_exec "$host" "
+    test -s '$archive/images/${image#sha256:}/index.json' &&
+    test ! -e '$release_root/index.ts' &&
+    test ! -e '$release_root/migrations' &&
+    test ! -e '$release_root/bin' &&
     test ! -e '$release_root/package.json' &&
-    test ! -e '$release_root/bun.lock' &&
-    test ! -e '$release_root/sdk/javascript' &&
-    test ! -e '$release_root/e2e/fixtures/javascript/unrequested-sibling'
-  "; then
-    echo "Invalid native Bun release layout: $release_root" >&2
-    return 1
+    test ! -e '$release_root/node_modules' &&
+    podman image exists -- '$image'
+  " || return
+  if jq -e '.public_dir != null' <<< "$manifest" >/dev/null; then
+    release_root="$release_root/.static-${image#sha256:}"
+    ssh_exec "$host" "test -d '$release_root/public'" || return
   fi
-  unexpected=$(ssh_exec "$host" "find '$release_root' \( -name node_modules -o -name .git -o -name .tako -o -name tako-sdk.tgz -o -name repository-only.txt -o -name sibling-only.txt \) -print -quit") || return
-  if [[ -n "$unexpected" ]]; then
-    echo "Unexpected packaged file: $unexpected" >&2
-    return 1
-  fi
-  printf '%s\n' "$release_dir"
+  printf '%s\n' "$release_root"
 }
 
 run_pruned_container_cold_start_check() {
@@ -859,11 +859,22 @@ run_pruned_container_cold_start_check() {
   return 1
 }
 
-run_bun_executable_lifecycle_checks() {
-  local host=$1 route=$2 first_release=$3 release_root=$4
-  local release_dir
-  release_dir=$(verify_bun_release_layout "$host" "$release_root")
+assert_release_response() {
+  local host=$1 route=$2 expected=$3 status
   local body="$TMP_ROOT/native-release-body" headers="$TMP_ROOT/native-release-headers"
+  for _ in $(seq 1 40); do
+    status=$(fetch_route_path "$host" "$route" /release-check "$headers" "$body" || true)
+    if [[ "$status" == 200 && "$(cat "$body")" == "$expected" ]]; then
+      return
+    fi
+    sleep 0.25
+  done
+  echo "Expected image release response '$expected', got HTTP $status" >&2
+  return 1
+}
+
+run_bun_image_lifecycle_checks() {
+  local host=$1 route=$2 first_release=$3
   local input="$PROJECT_DIR/migrations/input.txt"
   local failure_log="$TMP_ROOT/native-release-failure.log"
   local config_backup="$TMP_ROOT/native-tako.toml"
@@ -873,66 +884,76 @@ run_bun_executable_lifecycle_checks() {
       if command -v \"\$tool\" >/dev/null; then exit 1; fi
     done
   "
-  assert_release_response() {
-    local expected=$1 status
-    for _ in $(seq 1 40); do
-      status=$(fetch_route_path "$host" "$route" /release-check "$headers" "$body" || true)
-      if [[ "$status" == 200 && "$(cat "$body")" == "$expected" ]]; then
-        return
-      fi
-      sleep 0.25
-    done
-    echo "Expected native release response '$expected', got HTTP $status" >&2
-    return 1
-  }
-  deploy_native_release() {
+  deploy_image_release() {
     HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
   }
 
-  assert_release_response first
-  ssh_admin "$host" "sudo find /proc -maxdepth 2 -path '/proc/[0-9]*/exe' -lname '$release_dir/bin/app' -print -quit | grep -q ."
+  assert_release_response "$host" "$route" first
+  # Inspect the running HTTP role, including the actual executable. A JS
+  # wrapper or a full build tree in the runtime stage would also pass HTTP.
+  local image container
+  image=$(ssh_exec "$host" "cat '$(resolve_current_release_link "$host")/app.json'" | jq -er '.container_image_id')
+  [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+  container=$(ssh_exec "$host" "podman ps --filter ancestor='$image' --filter label=sh.tako.kind=http --format '{{.ID}}'" | sed -n '1p')
+  [[ "$container" =~ ^[0-9a-f]{12,64}$ ]]
+  ssh_exec "$host" "podman exec -i '$container' sh -eu" <<'SH'
+    . /etc/os-release
+    test "$ID" = debian
+    test "$VERSION_CODENAME" = bookworm
+    test "$(readlink /proc/1/exe)" = /usr/local/bin/tako-app
+    test -x /usr/local/bin/tako-app
+    test -f /app/migrations/input.txt
+    test ! -e /app/migrations/run.ts
+    test ! -e /app/index.ts
+    test ! -e /app/package.json
+    test ! -e /app/node_modules
+    test ! -e /app/tako-sdk.tgz
+    for tool in bun node npm; do
+      if command -v "$tool" >/dev/null; then exit 1; fi
+    done
+SH
   local logs="$TMP_ROOT/native-instance-logs.json"
   for _ in $(seq 1 20); do
     HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" logs --env production --json --days 1 > "$logs"
-    if grep -Fq 'native Bun fixture ready' "$logs"; then break; fi
+    if grep -Fq 'Bun image fixture ready' "$logs"; then break; fi
     sleep 0.25
   done
-  require_file_contains "$logs" 'native Bun fixture ready' 'native executable startup log'
+  require_file_contains "$logs" 'Bun image fixture ready' 'image startup log'
   start_tako_server "$host"
-  assert_release_response first
+  assert_release_response "$host" "$route" first
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 0 --env production
-  assert_release_response first
+  assert_release_response "$host" "$route" first
 
   for failure in fail-hook fail-ready; do
     printf '%s\n' "$failure" > "$input"
-    if deploy_native_release >"$failure_log" 2>&1; then
-      echo "Expected a native rollout failure for $failure" >&2
+    if deploy_image_release >"$failure_log" 2>&1; then
+      echo "Expected an image rollout failure for $failure" >&2
       return 1
     fi
-    assert_release_response first
+    assert_release_response "$host" "$route" first
     [[ "$(basename "$(resolve_current_release_link "$host")")" == "$first_release" ]]
   done
 
   cp "$PROJECT_DIR/tako.toml" "$config_backup"
   sed -i 's|^release = .*|release = "bin/missing-helper"|' "$PROJECT_DIR/tako.toml"
-  if deploy_native_release >"$failure_log" 2>&1; then
+  if deploy_image_release >"$failure_log" 2>&1; then
     echo 'Expected deployment to fail when the hook helper is missing' >&2
     return 1
   fi
-  require_file_contains "$failure_log" 'bin/missing-helper' 'missing native hook helper'
+  require_file_contains "$failure_log" 'bin/missing-helper' 'missing image hook helper'
   mv "$config_backup" "$PROJECT_DIR/tako.toml"
-  assert_release_response first
+  assert_release_response "$host" "$route" first
   [[ "$(basename "$(resolve_current_release_link "$host")")" == "$first_release" ]]
 
   printf '%s\n' second > "$input"
-  deploy_native_release
-  assert_release_response second
+  deploy_image_release
+  assert_release_response "$host" "$route" second
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
-  assert_release_response first
+  assert_release_response "$host" "$route" first
   printf '%s\n' first > "$input"
 }
 
-run_go_executable_rollback_check() {
+run_go_image_rollback_check() {
   local host=$1 route=$2 first_release=$3
   local headers="$TMP_ROOT/go-headers" body="$TMP_ROOT/go-body"
   local source="$PROJECT_DIR/main.go" backup="$TMP_ROOT/go-main.go"
@@ -940,10 +961,10 @@ run_go_executable_rollback_check() {
   sed -i 's/Tako Go app/Tako Go updated/' "$source"
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
   [[ "$(fetch_route_path "$host" "$route" / "$headers" "$body")" == 200 ]]
-  require_file_contains "$body" 'Tako Go updated' 'Go executable update'
+  require_file_contains "$body" 'Tako Go updated' 'Go image update'
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   [[ "$(fetch_route_path "$host" "$route" / "$headers" "$body")" == 200 ]]
-  require_file_contains "$body" 'Tako Go app' 'Go executable rollback'
+  require_file_contains "$body" 'Tako Go app' 'Go image rollback'
   mv "$backup" "$source"
 }
 
@@ -981,7 +1002,7 @@ run_compose_lifecycle_checks() {
     fi
   }
   compose_container_id() {
-    ssh_exec "$server_host" "docker ps --no-trunc --filter label=sh.tako.compose.service=$1 --format '{{.ID}}'" | sort
+    ssh_exec "$server_host" "podman ps --no-trunc --filter label=sh.tako.compose.service=$1 --format '{{.ID}}'" | sort
   }
   compose_assert_web_count() {
     local actual
@@ -1027,8 +1048,8 @@ run_compose_lifecycle_checks() {
   web_id=$(compose_container_id web)
   [[ -n "$redis_id" && -n "$web_id" ]]
   local first_web_image
-  first_web_image=$(ssh_exec "$server_host" "docker inspect --format '{{.Image}}' $web_id")
-  [[ "$first_web_image" =~ ^sha256:[0-9a-f]{64}$ ]]
+  first_web_image=$(ssh_exec "$server_host" "podman container inspect --format '{{.Image}}' $web_id")
+  [[ "$first_web_image" =~ ^[0-9a-f]{64}$ ]]
   compose_assert_response 'Hello from Bun!'
   compose_probe_start
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 5 --env production
@@ -1056,7 +1077,7 @@ run_compose_lifecycle_checks() {
   [[ $(compose_container_id web) != "$web_id" ]]
   web_id=$(compose_container_id web)
   while IFS= read -r replica_id; do
-    [[ $(ssh_exec "$server_host" "docker exec $replica_id printenv ROTATION_TOKEN") == 'rotated$VALUE' ]]
+    [[ $(ssh_exec "$server_host" "podman exec $replica_id printenv ROTATION_TOKEN") == 'rotated$VALUE' ]]
   done <<< "$web_id"
   # Simulate termination after the durable deployment commit but before the
   # client finalizes the derived current symlink. Restart must repair it.
@@ -1070,13 +1091,13 @@ run_compose_lifecycle_checks() {
   compose_assert_response 'Updated Bun release!'
   compose_assert_redis_unchanged
   [[ $(compose_container_id web) == "$web_id" ]]
-  # Simulate Docker garbage collection after the old release was compacted.
+  # Simulate Podman image pruning after the old release was compacted.
   # The web service must be recoverable from its retained archive while Redis stays live.
-  if [[ -n $(ssh_exec "$server_host" "docker ps --filter ancestor='$first_web_image' --format '{{.ID}}'") ]]; then
+  if [[ -n $(ssh_exec "$server_host" "podman ps --filter ancestor='$first_web_image' --format '{{.ID}}'") ]]; then
     echo "The previous Compose web image still has a running container" >&2
     return 1
   fi
-  ssh_exec "$server_host" "docker image rm --force '$first_web_image' >/dev/null && ! docker image inspect '$first_web_image' >/dev/null 2>&1"
+  ssh_exec "$server_host" "podman image rm --force '$first_web_image' >/dev/null && ! podman image inspect '$first_web_image' >/dev/null 2>&1"
   compose_probe_start
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   compose_probe_finish
@@ -1108,9 +1129,9 @@ run_compose_lifecycle_checks() {
     sleep 0.25
   done
   if (( candidate_seen != 1 )); then echo "No pending Compose candidate appeared" >&2; return 1; fi
-  ssh_exec "$server_host" 'pkill -KILL -x tako-server'
+  lifecycle_host "$server_host" crash
   if wait "$deployment_pid"; then echo "Interrupted deployment unexpectedly succeeded" >&2; return 1; fi
-  start_tako_server "$server_host"
+  wait_tako_management_http "$server_host"
   compose_assert_redis_unchanged
   [[ $(compose_container_id web) == "$web_id" ]]
   compose_assert_release
@@ -1141,31 +1162,40 @@ run_compose_lifecycle_checks() {
 run_archive_rollback_checks() {
   local server_host=$1 route_host=$2 first_release=$3
   local root="/opt/tako/apps/$APP_NAME/production"
-  local archive="$root/archives/$first_release/release.tar.zst"
+  local image archive
+  image=$(ssh_exec "$server_host" "cat '$root/archives/$first_release/app.json'" | jq -er '.container_image_id')
+  [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+  archive="$root/archives/$first_release/images/${image#sha256:}"
   local original_hash second_release release_dir
-  original_hash=$(ssh_exec "$server_host" "sha256sum '$archive'")
-  cp "$PROJECT_DIR/index.ts" "$TMP_ROOT/archive-original-index.ts"
-  printf '\n// Archive retention E2E release.\n' >> "$PROJECT_DIR/index.ts"
+  original_hash=$(ssh_exec "$server_host" "sha256sum '$archive'/*")
+  # Bun drops comments during compilation. Change a packaged file that the
+  # running app serves so the new image and each rollback are observable.
+  local input="$PROJECT_DIR/migrations/input.txt"
+  printf '%s\n' archive > "$input"
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
   second_release=$(basename "$(resolve_current_release_link "$server_host")")
   [[ "$second_release" != "$first_release" ]]
-  ssh_exec "$server_host" "test ! -e '$root/releases/$first_release' && test -f '$root/archives/$second_release/release.tar.zst'"
-  [[ "$(ssh_exec "$server_host" "sha256sum '$archive'")" == "$original_hash" ]]
+  assert_release_response "$server_host" "$route_host" archive
+  ssh_exec "$server_host" "test ! -e '$root/releases/$first_release' && test -f '$root/archives/$second_release/image-release'"
+  [[ "$(ssh_exec "$server_host" "sha256sum '$archive'/*")" == "$original_hash" ]]
 
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$first_release" ]]
   ssh_exec "$server_host" "test ! -e '$root/releases/$second_release' && test -f '$root/releases/$first_release/app.json'"
-  release_dir=$(verify_bun_release_layout "$server_host" "$root/releases/$first_release")
-  [[ "$(ssh_exec "$server_host" "sha256sum '$archive'")" == "$original_hash" ]]
+  release_dir=$(verify_image_release_layout "$server_host" "$root/releases/$first_release")
+  assert_release_response "$server_host" "$route_host" first
+  [[ "$(ssh_exec "$server_host" "sha256sum '$archive'/*")" == "$original_hash" ]]
   run_universal_http_checks "$server_host" "$route_host" "$release_dir"
 
-  # Reusing the compacted release must restore its executable without reuploading.
+  # Reusing the compacted release must restore its image without reuploading.
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
   [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$second_release" ]]
-  release_dir=$(verify_bun_release_layout "$server_host" "$root/releases/$second_release")
+  release_dir=$(verify_image_release_layout "$server_host" "$root/releases/$second_release")
+  assert_release_response "$server_host" "$route_host" archive
   run_universal_http_checks "$server_host" "$route_host" "$release_dir"
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
-  mv "$TMP_ROOT/archive-original-index.ts" "$PROJECT_DIR/index.ts"
+  assert_release_response "$server_host" "$route_host" first
+  printf '%s\n' first > "$input"
 }
 
 run_compose_sdk_checks() {
@@ -1174,7 +1204,7 @@ run_compose_sdk_checks() {
   local web_id worker_id redis_id nginx_id marker status
   echo "Checking Compose SDK services on $server_host"
   sdk_container_ids() {
-    ssh_exec "$server_host" "docker ps --no-trunc --filter label=sh.tako.compose.service=$1 --format '{{.ID}}'" | sort
+    ssh_exec "$server_host" "podman ps --no-trunc --filter label=sh.tako.compose.service=$1 --format '{{.ID}}'" | sort
   }
   sdk_get() {
     status=$(fetch_route_path "$server_host" "$route_host" "$1" "$headers" "$body" || true)
@@ -1213,8 +1243,8 @@ run_compose_sdk_checks() {
 
   # The plain routed service keeps working beside the SDK services.
   status=$(fetch_route_path "$server_host" "nginx.$route_host" / "$headers" "$body" || true)
-  if [[ "$status" != 200 ]] || ! grep -Fq "Included Compose runtime file" "$body"; then
-    echo "Plain Compose service nginx did not serve its included file: HTTP $status" >&2
+  if [[ "$status" != 200 ]] || ! grep -Fq "Baked-in Compose fixture" "$body"; then
+    echo "Plain Compose service nginx did not serve its image content: HTTP $status" >&2
     return 1
   fi
   # Channels belong to SDK services; a plain service's route says so.
@@ -1242,15 +1272,9 @@ run_compose_sdk_checks() {
   sdk_assert_data
   run_channels_workflows_checks "$server_host" "$route_host"
 
-  # A server restart re-binds the group socket and re-attaches containers.
-  web_id=$(sdk_container_ids web)
-  ssh_exec "$server_host" 'pkill -KILL -x tako-server'
-  start_tako_server "$server_host"
-  [[ $(sdk_container_ids web) == "$web_id" ]]
+  run_lifecycle_checks "$server_host" "$route_host" compose
   run_universal_http_checks "$server_host" "$route_host" /opt/tako
   sdk_assert_data
-  wait_for_workflow_enqueue "$server_host" "$route_host"
-  run_channels_workflows_checks "$server_host" "$route_host"
 
   # A secret rotation replaces web and worker, but not redis or nginx.
   web_id=$(sdk_container_ids web)
@@ -1325,7 +1349,7 @@ run_universal_http_checks() {
 
   echo "Root response kind: $response_kind"
 
-  static_path=$(ssh_exec "$server_host" "cd '$release_app_dir' && find static -type f 2>/dev/null | head -n 1 | sed 's#^#/#'" || true)
+  static_path=$(ssh_exec "$server_host" "cd '$release_app_dir/public' 2>/dev/null && find static -type f 2>/dev/null | head -n 1 | sed 's#^#/#'" || true)
   static_path=$(echo "$static_path" | tr -d '\r' | head -n 1)
   if [[ -n "$static_path" ]]; then
     check_http_ok_optional "$server_host" "$route_host" "$static_path" "Static file"
@@ -1354,11 +1378,13 @@ run_universal_http_checks() {
     local framework_asset
     if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/nextjs" ]]; then
       require_file_contains "$root_body" 'Tako Next app' 'Next.js SSR'
+      [[ "$(fetch_route_path "$server_host" "$route_host" /tako-mark.txt "$TMP_ROOT/next-headers" "$TMP_ROOT/next-marker")" == 200 ]]
+      require_file_contains "$TMP_ROOT/next-marker" 'nextjs-static-asset' 'Next.js public asset'
       framework_asset=$(grep -aoE '/_next/static/[^"<>[:space:]]+\.(js|css)' "$root_body" | sed -n '1p')
     else
       require_file_contains "$root_body" 'Tako app' 'TanStack Start SSR'
       framework_asset=$(grep -aoE '/assets/[^"<>[:space:]]+\.(js|css)' "$root_body" | sed -n '1p')
-      ssh_exec "$server_host" "test -f '$release_app_dir/dist/client$framework_asset'"
+      ssh_exec "$server_host" "test -s '$release_app_dir/public$framework_asset'"
     fi
     local framework_body="$TMP_ROOT/framework-asset"
     [[ "$(fetch_route_path "$server_host" "$route_host" "$framework_asset" "$TMP_ROOT/framework-headers" "$framework_body")" == 200 ]]
@@ -1366,7 +1392,7 @@ run_universal_http_checks() {
   fi
 
   if (( compiled_checked == 0 )); then
-    compiled_release_path=$(ssh_exec "$server_host" "cd '$release_app_dir' && { find static -type f \\( -name '*.js' -o -name '*.mjs' -o -name '*.css' \\) 2>/dev/null; find assets -type f \\( -name '*.js' -o -name '*.mjs' -o -name '*.css' \\) 2>/dev/null; } | head -n 1 | sed 's#^#/#'" || true)
+    compiled_release_path=$(ssh_exec "$server_host" "cd '$release_app_dir/public' 2>/dev/null && { find static -type f \\( -name '*.js' -o -name '*.mjs' -o -name '*.css' \\) 2>/dev/null; find assets -type f \\( -name '*.js' -o -name '*.mjs' -o -name '*.css' \\) 2>/dev/null; } | head -n 1 | sed 's#^#/#'" || true)
     compiled_release_path=$(echo "$compiled_release_path" | tr -d '\r' | head -n 1)
     if [[ -n "$compiled_release_path" ]]; then
       check_http_ok_optional "$server_host" "$route_host" "$compiled_release_path" "Compiled asset"
@@ -1505,16 +1531,22 @@ if [[ -f "$PROJECT_DIR/go.mod" ]]; then
   cp "$WORKSPACE/go.mod" "$WORKSPACE/"*.go "$JS_WORKSPACE_DIR/"
   cp -R "$WORKSPACE/internal/." "$JS_WORKSPACE_DIR/internal/"
   (cd "$JS_WORKSPACE_DIR" && git init -q)
-  # Rewrite the replace directive to point to the staged SDK location
-  sed -i "s|=> .*|=> $JS_WORKSPACE_DIR|" "$PROJECT_DIR/go.mod"
+  # Keep the module replacement portable inside the Linux build context.
+  sdk_relative=$(realpath --relative-to="$PROJECT_DIR" "$JS_WORKSPACE_DIR")
+  sed -i "s|=> .*|=> $sdk_relative|" "$PROJECT_DIR/go.mod"
   (cd "$PROJECT_DIR" && go mod tidy 2>&1 || true)
 else
   # ── JS fixture setup ─────────────────────────────────────────────
   # Stage a minimal JS monorepo copy so Bun workspace/catalog references resolve
   # like local dev before packaging the SDK used by the fixture.
-  jq --arg fixture_rel "$FIXTURE_REL" '
-    .workspaces.packages = ["sdk/javascript", $fixture_rel]
-  ' "$WORKSPACE/package.json" > "$JS_WORKSPACE_DIR/package.json"
+  # Locked npm fixtures use the freshly built SDK as a local dependency.
+  # Keep them out of the Bun workspace until that dependency exists.
+  js_packages='["sdk/javascript"]'
+  if [[ ! -f "$PROJECT_DIR/package-lock.json" ]]; then
+    js_packages=$(jq --arg fixture "$FIXTURE_REL" '. + [$fixture]' <<< "$js_packages")
+  fi
+  jq --argjson packages "$js_packages" '.workspaces.packages = $packages' \
+    "$WORKSPACE/package.json" > "$JS_WORKSPACE_DIR/package.json"
   if [[ -f "$WORKSPACE/bun.lock" ]]; then
     cp "$WORKSPACE/bun.lock" "$JS_WORKSPACE_DIR/bun.lock"
   fi
@@ -1560,20 +1592,20 @@ JS
   (cd "$JS_WORKSPACE_DIR" && bun_install)
   (cd "$JS_WORKSPACE_DIR/sdk/javascript" && bun run build)
 
-  # Pack the built SDK as a tarball so bun copies (not symlinks) it into
-  # node_modules/tako.sh/. This ensures the SDK entrypoint resolves sibling
-  # deps from the project's node_modules/, not from the SDK source dir.
   SDK_SRC="$JS_WORKSPACE_DIR/sdk/javascript"
-  if [[ -d "$SDK_SRC/dist" ]]; then
-    # npm/bun tarballs expect a `package/` prefix inside the archive
+  if [[ -f "$PROJECT_DIR/package-lock.json" ]]; then
+    # The Dockerfiles run npm ci against a locked local file dependency.
+    # Only the SDK is built in the runner. Next builds in the image.
+    mkdir -p "$PROJECT_DIR/tako-sdk"
+    cp -R "$SDK_SRC/package.json" "$SDK_SRC/dist" "$PROJECT_DIR/tako-sdk/"
+  else
+    # A tarball gives Bun a package install with sibling dependency resolution.
     (cd "$SDK_SRC" && tar czf "$PROJECT_DIR/tako-sdk.tgz" --transform='s,^,package/,' package.json dist/)
     jq '.dependencies["tako.sh"] = "file:tako-sdk.tgz"' "$PROJECT_DIR/package.json" > "$PROJECT_DIR/package.json.tmp"
     mv "$PROJECT_DIR/package.json.tmp" "$PROJECT_DIR/package.json"
+    # Refresh the staged workspace lockfile for the local SDK tarball.
+    (cd "$PROJECT_DIR" && bun_install)
   fi
-
-  # Install deps in the fixture dir. This creates a bun.lock that matches
-  # the rewritten package.json (tarball instead of workspace:*).
-  (cd "$PROJECT_DIR" && bun_install)
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
     HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" gen
   fi
@@ -1650,19 +1682,9 @@ for entry in "${SERVERS[@]}"; do
     exit 1
   fi
 
-  # Read app_dir from the manifest to find the actual app directory
-  MANIFEST_APP_DIR=$(ssh_exec "$server" "cat '$CURRENT_LINK/app.json'" | jq -r '.app_dir // empty')
-  if [[ -n "$MANIFEST_APP_DIR" ]]; then
-    APP_RELEASE_DIR="$CURRENT_LINK/$MANIFEST_APP_DIR"
-  else
-    APP_RELEASE_DIR="$CURRENT_LINK"
-  fi
-
+  APP_RELEASE_DIR=$(verify_image_release_layout "$server" "$CURRENT_LINK")
   if [[ -f "$PROJECT_DIR/Dockerfile" ]]; then
-    # The extracted release must run after every build input has been left behind.
-    image_bundle=$(ssh_exec "$server" "find '$CURRENT_LINK/images' -type f -name '*.tar' -print -quit")
-    [[ -n "$image_bundle" ]] || { echo "Missing bundled image" >&2; exit 1; }
-    source_entry=$(ssh_exec "$server" "find '$CURRENT_LINK' \( -name Dockerfile -o -name tako.toml -o -name tako-sdk.tgz -o -name node_modules -o -name server.ts -o -name index.ts \) -print -quit")
+    source_entry=$(ssh_exec "$server" "find '$CURRENT_LINK' \( -name Dockerfile -o -name tako.toml -o -name tako-sdk.tgz -o -name tako-sdk -o -name node_modules -o -name server.ts -o -name index.ts \) -print -quit")
     [[ -z "$source_entry" ]] || { echo "Container release included a build input: $source_entry" >&2; exit 1; }
   fi
 
@@ -1670,16 +1692,17 @@ for entry in "${SERVERS[@]}"; do
   run_secret_checks "$server" "$ROUTE_HOST"
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
     post_route_json "$server" "$ROUTE_HOST" /cache '{}' "Server-owned cache"
-    run_bun_executable_lifecycle_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION" "$CURRENT_LINK"
+    run_bun_image_lifecycle_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION"
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/go/basic" ]]; then
-    run_go_executable_rollback_check "$server" "$ROUTE_HOST" "$CURRENT_VERSION"
+    run_go_image_rollback_check "$server" "$ROUTE_HOST" "$CURRENT_VERSION"
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/node" ]]; then
     run_local_storage_checks "$server" "$ROUTE_HOST"
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
     run_channels_workflows_checks "$server" "$ROUTE_HOST"
+    run_lifecycle_checks "$server" "$ROUTE_HOST" standalone
     run_run_signal_checks "$server" "$ROUTE_HOST"
     cp /workspace/e2e/shared-channels.ts "$PROJECT_DIR/check-shared-channels.ts"
     (cd "$PROJECT_DIR" && bun check-shared-channels.ts "$server" "$ROUTE_HOST")
@@ -1705,7 +1728,7 @@ for entry in "${SERVERS[@]}"; do
 done
 
 if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" && "${#SERVERS[@]}" -gt 1 ]]; then
-  echo "Checking that a multi-server executable release runs its hook once"
+  echo "Checking that a multi-server image release runs its hook once"
   multi_servers=()
   for target in "${SERVERS[@]}"; do multi_servers+=("${target%%:*}"); done
   bind_fixture_target "$PROJECT_DIR/tako.toml" "${multi_servers[@]}"

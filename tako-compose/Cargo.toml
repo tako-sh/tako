@@ -15,6 +15,7 @@ serde_yaml_ng = "0.10"
 serde.workspace = true
 sha2 = "0.11"
 hex = "0.4"
+shlex = "2"
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 tempfile = "3"

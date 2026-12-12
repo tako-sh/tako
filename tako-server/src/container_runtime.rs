@@ -1,67 +1,27 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 use std::process::ExitStatus;
 
 use crate::release::{TAKO_APP_DATA_DIR_ENV, TAKO_SHARED_DATA_DIR_ENV};
-use tako_core::StorageBinding;
-use tako_core::bootstrap::{TAKO_BOOTSTRAP_DATA_ENV, envelope_string};
+pub(crate) use tako_compose::detached::{logs, wait};
+use tako_compose::{Service, ServiceRole, detached, service_env};
+use tako_core::bootstrap::{Bindings, TAKO_BOOTSTRAP_DATA_ENV, envelope_string};
 use tako_core::container::{ContainerOptions, validate_registry_image};
-use tokio::process::Command as TokioCommand;
 
 use crate::app_command::ReleaseManifest;
 
-pub(crate) const DEFAULT_CONTAINER_PORT: u16 = 3000;
+#[cfg(test)]
+pub(crate) const TEST_IMAGE: &str =
+    "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContainerEngine {
-    Podman,
-}
-
-impl ContainerEngine {
-    pub(crate) fn binary(self) -> &'static str {
-        match self {
-            Self::Podman => "podman",
-        }
-    }
-}
-
-pub(crate) async fn remove_container(engine: ContainerEngine, name: &str) -> std::io::Result<()> {
-    let mut command = TokioCommand::new(engine.binary());
-    command
-        .args(["rm", "--force", "--ignore", "--time", "10", name])
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
-        .await
-        .map_err(|_| std::io::Error::other("timed out stopping container"))??;
-    if !output.status.success() {
-        return Err(std::io::Error::other(format_process_failure(
-            "stop container",
-            output.status,
-            &output.stdout,
-            &output.stderr,
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn detect_container_engine() -> Result<ContainerEngine, String> {
-    let engine = ContainerEngine::Podman;
-    if std::process::Command::new(engine.binary())
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-    {
-        return Ok(engine);
-    }
-    Err("Container deploys require Podman on the server.".to_string())
+pub(crate) async fn remove_container(id: &str) -> std::io::Result<()> {
+    detached::remove(id, 10).await
 }
 
 pub(crate) async fn release_image_exists(image: &str) -> bool {
-    run_image_command(ContainerEngine::Podman, &["image", "exists", "--", image])
+    run_image_command(&["image", "exists", "--", image])
         .await
         .is_ok()
 }
@@ -76,6 +36,16 @@ pub(crate) async fn ensure_release_image(
     use std::hash::{DefaultHasher, Hash, Hasher};
     use tokio::sync::Mutex;
 
+    #[cfg(test)]
+    if image == TEST_IMAGE {
+        return Ok(());
+    }
+    if let Some(network) = crate::compose_runtime::NATIVE_NETWORK.get() {
+        let data = crate::release::app_runtime_data_paths(data_dir, app);
+        network
+            .ensure_standalone(&data.app.to_string_lossy())
+            .await?;
+    }
     if release_image_exists(image).await {
         return Ok(());
     }
@@ -100,20 +70,7 @@ pub(crate) async fn ensure_release_image(
     if release_image(&manifest)? != image {
         return Err("Container image differs from the retained release".into());
     }
-    if manifest.container_image_id.is_none() {
-        return prepare_release_image(&archive_root, &manifest, false).await;
-    }
-
-    // The expanded release is app-owned. Use the server's immutable archive.
-    let staged = tokio::task::spawn_blocking(move || {
-        let archive = archive_root.join("release.tar.zst");
-        let staged = tempfile::tempdir().map_err(|error| error.to_string())?;
-        crate::extract_zstd_archive(&archive, staged.path())?;
-        Ok::<_, String>(staged)
-    })
-    .await
-    .map_err(|error| error.to_string())??;
-    prepare_release_image(staged.path(), &manifest, false).await
+    prepare_release_image(&archive_root, &manifest, false).await
 }
 
 pub(crate) async fn prepare_release_image(
@@ -122,10 +79,14 @@ pub(crate) async fn prepare_release_image(
     allow_mutable_pull: bool,
 ) -> Result<(), String> {
     crate::process_output::check_cancellation().map_err(|error| error.to_string())?;
-    let engine = detect_container_engine()?;
+    #[cfg(test)]
+    if manifest.container_image_id.as_deref() == Some(TEST_IMAGE) {
+        return Ok(());
+    }
+    tako_compose::check_runtime().await?;
     manifest.container_options.validate()?;
     if let Some(id) = &manifest.container_image_id {
-        return tako_compose::image_bundle::import_image(engine.binary(), release_dir, id)
+        return tako_compose::image_bundle::import_image(release_dir, id)
             .await
             .map(|_| ());
     }
@@ -145,7 +106,7 @@ pub(crate) async fn prepare_release_image(
     // Entry points use the release-local alias, which is set by the pulled
     // config ID so another pull cannot change this release's image.
     let source = format!("docker://{name}");
-    let output = run_image_command(engine, &["pull", "--quiet", "--", &source]).await?;
+    let output = run_image_command(&["pull", "--quiet", "--", &source]).await?;
     let reported_id = output.lines().last().unwrap_or_default().trim();
     let id = if reported_id.starts_with("sha256:") {
         reported_id.to_owned()
@@ -153,24 +114,22 @@ pub(crate) async fn prepare_release_image(
         format!("sha256:{reported_id}")
     };
     tako_compose::image_bundle::validate_image_id(&id)?;
-    run_image_command(engine, &["tag", "--", &id, &tag]).await?;
+    run_image_command(&["tag", "--", &id, &tag]).await?;
     Ok(())
 }
 
-fn is_pinned_registry_reference(reference: &str) -> bool {
+pub(crate) fn is_pinned_registry_reference(reference: &str) -> bool {
     reference
         .rsplit_once('@')
         .is_some_and(|(_, digest)| tako_compose::image_bundle::validate_image_id(digest).is_ok())
 }
 
-async fn run_image_command(engine: ContainerEngine, args: &[&str]) -> Result<String, String> {
+pub(crate) async fn run_image_command(args: &[&str]) -> Result<String, String> {
     crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
-    let child = TokioCommand::new(engine.binary())
-        .process_group(0)
+    let child = service_env::podman_command()
         .args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
         .spawn()
         .map_err(|e| e.to_string())?;
     let output =
@@ -219,9 +178,8 @@ pub(crate) struct ContainerRunConfig<'a> {
     pub(crate) host_port: u16,
     pub(crate) container_port: u16,
     pub(crate) env: &'a HashMap<String, String>,
-    pub(crate) token: &'a str,
     pub(crate) secrets: &'a HashMap<String, String>,
-    pub(crate) storages: &'a HashMap<String, StorageBinding>,
+    pub(crate) socket_dir: Option<&'a Path>,
     pub(crate) options: &'a ContainerOptions,
 }
 
@@ -234,9 +192,8 @@ pub(crate) fn build_container_run_args(
         host_port,
         container_port,
         env,
-        token,
         secrets,
-        storages,
+        socket_dir,
         options,
     } = config;
     for key in &options.secret_env {
@@ -245,89 +202,62 @@ pub(crate) fn build_container_run_args(
         }
     }
 
-    let mut args = vec![
-        "run".to_string(),
-        "--pull=never".to_string(),
-        "--name".to_string(),
-        name.to_string(),
-        "--publish".to_string(),
-        format!("127.0.0.1:{host_port}:{container_port}"),
-    ];
-    append_data_mount(&mut args, env, options)?;
-    args.extend(["--label".into(), "sh.tako.kind=http".into()]);
-    if let Some(source) = env.get(TAKO_APP_DATA_DIR_ENV) {
-        args.extend(["--label".into(), format!("sh.tako.data={source}")]);
-    }
-    for key in
-        build_container_run_env(env, token, secrets, storages, container_port, options).keys()
-    {
-        args.push("--env".to_string());
-        args.push(key.clone());
-    }
-    if let Some(entrypoint) = &options.entrypoint {
-        args.extend(["--entrypoint".into(), entrypoint.clone()]);
-    }
-    args.push(image.to_string());
-    args.extend(options.command.iter().cloned());
-    Ok(args)
+    single_service(
+        image,
+        ServiceRole::Http {
+            name,
+            host_port,
+            container_port,
+        },
+        options,
+        env,
+        socket_dir,
+    )
 }
 
-pub(crate) fn build_container_workflow_run_args(
+/// Hooks and workflow workers use the release image with a literal command override.
+pub(crate) fn build_container_role_args(
     image: &str,
     env: &HashMap<String, String>,
-    token: &str,
-    secrets: &HashMap<String, String>,
-    storages: &HashMap<String, StorageBinding>,
     run: &[String],
-    internal_socket: &Path,
+    socket_dir: Option<&Path>,
     options: &ContainerOptions,
+    hook_name: Option<&str>,
 ) -> Result<Vec<String>, String> {
-    let Some((entrypoint, args_after_entrypoint)) = run.split_first() else {
-        return Err("workflow run command cannot be empty".to_string());
+    let role = match hook_name {
+        Some(name) => ServiceRole::Hook { name, command: run },
+        None => ServiceRole::Worker { command: run },
     };
-    let mut args = vec![
-        "run".to_string(),
-        "--pull=never".to_string(),
-        "--mount".to_string(),
-        format!(
-            "type=bind,src={},dst={}",
-            internal_socket.display(),
-            internal_socket.display()
-        ),
-        "--entrypoint".to_string(),
-        entrypoint.clone(),
-    ];
-    append_data_mount(&mut args, env, options)?;
-    for key in build_container_run_env(
-        env,
-        token,
-        secrets,
-        storages,
-        DEFAULT_CONTAINER_PORT,
+    single_service(image, role, options, env, socket_dir)
+}
+
+fn single_service(
+    image: &str,
+    role: ServiceRole<'_>,
+    options: &ContainerOptions,
+    env: &HashMap<String, String>,
+    socket_dir: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    Service::single(
+        image,
+        role,
         options,
+        env,
+        socket_dir,
+        crate::compose_runtime::NATIVE_NETWORK.get(),
+        tako_spawn::APP_DATA_UMASK,
     )
-    .keys()
-    {
-        args.push("--env".to_string());
-        args.push(key.clone());
-    }
-    args.push(image.to_string());
-    args.extend(args_after_entrypoint.iter().cloned());
-    Ok(args)
+    .map(Service::podman_args)
 }
 
 pub(crate) fn build_container_run_env(
     env: &HashMap<String, String>,
     token: &str,
-    secrets: &HashMap<String, String>,
-    storages: &HashMap<String, StorageBinding>,
+    bindings: Bindings<'_>,
     container_port: u16,
     options: &ContainerOptions,
-) -> BTreeMap<String, String> {
-    let mut merged = BTreeMap::new();
-    for (key, value) in env {
-        merged.insert(key.clone(), value.clone());
-    }
+) -> HashMap<String, String> {
+    let mut merged = env.clone();
     if env.contains_key(TAKO_APP_DATA_DIR_ENV) {
         merged.insert(TAKO_APP_DATA_DIR_ENV.to_string(), options.data_dir.clone());
     }
@@ -339,109 +269,118 @@ pub(crate) fn build_container_run_env(
     }
     merged.insert("HOST".to_string(), "0.0.0.0".to_string());
     merged.insert("PORT".to_string(), container_port.to_string());
+    merged
+        .entry("NODE_ENV".into())
+        .or_insert_with(|| "production".into());
+    for key in &options.secret_env {
+        if let Some(value) = bindings.secrets.get(key) {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
     if options.sdk {
         merged.insert(
-            TAKO_BOOTSTRAP_DATA_ENV.to_string(),
-            // Containers have no loopback route to the database host; deploy
-            // refuses database bindings for container releases.
-            envelope_string(
-                token,
-                tako_core::bootstrap::Bindings {
-                    secrets,
-                    storages,
-                    databases: &HashMap::new(),
-                    kv: &HashMap::new(),
-                },
-            ),
+            TAKO_BOOTSTRAP_DATA_ENV.into(),
+            envelope_string(token, bindings),
+        );
+        merged.insert(
+            "TAKO_INTERNAL_SOCKET".into(),
+            "/run/tako/internal.sock".into(),
         );
     } else {
         merged.remove(TAKO_BOOTSTRAP_DATA_ENV);
         merged.remove("TAKO_INTERNAL_SOCKET");
     }
-    for key in &options.secret_env {
-        if let Some(value) = secrets.get(key) {
-            merged.insert(key.clone(), value.clone());
-        }
-    }
     merged
 }
 
-fn append_data_mount(
-    args: &mut Vec<String>,
-    env: &HashMap<String, String>,
-    options: &ContainerOptions,
-) -> Result<(), String> {
-    options.validate()?;
-    if let Some(source) = env.get(TAKO_APP_DATA_DIR_ENV) {
-        if !Path::new(source).is_absolute() || source.chars().any(|c| c == ',' || c.is_control()) {
-            return Err("container data source must be an absolute path without commas or control characters".into());
-        }
-        args.extend([
-            "--mount".into(),
-            format!("type=bind,src={source},dst={}", options.data_dir),
-        ]);
-    }
-    if let Some(source) = env.get(TAKO_SHARED_DATA_DIR_ENV) {
-        if !Path::new(source).is_absolute() || source.chars().any(|c| c == ',' || c.is_control()) {
-            return Err("container shared data source must be an absolute path without commas or control characters".into());
-        }
-        let destination = Path::new("/tako/shared-data");
-        if destination.starts_with(&options.data_dir)
-            || Path::new(&options.data_dir).starts_with(destination)
-        {
-            return Err("container.data_dir must not overlap /tako/shared-data".into());
-        }
-        args.extend([
-            "--mount".into(),
-            format!("type=bind,src={source},dst=/tako/shared-data"),
-            "--group-add".into(),
-            "keep-groups".into(),
-        ]);
-    }
-    if let Some(user) = &options.user {
-        args.extend([
-            "--userns".into(),
-            format!("keep-id:uid={},gid={}", user.uid, user.gid),
-            "--user".into(),
-            format!("{}:{}", user.uid, user.gid),
-        ]);
-    }
-    Ok(())
+const INSTANCE: &str = "sh.tako.http.instance";
+const VERSION: &str = "sh.tako.http.version";
+const FINGERPRINT: &str = "sh.tako.http.fingerprint";
+const PORT: &str = "sh.tako.http.port";
+
+pub(crate) struct DetachedContainer {
+    pub(crate) id: String,
+    pub(crate) instance_id: String,
+    pub(crate) version: String,
+    pub(crate) fingerprint: String,
+    pub(crate) port: u16,
+    pub(crate) pid: u32,
+    pub(crate) uptime: std::time::Duration,
+    pub(crate) running: bool,
+    pub(crate) token: Option<String>,
 }
 
-/// A server crash can leave the engine's containers running after the client
-/// exits. Reconcile only this server's app data path before restoring instances.
-pub(crate) async fn cleanup_app_containers(data_path: &str) -> Result<(), String> {
-    let engine = detect_container_engine()?;
-    let mut command = TokioCommand::new(engine.binary());
-    command
-        .args([
-            "ps",
-            "--all",
-            "--quiet",
-            "--filter",
-            "label=sh.tako.kind=http",
-            "--filter",
-        ])
-        .arg(format!("label=sh.tako.data={data_path}"))
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
-        .await
-        .map_err(|_| "timed out listing app containers".to_string())?
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(format_process_failure(
-            "list app containers",
-            output.status,
-            &output.stdout,
-            &output.stderr,
-        ));
-    }
-    for id in String::from_utf8_lossy(&output.stdout).split_whitespace() {
-        if !id.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err("container engine returned an invalid container ID".into());
+impl From<detached::Container> for DetachedContainer {
+    fn from(mut container: detached::Container) -> Self {
+        let mut label = |key| container.labels.remove(key).unwrap_or_default();
+        let started = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(container.started_at.max(0) as u64);
+        Self {
+            id: container.id,
+            instance_id: label(INSTANCE),
+            version: label(VERSION),
+            fingerprint: label(FINGERPRINT),
+            port: label(PORT).parse().unwrap_or_default(),
+            pid: container.pid,
+            uptime: started.elapsed().unwrap_or_default(),
+            running: container.running,
+            token: container.token,
         }
-        remove_container(engine, id)
+    }
+}
+
+pub(crate) async fn start_http(
+    config: ContainerRunConfig<'_>,
+    env: &HashMap<String, String>,
+    instance_id: &str,
+    version: &str,
+    fingerprint: &str,
+) -> Result<DetachedContainer, String> {
+    let name = config.name;
+    let labels = HashMap::from([
+        (INSTANCE.into(), instance_id.to_owned()),
+        (VERSION.into(), version.to_owned()),
+        (FINGERPRINT.into(), fingerprint.to_owned()),
+        (PORT.into(), config.host_port.to_string()),
+    ]);
+    let args = build_container_run_args(config)?;
+    let id = detached::start(&args, env, name, &labels).await?;
+    match detached::inspect(&id).await {
+        Ok(Some(item)) => Ok(item.into()),
+        Ok(None) => Err("HTTP container disappeared after starting".into()),
+        Err(error) => {
+            detached::remove(&id, 0)
+                .await
+                .map_err(|e| format!("{error}. Cleanup failed: {e}"))?;
+            Err(error)
+        }
+    }
+}
+
+pub(crate) async fn http_containers(data_path: &str) -> Result<Vec<DetachedContainer>, String> {
+    let labels = HashMap::from([
+        ("sh.tako.kind".into(), "http".into()),
+        ("sh.tako.data".into(), data_path.to_owned()),
+    ]);
+    Ok(detached::list(&labels)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
+/// Only for explicit deletion or a failed first deployment. Normal server
+/// startup adopts live instances instead of tearing them down.
+pub(crate) async fn cleanup_app_containers(data_path: &str) -> Result<(), String> {
+    let labels = HashMap::from([("sh.tako.data".into(), data_path.to_owned())]);
+    for container in detached::list(&labels).await? {
+        if !matches!(
+            container.labels.get("sh.tako.kind").map(String::as_str),
+            Some("http" | "worker" | "hook")
+        ) {
+            continue;
+        }
+        remove_container(&container.id)
             .await
             .map_err(|e| e.to_string())?;
     }
@@ -494,8 +433,10 @@ mod tests {
             app_name: "my-app".to_string(),
             environment: "production".to_string(),
             version: "v1.2.3".to_string(),
-            native: None,
-            workflow_run: None,
+            hook: None,
+            workers: Default::default(),
+            server_workers: Default::default(),
+            public_dir: None,
             workflow_retention_ms: Some(tako_workflows::DEFAULT_RETENTION_MS),
             idle_timeout: 300,
             env_vars: HashMap::new(),
@@ -540,93 +481,12 @@ mod tests {
     }
 
     #[test]
-    fn build_container_run_args_names_env_without_values() {
-        let env = HashMap::from([("ENV".to_string(), "production".to_string())]);
-        let secrets = HashMap::from([("API_KEY".to_string(), "secret".to_string())]);
-        let storages = HashMap::new();
-        let args = build_container_run_args(ContainerRunConfig {
-            name: "tako-my-app-abc",
-            image: "tako/my-app:v1",
-            host_port: 49152,
-            container_port: 3000,
-            env: &env,
-            token: "tok",
-            secrets: &secrets,
-            storages: &storages,
-            options: &ContainerOptions::default(),
-        })
-        .unwrap();
-
-        assert!(args.contains(&"--pull=never".to_string()));
-        assert!(args.contains(&"127.0.0.1:49152:3000".to_string()));
-        assert!(args.contains(&"ENV".to_string()));
-        assert!(args.contains(&TAKO_BOOTSTRAP_DATA_ENV.to_string()));
-        assert!(!args.contains(&"API_KEY".to_string()));
-        assert!(args.contains(&"HOST".to_string()));
-        assert!(args.contains(&"PORT".to_string()));
-        assert!(!args.contains(&"ENV=production".to_string()));
-        assert!(!args.contains(&"API_KEY=secret".to_string()));
-        assert!(!args.iter().any(|arg| arg.contains("secret")));
-        assert!(!args.contains(&"HOST=0.0.0.0".to_string()));
-        assert!(!args.contains(&"PORT=3000".to_string()));
-    }
-
-    #[test]
-    fn build_container_workflow_run_args_replaces_entrypoint() {
-        let args = build_container_workflow_run_args(
-            "tako/my-app:v1",
-            &HashMap::from([("ENV".to_string(), "production".to_string())]),
-            "tok",
-            &HashMap::new(),
-            &HashMap::new(),
-            &["./worker".to_string(), "video".to_string()],
-            Path::new("/opt/tako/internal.sock"),
-            &ContainerOptions::default(),
-        )
-        .unwrap();
-
-        assert_eq!(args[0], "run");
-        assert_eq!(args[1], "--pull=never");
-        assert!(args.windows(2).any(|w| {
-            w[0] == "--mount"
-                && w[1] == "type=bind,src=/opt/tako/internal.sock,dst=/opt/tako/internal.sock"
-        }));
-        assert!(args.windows(2).any(|w| w == ["--entrypoint", "./worker"]));
-        assert_eq!(args.last().map(String::as_str), Some("video"));
-        assert!(args.contains(&"tako/my-app:v1".to_string()));
-        assert!(args.contains(&TAKO_BOOTSTRAP_DATA_ENV.to_string()));
-    }
-
-    #[test]
-    fn build_container_run_env_passes_sdk_bootstrap_data() {
-        let env = HashMap::from([("ENV".to_string(), "production".to_string())]);
-        let secrets = HashMap::from([("API_KEY".to_string(), "secret".to_string())]);
-
-        let merged = build_container_run_env(
-            &env,
-            "tok",
-            &secrets,
-            &HashMap::new(),
-            DEFAULT_CONTAINER_PORT,
-            &ContainerOptions::default(),
-        );
-
-        assert_eq!(merged.get("ENV").map(String::as_str), Some("production"));
-        assert_eq!(merged.get("API_KEY"), None);
-        assert_eq!(merged.get("HOST").map(String::as_str), Some("0.0.0.0"));
-        assert_eq!(merged.get("PORT").map(String::as_str), Some("3000"));
-
-        let bootstrap: serde_json::Value =
-            serde_json::from_str(merged.get(TAKO_BOOTSTRAP_DATA_ENV).unwrap()).unwrap();
-        assert_eq!(bootstrap["token"], "tok");
-        assert_eq!(bootstrap["secrets"]["API_KEY"], "secret");
-    }
-    #[test]
-    fn data_mount_preserves_host_identity_and_translates_container_path() {
-        let env = HashMap::from([(
-            TAKO_APP_DATA_DIR_ENV.into(),
-            "/srv/tako/apps/demo/production/data/app".into(),
-        )]);
+    fn all_roles_share_the_data_and_private_socket_mounts() {
+        let env = HashMap::from([
+            (TAKO_APP_DATA_DIR_ENV.into(), "/srv/app".into()),
+            ("LD_PRELOAD".into(), "/app/lib.so".into()),
+        ]);
+        let secrets = HashMap::from([("API_KEY".into(), "secret".into())]);
         let options = ContainerOptions {
             data_dir: "/data".into(),
             user: Some(tako_core::container::ContainerUser {
@@ -635,68 +495,80 @@ mod tests {
             }),
             ..Default::default()
         };
-        let args = build_container_run_args(ContainerRunConfig {
-            name: "test",
+        let socket_dir = Some(Path::new("/srv/apps/demo/sdk"));
+        let http = build_container_run_args(ContainerRunConfig {
+            name: "tako-my-app-abc",
             image: "test:v1",
-            host_port: 40000,
+            host_port: 49152,
             container_port: 3000,
             env: &env,
-            token: "token",
-            secrets: &HashMap::new(),
-            storages: &HashMap::new(),
+            secrets: &secrets,
+            socket_dir,
             options: &options,
         })
         .unwrap();
-        assert!(
-            args.contains(
-                &"type=bind,src=/srv/tako/apps/demo/production/data/app,dst=/data".into()
-            )
-        );
-        assert!(args.contains(&"keep-id:uid=1000,gid=1001".into()));
-        assert!(!args.contains(&"--rm".into()));
+        assert!(http.contains(&"--publish=127.0.0.1:49152:3000/tcp".to_string()));
+        assert!(!http.contains(&"--rm".into()));
+        let command = vec!["./task".into(), "$HOME; with spaces".into(), "".into()];
+        let run = |name| {
+            build_container_role_args("test:v1", &env, &command, socket_dir, &options, name)
+                .unwrap()
+        };
+        let worker = run(None);
+        let hook = run(Some("tako-hook-test"));
+        assert_eq!(&worker[..3], ["--runtime=crun", "container", "create"]);
+        assert_eq!(&http[..3], &worker[..3]);
+        assert!(!worker.contains(&"--rm".into()));
+        assert_eq!(&hook[..3], ["--runtime=crun", "run", "--rm"]);
+        for args in [&worker, &hook] {
+            assert!(args.ends_with(&[
+                r#"--entrypoint=["./task"]"#.into(),
+                "--".into(),
+                "test:v1".into(),
+                "$HOME; with spaces".into(),
+                "".into()
+            ]));
+        }
+        for args in [http, worker, hook] {
+            assert!(args.contains(&"--pull=never".into()));
+            assert!(args.contains(&"--security-opt=no-new-privileges".into()));
+            assert!(args.contains(&"--umask=0007".into()));
+            assert!(args.contains(&"--pids-limit=512".into()));
+            assert!(args.contains(&"--mount=type=bind,source=/srv/app,target=/data".into()));
+            assert!(args.contains(
+                &"--mount=type=bind,source=/srv/apps/demo/sdk,target=/run/tako,ro".into()
+            ));
+            assert!(args.contains(&"--userns=keep-id:uid=1000,gid=1001".into()));
+            assert!(args.contains(&"--user=1000:1001".into()));
+            assert!(args.contains(&"--group-add=keep-groups".into()));
+            assert!(args.contains(&"--env-file=/dev/stdin".into()));
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg.contains("secret") || arg.contains("LD_PRELOAD"))
+            );
+        }
         let runtime = build_container_run_env(
             &env,
             "token",
-            &HashMap::new(),
-            &HashMap::new(),
+            Bindings {
+                secrets: &secrets,
+                storages: &HashMap::new(),
+                databases: &HashMap::new(),
+                kv: &HashMap::new(),
+            },
             3000,
             &options,
         );
         assert_eq!(runtime[TAKO_APP_DATA_DIR_ENV], "/data");
-    }
-
-    #[test]
-    fn workflow_containers_receive_the_same_data_mount_and_translated_path() {
-        let env = HashMap::from([(
-            TAKO_APP_DATA_DIR_ENV.into(),
-            "/srv/tako/apps/demo/production/data/app".into(),
-        )]);
-        let options = ContainerOptions::default();
-        let args = build_container_workflow_run_args(
-            "tako/demo:v1",
-            &env,
-            "token",
-            &HashMap::new(),
-            &HashMap::new(),
-            &["./worker".to_string()],
-            Path::new("/opt/tako/internal.sock"),
-            &options,
-        )
-        .unwrap();
-        assert!(args.windows(2).any(|w| {
-            w[0] == "--mount"
-                && w[1] == "type=bind,src=/srv/tako/apps/demo/production/data/app,dst=/tako/data"
-        }));
-        assert!(args.contains(&TAKO_APP_DATA_DIR_ENV.to_string()));
-        let runtime = build_container_run_env(
-            &env,
-            "token",
-            &HashMap::new(),
-            &HashMap::new(),
-            DEFAULT_CONTAINER_PORT,
-            &options,
-        );
-        assert_eq!(runtime[TAKO_APP_DATA_DIR_ENV], "/tako/data");
+        assert_eq!(runtime["TAKO_INTERNAL_SOCKET"], "/run/tako/internal.sock");
+        assert_eq!(runtime["HOST"], "0.0.0.0");
+        assert_eq!(runtime["PORT"], "3000");
+        assert!(!runtime.contains_key("API_KEY"));
+        let bootstrap: serde_json::Value =
+            serde_json::from_str(&runtime[TAKO_BOOTSTRAP_DATA_ENV]).unwrap();
+        assert_eq!(bootstrap["token"], "token");
+        assert_eq!(bootstrap["secrets"]["API_KEY"], "secret");
     }
 
     #[test]
@@ -716,8 +588,12 @@ mod tests {
         let runtime = build_container_run_env(
             &env,
             "internal-token",
-            &secrets,
-            &HashMap::new(),
+            Bindings {
+                secrets: &secrets,
+                storages: &HashMap::new(),
+                databases: &HashMap::new(),
+                kv: &HashMap::new(),
+            },
             8080,
             &options,
         );
@@ -730,13 +606,12 @@ mod tests {
             host_port: 40000,
             container_port: 8080,
             env: &env,
-            token: "internal-token",
             secrets: &secrets,
-            storages: &HashMap::new(),
+            socket_dir: None,
             options: &options,
         })
         .unwrap();
-        assert!(args.contains(&"DATABASE_URL".into()));
+        assert!(!args.iter().any(|arg| arg.contains("/run/tako")));
         assert!(
             !args
                 .iter()

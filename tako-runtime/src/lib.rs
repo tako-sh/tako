@@ -8,14 +8,14 @@ pub use sdk::{AppSdk, app_uses_sdk, detect_app_sdk};
 
 /// Find the project root for the given runtime, starting from `project_dir`.
 ///
-/// For JS runtimes (bun/node): walks up to find the lockfile root.
-/// For other runtimes: returns `project_dir` unchanged.
+/// Bun uses the nearest JavaScript lockfile root.
+/// Other runtimes use `project_dir` unchanged.
 pub fn find_runtime_project_root(
     runtime_id: &str,
     project_dir: &std::path::Path,
 ) -> std::path::PathBuf {
     match runtime_id {
-        "bun" | "node" => find_js_project_root(project_dir),
+        "bun" => find_js_project_root(project_dir),
         _ => project_dir.to_path_buf(),
     }
 }
@@ -28,14 +28,13 @@ pub use types::{
 pub fn runtime_def_for(id: &str, project_dir: Option<&std::path::Path>) -> Option<RuntimeDef> {
     match id {
         "bun" => Some(javascript::bun()),
-        "node" => Some(javascript::node()),
         "go" => Some(go::runtime(project_dir)),
         _ => None,
     }
 }
 
 /// Known runtime IDs.
-pub const KNOWN_RUNTIME_IDS: &[&str] = &["bun", "node", "go"];
+pub const KNOWN_RUNTIME_IDS: &[&str] = &["bun", "go"];
 
 #[cfg(test)]
 mod tests {
@@ -54,5 +53,6 @@ mod tests {
     #[test]
     fn runtime_def_for_returns_none_for_unknown() {
         assert!(runtime_def_for("python", None).is_none());
+        assert!(runtime_def_for("node", None).is_none());
     }
 }

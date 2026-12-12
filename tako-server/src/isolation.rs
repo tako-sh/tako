@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
-use tako_spawn::{CgroupAssignment, ProcessIsolation, UserIds};
+use tako_spawn::UserIds;
+#[cfg(test)]
+use tako_spawn::{CgroupAssignment, ProcessIsolation};
 
 #[cfg(test)]
 pub(crate) mod fixture;
@@ -51,6 +53,7 @@ pub(crate) fn app_unix_user_name(app_id: &str) -> String {
     format!("{APP_USER_PREFIX}{}", &hex[..27])
 }
 
+#[cfg(test)]
 pub(crate) fn app_process_isolation(
     data_dir: &Path,
     app_id: &str,
@@ -315,6 +318,7 @@ fn create_app_user(user_name: &str, _shared_gid: u32) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[cfg(test)]
 fn prepare_app_cgroup(_data_dir: &Path, app_id: &str) -> Result<CgroupAssignment, String> {
     let _ = app_id;
     Err("cgroups require Linux".to_string())
@@ -332,6 +336,7 @@ fn chown_path_tree(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn app_child_parent_death_signal() -> Option<i32> {
     #[cfg(target_os = "linux")]
     {

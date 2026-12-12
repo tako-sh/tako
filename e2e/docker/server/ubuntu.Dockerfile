@@ -1,5 +1,3 @@
-FROM docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679 AS docker
-
 FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS clean
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -34,7 +32,8 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
         iptables \
         netcat-openbsd \
         sudo \
-        systemd systemd-sysv systemd-resolved libpam-systemd dbus iproute2 wireguard-tools nftables podman python3 \
+        systemd systemd-sysv systemd-resolved libpam-systemd dbus iproute2 wireguard-tools nftables python3 dbus-user-session \
+        podman crun slirp4netns uidmap netavark aardvark-dns \
         xz-utils \
         zstd; then \
       rm -rf /var/lib/apt/lists/*; rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub; \
@@ -46,12 +45,6 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
     sleep $((attempt * 10)); \
   done
 
-
-# The disposable host runs its own engine; never mount the executor's socket.
-# Docker 29 dind ships no containerd binary; dockerd starts its embedded one.
-COPY --from=docker /usr/local/bin/docker /usr/bin/docker
-COPY --from=docker /usr/local/bin/docker-proxy /usr/local/bin/docker-init /usr/local/bin/dockerd /usr/local/bin/containerd-shim-runc-v2 /usr/local/bin/runc /usr/local/bin/
-COPY --from=docker /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 
 # Start Ubuntu with no Tako binaries, units, or enrollment state.
 COPY e2e/docker/server/entrypoint.sh /usr/local/bin/tako-e2e-entrypoint.sh

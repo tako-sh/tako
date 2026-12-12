@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -103,7 +102,7 @@ impl Plan {
                 }
             };
             let monitor = match definition.pointer("/deploy/update_config/monitor") {
-                Some(value) => parse_duration(value)?,
+                Some(value) => monitor_duration(value)?,
                 None => Duration::from_secs(5),
             };
             let mut dependencies = BTreeMap::new();
@@ -165,8 +164,7 @@ impl Plan {
             network.apply(&mut model)?;
         }
         // Fingerprint only what affects this service's containers, including the
-        // referenced resource definitions and file contents, never unrelated services.
-        let mut input_hashes = BTreeMap::new();
+        // referenced resources, never unrelated services.
         for plan in plans.values_mut() {
             let mut definition = model["services"][&plan.name].clone();
             let object = definition.as_object_mut().unwrap();
@@ -195,38 +193,6 @@ impl Plan {
                         identity[kind][&reference]["x-tako-environment-content"] =
                             json!(hex::encode(Sha256::digest(value.as_bytes())));
                     }
-                    if let Some(file) = resource["file"].as_str() {
-                        let relative = relative_input(file, runtime.working_directory())?;
-                        identity[kind][&reference]["file"] = json!(relative);
-                        identity["files"][&relative] = json!(mounted_input_hash(
-                            &mut input_hashes,
-                            &relative,
-                            file,
-                            runtime.working_directory(),
-                        )?);
-                    }
-                }
-            }
-            for volume in identity["service"]["volumes"]
-                .as_array_mut()
-                .into_iter()
-                .flatten()
-            {
-                if volume["type"] == "bind" {
-                    let path = volume["source"]
-                        .as_str()
-                        .ok_or("Bind mount has no source")?;
-                    let relative = relative_input(path, runtime.working_directory())?;
-                    let contents = mounted_input_hash(
-                        &mut input_hashes,
-                        &relative,
-                        path,
-                        runtime.working_directory(),
-                    )?;
-                    volume["source"] = json!(relative);
-                    // Store the content identity on this mount, not in the
-                    // actual Compose model used to create containers.
-                    volume["x-tako-content"] = json!(contents);
                 }
             }
             // Route-only changes must not replace healthy containers.
@@ -300,7 +266,7 @@ impl Plan {
         definition["labels"][RELEASE_LABEL] = json!(runtime.directory);
         definition["labels"][DEPENDENCIES_LABEL] = json!(json!(service.dependencies).to_string());
         if let Some(port) = runtime.ingress_ports.get(&service.name) {
-            // Docker allocates the loopback port atomically; reuse it when adopting
+            // Podman allocates the loopback port atomically; reuse it when adopting
             // this generation after a restart or an unchanged deployment.
             definition["ports"] =
                 json!([{"host_ip":"127.0.0.1", "published":"0", "target":port, "protocol":"tcp"}]);
@@ -308,15 +274,6 @@ impl Plan {
         model["services"] = json!({ (service.generation(slot)): definition });
         Ok(model)
     }
-}
-
-fn relative_input(path: &str, root: &Path) -> Result<String, String> {
-    Path::new(path)
-        .canonicalize()
-        .map_err(|e| e.to_string())?
-        .strip_prefix(root.canonicalize().map_err(|e| e.to_string())?)
-        .map(|path| path.to_string_lossy().into_owned())
-        .map_err(|_| "Compose input must stay inside the app directory".into())
 }
 
 impl ServicePlan {
@@ -439,21 +396,30 @@ fn validate_service(name: &str, service: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_duration(value: &Value) -> Result<Duration, String> {
-    // compose-go emits normalized durations as strings. Limit monitoring so a
-    // typo cannot hold the app deployment lock indefinitely.
-    let text = value
+fn monitor_duration(value: &Value) -> Result<Duration, String> {
+    let duration = parse_duration(value, "update_config.monitor")?;
+    // Limit monitoring so a typo cannot hold the deployment lock indefinitely.
+    if duration > Duration::from_secs(120) {
+        return Err("update_config.monitor must be between 0s and 2m".into());
+    }
+    Ok(duration)
+}
+
+pub(crate) fn parse_duration(value: &Value, field: &str) -> Result<Duration, String> {
+    let invalid = || format!("Invalid Compose {field} duration");
+    let mut rest = value
         .as_str()
-        .ok_or("update_config.monitor must be a duration")?;
-    let mut rest = text;
+        .filter(|s| !s.is_empty())
+        .ok_or_else(invalid)?;
+    if rest == "0" {
+        return Ok(Duration::ZERO);
+    }
     let mut seconds = 0.0f64;
     while !rest.is_empty() {
         let end = rest
             .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .ok_or("Invalid update monitor duration")?;
-        let count: f64 = rest[..end]
-            .parse()
-            .map_err(|_| "Invalid update monitor duration")?;
+            .ok_or_else(invalid)?;
+        let count: f64 = rest[..end].parse().map_err(|_| invalid())?;
         rest = &rest[end..];
         let (unit, multiplier) = [
             ("ms", 0.001),
@@ -466,95 +432,11 @@ fn parse_duration(value: &Value) -> Result<Duration, String> {
         ]
         .into_iter()
         .find(|(unit, _)| rest.starts_with(unit))
-        .ok_or("Invalid update monitor duration")?;
+        .ok_or_else(invalid)?;
         seconds += count * multiplier;
         rest = &rest[unit.len()..];
     }
-    if !seconds.is_finite() || !(0.0..=120.0).contains(&seconds) {
-        return Err("update_config.monitor must be between 0s and 2m".into());
-    }
-    Ok(Duration::from_secs_f64(seconds))
-}
-
-fn mounted_input_hash<'a>(
-    cache: &'a mut BTreeMap<String, String>,
-    relative: &str,
-    path: &str,
-    directory: &Path,
-) -> Result<&'a str, String> {
-    match cache.entry(relative.to_owned()) {
-        std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            Ok(entry.insert(hash_project_file(Path::new(path), directory)?))
-        }
-    }
-}
-
-fn hash_project_file(path: &Path, directory: &Path) -> Result<String, String> {
-    let path = path
-        .canonicalize()
-        .map_err(|_| "Cannot read a Compose bind/config/secret file")?;
-    let root = directory.canonicalize().map_err(|e| e.to_string())?;
-    if !path.starts_with(root) {
-        return Err("Compose bind/config/secret files must stay inside the app directory".into());
-    }
-    fn hash(path: &Path, root: &Path, digest: &mut Sha256) -> Result<(), String> {
-        use std::os::unix::fs::PermissionsExt;
-        let canonical = path
-            .canonicalize()
-            .map_err(|_| "Cannot read a Compose mounted file")?;
-        if !canonical.starts_with(root) {
-            return Err("Compose mounted files must stay inside the app directory".into());
-        }
-        if path
-            .symlink_metadata()
-            .map_err(|e| e.to_string())?
-            .file_type()
-            .is_symlink()
-        {
-            return Err("Compose mounted files must not contain symlinks".into());
-        }
-        if path.is_dir() {
-            digest.update(b"directory");
-            let mut entries = std::fs::read_dir(path)
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            entries.sort_by_key(|e| e.file_name());
-            digest.update((entries.len() as u64).to_le_bytes());
-            for entry in entries {
-                digest.update(entry.file_name().as_encoded_bytes());
-                digest.update([0]);
-                hash(&entry.path(), root, digest)?;
-            }
-        } else {
-            digest.update(b"file");
-            use std::io::Read;
-            let mut file =
-                std::fs::File::open(path).map_err(|_| "Cannot read a Compose mounted file")?;
-            // Capture normalizes regular files to 0644 or 0755. Both content
-            // and that effective executable mode affect an existing mount.
-            let metadata = file.metadata().map_err(|e| e.to_string())?;
-            digest.update([u8::from(metadata.permissions().mode() & 0o111 != 0)]);
-            digest.update(metadata.len().to_le_bytes());
-            let mut buffer = [0u8; 16 * 1024];
-            loop {
-                let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
-                if n == 0 {
-                    break;
-                }
-                digest.update(&buffer[..n]);
-            }
-        }
-        Ok(())
-    }
-    let mut digest = Sha256::new();
-    hash(
-        &path,
-        &directory.canonicalize().map_err(|e| e.to_string())?,
-        &mut digest,
-    )?;
-    Ok(hex::encode(digest.finalize()))
+    Duration::try_from_secs_f64(seconds).map_err(|_| invalid())
 }
 
 #[cfg(test)]

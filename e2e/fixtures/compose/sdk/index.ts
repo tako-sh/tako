@@ -39,6 +39,12 @@ export default async function fetch(request: Request): Promise<Response> {
     return Response.json({ ok: true, id: published.id });
   }
 
+  if (url.pathname === "/lifecycle" && request.method === "POST") {
+    const message = await request.text();
+    const runId = await broadcast.enqueue({ message });
+    return Response.json(await broadcast.result(runId, { timeout: "5s" }));
+  }
+
   if (url.pathname === "/enqueue" && request.method === "POST") {
     const { message, id } = (await request.json()) as { message: string; id?: string };
     const runId = await broadcast.enqueue({ message }, id === undefined ? {} : { id });

@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::{SIGNAL_PARENT_ON_READY_ENV, ServerState};
 #[cfg(unix)]
@@ -68,16 +67,12 @@ pub(super) fn spawn_reload_signal_handlers(rt: &Runtime, startup_exe: Option<Pat
 #[cfg(unix)]
 pub(super) struct TakoShutdownSignalWatch {
     state: Arc<ServerState>,
-    workflow_drain_timeout: Duration,
 }
 
 #[cfg(unix)]
 impl TakoShutdownSignalWatch {
-    pub(super) fn new(state: Arc<ServerState>, workflow_drain_timeout: Duration) -> Self {
-        Self {
-            state,
-            workflow_drain_timeout,
-        }
+    pub(super) fn new(state: Arc<ServerState>) -> Self {
+        Self { state }
     }
 }
 
@@ -113,7 +108,7 @@ impl ShutdownSignalWatch for TakoShutdownSignalWatch {
             _ = graceful_upgrade.recv() => ShutdownSignal::GracefulUpgrade,
             _ = fast_shutdown.recv() => ShutdownSignal::FastShutdown,
             _ = graceful_terminate.recv() => {
-                let drain = self.state.shutdown_runtime(self.workflow_drain_timeout);
+                let drain = self.state.shutdown_runtime();
                 tokio::pin!(drain);
                 tokio::select! {
                     _ = &mut drain => ShutdownSignal::GracefulTerminate,

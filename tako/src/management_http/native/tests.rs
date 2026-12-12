@@ -159,12 +159,12 @@ fn native_request_binds_exact_bytes_scope_method_and_server_without_ssh_auth() {
 fn upload_and_log_descriptors_are_distinct_authorization_kinds() {
     let identity = identity();
     let app = "demo/production";
-    let upload = tako_core::release_artifact_upload_auth_body(app, "v1", 42, &"a".repeat(64));
+    let upload = tako_core::release_images_upload_auth_body(app, "v1", 42, 128, &"a".repeat(64));
     let logs = tako_core::logs_request_auth_body(app, 7, 8, Some(123), 8192);
     for (endpoint, action, descriptor) in [
         (
-            "release-artifact",
-            ManagementAction::ReleaseArtifact {
+            "release-images",
+            ManagementAction::ReleaseImages {
                 scope: Some(scope(app).unwrap()),
                 sha256: hex::encode(Sha256::digest(&upload)),
             },

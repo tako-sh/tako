@@ -13,9 +13,15 @@ pub struct AppConfig {
     pub environment: String,
     /// Current version
     pub version: String,
+    /// Random identity committed with each standalone deployment, including
+    /// same-version redeploys with different credentials.
+    pub http_generation: String,
+    /// Standby attachments can observe an existing replica but cannot replace it.
+    pub observe_http: bool,
     /// Derived path to the active app directory
     pub path: PathBuf,
-    /// Runtime command derived from app.json
+    /// Test fixture for the recovery and health state machines.
+    #[cfg(test)]
     pub command: Vec<String>,
     /// How instances for this release are launched.
     pub launch: AppLaunch,
@@ -29,9 +35,8 @@ pub struct AppConfig {
     pub compose_stopped: BTreeSet<String>,
     /// The Compose group's SDK token, loaded from encrypted server state.
     pub compose_token: Option<String>,
-    /// Host directory of the Compose group's pinned internal socket, while
-    /// the group has `sdk: true` services.
-    pub compose_socket_dir: Option<PathBuf>,
+    /// Host directory of the deployment-scoped SDK sockets.
+    pub sdk_socket_dir: Option<PathBuf>,
     /// Non-secret environment variables (read from app.json in release dir)
     pub env_vars: HashMap<String, String>,
     /// Secret environment variables (loaded from encrypted server state)
@@ -72,9 +77,13 @@ impl std::fmt::Debug for AppConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppLaunch {
-    Native,
+    #[cfg(test)]
+    TestProcess,
     Compose,
-    Container { image: String, port: u16 },
+    Container {
+        image: String,
+        port: u16,
+    },
 }
 
 impl AppConfig {
@@ -102,16 +111,25 @@ impl Default for AppConfig {
             name: String::new(),
             environment: String::new(),
             version: String::new(),
+            http_generation: String::new(),
+            observe_http: false,
             path: PathBuf::new(),
+            #[cfg(test)]
             command: vec![],
-            launch: AppLaunch::Native,
+            #[cfg(test)]
+            launch: AppLaunch::TestProcess,
+            #[cfg(not(test))]
+            launch: AppLaunch::Container {
+                image: String::new(),
+                port: 3000,
+            },
             container_options: Default::default(),
             compose: None,
             compose_replicas: BTreeMap::new(),
             stopped: false,
             compose_stopped: BTreeSet::new(),
             compose_token: None,
-            compose_socket_dir: None,
+            sdk_socket_dir: None,
             env_vars: HashMap::new(),
             secrets: HashMap::new(),
             storages: HashMap::new(),

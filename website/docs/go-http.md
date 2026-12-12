@@ -50,7 +50,7 @@ route = "go.example.com"
 servers = ["prod"]
 ```
 
-Use the CGO setting appropriate to your dependencies. Build for the selected server's OS/architecture; copying a macOS binary does not produce a Linux release. See [Deployment](/deployment/) for build/artifact behavior and [Docker](/docker/) for building and deploying a container image.
+The generated image builds for the selected Linux platform. For CGO dependencies with additional system libraries, supply a [Dockerfile](/dockerfile/). See [Deployment](/deployment/) for the release flow.
 
 Run `go test ./...`, start `tako dev --background --json`, and request the returned HTTPS URL. Set private values with [Secrets](/secrets/) and run `tako generate` for typed Go accessors. [Presence](/presence/) and [Stores](/stores/) have Go backend registrations consumed by the shared browser clients.
 

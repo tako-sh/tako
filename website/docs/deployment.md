@@ -1,9 +1,9 @@
 ---
 title: Deployment
-description: "Build and deploy a Tako release: select an environment, package native or container artifacts, run release commands, and verify rolling updates."
+description: "Build production images locally or in CI, deploy with Podman, run release commands, and roll back."
 ---
 
-Tako deploys locally built apps to servers you control. The CLI validates project state, builds and packages the release, uploads artifacts over signed, pinned HTTPS management, and asks `tako-server` to prepare and roll the release into traffic.
+Tako deploys Linux container images to servers you control. The CLI builds on your machine or CI runner and uploads images over signed, pinned HTTPS. Each server runs the release with rootless Podman and crun.
 
 ## Server Setup
 
@@ -39,11 +39,11 @@ Use `tako --config release.toml deploy --env production` for an alternate config
 
 When `--env` is omitted, deploy targets `production`. In an interactive terminal, an implicit production deploy asks for confirmation — but only if `tako.toml` declares more than one deployable environment (`development` doesn't count). With a single environment, there's nothing the deploy could have implicitly missed, so it proceeds without asking. Passing `--env production`, `--yes`, or `-y` also skips the prompt by making the target explicit.
 
-The CLI, server, and release artifact must use the same protocol version. Tako checks before parallel deployment starts and again on each server before artifact validation, release hooks, workflow synchronization, or app startup. A mismatch fails the deploy without starting those workloads. `--force` attempts the incompatible deploy but does not skip validation or readiness checks; unlike `--yes`, it does not control confirmation prompts.
+The CLI, server, and release manifest must use the same protocol version. Tako checks before parallel deployment starts and again on each server before image validation, release hooks, workflow synchronization, or app startup. A mismatch fails the deploy without starting those workloads. `--force` attempts the incompatible deploy but does not skip validation or readiness checks; unlike `--yes`, it does not control confirmation prompts.
 
 Inspect a mismatch before choosing to force it. For automation, select the environment explicitly and use `--yes` only when the deployment is already authorized.
 
-Deploy validates secrets, storage credentials, provider credentials, routes, server target metadata, workflow/channel storage requirements, and local-storage limitations before build work starts.
+Deploy validates secrets, storage credentials, provider credentials, routes, live server platforms, workflow/channel storage requirements, and local-storage limitations before build work starts.
 
 ## Deploy From CI
 
@@ -68,7 +68,7 @@ jobs:
     environment: production
     steps:
       - uses: actions/checkout@v4
-      # For a native Bun app, set up the project toolchain and install dependencies here.
+      - uses: docker/setup-buildx-action@v3
       - run: curl -fsSL https://tako.sh/install.sh | sh
       - run: ~/.local/bin/tako deploy --env production --ci
         env:
@@ -77,38 +77,76 @@ jobs:
 
 With `TAKO_CLIENT_IDENTITY` set, the command acts as that client and keeps its keys in a private temporary directory, never in the Tako home. The identity holds one network, so the deploy needs no `--network`. When `tako.toml` configures a network for the environment, it must be the identity's network. A deploy client only releases code: it reads no secrets or logs, and the servers apply the values full clients published. If the identity leaks, `tako network client revoke github-ci` stops it. Running `tako network client add github-ci --deploy shop/production --identity --yes` replaces it, revoking the old key first. See [Networks](/networks/#enroll-another-laptop-or-sandbox).
 
-## Build And Artifact Rules
+## Build images
 
-Build precedence:
+Run `tako deploy --env production` on the build machine. For local builds install Docker with Buildx and platform-specific image export (client and daemon API 1.48 or newer). Compose builds also need the Docker Compose plugin. On macOS, a Linux VM such as Docker Desktop or Colima can supply Docker. On Linux, use a local Docker daemon or a CI runner with Docker. Check available platforms with `docker buildx inspect --bootstrap`. Cross-platform builds need a native builder or emulation for the target architecture.
 
-1. `[[build_stages]]`
-2. `[build]`
-3. Runtime default
-4. No-op
+| Project                              | How Tako builds the release                                                                                                    |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| `runtime = "bun"`                    | Compiles the JavaScript or TypeScript app and SDK ahead of time in a Linux build stage. Commit `bun.lock` or `bun.lockb`.      |
+| `runtime = "go"`                     | Compiles the app in a Linux build stage. Put a worker in `cmd/worker` when needed.                                             |
+| `runtime = "rust"`                   | Builds a Cargo binary with the committed `Cargo.lock`. Set `main` to the binary name when needed.                              |
+| `container = "Dockerfile"`           | Uses your Dockerfile. Choose this for [Node.js](/fetch-handler/) and [Next.js](/nextjs/) and include all runtime dependencies. |
+| `image = "ghcr.io/org/app@sha256:…"` | Sends the reference. The server pulls the image using its registry access.                                                     |
+| `[compose]`                          | Builds services with a build context and preserves registry references for the others.                                         |
 
-The builder runs native build commands in an isolated temporary workspace. It caches finished archives in `.tako/artifacts/`. For Bun, install your dependencies before deploying, using the same command you use locally or in CI. Tako uses the prepared workspace to generate SDK types, run the selected build, and compile the server entry. For Go it builds a Linux executable with CGO disabled by default. A custom build can provide an executable with `start = ["bin/app", "--serve"]`. Build commands receive the selected Linux target in `TAKO_BUILD_TARGET`.
+Tako asks each server for its current architecture and groups builds by Linux platform. An x86-64 server needs `linux/amd64` and an ARM64 server needs `linux/arm64`. The host C library does not select the image. The server needs no language compiler, Docker Engine, or Compose provider.
 
-The CLI uploads a native archive containing `app.json`, executables for the configured roles, public assets, and private files selected with `build.include`. Source files and build dependencies stay on the builder unless a source file is explicitly selected as a runtime file. Use `assets = ["dist/client"]` to serve files from `public/` and keep them available at their original path. Set `include = ["migrations/**"]` in `[build]` for private files the executable opens by path. An explicit include can select a Git-ignored file prepared before deployment. Build stages can replace that file, and the archive contains the final output. This also works with `[[build_stages]]`. Ship regular files with their executable permissions. The archive excludes `.git/`, `.tako/`, `.env*`, and `node_modules/`.
+Builds use a temporary context. Keep credentials out of the build tree. The CLI filters symlinks, local environment files, common credential files, and generated dependency directories. Only image layers and launch metadata travel to your servers.
 
-Native network servers accept compressed artifacts up to 512 MiB. The upload deadline is five minutes plus six seconds per MiB, rounded up. A 102 MiB upload has 15 minutes and 12 seconds to finish. An upload that stops sending data for 30 seconds times out.
+For each server, `tako deploy` checks for matching layers in retained releases of the same app and environment. Each image layer uses Zstandard level 3. The CLI sends missing layers and retries once with a full upload if a cached layer disappears. The server verifies every layer before accepting the release. Both the upload and reconstructed release must fit the 512 MiB limit. Registry references are pulled directly by the server.
 
-Release IDs retain the source revision or content hash and add a fingerprint for the native build. Tako builds one artifact per compatible target and reuses it across hosts with that target.
+### Retained image layers
 
-## Native Releases
+Each server stores identical layer bytes once in a private, content-addressed store. Different apps can share those bytes on disk. Uploads can only reuse layers from the authorized app and environment. A new app still uploads its layers even when another app has the same base image.
 
-Native releases run packaged executables directly. The production host needs Tako and the documented Linux system libraries. The builder compiles with its installed Bun and records that version in the release. The executable includes the Bun runtime. Updating Bun for a deployed app requires rebuilding and redeploying it.
+Each retained release keeps its own image index and hard links to its layers. Rollback can restore an image even after Podman prunes it. Removing an old release frees a layer for garbage collection only after the last release using it is gone. Keep the image store and app archives on the same filesystem with hard link support.
 
-| Project                         | Native targets                                                                             |
-| ------------------------------- | ------------------------------------------------------------------------------------------ |
-| Bun fetch app and SDK workflows | Linux x86-64 with SSE4.2, or Linux ARM64. Both require glibc 2.28 or later.                |
-| Go with CGO disabled            | Linux x86-64 or ARM64 on supported Tako hosts.                                             |
-| Custom executable               | Supply a matching Linux ELF executable and its required runtime libraries for each target. |
+### Generated images
 
-Use Docker or Compose for Node.js, including Next.js, and for apps whose native addons, external commands, or framework output need files or runtimes outside the Bun bundle. For generated framework output, set the server entry with `main` and verify HTTP and asset delivery from the resulting archive before using it in production.
+For Bun, Go and Rust, the final image uses `debian:bookworm-slim` and the CA certificate bundle from the build stage. Tako installs `libssl3` when a Go or Rust executable links to `libssl.so.3` or `libcrypto.so.3`. Use a Dockerfile for other system dependencies.
 
-Upgrade the CLI, server, and SDK together. Rebuild every native release when upgrading to the executable format. Rollback selects an earlier executable release built with the new format.
+For Rust, BuildKit keeps downloaded Cargo registry and Git dependencies on the builder for subsequent builds. The cache mounts exclude the compiled `target/` directory.
 
-Native HTTP instances bind the assigned loopback interface and an OS-assigned port. They signal readiness through fd 4. Secrets, storage bindings, and the internal health token arrive through fd 3.
+For Bun, the builder runs `bun install --frozen-lockfile` at the nearest Bun lockfile, unless you specify an install command. It runs your configured build stages or the package's `build` script when present. Then `bun build --compile --bytecode` turns the SDK entrypoint and application modules into `/usr/local/bin/tako-app`. Tako sets `TAKO_RELEASE_ROLE` to `http`, `worker` or `hook` to select the code to run in each container.
+
+The default Bun image leaves source files, `node_modules` and the Bun CLI in the build stage. Use `[build].include` for files the app opens at runtime. For example, `include = ["migrations/**"]` keeps migration files under `/app/migrations`. Use `assets` for public files, which Tako collects under `/tako-public`. Run `tako preview` to check that the compiled app can load its files.
+
+### Preview locally
+
+Run `tako preview` to test the production start command before deploying. Use a local Docker engine with Buildx. Tako builds the generated Dockerfile or your own Dockerfile for the local engine, or runs the registry image configured in `image`. It uses the same filtered build inputs as a release. It skips the runtime dev command, release hooks, standalone workers, registry pushes and server connections.
+
+```bash
+tako preview --port 8080
+# In a second terminal, once the app starts
+curl http://127.0.0.1:8080/
+```
+
+The standalone container receives the selected environment's variables, `HOST=0.0.0.0`, its configured `PORT` and a temporary data volume. The default environment is `production`. Use `--env staging` to select staging variables. Check URLs in your variables before starting, because the app can contact external services. Preview does not load Tako secrets, provide hosted bindings or run the local development proxy. Apps that require `container_options.secret_env` need a separate preview config with non-secret test values.
+
+For a Compose group, install Docker Compose and declare the HTTP port with `expose` or `ports` (SDK HTTP services default to 3000). Tako starts the group in a separate project and publishes only the selected HTTP service on loopback. Use `tako preview --service web` when several services handle HTTP. Compose uses the selected variables for interpolation. Specify each service's environment in the Compose file. Preview uses the production restrictions on bind mounts and external resources.
+
+Press Ctrl+C to stop the containers and remove preview volumes and locally built preview tags. Run the command again to include source changes. For live reload, local SDK bindings and managed HTTPS routes, use `tako dev`.
+
+### Upgrade an existing application
+
+Upgrade the CLI, server and SDK together. Back up persistent data and keep a recoverable copy of the previous deployment. Redeploy from source or a registry digest. Earlier binary releases cannot be restored by this server. For Compose, migrate any persistent Docker volumes to Podman before switching traffic. See [Compose storage](/docker-compose/#networking-and-persistence).
+
+For a Node.js app, remove `runtime = "node"` and any `preset = "nextjs"`. Set `container = "Dockerfile"`, install Node and the SDK in the image, and configure a local `dev` command. See the [fetch handler](/fetch-handler/) and [Next.js](/nextjs/) examples. For Bun, remove any `workflows.run` override that launches the Bun CLI to use the compiled worker.
+
+### Deploy an image built in CI
+
+A build job can publish images without access to production servers. Configure registry credentials and a Buildx builder with registry output support. `tako build --push` uses Buildx to publish OCI images with Zstandard-compressed layers at level 3. Check that your registry supports this format. For a standalone app, capture the reference in the CI job output. For Compose, capture the `images` map instead.
+
+```bash
+tako build --env production --push "ghcr.io/org/app:$GIT_SHA" --json
+```
+
+The default target is a multi-platform index for Linux AMD64 and ARM64. Use `--platform linux/amd64` to select one platform. Standalone output has an `image` field. Compose appends the service name to the repository, for example `ghcr.io/org/app-api`, and publishes only services with a build context. Use the same environment and app configuration in both jobs.
+
+Pass a digest to promote a published image without rebuilding it. Use `tako deploy --env production --image "$IMAGE_REF"` for a standalone deployment. A generated Bun image embeds the selected release hook. Use the same `--env` and hook path in both jobs. Rebuild the image if the hook changes.
+
+For a Compose group, use `--service-image "api=$API_REF"` and repeat the flag for each service you want to replace. Each reference must contain the repository name and a full `@sha256:` digest. Unspecified services keep their Compose settings. These flags apply to one deploy.
 
 ## Compose Releases
 
@@ -122,11 +160,11 @@ The [Docker section](/docker/) covers image configuration, [Dockerfiles by langu
 container = "Dockerfile"
 ```
 
-Dockerfile releases upload one locally built image per target architecture. Registry-image releases carry the image reference. Compose releases carry a runtime service definition, locally built service images, and registry references. Use `build.include` for any extra runtime files. Rebuild container and Compose releases when upgrading to this format. HTTP containers run from the image defaults and receive `HOST=0.0.0.0`, `PORT=3000`, app vars, `TAKO_BUILD`, and `TAKO_BOOTSTRAP_DATA`.
+Dockerfile releases upload one locally built image per target architecture. Registry-image releases carry the image reference. Compose releases carry a runtime service definition, locally built service images, and registry references. Place runtime files in the image. Rebuild container and Compose releases when upgrading to this format. HTTP containers run from the image defaults and receive `HOST=0.0.0.0`, `PORT=3000`, app vars, `TAKO_BUILD`, and `TAKO_BOOTSTRAP_DATA`.
 
-Use a Tako SDK inside the container so secrets, storage bindings, internal status, and health-probe authentication follow the same contract as native releases. Container HTTP instances receive a persistent data mount and `TAKO_DATA_DIR`. They do not receive fd 3, fd 4, or the internal workflow socket. Plain images may opt out of the SDK contract with `container_options.sdk = false`; see [Container releases](/docker/).
+Use a Tako SDK inside the image for authenticated health checks, storage, database bindings, and secrets. For plain HTTP apps, set `container_options.sdk = false` and configure the port and health path.
 
-A configured workflow `run` starts a separate container process from the same image with an entrypoint override, args from `run[1..]`, a mounted internal socket, and `TAKO_BOOTSTRAP_DATA`. In v0, container releases support one configured workflow `run` command across the base workflow config and named groups.
+A single app can run multiple services. Its HTTP replicas and any configured workflow workers use the same release image. A workflow `run` starts a separate container. Tako uses `run[0]` as the entrypoint and passes the remaining arguments literally. SDK-enabled HTTP and worker containers receive the internal socket and `TAKO_BOOTSTRAP_DATA`. They run independently of the server process. See [server maintenance](/servers/#what-happens-to-running-apps) for reload and recovery behavior.
 
 ## Release Commands
 
@@ -137,25 +175,25 @@ release = 'migrations/run.ts "release argument"'
 release = ""
 ```
 
-For a Bun app, a JavaScript hook module default-exports a function. The builder accepts `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, and `.cts` hooks, includes the hook in the executable, and passes the configured arguments to the function. Other native hooks use an artifact-relative executable, for example `release = "bin/migrate --apply"`. Shell quoting groups words into literal arguments. Shell expansion and pipelines belong in a custom build or inside the application.
+For a generated Bun image, point `release` directly at a JavaScript or TypeScript module that default-exports a function. The build compiles it into the app executable. At release time, the SDK initializes bindings before loading the module and passes the arguments to the function. For other commands, specify the program and arguments available inside the image. Use a shell explicitly if the command needs shell syntax.
 
-The leader runs the packaged hook once per deployment after all target servers prepare their artifacts. A failed or timed-out hook aborts activation. Native hooks receive secrets, storage bindings, and temporary [database](/databases/) and [KV](/kv/) bindings on fd 3. Tako revokes temporary bindings when the command finishes. Before running the hook, Tako records a restore point for databases with backups, snapshots changed KV stores with backups, and applies the project's [migrations](/databases/#migrations).
+The leader runs the hook once in the release image after every server prepares its images. A failure or timeout aborts activation. The hook can use temporary [database](/databases/) and [KV](/kv/) bindings with an updated SDK. Tako revokes temporary bindings when it finishes.
 
 The working directory follows the app root. The timeout is ten minutes. Tako retains the last 64 KiB of each output stream for diagnostics and continues draining output through the end of the command.
 
 ## Rolling Updates
 
-For a native rolling update, each server starts the replacement instances while the previous release continues serving its routes and static assets. Once the replacements pass readiness and stability checks, the server saves the release, routes, and bindings in one transaction. It then publishes the new routes and assets, switches traffic, and drains the previous instances. If the save fails, deploy reports an error and the previous release stays active, including after a server restart. The `current` symlink moves after the rolling update succeeds.
+For a rolling update, each server starts the replacement instances while the previous release continues serving its routes and static assets. Once the replacements pass readiness and stability checks, the server saves the release, routes, and bindings in one transaction. It then publishes the new routes and assets, switches traffic, and drains the previous instances. If the save fails, deploy reports an error and the previous release stays active, including after a server restart. The `current` symlink moves after the rolling update succeeds.
 
-Draining an old instance waits up to 30 seconds for its in-flight requests to finish, including streaming responses such as server-sent events, so a finite stream like a token-by-token answer completes before the instance stops. Upgraded WebSocket connections do not hold the drain: once the other requests finish, Tako sends the instance `SIGTERM` and stops it, which closes those sockets, so clients should reconnect; new connections reach the replacement instances. On `SIGTERM` the JavaScript SDK stops accepting connections and lets in-flight requests and streams finish for up to 8 seconds, then closes what remains abruptly, so clients see an error rather than a truncated response that looks complete. Plain fetch handlers cannot accept WebSocket upgrades. Go and Rust apps that serve WebSockets can close them with code `1012` (service restart) on `SIGTERM`; clients should treat it as a signal to reconnect. The process is killed if it has not exited after a grace period (15 seconds for native processes, 10 seconds for containers by default); connections still open then are reset. For long-lived subscriptions, use Tako [channels](/channels/) and [presence](/presence/): their connections terminate at `tako-server` rather than at an app instance, so app deploys do not close them.
+Draining an old instance waits up to 30 seconds for its in-flight requests to finish, including streaming responses such as server-sent events, so a finite stream like a token-by-token answer completes before the instance stops. Upgraded WebSocket connections do not hold the drain: once the other requests finish, Tako sends the instance `SIGTERM` and stops it, which closes those sockets, so clients should reconnect; new connections reach the replacement instances. On `SIGTERM` the JavaScript SDK stops accepting connections and lets in-flight requests and streams finish for up to 8 seconds, then closes what remains abruptly, so clients see an error rather than a truncated response that looks complete. Plain fetch handlers cannot accept WebSocket upgrades. Go and Rust apps that serve WebSockets can close them with code `1012` (service restart) on `SIGTERM`; clients should treat it as a signal to reconnect. The process is killed if it has not exited after a grace period (10 seconds by default); connections still open then are reset. For long-lived subscriptions, use Tako [channels](/channels/) and [presence](/presence/): their connections terminate at `tako-server` rather than at an app instance, so app deploys do not close them.
 
-Each server retains the original uploaded archive byte-for-byte, alongside release metadata. For a native release, the active working directory holds the packaged executables and declared files. Deployment and rollback temporarily keep both the current and candidate working directories.
+Each server retains the original uploaded images, release manifest, and optional Compose model together. After image pruning, Tako can reimport those files on a cold start or rollback. A registry release needs the prepared local image or an accessible registry digest. Pin a digest for reproducible recovery.
 
-After finalize, inactive working directories are removed once no HTTP instances, draining workflow workers, or Compose containers reference them. Deferred cleanup runs every minute and waits while a standby or server upgrade may still use an older release. A candidate being prepared stays extracted until it is finalized or cleaned up. Container images have a separate lifecycle.
+After finalize, inactive working directories are removed once no HTTP instances, draining workflow workers, or Compose containers reference them. Deferred cleanup runs every minute and waits while a standby or server upgrade may still use an older release. A candidate being prepared stays available until it is finalized or cleaned up. Container images have a separate lifecycle.
 
 Cleanup moves a directory out of the reusable release path before deleting its contents, so an interruption cannot leave a partially deleted release that a later rollback reuses. Cold-start recovery sweeps abandoned extraction, upload, and deletion staging directories.
 
-Non-active releases older than 30 days or beyond 50 total releases are pruned, including their archives. Referenced releases and pending candidates are protected; an abandoned preparation becomes eligible for pruning after 30 days. The periodic sweep also finds interrupted first deployments that never registered an app, so expiration does not require another deployment. Release history and rollback require a retained original archive. Directory-only releases are unsupported, and their inactive working directories are eligible for cleanup.
+Non-active releases older than 30 days or beyond 50 total releases are pruned, including their retained image files. Referenced releases and pending candidates are protected; an abandoned preparation becomes eligible for pruning after 30 days. The periodic sweep also finds interrupted first deployments that never registered an app, so expiration does not require another deployment. Release history and rollback require retained image metadata. Directory-only releases are unsupported, and their inactive working directories are eligible for cleanup.
 
 If desired instances are `0`, deploy still starts one warm instance for the new build so traffic works immediately. It can later idle out.
 

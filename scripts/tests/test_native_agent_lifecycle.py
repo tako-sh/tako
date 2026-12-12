@@ -10,9 +10,44 @@ SOURCE = (ROOT / 'scripts/install-tako-server.sh').read_text()
 CAPABILITIES = SOURCE[SOURCE.index('ensure_privileged_bind_capability() {'):
                       SOURCE.index('\nif is_enabled "$TAKO_RESTART_SERVICE" &&')]
 MAINTENANCE = SOURCE.split('cat > "$helper_dir/service" <<\'EOF\'\n', 1)[1].split('\nEOF\n', 1)[0]
+DIRECTORY_SETUP = SOURCE[SOURCE.index('socket_dir="$(dirname "$TAKO_SOCKET")"'):
+                         SOURCE.index('echo "OK prepared data and socket directories"')]
+
+
+def retained_layer(home):
+    store = home / 'image-store'
+    archive = home / 'apps/web/production/archives'
+    image = archive / 'v1/images' / ('a' * 64)
+    store.mkdir(mode=0o700)
+    archive.mkdir(mode=0o700, parents=True)
+    image.mkdir(parents=True)
+    layer = store / ('b' * 64)
+    layer.write_bytes(b'compressed layer')
+    layer.chmod(0o600)
+    os.link(layer, image / layer.name)
+    return layer, archive
 
 
 class NativeAgentLifecycleTests(unittest.TestCase):
+    def test_reinstall_keeps_retained_layers_private_and_linked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / 'tako'
+            home.mkdir()
+            layer, archive = retained_layer(home)
+            before = layer.stat()
+            result = subprocess.run(
+                ['sh', '-eu'], text=True, capture_output=True, timeout=5,
+                input='chown() { printf "%s\\n" "$*"; }\n' + DIRECTORY_SETUP,
+                env={**os.environ, 'TAKO_USER': 'tako', 'TAKO_HOME': str(home),
+                     'TAKO_SOCKET': f'{tmp}/run/tako.sock'})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [f'tako:tako-app {home}', f'tako:tako {tmp}/run'])
+            for path in (layer.parent, archive):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(layer.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(layer.stat().st_ino, before.st_ino)
+            self.assertEqual(layer.stat().st_nlink, 2)
+
     def test_native_binary_gets_no_file_capabilities(self):
         for provider in ('native',):
             for manager in ('systemd', 'none'):
@@ -27,18 +62,24 @@ setcap() { printf 'setcap %s\\n' "$*"; }
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual('setcap ' in result.stdout, provider != 'native')
 
-    def maintenance(self, action, provider='native', standby=False, fail_agent=False, reset_state=None):
+    def maintenance(self, action, provider='native', standby=False, fail_agent=False, reset_state=None,
+                    fail_cleanup=False, with_layer=False):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         for directory in ('usr/local/bin', 'usr/local/libexec/tako', 'etc/systemd/system',
                           'etc/tako', 'etc/sudoers.d', 'opt/tako', 'run/tako'):
             (root / directory).mkdir(parents=True)
+        if with_layer:
+            layer, _ = retained_layer(root / 'opt/tako')
+            # Observe the number of retained links after the helper exits.
+            os.link(layer, root / 'probe')
         (root / 'usr/local/libexec/tako/vpn-provider').write_text(provider + '\n')
         (root / 'usr/local/libexec/tako/install-settings').write_text(
             f'tako\n{root}/opt/tako\n{root}/run/tako/tako.sock\n')
         (root / 'usr/local/bin/tako-server.prev').write_text('previous binary\n')
         (root / 'etc/systemd/system/tako-network-agent.service').write_text('agent\n')
+        (root / 'etc/systemd/system/tako-podman-runtime.service').write_text('runtime\n')
         if standby:
             (root / 'etc/systemd/system/tako-server-standby.service').write_text('standby\n')
         script = MAINTENANCE
@@ -60,10 +101,13 @@ def operation(args):
             script = script.replace(prefix, str(root) + prefix)
         result = subprocess.run(['sh', '-s', '--', action], input='''
 systemctl() { printf 'systemctl %s\\n' "$*"; [ "$FAIL_AGENT:$*" != '1:try-restart tako-network-agent' ]; }
+id() { echo 990; }
+runuser() { printf 'runuser %s\\n' "$*"; cat >/dev/null; [ "$FAIL_CLEANUP" != 1 ]; }
 setcap() { printf 'setcap %s\\n' "$*"; }
 rm() { printf 'rm %s\\n' "$*"; command rm "$@"; }
 ''' + script, text=True, capture_output=True,
-            env={**os.environ, 'FAIL_AGENT': '1' if fail_agent else '0'}, timeout=5)
+            env={**os.environ, 'FAIL_AGENT': '1' if fail_agent else '0',
+                 'FAIL_CLEANUP': '1' if fail_cleanup else '0'}, timeout=5)
         return root, result
 
     def test_proxy_reload_and_restart_do_not_touch_agent(self):
@@ -97,6 +141,35 @@ rm() { printf 'rm %s\\n' "$*"; command rm "$@"; }
     def test_upgrade_reports_a_companion_restart_failure(self):
         _, result = self.maintenance('upgrade-companions', fail_agent=True)
         self.assertNotEqual(result.returncode, 0)
+
+    def test_reset_and_implode_clean_detached_apps_before_runtime_and_data(self):
+        for action in ('reset', 'implode'):
+            with self.subTest(action=action):
+                root, result = self.maintenance(action)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = result.stdout.splitlines()
+                cleanup = next(line for line in calls if line.startswith('runuser -u tako -- env '))
+                self.assertIn(f'XDG_RUNTIME_DIR={root}/run/user/990', cleanup)
+                self.assertIn(f'DBUS_SESSION_BUS_ADDRESS=unix:path={root}/run/user/990/bus', cleanup)
+                steps = ['systemctl stop tako-server tako-server-standby', 'systemctl start user@990.service',
+                         cleanup, 'systemctl stop tako-podman-runtime.service', f'rm -rf -- {root}/opt/tako']
+                self.assertEqual([line for line in calls if line in steps], steps)
+
+    def test_failed_podman_cleanup_preserves_runtime_and_data_for_retry(self):
+        root, result = self.maintenance('implode', fail_cleanup=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('systemctl stop tako-podman-runtime.service', result.stdout)
+        self.assertTrue((root / 'opt/tako').is_dir())
+        self.assertTrue((root / 'etc/systemd/system/tako-podman-runtime.service').is_file())
+
+    def test_only_explicit_removal_unlinks_both_copies_of_retained_layer(self):
+        for action in ('upgrade-companions', 'rollback', 'reset', 'implode'):
+            with self.subTest(action=action):
+                root, result = self.maintenance(action, with_layer=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                probe = root / 'probe'
+                self.assertEqual(probe.stat().st_nlink, 1 if action in ('reset', 'implode') else 3)
+                self.assertEqual(probe.read_bytes(), b'compressed layer')
 
     def test_implode_stops_and_removes_agent_before_removing_data(self):
         root, result = self.maintenance('implode')

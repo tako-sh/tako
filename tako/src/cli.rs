@@ -220,8 +220,17 @@ pub enum Commands {
         yes: bool,
     },
 
-    /// Build and deploy an executable, container, or Compose release
+    /// Run the production container locally without deploying
+    Preview(commands::deploy::PreviewOptions),
+
+    /// Build production images locally and push them to a registry
+    Build(commands::deploy::BuildOptions),
+
+    /// Build or promote a container image or Compose application
     Deploy {
+        #[command(flatten)]
+        images: commands::deploy::ImageOverrides,
+
         /// Release description (defaults to the commit subject or source snapshot)
         #[arg(long, value_parser = parse_release_description)]
         description: Option<String>,
@@ -361,6 +370,8 @@ fn uses_network_identity(command: &Commands) -> bool {
             | Commands::Mcp
             | Commands::Dev { .. }
             | Commands::Run { .. }
+            | Commands::Preview(_)
+            | Commands::Build(_)
             | Commands::Generate { .. }
             | Commands::Upgrade
             | Commands::Completions { .. }
@@ -401,6 +412,8 @@ fn telemetry_command(command: &Commands) -> &'static str {
         Commands::Uninstall { .. } => "uninstall",
         Commands::Generate { .. } => "generate",
         Commands::Run { .. } => "run",
+        Commands::Preview(_) => "preview",
+        Commands::Build(_) => "build",
         Commands::Deploy { .. } => "deploy",
         Commands::Delete { .. } => "delete",
         Commands::Scale { .. } => "scale",
@@ -642,12 +655,16 @@ impl Cli {
                 command,
                 self.config.as_deref(),
             ),
+            Commands::Preview(options) => options.run(self.config.as_deref()),
+            Commands::Build(options) => options.run(self.config.as_deref(), json),
             Commands::Deploy {
+                images,
                 env,
                 yes,
                 force,
                 description,
             } => commands::deploy::run(
+                images,
                 env.as_deref(),
                 yes,
                 force,

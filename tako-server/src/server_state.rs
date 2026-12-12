@@ -7,10 +7,7 @@ pub(crate) use certificates::ssl_binding_needs_cloudflare_token;
 pub(crate) use startup::native_channel_client;
 pub(crate) use workflows::WorkflowBindings;
 
-use crate::container_runtime::{
-    build_container_run_env, build_container_workflow_run_args, detect_container_engine,
-    release_image,
-};
+use crate::container_runtime::{build_container_role_args, build_container_run_env, release_image};
 use crate::instances::{AppManager, clamp_instances_to_limit};
 use crate::lb::LoadBalancer;
 use crate::release::{apply_release_runtime_to_config, release_app_path};
@@ -78,7 +75,6 @@ impl ServerRuntimeConfig {
                 "unsupported"
             }
             .into(),
-            bun_executable_target: crate::app_command::host_bun_target().map(str::to_owned),
             mode,
             process_started_at_unix_secs: self.process_started_at_unix_secs,
             socket: self.socket.clone(),
@@ -130,6 +126,8 @@ pub struct ServerState {
     pub(crate) state_store: Arc<StateStore>,
     pub(crate) server_mode: AsyncRwLock<UpgradeMode>,
     pub(crate) drain_requested: Arc<AtomicBool>,
+    /// Process-local retirement must never trigger a shared drain/resume.
+    retiring: AtomicBool,
     pub(crate) drain_activity: parking_lot::Mutex<Option<crate::state_store::DrainLease>>,
     /// A standby's shared lease on the standby lock, held for as long as
     /// this process may run app instances; release cleanup skips while any
@@ -143,6 +141,8 @@ pub struct ServerState {
     )]
     pub(crate) standby_lock: parking_lot::Mutex<Option<crate::state_store::DrainLease>>,
     pub(crate) drain_observer_started: AtomicBool,
+    /// Coalesce image-store cleanup into the release maintenance loop.
+    pub(crate) image_gc_pending: Arc<AtomicBool>,
     pub(crate) proxy_requests: Arc<crate::request_drain::RequestDrain>,
     pub(crate) runtime: ServerRuntimeConfig,
     pub(crate) workflows: Arc<crate::workflows::WorkflowManager>,
@@ -194,6 +194,9 @@ impl ServerState {
     }
 
     pub fn is_draining(&self) -> bool {
+        if self.retiring.load(Ordering::Acquire) {
+            return true;
+        }
         match self.state_store.drain_requested() {
             Ok(true) => {
                 self.drain_requested.store(true, Ordering::Release);
@@ -271,22 +274,32 @@ impl ServerState {
     }
 
     pub(crate) fn ensure_internal_socket_started(&self) -> Result<(), StateStoreError> {
+        if !self.owns_sdk_sockets() {
+            return Ok(());
+        }
         self.workflows
             .start_socket()
             .map_err(|error| StateStoreError::InvalidData(error.to_string()))
     }
 
-    pub(crate) async fn shutdown_runtime(&self, workflow_drain_timeout: Duration) {
+    pub(crate) async fn shutdown_runtime(&self) {
         tracing::info!("Shutting down managed app runtime");
+        self.retiring.store(true, Ordering::Release);
+        self.workflows.detach_workers();
+        // Prevent replacements racing with the snapshot. The shared drain
+        // flag stays untouched because the successor is already serving.
+        let _spawns = self.spawn_gate.write().await;
+        // Pingora still accepts requests until the shutdown signal handler
+        // returns. Keep healthy upstreams routable through the last request.
+        self.app_manager.detach_containers();
         // With a reloaded successor serving, hand databases over first so new
         // connections reach the process that knows every current token.
-        // Otherwise draining apps keep their databases until they stop.
+        // Otherwise detach the workflow clients while the stores are open.
         let successor = RELOAD_SUCCESSOR_READY.load(std::sync::atomic::Ordering::Acquire);
         if successor {
             self.stop_databases().await;
         }
-        self.workflows.shutdown_all(workflow_drain_timeout).await;
-        self.app_manager.shutdown_all().await;
+        self.workflows.detach_all().await;
         if !successor {
             self.stop_databases().await;
         }

@@ -1,15 +1,14 @@
 /**
- * Secrets + storage + internal-auth-token proxy store. Pure, isomorphic-safe — the
- * fd-pipe reader that actually populates this state lives in
- * `./secrets-fd.ts` so that `tako.sh/internal` can re-export
- * `loadSecrets` without dragging `node:fs` into consumer graphs.
+ * Shared bootstrap state. Keep filesystem imports out of this module so
+ * browser bundles can import the SDK. Only a mounted bootstrap marker
+ * triggers a runtime lookup of the server's filesystem API.
  *
  * Tako spawns each app process with a pipe on fd 3 containing a JSON
  * envelope `{"token": ..., "secrets": {...}, "storages": {...}, "databases": {...}, "kv": {...}}`.
  * Server/worker entrypoints read the envelope and call `injectBootstrap(...)`
  * before the user's module is imported. Processes without an entrypoint, such
- * as scripts under `tako run`, receive it in `TAKO_BOOTSTRAP_DATA`, which is
- * read on first access.
+ * as scripts under `tako run`, consume `TAKO_BOOTSTRAP_DATA` on first access.
+ * Containers receive either inline JSON or a marker for a read-only mount.
  *
  * The token is kept in module scope and used by the SDK to authenticate
  * server-issued `Host: <app>.tako` requests — it is not exposed to
@@ -46,15 +45,35 @@ interface BootstrapState {
 }
 
 const BOOTSTRAP_ENV = "TAKO_BOOTSTRAP_DATA";
+const BOOTSTRAP_FILE = "/run/tako-bootstrap.json";
+const BOOTSTRAP_FILE_MARKER = `file:${BOOTSTRAP_FILE}`;
 /** Set by Tako on every Compose service with `x-tako`. */
 const COMPOSE_SERVICE_ENV = "TAKO_COMPOSE_SERVICE";
 
 let bootstrap: BootstrapState = { token: null, secrets: {}, storages: {}, databases: {}, kv: {} };
 let injected = false;
+let mounted = false;
 
-/** Low-level: replace the whole bootstrap state (tests + fd-reader init). */
-export function injectBootstrap(next: BootstrapEnvelope): void {
+/** Consume the container or script bootstrap before running application code. */
+export function readViaBootstrapEnv(): string | null {
+  const env = typeof process !== "undefined" ? process.env : undefined;
+  const data = env?.[BOOTSTRAP_ENV];
+  if (!env || !data) return null;
+  delete env[BOOTSTRAP_ENV];
+  return data;
+}
+
+/** Replace the bootstrap state from an entrypoint, a direct import or a test. */
+export function injectBootstrap(data: BootstrapEnvelope | string): void {
+  // Never interpret caller-supplied file paths. Both Node and Bun provide this
+  // synchronous API, including during a module's first secret or binding lookup.
+  const fromMount = data === BOOTSTRAP_FILE_MARKER;
+  if (fromMount) {
+    data = process.getBuiltinModule("node:fs").readFileSync(BOOTSTRAP_FILE, "utf8");
+  }
+  const next = typeof data === "string" ? parseBootstrapEnvelope(data) : data;
   injected = true;
+  mounted = fromMount;
   bootstrap = {
     token: next.token,
     secrets: Object.assign(Object.create(null), next.secrets ?? {}),
@@ -111,12 +130,8 @@ function optionalObject(value: Record<string, unknown>, key: string): boolean {
 function current(): BootstrapState {
   if (!injected) {
     injected = true;
-    const env = typeof process !== "undefined" ? process.env : undefined;
-    const data = env?.[BOOTSTRAP_ENV];
-    if (typeof data === "string" && data.length > 0) {
-      delete env![BOOTSTRAP_ENV];
-      injectBootstrap(parseBootstrapEnvelope(data));
-    }
+    const data = readViaBootstrapEnv();
+    if (data !== null) injectBootstrap(data);
   }
   return bootstrap;
 }
@@ -145,7 +160,9 @@ export function composeSdkHint(): string | null {
  */
 export function bootstrapEnvData(): string | null {
   const state = current();
-  return state.token === null ? null : JSON.stringify(state);
+  if (state.token === null) return null;
+  // Next runs in the same container. Keep large envelopes out of its env too.
+  return mounted ? BOOTSTRAP_FILE_MARKER : JSON.stringify(state);
 }
 
 /** Returns the internal auth token, or `null` when running outside Tako. */

@@ -1,16 +1,18 @@
 use super::super::{AppConfig, Instance};
 use crate::container_runtime::{
-    ContainerEngine, ContainerRunConfig, build_container_run_args, build_container_run_env,
-    detect_container_engine,
+    ContainerRunConfig, DetachedContainer, build_container_run_env, start_http,
 };
 use std::collections::HashMap;
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+#[cfg(test)]
 use std::path::Path;
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 use tako_spawn::ProcessIsolation;
+#[cfg(test)]
 use tokio::process::Command;
 
+#[cfg(test)]
 pub(super) fn build_instance_env(
     config: &AppConfig,
     instance: &Instance,
@@ -32,7 +34,7 @@ pub(super) fn build_instance_env(
     env.remove("TAKO_BOOTSTRAP_DATA");
     env.insert("TAKO_INSTANCE_ID".to_string(), instance.id.clone());
     env.insert(
-        tako_core::native_release::TAKO_RELEASE_ROLE.into(),
+        tako_core::container::TAKO_RELEASE_ROLE.into(),
         "http".into(),
     );
 
@@ -79,6 +81,7 @@ pub(super) fn app_child_parent_death_signal() -> Option<i32> {
 /// `tako_core::bootstrap` so the workflows supervisor produces byte-for-byte
 /// the same payload. The parent writes asynchronously under the startup deadline.
 #[cfg(unix)]
+#[cfg(test)]
 pub(super) fn create_bootstrap_pipe(
     token: &str,
     bindings: tako_core::bootstrap::Bindings<'_>,
@@ -88,11 +91,13 @@ pub(super) fn create_bootstrap_pipe(
 }
 
 #[cfg(unix)]
+#[cfg(test)]
 fn create_fd_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let (read, write) = std::io::pipe()?;
     Ok((read.into(), write.into()))
 }
 
+#[cfg(test)]
 fn build_child_command(
     config: &AppConfig,
     env: &HashMap<String, String>,
@@ -137,6 +142,7 @@ fn build_child_command(
     Ok(child_cmd)
 }
 
+#[cfg(test)]
 pub(super) fn spawn_child_process(
     config: &AppConfig,
     env: &HashMap<String, String>,
@@ -203,80 +209,48 @@ pub(super) fn spawn_child_process(
     // only the ABI fds it needs across exec.
 }
 
-pub(super) fn spawn_container_process(
+pub(super) async fn spawn_container_process(
     config: &AppConfig,
     image: &str,
     container_port: u16,
     host_port: u16,
     env: &HashMap<String, String>,
-    secrets: &HashMap<String, String>,
     instance: &Instance,
-) -> std::io::Result<tokio::process::Child> {
-    let engine = detect_container_engine().map_err(std::io::Error::other)?;
-    spawn_container_process_with_engine(
-        engine,
-        config,
-        image,
-        container_port,
-        host_port,
-        env,
-        secrets,
-        instance,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_container_process_with_engine(
-    engine: ContainerEngine,
-    config: &AppConfig,
-    image: &str,
-    container_port: u16,
-    host_port: u16,
-    env: &HashMap<String, String>,
-    secrets: &HashMap<String, String>,
-    instance: &Instance,
-) -> std::io::Result<tokio::process::Child> {
+) -> Result<DetachedContainer, String> {
+    let secrets = &config.secrets;
     let name = format!(
         "tako-{}-{}",
         config.deployment_id().replace('/', "-"),
         instance.id
     );
-    let args = build_container_run_args(ContainerRunConfig {
+    let run = ContainerRunConfig {
         name: &name,
         image,
         host_port,
         container_port,
         env,
-        token: instance.internal_token(),
         secrets,
-        storages: &config.storages,
+        socket_dir: config.sdk_socket_dir.as_deref(),
         options: &config.container_options,
-    })
-    .map_err(std::io::Error::other)?;
-    let mut child_cmd = Command::new(engine.binary());
-    child_cmd
-        .args(args)
-        .current_dir(&config.path)
-        .env_clear()
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    for key in ["PATH", "HOME"] {
-        if let Ok(value) = std::env::var(key) {
-            child_cmd.env(key, value);
-        }
-    }
-    for (key, value) in build_container_run_env(
+    };
+    let vars = build_container_run_env(
         env,
         instance.internal_token(),
-        secrets,
-        &config.storages,
+        tako_core::bootstrap::Bindings {
+            secrets,
+            storages: &config.storages,
+            databases: &crate::databases::container_connections(&config.databases),
+            kv: &crate::databases::kv_connections(&config.databases),
+        },
         container_port,
         &config.container_options,
-    ) {
-        child_cmd.env(key, value);
-    }
-    let child = child_cmd.spawn()?;
-    instance.set_container(engine, name);
-    Ok(child)
+    );
+    start_http(
+        run,
+        &vars,
+        &instance.id,
+        &config.version,
+        &config.http_generation,
+    )
+    .await
 }

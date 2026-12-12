@@ -354,7 +354,7 @@ async fn status_reports_restarts_the_real_exit_and_the_next_attempt() {
         "a quiet app must not report recovery"
     );
 
-    state.app_manager.start_app(&name).await.unwrap();
+    state.app_manager.restore_app(&name, true).await.unwrap();
     release(app.get_instances()[0].pid());
     // Run the real checker so the exit is observed where production observes it.
     // Nothing listens on the reported port, so failed probes must never count
@@ -671,7 +671,9 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
         serde_json::to_vec(&serde_json::json!({
             "protocol_version": tako_core::PROTOCOL_VERSION,
             "release_kind": "container",
-            "container_image": "docker.io/library/alpine:latest",
+            "container_image_id": crate::container_runtime::TEST_IMAGE,
+            "container_options": { "sdk": false },
+            "hook": ["/bin/true"],
             "idle_timeout": 300,
             "app_dir": "",
         }))
@@ -684,7 +686,6 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
             app_name: &name,
             version: "v1",
             path: &release_path,
-            command_line: Some("true"),
             vars: HashMap::new(),
             secrets: HashMap::new(),
             storages: None,

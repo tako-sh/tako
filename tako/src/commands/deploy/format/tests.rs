@@ -122,24 +122,24 @@ fn deploy_summary_lines_support_non_url_primary_field() {
 }
 
 #[test]
-fn format_deploy_main_message_records_the_artifact_target() {
+fn format_deploy_main_message_records_the_image_target() {
     assert_eq!(
-        format_deploy_main_message("dist/server/tako-entry.mjs", "linux-aarch64-glibc"),
-        "Deploy main: dist/server/tako-entry.mjs (artifact target: linux-aarch64-glibc)"
+        format_deploy_main_message("dist/server/tako-entry.mjs", "linux/amd64"),
+        "Deploy main: dist/server/tako-entry.mjs (image platform: linux/amd64)"
     );
 }
 
 #[test]
-fn artifact_progress_helpers_render_build_and_packaging_steps() {
+fn image_progress_helpers_render_build_and_packaging_steps() {
     assert_eq!(
-        format_prepare_artifact_message(Some("linux-aarch64-glibc")),
-        "Preparing artifact for linux-aarch64-glibc"
+        format_prepare_image_message(Some("linux/amd64")),
+        "Preparing image for linux/amd64"
     );
 }
 
 #[test]
-fn artifact_progress_helpers_render_shared_messages_without_target_label() {
-    assert_eq!(format_prepare_artifact_message(None), "Preparing artifact");
+fn image_progress_helpers_render_shared_messages_without_target_label() {
+    assert_eq!(format_prepare_image_message(None), "Preparing image");
 }
 
 #[test]
@@ -155,23 +155,6 @@ fn format_size_uses_expected_units() {
     assert_eq!(format_size(1024), "1.00 KB");
     assert_eq!(format_size(1024 * 1024), "1.00 MB");
     assert_eq!(format_size(1024 * 1024 * 1024), "1.00 GB");
-}
-
-#[test]
-fn format_path_relative_to_returns_project_relative_path_when_possible() {
-    let project = Path::new("/repo/examples/javascript/bun");
-    let artifact = Path::new("/repo/examples/javascript/bun/.tako/artifacts/a.tar.zst");
-    assert_eq!(
-        format_path_relative_to(project, artifact),
-        ".tako/artifacts/a.tar.zst"
-    );
-}
-
-#[test]
-fn format_path_relative_to_falls_back_to_absolute_when_outside_project() {
-    let project = Path::new("/repo/examples/javascript/bun");
-    let outside = Path::new("/tmp/a.tar.zst");
-    assert_eq!(format_path_relative_to(project, outside), "/tmp/a.tar.zst");
 }
 
 #[test]
@@ -206,60 +189,32 @@ fn build_stage_summary_output_is_hidden_when_empty() {
 fn build_stage_summary_output_is_shown_when_non_empty() {
     let summary = vec!["Stage 'preset'".to_string(), "Stage 2".to_string()];
     assert_eq!(
-        format_build_stages_summary_for_output(&summary, Some("linux-x86_64-glibc")),
-        Some("Build stages for linux-x86_64-glibc: Stage 'preset' -> Stage 2".to_string())
+        format_build_stages_summary_for_output(&summary, Some("linux/arm64")),
+        Some("Build stages for linux/arm64: Stage 'preset' -> Stage 2".to_string())
     );
 }
 
 #[test]
 fn format_server_targets_summary_deduplicates_target_labels() {
-    use crate::config::ServerTarget;
     let summary = format_server_targets_summary(
         &[
-            (
-                "a".to_string(),
-                ServerTarget {
-                    arch: "x86_64".to_string(),
-                    libc: "glibc".to_string(),
-                },
-            ),
-            (
-                "b".to_string(),
-                ServerTarget {
-                    arch: "x86_64".to_string(),
-                    libc: "glibc".to_string(),
-                },
-            ),
-            (
-                "c".to_string(),
-                ServerTarget {
-                    arch: "aarch64".to_string(),
-                    libc: "glibc".to_string(),
-                },
-            ),
+            ("a".to_string(), "linux/amd64".to_string()),
+            ("b".to_string(), "linux/amd64".to_string()),
+            ("c".to_string(), "linux/arm64".to_string()),
         ],
         false,
     );
 
     assert_eq!(
         summary,
-        Some("Server targets: linux-aarch64-glibc, linux-x86_64-glibc".to_string())
+        Some("Server targets: linux/amd64, linux/arm64".to_string())
     );
 }
 
 #[test]
 fn format_server_targets_summary_hides_line_for_unified_mode() {
-    use crate::config::ServerTarget;
-    let summary = format_server_targets_summary(
-        &[(
-            "a".to_string(),
-            ServerTarget {
-                arch: "aarch64".to_string(),
-                libc: "glibc".to_string(),
-            },
-        )],
-        true,
-    );
+    let summary =
+        format_server_targets_summary(&[("a".to_string(), "linux/arm64".to_string())], true);
 
     assert_eq!(summary, None);
 }

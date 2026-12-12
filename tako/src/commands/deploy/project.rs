@@ -1,11 +1,18 @@
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
 pub(super) struct ProjectDeployLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for ProjectDeployLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the open file description until exec.
+        // Closing only our descriptor would leave the project locked meanwhile.
+        let _ = self.file.unlock();
+    }
 }
 
 fn git_repo_root(project_dir: &Path) -> Option<PathBuf> {
@@ -27,6 +34,19 @@ fn git_repo_root(project_dir: &Path) -> Option<PathBuf> {
 pub(super) fn source_bundle_root(project_dir: &Path, runtime_id: &str) -> PathBuf {
     match git_repo_root(project_dir) {
         Some(root) if project_dir.starts_with(&root) => root,
+        _ if matches!(runtime_id, "rust" | "go") => project_dir
+            .ancestors()
+            .find(|root| {
+                if runtime_id == "go" {
+                    return root.join("go.work").is_file();
+                }
+                std::fs::read_to_string(root.join("Cargo.toml"))
+                    .ok()
+                    .and_then(|contents| contents.parse::<toml::Table>().ok())
+                    .is_some_and(|manifest| manifest.contains_key("workspace"))
+            })
+            .unwrap_or(project_dir)
+            .to_path_buf(),
         _ => tako_runtime::find_runtime_project_root(runtime_id, project_dir),
     }
 }
@@ -50,16 +70,17 @@ pub(super) fn acquire_project_deploy_lock(project_dir: &Path) -> Result<ProjectD
         .open(&path)
         .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
 
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        write_deploy_lock_pid(&mut file)
-            .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-        return Ok(ProjectDeployLock { _file: file });
-    }
-
-    let err = std::io::Error::last_os_error();
-    if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
-        return Err(format!("Failed to lock {}: {err}", path.display()));
+    match file.try_lock() {
+        Ok(()) => {
+            let mut guard = ProjectDeployLock { file };
+            write_deploy_lock_pid(&mut guard.file)
+                .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+            return Ok(guard);
+        }
+        Err(TryLockError::Error(err)) => {
+            return Err(format!("Failed to lock {}: {err}", path.display()));
+        }
+        Err(TryLockError::WouldBlock) => {}
     }
 
     let owner_pid = read_deploy_lock_pid(&mut file);
@@ -87,4 +108,17 @@ fn read_deploy_lock_pid(file: &mut File) -> Option<u32> {
     let mut raw = String::new();
     file.read_to_string(&mut raw).ok()?;
     raw.trim().parse::<u32>().ok()
+}
+
+#[cfg(test)]
+#[test]
+fn dropping_deploy_lock_unlocks_even_with_an_inherited_descriptor() {
+    let project = tempfile::tempdir().unwrap();
+    let lock = acquire_project_deploy_lock(project.path()).unwrap();
+    let inherited = lock.file.try_clone().unwrap();
+    drop(lock);
+    let next = acquire_project_deploy_lock(project.path()).unwrap();
+    drop(inherited);
+    assert!(acquire_project_deploy_lock(project.path()).is_err());
+    drop(next);
 }

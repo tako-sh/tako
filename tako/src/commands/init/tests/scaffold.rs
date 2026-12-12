@@ -220,7 +220,7 @@ fn infer_default_main_entrypoint_uses_package_json_main_when_file_exists() {
     .unwrap();
 
     assert_eq!(
-        infer_default_main_entrypoint(temp.path(), BuildAdapter::Node),
+        infer_default_main_entrypoint(temp.path(), BuildAdapter::Bun),
         "app/server.ts"
     );
 }
@@ -237,7 +237,7 @@ fn infer_default_main_entrypoint_skips_nonexistent_package_json_main() {
     .unwrap();
 
     assert_eq!(
-        infer_default_main_entrypoint(temp.path(), BuildAdapter::Node),
+        infer_default_main_entrypoint(temp.path(), BuildAdapter::Bun),
         "server/index.ts"
     );
 }
@@ -320,13 +320,13 @@ fn init_template_can_leave_preset_unset() {
         app_root: Some("src"),
         main: None,
         production_route: "demo-app.example.com",
-        runtime: Some("node"),
+        runtime: Some("go"),
         preset_ref: None,
         assets: &[],
         excludes: &[],
     });
-    assert!(rendered.contains("runtime = \"node\""));
-    assert!(rendered.contains("# preset = \"my-node-preset\""));
+    assert!(rendered.contains("runtime = \"go\""));
+    assert!(rendered.contains("# preset = \"my-preset\""));
 }
 
 #[test]

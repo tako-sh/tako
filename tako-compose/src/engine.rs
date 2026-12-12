@@ -3,13 +3,13 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use serde_json::{Value, json};
-use tokio::process::Child;
+use serde_json::Value;
+use tokio::process::{Child, Command};
 
 use crate::plan::{
     DEPENDENCIES_LABEL, FINGERPRINT_LABEL, RELEASE_LABEL, SERVICE_LABEL, SLOT_LABEL,
 };
-use crate::{ComposeRuntime, DependencyCondition, docker_command, engine_output};
+use crate::{ComposeRuntime, DependencyCondition, engine_command, engine_output};
 
 #[derive(Debug, Clone)]
 pub struct ServiceContainer {
@@ -26,6 +26,8 @@ pub struct ServiceContainer {
     pub port: Option<u16>,
     pub release: Option<PathBuf>,
     pub writable_volumes: BTreeSet<String>,
+    stop_timeout: Duration,
+    pub(crate) secret_count: u16,
     pub(crate) dependencies: BTreeMap<String, DependencyCondition>,
 }
 
@@ -39,6 +41,42 @@ impl ServiceContainer {
     pub fn completed(&self) -> bool {
         self.state == "exited" && self.exit_code == 0
     }
+}
+
+/// Start an already created production container. Conmon and the container
+/// have their own cgroups, but rootlessport inherits the launcher's cgroup.
+/// Give the start operation a user scope that lasts until its helpers exit.
+/// A failed scope must never silently fall back to the server's cgroup.
+pub async fn start_detached(id: &str) -> Result<(), String> {
+    // A hot upgrade can still carry the previous systemd unit's environment.
+    let user_scope = std::env::var_os("TAKO_PODMAN_USER_SCOPE").as_deref() == Some("1".as_ref())
+        || [
+            "INVOCATION_ID",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_RUNTIME_DIR",
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_some());
+    let command = detached_start_command(id, user_scope)?;
+    engine_output(command, Duration::from_secs(60)).await?;
+    Ok(())
+}
+
+fn detached_start_command(id: &str, user_scope: bool) -> Result<Command, String> {
+    // Only the inspected full ID crosses this boundary, never the app's
+    // arguments, environment, bootstrap, or user-selected unit properties.
+    crate::detached::validate_id(id).map_err(|err| err.to_string())?;
+    let mut command = if user_scope {
+        let mut scope = crate::production_command("systemd-run");
+        scope.args(["--user", "--scope", "--quiet", "--collect", "--", "podman"]);
+        scope
+    } else {
+        engine_command(false)
+    };
+    command
+        .args(["container", "start", "--", id])
+        .stdin(Stdio::null());
+    Ok(command)
 }
 
 impl ComposeRuntime {
@@ -83,82 +121,32 @@ impl ComposeRuntime {
         model: Value,
         generation: &str,
     ) -> Result<ServiceContainer, String> {
-        let child = self
-            .spawn_model(
-                &model,
-                &[
-                    "create",
-                    "--no-build",
-                    "--pull",
-                    "never",
-                    "--no-recreate",
-                    generation,
-                ],
-            )
+        let id = crate::podman::Create::new(self, &model, generation)?
+            .execute()
             .await?;
-        let output = crate::process_output::capture(
-            child,
-            Some(Duration::from_secs(120)),
-            crate::process_output::StdoutMode::Tail,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        if !output.status.is_some_and(|s| s.success()) {
-            // Compose diagnostics can quote resolved environment values. Keep
-            // those out of management errors and server logs.
-            return Err(format!(
-                "Could not create Compose container for '{generation}'"
-            ));
-        }
-        self.containers()
+        inspect_container(&id, false)
             .await?
-            .into_iter()
-            .find(|c| c.generation == generation)
-            .ok_or_else(|| format!("Compose did not create container '{generation}'"))
-    }
-
-    pub(crate) async fn spawn_model(&self, model: &Value, args: &[&str]) -> Result<Child, String> {
-        crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
-        let mut model = model.clone();
-        escape_interpolation(&mut model);
-        let bytes = serde_json::to_vec(&model).map_err(|e| e.to_string())?;
-        let mut command = docker_command(self.development);
-        command
-            .envs(&self.env)
-            .env("COMPOSE_IGNORE_ORPHANS", "true")
-            .current_dir(self.working_directory())
-            .args([
-                "compose",
-                "--ansi",
-                "never",
-                "--project-name",
-                &self.project,
-                "--project-directory",
-            ])
-            .arg(self.working_directory())
-            .args(["--file", "-", "--env-file", "/dev/null"])
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let child = command.spawn().map_err(|e| e.to_string())?;
-        crate::process_output::write_stdin(child, &bytes, Duration::from_secs(30))
-            .await
-            .map_err(|e| e.to_string())
+            .filter(|c| c.id == id && c.generation == generation)
+            .ok_or_else(|| format!("Podman did not create Compose generation '{generation}'"))
     }
 
     pub async fn logs(&self, containers: &[ServiceContainer]) -> Result<Child, String> {
-        // The log client needs only the generation names, not the resolved
-        // application environment. Docker supplies each container's logs.
-        let services: BTreeMap<_, _> = containers
-            .iter()
-            .map(|c| (c.generation.clone(), json!({"image":"unused"})))
-            .collect();
-        self.spawn_model(
-            &json!({"services":services}),
-            &["logs", "--follow", "--no-color", "--tail", "100"],
-        )
-        .await
+        if containers.is_empty() {
+            return Err("No Compose containers to follow".into());
+        }
+        let mut command = engine_command(self.development);
+        if self.development {
+            command.args(["logs", "--follow", "--tail", "100", &containers[0].id]);
+        } else {
+            command
+                .args(["logs", "--names", "--follow", "--tail", "100", "--"])
+                .args(containers.iter().map(|c| &c.id));
+        }
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())
     }
 
     pub async fn stop_container(&self, id: &str) -> Result<(), String> {
@@ -166,43 +154,28 @@ impl ComposeRuntime {
     }
 
     pub(crate) async fn start_container(&self, id: &str) -> Result<(), String> {
-        let mut command = docker_command(self.development);
+        if !self.development {
+            return start_detached(id).await;
+        }
+        let mut command = engine_command(true);
         command.args(["container", "start", id]);
         engine_output(command, Duration::from_secs(60)).await?;
         Ok(())
     }
 
-    pub(crate) async fn start_service(
-        &self,
-        model: &Value,
-        generation: &str,
-    ) -> Result<(), String> {
-        // Compose injects environment-backed secrets and configs during start,
-        // after create. Starting directly through Docker would skip those files.
-        let child = self.spawn_model(model, &["start", generation]).await?;
-        let output = crate::process_output::capture(
-            child,
-            Some(Duration::from_secs(60)),
-            crate::process_output::StdoutMode::Tail,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        if !output.status.is_some_and(|status| status.success()) {
-            return Err(format!(
-                "Could not start Compose container for '{generation}'"
-            ));
-        }
-        Ok(())
-    }
-
     pub(crate) async fn remove_container(&self, id: &str) -> Result<(), String> {
         self.stop_container(id).await?;
-        if inspect_container(id, self.development).await?.is_some() {
-            let mut command = docker_command(self.development);
-            // Never remove named volumes. Anonymous image volumes are rejected
-            // before creation; -v only cleans incidental anonymous mounts.
-            command.args(["container", "rm", "--volumes", id]);
-            engine_output(command, Duration::from_secs(60)).await?;
+        if let Some(container) = inspect_container(id, self.development).await? {
+            if self.development {
+                let mut command = engine_command(true);
+                command.args(["container", "rm", id]);
+                engine_output(command, Duration::from_secs(60)).await?;
+            } else {
+                crate::service_env::remove_container(id, 0)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                crate::podman::remove_secrets(&self.project, &container).await?;
+            }
         }
         Ok(())
     }
@@ -270,14 +243,20 @@ async fn sdk_ready(port: u16, host: &str, token: &str) -> bool {
     .is_ok_and(|result| result.unwrap_or(false))
 }
 
+// Allow Podman to finish the container's own grace period and still have time
+// to reap the process and remove its network, including after adoption.
+fn stop_command_deadline(stop_timeout: Duration) -> Duration {
+    Duration::from_secs(300).max(stop_timeout.saturating_add(Duration::from_secs(30)))
+}
+
 pub(crate) async fn stop_container(id: &str, development: bool) -> Result<(), String> {
     if let Some(container) = inspect_container(id, development).await?
         && (container.running() || container.state == "restarting" || container.state == "paused")
     {
-        let mut command = docker_command(development);
-        // Honor Compose stop_grace_period, recorded in the Docker config.
+        let mut command = engine_command(development);
+        // Omitting --time lets the engine use the original container setting.
         command.args(["container", "stop", id]);
-        engine_output(command, Duration::from_secs(300)).await?;
+        engine_output(command, stop_command_deadline(container.stop_timeout)).await?;
     }
     Ok(())
 }
@@ -286,7 +265,7 @@ pub(crate) async fn project_containers(
     project: &str,
     development: bool,
 ) -> Result<Vec<ServiceContainer>, String> {
-    let mut list = docker_command(development);
+    let mut list = engine_command(development);
     list.args([
         "container",
         "ls",
@@ -295,13 +274,17 @@ pub(crate) async fn project_containers(
         "--no-trunc",
         "--filter",
     ])
-    .arg(format!("label=com.docker.compose.project={project}"));
+    .arg(if development {
+        format!("label=com.docker.compose.project={project}")
+    } else {
+        format!("label={}={project}", crate::podman::PROJECT)
+    });
     let ids = engine_output(list, Duration::from_secs(15)).await?;
     let ids = String::from_utf8_lossy(&ids);
     let mut containers = Vec::new();
     for id in ids.split_whitespace() {
         if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err("Docker returned an invalid container ID".into());
+            return Err("Container engine returned an invalid container ID".into());
         }
         if let Some(container) = inspect_container(id, development).await? {
             containers.push(container);
@@ -315,10 +298,15 @@ pub(crate) async fn inspect_container(
     id: &str,
     development: bool,
 ) -> Result<Option<ServiceContainer>, String> {
-    let mut command = docker_command(development);
+    let mut command = engine_command(development);
     // Restrict inspection output to lifecycle metadata. In particular, do not
     // request Config.Env or health-check output, both of which can hold secrets.
-    command.args(["container", "inspect", "--format", r#"{"id":{{json .Id}},"labels":{{json .Config.Labels}},"state":{{json .State.Status}},"health":{{with (index .State "Health")}}{{json .Status}}{{else}}""{{end}},"exit_code":{{json .State.ExitCode}},"restart_count":{{json .RestartCount}},"started_at":{{json .State.StartedAt}},"ports":{{json .NetworkSettings.Ports}},"mounts":{{json .Mounts}}}"#, id]);
+    let format = if development {
+        r#"{"id":{{json .Id}},"labels":{{json .Config.Labels}},"state":{{json .State.Status}},"health":{{with (index .State "Health")}}{{json .Status}}{{else}}""{{end}},"exit_code":{{json .State.ExitCode}},"restart_count":{{json .RestartCount}},"started_at":{{json .State.StartedAt}},"ports":{{json .NetworkSettings.Ports}},"mounts":{{json .Mounts}}}"#
+    } else {
+        r#"{"id":{{json .ID}},"stop_timeout":{{json .Config.StopTimeout}},"labels":{{json .Config.Labels}},"state":{{json .State.Status}},"health":{{with .State.Health}}{{json .Status}}{{else}}""{{end}},"exit_code":{{json .State.ExitCode}},"restart_count":{{json .RestartCount}},"started_at":{{json .State.StartedAt}},"ports":{{json .NetworkSettings.Ports}},"mounts":{{json .Mounts}}}"#
+    };
+    command.args(["container", "inspect", "--format", format, id]);
     let child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -332,7 +320,8 @@ pub(crate) async fn inspect_container(
     .await
     .map_err(|e| e.to_string())?;
     if !output.status.is_some_and(|s| s.success()) {
-        if String::from_utf8_lossy(&output.stderr).contains("No such") {
+        let error = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        if error.contains("no such") || error.contains("no container with") {
             return Ok(None);
         }
         return Err(format!(
@@ -341,18 +330,22 @@ pub(crate) async fn inspect_container(
         ));
     }
     let value: Value =
-        serde_json::from_slice(&output.stdout).map_err(|_| "Invalid Docker container metadata")?;
+        serde_json::from_slice(&output.stdout).map_err(|_| "Invalid container metadata")?;
     let labels = &value["labels"];
-    let generation = labels["com.docker.compose.service"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
+    let generation = labels[if development {
+        "com.docker.compose.service"
+    } else {
+        crate::podman::GENERATION
+    }]
+    .as_str()
+    .unwrap_or_default()
+    .to_owned();
     let port = value["ports"]
         .as_object()
         .into_iter()
         .flat_map(|m| m.values())
         .flat_map(|v| v.as_array().into_iter().flatten())
-        .find(|p| p["HostIp"] == "127.0.0.1")
+        .find(|p| p["HostIp"] == "127.0.0.1" || p["HostIP"] == "127.0.0.1")
         .and_then(|p| p["HostPort"].as_str())
         .and_then(|p| p.parse().ok());
     Ok(Some(ServiceContainer {
@@ -377,6 +370,11 @@ pub(crate) async fn inspect_container(
         started_at: value["started_at"].as_str().unwrap_or_default().into(),
         port,
         release: labels[RELEASE_LABEL].as_str().map(PathBuf::from),
+        stop_timeout: Duration::from_secs(value["stop_timeout"].as_u64().unwrap_or_default()),
+        secret_count: labels[crate::podman::SECRET_COUNT]
+            .as_str()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_default(),
         dependencies: labels[DEPENDENCIES_LABEL]
             .as_str()
             .map(serde_json::from_str)
@@ -393,18 +391,53 @@ pub(crate) async fn inspect_container(
     }))
 }
 
-fn escape_interpolation(value: &mut Value) {
-    match value {
-        Value::String(text) => *text = text.replace('$', "$$"),
-        Value::Array(values) => values.iter_mut().for_each(escape_interpolation),
-        Value::Object(values) => values.values_mut().for_each(escape_interpolation),
-        _ => (),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_scope_only_receives_the_container_id() {
+        let id = "a".repeat(64);
+        let direct = detached_start_command(&id, false).unwrap();
+        let scoped = detached_start_command(&id, true).unwrap();
+        let direct = direct.as_std();
+        let scoped = scoped.as_std();
+        assert_eq!(direct.get_program(), "podman");
+        assert_eq!(scoped.get_program(), "systemd-run");
+        assert_eq!(
+            scoped.get_args().collect::<Vec<_>>(),
+            [
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--",
+                "podman",
+                "container",
+                "start",
+                "--",
+                &id
+            ]
+        );
+        assert_eq!(
+            scoped.get_envs().collect::<Vec<_>>(),
+            direct.get_envs().collect::<Vec<_>>()
+        );
+        assert!(detached_start_command("--latest", true).is_err());
+        assert!(detached_start_command("deadbeef", false).is_err());
+    }
+
+    #[test]
+    fn stop_command_allows_the_configured_grace_period_to_expire() {
+        assert_eq!(
+            stop_command_deadline(Duration::ZERO),
+            Duration::from_secs(300)
+        );
+        for seconds in [180, 300, 600] {
+            let grace = Duration::from_secs(seconds);
+            assert!(stop_command_deadline(grace) > grace);
+        }
+    }
 
     #[tokio::test]
     async fn readiness_requires_an_http_response_instead_of_a_proxy_tcp_accept() {
@@ -471,16 +504,5 @@ mod tests {
             );
             server.await.unwrap();
         }
-    }
-
-    #[test]
-    fn resolved_values_survive_compose_interpolation() {
-        let mut model = json!({"services":{"web":{"environment":{"TOKEN":"literal$VALUE/${UNKNOWN}/$$"},"command":["sh", "-c", "echo $TOKEN"]}}});
-        escape_interpolation(&mut model);
-        assert_eq!(
-            model["services"]["web"]["environment"]["TOKEN"],
-            "literal$$VALUE/$${UNKNOWN}/$$$$"
-        );
-        assert_eq!(model["services"]["web"]["command"][2], "echo $$TOKEN");
     }
 }

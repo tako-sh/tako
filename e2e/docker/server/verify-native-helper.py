@@ -3,6 +3,7 @@
 
 import base64
 import json
+import shutil
 import socket
 import threading
 import os
@@ -22,8 +23,9 @@ def run(*args, input=None):
     return result.stdout.strip()
 
 
-# The privileged helper deliberately excludes /usr/local/bin from its PATH.
-run('env', '-i', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin', 'docker', '--version')
+# The root helper must not need a privileged engine or engine socket.
+assert not shutil.which('docker') and not Path('/var/run/docker.sock').exists()
+run('env', '-i', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin', 'podman', '--version')
 
 ident = 'ab' * 16
 dev = 'tako' + ident[:10]

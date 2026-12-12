@@ -23,6 +23,7 @@ let tempDir: string;
 
 beforeEach(async () => {
   tempDir = await mkdtemp(join(tmpdir(), "tako-cli-test-"));
+  await writeFile(join(tempDir, "bun.lock"), "");
   await seedPresets(join(tempDir, ".tako"));
 });
 
@@ -31,6 +32,19 @@ afterEach(async () => {
 });
 
 describe("tako init --ci", () => {
+  test("requires a Dockerfile for an npm project", async () => {
+    await rm(join(tempDir, "bun.lock"));
+    await writeFile(join(tempDir, "package.json"), JSON.stringify({ name: "node-app" }));
+    await writeFile(join(tempDir, "package-lock.json"), "{}");
+    const { screen, exitCode } = await run(["--ci", "init"], {
+      cwd: tempDir,
+      env: { HOME: tempDir, TAKO_HOME: join(tempDir, ".tako") },
+    });
+    expect(exitCode).toBe(1);
+    expect(screen).toContain("Dockerfile");
+    expect(await Bun.file(join(tempDir, "tako.toml")).exists()).toBe(false);
+  });
+
   test("creates tako.toml in non-interactive mode", async () => {
     await writeFile(join(tempDir, "package.json"), JSON.stringify({ name: "test-app" }));
 
@@ -51,7 +65,6 @@ describe("tako init --ci", () => {
     const packagePath = join(tempDir, "package.json");
     const packageJson = JSON.stringify({ name: "bun-app", packageManager: "pnpm@11.0.0" });
     await writeFile(packagePath, packageJson);
-    await writeFile(join(tempDir, "bun.lock"), "");
     const tools = join(tempDir, "bin");
     const marker = join(tempDir, "bun-invoked");
     await mkdir(tools);

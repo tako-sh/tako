@@ -207,13 +207,13 @@ async fn compose_cleanup_can_finish_during_resume_and_expired_drain_retries() {
     const CHILD: &str = "TAKO_COMPOSE_DRAIN_RETRY_TEST";
     if std::env::var_os(CHILD).is_none() {
         let dir = TempDir::new().unwrap();
-        let docker = dir.path().join("docker");
+        let podman = dir.path().join("podman");
         std::fs::write(
-            &docker,
+            &podman,
             "#!/bin/sh\n[ \"$1 $2\" = 'container ls' ] || exit 1\n/bin/sleep 0.05\n",
         )
         .unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o700)).unwrap();
         let output = tokio::time::timeout(
             Duration::from_secs(10),
             tokio::process::Command::new(std::env::current_exe().unwrap())

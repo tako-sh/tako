@@ -1,21 +1,11 @@
 # E2E Next.js Fixture
 
-Minimal Next.js App Router fixture used by Docker deploy e2e tests.
-
-## Run Deploy E2E Test
-
-From repo root:
+Run from the repository root.
 
 ```bash
 just e2e e2e/fixtures/javascript/nextjs
 ```
 
-That runs the global Docker harness (`e2e/run.sh`) against this fixture path.
+The runner stages the built SDK under `tako-sdk/`. The explicit Dockerfile runs `npm ci --install-links` and `next build` with Node.js 24. The `withTako` adapter generates `.next/tako-entry.mjs` and configures the image loader.
 
-## Notes
-
-- Uses the `nextjs` preset with `runtime = "node"`.
-- `next.config.mjs` uses `withTako` from `tako.sh/nextjs`.
-- The app page uses `next/image`; `withTako` configures the global Tako image loader.
-- The build emits `.next/tako-entry.mjs`. If Next emits standalone output, the wrapper uses it; otherwise it falls back to `next start`.
-- Post-deploy checks verify health JSON, root HTML response, and Next static asset reachability.
+The runtime image places `public` and `.next/static` beside the standalone server. The runner checks server-rendered HTML, a public marker and a hashed framework asset through the deployed route.

@@ -2,9 +2,6 @@ use std::path::{Path, PathBuf};
 
 use super::BuildError;
 
-mod dependencies;
-pub use dependencies::BunDependencies;
-
 /// Copy the project tree from `source_root` to `workdir`, respecting .gitignore.
 /// Force-excludes `.git/`, `.tako/`, `.env*`, and `node_modules/`.
 pub fn create_workdir(source_root: &Path, workdir: &Path) -> Result<(), BuildError> {
@@ -12,15 +9,13 @@ pub fn create_workdir(source_root: &Path, workdir: &Path) -> Result<(), BuildErr
         std::fs::remove_dir_all(workdir)?;
     }
     tako_compose::build_context::copy_selected(source_root, workdir, &[PathBuf::new()])
-        .map_err(BuildError::ArchiveError)
+        .map_err(BuildError::ContextError)
 }
 
 /// Remove the workdir directory.
 pub fn cleanup_workdir(workdir: &Path) {
     let _ = std::fs::remove_dir_all(workdir);
 }
-
-pub(super) use tako_compose::build_context::excluded as should_force_exclude;
 
 #[cfg(test)]
 mod tests {

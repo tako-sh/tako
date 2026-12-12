@@ -16,6 +16,31 @@ pub(crate) struct WorkflowBindings<'a> {
 }
 
 impl ServerState {
+    /// Snapshot the workers belonging to this data directory only when this
+    /// process owns the SDK sockets. A standby cannot signal the primary's tasks.
+    pub(crate) async fn reconcile_workflow_workers(
+        &self,
+        exclusive: bool,
+    ) -> Result<(), StateStoreError> {
+        if !self.owns_sdk_sockets() {
+            return Ok(());
+        }
+        let active: HashMap<_, _> = self
+            .state_store
+            .load_apps()?
+            .into_iter()
+            .map(|app| app.config)
+            .filter(|config| !config.stopped)
+            .map(|config| (config.deployment_id(), config.version))
+            .collect();
+        if let Err(error) = self.workflows.reconcile_workers(&active, exclusive).await {
+            // Deterministic Podman names also guard against a predecessor
+            // creating the slot after this scan or a temporarily failed scan.
+            tracing::warn!(%error, "Could not list detached workflow workers");
+        }
+        Ok(())
+    }
+
     /// Reconcile workflow + channel runtime support for the active release.
     ///
     /// Deploys, restores, and secret rotations all funnel through here so the
@@ -197,7 +222,6 @@ impl ServerState {
                 .map(Some)
                 .map_err(workflow_error);
         }
-        let internal_socket = self.workflows.socket_path();
 
         let WorkflowBindings {
             secrets,
@@ -221,150 +245,97 @@ impl ServerState {
         worker_env.insert("TAKO_BUILD".into(), build.to_string());
         inject_app_data_dir_env(&mut worker_env, &data_paths);
 
-        let mut workflow_lanes = Vec::new();
-        let worker_command = match manifest.release_kind {
-            crate::app_command::ReleaseKind::Container => {
-                let Some(run) = manifest.workflow_run.as_deref() else {
-                    return Ok(None);
-                };
-                let engine = match detect_container_engine() {
-                    Ok(engine) => engine,
-                    Err(error) => {
-                        tracing::warn!(app = app_name, error = %error, "Skipping workflow engine: container engine not available");
-                        return Err(StateStoreError::InvalidData(error.to_string()));
-                    }
-                };
-                let image = match release_image(&manifest) {
-                    Ok(image) => image,
-                    Err(error) => {
-                        tracing::warn!(app = app_name, error = %error, "Skipping workflow engine: invalid container image tag");
-                        return Err(StateStoreError::InvalidData(error.to_string()));
-                    }
-                };
-                crate::process_output::during_preparation(
-                    self.drain_flag(),
-                    crate::container_runtime::ensure_release_image(
-                        &self.runtime.data_dir,
-                        app_name,
-                        build,
-                        &image,
-                    ),
-                )
-                .await
-                .map_err(StateStoreError::InvalidData)?;
-                worker_env.insert(
-                    tako_core::instance_env::TAKO_APP_NAME_ENV.to_string(),
-                    app_name.to_string(),
-                );
-                worker_env.insert(
-                    tako_core::instance_env::TAKO_INTERNAL_SOCKET_ENV.to_string(),
-                    internal_socket.display().to_string(),
-                );
-                let token = nanoid::nanoid!(32);
-                let container_env = build_container_run_env(
-                    &worker_env,
-                    &token,
-                    secrets,
-                    storages,
-                    crate::container_runtime::DEFAULT_CONTAINER_PORT,
-                    &manifest.container_options,
-                )
-                .into_iter()
-                .collect();
-                let args = match build_container_workflow_run_args(
-                    &image,
-                    &worker_env,
-                    &token,
-                    secrets,
-                    storages,
-                    run,
-                    &internal_socket,
-                    &manifest.container_options,
-                ) {
-                    Ok(args) => args,
-                    Err(error) => {
-                        tracing::warn!(app = app_name, error = %error, "Skipping workflow engine: invalid container workflow run");
-                        return Err(StateStoreError::InvalidData(error.to_string()));
-                    }
-                };
-                worker_env = container_env;
-                std::iter::once(std::ffi::OsString::from(engine.binary()))
-                    .chain(args.into_iter().map(std::ffi::OsString::from))
-                    .collect()
-            }
-            crate::app_command::ReleaseKind::Native => {
-                let native = manifest.native().map_err(StateStoreError::InvalidData)?;
-                let server_name = self
-                    .runtime
-                    .network_member_name
-                    .as_deref()
-                    .or(self.runtime.server_name.as_deref());
-                let workers = native.workers_for_server(server_name);
-                if workers.is_empty() {
-                    return Ok(None);
-                }
-                manifest
-                    .validate_native(release_path)
-                    .map_err(StateStoreError::InvalidData)?;
-                worker_env.remove("TAKO_BOOTSTRAP_DATA");
-                worker_env.insert(
-                    tako_core::native_release::TAKO_RELEASE_ROLE.into(),
-                    "worker".into(),
-                );
-                for (name, worker) in workers {
-                    let command = worker
-                        .command
-                        .resolve(release_path, native.target)
-                        .map_err(StateStoreError::InvalidData)?
-                        .into_iter()
-                        .map(std::ffi::OsString::from)
-                        .collect();
-                    workflow_lanes.push(tako_workflows::WorkerLane {
-                        name: name.clone(),
-                        workers: worker.workers,
-                        concurrency: worker.concurrency,
-                        command: Some(command),
-                    });
-                }
-                Vec::new()
-            }
-            crate::app_command::ReleaseKind::Compose => return Ok(None),
-        };
-        let isolation = if manifest.release_kind == crate::app_command::ReleaseKind::Container {
-            None
-        } else {
-            match crate::isolation::app_process_isolation(&self.runtime.data_dir, app_name) {
-                Ok(isolation) => Some(isolation),
-                Err(error) => {
-                    tracing::warn!(app = app_name, error = %error, "Skipping workflow engine: failed to prepare app isolation");
-                    return Err(StateStoreError::InvalidData(error.to_string()));
-                }
-            }
-        };
-
-        self.ensure_internal_socket_started()?;
+        let server = self
+            .runtime
+            .network_member_name
+            .as_deref()
+            .or(self.runtime.server_name.as_deref());
+        let workers = server
+            .and_then(|key| manifest.server_workers.get(key))
+            .unwrap_or(&manifest.workers);
+        if workers.is_empty() || !self.owns_sdk_sockets() {
+            return Ok(None);
+        }
         let Some(store) = store else {
             return without_store(app_name, require_store);
         };
+
+        let image = release_image(&manifest).map_err(StateStoreError::InvalidData)?;
+        crate::process_output::during_preparation(
+            self.drain_flag(),
+            crate::container_runtime::ensure_release_image(
+                &self.runtime.data_dir,
+                app_name,
+                build,
+                &image,
+            ),
+        )
+        .await
+        .map_err(StateStoreError::InvalidData)?;
+        let socket_dir = self
+            .prepare_sdk_socket(app_name)
+            .map_err(StateStoreError::InvalidData)?;
+        worker_env.insert(
+            tako_core::container::TAKO_RELEASE_ROLE.into(),
+            "worker".into(),
+        );
+        let command = |run: &[String]| {
+            #[cfg(test)]
+            if image == crate::container_runtime::TEST_IMAGE {
+                return Ok(run.iter().map(std::ffi::OsString::from).collect());
+            }
+            let args = build_container_role_args(
+                &image,
+                &worker_env,
+                run,
+                Some(&socket_dir),
+                &manifest.container_options,
+                None,
+            )
+            .map_err(StateStoreError::InvalidData)?;
+            Ok::<Vec<_>, StateStoreError>(args.into_iter().map(std::ffi::OsString::from).collect())
+        };
+        let mut lanes = Vec::new();
+        for (name, worker) in workers {
+            lanes.push(tako_workflows::WorkerLane {
+                name: name.clone(),
+                workers: worker.workers,
+                concurrency: worker.concurrency,
+                command: Some(command(&worker.command)?),
+            });
+        }
+        let env = build_container_run_env(
+            &worker_env,
+            &nanoid::nanoid!(32),
+            tako_core::bootstrap::Bindings {
+                secrets,
+                storages,
+                databases: &crate::databases::for_container(databases.clone()),
+                kv,
+            },
+            manifest.container_options.port,
+            &manifest.container_options,
+        );
         let mut spec = crate::workflows::worker_spec_for_command(
             app_name,
             0,
             500,
             300_000,
-            &internal_socket,
-            worker_command,
+            std::path::Path::new("/run/tako/internal.sock"),
+            Vec::new(),
             &app_path,
-            worker_env,
-            secrets.clone(),
-            storages.clone(),
-            isolation,
+            env,
+            HashMap::new(),
+            HashMap::new(),
+            None,
         );
-        spec.lanes = workflow_lanes;
-        // Containerized workers have no loopback route to the database host.
-        if manifest.release_kind == crate::app_command::ReleaseKind::Native {
-            spec.databases = databases.clone();
-            spec.kv = kv.clone();
+        spec.container = true;
+        #[cfg(test)]
+        if image == crate::container_runtime::TEST_IMAGE {
+            spec.container = false;
+            inject_app_data_dir_env(&mut spec.env, &data_paths);
         }
+        spec.lanes = lanes;
         self.workflows
             .prepare(store, manifest.workflow_retention_ms, spec, activation)
             .await

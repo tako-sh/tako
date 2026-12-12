@@ -248,14 +248,14 @@ mod bridge {
         let idle_timeout = crate::native_management::BODY_TIMEOUT;
         // Give the receiver time to report its own timeout before the relay closes the body.
         let (body_timeout, read_timeout) =
-            if request.uri().path() == "/v0/management/release-artifact" {
+            if request.uri().path() == "/v0/management/release-images" {
                 let size = request
                     .headers()
-                    .get("x-tako-artifact-size")
+                    .get("x-tako-images-size")
                     .and_then(|value| value.to_str().ok()?.parse().ok())
                     .unwrap_or(0);
                 (
-                    tako_core::release_artifact_upload_timeout(size) + idle_timeout,
+                    tako_core::release_images_upload_timeout(size) + idle_timeout,
                     idle_timeout * 2,
                 )
             } else {
@@ -322,7 +322,7 @@ mod bridge {
         async fn early_rejection_does_not_wait_for_unread_upload() {
             tokio::time::timeout(Duration::from_secs(2), async {
                 let (mut client, stream) = tokio::io::duplex(8192);
-                client.write_all(b"POST /v0/management/release-artifact HTTP/1.1\r\nHost: node.tako.internal\r\nContent-Length: 999999\r\n\r\n").await.unwrap();
+                client.write_all(b"POST /v0/management/release-images HTTP/1.1\r\nHost: node.tako.internal\r\nContent-Length: 999999\r\n\r\n").await.unwrap();
                 let mut session = Session::new_h1(Box::new(stream));
                 session.read_request().await.unwrap();
                 forward(&mut session, |request| async move {
@@ -367,7 +367,7 @@ mod bridge {
             let (mut client, stream) = tokio::io::duplex(64 * 1024);
             let sender = async {
                 let headers = format!(
-                    "POST /v0/management/release-artifact HTTP/1.1\r\nHost: node.tako.internal\r\nContent-Length: {size}\r\nX-Tako-Artifact-Size: {size}\r\n\r\n"
+                    "POST /v0/management/release-images HTTP/1.1\r\nHost: node.tako.internal\r\nContent-Length: {size}\r\nX-Tako-Images-Size: {size}\r\n\r\n"
                 );
                 client.write_all(headers.as_bytes()).await.unwrap();
                 let chunk = vec![0u8; MIB];

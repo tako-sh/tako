@@ -20,8 +20,3 @@ dev = ["vite", "dev"]
 
 [tanstack-start.bun]
 dev = ["bun", "--bun", "./node_modules/.bin/vite", "dev"]
-
-# Next.js uses a Node.js container for production. The entry is generated inside the image.
-[nextjs]
-main = ".next/tako-entry.mjs"
-dev = ["next", "dev"]

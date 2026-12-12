@@ -2,7 +2,7 @@
 //!
 //! Each database is a file under `<data_dir>/databases/<id>/`, owned by the
 //! server process: a SQLite database served over the libSQL HTTP protocol on
-//! a loopback port, or a Limebase KV store served through the internal socket,
+//! a private socket, or a Limebase KV store served through the internal socket,
 //! both with the app's binding token. Apps on other servers of the network
 //! reach it through their own server, which forwards requests to this
 //! server's private address.
@@ -24,7 +24,7 @@ use tako_core::{
 use tako_db::{Binding, DatabaseHost, DatabaseId, Home, HostConfig};
 
 use crate::ServerState;
-use crate::instances::{AppConfig, AppLaunch};
+use crate::instances::AppConfig;
 use crate::state_store::{AppDatabase, DatabaseSecrets, StoredDatabase};
 
 pub(crate) mod backups;
@@ -53,6 +53,7 @@ pub(crate) struct Databases {
     started: std::sync::atomic::AtomicBool,
     /// Listener and scheduler tasks, stopped when this process hands over.
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    app_sockets: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     pub(crate) backups: Mutex<HashMap<String, backups::BackupState>>,
     /// Each database's continuous capture.
     pub(crate) slots: backups::Slots,
@@ -137,6 +138,7 @@ impl Databases {
             opened: std::sync::atomic::AtomicBool::new(false),
             started: std::sync::atomic::AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
+            app_sockets: Mutex::new(HashMap::new()),
             backups: Mutex::new(HashMap::new()),
             slots: Default::default(),
             snapshot_space: work::SnapshotSpace::default(),
@@ -411,6 +413,34 @@ impl Databases {
         self.resolve_bindings(scope, &[]);
     }
 
+    /// Replace the entry atomically on takeover. Containers mount the
+    /// directory, so a new connection follows the new listener automatically.
+    pub(crate) fn start_app_socket(&self, app: &str, directory: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut sockets = self.app_sockets.lock();
+        if sockets.get(app).is_some_and(|task| !task.is_finished()) {
+            return Ok(());
+        }
+        let temp = directory.join(format!("db-{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&temp);
+        let listener = tokio::net::UnixListener::bind(&temp)?;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o666))?;
+        std::fs::rename(temp, directory.join("db.sock"))?;
+        let task = tokio::spawn(tako_db::http::serve_app(
+            self.host.clone(),
+            listener,
+            app.into(),
+        ));
+        sockets.insert(app.into(), task.abort_handle());
+        Ok(())
+    }
+
+    pub(crate) fn stop_app_socket(&self, app: &str) {
+        if let Some(task) = self.app_sockets.lock().remove(app) {
+            task.abort();
+        }
+    }
+
     /// Validates requested bindings and assigns tokens. A binding keeps its
     /// token while it names the same database.
     pub(crate) fn prepare_bindings(
@@ -423,6 +453,10 @@ impl Databases {
             return Ok(HashMap::new());
         }
         let own = self.server_id();
+        let sdk = config
+            .compose
+            .as_ref()
+            .map_or(config.container_options.sdk, |c| c.has_sdk_services());
         let mut prepared = HashMap::new();
         for (name, binding) in requested {
             if tako_core::is_runtime_binding(&name) {
@@ -432,14 +466,7 @@ impl Databases {
                     "Workflow storage"
                 };
                 // App code reaches channels through its SDK. Workflow runs
-                // are stored by tako-server itself, so a container release
-                // without the SDK can still run a workflow command.
-                let sdk = match (&config.compose, &config.launch) {
-                    (Some(compose), _) => compose.has_sdk_services(),
-                    (None, AppLaunch::Container { .. }) => config.container_options.sdk,
-                    (None, AppLaunch::Native) => true,
-                    (None, AppLaunch::Compose) => false,
-                };
+                // are stored by tako-server itself.
                 if name == CHANNEL_REPLAY_BINDING && !sdk {
                     return Err("Hosted channel replay requires an SDK-enabled release.".into());
                 }
@@ -451,10 +478,9 @@ impl Databases {
                 }
             } else {
                 tako_core::validate_database_name(&name)?;
-                if config.compose.is_some() || !matches!(config.launch, AppLaunch::Native) {
+                if !sdk {
                     return Err(
-                        "Database and KV store bindings are available to native releases only; container and Compose releases cannot use them yet."
-                            .into(),
+                        "Database and KV store bindings require an SDK-enabled release.".into(),
                     );
                 }
             }
@@ -553,7 +579,7 @@ fn report(report: tako_db::MigrationReport) -> tako_core::DatabaseMigrationRepor
     }
 }
 
-/// The loopback port apps reach databases on.
+/// The loopback port used by server-side SQL clients.
 pub(crate) fn app_port() -> u16 {
     static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
     *PORT.get_or_init(|| env_port("TAKO_DATABASE_PORT", tako_core::DATABASE_APP_PORT))
@@ -570,6 +596,23 @@ pub(crate) fn connections(
         })
         .map(|(name, binding)| (name.clone(), connection(binding)))
         .collect()
+}
+
+/// Container SDKs adapt this private HTTP transport to an ephemeral
+/// loopback URL for libSQL drivers. No host ports are exposed.
+pub(crate) fn for_container(
+    mut bindings: HashMap<String, DatabaseConnection>,
+) -> HashMap<String, DatabaseConnection> {
+    for connection in bindings.values_mut() {
+        connection.url = "unix:///run/tako/db.sock".into();
+    }
+    bindings
+}
+
+pub(crate) fn container_connections(
+    bindings: &HashMap<String, AppDatabase>,
+) -> HashMap<String, DatabaseConnection> {
+    for_container(connections(bindings))
 }
 
 /// The hosted store of an app's workflow runs, from its `@workflows`
@@ -711,6 +754,17 @@ impl ServerState {
         }
     }
 
+    /// A standby restores the same mount paths as the primary. Its copy of
+    /// the SQL and KV hosts stays closed until in-process promotion. Native
+    /// promotion instead launches a fresh primary without the standby flag.
+    pub(crate) fn owns_sdk_sockets(&self) -> bool {
+        !self.runtime.standby
+            || self
+                .databases
+                .started
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Starts what needs the network: other servers' addresses, grants for
     /// apps on other servers, the peer listener, and snapshots. A promoted
     /// standby runs this, with [`Self::open_databases`], on promotion.
@@ -753,6 +807,9 @@ impl ServerState {
     /// uploads what capture still has and stops it, and releases streams and
     /// file locks.
     pub(crate) async fn stop_databases(&self) {
+        for (_, task) in self.databases.app_sockets.lock().drain() {
+            task.abort();
+        }
         for task in self.databases.tasks.lock().drain(..) {
             task.abort();
         }
@@ -1792,7 +1849,8 @@ mod tests {
     }
 
     #[test]
-    fn only_sdk_releases_can_bind_hosted_replay_and_only_native_releases_can_bind_app_sql() {
+    fn only_sdk_releases_can_bind_hosted_replay_and_app_sql() {
+        use crate::instances::AppLaunch;
         let dir = tempfile::tempdir().unwrap();
         let databases = Databases::new(dir.path());
         *databases.server_id.write() = Some("edge".into());
@@ -1811,8 +1869,9 @@ mod tests {
             port: 3000,
         };
         assert!(prepare(CHANNEL_REPLAY_BINDING, &config).is_ok());
-        assert!(prepare("main", &config).is_err());
+        assert!(prepare("main", &config).is_ok());
         config.container_options.sdk = false;
+        assert!(prepare("main", &config).is_err());
         assert!(prepare(CHANNEL_REPLAY_BINDING, &config).is_err());
         config.launch = AppLaunch::Compose;
         config.compose = Some(Default::default());
@@ -1825,6 +1884,6 @@ mod tests {
             },
         );
         assert!(prepare(CHANNEL_REPLAY_BINDING, &config).is_ok());
-        assert!(prepare("main", &config).is_err());
+        assert!(prepare("main", &config).is_ok());
     }
 }

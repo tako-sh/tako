@@ -22,6 +22,12 @@ use crate::storage::StorageBinding;
 /// processes. Native app processes receive the same bytes through fd 3.
 pub const TAKO_BOOTSTRAP_DATA_ENV: &str = "TAKO_BOOTSTRAP_DATA";
 
+/// Keep inline envelopes below both Podman's env-file scanner limit and
+/// Linux's per-string execve limit. SDKs recognize only this exact marker.
+pub const CONTAINER_BOOTSTRAP_INLINE_LIMIT: usize = 60 * 1024;
+pub const CONTAINER_BOOTSTRAP_PATH: &str = "/run/tako-bootstrap.json";
+pub const CONTAINER_BOOTSTRAP_MARKER: &str = "file:/run/tako-bootstrap.json";
+
 /// The per-process bindings carried by a bootstrap envelope.
 #[derive(Clone, Copy)]
 pub struct Bindings<'a> {

@@ -75,7 +75,7 @@ API_URL = "https://staging.example.com"
 }
 
 #[test]
-fn run_command_runs_bare_node_typescript_script_with_runtime_rule() {
+fn run_command_runs_bare_bun_typescript_script_with_runtime_rule() {
     let temp = TempDir::new().unwrap();
     let project_dir = temp.path().join("project");
     let fake_bin = temp.path().join("bin");
@@ -84,14 +84,14 @@ fn run_command_runs_bare_node_typescript_script_with_runtime_rule() {
         project_dir.join("tako.toml"),
         r#"
 name = "demo"
-runtime = "node"
+runtime = "bun"
 "#,
     )
     .unwrap();
     fs::write(project_dir.join("scripts/foo.ts"), "console.log('ok');\n").unwrap();
     write_fake_bin(
         &fake_bin,
-        "node",
+        "bun",
         r#"#!/bin/sh
 printf 'argv=%s\n' "$*"
 printf 'env=%s\n' "$ENV"
@@ -113,8 +113,8 @@ printf 'bootstrap=%s\n' "$TAKO_BOOTSTRAP_DATA"
     );
     let out = stdout_str(&output);
     assert!(
-        out.contains("argv=--experimental-strip-types scripts/foo.ts --flag"),
-        "missing node script argv: {out}"
+        out.contains("argv=scripts/foo.ts --flag"),
+        "missing Bun script argv: {out}"
     );
     assert!(out.contains("env=development"), "missing ENV: {out}");
     assert!(
@@ -133,13 +133,13 @@ fn run_command_eval_runs_inline_code_with_runtime_rule() {
         project_dir.join("tako.toml"),
         r#"
 name = "demo"
-runtime = "node"
+runtime = "bun"
 "#,
     )
     .unwrap();
     write_fake_bin(
         &fake_bin,
-        "node",
+        "bun",
         r#"#!/bin/sh
 printf 'argv=%s\n' "$*"
 for arg in "$@"; do
@@ -164,8 +164,8 @@ done
     );
     let out = stdout_str(&output);
     assert!(
-        out.contains("argv=--experimental-strip-types"),
-        "missing node eval argv: {out}"
+        out.contains("argv=") && out.contains("/.tako/run/eval-"),
+        "missing Bun eval argv: {out}"
     );
     assert!(out.contains(".ts --flag"), "missing eval arg: {out}");
     assert!(

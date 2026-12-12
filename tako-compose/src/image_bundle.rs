@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 use crate::process_output::{self, StdoutMode};
+pub mod retained;
+pub mod transfer;
 
 const IMAGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
@@ -70,7 +72,7 @@ pub fn validate_image_id(id: &str) -> Result<&str, String> {
 
 /// Check the API used by Docker's platform-specific image save before starting a build.
 pub async fn check_export_support() -> Result<(), String> {
-    let mut command = crate::docker_command(true);
+    let mut command = crate::docker_command();
     command.args([
         "version",
         "--format",
@@ -115,7 +117,7 @@ pub async fn build_dockerfile(
         "tako-build:{}",
         crate::digest(&attempt.path().to_string_lossy())
     );
-    let mut build = Command::new("docker");
+    let mut build = crate::docker_command();
     build
         .current_dir(context)
         .args([
@@ -141,7 +143,7 @@ pub async fn build_dockerfile(
         export_image_by_id(&id, platform, staging).await
     }
     .await;
-    let mut remove = crate::docker_command(true);
+    let mut remove = crate::docker_command();
     remove.args(["image", "rm", "--", &tag]);
     let _ = crate::engine_output(remove, Duration::from_secs(30)).await;
     result
@@ -150,7 +152,7 @@ pub async fn build_dockerfile(
 /// Resolve a local Docker reference to its storage ID, which can name an image
 /// index. The platform-specific config ID is determined when exporting.
 pub async fn local_image_id(reference: &str) -> Result<String, String> {
-    let mut inspect = crate::docker_command(true);
+    let mut inspect = crate::docker_command();
     inspect.args(["image", "inspect", "--format", "{{.Id}}", "--", reference]);
     let output = run(inspect, "inspect container image").await?;
     let id = output.trim();
@@ -166,7 +168,7 @@ pub async fn export_image_by_id(
 ) -> Result<String, String> {
     validate_image_id(engine_id)?;
     let raw = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
-    let mut save = crate::docker_command(true);
+    let mut save = crate::docker_command();
     save.args(["image", "save", "--platform", platform, "--output"])
         .arg(raw.path())
         .arg("--")
@@ -185,8 +187,7 @@ pub async fn export_image_by_id(
 }
 
 /// Stage one platform-specific Docker image archive and return its config ID.
-#[cfg(test)]
-fn stage_archive(input: &Path, platform: &str, staging: &Path) -> Result<String, String> {
+pub fn stage_archive(input: &Path, platform: &str, staging: &Path) -> Result<String, String> {
     let source = File::open(input).map_err(archive_error)?;
     stage_archive_inner(&source, platform, staging, None)
 }
@@ -218,7 +219,7 @@ fn stage_archive_inner(
         source,
         &parts,
         image,
-        &config_bytes,
+        (&config_bytes, &config.rootfs.diff_ids),
         sanitized.as_file(),
         cancel,
     )?;
@@ -229,52 +230,30 @@ fn stage_archive_inner(
     }
 }
 
+fn host_platform() -> Result<&'static str, String> {
+    match std::env::consts::ARCH {
+        "x86_64" => Ok("linux/amd64"),
+        "aarch64" => Ok("linux/arm64"),
+        arch => Err(format!("Unsupported container image architecture '{arch}'")),
+    }
+}
+
 /// Verify and load a bundled image, returning the engine's immutable image ID.
-pub async fn import_image(engine: &str, release: &Path, id: &str) -> Result<String, String> {
-    let digest = validate_image_id(id)?;
-    let platform = match std::env::consts::ARCH {
-        "x86_64" => "linux/amd64",
-        "aarch64" => "linux/arm64",
-        arch => return Err(format!("Unsupported container image architecture '{arch}'")),
-    };
-    let already_loaded = engine == "podman"
-        && inspect_image(server_engine(engine)?, id, platform)
-            .await
-            .is_ok_and(|actual| actual == id);
-    let images = release.join("images");
-    let archive = images.join(format!("{digest}.tar"));
+pub async fn import_image(release: &Path, id: &str) -> Result<String, String> {
+    validate_image_id(id)?;
+    let platform = host_platform()?;
+    let already_loaded = inspect_image(id, platform)
+        .await
+        .is_ok_and(|actual| actual == id);
+    let release = release.to_owned();
     let expected_id = id.to_owned();
     let cancel = process_output::cancellation_flag();
     let staged = tokio::task::spawn_blocking(move || {
-        if !std::fs::symlink_metadata(&images)
-            .map_err(|error| format!("Read container images directory: {error}"))?
-            .is_dir()
-        {
-            return Err("Bundled images path is not a directory".to_owned());
-        }
-        let source = open_archive(&archive)?;
-        if already_loaded {
-            verify_bundle(
-                &source,
-                &expected_id,
-                platform,
-                MAX_IMAGE_BYTES,
-                cancel.as_deref(),
-            )?;
-            return Ok(None);
-        }
-        // An app can write its extracted release directory. Load only the
-        // private copy whose exact bytes have been verified.
-        let mut staged = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
-        let mut source = CancellableReader {
-            inner: source,
-            cancel: cancel.as_deref(),
-        }
-        .take(MAX_IMAGE_BYTES + 1);
-        let copied = io::copy(&mut source, &mut staged).map_err(archive_error)?;
-        if copied > MAX_IMAGE_BYTES {
-            return Err("Container image archive exceeds the size limit".into());
-        }
+        check_cancellation(cancel.as_deref())?;
+        let mut staged = tempfile::NamedTempFile::new().map_err(archive_error)?;
+        retained::reconstruct(&release, &expected_id, staged.as_file_mut())?;
+        // Load the precise bytes that passed verification even if the
+        // release is concurrently pruned or replaced during rollback.
         verify_bundle(
             staged.as_file(),
             &expected_id,
@@ -282,36 +261,19 @@ pub async fn import_image(engine: &str, release: &Path, id: &str) -> Result<Stri
             MAX_IMAGE_BYTES,
             cancel.as_deref(),
         )?;
-        Ok::<_, String>(Some(staged))
+        Ok::<_, String>((!already_loaded).then_some(staged))
     })
     .await
     .map_err(|error| error.to_string())??;
     let Some(staged) = staged else {
         return Ok(id.to_owned());
     };
-    let mut load = server_engine(engine)?;
+    let mut load = podman();
     load.args(["image", "load", "--input"]).arg(staged.path());
-    let result = run(load, "load bundled container image").await?;
-    // Docker's containerd store reports the manifest ID rather than the
-    // config ID. The verified archive can yield exactly one untagged image.
-    let loaded_id = if engine == "docker" {
-        let mut ids = result
-            .lines()
-            .filter_map(|line| line.strip_prefix("Loaded image ID: "));
-        let loaded = ids
-            .next()
-            .ok_or("Docker did not report an untagged image ID")?;
-        if ids.next().is_some() {
-            return Err("Docker reported more than one loaded image ID".into());
-        }
-        loaded.trim()
-    } else {
-        id
-    };
-    validate_image_id(loaded_id)?;
-    let actual = inspect_image(server_engine(engine)?, loaded_id, platform).await?;
-    if actual != loaded_id {
-        return Err("Loaded container image does not match its engine ID".into());
+    run(load, "load bundled container image").await?;
+    let actual = inspect_image(id, platform).await?;
+    if actual != id {
+        return Err("Loaded container image does not match its config ID".into());
     }
     Ok(actual)
 }
@@ -330,23 +292,14 @@ fn open_archive(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-fn server_engine(engine: &str) -> Result<Command, String> {
-    match engine {
-        "docker" => Ok(crate::docker_command(false)),
-        "podman" => {
-            let mut command = Command::new(engine);
-            command.process_group(0).kill_on_drop(true);
-            Ok(command)
-        }
-        _ => Err("Unsupported container engine".into()),
-    }
+fn podman() -> Command {
+    let mut command = Command::new("podman");
+    command.process_group(0).kill_on_drop(true);
+    command
 }
 
-async fn inspect_image(
-    mut command: Command,
-    reference: &str,
-    platform: &str,
-) -> Result<String, String> {
+async fn inspect_image(reference: &str, platform: &str) -> Result<String, String> {
+    let mut command = podman();
     command.args([
         "image",
         "inspect",
@@ -437,6 +390,7 @@ fn archive_members(
     });
     archive.set_ignore_zeros(true);
     let mut files = BTreeMap::new();
+    let mut next_header = 0;
     for (count, member) in archive
         .entries_with_seek()
         .map_err(archive_error)?
@@ -453,6 +407,23 @@ fn archive_members(
             .is_none_or(|end| end > length)
         {
             return Err("Container image archive contains a truncated member".into());
+        }
+        if strict {
+            // The image writer emits contiguous regular entries and exactly
+            // two zero blocks at EOF. Neither gaps nor trailing bytes may
+            // smuggle additional payloads through an otherwise valid image.
+            use std::os::unix::fs::FileExt;
+            if member.raw_file_position() != next_header + 512 {
+                return Err("Unexpected gap between bundled image members".into());
+            }
+            let end = member.raw_file_position() + member.size();
+            next_header = end.next_multiple_of(512);
+            let mut padding = [0; 512];
+            file.read_exact_at(&mut padding[..(next_header - end) as usize], end)
+                .map_err(archive_error)?;
+            if padding != [0; 512] {
+                return Err("Unexpected data in bundled image padding".into());
+            }
         }
         if member.header().entry_type().is_dir() && !strict {
             continue;
@@ -473,6 +444,9 @@ fn archive_members(
         {
             return Err("Container image archive contains a duplicate member".into());
         }
+    }
+    if strict && length != next_header + 1024 {
+        return Err("Invalid bundled image end or trailing payload".into());
     }
     Ok(files)
 }
@@ -555,7 +529,7 @@ fn write_bundle(
     source: &File,
     parts: &BTreeMap<PathBuf, (u64, u64)>,
     image: DockerImage,
-    config_bytes: &[u8],
+    (config_bytes, diff_ids): (&[u8], &[String]),
     destination: &File,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
@@ -579,20 +553,37 @@ fn write_bundle(
         config_bytes.len() as u64,
         config_bytes,
     )?;
-    for (source_path, dest_path) in image.layers.iter().zip(&manifest.layers) {
+    // Docker saves can contain raw, gzip or Zstd layers. Normalize each
+    // separately, preserving the uncompressed OCI diff IDs. Backfill each
+    // tar header so even large layers need no intermediate file or buffer.
+    let mut expanded = MAX_IMAGE_BYTES;
+    for ((source_path, dest_path), expected) in
+        image.layers.iter().zip(&manifest.layers).zip(diff_ids)
+    {
         check_cancellation(cancel)?;
-        let layer = open_member(source, parts, source_path)?;
-        let len = layer.limit();
-        reserve_tar_entry(&mut remaining, len)?;
-        append(
-            &mut tar,
-            dest_path,
-            len,
-            CancellableReader {
-                inner: layer,
-                cancel,
-            },
-        )?;
+        let layer = BufReader::new(CancellableReader {
+            inner: open_member(source, parts, source_path)?,
+            cancel,
+        });
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o644);
+        let entry = tar
+            .append_writer(&mut header, dest_path)
+            .map_err(archive_error)?;
+        let mut encoder = zstd::stream::write::Encoder::new(entry, 3).map_err(archive_error)?;
+        let actual = copy_layer(layer, &mut expanded, cancel, &mut encoder)?;
+        if actual != validate_image_id(expected)? {
+            return Err(format!(
+                "Container image layer '{}' failed digest verification",
+                source_path.display()
+            ));
+        }
+        encoder
+            .finish()
+            .map_err(archive_error)?
+            .finish()
+            .map_err(archive_error)?;
+        reserve_tar_entry(&mut remaining, header.size().map_err(archive_error)?)?;
     }
     tar.finish().map_err(|error| error.to_string())
 }
@@ -611,7 +602,7 @@ fn verify_bundle(
     platform: &str,
     mut remaining: u64,
     cancel: Option<&AtomicBool>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let parts = archive_members(file, true, cancel)?;
     let [image]: [BundledImage; 1] =
         serde_json::from_slice(&metadata(file, &parts, Path::new("manifest.json"))?)
@@ -648,7 +639,7 @@ fn verify_bundle(
             inner: open_member(file, &parts, path)?,
             cancel,
         });
-        let actual = layer_digest(source, &mut remaining, cancel)?;
+        let actual = copy_layer(source, &mut remaining, cancel, io::sink())?;
         if actual != validate_image_id(expected)? {
             return Err(format!(
                 "Container image layer '{}' failed digest verification",
@@ -656,13 +647,14 @@ fn verify_bundle(
             ));
         }
     }
-    Ok(())
+    Ok(remaining)
 }
 
-fn layer_digest(
+fn copy_layer(
     mut source: impl BufRead,
     remaining: &mut u64,
     cancel: Option<&AtomicBool>,
+    mut destination: impl io::Write,
 ) -> Result<String, String> {
     let prefix = source.fill_buf().map_err(archive_error)?;
     let mut unpacked: Box<dyn Read + '_> = if prefix.starts_with(&[0x1f, 0x8b]) {
@@ -689,6 +681,9 @@ fn layer_digest(
         *remaining = remaining
             .checked_sub(read as u64)
             .ok_or("Expanded container image layers exceed the total size limit")?;
+        destination
+            .write_all(&buffer[..read])
+            .map_err(archive_error)?;
         hash.update(&buffer[..read]);
     }
     Ok(hex::encode(hash.finalize()))
@@ -715,11 +710,21 @@ mod tests {
         expected_layer: &[u8],
         extra: Option<&str>,
     ) -> (tempfile::NamedTempFile, String) {
+        fixture_for_arch("amd64", repo_tags, layer, expected_layer, extra)
+    }
+
+    fn fixture_for_arch(
+        architecture: &str,
+        repo_tags: &[&str],
+        layer: &[u8],
+        expected_layer: &[u8],
+        extra: Option<&str>,
+    ) -> (tempfile::NamedTempFile, String) {
         let mut source = tempfile::NamedTempFile::new().unwrap();
         let diff_id = hex::encode(Sha256::digest(expected_layer));
         let config = serde_json::to_vec(&serde_json::json!({
             "os": "linux",
-            "architecture": "amd64",
+            "architecture": architecture,
             "rootfs": {"type": "layers", "diff_ids": [format!("sha256:{diff_id}")]},
         }))
         .unwrap();
@@ -746,6 +751,51 @@ mod tests {
         }
         source.as_file_mut().rewind().unwrap();
         (source, format!("sha256:{digest}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires rootless Podman, no registry or builder"]
+    async fn offline_import_from_retained_layers_survives_engine_pruning() {
+        crate::check_runtime().await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("image-store");
+        let stage = tempfile::tempdir_in(root.path()).unwrap();
+        let release = tempfile::tempdir_in(root.path()).unwrap();
+
+        // Give the synthetic image a unique ID so cleanup can only affect
+        // this test. The payload is a valid, entirely offline filesystem.
+        let marker = root.path().as_os_str().as_encoded_bytes();
+        let mut layer = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o644);
+        header.set_size(marker.len() as u64);
+        layer.append_data(&mut header, "marker", marker).unwrap();
+        let layer = layer.into_inner().unwrap();
+        let platform = host_platform().unwrap();
+        let (source, id) = fixture_for_arch(
+            platform.strip_prefix("linux/").unwrap(),
+            &[],
+            &layer,
+            &layer,
+            None,
+        );
+        assert_eq!(
+            stage_archive(source.path(), platform, stage.path()).unwrap(),
+            id
+        );
+        retained::retain(stage.path(), release.path(), &store).unwrap();
+        drop(stage);
+        drop(source);
+        for _ in 0..2 {
+            assert_eq!(retained::collect(&store).unwrap(), 0);
+            assert_eq!(import_image(release.path(), &id).await.unwrap(), id);
+            let mut remove = podman();
+            remove.args(["image", "rm", "--", &id]);
+            run(remove, "remove test image").await.unwrap();
+        }
+        drop(release);
+        assert_eq!(retained::collect(&store).unwrap(), 1);
     }
 
     #[test]
@@ -842,6 +892,34 @@ mod tests {
         ] {
             let (source, id) = fixture(&[], &compressed, layer, None);
             verify_bundle(source.as_file(), &id, "linux/amd64", MAX_IMAGE_BYTES, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn staging_normalizes_each_input_encoding_to_zstd_three() {
+        let layer = b"a compressible filesystem layer".repeat(10000);
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(&layer).unwrap();
+        let expected = zstd::stream::encode_all(layer.as_slice(), 3).unwrap();
+        for original in [
+            layer.clone(),
+            gzip.finish().unwrap(),
+            zstd::stream::encode_all(layer.as_slice(), 1).unwrap(),
+        ] {
+            let (source, id) = fixture(&[], &original, &layer, None);
+            let stage = tempfile::tempdir().unwrap();
+            assert_eq!(
+                stage_archive(source.path(), "linux/amd64", stage.path()).unwrap(),
+                id
+            );
+            let name = format!("images/{}.tar", validate_image_id(&id).unwrap());
+            let saved = File::open(stage.path().join(name)).unwrap();
+            let parts = archive_members(&saved, true, None).unwrap();
+            assert_eq!(
+                metadata(&saved, &parts, Path::new("layers/0.tar")).unwrap(),
+                expected
+            );
+            verify_bundle(&saved, &id, "linux/amd64", MAX_IMAGE_BYTES, None).unwrap();
         }
     }
 
