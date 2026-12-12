@@ -329,9 +329,13 @@ fn append_runtime_options(
         if !dir.is_absolute() || source.chars().any(|c| c == ',' || c.is_control()) {
             return Err("Invalid SDK socket directory".into());
         }
-        let mount = Path::new("/run/tako");
-        if mount.starts_with(&options.data_dir) || Path::new(&options.data_dir).starts_with(mount) {
-            return Err("container.data_dir must not overlap /run/tako".into());
+        for reserved in ["/run/tako", tako_core::bootstrap::CONTAINER_BOOTSTRAP_PATH] {
+            let mount = Path::new(reserved);
+            if mount.starts_with(&options.data_dir)
+                || Path::new(&options.data_dir).starts_with(mount)
+            {
+                return Err(format!("container.data_dir must not overlap {reserved}"));
+            }
         }
         args.extend([
             "--mount".into(),

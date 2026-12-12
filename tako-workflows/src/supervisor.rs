@@ -43,16 +43,40 @@ pub struct WorkerLane {
     pub command: Option<Vec<OsString>>,
 }
 
-/// Podman reads --env-file /dev/stdin from an unlinked file. Keep
-/// app-controlled loader, path and engine configuration out of the host
-/// environment. The env-file parser supports a name alone to inherit a
-/// variable; use that only for credentials that cannot fit one scanner line.
-pub fn podman_env_file(
+/// Keep the returned directory alive until Podman has finished with the
+/// container. A failed spawn or a cancelled operation drops it immediately.
+#[must_use = "the bootstrap mount must outlive container startup"]
+pub fn configure_podman(
+    cmd: &mut Command,
+    args: &[impl AsRef<std::ffi::OsStr>],
     env: &HashMap<String, String>,
-) -> std::io::Result<(std::fs::File, HashMap<&str, &str>)> {
+) -> std::io::Result<Option<tempfile::TempDir>> {
+    #[cfg(target_os = "linux")]
+    let root = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/dev/shm"));
+    #[cfg(not(target_os = "linux"))]
+    let root = std::env::temp_dir();
+    configure_podman_in(cmd, args, env, &root)
+}
+
+/// Podman reads --env-file /dev/stdin from an unlinked file. A large
+/// envelope travels in a per-launch read-only mount, keeping it out of
+/// both the host and container execve environments.
+fn configure_podman_in(
+    cmd: &mut Command,
+    args: &[impl AsRef<std::ffi::OsStr>],
+    env: &HashMap<String, String>,
+    root: &Path,
+) -> std::io::Result<Option<tempfile::TempDir>> {
     use std::io::{Seek, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use tako_core::bootstrap::{
+        CONTAINER_BOOTSTRAP_INLINE_LIMIT, CONTAINER_BOOTSTRAP_MARKER, CONTAINER_BOOTSTRAP_PATH,
+        TAKO_BOOTSTRAP_DATA_ENV,
+    };
     let mut file = tempfile::tempfile()?;
-    let mut inherited = HashMap::new();
+    let mut bootstrap = None;
     for (name, value) in env {
         if name.is_empty()
             || !name.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric())
@@ -63,21 +87,53 @@ pub fn podman_env_file(
                 "Invalid Podman environment name or value",
             ));
         }
-        if value.contains(['\n', '\r']) || name.len() + value.len() + 2 >= 65536 {
+        if name == TAKO_BOOTSTRAP_DATA_ENV && value.len() > CONTAINER_BOOTSTRAP_INLINE_LIMIT {
+            // The host directory is private to the server. Only the file
+            // itself is mounted, readable by any image UID.
+            let directory = tempfile::Builder::new()
+                .prefix("tako-bootstrap-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in(root)?;
+            let path = directory.path().join("bootstrap.json");
+            std::fs::write(&path, value)?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))?;
+            let source = path
+                .to_str()
+                .filter(|s| path.is_absolute() && !s.contains([',', '\n', '\r']))
+                .ok_or_else(|| std::io::Error::other("Invalid bootstrap mount path"))?;
+            let run = args
+                .iter()
+                .position(|arg| arg.as_ref() == "run")
+                .ok_or_else(|| std::io::Error::other("Missing Podman run command"))?;
+            cmd.args(&args[..=run])
+                .arg(format!(
+                    "--mount=type=bind,src={source},dst={CONTAINER_BOOTSTRAP_PATH},ro"
+                ))
+                .args(&args[run + 1..]);
+            writeln!(file, "{name}={CONTAINER_BOOTSTRAP_MARKER}")?;
+            bootstrap = Some(directory);
+        } else if name.len() + value.len() + 2 > 128 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Variable '{name}' exceeds the Linux environment limit. Use an SDK secret instead."
+                ),
+            ));
+        } else if value.contains(['\n', '\r']) || name.len() + value.len() + 2 >= 65536 {
+            // Inherit only credential names that cannot fit one scanner
+            // line. Never let app loader settings reach the host process.
             let suffix = name.rsplit('_').next().unwrap_or_default();
-            if name != tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV
-                && !matches!(
-                    suffix,
-                    "KEY"
-                        | "PEM"
-                        | "CERT"
-                        | "CERTIFICATE"
-                        | "CREDENTIALS"
-                        | "SECRET"
-                        | "PASSWORD"
-                        | "TOKEN"
-                )
-            {
+            if !matches!(
+                suffix,
+                "KEY"
+                    | "PEM"
+                    | "CERT"
+                    | "CERTIFICATE"
+                    | "CREDENTIALS"
+                    | "SECRET"
+                    | "PASSWORD"
+                    | "TOKEN"
+            ) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!(
@@ -85,14 +141,18 @@ pub fn podman_env_file(
                     ),
                 ));
             }
-            inherited.insert(name.as_str(), value.as_str());
+            cmd.env(name, value);
             writeln!(file, "{name}")?;
         } else {
             writeln!(file, "{name}={value}")?;
         }
     }
+    if bootstrap.is_none() {
+        cmd.args(args);
+    }
     file.rewind()?;
-    Ok((file, inherited))
+    cmd.stdin(file);
+    Ok(bootstrap)
 }
 
 /// Static configuration for a single app's workers.
@@ -220,6 +280,7 @@ pub struct WorkerSupervisor {
 struct ChildEntry {
     child: Child,
     container: Option<String>,
+    _bootstrap: Option<tempfile::TempDir>,
     lane: String,
     spawned_at: Instant,
     /// Value of `health.runs_claimed_total` at spawn time. If the child
@@ -602,8 +663,7 @@ impl WorkerSupervisor {
 
         let mut cmd = Command::new(program);
         let piped = self.spec.log_sink.is_some();
-        cmd.args(args)
-            .current_dir(&self.spec.cwd)
+        cmd.current_dir(&self.spec.cwd)
             .stdout(if piped {
                 Stdio::piped()
             } else {
@@ -623,17 +683,17 @@ impl WorkerSupervisor {
             }
         }
         let env = self.spec.effective_env(lane);
-        if self.spec.container {
-            let (file, inherited) = podman_env_file(&env).map_err(SupervisorError::Spawn)?;
-            cmd.stdin(file).envs(inherited);
+        let bootstrap = if self.spec.container {
             for key in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
                 if let Some(value) = std::env::var_os(key) {
                     cmd.env(key, value);
                 }
             }
+            configure_podman(&mut cmd, &args, &env).map_err(SupervisorError::Spawn)?
         } else {
-            cmd.envs(env);
-        }
+            cmd.args(args).envs(env);
+            None
+        };
 
         let mut child = if self.spec.container {
             cmd.spawn().map_err(SupervisorError::Spawn)?
@@ -733,6 +793,7 @@ impl WorkerSupervisor {
         state.children.push(ChildEntry {
             child,
             container,
+            _bootstrap: bootstrap,
             lane: lane.name.clone(),
             spawned_at: Instant::now(),
             claimed_snapshot: state.health.runs_claimed_total,

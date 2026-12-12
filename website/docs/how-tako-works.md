@@ -44,9 +44,9 @@ Rootless Podman runs standalone containers and Compose groups. The proxy routes 
 
 Tako waits for the application to pass its health check before changing traffic.
 
-Container HTTP instances receive `HOST=0.0.0.0`, `PORT=3000`, and `TAKO_BOOTSTRAP_DATA`. The app data directory is mounted into the container at `container_options.data_dir` (`/tako/data` by default), and `TAKO_DATA_DIR` names that container path. They do not receive fd 3, fd 4, or the internal socket in v0. A configured container workflow `run` starts a separate process from the same image with the same data mount and `TAKO_DATA_DIR`, plus the internal socket; container releases support one configured workflow `run` command in v0.
+HTTP containers listen on `0.0.0.0:3000` by default. Tako mounts the app data directory at `container_options.data_dir` (`/tako/data` by default) and sets `TAKO_DATA_DIR` to that path. SDK-enabled instances also receive the internal socket at `/run/tako/internal.sock`. A configured workflow `run` starts a separate container from the same image with the same data and socket mounts.
 
-Secrets and storage bindings are encrypted on the server. SDK-enabled containers receive their bootstrap envelope through `TAKO_BOOTSTRAP_DATA` at startup.
+Secrets and storage bindings are encrypted on the server. At startup the SDK reads `TAKO_BOOTSTRAP_DATA`. This variable contains the bootstrap envelope for payloads up to 60 KiB. For larger payloads it contains `file:/run/tako-bootstrap.json`, and the SDK reads the envelope from that read-only mount. Use a current SDK in each image, including workers and release commands.
 
 ## Routing
 

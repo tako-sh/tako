@@ -55,6 +55,12 @@ pub(super) fn decode_instance_state(encoded: u8) -> InstanceState {
     }
 }
 
+struct StandaloneContainer {
+    engine: crate::container_runtime::ContainerEngine,
+    name: String,
+    _bootstrap: Option<tempfile::TempDir>,
+}
+
 /// A running instance of an app
 pub struct Instance {
     /// Unique instance ID
@@ -69,7 +75,7 @@ pub struct Instance {
     upstream: RwLock<Option<PreparedInstanceNetwork>>,
     /// Process handle
     process: RwLock<Option<Child>>,
-    container: RwLock<Option<(crate::container_runtime::ContainerEngine, String)>>,
+    container: RwLock<Option<StandaloneContainer>>,
     compose: RwLock<Option<ComposeInstance>>,
     stop_lock: tokio::sync::Mutex<()>,
     terminate_at: RwLock<Option<tokio::time::Instant>>,
@@ -252,8 +258,13 @@ impl Instance {
         &self,
         engine: crate::container_runtime::ContainerEngine,
         name: String,
+        bootstrap: Option<tempfile::TempDir>,
     ) {
-        *self.container.write() = Some((engine, name));
+        *self.container.write() = Some(StandaloneContainer {
+            engine,
+            name,
+            _bootstrap: bootstrap,
+        });
     }
 
     pub(crate) fn set_sdk_health(&self, enabled: bool) {
@@ -494,7 +505,11 @@ impl Instance {
             }
             *self.compose.write() = None;
         }
-        let container = self.container.read().clone();
+        let container = self
+            .container
+            .read()
+            .as_ref()
+            .map(|c| (c.engine, c.name.clone()));
         if let Some((engine, name)) = container {
             crate::container_runtime::remove_container(engine, &name).await?;
             *self.container.write() = None;

@@ -4,6 +4,10 @@ use crate::{ComposeRuntime, NativeNetwork, digest, engine_command, engine_output
 use serde_json::Value;
 use std::process::Stdio;
 use std::time::Duration;
+use tako_core::bootstrap::{
+    CONTAINER_BOOTSTRAP_INLINE_LIMIT, CONTAINER_BOOTSTRAP_MARKER, CONTAINER_BOOTSTRAP_PATH,
+    TAKO_BOOTSTRAP_DATA_ENV,
+};
 
 pub(crate) const PROJECT: &str = "sh.tako.compose.project";
 pub(crate) const GENERATION: &str = "sh.tako.compose.generation";
@@ -283,9 +287,26 @@ impl Create {
             {
                 return Err("Invalid Compose environment name".into());
             }
-            let value = text(value)?;
+            let mut value = text(value)?;
             if value.contains('\0') {
                 return Err("Invalid Compose environment value".into());
+            }
+            // A type=env secret would still exceed Linux's per-string limit
+            // at exec. Keep the mount with the other generation-owned secrets.
+            if key == TAKO_BOOTSTRAP_DATA_ENV
+                && value.len() > CONTAINER_BOOTSTRAP_INLINE_LIMIT
+                && s["environment"][crate::TAKO_COMPOSE_SERVICE_ENV]
+                    .as_str()
+                    .and_then(|service| runtime.config.services.get(service))
+                    .is_some_and(|settings| settings.sdk)
+            {
+                create.secret(
+                    project,
+                    &name,
+                    value,
+                    &format!("type=mount,target={CONTAINER_BOOTSTRAP_PATH},mode=0444"),
+                )?;
+                value = CONTAINER_BOOTSTRAP_MARKER;
             }
             if value.contains(['\n', '\r']) || key.len() + value.len() > 60 * 1024 {
                 create.secret(project, &name, value, &format!("type=env,target={key}"))?;
@@ -364,8 +385,9 @@ impl Create {
         value: &str,
         flags: &str,
     ) -> Result<(), String> {
-        if value.len() > 512 * 1024 {
-            return Err("Podman secrets must fit in 512 KiB".into());
+        // Podman's secrets manager uses a strict decimal byte limit.
+        if !(1..512_000).contains(&value.len()) {
+            return Err("Podman secrets must contain 1 to 511999 bytes".into());
         }
         let key = format!("{project}-{}-{}", digest(name), self.secrets.len());
         self.args.push(format!("--secret={key},{flags}"));
@@ -745,6 +767,27 @@ mod tests {
         );
         assert_eq!(args[args.len() - 4], "a".repeat(64));
         assert_eq!(args.last().unwrap(), "echo $TOKEN");
+
+        let mut large = instance;
+        let payload = "sensitive".repeat(20_000);
+        large["services"][&generation]["environment"][TAKO_BOOTSTRAP_DATA_ENV] = json!(payload);
+        let request = Create::new(&runtime, &large, &generation).unwrap();
+        assert!(request.args.iter().any(|arg| {
+            arg.starts_with("--secret=")
+                && arg.ends_with(",type=mount,target=/run/tako-bootstrap.json,mode=0444")
+        }));
+        assert!(request.args.iter().all(|arg| !arg.contains("sensitive")));
+        let env = String::from_utf8(request.environment).unwrap();
+        assert!(env.contains("TAKO_BOOTSTRAP_DATA=file:/run/tako-bootstrap.json\n"));
+        assert!(!env.contains(&payload));
+        assert!(request.secrets.iter().any(|(_, value)| value == &payload));
+        assert!(request.args.contains(&format!("--label={SECRET_COUNT}=4")));
+        large["services"][&generation]["environment"][TAKO_BOOTSTRAP_DATA_ENV] =
+            json!("x".repeat(512_000));
+        assert!(matches!(
+            Create::new(&runtime, &large, &generation),
+            Err(message) if message.contains("511999")
+        ));
     }
 
     #[test]

@@ -161,6 +161,7 @@ pub enum BootstrapError {
     InvalidJson(String),
     InvalidEnvelope,
     ReadFd(String),
+    ReadMount(String),
     DatabaseRelay(String),
 }
 
@@ -176,6 +177,7 @@ impl fmt::Display for BootstrapError {
                 write!(f, "failed to open local database connection: {err}")
             }
             Self::ReadFd(err) => write!(f, "failed to read Tako bootstrap fd: {err}"),
+            Self::ReadMount(err) => write!(f, "failed to read mounted Tako bootstrap: {err}"),
         }
     }
 }
@@ -297,9 +299,21 @@ fn load_bootstrap() -> Result<Bootstrap, BootstrapError> {
         return parse_bootstrap_data(&data);
     }
     if let Some(data) = read_bootstrap_env() {
-        return parse_bootstrap_data(&data);
+        return parse_container_bootstrap(&data, |path| std::fs::read_to_string(path));
     }
     Ok(Bootstrap::default())
+}
+
+fn parse_container_bootstrap(
+    data: &str,
+    read_file: impl FnOnce(&str) -> io::Result<String>,
+) -> Result<Bootstrap, BootstrapError> {
+    if data == "file:/run/tako-bootstrap.json" {
+        let mounted = read_file("/run/tako-bootstrap.json")
+            .map_err(|err| BootstrapError::ReadMount(err.to_string()))?;
+        return parse_bootstrap_data(&mounted);
+    }
+    parse_bootstrap_data(data)
 }
 
 fn parse_bootstrap_data(data: &str) -> Result<Bootstrap, BootstrapError> {
@@ -781,6 +795,27 @@ mod tests {
         let err = parse_bootstrap_data(r#"{"token":"tok"}"#).unwrap_err();
 
         assert_eq!(err, BootstrapError::InvalidEnvelope);
+    }
+
+    #[test]
+    fn reads_large_container_bootstrap_only_from_the_reserved_mount() {
+        let secret = "界".repeat(65_536);
+        let mounted = parse_container_bootstrap("file:/run/tako-bootstrap.json", |path| {
+            assert_eq!(path, "/run/tako-bootstrap.json");
+            Ok(serde_json::json!({"token":"mounted","secrets":{"KEY":secret}}).to_string())
+        })
+        .unwrap();
+        assert_eq!(mounted.secret("KEY"), Some(secret.as_str()));
+        assert!(matches!(
+            parse_container_bootstrap("file:/other", |_| panic!("untrusted path")),
+            Err(BootstrapError::InvalidJson(_))
+        ));
+        assert!(matches!(
+            parse_container_bootstrap("file:/run/tako-bootstrap.json", |_| Err(
+                io::ErrorKind::NotFound.into()
+            )),
+            Err(BootstrapError::ReadMount(_))
+        ));
     }
 
     #[test]

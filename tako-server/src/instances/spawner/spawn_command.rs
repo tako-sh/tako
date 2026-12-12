@@ -270,17 +270,14 @@ pub(super) fn spawn_container_process_with_engine(
         container_port,
         &config.container_options,
     );
-    let (file, inherited) = tako_workflows::supervisor::podman_env_file(&vars)?;
     let mut child_cmd = Command::new(engine.binary());
+    let bootstrap = tako_workflows::supervisor::configure_podman(&mut child_cmd, &args, &vars)?;
     child_cmd
-        .args(args)
         .current_dir(&config.path)
-        .stdin(file)
-        .envs(inherited)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let child = child_cmd.spawn()?;
-    instance.set_container(engine, name);
+    instance.set_container(engine, name, bootstrap);
     Ok(child)
 }

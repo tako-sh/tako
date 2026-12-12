@@ -155,7 +155,7 @@ Compose stays in charge of images, commands, environment, replicas and health ch
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | `TAKO_APP_NAME`        | The group's deployment ID (`<name>/<env>`); in `tako dev`, the dev app name                                        |
 | `TAKO_INTERNAL_SOCKET` | `/run/tako/internal.sock`. The group's socket directory is mounted read-only at `/run/tako`.                       |
-| `TAKO_BOOTSTRAP_DATA`  | The group's token, all group secrets, S3 storage bindings, SQL bindings and KV bindings.                           |
+| `TAKO_BOOTSTRAP_DATA`  | SDK bootstrap data or a reference to its read-only file. The SDK loads the group token, secrets and bindings. |
 | `TAKO_DATA_DIR`        | `/tako/data`. The group's app data directory is mounted read-write. Production uses crun to preserve group access. |
 | `TAKO_BUILD`, `ENV`    | Release version and environment                                                                                    |
 | `HOST`, `PORT`         | HTTP apps only: `0.0.0.0` and the selected port                                                                    |
@@ -164,7 +164,9 @@ Every `x-tako` service, plain ones included, also gets `TAKO_COMPOSE_SERVICE=<se
 
 A group is one Tako app. All its SDK services share one app name, token, secret set, channel store, workflow queue and data directory. An SDK HTTP app with no declared port uses 3000, the SDK default. Its readiness check is the SDK's authenticated `GET /status` on `Host: <app>.tako`, plus any container health check. A service that doesn't answer fails the deploy with `service 'web' is marked sdk: true but didn't answer Tako's SDK health check`.
 
-A deploy fails when an `sdk: true` service sets `TAKO_APP_NAME`, `TAKO_INTERNAL_SOCKET`, `TAKO_BOOTSTRAP_DATA`, `TAKO_DATA_DIR`, `TAKO_BUILD` or `TAKO_COMPOSE_SERVICE` in its own environment, when an SDK HTTP app sets `HOST` or `PORT`, or when a volume targets `/run/tako` or `/tako/data`.
+A deploy fails when an `sdk: true` service sets `TAKO_APP_NAME`, `TAKO_INTERNAL_SOCKET`, `TAKO_BOOTSTRAP_DATA`, `TAKO_DATA_DIR`, `TAKO_BUILD` or `TAKO_COMPOSE_SERVICE` in its own environment, when an SDK HTTP app sets `HOST` or `PORT`, or when a mount overlaps `/run/tako`, `/run/tako-bootstrap.json` or `/tako/data`.
+
+Production Compose services use a read-only Podman secret for bootstrap data larger than 60 KiB. The serialized group data must be smaller than 512,000 bytes. Use a current Tako SDK in the image to read the file.
 
 SDK services are replaced on every deploy and every secret change, which keeps `TAKO_BUILD` the same across the group and re-runs SDK jobs on each deploy. Plain services are replaced only when they change.
 

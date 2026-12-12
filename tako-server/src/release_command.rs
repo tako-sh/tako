@@ -36,9 +36,9 @@ pub async fn run(
 ) -> Result<ReleaseCommandOutcome, String> {
     let engine = detect_container_engine()?;
     let mut cmd = TokioCommand::new(engine.binary());
-    let (file, inherited) =
-        tako_workflows::supervisor::podman_env_file(env).map_err(|error| error.to_string())?;
-    cmd.args(args).current_dir(cwd).stdin(file).envs(inherited);
+    let _bootstrap = tako_workflows::supervisor::configure_podman(&mut cmd, args, env)
+        .map_err(|error| error.to_string())?;
+    cmd.current_dir(cwd);
     let result = run_command(cmd, RELEASE_COMMAND_TIMEOUT).await;
     // A timeout or drain can terminate the Podman client before its container.
     if !result.as_ref().is_ok_and(|outcome| !outcome.timed_out) {

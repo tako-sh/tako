@@ -81,8 +81,12 @@ pub(crate) const SDK_RESERVED_ENV: &[&str] = &[
     "TAKO_BUILD",
     "TAKO_COMPOSE_SERVICE",
 ];
-/// Paths Tako mounts into every `sdk: true` service.
-pub(crate) const SDK_MOUNTS: &[&str] = &[crate::SDK_SOCKET_MOUNT, crate::SDK_DATA_MOUNT];
+/// Paths reserved for the runtime, including the optional bootstrap file.
+pub(crate) const SDK_MOUNTS: &[&str] = &[
+    crate::SDK_SOCKET_MOUNT,
+    crate::SDK_DATA_MOUNT,
+    tako_core::bootstrap::CONTAINER_BOOTSTRAP_PATH,
+];
 
 /// Tako owns the runtime contract of `x-tako` services: a service cannot set
 /// it itself or mount over it.
@@ -401,6 +405,7 @@ mod tests {
             json!({"tmpfs":["/run/tako:ro"]}),
             json!({"configs":[{"target":"/tako/data"}]}),
             json!({"secrets":[{"target":"/run/tako/internal.sock"}]}),
+            json!({"configs":[{"target":"/run/tako-bootstrap.json"}]}),
         ] {
             assert!(check("worker", mount).is_err());
         }
