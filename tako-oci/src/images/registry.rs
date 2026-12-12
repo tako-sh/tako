@@ -34,12 +34,38 @@ fn pinned(name: &str, pin: &str) -> String {
     format!("docker://{repo}@{pin}")
 }
 
-fn skopeo(arch: &str) -> Command {
-    let mut cmd = Command::new("/usr/bin/skopeo");
+fn skopeo(arch: &str, stage: &Path, seconds: u64) -> Command {
+    // The supervisor is UID 0 inside the mapped namespace. Registry tools
+    // must see the real service account for its policy, credentials and
+    // cache paths. Only the verified local layout enters the unpacker.
+    let mut cmd = Command::new("/usr/bin/systemd-run");
     cmd.kill_on_drop(true)
+        .current_dir(stage)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .args(["--override-os", "linux", "--override-arch", arch]);
+        .args([
+            "--user",
+            "--wait",
+            "--pipe",
+            "--quiet",
+            "--collect",
+            "--service-type=exec",
+            "--same-dir",
+            "--expand-environment=no",
+            "--property=NoNewPrivileges=yes",
+            "--property=UMask=0077",
+            "--property=LimitFSIZE=536870912",
+        ])
+        .arg(format!("--property=RuntimeMaxSec={seconds}"))
+        .arg(format!("--setenv=TMPDIR={}", stage.display()))
+        .args([
+            "--",
+            "/usr/bin/skopeo",
+            "--override-os",
+            "linux",
+            "--override-arch",
+            arch,
+        ]);
     cmd
 }
 
@@ -140,13 +166,14 @@ pub(super) async fn copy(
     {
         return Err(format!("image platform must be linux/{arch}"));
     }
+    let stage = layout.parent().ok_or("invalid image staging directory")?;
     let (name, requested) = reference(source)?;
     let pin = match requested {
         Some(pin) => pin.to_owned(),
         None => {
             let output = timeout(
                 Duration::from_secs(90),
-                skopeo(arch)
+                skopeo(arch, stage, 90)
                     .args([
                         "inspect",
                         "--no-tags",
@@ -173,15 +200,12 @@ pub(super) async fn copy(
         return Err("unsupported registry digest".into());
     }
     // Work with fixed local names, independent of colons in user paths.
-    let stage = layout.parent().ok_or("invalid image staging directory")?;
     let file = layout
         .file_name()
         .and_then(|p| p.to_str())
         .ok_or("invalid layout name")?;
-    let mut child = skopeo(arch)
-        .current_dir(stage)
+    let mut child = skopeo(arch, stage, 1200)
         .stderr(Stdio::piped())
-        .env("TMPDIR", stage)
         .stdout(Stdio::null())
         .args([
             "copy",

@@ -46,8 +46,10 @@ upload protocol only advertises reuse from the authorized deployment's
 history. Release-local hard links pin the bytes needed for offline restore.
 Prepared images and named volumes live under the service account’s
 `~/.local/share/tako-runtime`. Bundled images can be reconstituted from
-retained layers. Registry pulls resolve through Skopeo and retain an
-immutable release identity. Missing mutable references require operator
+retained layers. For registry releases, transient systemd user units run Skopeo as the
+service account so it uses the account’s trust policy and authentication
+files. The runtime validates the downloaded bytes before extraction and
+retains an immutable release identity. Missing mutable references require operator
 recovery. A missing digest-pinned registry image may require registry access.
 
 The runtime validates the platform, descriptors, diff IDs and layer entries.

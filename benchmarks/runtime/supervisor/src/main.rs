@@ -53,7 +53,7 @@ struct Task {
 }
 
 impl Task {
-    fn open(pid: i32, id: &str) -> Result<Self> {
+    fn pin(pid: i32, id: &str) -> Result<Self> {
         if pid <= 1 {
             return Err(Error::other("invalid pid"));
         }
@@ -72,12 +72,34 @@ impl Task {
         }) {
             return Err(Error::other("unexpected task cgroup"));
         }
-        let expected = fs::metadata("rootfs/go-http")?;
-        let actual = fs::metadata(format!("/proc/{pid}/exe"))?;
-        if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) || !task.running()? {
-            return Err(Error::other("unexpected process identity"));
-        }
         Ok(task)
+    }
+
+    fn matches(&self, expected: &fs::Metadata) -> Result<bool> {
+        let actual = fs::metadata(format!("/proc/{}/exe", self.pid))?;
+        if !self.running()? {
+            return Err(Error::other("task exited during identity check"));
+        }
+        Ok((actual.dev(), actual.ino()) == (expected.dev(), expected.ino()))
+    }
+
+    // A detached launch may publish the PID before execve completes. Wait
+    // only on that pinned task, inside the measured activation interval.
+    async fn wait_for_exec(&self, expected: &fs::Metadata) -> Result<()> {
+        timeout(Duration::from_secs(1), async {
+            while !self.matches(expected)? {
+                tokio::select! {
+                    exited = self.fd.readable() => {
+                        exited?.retain_ready();
+                        return Err(Error::other("task exited before exec"));
+                    }
+                    _ = sleep(Duration::from_millis(1)) => {}
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::other("launched task did not exec the prepared binary"))?
     }
 
     fn running(&self) -> Result<bool> {
@@ -148,7 +170,11 @@ impl Supervisor {
         match state["status"].as_str() {
             Some("running") => {
                 let pid: i32 = serde_json::from_value(state["pid"].clone())?;
-                self.task = Some(Task::open(pid, &self.id)?);
+                let task = Task::pin(pid, &self.id)?;
+                if !task.matches(&fs::metadata("rootfs/go-http")?)? {
+                    return Err(Error::other("unexpected process identity during adoption"));
+                }
+                self.task = Some(task);
                 Ok(())
             }
             Some("stopped") => self.remove().await,
@@ -204,7 +230,9 @@ impl Supervisor {
                 .trim()
                 .parse()
                 .map_err(Error::other)?;
-            self.task = Some(Task::open(pid, &self.id)?);
+            let task = Task::pin(pid, &self.id)?;
+            task.wait_for_exec(&fs::metadata("rootfs/go-http")?).await?;
+            self.task = Some(task);
         }
         let task = self.task.as_ref().unwrap();
         // Subscribe once on the first missing socket and recheck after
@@ -437,5 +465,37 @@ async fn main() -> Result<()> {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn launch_checks_the_same_pinned_process_across_exec() -> Result<()> {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read line && exec /bin/sleep 10"])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let pid = child.id().unwrap() as i32;
+        let fd = pidfd_open(Pid::from_raw(pid).unwrap(), PidfdFlags::empty())?;
+        // SAFETY: the registration owns the pidfd for the child.
+        let task = Task {
+            pid,
+            fd: unsafe { AsyncFd::register(fd) }?,
+        };
+        let expected = fs::metadata("/bin/sleep")?;
+        assert!(!task.matches(&expected)?);
+        let release = async {
+            sleep(Duration::from_millis(5)).await;
+            child.stdin.take().unwrap().write_all(b"start\n").await
+        };
+        tokio::try_join!(task.wait_for_exec(&expected), release)?;
+        assert!(task.matches(&expected)?);
+        child.kill().await?;
+        assert!(task.wait_for_exec(&expected).await.is_err());
+        Ok(())
     }
 }

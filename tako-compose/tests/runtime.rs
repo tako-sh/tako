@@ -35,7 +35,8 @@ async fn registry_only_lifecycle() {
 services:
   quiet:
     image: docker.io/library/busybox:1.37
-    command: [sh, -c, 'echo omitted; exec sleep 600']
+    user: "65534:65534"
+    command: [sh, -ec, 'test -x / && test ! -w /; echo omitted; exec /bin/sleep 600']
     logging: {driver: none}
     deploy: {update_config: {monitor: 0s}}
   web:

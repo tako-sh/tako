@@ -62,6 +62,10 @@ pub(super) fn overlay(bundle: &Path, id: &str, lower: &Path) -> Result<(), Strin
             .create(path)
             .map_err(error)?;
     }
+    // OverlayFS takes the mode of the merged / from upper. Non-root apps
+    // and entrypoints dropping privileges must be able to traverse it. The
+    // enclosing task directory, workdir and unmounted target stay private.
+    fs::set_permissions(layer.join("upper"), fs::Permissions::from_mode(0o755)).map_err(error)?;
     let text = |path: &Path| {
         path.to_str()
             .filter(|s| s.starts_with('/') && !s.contains([':', ',', '\\', '\n']))
