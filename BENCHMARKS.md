@@ -145,6 +145,18 @@ The [Ubuntu density run](benchmarks/runtime/results/ubuntu-amd64-density.jsonl) 
 
 At 50 apps, the 100 CLI observers alone accounted for 906,317 KiB. Direct crun has no resident per-app monitor. Host available-memory deltas were noisy and some processes were outside the measured harness cgroup. PSS excludes kernel allocations. Do not add PSS to cgroup charges or interpret the 48 KiB difference as the system cost of 50 containers.
 
+#### Shared supervisor on a second Ubuntu runner
+
+[Job 150680157259](https://github.com/tako-sh/tako/actions/runs/48989383048/job/150680157259) at 9f51662b used a Xeon 6975P-C, 4 vCPUs, 16,077,524 KiB RAM, Linux 7.0.0-1018-aws x86-64 and the same compiler and direct runtime versions. This series includes socket creation notifications and generation cgroup checks. The [supervisor](benchmarks/runtime/results/ubuntu-aws-supervisor.jsonl) handled cold HTTP in 15.16 / 23.22 / 26.10 ms across 32 samples, with warm HTTP at 0.25 / 0.36 / 0.39 ms. Supervisor adoption took 23.01 ms after a stop and 19.66 ms after SIGKILL, one trial each.
+
+[Direct Go](benchmarks/runtime/results/ubuntu-aws-go.jsonl) measured 18.66 / 28.94 / 100.59 ms, compared with native at 1.43 / 1.82 / 3.62 ms. [Direct Rust](benchmarks/runtime/results/ubuntu-aws-rust.jsonl) measured 16.27 / 20.59 / 27.60 ms, compared with native at 1.36 / 1.41 / 1.52 ms. Both median differences again exceeded the target. The 100.59 ms Go maximum merits further sampling. Runner and measurement paths differ, so the supervisor result cannot establish a speedup over the underlying OCI command.
+
+| [Fleet](benchmarks/runtime/results/ubuntu-aws-fleet.jsonl) | Supervisor PSS (KiB) | App PSS (KiB) | Total tracked PSS (KiB) | Remaining task cgroups |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,535 | 5,756 | 7,291 | 0 |
+| 10 | 1,499 | 13,324 | 14,823 | 0 |
+| 50 | 1,743 | 47,180 | 48,923 | 0 |
+
 #### One supervisor on a 1 GiB VPS-sized guest
 
 [Clean Debian 13 run](benchmarks/runtime/results/debian-clean-fleet.jsonl) on Linux 6.12.121+deb13-amd64, two emulated QEMU CPUs, 1 GiB RAM, no swap, systemd cgroups v2, crun 1.31. No Docker, Podman or conmon. A single Rust service handles all registered apps in each row. The 6,352,896-byte prepared root is shared. Each HTTP process has a separate generation, namespaces, socket and verified resource limits. One observation per size, all values in KiB except the last column.

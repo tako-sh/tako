@@ -57,7 +57,7 @@ def prepare_apps(work, count):
     return tasks
 
 
-def control(work, supervisor, task, op=b"?"):
+def control(work, supervisor, task, op=b"?") -> int | None:
     with socket.socket(socket.AF_UNIX) as conn:
         conn.settimeout(30)
         conn.connect(str(work / "control"))
@@ -67,7 +67,7 @@ def control(work, supervisor, task, op=b"?"):
         conn.sendall(op + task.name.encode("ascii"))
         if op == b"A":
             check(conn.recv(1) == b"+", f"activation failed for {task.name}")
-            return
+            return None
         with conn.makefile("rb") as stream:
             line = stream.readline(32)
         check(line.endswith(b"\n") and line[:-1].isdigit(), "invalid task status")
