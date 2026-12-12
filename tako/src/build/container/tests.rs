@@ -56,6 +56,61 @@ fn go_builds_http_and_worker_in_linux_and_copies_assets_and_selected_files() {
     assert!(dockerfile.ends_with("CMD [\"./web\"]\n"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn generated_image_collects_runtime_files_like_input_staging() {
+    let project = TempDir::new().unwrap();
+    let staged = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let config = TakoToml::parse(
+        "[build]\ninclude = [' **/*.sql ', '!skip.sql', 'docs/*.txt', 'data/', 'empty/**']",
+    )
+    .unwrap();
+    let dockerfile = recipe(BuildAdapter::Go, "web")
+        .render(project.path(), Path::new(""), &config)
+        .unwrap();
+    // Simulate files written by build stages after the Dockerfile was rendered.
+    let files = [
+        ("schema.sql", true),
+        ("sql/one/two/migration.sql", true),
+        ("sql/with spaces\nand newlines.sql", true),
+        ("skip.sql", false),
+        ("sql/skip.sql", false),
+        ("docs/readme.txt", true),
+        ("docs/nested/readme.txt", false),
+        ("data/a/b.json", true),
+        ("data/a/skip.sql", false),
+        ("node_modules/vendor/schema.sql", false),
+        ("unrelated.txt", false),
+    ];
+    for (name, _) in files {
+        let path = project.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, name).unwrap();
+    }
+    fs::write(project.path().join(".gitignore"), "*.txt\n*.sql\n").unwrap();
+    crate::build::copy_build_files(project.path(), staged.path(), &config.build.include).unwrap();
+    let args = dockerfile
+        .lines()
+        .filter_map(|line| line.strip_prefix("RUN "))
+        .map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
+        .find(|args| args.get(3).is_some_and(|arg| arg == "include"))
+        .unwrap();
+    assert_eq!(args[4], "/out");
+    let status = std::process::Command::new(&args[0])
+        .args(&args[1..4])
+        .arg(out.path())
+        .args(&args[5..])
+        .current_dir(project.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    for (name, expected) in files {
+        assert_eq!(staged.path().join(name).is_file(), expected, "{name}");
+        assert_eq!(out.path().join(name).is_file(), expected, "{name}");
+    }
+}
+
 #[test]
 fn stages_and_commands_preserve_argument_boundaries_without_dockerfile_injection() {
     let root = TempDir::new().unwrap();

@@ -29,6 +29,48 @@ pub(crate) struct ImageRecipe {
     pub programs: std::collections::BTreeSet<String>,
 }
 
+// Match files after the build, including generated files. The builder images
+// provide Git. Use an empty worktree so only build.include supplies rules,
+// independent of any project .gitignore files or user-level excludes.
+const COLLECT_INCLUDES: &str = r#"out=$1
+shift
+rules=$(mktemp -d)
+trap 'rm -rf -- "$rules"' EXIT
+git init -q --template= "$rules"
+printf '%s\n' "$@" > "$rules/.gitignore"
+find . -name node_modules -prune -o -type f -print0 > "$rules/files"
+git -C "$rules" -c core.excludesFile=/dev/null check-ignore --no-index --stdin -z < "$rules/files" > "$rules/matches" || test "$?" = 1
+xargs -0 -r cp --parents -t "$out" -- < "$rules/matches""#;
+
+// Staging checks a file before checking its parent directories. Git usually
+// stops at a matched directory, hiding later exceptions such as !private.sql.
+// Keep traversing directories and treat parent matches as fallback rules.
+fn include_rules(patterns: &[String]) -> Result<Vec<String>, String> {
+    let mut rules = Vec::new();
+    let mut files = Vec::new();
+    for pattern in patterns {
+        let pattern = pattern.trim();
+        if pattern.contains(['\n', '\r']) {
+            return Err("Each build.include entry must be a single glob line".into());
+        }
+        if pattern.starts_with('#') {
+            continue;
+        }
+        let (prefix, path) = pattern
+            .strip_prefix('!')
+            .map_or(("", pattern), |path| ("!", path));
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let anywhere = if path.contains('/') { "" } else { "**/" };
+        rules.push(format!("{prefix}{anywhere}{path}/**"));
+        if !pattern.ends_with('/') {
+            files.push(pattern.to_owned());
+        }
+    }
+    rules.extend(files);
+    rules.push("!*/".into());
+    Ok(rules)
+}
+
 struct Dockerfile(String);
 
 impl Dockerfile {
@@ -190,8 +232,11 @@ impl ImageRecipe {
                 pattern,
             ]);
         }
-        for pattern in &config.build.include {
-            file.run(&["sh", "-ec", r#"find . -name node_modules -prune -o -type f \( -path "./$1" -o -path "./$1/*" \) -exec cp --parents -t /out -- {} +"#, "include", pattern]);
+        if !config.build.include.is_empty() {
+            let rules = include_rules(&config.build.include)?;
+            let mut args = vec!["sh", "-ec", COLLECT_INCLUDES, "include", "/out"];
+            args.extend(rules.iter().map(String::as_str));
+            file.run(&args);
         }
         for root in &self.assets {
             file.run(&[
