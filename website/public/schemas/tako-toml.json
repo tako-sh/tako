@@ -9,7 +9,9 @@
           "type": "string"
         }
       },
-      "required": ["storage"],
+      "required": [
+        "storage"
+      ],
       "type": "object"
     },
     "BuildConfig": {
@@ -76,7 +78,9 @@
           "type": "string"
         }
       },
-      "required": ["run"],
+      "required": [
+        "run"
+      ],
       "type": "object"
     },
     "ChannelsConfig": {
@@ -88,7 +92,9 @@
           "type": "string"
         }
       },
-      "required": ["db"],
+      "required": [
+        "db"
+      ],
       "type": "object"
     },
     "ComposeConfig": {
@@ -100,7 +106,9 @@
           "type": "string"
         }
       },
-      "required": ["file"],
+      "required": [
+        "file"
+      ],
       "type": "object"
     },
     "ContainerOptions": {
@@ -174,7 +182,10 @@
           "type": "integer"
         }
       },
-      "required": ["uid", "gid"],
+      "required": [
+        "uid",
+        "gid"
+      ],
       "type": "object"
     },
     "DatabaseResourceConfig": {
@@ -192,7 +203,10 @@
       "additionalProperties": false,
       "description": "Deploy environment from `[envs.<name>]`. Use either `route` or `routes`, not both. Put environment variables in `[vars.<name>]`.",
       "not": {
-        "required": ["route", "routes"]
+        "required": [
+          "route",
+          "routes"
+        ]
       },
       "properties": {
         "backup": {
@@ -281,7 +295,9 @@
       "additionalProperties": false,
       "properties": {
         "formats": {
-          "default": ["webp"],
+          "default": [
+            "webp"
+          ],
           "description": "Allowed output formats.",
           "items": {
             "$ref": "#/$defs/OutputFormat"
@@ -296,7 +312,9 @@
           "type": "array"
         },
         "qualities": {
-          "default": [75],
+          "default": [
+            75
+          ],
           "description": "Allowed output qualities, from 1 to 100.",
           "items": {
             "format": "uint8",
@@ -315,7 +333,13 @@
           "type": "array"
         },
         "sizes": {
-          "default": [320, 640, 960, 1200, 1920],
+          "default": [
+            320,
+            640,
+            960,
+            1200,
+            1920
+          ],
           "description": "Allowed output widths in pixels.",
           "items": {
             "format": "uint32",
@@ -328,7 +352,10 @@
       "type": "object"
     },
     "OutputFormat": {
-      "enum": ["avif", "webp"],
+      "enum": [
+        "avif",
+        "webp"
+      ],
       "type": "string"
     },
     "ServerWorkflows": {
@@ -364,15 +391,26 @@
       "type": "object"
     },
     "SourceIpMode": {
-      "enum": ["auto", "direct", "cloudflare-proxy", "trusted-proxy"],
+      "enum": [
+        "auto",
+        "direct",
+        "cloudflare-proxy",
+        "trusted-proxy"
+      ],
       "type": "string"
     },
     "SslProvider": {
-      "enum": ["letsencrypt", "cloudflare"],
+      "enum": [
+        "letsencrypt",
+        "cloudflare"
+      ],
       "type": "string"
     },
     "StorageProvider": {
-      "enum": ["local", "s3"],
+      "enum": [
+        "local",
+        "s3"
+      ],
       "type": "string"
     },
     "StorageResourceConfig": {
@@ -410,7 +448,11 @@
     },
     "VarValue": {
       "description": "Converted to a process-env string. TOML datetimes are also accepted.",
-      "type": ["string", "number", "boolean"]
+      "type": [
+        "string",
+        "number",
+        "boolean"
+      ]
     },
     "WorkflowWorkerConfig": {
       "additionalProperties": false,
@@ -454,7 +496,12 @@
         "retention": {
           "default": "184d",
           "description": "When finished workflow runs and their saved steps become eligible for cleanup: a positive whole number followed by `s`, `m`, `h`, or `d`, such as `\"30d\"`, or `\"forever\"`. Defaults to `\"184d\"`.",
-          "examples": ["184d", "30d", "1h", "forever"],
+          "examples": [
+            "184d",
+            "30d",
+            "1h",
+            "forever"
+          ],
           "pattern": "^(forever|\\+?[0-9]+[smhd])$",
           "type": "string"
         },
@@ -487,7 +534,9 @@
           "type": "string"
         }
       },
-      "required": ["db"],
+      "required": [
+        "db"
+      ],
       "type": "object"
     }
   },
@@ -501,10 +550,14 @@
         "additionalProperties": {
           "anyOf": [
             {
-              "required": ["route"]
+              "required": [
+                "route"
+              ]
             },
             {
-              "required": ["routes"]
+              "required": [
+                "routes"
+              ]
             }
           ]
         },
@@ -515,7 +568,9 @@
     }
   },
   "if": {
-    "required": ["compose"]
+    "required": [
+      "compose"
+    ]
   },
   "properties": {
     "app_root": {
@@ -612,8 +667,14 @@
       "type": "string"
     },
     "preset": {
-      "description": "Runtime-local preset alias such as `vite`, `tanstack-start`, or `nextjs`. Provides `main` and `assets` defaults.",
-      "examples": ["vite", "tanstack-start", "nextjs"],
+      "description": "Runtime-local preset alias such as `vite` or `tanstack-start`. Provides `main` and `assets` defaults.",
+      "examples": [
+        "vite",
+        "tanstack-start"
+      ],
+      "not": {
+        "pattern": "^\\s*(node|nextjs)\\s*(@.*)?$"
+      },
       "pattern": "^[^:/]*\\S[^:/]*$",
       "type": "string"
     },
@@ -622,9 +683,13 @@
       "type": "string"
     },
     "runtime": {
-      "description": "Production image runtime. Use `bun`, `node`, `go`, or `rust` without a version suffix.",
-      "examples": ["bun", "node", "go", "rust"],
-      "pattern": "^\\s*(bun|node|go|rust)\\s*$",
+      "description": "Production image runtime. Use `bun`, `go`, or `rust` without a version suffix. For Node.js, set `container` to a Dockerfile path instead.",
+      "examples": [
+        "bun",
+        "go",
+        "rust"
+      ],
+      "pattern": "^\\s*(bun|go|rust)\\s*$",
       "type": "string"
     },
     "schemas": {
@@ -701,10 +766,14 @@
           "not": {
             "anyOf": [
               {
-                "required": ["route"]
+                "required": [
+                  "route"
+                ]
               },
               {
-                "required": ["routes"]
+                "required": [
+                  "routes"
+                ]
               }
             ]
           }

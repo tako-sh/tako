@@ -42,26 +42,28 @@ App names are DNS-compatible. They use lowercase letters, numbers, and hyphens, 
 | Field       | Type     | Purpose                                                                                                                                                                                                                                                                                     |
 | ----------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`      | string   | Stable app identity. Must be DNS-friendly lowercase letters, numbers, and hyphens.                                                                                                                                                                                                          |
-| `runtime` | string | Select `bun`, `node`, `go`, or `rust` for a generated production image. |
-| `preset`    | string   | Runtime-local preset alias such as `vite`, `tanstack-start`, or `nextjs`.                                                                                                                                                                                                                   |
-| `main` | string | Entrypoint override. For Rust, use the Cargo binary name. |
+| `runtime`   | string   | Select `bun`, `go`, or `rust` for a generated production image. For [Node.js](/fetch-handler/) use `container`.                                                                                                                                                                             |
+| `preset`    | string   | Runtime-local preset alias such as `vite` or `tanstack-start` for Bun.                                                                                                                                                                                                                      |
+| `main`      | string   | Entrypoint override. For Rust, use the Cargo binary name.                                                                                                                                                                                                                                   |
 | `app_root`  | string   | JS channels, presence, stores, and workflows root, relative to `tako.toml`. Defaults to `src`; use `.` for root-level files.                                                                                                                                                                |
 | `schemas`   | string[] | External `tako-schema.json` files or HTTP(S) URLs. File paths are relative to `tako.toml` and may refer to sibling apps with `..`. Defaults to `[]`. `tako gen` compiles them into native types. Remote sources are pinned in `tako-schema.lock`; refresh with `tako gen --update-schemas`. |
 | `dev`       | array    | Custom `tako dev` command. Overrides preset and runtime defaults unless a CLI command is passed.                                                                                                                                                                                            |
-| `start` | array | Program and arguments to start in a generated image. |
-| `assets`    | array    | Additional asset directories merged into deployed `public/`.                                                                                                                                                                                                                                |
+| `start`     | array    | Program and arguments to start in a generated image.                                                                                                                                                                                                                                        |
+| `assets`    | array    | Additional directories merged into `/tako-public` in a generated image.                                                                                                                                                                                                                     |
 | `container` | string   | Container file path for container releases.                                                                                                                                                                                                                                                 |
 | `release`   | string   | One-shot command run on the leader server before rolling update.                                                                                                                                                                                                                            |
 
 `image = "registry/name:tag"` selects a prebuilt container image. `container`, `image`, and `[compose]` are mutually exclusive.
 
-`[container_options]` supports `port` (default 3000), `sdk` (default true), `health_path` (default `/status`), optional `health_host` for plain images, `data_dir` (default `/tako/data`), optional `user = { uid = 1000, gid = 1000 }`, `secret_env = ["DATABASE_URL"]`, `command = ["arg"]`, and `entrypoint = "/program"`. Paths must be absolute, non-root paths without parent traversal. Options require `container` or `image`. See [Container releases](/docker/).
+`[container_options]` supports `port` (default 3000), `sdk` (default true), `health_path` (default `/status`), optional `health_host` for plain images, `data_dir` (default `/tako/data`), optional `user = { uid = 1000, gid = 1000 }`, `secret_env = ["DATABASE_URL"]`, `command = ["arg"]`, and `entrypoint = "/program"`. Paths must be absolute, non-root paths without parent traversal. Use these options with a standalone image. See [Container releases](/docker/).
 
 `[compose]` accepts only `file`, inside the app directory. A Compose project is an application group; services with `x-tako` are apps, and services without it remain ordinary services. Put per-app routes in `services.<name>.x-tako.envs.<environment>` in Compose, using `route` or `routes` and optional `source_ip`. Group environments in `tako.toml` keep deployment settings and cannot define routes. Tako infers app ports from Compose exposure or image `EXPOSE` and uses Docker health checks. Each environment targets one server. See [Docker Compose](/docker-compose/) for networking, volumes, and update behavior.
 
 With `container`, `image`, or `[compose]`, the image or Compose service defines the startup command. Include all required files in each image.
 
-For generated images, `start` selects a program inside the image. Specify each argument separately.
+For generated images, `start` selects a program inside the image. Specify each argument separately. For a Bun fetch handler, set `main` and leave `start` unset so the SDK starts the HTTP server.
+
+For a script that starts its own HTTP server, `start = ["bun", "server.ts"]` and `start = ["bun", "run", "server.ts"]` compile the script directly. Additional arguments are passed to the executable. Use a Dockerfile for package scripts such as `bun run start`, Bun runtime flags or other commands that require a JavaScript interpreter.
 
 ## Routes And Environments
 
@@ -148,11 +150,11 @@ cwd = "apps/web"
 run = "bun run build"
 ```
 
-Use `[build]` for a simple build or `[[build_stages]]` for multiple stages. Build stage precedence is `[[build_stages]]`, then `[build]`, then the runtime default. JS defaults run the runtime lane's build script when present. Go defaults build `app`, and also `worker` when `cmd/worker/main.go` exists.
+Use `[build]` for a simple build or `[[build_stages]]` for multiple stages. Build stage precedence is `[[build_stages]]`, then `[build]`, then the runtime default. Bun runs the package’s `build` script when present before compiling the production executable. Go builds `app`, and also `worker` when `cmd/worker/main.go` exists.
 
 Set `[build].include` in either build mode to package private runtime files such as `migrations/**`. Include globs are relative to the project root and apply after all stages run. With `[[build_stages]]`, set commands and exclusions on the individual stages. Each stage accepts `name`, `cwd`, `install`, `run`, and `exclude`, and requires a non-empty `run`.
 
-Install JavaScript dependencies in the workspace before deploying. Use an explicit `install` command in the build or stage when it needs a separate dependency setup.
+The Bun build stage installs dependencies with `bun install --frozen-lockfile` using the nearest `bun.lock` or `bun.lockb`. Set `install` in the build or a stage to supply a different installation command. The [generated image](/deployment/#generated-images) omits the Bun CLI and `node_modules`. Included files retain their project-relative paths under `/app`.
 
 Simple `[build].cwd` must stay inside the project. Multi-stage `cwd` can use `..` for monorepos but cannot escape the source workspace.
 
@@ -300,7 +302,7 @@ For an image worker, `run` names a program in the image followed by literal argu
 
 `retention` controls when finished workflow runs and their saved steps become eligible for cleanup. It defaults to `"184d"`, covering six calendar months; set `"forever"` to keep them. Use a positive whole number followed by `s`, `m`, `h`, or `d`, such as `"1h"` or `"30d"`. Cleanup is best effort and runs in bounded batches while the workflow runtime is active. Pending and running workflows are never pruned. Set retention only in the app's `[workflows]` section, not in a per-server worker group.
 
-Tako supervises a separate worker pool per group. JavaScript images discover groups from workflow definitions. Go images can include a worker from `cmd/worker`.
+Tako supervises a separate worker pool per group. Generated Bun images discover groups from workflow definitions and use the compiled SDK worker by default. Go images can include a worker from `cmd/worker`. For a Dockerfile or registry image, configure `run` with the worker executable and arguments.
 
 Worker settings resolve in this order, from lowest to highest priority: defaults (`workers = 0`, `concurrency = 10`), `[workflows]`, `[workflows.<group>]`, `[servers.<server>.workflows]`, and `[servers.<server>.workflows.<group>]`. Set `workers = 0` to start a worker on demand and scale it to zero after 300 seconds idle. A positive count sets the number of processes to start for that group. `concurrency` sets how many runs each worker can handle at once. Group and server names follow the app-name rules.
 

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::super::manifest::normalize_main_path;
-use crate::build::{BuildAdapter, PresetGroup, js};
+use crate::build::{BUN_APP, BuildAdapter, ImageRecipe, js};
 use crate::config::TakoToml;
 use tako_core::container::ContainerWorker;
 
@@ -10,6 +10,8 @@ const DEFAULT_WORKER: &str = "default";
 
 pub(super) struct Roles {
     pub hook: Option<Vec<String>>,
+    /// Source path consumed only by the Bun build stage.
+    pub bun_hook: Option<String>,
     pub workers: BTreeMap<String, ContainerWorker>,
     pub server_workers: BTreeMap<String, BTreeMap<String, ContainerWorker>>,
 }
@@ -44,29 +46,31 @@ pub(super) fn resolve(
     let mut hook = super::super::resolve_release_command(config, env)
         .map(|command| shlex::split(&command).ok_or("Invalid quoting in release command"))
         .transpose()?;
+    let mut bun_hook = None;
     if runtime == BuildAdapter::Bun
-        && let Some(args) = &mut hook
-        && let Some(program) = args.first()
-        && matches!(
+        && let Some(program) = hook.as_mut().and_then(|args| args.first_mut())
+    {
+        if matches!(
             Path::new(program).extension().and_then(|ext| ext.to_str()),
             Some("ts" | "tsx" | "js" | "mjs" | "mts" | "cjs" | "cts" | "jsx")
-        )
-    {
-        let path = normalize_main_path(program, "release")?;
-        args.splice(..1, ["bun".into(), "./.tako-release.mjs".into(), path]);
+        ) {
+            bun_hook = Some(normalize_main_path(program, "release")?);
+            *program = BUN_APP.into();
+        } else if ImageRecipe::requires_js_runtime(program) {
+            return Err(format!(
+                "Generated Bun images do not include `{program}`. Set `release` to the hook file directly (e.g. `migrate.ts`) or use a Dockerfile."
+            ));
+        }
     }
     let mut groups = BTreeSet::new();
     let workflow_dir = js::js_app_root_dir(app, config.js_app_root()).join("workflows");
-    let fallback = if runtime.preset_group() == PresetGroup::Js && workflow_dir.is_dir() {
+    let fallback = if runtime == BuildAdapter::Bun && workflow_dir.is_dir() {
         groups.extend(
             tako_workflows::workflow_lanes_from_dir(&workflow_dir, 0, 10)
                 .into_iter()
                 .map(|lane| lane.name),
         );
-        Some(vec![
-            runtime.id().into(),
-            format!("./.tako-sdk/{}-worker.mjs", runtime.id()),
-        ])
+        Some(vec![BUN_APP.into()])
     } else if runtime == BuildAdapter::Go && app.join("cmd/worker/main.go").is_file() {
         groups.insert(DEFAULT_WORKER.to_string());
         Some(vec!["./worker".into()])
@@ -117,6 +121,12 @@ pub(super) fn resolve(
                         format!("Configure workflows.{group}.run with an executable in the image")
                     })?
                     .to_vec();
+                if runtime == BuildAdapter::Bun
+                    && let Some(program) = command.first()
+                    && ImageRecipe::requires_js_runtime(program)
+                {
+                    return Err(format!("Generated Bun images do not include `{program}`. Remove the `run` override for workflow group '{group}' to use the compiled SDK worker or use a Dockerfile."));
+                }
                 Ok((
                     group,
                     ContainerWorker {
@@ -143,6 +153,7 @@ pub(super) fn resolve(
     }
     Ok(Roles {
         hook,
+        bun_hook,
         workers,
         server_workers,
     })

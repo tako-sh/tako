@@ -3,8 +3,18 @@ use std::path::{Component, Path, PathBuf};
 
 /// Paths that must never be copied verbatim, including via build.include.
 pub fn excluded(path: &Path) -> bool {
+    let mut cargo_home = false;
     path.components().any(|component| {
         if let Component::Normal(name) = component {
+            if cargo_home
+                && matches!(
+                    name.to_str(),
+                    Some("registry" | "git" | "credentials" | "credentials.toml")
+                )
+            {
+                return true;
+            }
+            cargo_home = name == ".cargo";
             matches!(
                 name.to_str(),
                 Some(
@@ -98,7 +108,14 @@ fn copy_inputs(
         .hidden(false)
         .require_git(false)
         .filter_entry(move |entry| {
-            !entry.path().starts_with(&destination)
+            // A directory named target can also be project source. Only
+            // prune directories with Cargo's build/cache markers.
+            let cargo_output = entry.file_name() == "target"
+                && entry.file_type().is_some_and(|kind| kind.is_dir())
+                && (entry.path().join(".rustc_info.json").is_file()
+                    || entry.path().join("CACHEDIR.TAG").is_file());
+            !cargo_output
+                && !entry.path().starts_with(&destination)
                 && entry.path().strip_prefix(&walk_root).is_ok_and(|relative| {
                     // Ancestors are filtered before reaching this leaf. Only
                     // regular files can enter the dedicated Yarn sanitizer.
@@ -146,11 +163,42 @@ mod tests {
             "packages/app/.yarnrc.yml",
             ".docker/config.json",
             ".aws/credentials",
+            ".cargo/credentials",
+            "apps/service/.cargo/credentials.toml",
+            ".cargo/registry/src/download.rs",
+            ".cargo/git/checkouts/project/Cargo.toml",
             ".tako/secrets",
         ] {
             assert!(excluded(Path::new(file)), "{file}");
         }
         assert!(!excluded(Path::new("app/.dockerignore")));
+        assert!(!excluded(Path::new("app/.cargo/config.toml")));
+        assert!(!excluded(Path::new("app/src/registry/lib.rs")));
+    }
+
+    #[test]
+    fn filters_local_cargo_state_but_preserves_project_settings_and_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        let output = temp.path().join("context");
+        for name in [
+            ".cargo/config.toml",
+            ".cargo/git/db/index",
+            ".cargo/registry/src/lib.rs",
+            ".cargo/credentials.toml",
+            "app/target/CACHEDIR.TAG",
+            "app/target/release/app",
+            "app/src/target/mod.rs",
+        ] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "test").unwrap();
+        }
+        copy_selected(&root, &output, &[PathBuf::new()]).unwrap();
+        assert!(output.join(".cargo/config.toml").is_file());
+        assert!(output.join("app/src/target/mod.rs").is_file());
+        assert_eq!(std::fs::read_dir(output.join(".cargo")).unwrap().count(), 1);
+        assert!(!output.join("app/target").exists());
     }
 
     #[test]

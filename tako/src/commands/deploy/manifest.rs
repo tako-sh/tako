@@ -145,7 +145,7 @@ fn resolve_js_preset_main_for_project(
     runtime_adapter: BuildAdapter,
     preset_main: &str,
 ) -> Option<String> {
-    if !matches!(runtime_adapter, BuildAdapter::Bun | BuildAdapter::Node) {
+    if runtime_adapter != BuildAdapter::Bun {
         return None;
     }
 
@@ -422,7 +422,7 @@ mod tests {
         };
         let resolved = resolve_deploy_main(
             temp.path(),
-            BuildAdapter::Node,
+            BuildAdapter::Bun,
             &config,
             Some("preset-default.ts"),
         )
@@ -435,7 +435,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let resolved = resolve_deploy_main(
             temp.path(),
-            BuildAdapter::Node,
+            BuildAdapter::Bun,
             &TakoToml::default(),
             Some("./dist/server/entry.mjs"),
         )
@@ -446,7 +446,7 @@ mod tests {
     #[test]
     fn resolve_deploy_main_errors_when_tako_and_preset_main_are_missing() {
         let temp = TempDir::new().unwrap();
-        let err = resolve_deploy_main(temp.path(), BuildAdapter::Node, &TakoToml::default(), None)
+        let err = resolve_deploy_main(temp.path(), BuildAdapter::Bun, &TakoToml::default(), None)
             .unwrap_err();
         assert!(
             err.contains("Set `main` in tako.toml or preset `main`"),
@@ -461,7 +461,7 @@ mod tests {
             main: Some("../outside.js".to_string()),
             ..Default::default()
         };
-        let err = resolve_deploy_main(temp.path(), BuildAdapter::Node, &config, None).unwrap_err();
+        let err = resolve_deploy_main(temp.path(), BuildAdapter::Bun, &config, None).unwrap_err();
         assert!(
             err.contains("must not contain '..'"),
             "unexpected error: {err}"
@@ -475,7 +475,7 @@ mod tests {
             main: Some("  ".to_string()),
             ..Default::default()
         };
-        let err = resolve_deploy_main(temp.path(), BuildAdapter::Node, &config, None).unwrap_err();
+        let err = resolve_deploy_main(temp.path(), BuildAdapter::Bun, &config, None).unwrap_err();
         assert!(err.contains("main is empty"), "unexpected error: {err}");
     }
 
@@ -484,7 +484,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let err = resolve_deploy_main(
             temp.path(),
-            BuildAdapter::Node,
+            BuildAdapter::Bun,
             &TakoToml::default(),
             Some("../outside.js"),
         )
@@ -519,28 +519,12 @@ mod tests {
 
         let resolved = resolve_deploy_main(
             temp.path(),
-            BuildAdapter::Node,
+            BuildAdapter::Bun,
             &TakoToml::default(),
             Some("index.js"),
         )
         .unwrap();
 
         assert_eq!(resolved, "src/index.js");
-    }
-
-    #[test]
-    fn resolve_deploy_main_applies_index_fallback_for_node() {
-        let temp = TempDir::new().unwrap();
-        std::fs::write(temp.path().join("index.ts"), "export {};\n").unwrap();
-
-        let resolved = resolve_deploy_main(
-            temp.path(),
-            BuildAdapter::Node,
-            &TakoToml::default(),
-            Some("src/index.ts"),
-        )
-        .unwrap();
-
-        assert_eq!(resolved, "index.ts");
     }
 }

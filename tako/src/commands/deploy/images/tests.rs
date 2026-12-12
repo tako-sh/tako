@@ -1,4 +1,5 @@
 use super::*;
+use crate::build::BUN_APP;
 use tempfile::TempDir;
 
 #[test]
@@ -133,7 +134,10 @@ fn promoted_generated_image_retains_preset_only_assets() {
     .unwrap();
     let project = TempDir::new().unwrap();
     let app = project.path();
-    let mut config = TakoToml::parse("runtime='bun'\npreset='tanstack-start@abc1234'").unwrap();
+    let mut config = TakoToml::parse(
+        "runtime='bun'\npreset='tanstack-start@abc1234'\nrelease='migrate.ts example'",
+    )
+    .unwrap();
     let preset = super::super::config::resolve_build_preset_ref(app, &config).unwrap();
     let adapter =
         super::super::config::resolve_effective_build_adapter(app, &config, &preset).unwrap();
@@ -171,22 +175,72 @@ fn promoted_generated_image_retains_preset_only_assets() {
     .unwrap();
     assert_eq!(manifest.container_image.as_deref(), Some(digest.as_str()));
     assert_eq!(manifest.public_dir.as_deref(), Some("/tako-public"));
+    assert_eq!(manifest.hook.unwrap(), [BUN_APP, "example"]);
+}
+
+#[tokio::test]
+async fn bun_sdk_roles_share_the_compiled_binary_and_preserve_hook_arguments() {
+    let app = TempDir::new().unwrap();
+    let workflows = app.path().join("src/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("notify.ts"),
+        r#"export default defineWorkflow("notify", { worker: "email", handler: async () => {} });"#,
+    )
+    .unwrap();
+    let config = TakoToml::parse(
+        r#"
+runtime = "bun"
+main = "index.ts"
+app_root = "src"
+release = "production.ts"
+[envs.staging]
+route = "staging.example.com"
+release = "./scripts/migrate.ts 'one two' --dry-run"
+[servers.lax.workflows]
+run = ["./worker"]
+"#,
+    )
+    .unwrap();
+    let roles = roles::resolve(&config, app.path(), "staging", BuildAdapter::Bun).unwrap();
+    let recipe = generated_recipe(&config, app.path(), "bun", BuildAdapter::Bun, &roles)
+        .await
+        .unwrap();
+    assert_eq!(recipe.bun_hook.as_deref(), Some("scripts/migrate.ts"));
+    assert_eq!(roles.hook.unwrap(), [BUN_APP, "one two", "--dry-run"]);
+    assert_eq!(roles.workers["default"].command, [BUN_APP]);
+    assert_eq!(roles.workers["email"].command, [BUN_APP]);
+    assert_eq!(roles.server_workers["lax"]["email"].command, ["./worker"]);
+    assert_eq!(recipe.programs, ["./worker".into()].into());
 }
 
 #[test]
-fn bun_release_hook_uses_the_sdk_with_literal_arguments() {
+fn generated_bun_rejects_commands_requiring_an_interpreter_in_the_image() {
     let app = TempDir::new().unwrap();
-    let config = TakoToml::parse("runtime='bun'\nrelease='scripts/migrate.ts example'").unwrap();
-    let manifest = roles::resolve(&config, app.path(), "production", BuildAdapter::Bun).unwrap();
-    assert_eq!(
-        manifest.hook.unwrap(),
-        [
-            "bun",
-            "./.tako-release.mjs",
-            "scripts/migrate.ts",
-            "example"
-        ]
-    );
+    for source in [
+        "release='bun run migrate'",
+        "[workflows]\nrun=['node', 'worker.js']",
+        "[servers.lax.workflows]\nrun=['/usr/local/bin/bun', 'worker.ts']",
+    ] {
+        let config = TakoToml::parse(source).unwrap();
+        let resolve = |runtime| roles::resolve(&config, app.path(), "production", runtime);
+        assert!(
+            resolve(BuildAdapter::Bun)
+                .err()
+                .unwrap()
+                .contains("Dockerfile")
+        );
+        assert!(resolve(BuildAdapter::Unknown).is_ok());
+    }
+}
+
+#[test]
+fn bun_hook_paths_are_restricted_to_the_project() {
+    let app = TempDir::new().unwrap();
+    for path in ["../migrate.ts", "/migrate.js"] {
+        let config = TakoToml::parse(&format!("release='{path}'")).unwrap();
+        assert!(roles::resolve(&config, app.path(), "production", BuildAdapter::Bun).is_err());
+    }
 }
 
 #[tokio::test]

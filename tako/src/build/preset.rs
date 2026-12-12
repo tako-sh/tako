@@ -110,6 +110,12 @@ pub(super) fn embedded_group_manifest_content(path: &str) -> Option<&'static str
     }
 }
 
+// A cached or pinned manifest can predate the removal of Node.js presets.
+pub(crate) fn is_node_preset(alias: &str) -> bool {
+    let name = alias.split_once('@').map_or(alias, |(name, _)| name).trim();
+    matches!(name.rsplit('/').next(), Some("node" | "nextjs"))
+}
+
 pub(super) fn parse_group_manifest_preset_definitions(
     path: &str,
     content: &str,
@@ -129,7 +135,7 @@ pub(super) fn parse_group_manifest_preset_definitions(
             continue;
         };
         let trimmed = name.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || is_node_preset(trimmed) {
             continue;
         }
         let main = preset_table
@@ -179,7 +185,7 @@ fn parse_official_alias_preset_content(
         return parse_group_preset_content(path, content, preset_name);
     }
     if BuildAdapter::from_id(alias).is_some() {
-        // Base runtime presets (bun, node, go) may not have a section in
+        // Base runtime presets (bun, go) may not have a section in
         // the presets file — they use runtime defaults instead.
         return match parse_group_preset_content(path, content, alias) {
             Ok(preset) => Ok(preset),
@@ -324,7 +330,6 @@ mod tests {
             official_alias_to_path("javascript/tanstack-start"),
             "presets/javascript.toml"
         );
-        assert_eq!(official_alias_to_path("node"), "presets/javascript.toml");
         assert_eq!(official_alias_to_path("go"), "presets/go.toml");
     }
 
@@ -349,17 +354,22 @@ mod tests {
     }
 
     #[test]
-    fn embedded_javascript_group_manifest_includes_nextjs() {
-        let preset = parse_official_alias_preset_content(
-            "javascript/nextjs",
-            "presets/javascript.toml",
-            embedded_group_manifest_content("presets/javascript.toml")
-                .expect("embedded javascript manifest should exist"),
-        )
-        .expect("embedded javascript manifest should parse nextjs preset");
-        assert_eq!(preset.name, "nextjs");
-        assert_eq!(preset.main.as_deref(), Some(".next/tako-entry.mjs"));
-        assert_eq!(preset.dev, vec!["next", "dev"]);
+    fn node_presets_are_unavailable_even_from_stale_manifests() {
+        let path = "presets/javascript.toml";
+        let stale = "[node]\n[nextjs]\n[vite]\n";
+        assert_eq!(
+            parse_group_manifest_preset_names(path, stale).unwrap(),
+            ["vite"]
+        );
+        for alias in ["node", "nextjs", "javascript/nextjs@abc1234"] {
+            assert!(
+                parse_preset_reference(alias)
+                    .unwrap_err()
+                    .contains("Dockerfile")
+            );
+        }
+        let embedded = embedded_group_manifest_content(path).unwrap();
+        assert!(!embedded.contains("[nextjs]"));
     }
 
     #[test]
@@ -371,14 +381,14 @@ dev = ["vite", "dev"]
 
         let error = parse_resolved_preset_from_content(
             &PresetReference::OfficialAlias {
-                name: "javascript/nextjs".to_string(),
+                name: "javascript/missing".to_string(),
                 commit: None,
             },
             "presets/javascript.toml",
             fetched_content,
         )
-        .expect_err("fetched manifest should not contain nextjs");
-        assert!(error.contains("Preset 'nextjs' was not found"));
+        .expect_err("fetched manifest should reject a missing preset");
+        assert!(error.contains("Preset 'missing' was not found"));
     }
 
     #[test]
@@ -443,24 +453,6 @@ assets = ["dist/client"]
         assert_eq!(preset.name, "tanstack-start");
         assert_eq!(preset.main.as_deref(), Some("dist/server/tako-entry.mjs"));
         assert_eq!(preset.assets, vec!["dist/client"]);
-    }
-
-    #[test]
-    fn nextjs_preset_parses_from_group_manifest() {
-        let content = r#"
-[nextjs]
-main = ".next/tako-entry.mjs"
-dev = ["next", "dev"]
-"#;
-        let preset = parse_official_alias_preset_content(
-            "javascript/nextjs",
-            "presets/javascript.toml",
-            content,
-        )
-        .unwrap();
-        assert_eq!(preset.name, "nextjs");
-        assert_eq!(preset.main.as_deref(), Some(".next/tako-entry.mjs"));
-        assert_eq!(preset.dev, vec!["next", "dev"]);
     }
 
     #[test]
@@ -615,7 +607,7 @@ dev = ["bunx", "--bun", "vite", "dev"]
     }
 
     #[test]
-    fn parse_and_validate_preset_collects_multiple_runtime_overrides() {
+    fn parse_and_validate_preset_ignores_removed_runtime_overrides() {
         let raw = r#"
 dev = ["vite", "dev"]
 
@@ -626,7 +618,7 @@ dev = ["bunx", "--bun", "vite", "dev"]
 dev = ["npm", "run", "dev"]
 "#;
         let preset = parse_preset(raw).unwrap();
-        assert_eq!(preset.runtime_overrides.len(), 2);
+        assert_eq!(preset.runtime_overrides.len(), 1);
         assert_eq!(
             preset.runtime_overrides.get("bun").unwrap().dev,
             vec![
@@ -636,10 +628,7 @@ dev = ["npm", "run", "dev"]
                 "dev".to_string(),
             ]
         );
-        assert_eq!(
-            preset.runtime_overrides.get("node").unwrap().dev,
-            vec!["npm".to_string(), "run".to_string(), "dev".to_string()],
-        );
+        assert!(!preset.runtime_overrides.contains_key("node"));
     }
 
     #[test]

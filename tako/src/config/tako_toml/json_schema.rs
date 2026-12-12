@@ -109,15 +109,16 @@ pub(super) fn generate() -> Value {
         "schemas": merge(string_array("External `tako-schema.json` files or HTTP(S) URLs. File paths are relative to `tako.toml`. `tako gen` compiles them into native types."), json!({ "default": [] })),
         "runtime": {
             "type": "string",
-            "pattern": "^\\s*(bun|node|go|rust)\\s*$",
-            "description": "Production image runtime. Use `bun`, `node`, `go`, or `rust` without a version suffix.",
-            "examples": ["bun", "node", "go", "rust"],
+            "pattern": "^\\s*(bun|go|rust)\\s*$",
+            "description": "Production image runtime. Use `bun`, `go`, or `rust` without a version suffix. For Node.js, set `container` to a Dockerfile path instead.",
+            "examples": ["bun", "go", "rust"],
         },
         "preset": {
             "type": "string",
             "pattern": "^[^:/]*\\S[^:/]*$",
-            "description": "Runtime-local preset alias such as `vite`, `tanstack-start`, or `nextjs`. Provides `main` and `assets` defaults.",
-            "examples": ["vite", "tanstack-start", "nextjs"],
+            "not": { "pattern": "^\\s*(node|nextjs)\\s*(@.*)?$" },
+            "description": "Runtime-local preset alias such as `vite` or `tanstack-start`. Provides `main` and `assets` defaults.",
+            "examples": ["vite", "tanstack-start"],
         },
         "main": {
             "type": "string",

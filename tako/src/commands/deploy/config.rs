@@ -204,10 +204,11 @@ pub(super) fn resolve_build_adapter(
         .filter(|value| !value.is_empty())
     {
         return BuildAdapter::from_id(adapter_override).ok_or_else(|| {
-            format!(
-                "Invalid runtime '{}'; expected one of: bun, node, go, rust",
-                adapter_override
-            )
+            if adapter_override == "node" {
+                format!("Invalid runtime 'node'. {}", crate::build::NODE_DOCKER_HINT)
+            } else {
+                format!("Invalid runtime '{adapter_override}'. Expected bun, go or rust.")
+            }
         });
     }
 

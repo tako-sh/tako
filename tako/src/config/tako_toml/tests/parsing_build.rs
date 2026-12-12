@@ -356,10 +356,10 @@ run = "bun run build"
 #[test]
 fn test_parse_runtime() {
     let toml = r#"
-runtime = "node"
+runtime = "bun"
 "#;
     let config = TakoToml::parse(toml).unwrap();
-    assert_eq!(config.runtime, Some("node".to_string()));
+    assert_eq!(config.runtime, Some("bun".to_string()));
 }
 
 #[test]

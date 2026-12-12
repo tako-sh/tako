@@ -1,11 +1,11 @@
 ---
 title: Container Workflows
-description: "Run a Tako workflow worker from the same image as a container app, configure its explicit command, and understand the v0 socket and process limits."
+description: "Run workflow workers from the same image as your HTTP app and configure commands, concurrency, and worker groups."
 ---
 
-This page covers standalone container releases. In a Docker Compose group, workers are Compose services marked `sdk: true`; see [Compose workflows](/docker-compose/#channels-and-workflows).
+This page covers standalone Dockerfile and registry images. Generated Bun images bundle the SDK worker in `/usr/local/bin/tako-app`, and generated Go images can include `cmd/worker`. Compose groups run workers as separate services marked `sdk: true`. See [Compose workflows](/docker-compose/#channels-and-workflows).
 
-A container release can run a separate workflow process from the same image. The worker has its own entrypoint and receives the internal socket it needs to talk to Tako's workflow engine. The HTTP container does not receive that socket in v0. Both receive the app data directory, mounted at `container_options.data_dir` (`/tako/data` by default) with `TAKO_DATA_DIR` set to that path.
+Tako starts a separate container for each worker process using the same image as the HTTP app. Both receive the internal socket and app data directory when SDK support is enabled. The directory defaults to `/tako/data`. Set `container_options.data_dir` to change it and read `TAKO_DATA_DIR` in the app.
 
 ## Configure one worker command
 
@@ -29,17 +29,17 @@ run = ["/app/worker"]
 
 </CodeGroup>
 
-Keep your production environment routes and servers in the same config. JavaScript definitions must be in the configured `app_root` (default `src`) and copied into the image. A Go worker must register handlers before `RunWorker`; see [Workflows](/workflows/). The Rust SDK currently has no workflow authoring/worker API; use a separate supported worker when needed.
+Keep your production routes and servers in the same config. The JavaScript example needs Bun and the installed SDK in the final image. For Node.js use `run = ["node", "/app/node_modules/tako.sh/dist/entrypoints/node-worker.mjs"]`. Copy JavaScript definitions into the image under `app_root` (default `src`). A Go worker must register handlers before `RunWorker`. See [Workflows](/workflows/). The Rust SDK currently has no workflow authoring or worker API.
 
 Include the executable and its dependencies in the image. For the Go multi-stage [Dockerfile](/dockerfile/), build `./cmd/worker` into `/out/worker` and copy it to `/app/worker` in the final stage. The HTTP image command remains unchanged; Tako overrides the worker container's entrypoint with `run[0]` and passes the remaining arguments.
 
 ## Know the boundaries
 
-In v0, one container release supports one configured workflow `run` command across the base and named workflow groups. Worker counts and concurrency values accepted by config do not currently control production supervision. The worker still follows the scale-to-zero workflow lifecycle.
+Workers require `container_options.sdk = true`, the default. Set `run` for a named group when it needs a different command. Use `workers` and `concurrency` to [configure each group](/tako-toml/#workflows).
 
 Workflow state lives in a hosted database that every server of the environment shares. A single-server network gets one on deploy; on a larger network, create one with `tako db create` and set `[envs.<env>.workflows].db`. See [workflow storage](/workflows/#storage-and-multiple-servers).
 
-An HTTP container's inability to access the internal socket also affects enqueue/signal calls from that process. Do not infer HTTP-to-worker RPC availability merely because the image contains both executables.
+SDK-enabled HTTP containers can enqueue workflows and send signals over `/run/tako/internal.sock`.
 
 ## Verify
 

@@ -7,13 +7,13 @@ Tako is a local CLI plus a server runtime. The CLI owns project config, local de
 
 ## Main Pieces
 
-| Piece         | Role                                                                                                                                                      |
-| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tako`        | Local CLI for init, dev, deploy, logs, releases, scale, delete, servers, secrets, credentials, storage, databases, and generated files.                   |
-| `tako-server` | Remote runtime with a Pingora proxy, TLS, app supervision, state storage, database backups, logs, metrics, and management APIs.                           |
-| SDKs          | Runtime helpers for JavaScript/TypeScript (`tako.sh`), Go (`tako.sh`), and Rust (`tako`).                                                                 |
-| `tako.toml`   | App identity, runtime, routes, environments, builds, storage bindings, backups, SSL, source-IP policy, workflows, and server targets.                     |
-| Presets       | Framework defaults for entrypoints, asset roots, and dev commands. Built-ins currently include Vite, TanStack Start, and Next.js for JavaScript runtimes. |
+| Piece         | Role                                                                                                                                    |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `tako`        | Local CLI for init, dev, deploy, logs, releases, scale, delete, servers, secrets, credentials, storage, databases, and generated files. |
+| `tako-server` | Remote runtime with a Pingora proxy, TLS, app supervision, state storage, database backups, logs, metrics, and management APIs.         |
+| SDKs          | Runtime helpers for JavaScript/TypeScript (`tako.sh`), Go (`tako.sh`), and Rust (`tako`).                                               |
+| `tako.toml`   | App identity, runtime, routes, environments, builds, storage bindings, backups, SSL, source-IP policy, workflows, and server targets.   |
+| Presets       | Framework defaults for entrypoints, asset roots, and dev commands. Bun includes Vite and TanStack Start presets.                        |
 
 ## Local Development
 
@@ -31,7 +31,7 @@ Deploys build locally and roll out on every mapped server:
 
 1. Validate config, routes, server targets, secrets, storage credentials, SSL credentials, channel/presence/store/workflow storage requirements, and backup settings.
 2. Resolve the source root, app subdirectory, runtime, preset, entrypoint, assets, variables, and release command.
-3. Build images on the client or CI runner for each distinct Linux platform.
+3. Build images on the client or CI runner for each distinct Linux platform. Generated Bun, Go and Rust images compile the app in the build stage.
 4. Transfer images and the release manifest over signed HTTPS.
 5. Ask each server to verify and import the images or pull their registry references.
 6. Run the configured `release` command once on the leader server, if present.

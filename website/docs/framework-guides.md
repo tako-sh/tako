@@ -9,10 +9,10 @@ Choose the page matching the existing application. Keep its router and business 
 
 | Application                   | Guide                              | Integration                                                          |
 | ----------------------------- | ---------------------------------- | -------------------------------------------------------------------- |
-| Next.js                       | [Next.js](/nextjs/)                | `withTako()` and the `nextjs` preset                                 |
+| Next.js                       | [Next.js](/nextjs/)                | `withTako()` and a Node.js Dockerfile                                |
 | React TanStack Start          | [TanStack Start](/tanstack-start/) | Tako Vite plugin and the `tanstack-start` preset                     |
 | Other Vite application        | [Vite](/vite/)                     | Dev readiness and explicitly verified fetch-compatible server output |
-| Plain Bun or Node.js HTTP app | [Fetch Handlers](/fetch-handler/)  | Web Request/Response handler and SDK entrypoint                      |
+| Plain Bun or Node.js HTTP app | [Fetch Handlers](/fetch-handler/)  | SDK fetch handler in a generated Bun image or Node.js Dockerfile     |
 | Go standard library           | [Go net/http](/go-http/)           | `tako.ListenAndServe(http.Handler)`                                  |
 | Gin                           | [Gin](/gin/)                       | Pass the Gin engine to the Go SDK                                    |
 | Echo                          | [Echo](/echo/)                     | Pass the Echo application to the Go SDK                              |
@@ -23,7 +23,7 @@ For an image-based release, use the [Docker section](/docker/). A Dockerfile cha
 
 ## Pick a preset first
 
-Built-in JavaScript presets are `nextjs`, `tanstack-start`, and `vite`. Vite provides a development command. Go and Rust applications can use generated production images.
+Bun apps can use the `tanstack-start` and `vite` presets. Vite provides a development command. For Node.js, including Next.js, supply a Dockerfile and a local development command.
 
 See [Presets](/presets/) for defaults. A framework being built with Vite does not establish that its server output implements the fetch contract. For frameworks not listed here, inspect and adapt their actual server exports or listener integration before choosing `main`.
 

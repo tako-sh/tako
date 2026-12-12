@@ -1,5 +1,5 @@
 use super::schema::*;
-use crate::build::BuildAdapter;
+use crate::build::{BuildAdapter, NODE_DOCKER_HINT};
 use crate::config::error::{ConfigError, Result};
 use std::path::{Component, Path};
 
@@ -46,6 +46,11 @@ impl TakoToml {
         }
         if let Some(preset) = &self.preset {
             let trimmed = preset.trim();
+            if crate::build::is_node_preset(trimmed) {
+                return Err(ConfigError::Validation(format!(
+                    "Unsupported preset '{trimmed}'. {NODE_DOCKER_HINT}"
+                )));
+            }
             if trimmed.starts_with("github:") {
                 return Err(ConfigError::Validation(
                     "github preset references are not supported; use official aliases only."
@@ -71,10 +76,14 @@ impl TakoToml {
                     "runtime cannot be empty".to_string(),
                 ));
             }
+            if trimmed == "node" || trimmed.starts_with("node@") {
+                return Err(ConfigError::Validation(format!(
+                    "Unsupported runtime '{trimmed}'. {NODE_DOCKER_HINT}"
+                )));
+            }
             if BuildAdapter::from_id(trimmed).is_none() {
                 return Err(ConfigError::Validation(
-                    "runtime must be one of: bun, node, go, rust (without a version suffix)"
-                        .to_string(),
+                    "runtime must be one of: bun, go, rust (without a version suffix)".to_string(),
                 ));
             }
         }

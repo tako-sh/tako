@@ -282,13 +282,28 @@ runtime = "python"
     let err = TakoToml::parse(unknown).unwrap_err();
     assert!(
         err.to_string()
-            .contains("runtime must be one of: bun, node, go")
+            .contains("runtime must be one of: bun, go, rust")
     );
 
-    for runtime in ["bun@1.4.4", "node@26", "go@1.26", "bun@"] {
+    for runtime in ["bun@1.4.4", "go@1.26", "bun@"] {
         let err = TakoToml::parse(&format!("runtime = {runtime:?}")).unwrap_err();
         assert!(err.to_string().contains("without a version suffix"));
     }
+}
+
+#[test]
+fn node_and_nextjs_require_a_dockerfile() {
+    for config in [
+        r#"runtime = "node""#,
+        r#"runtime = "node@26""#,
+        r#"preset = "node""#,
+        r#"preset = "nextjs""#,
+        r#"preset = "nextjs@0123456""#,
+    ] {
+        let error = TakoToml::parse(config).unwrap_err().to_string();
+        assert!(error.contains("container = \"Dockerfile\""), "{error}");
+    }
+    TakoToml::parse(r#"container = "Dockerfile""#).unwrap();
 }
 
 #[test]

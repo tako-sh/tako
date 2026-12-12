@@ -19,6 +19,12 @@ Package name: `tako.sh`
 
 The `tako.sh` package's named exports include the `tako` runtime object, definition helpers (`defineChannel`, `definePresence`, `defineStore`, `defineWorkflow`), the workflow `signal` function, `TakoError`, public image helpers, storage types, and types (`InferChannel`, `InferStore`, `InferWorkflowPayload`, `TakoErrorCode`, `TakoErrorReason`, `EnqueueOptions`, `WorkflowOpts`). Browser-safe clients are exported from `tako.sh/client`; React hooks are exported from `tako.sh/react`. There is no `Tako` global — definitions are plain ES modules that you import where you use them.
 
+## Production images
+
+With `runtime = "bun"`, Tako compiles the SDK and your fetch handler ahead of time into `/usr/local/bin/tako-app`. It also bundles workflow definitions and the selected JavaScript or TypeScript release hook. The final image omits the Bun CLI and `node_modules`. Use `[build].include` for files read from disk at runtime.
+
+For Node.js, supply a [Dockerfile](../../website/docs/fetch-handler.mdx) with Node and `tako.sh` installed. Start a fetch handler with `node node_modules/tako.sh/dist/entrypoints/node-server.mjs src/index.js`. Set `container = "Dockerfile"` in `tako.toml` and give `tako dev` an explicit local command.
+
 ## Install
 
 ```bash
@@ -384,14 +390,14 @@ On dev (`vite dev`), the plugin:
 - binds Vite to `127.0.0.1:$PORT` with `strictPort: true` when `PORT` is provided
 - routes Vite-process `console.*`, stdout, and stderr through structured Tako app log events under `tako dev`
 
-Deploy entry resolution uses `main` from `tako.toml`, then the runtime manifest field (`package.json` `main` for JavaScript), then the preset.
+For a generated Bun image, Tako resolves the entry from `tako.toml` (`main`), then `package.json` (`main`), then the preset.
 For Vite apps, point `tako.toml main` at the generated wrapper, for example:
 
 ```toml
 main = "dist/server/tako-entry.mjs"
 ```
 
-If your app uses Vite or another JS workspace tool behind package scripts, keep using this plugin. Tako's JS defaults run the runtime lane's `dev` / `build` scripts, so those scripts are the right place to call `vp`, `turbo`, or similar tools.
+In a generated Bun image, the default build runs the package's `build` script before compiling the entrypoint. For a custom local command, set `dev` in `tako.toml` and keep the Vite plugin enabled for readiness.
 
 ## Next.js Adapter
 
@@ -433,12 +439,13 @@ On build, the adapter:
 
 The generated wrapper prefers `.next/standalone/server.js` when it exists. If Next does not emit standalone output for the current build pipeline, the wrapper falls back to spawning `next start` against the built `.next/` directory.
 
-For Tako projects using the `nextjs` preset, the generated deploy entrypoint is:
+Build with `next build` inside a Node.js Dockerfile. Include the generated wrapper, the standalone output and the installed SDK in the final image. Start the wrapper through the SDK.
 
-```toml
-preset = "nextjs"
-# main defaults to .next/tako-entry.mjs
+```dockerfile
+CMD ["node", "node_modules/tako.sh/dist/entrypoints/node-server.mjs", ".next/tako-entry.mjs"]
 ```
+
+See the [Next.js guide](../../website/docs/nextjs.md) for configuration and local development.
 
 ## Build and Test
 

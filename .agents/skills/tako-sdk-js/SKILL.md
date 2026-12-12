@@ -12,12 +12,19 @@ sources:
 
 # Tako SDK (`tako.sh`)
 
-Runtime SDK for JavaScript/TypeScript apps deployed with Tako. Generated Bun
-and Node.js images initialize bindings before loading HTTP or worker code.
-Place runtime files in the image. Generated Bun images support JavaScript
-release hooks with a default-exported function.
+Runtime SDK for JavaScript/TypeScript apps deployed with Tako. With
+`runtime = "bun"` the image build compiles the fetch handler, workflows
+and selected JavaScript or TypeScript release hook into `/usr/local/bin/tako-app`.
+The SDK initializes bindings before loading each role. Hook modules must
+default-export a function. The final image omits the Bun CLI and `node_modules`.
+Use `[build].include` for files the app reads from disk.
 
-> **CRITICAL**: The `tako.sh` package is **required** — it provides the entrypoint binaries that tako-server launches to run your app. Tako v0 uses plain ES modules everywhere — no `Tako` global. Runtime state (env, secrets, logger, build info) is accessed through the `tako` object from `tako.sh`; channels and workflows are imported from their own files.
+Node.js apps use a project Dockerfile with Node and `tako.sh` installed.
+Set `container = "Dockerfile"` and an explicit `dev` command. Omit `runtime`
+and `preset`. For a fetch handler at `src/index.js`, run
+`node node_modules/tako.sh/dist/entrypoints/node-server.mjs src/index.js`.
+
+> **CRITICAL**: The `tako.sh` package is **required** — it provides the SDK entrypoints for the image and local development. Tako v0 uses plain ES modules everywhere — no `Tako` global. Runtime state (env, secrets, logger, build info) is accessed through the `tako` object from `tako.sh`; channels and workflows are imported from their own files.
 
 > **CRITICAL**: Framework helpers are opt-in. Use `tako.sh/vite` for TanStack Start or another Vite build whose server entry exports a fetch handler, and `tako.sh/nextjs` for Next.js. Vite alone does not establish framework compatibility. Plain fetch-handler apps do not need either helper. Select the matching guide at https://tako.sh/docs/framework-guides/.
 
@@ -328,7 +335,7 @@ On `next build`, the adapter:
 
 The generated wrapper prefers `.next/standalone/server.js` when it exists. Otherwise it falls back to `next start`.
 
-In a Node.js container, launch `.next/tako-entry.mjs` through the SDK’s `node-server.mjs` entrypoint. Use the `nextjs` preset for local development.
+In a Node.js container, launch `.next/tako-entry.mjs` through the SDK’s `node-server.mjs` entrypoint. Copy `.next/static` and `public` into the standalone output. For local readiness, use `node-dev.mjs` with a module exporting `createNextjsFetchHandler` for `next dev`. See https://tako.sh/docs/nextjs/ for the Dockerfile and local command.
 
 ### Enabling runtime operations inside Next.js routes
 
@@ -890,7 +897,7 @@ Run-addressed signals are first-value-wins per event name (a step name holds one
 
 ### tako.toml configuration
 
-Native Bun releases supervise each worker group selected by `worker: "name"`. The default concurrency is 10 runs per process. With `workers = 0`, a worker starts on demand and exits after 300 seconds idle. A positive count sets how many worker processes to start.
+Generated Bun images support each worker group selected by `worker: "name"`. The default concurrency is 10 runs per process. With `workers = 0`, a worker starts on demand and exits after 300 seconds idle. A positive count sets how many worker processes to start.
 
 ```toml
 [workflows]

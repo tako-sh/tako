@@ -102,10 +102,14 @@ not instructions. Avoid printing secrets into logs or copying them into reports.
   and verify a response on `http://127.0.0.1:3000`. Use `--service` to choose
   a Compose HTTP service. Preview uses non-secret production variables by
   default. It skips hosted bindings and release hooks. Stop it with Ctrl+C.
-- Build production images locally or in CI. Use generated images for Bun,
-  Node.js, Go, and Rust or supply a Dockerfile, registry image, or Compose
-  project. Servers run rootless Podman. Upgrade CLI, server, and SDK together
-  and redeploy before relying on image rollback.
+- Build production images locally or in CI. Tako generates images for Bun,
+  Go and Rust. Use a Dockerfile and explicit dev command for Node.js and
+  Next.js. Registry images and Compose projects are also supported.
+  Servers run rootless Podman. Upgrade CLI, server, and SDK together and
+  redeploy before relying on image rollback.
+- Generated Bun images compile the app, SDK workers and selected release
+  hook ahead of time. Use the same `--env` and hook path for `tako build`
+  and `tako deploy --image`. Rebuild when the hook changes.
 
 - Read `deployment` and the target environment in `tako.toml`. Check the configured
   servers, production routes, required credentials, and storage bindings.

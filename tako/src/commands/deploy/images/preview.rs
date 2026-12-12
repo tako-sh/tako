@@ -15,7 +15,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
-use super::{BuildAdapter, PresetGroup, TakoToml, build_manifest_env_vars, output};
+use super::{BuildAdapter, TakoToml, build_manifest_env_vars, output};
 use crate::commands::project_context;
 
 #[derive(Debug, clap::Args)]
@@ -114,8 +114,12 @@ impl PreviewOptions {
             (tag.as_str(), staged.runtime)
         };
         let mut defaults = std::collections::HashMap::new();
-        if runtime.preset_group() == PresetGroup::Js {
+        if runtime == BuildAdapter::Bun {
             defaults.insert("TAKO_APP_ROOT".into(), config.js_app_root().into());
+            defaults.insert(
+                tako_core::container::TAKO_RELEASE_ROLE.into(),
+                "http".into(),
+            );
         }
         let mut vars = build_manifest_env_vars(
             config.get_merged_vars(&self.env),

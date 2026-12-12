@@ -5,7 +5,8 @@ use std::path::{Component, Path, PathBuf};
 use super::BuildAdapter;
 use crate::config::TakoToml;
 
-mod javascript;
+mod bun;
+mod runtime;
 mod rust;
 
 // Multi-platform indexes shared with the documented SDK Dockerfiles and CI.
@@ -15,12 +16,13 @@ const RUST: &str =
     "rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85";
 const SLIM: &str =
     "debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e";
-const NODE: &str =
-    "node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f";
 const BUN: &str =
     "oven/bun:1@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18";
 
+pub(crate) const BUN_APP: &str = "/usr/local/bin/tako-app";
+
 pub(crate) struct ImageRecipe {
+    pub bun_hook: Option<String>,
     pub runtime: BuildAdapter,
     pub main: String,
     pub assets: Vec<String>,
@@ -44,17 +46,25 @@ impl Dockerfile {
         self.exec("RUN", argv);
     }
 
-    fn stage(&mut self, directory: &str, command: &str) {
+    fn stage(&mut self, runtime: BuildAdapter, directory: &str, command: &str) {
         // The script is deliberately a shell program, but is always passed as
         // one argument. Newlines cannot inject another Dockerfile instruction.
-        self.run(&[
-            "sh",
-            "-ec",
-            r#"cd "$1" && exec sh -ec "$2""#,
-            "stage",
-            directory,
-            command,
-        ]);
+        let run = if runtime == BuildAdapter::Rust {
+            rust::CARGO_RUN
+        } else {
+            "RUN"
+        };
+        self.exec(
+            run,
+            &[
+                "sh",
+                "-ec",
+                r#"cd "$1" && exec sh -ec "$2""#,
+                "stage",
+                directory,
+                command,
+            ],
+        );
     }
 }
 
@@ -84,15 +94,15 @@ impl ImageRecipe {
     ) -> Result<String, String> {
         let app = context.join(relative);
         let directory = workdir(relative, None)?;
-        let (base, runtime) = match self.runtime {
-            BuildAdapter::Go => (GO, SLIM),
-            BuildAdapter::Rust => (RUST, SLIM),
-            BuildAdapter::Bun => (BUN, BUN),
-            BuildAdapter::Node => (NODE, NODE),
+        let base = match self.runtime {
+            BuildAdapter::Go => GO,
+            BuildAdapter::Rust => RUST,
+            BuildAdapter::Bun => BUN,
             BuildAdapter::Unknown => return Err("Use a Dockerfile for this runtime".into()),
         };
         let mut file = Dockerfile(format!("FROM {base} AS build\nWORKDIR /app\n"));
-        if self.runtime == BuildAdapter::Node || self.runtime == BuildAdapter::Bun {
+        let bun = self.runtime == BuildAdapter::Bun;
+        if bun {
             file.line("RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ git ca-certificates");
         }
         if self.runtime == BuildAdapter::Go
@@ -111,16 +121,15 @@ impl ImageRecipe {
             file.line("COPY go.mod go.sum ./");
             file.run(&["go", "mod", "download"]);
         }
-        let js = matches!(self.runtime, BuildAdapter::Bun | BuildAdapter::Node);
         let custom_install = if config.build_stages.is_empty() {
             config.build.install.is_some()
         } else {
             config.build_stages.iter().any(|s| s.install.is_some())
         };
-        let dependencies_first = js
+        let dependencies_first = bun
             && relative.as_os_str().is_empty()
             && !custom_install
-            && javascript::dependency_layer(&mut file, context, self.runtime);
+            && bun::dependency_layer(&mut file, context);
         if !dependencies_first {
             file.line("COPY . .");
         }
@@ -131,25 +140,20 @@ impl ImageRecipe {
             "ENV TAKO_APP_DIR={}",
             serde_json::to_string(&directory).unwrap()
         ));
-        let manager = if js && !custom_install {
-            Some(javascript::install(&mut file, context, &app, self.runtime)?)
-        } else {
-            None
-        };
+        if bun && !custom_install {
+            bun::install(&mut file, context, &app)?;
+        }
         if dependencies_first {
             file.line("COPY . .");
         }
-        let production_root = manager
-            .as_ref()
-            .map_or_else(|| "/app".to_owned(), |m| m.root.clone());
         let mut excludes = Vec::new();
         if config.build_stages.is_empty() {
             let cwd = workdir(relative, config.build.cwd.as_deref())?;
             if let Some(command) = &config.build.install {
-                file.stage(&cwd, command);
+                file.stage(self.runtime, &cwd, command);
             }
             if let Some(command) = &config.build.run {
-                file.stage(&cwd, command);
+                file.stage(self.runtime, &cwd, command);
             }
             excludes.extend(
                 config
@@ -162,25 +166,17 @@ impl ImageRecipe {
             for stage in &config.build_stages {
                 let cwd = workdir(relative, stage.cwd.as_deref())?;
                 if let Some(command) = &stage.install {
-                    file.stage(&cwd, command);
+                    file.stage(self.runtime, &cwd, command);
                 }
-                file.stage(&cwd, &stage.run);
+                file.stage(self.runtime, &cwd, &stage.run);
                 excludes.extend(stage.exclude.iter().map(|glob| (cwd.clone(), glob)));
             }
         }
         let default_build = config.build_stages.is_empty() && config.build.run.is_none();
         let mut command = config.start.clone();
         file.run(&["mkdir", "-p", "/out", "/tako-public"]);
-        if js {
-            javascript::finish(
-                &mut file,
-                self,
-                &app,
-                manager,
-                default_build,
-                &mut command,
-                config,
-            )?;
+        if bun {
+            bun::finish(&mut file, self, &app, default_build, &mut command, config)?;
         } else {
             self.compiled(&mut file, &app, context, default_build, &mut command)?;
         }
@@ -194,10 +190,8 @@ impl ImageRecipe {
                 pattern,
             ]);
         }
-        if !js {
-            for pattern in &config.build.include {
-                file.run(&["sh", "-ec", r#"find . -type f \( -path "./$1" -o -path "./$1/*" \) -exec cp --parents -t /out -- {} +"#, "include", pattern]);
-            }
+        for pattern in &config.build.include {
+            file.run(&["sh", "-ec", r#"find . -name node_modules -prune -o -type f \( -path "./$1" -o -path "./$1/*" \) -exec cp --parents -t /out -- {} +"#, "include", pattern]);
         }
         for root in &self.assets {
             file.run(&[
@@ -208,24 +202,12 @@ impl ImageRecipe {
                 root,
             ]);
         }
-        let nested_js = js && production_root != "/app";
-        if nested_js {
-            javascript::stage_linked_packages(&mut file, self.runtime, &production_root);
-        }
-        file.line(&format!("FROM {runtime} AS runtime"));
-        if js {
-            // Preserve workspace symlinks while omitting unrelated sibling projects.
-            let source = format!("{production_root}/");
-            file.exec("COPY --from=build", &[&source, &source]);
-            if nested_js {
-                file.line("COPY --from=build /out/linked/ /app/");
-            }
-            file.line(&format!("WORKDIR {directory}"));
-            file.line("ENV NODE_ENV=production");
-        } else {
-            file.line("RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*");
-            file.line("WORKDIR /app");
-            file.line("COPY --from=build /out/ /app/");
+        runtime::finish(&mut file, self.runtime);
+        file.line("WORKDIR /app");
+        file.line("COPY --from=build /out/ /app/");
+        if bun {
+            file.line("COPY --from=build /tako-bin/ /usr/local/bin/");
+            file.line("ENV NODE_ENV=production TAKO_RELEASE_ROLE=http");
         }
         if !self.assets.is_empty() {
             file.line("COPY --from=build /tako-public/ /tako-public/");
@@ -247,6 +229,7 @@ impl ImageRecipe {
         default_build: bool,
         command: &mut Vec<String>,
     ) -> Result<(), String> {
+        let mut cargo_bins = Vec::new();
         let mut executable = command
             .first()
             .map(|value| value.strip_prefix("./").unwrap_or(value).to_string())
@@ -256,23 +239,7 @@ impl ImageRecipe {
                 executable = "app".into();
             }
             validate_executable(&executable)?;
-            let name = rust::binary(context, app, &self.main)?;
-            file.run(&[
-                "cargo",
-                "build",
-                "--release",
-                "--locked",
-                "--bin",
-                &name,
-                "--target-dir",
-                "/cargo-output",
-            ]);
-            file.run(&[
-                "install",
-                "-D",
-                &format!("/cargo-output/release/{name}"),
-                &format!("/out/{executable}"),
-            ]);
+            cargo_bins.push(rust::binary(context, app, &self.main)?);
         } else {
             validate_executable(&executable)?;
             if default_build {
@@ -319,24 +286,10 @@ impl ImageRecipe {
                 && !path.contains('/')
                 && !app.join(path).exists()
             {
-                let name = rust::binary(context, app, path)?;
-                file.run(&[
-                    "cargo",
-                    "build",
-                    "--release",
-                    "--locked",
-                    "--bin",
-                    &name,
-                    "--target-dir",
-                    "/cargo-output",
-                ]);
-                file.run(&[
-                    "install",
-                    "-D",
-                    &format!("/cargo-output/release/{name}"),
-                    &format!("/out/{name}"),
-                ]);
-            } else if default_build
+                cargo_bins.push(rust::binary(context, app, path)?);
+                continue;
+            }
+            if default_build
                 && self.runtime == BuildAdapter::Go
                 && app.join("cmd").join(path).join("main.go").is_file()
             {
@@ -353,6 +306,9 @@ impl ImageRecipe {
                 file.run(&["cp", "--parents", "--", path, "/out/"]);
             }
             file.run(&["test", "-x", &format!("/out/{path}")]);
+        }
+        if !cargo_bins.is_empty() {
+            rust::compile(file, &cargo_bins, &executable);
         }
         file.run(&["test", "-x", &format!("/out/{executable}")]);
         if command.is_empty() {

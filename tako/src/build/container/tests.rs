@@ -4,6 +4,7 @@ use tempfile::TempDir;
 
 fn recipe(runtime: BuildAdapter, main: &str) -> ImageRecipe {
     ImageRecipe {
+        bun_hook: None,
         runtime,
         main: main.into(),
         assets: vec![],
@@ -32,7 +33,8 @@ fn cargo_workspace_selects_named_binary_and_requires_lockfile() {
     assert!(render("../admin").is_err());
     let dockerfile = render("admin").unwrap();
     assert!(dockerfile.contains("WORKDIR /app/services/web"));
-    assert!(dockerfile.contains(r#""--release","--locked","--bin","admin""#));
+    assert!(dockerfile.contains("cargo build --release --locked --target-dir /cargo-output"));
+    assert!(dockerfile.contains(r#""tako-cargo","app","--bin","admin""#));
     assert!(dockerfile.contains("COPY --from=build /out/ /app/"));
     assert!(dockerfile.ends_with("CMD [\"./app\"]\n"));
 }
@@ -52,80 +54,6 @@ fn go_builds_http_and_worker_in_linux_and_copies_assets_and_selected_files() {
     assert!(dockerfile.contains("COPY --from=build /tako-public/"));
     assert!(!dockerfile.contains("CGO_ENABLED=0"));
     assert!(dockerfile.ends_with("CMD [\"./web\"]\n"));
-}
-
-#[test]
-fn implicit_node_gyp_builds_copy_sources_before_install() {
-    for (runtime, lock, install) in [
-        (BuildAdapter::Node, "package-lock.json", "npm ci"),
-        (
-            BuildAdapter::Bun,
-            "bun.lock",
-            "bun install --frozen-lockfile",
-        ),
-    ] {
-        let temp = TempDir::new().unwrap();
-        let root = temp.path();
-        fs::write(root.join("package.json"), r#"{"name":"addon"}"#).unwrap();
-        fs::write(root.join(lock), "").unwrap();
-        let render = || {
-            recipe(runtime, "index.js")
-                .render(root, Path::new(""), &TakoToml::default())
-                .unwrap()
-        };
-        let plain = render();
-        assert!(plain.find(install).unwrap() < plain.find("COPY . .").unwrap());
-
-        fs::write(root.join("binding.gyp"), r#"{"targets":[]}"#).unwrap();
-        let native = render();
-        assert!(!native.contains("COPY package.json"));
-        assert!(native.find("COPY . .").unwrap() < native.find(install).unwrap());
-    }
-}
-
-#[test]
-fn javascript_installs_from_workspace_lock_and_uses_sdk_launcher() {
-    for (runtime, lock, install) in [
-        (
-            BuildAdapter::Bun,
-            "bun.lock",
-            "bun install --frozen-lockfile",
-        ),
-        (BuildAdapter::Node, "package-lock.json", "npm ci"),
-        (
-            BuildAdapter::Node,
-            "pnpm-lock.yaml",
-            "pnpm install --frozen-lockfile",
-        ),
-        (
-            BuildAdapter::Node,
-            "yarn.lock",
-            "yarn install --frozen-lockfile",
-        ),
-    ] {
-        let root = TempDir::new().unwrap();
-        let app = root.path().join("apps/web");
-        fs::create_dir_all(&app).unwrap();
-        fs::write(
-            app.join("package.json"),
-            r#"{"scripts":{"build":"echo build"}}"#,
-        )
-        .unwrap();
-        let render = || {
-            recipe(runtime, "dist/server.mjs").render(
-                root.path(),
-                Path::new("apps/web"),
-                &TakoToml::default(),
-            )
-        };
-        assert!(render().unwrap_err().contains("lockfile"));
-        fs::write(root.path().join(lock), "").unwrap();
-        let file = render().unwrap();
-        assert!(file.contains(install));
-        assert!(file.contains(r#""run","build""#));
-        assert!(file.contains(&format!("./.tako-sdk/{}-server.mjs", runtime.id())));
-        assert!(file.contains("ENV NODE_ENV=production"));
-    }
 }
 
 #[test]
@@ -152,7 +80,8 @@ run = "finish"
     assert_eq!(file.lines().filter(|l| l.starts_with("FROM ")).count(), 2);
     assert!(file.find("prepare").unwrap() < file.find("echo hello").unwrap());
     assert!(file.find("echo hello").unwrap() < file.find("finish").unwrap());
-    assert!(file.ends_with("CMD [\"bun\",\"entry file.ts\",\"$VAR\"]\n"));
+    assert!(file.contains(r#""--outfile=/tako-bin/tako-app","./entry file.ts""#));
+    assert!(file.ends_with("CMD [\"/usr/local/bin/tako-app\",\"$VAR\"]\n"));
     config.build_stages[0].cwd = Some("../../..".into());
     assert!(render(&config).unwrap_err().contains("workspace"));
 }
@@ -186,128 +115,203 @@ fn go_prefetch_requires_a_self_contained_module() {
 }
 
 #[test]
-fn bun_production_install_skips_project_hooks_but_builds_trusted_dependencies() {
-    let temp = TempDir::new().unwrap();
-    let root = temp.path();
-    let manifest = r#"{
-        "name":"app",
-        "scripts":{"postinstall":"test -f node_modules/dev/package.json"},
-        "dependencies":{"native":"file:./native"},
-        "devDependencies":{"dev":"file:./dev"},
-        "trustedDependencies":["native"]
-    }"#;
-    fs::write(root.join("package.json"), manifest).unwrap();
-    fs::create_dir(root.join("dev")).unwrap();
-    fs::write(
-        root.join("dev/package.json"),
-        r#"{"name":"dev","version":"1.0.0"}"#,
-    )
-    .unwrap();
-    fs::create_dir(root.join("native")).unwrap();
-    fs::write(
-        root.join("native/package.json"),
-        r#"{"name":"native","version":"1.0.0","scripts":{"postinstall":"touch compiled"}}"#,
-    )
-    .unwrap();
-    fs::write(root.join("bun.lock"), "").unwrap();
-    let file = recipe(BuildAdapter::Bun, "index.ts")
-        .render(root, Path::new(""), &TakoToml::default())
-        .unwrap();
-    let run = file
-        .lines()
-        .find(|line| line.contains("bun install --frozen-lockfile --production"))
-        .unwrap();
-    let args: Vec<String> = serde_json::from_str(run.strip_prefix("RUN ").unwrap()).unwrap();
-    assert_eq!(args[0], "bun");
-    assert_eq!(args[3], "/app");
-    assert!(!run.contains("--ignore-scripts"));
-    // Exercise the actual generated command where Bun is available. Everything
-    // is local to the fixture, including both dependencies.
-    fs::remove_file(root.join("bun.lock")).unwrap();
-    let mut bun = std::process::Command::new("bun");
-    bun.current_dir(root).args(["install", "--offline"]);
-    let first = match bun.status() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        result => result.unwrap(),
-    };
-    assert!(first.success());
-    assert!(
-        std::process::Command::new("bun")
-            .current_dir(root)
-            .args(&args[1..3])
-            .arg(root)
-            .arg(&args[4])
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(!root.join("node_modules/dev").exists());
-    assert!(root.join("node_modules/native/compiled").exists());
-    assert_eq!(
-        fs::read_to_string(root.join("package.json")).unwrap(),
-        manifest
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn nested_lockfile_preserves_only_linked_production_packages() {
-    use std::os::unix::fs::symlink;
-
-    let temp = TempDir::new().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    let app = root.join("web");
-    for dir in [
-        "web/node_modules",
-        "lib/node_modules/@org",
-        "shared",
-        "dev",
-        "unrelated",
-    ] {
-        fs::create_dir_all(root.join(dir)).unwrap();
-    }
-    fs::write(app.join("package-lock.json"), "{}").unwrap();
+fn bun_uses_builder_only_for_dependencies_and_compilation() {
+    let root = TempDir::new().unwrap();
+    let app = root.path().join("apps/web");
+    fs::create_dir_all(&app).unwrap();
     fs::write(
         app.join("package.json"),
-        r#"{"dependencies":{"local-lib":"file:../lib"},"devDependencies":{"tool":"file:../dev"}}"#,
+        r#"{"scripts":{"build":"build"}} "#,
     )
     .unwrap();
-    for dir in ["lib", "shared", "dev", "unrelated"] {
-        fs::write(root.join(dir).join("package.json"), "{}").unwrap();
-    }
-    // npm ci and npm prune leave only the production link. Its target may
-    // itself link to another local package through a scoped package name.
-    symlink("../../lib", app.join("node_modules/local-lib")).unwrap();
-    symlink("../../../shared", root.join("lib/node_modules/@org/shared")).unwrap();
-    let file = recipe(BuildAdapter::Node, "index.js")
-        .render(&root, Path::new("web"), &TakoToml::default())
+    let config = TakoToml::parse("[build]\ninclude=['migrations/input.txt']").unwrap();
+    let mut recipe = recipe(BuildAdapter::Bun, "dist/server.mjs");
+    recipe.bun_hook = Some("migrations/run.ts".into());
+    recipe.assets.push("public".into());
+    recipe.programs.insert("./worker".into());
+    let render = || recipe.render(root.path(), Path::new("apps/web"), &config);
+    assert!(render().unwrap_err().contains("lockfile"));
+    fs::write(root.path().join("bun.lock"), "").unwrap();
+    let file = render().unwrap();
+    let (build, runtime) = file
+        .split_once("FROM debian:bookworm-slim@sha256:")
         .unwrap();
+    assert!(build.starts_with("FROM oven/bun:"));
+    assert_eq!(build.matches("bun install --frozen-lockfile").count(), 1);
+    assert!(
+        build.find(r#"["bun","run","build"]"#).unwrap() < build.find("startBunRelease").unwrap()
+    );
+    assert!(build.contains("dist/server.mjs"));
+    assert!(build.contains("migrations/run.ts"));
+    assert!(build.contains("migrations/input.txt"));
+    assert!(build.contains("/out/worker"));
+    assert!(build.contains(r#""--compile","--bytecode","--format=esm","--target=bun""#));
+    assert_eq!(build.matches("--compile\"").count(), 1);
+    assert!(runtime.contains("COPY --from=build /out/ /app/"));
+    assert!(runtime.contains("COPY --from=build /tako-bin/ /usr/local/bin/"));
+    assert!(runtime.contains("COPY --from=build /tako-public/ /tako-public/"));
+    assert!(!runtime.contains("node_modules"));
+    assert!(!runtime.contains("COPY --from=build /app/"));
+    assert!(runtime.contains("TAKO_RELEASE_ROLE=http"));
+    assert!(runtime.ends_with("CMD [\"/usr/local/bin/tako-app\"]\n"));
+}
+
+#[test]
+fn bun_preserves_dependency_cache_without_skipping_implicit_native_builds() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join("package.json"), r#"{"name":"addon"}"#).unwrap();
+    fs::write(root.path().join("bun.lock"), "").unwrap();
+    let render = || {
+        recipe(BuildAdapter::Bun, "index.ts")
+            .render(root.path(), Path::new(""), &TakoToml::default())
+            .unwrap()
+    };
+    let plain = render();
+    let install = "bun install --frozen-lockfile";
+    assert!(plain.find(install).unwrap() < plain.find("COPY . .").unwrap());
+
+    fs::write(root.path().join("binding.gyp"), r#"{"targets":[]}"#).unwrap();
+    let native = render();
+    assert!(!native.contains("COPY package.json"));
+    assert!(native.find("COPY . .").unwrap() < native.find(install).unwrap());
+}
+
+#[test]
+fn custom_bun_http_scripts_keep_their_main_and_separate_sdk_hook() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join("bun.lock"), "").unwrap();
+    let mut recipe = recipe(BuildAdapter::Bun, "");
+    recipe.bun_hook = Some("release.ts".into());
+    let render = |start: &str| {
+        let config = TakoToml::parse(&format!("start={start}")).unwrap();
+        recipe.render(root.path(), Path::new(""), &config)
+    };
+    let file = render("['bun','run','http.ts','two words']").unwrap();
+    assert!(file.contains("--outfile=/tako-bin/tako-app"));
+    assert!(file.contains(r#""--outfile=/tako-bin/tako-http","./http.ts""#));
+    assert!(file.ends_with("CMD [\"/usr/local/bin/tako-http\",\"two words\"]\n"));
+    for start in [
+        "['bun','run','start']",
+        "['bun','--watch','app.ts']",
+        "['/usr/bin/node','app.js']",
+    ] {
+        assert!(render(start).unwrap_err().contains("Dockerfile"));
+    }
+}
+
+#[test]
+fn bun_compiler_generates_static_lazy_imports_for_every_sdk_role() {
+    let root = TempDir::new().unwrap();
+    for dir in [
+        "channels",
+        "presence",
+        "stores",
+        "network-handlers",
+        "workflows",
+    ] {
+        let directory = root.path().join("server").join(dir);
+        fs::create_dir_all(&directory).unwrap();
+        for name in ["entry.ts", "types.d.ts", "_ignored.ts"] {
+            fs::write(directory.join(name), "").unwrap();
+        }
+    }
+    fs::write(root.path().join("bun.lock"), "").unwrap();
+    fs::write(root.path().join("index.ts"), "").unwrap();
+    let config = TakoToml::parse("app_root='server'").unwrap();
+    let mut recipe = recipe(BuildAdapter::Bun, "index.ts");
+    recipe.bun_hook = Some("migrate.ts".into());
+    let file = recipe.render(root.path(), Path::new(""), &config).unwrap();
     let run = file
         .lines()
-        .find(|line| line.starts_with("RUN ") && line.contains("/out/linked"))
+        .find(|line| line.contains("startBunRelease"))
         .unwrap();
-    assert!(file.find("npm prune").unwrap() < file.find(run).unwrap());
-    assert!(file.contains("COPY --from=build /out/linked/ /app/"));
-    assert!(file.contains(r#"COPY --from=build ["/app/web/","/app/web/"]"#));
     let args: Vec<String> = serde_json::from_str(run.strip_prefix("RUN ").unwrap()).unwrap();
-    assert_eq!(&args[3..], &["/app", "/app/web", "/out/linked"]);
-    let out = temp.path().join("linked");
     let result = std::process::Command::new(&args[0])
-        .args(&args[1..3])
-        .arg(&root)
-        .arg(&app)
-        .arg(&out)
-        .current_dir(&app)
+        .args(&args[1..])
+        .current_dir(root.path())
         .status();
     match result {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         result => assert!(result.unwrap().success()),
     }
-    assert!(out.join("lib/package.json").is_file());
-    assert!(
-        out.join("lib/node_modules/@org/shared/package.json")
-            .is_file()
-    );
-    assert!(!out.join("unrelated").exists());
-    assert!(!out.join("dev").exists());
+    let entry = fs::read_to_string(root.path().join(".tako-release.generated.mjs")).unwrap();
+    assert!(entry.contains(r#"app: () => import("./index.ts")"#));
+    assert!(entry.contains(r#"hook: () => import("./migrate.ts")"#));
+    assert_eq!(entry.matches("entry.ts\")").count(), 5);
+    assert!(!entry.contains("types.d.ts"));
+    assert!(!entry.contains("_ignored"));
+}
+
+#[test]
+fn cargo_caches_only_git_and_registry_dependencies_across_rust_steps() {
+    let temp = TempDir::new().unwrap();
+    let app = temp.path();
+    fs::create_dir_all(app.join("src/bin")).unwrap();
+    fs::write(app.join("Cargo.lock"), "").unwrap();
+    fs::write(app.join("Cargo.toml"), "[package]\nname='web'").unwrap();
+    fs::write(app.join("src/main.rs"), "fn main() {}").unwrap();
+    fs::write(app.join("src/bin/worker.rs"), "fn main() {}").unwrap();
+    let mut recipe = recipe(BuildAdapter::Rust, "web");
+    recipe.programs.insert("./worker".into());
+    for (config, expected_steps) in [
+        (TakoToml::default(), 1),
+        (
+            TakoToml::parse("[build]\ninstall='cargo fetch --locked'\nrun='cargo build --locked'")
+                .unwrap(),
+            2,
+        ),
+    ] {
+        let file = recipe.render(app, Path::new(""), &config).unwrap();
+        let (builder, runtime) = file.split_once("FROM debian:").unwrap();
+        let steps = builder
+            .lines()
+            .filter(|line| line.contains("type=cache"))
+            .collect::<Vec<_>>();
+        assert_eq!(steps.len(), expected_steps);
+        if config.build.run.is_none() {
+            assert_eq!(builder.matches("cargo build --release --locked").count(), 1);
+            assert!(steps[0].contains(r#""--bin","web","--bin","worker""#));
+            assert!(steps[0].contains("trap 'rm -rf -- /cargo-output' EXIT"));
+            assert_eq!(
+                builder
+                    .lines()
+                    .filter(|line| line.contains("/cargo-output"))
+                    .count(),
+                1
+            );
+        } else {
+            assert!(!builder.contains("/cargo-output"));
+        }
+        for step in steps {
+            assert_eq!(step.matches("--mount=type=cache").count(), 2);
+            assert!(step.contains("target=/usr/local/cargo/registry,sharing=locked"));
+            assert!(step.contains("target=/usr/local/cargo/git,sharing=locked"));
+            assert!(step.contains("cargo"));
+        }
+        assert!(!runtime.contains("/usr/local/cargo"));
+        assert!(!runtime.contains("type=cache"));
+    }
+}
+
+#[test]
+fn rust_binary_output_path_is_a_positional_argument() {
+    let app = TempDir::new().unwrap();
+    fs::write(app.path().join("Cargo.lock"), "").unwrap();
+    fs::write(app.path().join("Cargo.toml"), "[package]\nname='web'").unwrap();
+    let output = "bin/web $(touch unexpected)";
+    let config = TakoToml {
+        start: vec![format!("./{output}")],
+        ..TakoToml::default()
+    };
+    let file = recipe(BuildAdapter::Rust, "web")
+        .render(app.path(), Path::new(""), &config)
+        .unwrap();
+    let step = file
+        .lines()
+        .find_map(|line| line.strip_prefix(rust::CARGO_RUN))
+        .unwrap();
+    let args: Vec<String> = serde_json::from_str(step).unwrap();
+    assert_eq!(&args[4..], &[output, "--bin", "web"]);
+    assert!(!args[2].contains(output));
+    assert!(args[2].contains(r#""/out/$entry""#));
 }

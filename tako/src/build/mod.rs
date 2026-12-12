@@ -12,7 +12,7 @@ pub mod schemas;
 mod workdir;
 
 pub use adapter::*;
-pub(crate) use container::ImageRecipe;
+pub(crate) use container::{BUN_APP, ImageRecipe};
 pub use executor::*;
 pub use inputs::*;
 pub use preset::*;

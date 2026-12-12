@@ -77,7 +77,7 @@ pub(super) fn preset_default_main(
     group_presets: &[PresetDefinition],
 ) -> Option<String> {
     match preset_ref {
-        "bun" | "node" => {
+        "bun" => {
             let def = adapter.runtime_def()?;
             def.preset.main
         }
@@ -110,6 +110,20 @@ pub(super) fn generate_template(params: &TemplateParams<'_>) -> String {
         assets,
         excludes,
     } = params;
+    let Some(runtime) = runtime else {
+        return format!(
+            r#"{TAKO_TOML_SCHEMA_DIRECTIVE}
+name = "{app_name}"
+container = "Dockerfile"
+
+# Set a local command for `tako dev`. For a Node.js fetch handler:
+# dev = ["node", "node_modules/tako.sh/dist/entrypoints/node-dev.mjs", "src/index.js"]
+
+[envs.production]
+route = "{production_route}"
+"#
+        );
+    };
     let app_root = app_root
         .map(str::trim)
         .filter(|root| !root.is_empty() && *root != "src");
@@ -136,13 +150,9 @@ app_root = "{}"
         "# Entrypoint comes from the selected preset default `main`.\n# main = \"index.ts\""
             .to_string()
     };
-    let runtime_line = match runtime {
-        Some(runtime) => format!("runtime = \"{runtime}\""),
-        None => r#"# runtime = "bun""#.to_string(),
-    };
-    let preset_example = match runtime {
-        Some("bun") => "tanstack-start",
-        Some("node") => "my-node-preset",
+    let runtime_line = format!("runtime = \"{runtime}\"");
+    let preset_example = match *runtime {
+        "bun" => "tanstack-start",
         _ => "my-preset",
     };
     let preset_line = if let Some(preset_ref) = preset_ref {
@@ -185,8 +195,7 @@ name = "{app_name}"
 {app_root_block}
 {main_line}
 
-# Build and development adapter. Native JavaScript builds use Bun from the builder's PATH.
-# For Node production, set container = "Dockerfile" or configure Compose.
+# Runtime for the generated production image and local development.
 {runtime_line}
 
 # App preset (provides main + assets defaults).

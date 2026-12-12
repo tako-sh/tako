@@ -147,13 +147,19 @@ fn resolve_build_preset_ref_errors_when_runtime_is_unknown_for_local_alias() {
 }
 
 #[test]
-fn resolve_build_preset_ref_falls_back_to_detected_adapter_default() {
+fn package_json_alone_does_not_select_a_runtime() {
     let temp = TempDir::new().unwrap();
     std::fs::write(temp.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
     let config = TakoToml::default();
+    let preset = resolve_build_preset_ref(temp.path(), &config).unwrap();
+    assert_eq!(
+        resolve_effective_build_adapter(temp.path(), &config, &preset).unwrap(),
+        BuildAdapter::Unknown
+    );
+    std::fs::write(temp.path().join("bun.lock"), "").unwrap();
     assert_eq!(
         resolve_build_preset_ref(temp.path(), &config).unwrap(),
-        "node"
+        "bun"
     );
 }
 
@@ -162,13 +168,24 @@ fn resolve_build_preset_ref_uses_build_adapter_override_when_preset_is_missing()
     let temp = TempDir::new().unwrap();
     std::fs::write(temp.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
     let config = TakoToml {
-        runtime: Some("node".to_string()),
+        runtime: Some("bun".to_string()),
         ..Default::default()
     };
     assert_eq!(
         resolve_build_preset_ref(temp.path(), &config).unwrap(),
-        "node"
+        "bun"
     );
+}
+
+#[test]
+fn node_requires_an_explicit_container() {
+    let temp = TempDir::new().unwrap();
+    let config = TakoToml {
+        runtime: Some("node".to_string()),
+        ..Default::default()
+    };
+    let error = resolve_build_preset_ref(temp.path(), &config).unwrap_err();
+    assert!(error.contains("Dockerfile"));
 }
 
 #[test]
@@ -195,12 +212,12 @@ fn resolve_effective_build_adapter_uses_preset_group_when_detection_is_unknown()
 fn resolve_effective_build_adapter_prefers_runtime_override() {
     let temp = TempDir::new().unwrap();
     let config = TakoToml {
-        runtime: Some("node".to_string()),
+        runtime: Some("bun".to_string()),
         ..Default::default()
     };
 
-    let adapter = resolve_effective_build_adapter(temp.path(), &config, "tanstack-start").unwrap();
-    assert_eq!(adapter, BuildAdapter::Node);
+    let adapter = resolve_effective_build_adapter(temp.path(), &config, "go").unwrap();
+    assert_eq!(adapter, BuildAdapter::Bun);
 }
 
 #[test]

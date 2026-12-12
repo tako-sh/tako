@@ -21,6 +21,13 @@ pub(super) struct InteractiveInitSelection {
     pub(super) production_route: String,
 }
 
+fn runtime_label(adapter: BuildAdapter) -> &'static str {
+    match adapter {
+        BuildAdapter::Unknown => "Dockerfile",
+        _ => adapter.id(),
+    }
+}
+
 pub(super) fn prompt_interactive_config(
     project_dir: &Path,
     existing: &Option<TakoToml>,
@@ -42,11 +49,7 @@ pub(super) fn prompt_interactive_config(
     let mut step_history: Vec<usize> = Vec::new();
     let mut group_presets_cache: Option<(BuildAdapter, Vec<PresetDefinition>)> = None;
 
-    let mut adapter = existing
-        .as_ref()
-        .and_then(|c| c.runtime.as_deref())
-        .and_then(BuildAdapter::from_id)
-        .unwrap_or(detected_adapter);
+    let mut adapter = detected_adapter;
     let mut selected_preset: Option<String> = existing.as_ref().and_then(|c| c.preset.clone());
     let mut main_entry: Option<String> = existing.as_ref().and_then(|c| c.main.clone());
     let mut app_root = existing
@@ -76,7 +79,7 @@ pub(super) fn prompt_interactive_config(
         if !app_name.is_empty() {
             wizard.set("Application name", &app_name);
         }
-        wizard.set("Runtime", adapter.id());
+        wizard.set("Runtime", runtime_label(adapter));
         if adapter.preset_group() == PresetGroup::Js {
             wizard.set_visible("App root", true);
             wizard.set("App root", &app_root);
@@ -133,14 +136,19 @@ pub(super) fn prompt_interactive_config(
                 }
             }
             1 => {
-                let adapters = [BuildAdapter::Bun, BuildAdapter::Node];
+                let mut adapters = vec![BuildAdapter::Bun, BuildAdapter::Go, BuildAdapter::Rust];
+                if project_dir.join("Dockerfile").is_file() {
+                    adapters.push(BuildAdapter::Unknown);
+                }
                 let default_index = adapters.iter().position(|a| *a == adapter).unwrap_or(0);
-                let options: Vec<(String, BuildAdapter)> =
-                    adapters.iter().map(|&a| (a.id().to_string(), a)).collect();
+                let options: Vec<(String, BuildAdapter)> = adapters
+                    .iter()
+                    .map(|&a| (runtime_label(a).to_string(), a))
+                    .collect();
                 let hints: Vec<&str> = adapters
                     .iter()
                     .map(|&a| {
-                        if a == detected_adapter && detected_adapter != BuildAdapter::Unknown {
+                        if a == detected_adapter {
                             "detected"
                         } else {
                             ""
@@ -159,7 +167,21 @@ pub(super) fn prompt_interactive_config(
                         let js_runtime = adapter.preset_group() == PresetGroup::Js;
                         wizard.set_visible("App root", js_runtime);
                         step_history.push(1);
-                        step = if js_runtime { 2 } else { 3 };
+                        let skip_preset =
+                            matches!(adapter, BuildAdapter::Unknown | BuildAdapter::Rust);
+                        wizard.set_visible("Build preset", !skip_preset);
+                        if skip_preset {
+                            selected_preset = None;
+                            main_entry = None;
+                            assets.clear();
+                            excludes.clear();
+                            wizard.set_visible("Entrypoint", false);
+                            wizard.set_visible("Assets", false);
+                            wizard.set_visible("Exclude", false);
+                            step = 7;
+                        } else {
+                            step = if js_runtime { 2 } else { 3 };
+                        }
                     }
                     Err(e) if output::is_wizard_back(&e) => {
                         if let Some(prev) = step_history.pop() {

@@ -88,32 +88,11 @@ fn js_dev_command_bun() -> Vec<String> {
     ]
 }
 
-fn js_dev_command_node() -> Vec<String> {
-    vec![
-        "node".to_string(),
-        "--experimental-strip-types".to_string(),
-        "node_modules/tako.sh/dist/entrypoints/node-server.mjs".to_string(),
-        "{main}".to_string(),
-    ]
-}
-
-fn js_extensions() -> Vec<String> {
-    ["js", "jsx", "mjs", "cjs"]
-        .into_iter()
-        .map(str::to_string)
-        .collect()
-}
-
-fn ts_extensions() -> Vec<String> {
-    ["ts", "tsx", "mts", "cts"]
-        .into_iter()
-        .map(str::to_string)
-        .collect()
-}
-
 fn bun_local_run() -> LocalRunDef {
-    let mut extensions = js_extensions();
-    extensions.extend(ts_extensions());
+    let extensions = ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
 
     LocalRunDef {
         scripts: vec![LocalScriptDef {
@@ -123,33 +102,6 @@ fn bun_local_run() -> LocalRunDef {
         eval: Some(LocalEvalDef {
             temp_suffix: ".ts".to_string(),
             command: vec!["bun".to_string(), "{script}".to_string()],
-        }),
-    }
-}
-
-fn node_local_run() -> LocalRunDef {
-    LocalRunDef {
-        scripts: vec![
-            LocalScriptDef {
-                extensions: js_extensions(),
-                command: vec!["node".to_string(), "{script}".to_string()],
-            },
-            LocalScriptDef {
-                extensions: ts_extensions(),
-                command: vec![
-                    "node".to_string(),
-                    "--experimental-strip-types".to_string(),
-                    "{script}".to_string(),
-                ],
-            },
-        ],
-        eval: Some(LocalEvalDef {
-            temp_suffix: ".ts".to_string(),
-            command: vec![
-                "node".to_string(),
-                "--experimental-strip-types".to_string(),
-                "{script}".to_string(),
-            ],
         }),
     }
 }
@@ -181,28 +133,6 @@ pub(crate) fn bun() -> RuntimeDef {
     }
 }
 
-pub(crate) fn node() -> RuntimeDef {
-    RuntimeDef {
-        entrypoint: EntrypointDef {
-            candidates: js_entrypoint_candidates(),
-            manifest: js_manifest_main(),
-        },
-        preset: PresetDef {
-            main: Some("index.js".to_string()),
-            dev: js_dev_command_node(),
-            watch: vec![
-                "**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx", "**/*.mts", "**/*.mjs",
-            ]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
-            build: None,
-        },
-        envs: js_production_envs(),
-        local_run: node_local_run(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,37 +148,6 @@ mod tests {
         assert_eq!(
             def.local_run.eval.as_ref().map(|eval| &eval.command),
             Some(&vec!["bun".to_string(), "{script}".to_string()])
-        );
-    }
-
-    #[test]
-    fn node_defines_separate_js_and_ts_local_script_rules() {
-        let def = node();
-        let js_rule = def
-            .local_run
-            .scripts
-            .iter()
-            .find(|rule| rule.extensions.contains(&"js".to_string()))
-            .unwrap();
-        let ts_rule = def
-            .local_run
-            .scripts
-            .iter()
-            .find(|rule| rule.extensions.contains(&"ts".to_string()))
-            .unwrap();
-
-        assert_eq!(js_rule.command, vec!["node", "{script}"]);
-        assert_eq!(
-            ts_rule.command,
-            vec!["node", "--experimental-strip-types", "{script}"]
-        );
-        assert_eq!(
-            def.local_run.eval.as_ref().map(|eval| &eval.command),
-            Some(&vec![
-                "node".to_string(),
-                "--experimental-strip-types".to_string(),
-                "{script}".to_string()
-            ])
         );
     }
 

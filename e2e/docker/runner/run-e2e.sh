@@ -893,7 +893,29 @@ run_bun_image_lifecycle_checks() {
   }
 
   assert_release_response first
-  ssh_exec "$host" "podman ps --quiet | grep -q ."
+  # Inspect the running HTTP role, including the actual executable. A JS
+  # wrapper or a full build tree in the runtime stage would also pass HTTP.
+  local image container
+  image=$(ssh_exec "$host" "cat '$(resolve_current_release_link "$host")/app.json'" | jq -er '.container_image_id')
+  [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+  container=$(ssh_exec "$host" "podman ps --filter ancestor='$image' --filter label=sh.tako.kind=http --format '{{.ID}}'" | sed -n '1p')
+  [[ "$container" =~ ^[0-9a-f]{12,64}$ ]]
+  ssh_exec "$host" "podman exec -i '$container' sh -eu" <<'SH'
+    . /etc/os-release
+    test "$ID" = debian
+    test "$VERSION_CODENAME" = bookworm
+    test "$(readlink /proc/1/exe)" = /usr/local/bin/tako-app
+    test -x /usr/local/bin/tako-app
+    test -f /app/migrations/input.txt
+    test ! -e /app/migrations/run.ts
+    test ! -e /app/index.ts
+    test ! -e /app/package.json
+    test ! -e /app/node_modules
+    test ! -e /app/tako-sdk.tgz
+    for tool in bun node npm; do
+      if command -v "$tool" >/dev/null; then exit 1; fi
+    done
+SH
   local logs="$TMP_ROOT/native-instance-logs.json"
   for _ in $(seq 1 20); do
     HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" logs --env production --json --days 1 > "$logs"
@@ -1360,6 +1382,8 @@ run_universal_http_checks() {
     local framework_asset
     if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/nextjs" ]]; then
       require_file_contains "$root_body" 'Tako Next app' 'Next.js SSR'
+      [[ "$(fetch_route_path "$server_host" "$route_host" /tako-mark.txt "$TMP_ROOT/next-headers" "$TMP_ROOT/next-marker")" == 200 ]]
+      require_file_contains "$TMP_ROOT/next-marker" 'nextjs-static-asset' 'Next.js public asset'
       framework_asset=$(grep -aoE '/_next/static/[^"<>[:space:]]+\.(js|css)' "$root_body" | sed -n '1p')
     else
       require_file_contains "$root_body" 'Tako app' 'TanStack Start SSR'
@@ -1519,9 +1543,14 @@ else
   # ── JS fixture setup ─────────────────────────────────────────────
   # Stage a minimal JS monorepo copy so Bun workspace/catalog references resolve
   # like local dev before packaging the SDK used by the fixture.
-  jq --arg fixture_rel "$FIXTURE_REL" '
-    .workspaces.packages = ["sdk/javascript", $fixture_rel]
-  ' "$WORKSPACE/package.json" > "$JS_WORKSPACE_DIR/package.json"
+  # Locked npm fixtures use the freshly built SDK as a local dependency.
+  # Keep them out of the Bun workspace until that dependency exists.
+  js_packages='["sdk/javascript"]'
+  if [[ ! -f "$PROJECT_DIR/package-lock.json" ]]; then
+    js_packages=$(jq --arg fixture "$FIXTURE_REL" '. + [$fixture]' <<< "$js_packages")
+  fi
+  jq --argjson packages "$js_packages" '.workspaces.packages = $packages' \
+    "$WORKSPACE/package.json" > "$JS_WORKSPACE_DIR/package.json"
   if [[ -f "$WORKSPACE/bun.lock" ]]; then
     cp "$WORKSPACE/bun.lock" "$JS_WORKSPACE_DIR/bun.lock"
   fi
@@ -1567,20 +1596,20 @@ JS
   (cd "$JS_WORKSPACE_DIR" && bun_install)
   (cd "$JS_WORKSPACE_DIR/sdk/javascript" && bun run build)
 
-  # Pack the built SDK as a tarball so bun copies (not symlinks) it into
-  # node_modules/tako.sh/. This ensures the SDK entrypoint resolves sibling
-  # deps from the project's node_modules/, not from the SDK source dir.
   SDK_SRC="$JS_WORKSPACE_DIR/sdk/javascript"
-  if [[ -d "$SDK_SRC/dist" ]]; then
-    # npm/bun tarballs expect a `package/` prefix inside the archive
+  if [[ -f "$PROJECT_DIR/package-lock.json" ]]; then
+    # The Dockerfiles run npm ci against a locked local file dependency.
+    # Only the SDK is built in the runner. Next builds in the image.
+    mkdir -p "$PROJECT_DIR/tako-sdk"
+    cp -R "$SDK_SRC/package.json" "$SDK_SRC/dist" "$PROJECT_DIR/tako-sdk/"
+  else
+    # A tarball gives Bun a package install with sibling dependency resolution.
     (cd "$SDK_SRC" && tar czf "$PROJECT_DIR/tako-sdk.tgz" --transform='s,^,package/,' package.json dist/)
     jq '.dependencies["tako.sh"] = "file:tako-sdk.tgz"' "$PROJECT_DIR/package.json" > "$PROJECT_DIR/package.json.tmp"
     mv "$PROJECT_DIR/package.json.tmp" "$PROJECT_DIR/package.json"
+    # Refresh the staged workspace lockfile for the local SDK tarball.
+    (cd "$PROJECT_DIR" && bun_install)
   fi
-
-  # Install deps in the fixture dir. This creates a bun.lock that matches
-  # the rewritten package.json (tarball instead of workspace:*).
-  (cd "$PROJECT_DIR" && bun_install)
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
     HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" gen
   fi
@@ -1659,7 +1688,7 @@ for entry in "${SERVERS[@]}"; do
 
   APP_RELEASE_DIR=$(verify_image_release_layout "$server" "$CURRENT_LINK")
   if [[ -f "$PROJECT_DIR/Dockerfile" ]]; then
-    source_entry=$(ssh_exec "$server" "find '$CURRENT_LINK' \( -name Dockerfile -o -name tako.toml -o -name tako-sdk.tgz -o -name node_modules -o -name server.ts -o -name index.ts \) -print -quit")
+    source_entry=$(ssh_exec "$server" "find '$CURRENT_LINK' \( -name Dockerfile -o -name tako.toml -o -name tako-sdk.tgz -o -name tako-sdk -o -name node_modules -o -name server.ts -o -name index.ts \) -print -quit")
     [[ -z "$source_entry" ]] || { echo "Container release included a build input: $source_entry" >&2; exit 1; }
   fi
 

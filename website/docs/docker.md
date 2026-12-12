@@ -18,7 +18,7 @@ route = "container.example.com"
 servers = ["prod"]
 ```
 
-Choose a [server](/servers/), configure [secrets](/secrets/) and bindings, and place all runtime files in the image. To supply your own build steps, use a [Dockerfile](/dockerfile/). Tako can also [generate an image](/deployment/#build-images) from a runtime.
+Choose a [server](/servers/), configure [secrets](/secrets/) and bindings, and place all runtime files in the image. Use a [Dockerfile](/dockerfile/) for [Node.js](/fetch-handler/), [Next.js](/nextjs/) or custom builds. Tako can [generate an image](/deployment/#generated-images) for Bun, Go or Rust.
 
 ```bash
 tako deploy --env production
@@ -32,16 +32,16 @@ The server verifies the bundled image, imports it into Podman, starts its defaul
 
 ## Runtime contract
 
-| Surface                       | HTTP container                                                   |
-| ----------------------------- | ---------------------------------------------------------------- |
-| Listener                      | `HOST=0.0.0.0`, `PORT=3000`; use the language SDK.               |
-| Secrets and storage bootstrap | `TAKO_BOOTSTRAP_DATA`, read by the SDK.                          |
-| Health checks                 | SDK-authenticated internal `/status`.                            |
-| Variables and logs            | App environment variables, `TAKO_BUILD`, captured stdout/stderr. |
-| Native fd 3 / fd 4            | Not passed into HTTP containers.                                 |
-| `TAKO_SHARED_DATA_DIR`        | Shared data mounted at `/tako/shared-data` on this server.       |
-| `TAKO_DATA_DIR`               | Persistent app directory mounted at `/tako/data` by default.     |
-| Internal workflow socket      | Not mounted into HTTP containers in v0.                          |
+| Surface                       | HTTP container                                                     |
+| ----------------------------- | ------------------------------------------------------------------ |
+| Listener                      | `HOST=0.0.0.0`, `PORT=3000`; use the language SDK.                 |
+| Secrets and storage bootstrap | `TAKO_BOOTSTRAP_DATA`, read by the SDK.                            |
+| Health checks                 | SDK-authenticated internal `/status`.                              |
+| Variables and logs            | App environment variables, `TAKO_BUILD`, captured stdout/stderr.   |
+| Native fd 3 / fd 4            | Not passed into HTTP containers.                                   |
+| `TAKO_SHARED_DATA_DIR`        | Shared data mounted at `/tako/shared-data` on this server.         |
+| `TAKO_DATA_DIR`               | Persistent app directory mounted at `/tako/data` by default.       |
+| Internal workflow socket      | Available at `/run/tako/internal.sock` for SDK-enabled containers. |
 
 Using an SDK preserves the runtime contract; binding port 3000 alone is insufficient. Rust/Axum and Go apps use their SDK servers. JavaScript fetch apps start through the packaged SDK entrypoint shown in [Dockerfiles](/dockerfile/).
 

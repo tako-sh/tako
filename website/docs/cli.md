@@ -188,7 +188,7 @@ tako run -- cargo run --bin migrate
 
 Runs a one-off command locally from the app directory with Tako project context. `--env` defaults to `development`.
 
-Script files are expanded by the selected runtime. Bun runs JS/TS scripts with Bun, Node runs TS scripts with type stripping, and Go runs `.go` files with `go run`. `--eval` runs inline source when the runtime supports it; JS runtimes support inline TypeScript. Use `-- {command...}` for exact commands and runtimes without a bare script rule.
+Bun runs JavaScript and TypeScript files and accepts inline TypeScript with `--eval`. Go runs `.go` files with `go run`. Use `--` followed by the executable and its arguments for other commands, such as `tako run -- node scripts/example.mjs`.
 
 The child process receives `[vars]` plus `[vars.<env>]`, `ENV`, `TAKO_BUILD=local`, `TAKO_DATA_DIR`, runtime defaults, and `TAKO_APP_ROOT` for JS apps. Tako decrypts local app secrets for the selected environment and passes the normal bootstrap envelope through `TAKO_BOOTSTRAP_DATA`. SDK-aware scripts use the same app SDK surfaces; JS/TS scripts can import `tako` and use `tako.secrets`, `tako.storages`, `tako.db`, and `tako.kv`. Development database and KV store bindings are served from local files under `.tako/data/databases/` and `.tako/data/kv/`. Other environments get no databases or KV stores, with a warning: `tako run` never connects to hosted ones.
 

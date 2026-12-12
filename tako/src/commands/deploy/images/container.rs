@@ -232,6 +232,7 @@ mod tests {
             main: "app".into(),
             assets: vec![],
             programs: Default::default(),
+            bun_hook: None,
         });
         let file = prepare_context(&app, root, &context, &config, &plan)
             .unwrap()

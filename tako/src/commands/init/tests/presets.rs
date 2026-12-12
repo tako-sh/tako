@@ -53,8 +53,8 @@ fn build_preset_selection_options_returns_none_when_no_group_presets_found() {
 #[test]
 fn build_preset_selection_options_includes_presets_and_custom_mode() {
     let options = build_preset_selection_options(
-        BuildAdapter::Node,
-        &["tanstack-start".to_string(), "nextjs".to_string()],
+        BuildAdapter::Bun,
+        &["tanstack-start".to_string(), "custom-web".to_string()],
     )
     .expect("options should be available");
 
@@ -68,7 +68,7 @@ fn build_preset_selection_options_includes_presets_and_custom_mode() {
     );
     assert_eq!(
         options[1],
-        ("nextjs".to_string(), Some("nextjs".to_string()))
+        ("custom-web".to_string(), Some("custom-web".to_string()))
     );
     assert_eq!(options[2], ("custom".to_string(), None));
 }

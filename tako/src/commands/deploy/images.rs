@@ -49,7 +49,13 @@ async fn generated_preset(
     runtime_adapter: BuildAdapter,
 ) -> Result<BuildPreset, String> {
     if runtime_adapter == BuildAdapter::Unknown {
-        return Err("Could not determine the production image runtime. Set runtime to bun, node, go or rust, or set container to a Dockerfile that builds and starts your app.".into());
+        if eff_app_dir.join("package.json").is_file() {
+            return Err(format!(
+                "Could not determine the production image runtime. For Bun projects set `runtime = \"bun\"`. {}",
+                crate::build::NODE_DOCKER_HINT
+            ));
+        }
+        return Err("Could not determine the production image runtime. Set runtime to bun, go or rust, or set container to a Dockerfile that builds and starts your app.".into());
     }
     let mut preset = if tako_config.preset.is_some() {
         crate::build::load_build_preset(preset_ref)
@@ -100,6 +106,7 @@ async fn generated_recipe(
         main,
         assets: preset.assets,
         programs: roles.programs(),
+        bun_hook: roles.bun_hook.clone(),
     })
 }
 

@@ -39,6 +39,7 @@ From repo root:
 ```bash
 just e2e e2e/fixtures/javascript/bun
 just e2e e2e/fixtures/javascript/channels-workflows
+just e2e e2e/fixtures/javascript/node
 just e2e e2e/fixtures/javascript/nextjs
 just e2e e2e/fixtures/javascript/tanstack-start
 just e2e examples/go/basic
@@ -51,15 +52,15 @@ The runner disables CLI telemetry so local and CI test runs do not send usage st
 Both hosts run the installer locally and provide separate root-only, one-time token files to the runner. The workstation runs `tako network server add --token-stdin` with an empty SSH home, then verifies membership, management readiness, and signed drain/resume. An ephemeral fixture SSH key in a separate volume is used for harness diagnostics and host recovery.
 Server containers run systemd with privileged access and private cgroup namespaces so the production service lifecycle and cgroup limits can be exercised. No host cgroup filesystem is bind-mounted. A separate disposable administrator account exercises host recovery. App checks use the production `tako` account and its restricted sudo policy.
 
-Each test host also runs its own Docker Engine for Compose releases. The executor's Docker socket is not mounted into the test hosts. `E2E_PROXY_CA` optionally supplies a CA bundle for build and runtime downloads; in managed cloud sessions it defaults to `CODEX_PROXY_CERT`. Build trust is mounted through BuildKit secrets, with certificate verification enabled.
+The runner uses an isolated Docker builder. Both server fixtures run released images with rootless Podman and crun, including Compose services. The Node.js and Next.js fixtures build explicit Dockerfiles using the checked-out SDK and their own npm lockfiles. `E2E_PROXY_CA` optionally supplies a CA bundle for build and runtime downloads; in managed cloud sessions it defaults to `CODEX_PROXY_CERT`. Build trust is mounted through BuildKit secrets, with certificate verification enabled.
 
-The runner uses its proxy and CA settings to install JavaScript build dependencies. The Bun fixture publishes a secret while one network agent is stopped. It restarts the agent, deploys to both hosts, and checks that each app sees the secret at startup. The fixture blocks external egress on both target hosts before deploying and also checks the actual executable path, restart, scale-from-zero, failed hook and readiness rollouts, a missing helper, rollback, and a single hook invocation across both hosts.
+The runner uses its proxy and CA settings to install JavaScript build dependencies. The Bun fixture publishes a secret while one network agent is stopped. It restarts the agent, deploys to both hosts, and checks that each app sees the secret at startup. The fixture blocks external egress on both target hosts before deploying and also checks that the deployed PID 1 is the compiled `/usr/local/bin/tako-app` on Debian Bookworm with no Bun command, JS source or installed dependencies. It exercises restart, scale-from-zero, failed hook and readiness rollouts, a missing helper, rollback, and a single hook invocation across both hosts.
 
 The AlmaLinux image freezes DNF metadata after installing system dependencies. Enrollment runs the real installer against those packages. Container fixtures still use the network to obtain their images and in-container dependencies.
 
-The Bun + Redis example checks first deployment, service status, logs, code updates, server restart, explicit rollback, and recovery after a failed HTTP health check. The Redis counter must increase across every transition. `just test e2e` includes this example after the native fixtures.
+The Bun + Redis example checks first deployment, service status, logs, code updates, server restart, explicit rollback, and recovery after a failed HTTP health check. The Redis counter must increase across every transition. `just test e2e` includes this example after the generated-image fixtures.
 
-Additional Compose lifecycle tests can run directly on a development machine with Docker Compose 2.24.4 or newer:
+Production Compose tests use rootless Podman on Linux. Local development tests use Docker Compose 2.24.4 or newer.
 
 ```bash
 cargo test -p tako-compose -- --ignored --test-threads=1
@@ -68,7 +69,7 @@ cargo test -p tako-server --bin tako-server tests::compose_scaling -- --ignored 
 cargo test -p tako-cli --bin tako-dev-server tests::compose -- --ignored
 ```
 
-When running these tests inside a container, its temporary project paths and loopback must be shared with its Docker engine. These tests use unique projects and remove their own test volumes afterward.
+When running these tests inside a container, share its temporary project paths and loopback with the corresponding engine. These tests use unique projects and remove their own test volumes afterward.
 
 For `on_demand_integration` and `rolling_update_integration`, an installed disposable Linux host can set `TAKO_E2E_DISPOSABLE_HOST=1` and `TAKO_TEST_SERVER_WRAPPER=/workspace/e2e/docker/server/test-wrapper.sh`. Run the test executables as root with `--test-threads=1`, with Bun on the test runner's PATH to compile the executable fixtures. The wrapper installs the test binary with production capabilities, points the real isolation helper at each temporary data directory, and starts the service as `tako`. The fixture uploader reproduces the ownership of an SSH upload. The wrapper refuses to run outside a root Docker test container.
 
@@ -91,11 +92,9 @@ Verify the standalone Bun SDK bootstraps using Bun 1.4.4 on Linux:
 ```sh
 bun run --filter tako.sh build
 python3 e2e/verify-bun-executable.py
-cargo test --locked -p tako-cli --bin tako native_bun_archive_loads_all_roles_with_server_code -- --ignored
 ```
 
-The Rust test builds a native archive with the CLI builder and validates its
-three executable roles with the server's manifest reader.
+The Bun deploy fixture checks the compiled executable inside the deployed image.
 
 Cargo registry and Git caches use the Docker volumes `tako-e2e-cargo-registry` and `tako-e2e-cargo-git`. The builder writes Cargo output under `.e2e-bin/build-target` and copies runnable binaries to `.e2e-bin/glibc`. Set `E2E_BIN_DIR` to move both.
 
