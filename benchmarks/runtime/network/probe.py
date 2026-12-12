@@ -34,6 +34,7 @@ def configure(operation, ns, data):
         sys.exit(result.stdout.decode() or f"netavark exited {result.returncode}")
 
 
+@contextlib.contextmanager
 def endpoint(network, host, alias):
     name, base = f"bench{network}", f"10.120.{network}."
     data = json.dumps({
@@ -49,12 +50,19 @@ def endpoint(network, host, alias):
         }},
     }).encode()
     os.unshare(os.CLONE_NEWNET)
-    ns = os.open("/proc/self/ns/net", os.O_RDONLY)
-    cleanup.callback(os.close, ns)
-    os.setns(owner)
-    configure("setup", ns, data)
-    cleanup.callback(configure, "teardown", ns, data)
-    return ns
+    try:
+        with open("/proc/self/ns/net", "rb", buffering=0) as namespace:
+            os.setns(owner)
+            ns = namespace.fileno()
+            try:
+                configure("setup", ns, data)
+                yield ns
+            finally:
+                # A failed setup may already have attached the veth.
+                configure("teardown", ns, data)
+    finally:
+        # Restore the owner even if opening the new namespace failed.
+        os.setns(owner)
 
 
 def resolve(ns, network):
@@ -79,8 +87,7 @@ def resolve(ns, network):
         os.setns(owner)
 
 
-def check():
-    web, peer, other = endpoint(1, 2, "web"), endpoint(1, 3, "client"), endpoint(2, 2, "web")
+def check(web, peer, other):
     resolve(peer, 1)
     resolve(other, 2)
     try:
@@ -106,10 +113,14 @@ if len(sys.argv) != 2 or os.getuid() or Path("/proc/self/uid_map").read_text().s
     sys.exit("Run as a non-root user without arguments")
 os.unshare(os.CLONE_NEWNET)
 subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
-owner = os.open("/proc/self/ns/net", os.O_RDONLY)
-with tempfile.TemporaryDirectory() as config:
-    with contextlib.ExitStack() as cleanup:
-        check()
+with open("/proc/self/ns/net", "rb", buffering=0) as owner_ns, tempfile.TemporaryDirectory() as config:
+    owner = owner_ns.fileno()
+    with (
+        endpoint(1, 2, "web") as web,
+        endpoint(1, 3, "client") as peer,
+        endpoint(2, 2, "web") as other,
+    ):
+        check(web, peer, other)
     if [dev for _, dev in socket.if_nameindex() if dev != "lo"]:
         sys.exit("Leaked links in owner namespace")
 print("PASS scoped DNS, peer TCP, cross-network isolation, teardown")

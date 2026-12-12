@@ -33,8 +33,25 @@ jobs:
           echo '8cacae171bb0e5f9e275adac2eeb2c6ec8c69fdedff7b008eadd8cdd25b0d349  engines/crun' | sha256sum -c
           echo 'e3ec521c90b4885b8e9a32494d98cf95e742957a6f010bccac78090ed69186ca  youki.tar.gz' | sha256sum -c
           tar xzf youki.tar.gz -C engines youki
-          chmod 755 engines/crun engines/youki
-          echo "$RUNNER_TEMP/engines" >> "$GITHUB_PATH"
+          # Ubuntu restricts user namespace creation to named executables.
+          # Match the distro's runtime exceptions for these two root-owned
+          # pinned binaries only. Leave system-wide restrictions enabled.
+          sudo install -d -m 755 /opt/tako-bench
+          sudo install -m 755 engines/crun engines/youki /opt/tako-bench/
+          if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
+            for engine in crun youki; do
+              printf 'abi <abi/4.0>,\nprofile tako-bench-%s /opt/tako-bench/%s flags=(unconfined) {\n  userns,\n}\n' "$engine" "$engine" |
+                sudo apparmor_parser -r
+            done
+          fi
+          echo "/opt/tako-bench" >> "$GITHUB_PATH"
+          echo "TAKO_BENCH_CRUN=/opt/tako-bench/crun" >> "$GITHUB_ENV"
+      - name: Verify the private Go image preparer
+        working-directory: benchmarks/runtime/supervisor
+        run: |
+          cargo fmt --check
+          cargo test --release --locked
+          cargo build --release --locked
       - name: Compare rootless launch paths
         run: |
           set -euo pipefail
@@ -57,9 +74,13 @@ jobs:
           python3 workloads/smoke.py "$out/go-http" "$out/rust-http"
           failures=0
           for app in go rust; do
-            for engine in native crun youki podman-run podman-cli; do
+            for engine in native crun youki crun-split youki-split podman-run podman-cli; do
               python3 -B launch.py "$out/$app-oci" --workload "$app" --engines "$engine" --samples 32 |
                 sed -u "s/^/BENCH $app /" || failures=1
             done
           done
+          python3 -B density.py "$out/go-oci" --counts 1 10 50 |
+            sed -u 's/^/DENSITY go /' || failures=1
+          python3 -B lifecycle.py "$out/go-oci" supervisor/target/release/tako-runtime-bench --samples 32 |
+            sed -u 's/^/LIFECYCLE go /' || failures=1
           exit "$failures"

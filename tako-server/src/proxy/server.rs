@@ -13,6 +13,8 @@ use std::time::Duration;
 
 #[cfg(test)]
 mod connection_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod runtime_benchmark;
 
 #[derive(Clone)]
 pub(crate) struct PublicListenerEndpoint {

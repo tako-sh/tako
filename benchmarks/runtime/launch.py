@@ -8,11 +8,13 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import resource
 import secrets
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -103,10 +105,16 @@ def bundle(root, endpoint, program, name):
     }
 
 
-def request(path):
+def request(path, pid):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(2)
         sock.connect(str(path))
+        # Hold the pidfd from before connect through shutdown. A stale PID
+        # or a different listener must never authorize a signal.
+        credentials = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+        peer, uid, _ = struct.unpack("iII", credentials)
+        if pid <= 1 or peer != pid or uid != os.geteuid():
+            raise RuntimeError("fixture socket does not belong to the tracked workload")
         sock.sendall(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
         stream = sock.makefile("rb")
         with stream:
@@ -123,15 +131,62 @@ def memory(pid):
     except (PermissionError, FileNotFoundError):
         pss = None
     cg = Path("/sys/fs/cgroup") / (proc / "cgroup").read_text().strip().split("::")[1].lstrip("/")
+    def limit(name):
+        # Ancestor scopes for helpers may not delegate every controller.
+        try:
+            return (cg / name).read_text().strip()
+        except FileNotFoundError:
+            return None
+
     return {"app_pss_kib": pss, "cgroup_bytes": int((cg / "memory.current").read_text()),
-            "memory_limit": (cg / "memory.max").read_text().strip(),
-            "cpu_limit": (cg / "cpu.max").read_text().strip(),
-            "pids_limit": (cg / "pids.max").read_text().strip()}
+            "memory_limit": limit("memory.max"), "cpu_limit": limit("cpu.max"),
+            "pids_limit": limit("pids.max")}
 
 
 def children_cpu():
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     return (usage.ru_utime + usage.ru_stime) * 1000
+
+
+def crun_override():
+    path = os.environ.get("TAKO_BENCH_CRUN")
+    if path and not (os.path.isabs(path) and os.path.isfile(path) and os.access(path, os.X_OK)):
+        raise ValueError("TAKO_BENCH_CRUN must name an absolute executable path")
+    return path
+
+
+def oci_command(engine, work):
+    program = engine.removesuffix("-split")
+    if program == "crun":
+        program = crun_override() or program
+    return [program, "--root", str(work / "states"), "--systemd-cgroup"]
+
+
+def podman_command():
+    runtime = crun_override()
+    return ["podman", "--runtime=" + runtime] if runtime else ["podman"]
+
+
+def remove_podman(cidfiles):
+    # Podman writes --cidfile at create time, even when start subsequently
+    # fails. Only accept full immutable IDs from our private task directory.
+    ids = [cid or path.read_text().strip() for path, cid in cidfiles.items() if cid or path.exists()]
+    valid = [cid for cid in ids if re.fullmatch("[0-9a-f]{64}", cid)]
+    if valid:
+        run("podman", "rm", "--ignore", "-f", "-t", "3", "--", *valid)
+    if len(valid) != len(ids):
+        raise ValueError("invalid benchmark container ID")
+
+
+def reap(child):
+    if child.poll() is None:
+        child.kill()
+    child.wait(timeout=5)
+
+
+def terminate(signum, _frame):
+    # Unwind both cleanup stacks if a benchmark job is canceled.
+    raise SystemExit(128 + signum)
 
 
 def podman_args(name, work, endpoint, tag):
@@ -150,14 +205,25 @@ def sample(engine, work, root, program, tag, iteration):
     endpoint.mkdir()
     path = endpoint / "http.sock"
     pidfile = task / "pid"
-    oci = [engine, "--root", str(work / "states"), "--systemd-cgroup"]
+    oci = oci_command(engine, work)
     podman = engine.startswith("podman")
     legacy = engine == "podman-cli"
     args = podman_args(name, work, endpoint, tag)
     row = {"engine": engine, "sample": iteration}
     handles = []
     start_cpu = children_cpu()
-    with (task / "stdout").open("wb") as log, contextlib.ExitStack() as cleanup:
+    with (
+        (task / "stdout").open("wb") as log,
+        contextlib.ExitStack() as resources,
+        contextlib.ExitStack() as cleanup,
+    ):
+        if podman:
+            command = podman_command()
+            cidfile = task / "cid"
+            args = ["--cidfile", str(cidfile), *args]
+            cidfiles = {cidfile: None}
+            cleanup.callback(remove_podman, cidfiles)
+
         def phase(key, *cmd, **kw):
             ts = now()
             result = run(*cmd, **kw)
@@ -169,47 +235,54 @@ def sample(engine, work, root, program, tag, iteration):
         if engine == "native":
             app = subprocess.Popen([root / program], stdout=log,
                                    env={"LISTEN_UNIX": str(path), "GOMAXPROCS": "1"})
-            cleanup.callback(app.wait, timeout=15)
-            cleanup.callback(app.terminate)
+            cleanup.callback(reap, app)
             pid = app.pid
         elif podman:
             if legacy:
                 phase("image_check", "podman", "image", "exists", tag)
-                cid = phase("create", "podman", "create", *args)
-                cleanup.callback(run, "podman", "rm", "-f", "-t", "3", cid)
+                cidfiles[cidfile] = cid = phase("create", *command, "create", *args)
                 phase("start", "systemd-run", "--user", "--scope", "--collect", "--quiet",
                       "--", "podman", "start", cid)
                 pid = int(phase("inspect", "podman", "inspect", "--format", "{{.State.Pid}}", cid))
                 for cmd in [["wait"], ["logs", "--follow"]]:
                     handles.append(subprocess.Popen(["podman", *cmd, cid], stdout=subprocess.DEVNULL))
+                    resources.callback(reap, handles[-1])
             else:
-                cid = phase("run", "podman", "run", "-d", "--pidfile", str(pidfile), *args)
-                cleanup.callback(run, "podman", "rm", "-f", "-t", "3", cid)
+                cidfiles[cidfile] = cid = phase("run", *command, "run", "-d", "--pidfile", str(pidfile), *args)
                 pid = int(pidfile.read_text())
         else:
             ts = now()
             (task / "config.json").write_text(json.dumps(bundle(root, endpoint, program, name)))
             row["config_ms"] = (now() - ts) / 1e6
             cleanup.callback(run, *oci, "delete", "--force", name)
-            ts = now()
-            # wait(timeout) on Python <3.15 polls in steps of up to 50 ms.
-            with subprocess.Popen([*oci, "run", "-d", "--pid-file", str(pidfile),
-                                   "-b", str(task), name], stdout=log) as launcher:
-                with os.fdopen(os.pidfd_open(launcher.pid), "rb", 0) as fd:
-                    if not select.select([fd], [], [], 60)[0]:
-                        launcher.kill()
-                        raise TimeoutError(engine)
-                if launcher.wait():
-                    raise RuntimeError(engine + " launch failed")
-            row["run_ms"] = (now() - ts) / 1e6
+            def invoke(operation, *command):
+                ts = now()
+                # wait(timeout) on Python <3.15 polls in steps of up to 50 ms.
+                with subprocess.Popen([*oci, operation, *command], stdout=log) as launcher:
+                    with os.fdopen(os.pidfd_open(launcher.pid), "rb", 0) as fd:
+                        if not select.select([fd], [], [], 60)[0]:
+                            launcher.kill()
+                            raise TimeoutError(engine)
+                    if launcher.wait():
+                        raise RuntimeError(engine + " " + operation + " failed")
+                row[operation + "_ms"] = (now() - ts) / 1e6
+
+            options = ["--pid-file", str(pidfile), "-b", str(task), name]
+            if engine.endswith("-split"):
+                invoke("create", *options)
+                invoke("start", name)
+            else:
+                invoke("run", "-d", *options)
             pid = int(pidfile.read_text())
         launched = now()
         row["launch_ms"] = (launched - start) / 1e6
         row["reaped_launch_cpu_ms"] = children_cpu() - start_cpu
+        pidfd = os.pidfd_open(pid)
+        resources.callback(os.close, pidfd)
         retries = 0
         while True:
             try:
-                request(path)
+                request(path, pid)
                 break
             except (FileNotFoundError, ConnectionRefusedError):
                 if now() - start > 60e9:
@@ -219,7 +292,7 @@ def sample(engine, work, root, program, tag, iteration):
         row["first_http_ms"] = (now() - start) / 1e6
         row["retries"] = retries
         ts = now()
-        request(path)
+        request(path, pid)
         row["warm_http_ms"] = (now() - ts) / 1e6
         time.sleep(0.3)
         lines = run("podman", "logs", cid) if podman else (task / "stdout").read_text()
@@ -234,11 +307,9 @@ def sample(engine, work, root, program, tag, iteration):
             raise RuntimeError(f"resource limits not applied: {row}")
         row["observer_pss_kib"] = [memory(h.pid)["app_pss_kib"] for h in handles]
         ts = now()
-        if engine != "native":
-            with os.fdopen(os.pidfd_open(pid), "rb", buffering=0) as fd:
-                signal.pidfd_send_signal(fd.fileno(), signal.SIGTERM)
-                if not select.select([fd], [], [], 10)[0]:
-                    raise TimeoutError("shutdown")
+        signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+        if not select.select([pidfd], [], [], 10)[0]:
+            raise TimeoutError("shutdown")
         cleanup.close()
         for process in handles:
             process.wait(timeout=15)
@@ -250,12 +321,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("layout", type=Path)
     parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument("--pause-before-start", action="store_true",
+                        help="wait for an external cache reset on an isolated benchmark guest")
     parser.add_argument("--workload", choices=["go", "rust"], default="go")
-    parser.add_argument("--engines", nargs="+", choices=["native","crun","youki","podman-cli","podman-run"],
+    parser.add_argument("--engines", nargs="+", choices=["native", "crun", "youki", "crun-split", "youki-split", "podman-cli", "podman-run"],
                         default=["native", "crun", "youki", "podman-cli", "podman-run"])
     args = parser.parse_args()
     if os.getuid() == 0:
         sys.exit("run as a rootless user")
+    signal.signal(signal.SIGTERM, terminate)
     with tempfile.TemporaryDirectory(prefix="tbr-", dir=Path.home()) as d:
         work = Path(d)
         root = work / "rootfs"
@@ -270,6 +344,10 @@ def main():
                           "manifest": manifest, "prepare_ms": (now() - ts) / 1e6}), flush=True)
         for n in range(args.samples):
             for engine in args.engines:
+                if args.pause_before_start:
+                    print("PREPARED", file=sys.stderr, flush=True)
+                    if sys.stdin.readline().strip() != "START":
+                        sys.exit("expected START")
                 row = sample(engine, work, root, binary, f"localhost/tako-bench-{args.workload}:latest", n)
                 print(json.dumps(row), flush=True)
 

@@ -1,0 +1,33 @@
+target/debug/build/tako-server/560f30ae5a6d6691/out/tako_server-560f30ae5a6d6691 instances::spawner::detached::tests::sdk_startup_retries_stale_responses_and_measures_detection_delay --exact --nocapture
+30 serial debug runs on Linux amd64, cgroup CPU quota 4, other builds and tests in progress. Ready at 8 ms. Individual machine, synthetic loopback authenticated GET with 200 + stale token until available.
+1 5.294246 4
+2 4.513783 4
+3 5.792472 3
+4 2.246099 3
+5 3.438112 2
+6 5.056666 3
+7 5.041301 4
+8 4.736487 4
+9 11.712102 2
+10 5.730035 4
+11 3.816147 3
+12 7.242129 4
+13 2.998378 3
+14 5.022093 4
+15 2.340009 3
+16 1.585883 3
+17 3.720668 3
+18 9.401376 2
+19 1.44732 3
+20 3.61661 3
+21 0.30177600000000004 3
+22 7.115761 4
+23 0.878208 2
+24 3.300478 3
+25 2.462735 2
+26 4.567798 4
+27 1.073347 3
+28 5.617556 4
+29 2.105973 2
+30 3.185427 2
+min 0.30177600000000004 median 3.7684075 p95 nearest rank 9.401376 max 11.712102

@@ -257,7 +257,7 @@ async fn read(
     scope: &tako_network::AppEnv,
     published: &[PublishedVersion],
 ) -> Result<ScopeSecrets, String> {
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     if let Some(snapshot) = test_file::read(data_dir, scope)? {
         return Ok(snapshot);
     }
@@ -287,7 +287,7 @@ async fn read_native(
 /// Debug builds only: tests that run without a network agent put an app
 /// environment's values in `<data dir>/test-secrets.json`, keyed by app ID.
 /// Release builds never read this file.
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 pub(crate) mod test_file {
     use super::*;
     use serde::Serialize;
