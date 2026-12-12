@@ -1,6 +1,7 @@
 //! Filter local build inputs consistently for generated images, Dockerfiles and Compose.
 use std::path::{Component, Path, PathBuf};
 
+/// Paths that must never be copied verbatim, including via build.include.
 pub fn excluded(path: &Path) -> bool {
     path.components().any(|component| {
         if let Component::Normal(name) = component {
@@ -26,6 +27,47 @@ pub fn excluded(path: &Path) -> bool {
             false
         }
     })
+}
+
+// Yarn settings share a file with registry tokens, plugins and arbitrary
+// environment substitutions. Rebuild a small, typed subset from scratch.
+// Never put YAML parser diagnostics (which may quote tokens) in build logs.
+fn copy_yarn_settings(source: &Path, destination: &Path) -> Result<(), String> {
+    use serde_json::Value;
+    use std::io::Read;
+
+    const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(source)
+        .and_then(|file| file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("Read .yarnrc.yml: {e}"))?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Ok(());
+    }
+    let Ok(Value::Object(mut settings)) = serde_yaml_ng::from_slice(&bytes) else {
+        return Ok(());
+    };
+    settings.retain(|key, value| match key.as_str() {
+        "nodeLinker" => matches!(value.as_str(), Some("node-modules" | "pnp" | "pnpm")),
+        "nmHoistingLimits" => {
+            matches!(value.as_str(), Some("none" | "workspaces" | "dependencies"))
+        }
+        "nmMode" => matches!(
+            value.as_str(),
+            Some("classic" | "hardlinks-local" | "hardlinks-global")
+        ),
+        "pnpMode" => matches!(value.as_str(), Some("strict" | "loose")),
+        "nmSelfReferences" | "pnpEnableEsmLoader" | "enableScripts" | "enableGlobalCache" => {
+            value.is_boolean()
+        }
+        _ => false,
+    });
+    if !settings.is_empty() {
+        let yaml = serde_yaml_ng::to_string(&settings).map_err(|e| e.to_string())?;
+        std::fs::write(destination, yaml)
+            .map_err(|e| format!("Write filtered .yarnrc.yml: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Copy the workspace-relative inputs. Skip unrelated subtrees before walking
@@ -58,7 +100,11 @@ fn copy_inputs(
         .filter_entry(move |entry| {
             !entry.path().starts_with(&destination)
                 && entry.path().strip_prefix(&walk_root).is_ok_and(|relative| {
-                    !excluded(relative)
+                    // Ancestors are filtered before reaching this leaf. Only
+                    // regular files can enter the dedicated Yarn sanitizer.
+                    (!excluded(relative)
+                        || (relative.ends_with(".yarnrc.yml")
+                            && entry.file_type().is_some_and(|kind| kind.is_file())))
                         && inputs
                             .iter()
                             .any(|input| relative.starts_with(input) || input.starts_with(relative))
@@ -75,6 +121,8 @@ fn copy_inputs(
         if let Some(kind) = entry.file_type() {
             if kind.is_dir() {
                 std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+            } else if kind.is_file() && relative.ends_with(".yarnrc.yml") {
+                copy_yarn_settings(source, &dest)?;
             } else if kind.is_file() {
                 std::fs::copy(source, &dest)
                     .map_err(|e| format!("Copy build input '{}': {e}", relative.display()))?;
@@ -95,6 +143,7 @@ mod tests {
             "app/.ssh/config",
             ".git-credentials",
             "packages/app/.npmrc",
+            "packages/app/.yarnrc.yml",
             ".docker/config.json",
             ".aws/credentials",
             ".tako/secrets",
@@ -102,5 +151,72 @@ mod tests {
             assert!(excluded(Path::new(file)), "{file}");
         }
         assert!(!excluded(Path::new("app/.dockerignore")));
+    }
+
+    #[test]
+    fn yarn_workspace_settings_are_filtered_and_survive_snapshotting() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        let selected = temp.path().join("selected");
+        let snapshot = temp.path().join("snapshot");
+        let app = Path::new("packages/web");
+        let file = app.join(".yarnrc.yml");
+        std::fs::create_dir_all(root.join(app)).unwrap();
+        std::fs::write(root.join(".yarnrc.yml"), "nodeLinker: pnp").unwrap();
+        std::fs::write(
+            root.join(&file),
+            r#"
+nodeLinker: node-modules # private-token
+nmHoistingLimits: workspaces
+nmMode: hardlinks-local
+nmSelfReferences: false
+npmAuthToken: private-token
+npmScopes:
+  private:
+    npmAuthIdent: private-token
+yarnPath: ./private-token.cjs
+pnpMode: ${PRIVATE_TOKEN}
+enableGlobalCache: "private-token"
+"#,
+        )
+        .unwrap();
+        copy_selected(&root, &selected, &[app.into()]).unwrap();
+        copy_snapshot(&selected, &snapshot).unwrap();
+        for directory in [&selected, &snapshot] {
+            assert!(!directory.join(".yarnrc.yml").exists());
+            let bytes = std::fs::read_to_string(directory.join(&file)).unwrap();
+            assert!(!bytes.contains("private-token"));
+            assert_eq!(
+                serde_yaml_ng::from_str::<serde_json::Value>(&bytes).unwrap(),
+                serde_json::json!({
+                    "nodeLinker": "node-modules",
+                    "nmHoistingLimits": "workspaces",
+                    "nmMode": "hardlinks-local",
+                    "nmSelfReferences": false
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn yarn_settings_never_fall_back_to_raw_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        std::fs::create_dir_all(root.join(".ssh")).unwrap();
+        std::fs::write(root.join(".ssh/.yarnrc.yml"), "nodeLinker: pnp").unwrap();
+        for input in [
+            "npmAuthToken: secret",
+            "nodeLinker: ${TOKEN}",
+            "nodeLinker: [secret]",
+            "nodeLinker: node-modules\nsecret",
+            "nmMode: secret",
+            "enableScripts: [secret]",
+            "nodeLinker: [secret",
+        ] {
+            std::fs::write(root.join(".yarnrc.yml"), input).unwrap();
+            let copy = tempfile::tempdir().unwrap();
+            copy_snapshot(&root, copy.path()).unwrap();
+            assert_eq!(std::fs::read_dir(copy.path()).unwrap().count(), 0);
+        }
     }
 }

@@ -94,6 +94,8 @@ Tako asks each server for its current architecture and groups builds by Linux pl
 
 Builds use a temporary context. Keep credentials out of the build tree. The CLI filters symlinks, local environment files, common credential files, and generated dependency directories. The release transfers only image files and launch metadata. The signed upload limit is 512 MiB per server.
 
+For Yarn 2 and later, set `nodeLinker: node-modules` in `.yarnrc.yml` when using Tako's generated Node.js image. The image starts Node directly and looks for the SDK in `node_modules`. Tako copies selected Yarn settings into the build context and omits registry credentials, even with `build.include = ["**"]`.
+
 ### Preview locally
 
 Run `tako preview` to test the production start command before deploying. Use a local Docker engine with Buildx. Tako builds the generated Dockerfile or your own Dockerfile for the local engine, or runs the registry image configured in `image`. It uses the same filtered build inputs as a release. It skips the runtime dev command, release hooks, standalone workers, registry pushes and server connections.

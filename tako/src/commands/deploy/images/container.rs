@@ -216,6 +216,11 @@ mod tests {
         let app = root.join("service");
         std::fs::create_dir_all(app.join(".ssh")).unwrap();
         std::fs::write(app.join(".gitignore"), "private.txt\n").unwrap();
+        std::fs::write(
+            app.join(".yarnrc.yml"),
+            "nodeLinker: node-modules\nnpmAuthToken: secret\n",
+        )
+        .unwrap();
         for name in ["private.txt", ".env.production", ".ssh/config", ".npmrc"] {
             std::fs::write(app.join(name), name).unwrap();
         }
@@ -234,6 +239,10 @@ mod tests {
         assert!(context.join(&file).is_file());
         assert!(!root.join(file).exists());
         assert!(context.join("service/private.txt").is_file());
+        // A broad build.include must not overwrite the filtered Yarn settings.
+        let yarn = std::fs::read_to_string(context.join("service/.yarnrc.yml")).unwrap();
+        assert!(yarn.contains("node-modules"));
+        assert!(!yarn.contains("secret"));
         for forbidden in [".env.production", ".ssh/config", ".npmrc"] {
             assert!(!context.join("service").join(forbidden).exists());
         }
