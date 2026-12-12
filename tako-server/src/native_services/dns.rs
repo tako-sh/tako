@@ -264,25 +264,39 @@ pub async fn serve_compose_dns(
     directory: Arc<RwLock<ServiceDirectory>>,
     path: &std::path::Path,
     gateway: Ipv4Addr,
-    upstreams: Vec<IpAddr>,
+    read_upstreams: impl Fn() -> Vec<IpAddr>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-    if upstreams.is_empty()
-        || upstreams.len() > 3
-        || upstreams.iter().any(|ip| {
-            !valid_upstream(*ip)
-                || ip.to_canonical() == IpAddr::V4(gateway)
-                || directory
-                    .read()
-                    .view
-                    .as_ref()
-                    .is_some_and(|v| v.peers.contains(ip))
-        })
-    {
-        return Err(io::Error::other("invalid Compose DNS upstream"));
+    let read_view = || {
+        let upstreams = read_upstreams();
+        if upstreams.len() > 3
+            || upstreams.iter().any(|ip| {
+                !valid_upstream(*ip)
+                    || ip.to_canonical() == IpAddr::V4(gateway)
+                    || directory
+                        .read()
+                        .view
+                        .as_ref()
+                        .is_some_and(|v| v.peers.contains(ip))
+            })
+        {
+            return Err(io::Error::other("invalid Compose DNS upstream"));
+        }
+        Ok(DnsView::Compose { gateway, upstreams })
+    };
+    // A host may have only a loopback stub. Keep authoritative .tako answers
+    // available while public queries return SERVFAIL and we retry discovery.
+    let mut view = read_view()?;
+    let needs_upstreams =
+        |view: &DnsView| matches!(view, DnsView::Compose { upstreams, .. } if upstreams.is_empty());
+    if needs_upstreams(&view) {
+        tracing::warn!(
+            "Compose DNS is answering private names only until a host nameserver is available"
+        );
     }
-    let view = DnsView::Compose { gateway, upstreams };
+    let mut retry = tokio::time::interval(Duration::from_secs(2));
+    retry.reset();
     let uid = unsafe { libc::geteuid() };
     // The agent holds its exclusive lock and has already verified the directory.
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
@@ -297,6 +311,7 @@ pub async fn serve_compose_dns(
     while !*shutdown.borrow() {
         tokio::select! {
             changed = shutdown.changed() => { if changed.is_err() { break; } }
+            _ = retry.tick(), if needs_upstreams(&view) => { view = read_view()?; }
             _ = jobs.join_next(), if !jobs.is_empty() => {}
             result = listener.accept(), if jobs.len() < CONNECTIONS => {
                 let (mut stream, _) = result?;

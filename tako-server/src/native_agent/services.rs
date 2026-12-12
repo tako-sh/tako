@@ -210,10 +210,7 @@ pub(super) async fn run(
         DnsView::Native,
         shutdown.clone(),
     );
-    let compose = retry_compose(shutdown.clone(), || {
-        let directory = shared.directory.clone();
-        let socket = shared.dns_socket.clone();
-        let shutdown = shutdown.clone();
+    let read_upstreams = || {
         // Do not feed a gateway/native peer back into the host forwarding path.
         let mut excluded = vec![IpAddr::V4(gateway), IpAddr::V6(address)];
         if let Some(snapshot) = membership.borrow().as_ref() {
@@ -224,22 +221,18 @@ pub(super) async fn run(
                     .map(|m| IpAddr::V6(config.network.id.address(&m.request.wg_public_key))),
             );
         }
-        async move {
-            let upstreams = host_nameservers()
-                .ok()
-                .map(|mut upstreams| {
-                    upstreams.retain(|ip| !excluded.contains(ip));
-                    upstreams
-                })
-                .filter(|upstreams| !upstreams.is_empty())
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::AddrNotAvailable,
-                        "Compose DNS waiting for usable host nameservers",
-                    )
-                })?;
-            serve_compose_dns(directory, &socket, gateway, upstreams, shutdown).await
-        }
+        let mut upstreams = host_nameservers().unwrap_or_default();
+        upstreams.retain(|ip| !excluded.contains(ip));
+        upstreams
+    };
+    let compose = retry_compose(shutdown.clone(), || {
+        serve_compose_dns(
+            shared.directory.clone(),
+            &shared.dns_socket,
+            gateway,
+            read_upstreams,
+            shutdown.clone(),
+        )
     });
     let (native, compose) = tokio::join!(
         supervise_dns(native, &control),
