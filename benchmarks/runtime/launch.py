@@ -13,6 +13,7 @@ import resource
 import secrets
 import select
 import signal
+import shutil
 import socket
 import struct
 import subprocess
@@ -184,6 +185,20 @@ def reap(child):
     child.wait(timeout=5)
 
 
+@contextlib.contextmanager
+def private_work(prefix):
+    # A failed OCI delete can leave live mounts and the only handles for
+    # recovery here. Never recursively remove a directory on that path.
+    work = Path(tempfile.mkdtemp(prefix=prefix, dir=Path.home()))
+    try:
+        yield work
+    except BaseException:
+        print(f"retained failed benchmark state at {work}", file=sys.stderr)
+        raise
+    else:
+        shutil.rmtree(work)
+
+
 def terminate(signum, _frame):
     # Unwind both cleanup stacks if a benchmark job is canceled.
     raise SystemExit(128 + signum)
@@ -330,8 +345,7 @@ def main():
     if os.getuid() == 0:
         sys.exit("run as a rootless user")
     signal.signal(signal.SIGTERM, terminate)
-    with tempfile.TemporaryDirectory(prefix="tbr-", dir=Path.home()) as d:
-        work = Path(d)
+    with private_work("tbr-") as work:
         root = work / "rootfs"
         ts = now()
         for subdir in ("dev", "proc", "run/bench"):

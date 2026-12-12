@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import re
 import shutil
 import signal
 import subprocess
@@ -100,12 +101,35 @@ def exercise(layout, runtime, code):
         if waiter is not None and waiter.poll() is None:
             waiter.kill()
             waiter.wait()
-        for unit in units:
-            if not gone(unit):
-                launch.run(*ctl, "stop", unit)
+        errors = []
+
+        def stop(unit):
+            try:
+                if not gone(unit):
+                    launch.run(*ctl, "stop", unit)
+            except (OSError, subprocess.SubprocessError) as error:
+                errors.append(error)
+
+        # The observer can be canceled between dispatch and the first read
+        # of the claim. Quiesce it, then look up the exact hook unit again.
+        stop(owner)
+        try:
+            claim = work / "job.claim"
+            if claim.exists():
+                attempt = claim.read_text()
+                if not re.fullmatch(re.escape(name) + r"-[0-9a-f]{32}", attempt):
+                    raise ValueError("invalid job claim")
+                stop(attempt)
+        except (OSError, ValueError) as error:
+            errors.append(error)
         if (work / "states" / name).exists():
-            launch.run("crun", "--root", str(work / "states"), "--systemd-cgroup",
-                       "delete", "--force", name)
+            try:
+                launch.run("crun", "--root", str(work / "states"), "--systemd-cgroup",
+                           "delete", "--force", name)
+            except (OSError, subprocess.SubprocessError) as error:
+                errors.append(error)
+        if errors:
+            raise ExceptionGroup(f"cleanup incomplete, inspect {work}", errors)
         shutil.rmtree(work)
 
 

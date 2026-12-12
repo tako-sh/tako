@@ -72,7 +72,7 @@ def measure(work, pin, workload, samples, runtime):
             "systemd-run", "--user", "--scope", "--collect", "--quiet",
             "-p", "CPUQuota=100%", "-p", "TasksMax=64", "-p", "MemoryMax=128M",
             "--", "unshare", "--map-auto", "--map-root-user", "--mount", "--net",
-            "--pid", "--fork", "--mount-proc", "--", str(runtime.resolve()),
+            "--pid", "--fork", "--kill-child", "--mount-proc", "--", str(runtime.resolve()),
             "layers", "overlay", pin, "--", sys.executable, "-B",
             str(Path(__file__).resolve().with_name("layers.py")), "--serve-bun",
         ], cwd=work, check=True, stdout=subprocess.PIPE, text=True, timeout=90)

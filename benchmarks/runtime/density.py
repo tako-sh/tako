@@ -15,7 +15,6 @@ import secrets
 import select
 import signal
 import subprocess
-import tempfile
 import time
 
 import launch
@@ -196,8 +195,7 @@ def main():
     if os.getuid() == 0 or args.samples < 1:
         parser.error("run as a rootless user with at least one sample")
     signal.signal(signal.SIGTERM, launch.terminate)
-    with tempfile.TemporaryDirectory(prefix="tbd-", dir=Path.home()) as d:
-        work = Path(d)
+    with launch.private_work("tbd-") as work:
         root = work / "rootfs"
         for subdir in ("dev", "proc", "run/bench"):
             (root / subdir).mkdir(parents=True)

@@ -172,15 +172,22 @@ def exercise(binary, app=None):
         work = Path(directory)
         pin = layout(work / "image", Path(app) if app else None)
         cmd = ["unshare", "--user", "--map-root-user", "--mount", "--net", "--pid",
-               "--fork", "--mount-proc", "--", str(Path(binary).resolve()), "layers"]
+               "--fork", "--kill-child", "--mount-proc", "--", str(Path(binary).resolve()), "layers"]
         subprocess.run([*cmd, "prepare", "image", pin], cwd=work, check=True, timeout=160)
         verify(work / "prepared/rootfs")
-        procs = [
-            subprocess.Popen([*cmd, "overlay", pin, "--", sys.executable,
-                              str(Path(__file__).resolve()), "--replica", name], cwd=work)
-            for name in ("a", "b")
-        ]
-        statuses = [p.wait(timeout=30) for p in procs]
+        procs = []
+        try:
+            for name in ("a", "b"):
+                procs.append(subprocess.Popen(
+                    [*cmd, "overlay", pin, "--", sys.executable,
+                     str(Path(__file__).resolve()), "--replica", name], cwd=work))
+            statuses = [p.wait(timeout=30) for p in procs]
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+            for proc in procs:
+                proc.wait()
         assert statuses == [0, 0], statuses
         if app:
             subprocess.run(["systemd-run", "--user", "--scope", "--collect", "--quiet",
