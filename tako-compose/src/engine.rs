@@ -43,6 +43,13 @@ impl ServiceContainer {
 }
 
 impl ComposeRuntime {
+    /// Check task liveness independently of HTTP readiness and log followers.
+    pub async fn container_running(&self, id: &str) -> Result<bool, String> {
+        Ok(inspect_container(id, self.development)
+            .await?
+            .is_some_and(|container| container.running()))
+    }
+
     pub async fn container_healthy(&self, id: &str) -> Result<bool, String> {
         let Some(container) = inspect_container(id, self.development).await? else {
             return Ok(false);

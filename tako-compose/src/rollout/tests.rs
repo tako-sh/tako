@@ -361,6 +361,7 @@ async fn rollback_restarts_renamed_dependencies_before_waiting_for_consumers() {
     next["services"]["web"]["depends_on"] =
         serde_json::json!({"cache": {"condition":"service_healthy"}});
     next["services"]["web"]["command"] = serde_json::json!(["sh", "-c", "exit 1"]);
+    next["services"]["web"]["deploy"]["update_config"]["monitor"] = "1s".into();
     let changed = fixture.release("after-rename", &next.to_string()).await;
     let mut pending = changed.begin_rollout().await.unwrap();
     assert!(pending.apply().await.is_err());
@@ -443,6 +444,7 @@ async fn rollback_preserves_started_and_completed_dependency_conditions() {
     let mut next = model;
     next["services"]["z-parent"]["environment"] = serde_json::json!({"REVISION":"two"});
     next["services"]["web"]["command"] = serde_json::json!(["sh", "-c", "exit 1"]);
+    next["services"]["web"]["deploy"]["update_config"]["monitor"] = "1s".into();
     let changed = fixture
         .release("failed-conditions", &next.to_string())
         .await;
@@ -1300,7 +1302,7 @@ services:
   web:
     build: .
     depends_on: [api]
-    deploy: {update_config: {order: stop-first, monitor: 0s}}
+    deploy: {update_config: {order: stop-first, monitor: 1s}}
   api:
     image: docker.io/library/busybox:1.37
     expose: [9090]
@@ -1359,7 +1361,7 @@ services:
   web:
     build: .
     depends_on: [api]
-    deploy: {update_config: {order: stop-first, monitor: 0s}}
+    deploy: {update_config: {order: stop-first, monitor: 1s}}
   api:
     image: docker.io/library/busybox:1.37
     expose: [9090]
@@ -1392,7 +1394,7 @@ services:
   web:
     build: .
     command: [sh, -c, 'exit 1']
-    deploy: {update_config: {order: stop-first, monitor: 0s}}
+    deploy: {update_config: {order: stop-first, monitor: 1s}}
 "#,
         )
         .await;

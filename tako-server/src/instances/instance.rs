@@ -214,8 +214,8 @@ impl Instance {
     /// `kill`, which detaches Compose containers.
     pub(crate) fn exit_report(&self) -> tako_core::InstanceExit {
         let observed = *self.observed_exit.read();
-        // A Compose instance's process is its log follower, whose status says
-        // nothing about the container; `AppStatus.services` reports that.
+        // Compose task status is reported by AppStatus.services. The log
+        // subscription can be replaced independently of the running task.
         let status = observed
             .map(|(status, _)| status)
             .filter(|_| self.compose.read().is_none());
@@ -504,6 +504,17 @@ impl Instance {
 
     /// Check if process is still running
     pub async fn is_alive(&self) -> bool {
+        let compose = self.compose.read().clone();
+        if let Some(compose) = compose {
+            // A runtime restart can interrupt inspection. Only a confirmed
+            // stop or removal proves an exit. Readiness still requires a
+            // successful inspection and HTTP probe before admitting traffic.
+            return compose
+                .runtime
+                .container_running(&compose.container_id)
+                .await
+                .unwrap_or(true);
+        }
         if self.container.read().is_some() {
             return self.observed_exit.read().is_none();
         }

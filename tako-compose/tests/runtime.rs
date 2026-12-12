@@ -77,6 +77,7 @@ secrets: {password: {environment: TOKEN}}
         .unwrap()
         .clone();
     assert!(first.healthy());
+    assert!(runtime.container_running(&first.id).await.unwrap());
     let inspected = tako_oci::client::inspect(&first.id).await.unwrap();
     assert_eq!(inspected["stop_timeout"], 180);
     assert!(!inspected.to_string().contains("sensitive"));
@@ -115,6 +116,7 @@ secrets: {password: {environment: TOKEN}}
     drop(logs);
     assert!(runtime.container_healthy(&first.id).await.unwrap());
     runtime.stop().await.unwrap();
+    assert!(!runtime.container_running(&first.id).await.unwrap());
     assert!(
         runtime
             .containers()
