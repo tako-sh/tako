@@ -1,0 +1,8 @@
+{
+  "name": "tako-runtime-bench",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "hono": "4.13.5"
+  }
+}
