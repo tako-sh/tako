@@ -167,6 +167,17 @@ The clean Debian VM also ran the [minimal Bun server](benchmarks/runtime/results
 
 Each workload ran ten times under QEMU TCG with the CPU model changed to max for Bun's instruction set. Each trial used a fresh writable overlay, an isolated user scope capped at one CPU, 128 MiB and 64 tasks, and a fixture-specific seccomp profile. Both HTTP requests had to succeed and come from the tracked task. Median first response from the crun invocation took 408 ms minimal and 405 ms Hono. P95 was 1,004 and 2,952 ms, respectively. Median warm response took 6.50 and 8.12 ms. Median app PSS after the second response was 24,808 and 28,280 KiB. Scope creation, mounts and deletion are included only in the outer lifecycle field. These emulated timings cannot establish native startup overhead. See the [reproduction commands](benchmarks/runtime/LAYERS.md).
 
+### Authenticated readiness
+
+The [release-build comparison](benchmarks/runtime/results/sdk-loopback-release.csv) ran 50 alternating pairs on a Linux x86-64 host with a four-CPU quota. A synthetic loopback SDK listener answered HTTP 200 with a stale token until 8 ms after startup. Both loops had to reject the stale generation and verify the current token. Lag is the time from scheduled readiness to detection. This isolates the retry policy from OCI startup.
+
+| Retry policy | p50 lag (ms) | p95 | p99 | Attempts |
+| --- | ---: | ---: | ---: | ---: |
+| Historical 100 ms interval | 93.80 | 97.92 | 117.42 | 2 |
+| Adaptive HTTP probes | 3.09 | 4.37 | 7.75 | 3–4 |
+
+The production HTTP path probes immediately, backs off from 1 ms to 64 ms, and interrupts blocked probes on exit or retirement. This costs extra early probes. A fast app can still wait for a timer after a failed check. The direct runtime experiment separately uses an inotify hint, pidfd exit notification and peer identity checks. Reproduce the timing comparison with the ignored release test in the [guide](benchmarks/runtime/README.md).
+
 ### Integrated release proxy
 
 The [integrated release run](benchmarks/runtime/results/debian-tcg-integrated.jsonl) exercised TakoProxy and Pingora on the clean Debian guest. The ignored server test registered one synthetic healthy backend slot for a single route. On each request the proxy requested activation over a mode-0600 Unix socket and contacted the app over a separate Unix socket. The supervisor never forwarded the HTTP payload. Across ten activations under software emulation, p50 / p95 first response was 468 / 1,115 ms, warm response 16 / 23 ms, and stop plus cleanup 236 / 865 ms. These timings cannot be compared with hardware runner latency.
