@@ -55,6 +55,35 @@ fn go_builds_http_and_worker_in_linux_and_copies_assets_and_selected_files() {
 }
 
 #[test]
+fn implicit_node_gyp_builds_copy_sources_before_install() {
+    for (runtime, lock, install) in [
+        (BuildAdapter::Node, "package-lock.json", "npm ci"),
+        (
+            BuildAdapter::Bun,
+            "bun.lock",
+            "bun install --frozen-lockfile",
+        ),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        fs::write(root.join("package.json"), r#"{"name":"addon"}"#).unwrap();
+        fs::write(root.join(lock), "").unwrap();
+        let render = || {
+            recipe(runtime, "index.js")
+                .render(root, Path::new(""), &TakoToml::default())
+                .unwrap()
+        };
+        let plain = render();
+        assert!(plain.find(install).unwrap() < plain.find("COPY . .").unwrap());
+
+        fs::write(root.join("binding.gyp"), r#"{"targets":[]}"#).unwrap();
+        let native = render();
+        assert!(!native.contains("COPY package.json"));
+        assert!(native.find("COPY . .").unwrap() < native.find(install).unwrap());
+    }
+}
+
+#[test]
 fn javascript_installs_from_workspace_lock_and_uses_sdk_launcher() {
     for (runtime, lock, install) in [
         (

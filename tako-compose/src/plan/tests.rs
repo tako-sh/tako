@@ -276,12 +276,17 @@ fn inline_config_content_changes_replace_only_consumers() {
 #[test]
 fn monitor_duration_accepts_compound_values_and_rejects_unbounded_waits() {
     assert_eq!(
-        parse_duration(&json!("1m2.5s")).unwrap(),
+        monitor_duration(&json!("1m2.5s")).unwrap(),
         Duration::from_millis(62500)
     );
-    assert_eq!(parse_duration(&json!("0s")).unwrap(), Duration::ZERO);
-    assert!(parse_duration(&json!("1h")).is_err());
-    assert!(parse_duration(&json!("NaNs")).is_err());
+    assert_eq!(monitor_duration(&json!("0s")).unwrap(), Duration::ZERO);
+    assert_eq!(
+        monitor_duration(&json!("2m")).unwrap(),
+        Duration::from_secs(120)
+    );
+    assert!(monitor_duration(&json!("2m1ms")).is_err());
+    assert!(monitor_duration(&json!("3m")).is_err());
+    assert!(monitor_duration(&json!("NaNs")).is_err());
 }
 
 #[test]

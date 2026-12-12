@@ -544,11 +544,13 @@ fn options(s: &Value, args: &mut Vec<String>) -> Result<(), String> {
         }
     }
     if let Some(value) = s.get("stop_grace_period") {
-        let duration = crate::plan::parse_duration(value)?;
-        args.push(format!(
-            "--stop-timeout={}",
-            duration.as_secs_f64().ceil() as u64
-        ));
+        let duration = crate::plan::parse_duration(value, "stop_grace_period")?;
+        // Podman accepts whole seconds and uses Go's signed nanosecond duration.
+        let seconds = duration.as_nanos().div_ceil(1_000_000_000);
+        if seconds > i64::MAX as u128 / 1_000_000_000 {
+            return Err("Compose stop_grace_period exceeds Podman's duration range".into());
+        }
+        args.push(format!("--stop-timeout={seconds}"));
     }
     if let Some(health) = s.get("healthcheck") {
         keys(
@@ -622,6 +624,26 @@ mod tests {
     use crate::{plan::Plan, production::normalize};
     use serde_json::json;
     use std::collections::HashMap;
+
+    #[test]
+    fn stop_grace_period_is_independent_of_the_rollout_monitor() {
+        for (duration, seconds) in [("0s", 0), ("3m", 180), ("5m250ms", 301), ("1h", 3600)] {
+            let mut args = Vec::new();
+            options(&json!({"stop_grace_period": duration}), &mut args).unwrap();
+            assert!(args.contains(&format!("--stop-timeout={seconds}")));
+        }
+        for value in [
+            json!(""),
+            json!("oops"),
+            json!("-1s"),
+            json!("99999999999h"),
+            json!(2),
+        ] {
+            let error = options(&json!({"stop_grace_period":value}), &mut Vec::new()).unwrap_err();
+            assert!(error.contains("stop_grace_period"), "{error}");
+            assert!(!error.contains("monitor"));
+        }
+    }
 
     #[test]
     fn generation_uses_pinned_id_scoped_resources_and_private_runtime_values() {

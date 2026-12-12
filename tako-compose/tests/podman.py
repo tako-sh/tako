@@ -54,12 +54,13 @@ elif args[:2] == ["secret", "rm"]:
     secret.unlink()
 elif args[:3] == ["--runtime=crun", "container", "create"]:
     assert args[-3:] == [image, "sleep", "3600"]
+    assert "--stop-timeout=180" in args
     assert "--pull=never" in args and "--env-file=/dev/stdin" in args
     assert sys.stdin.read() == "TOKEN=sensitive$literal\n"
     labels = dict(v[8:].split("=", 1) for v in args if v.startswith("--label="))
     assert "--network=" + json.loads(network.read_text())["name"] + ":alias=worker" in args
     mount = {"Name": json.loads(volume.read_text())["name"], "Type": "volume", "RW": True}
-    record.write_text(json.dumps(dict(id=container, labels=labels, state="created", mounts=[mount])))
+    record.write_text(json.dumps(dict(id=container, labels=labels, state="created", mounts=[mount], stop_timeout=180)))
     print(container)
 elif args[:2] == ["container", "ls"]:
     assert any(v.startswith("label=sh.tako.compose.project=") for v in args)
@@ -70,9 +71,11 @@ elif args[0] == "container":
     state = json.loads(record.read_text())
     if args[1] == "inspect":
         assert "Config.Env" not in args[-2] and ".State.Health" in args[-2]
+        assert ".Config.StopTimeout" in args[-2]
         print(json.dumps(state))
     elif args[1] in ("start", "stop"):
         assert secret.exists()
+        assert "--time" not in args
         state["state"] = "running" if args[1] == "start" else "exited"
         record.write_text(json.dumps(state))
     else:

@@ -26,6 +26,7 @@ pub struct ServiceContainer {
     pub port: Option<u16>,
     pub release: Option<PathBuf>,
     pub writable_volumes: BTreeSet<String>,
+    stop_timeout: Duration,
     pub(crate) secret_count: u16,
     pub(crate) dependencies: BTreeMap<String, DependencyCondition>,
 }
@@ -197,14 +198,20 @@ async fn sdk_ready(port: u16, host: &str, token: &str) -> bool {
     .is_ok_and(|result| result.unwrap_or(false))
 }
 
+// Allow Podman to finish the container's own grace period and still have time
+// to reap the process and remove its network, including after adoption.
+fn stop_command_deadline(stop_timeout: Duration) -> Duration {
+    Duration::from_secs(300).max(stop_timeout.saturating_add(Duration::from_secs(30)))
+}
+
 pub(crate) async fn stop_container(id: &str, development: bool) -> Result<(), String> {
     if let Some(container) = inspect_container(id, development).await?
         && (container.running() || container.state == "restarting" || container.state == "paused")
     {
         let mut command = engine_command(development);
-        // Honor Compose stop_grace_period, recorded in the Docker config.
+        // Omitting --time lets the engine use the original container setting.
         command.args(["container", "stop", id]);
-        engine_output(command, Duration::from_secs(300)).await?;
+        engine_output(command, stop_command_deadline(container.stop_timeout)).await?;
     }
     Ok(())
 }
@@ -252,7 +259,7 @@ pub(crate) async fn inspect_container(
     let format = if development {
         r#"{"id":{{json .Id}},"labels":{{json .Config.Labels}},"state":{{json .State.Status}},"health":{{with (index .State "Health")}}{{json .Status}}{{else}}""{{end}},"exit_code":{{json .State.ExitCode}},"restart_count":{{json .RestartCount}},"started_at":{{json .State.StartedAt}},"ports":{{json .NetworkSettings.Ports}},"mounts":{{json .Mounts}}}"#
     } else {
-        r#"{"id":{{json .ID}},"labels":{{json .Config.Labels}},"state":{{json .State.Status}},"health":{{with .State.Health}}{{json .Status}}{{else}}""{{end}},"exit_code":{{json .State.ExitCode}},"restart_count":{{json .RestartCount}},"started_at":{{json .State.StartedAt}},"ports":{{json .NetworkSettings.Ports}},"mounts":{{json .Mounts}}}"#
+        r#"{"id":{{json .ID}},"stop_timeout":{{json .Config.StopTimeout}},"labels":{{json .Config.Labels}},"state":{{json .State.Status}},"health":{{with .State.Health}}{{json .Status}}{{else}}""{{end}},"exit_code":{{json .State.ExitCode}},"restart_count":{{json .RestartCount}},"started_at":{{json .State.StartedAt}},"ports":{{json .NetworkSettings.Ports}},"mounts":{{json .Mounts}}}"#
     };
     command.args(["container", "inspect", "--format", format, id]);
     let child = command
@@ -318,6 +325,7 @@ pub(crate) async fn inspect_container(
         started_at: value["started_at"].as_str().unwrap_or_default().into(),
         port,
         release: labels[RELEASE_LABEL].as_str().map(PathBuf::from),
+        stop_timeout: Duration::from_secs(value["stop_timeout"].as_u64().unwrap_or_default()),
         secret_count: labels[crate::podman::SECRET_COUNT]
             .as_str()
             .and_then(|v| v.parse().ok())
@@ -341,6 +349,18 @@ pub(crate) async fn inspect_container(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_command_allows_the_configured_grace_period_to_expire() {
+        assert_eq!(
+            stop_command_deadline(Duration::ZERO),
+            Duration::from_secs(300)
+        );
+        for seconds in [180, 300, 600] {
+            let grace = Duration::from_secs(seconds);
+            assert!(stop_command_deadline(grace) > grace);
+        }
+    }
 
     #[tokio::test]
     async fn readiness_requires_an_http_response_instead_of_a_proxy_tcp_accept() {

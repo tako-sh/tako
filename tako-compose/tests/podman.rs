@@ -37,6 +37,7 @@ services:
   worker:
     image: docker.io/library/busybox:1.37
     command: [sleep, "3600"]
+    stop_grace_period: 3m
     environment: [TOKEN=$TOKEN]
     volumes: [state:/state]
     secrets: [password]

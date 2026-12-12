@@ -38,7 +38,10 @@ pub(super) fn dependency_layer(
         }
         _ => return false,
     };
-    if package.get("workspaces").is_some()
+    // A root binding.gyp implicitly runs node-gyp even without an install
+    // script in package.json. It needs the native sources at install time.
+    if context.join("binding.gyp").is_file()
+        || package.get("workspaces").is_some()
         || package.get("patchedDependencies").is_some()
         || package.to_string().contains("file:")
         || package.to_string().contains("link:")

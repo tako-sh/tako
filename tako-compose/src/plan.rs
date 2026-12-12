@@ -102,7 +102,7 @@ impl Plan {
                 }
             };
             let monitor = match definition.pointer("/deploy/update_config/monitor") {
-                Some(value) => parse_duration(value)?,
+                Some(value) => monitor_duration(value)?,
                 None => Duration::from_secs(5),
             };
             let mut dependencies = BTreeMap::new();
@@ -396,21 +396,30 @@ fn validate_service(name: &str, service: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn parse_duration(value: &Value) -> Result<Duration, String> {
-    // compose-go emits normalized durations as strings. Limit monitoring so a
-    // typo cannot hold the app deployment lock indefinitely.
-    let text = value
+fn monitor_duration(value: &Value) -> Result<Duration, String> {
+    let duration = parse_duration(value, "update_config.monitor")?;
+    // Limit monitoring so a typo cannot hold the deployment lock indefinitely.
+    if duration > Duration::from_secs(120) {
+        return Err("update_config.monitor must be between 0s and 2m".into());
+    }
+    Ok(duration)
+}
+
+pub(crate) fn parse_duration(value: &Value, field: &str) -> Result<Duration, String> {
+    let invalid = || format!("Invalid Compose {field} duration");
+    let mut rest = value
         .as_str()
-        .ok_or("update_config.monitor must be a duration")?;
-    let mut rest = text;
+        .filter(|s| !s.is_empty())
+        .ok_or_else(invalid)?;
+    if rest == "0" {
+        return Ok(Duration::ZERO);
+    }
     let mut seconds = 0.0f64;
     while !rest.is_empty() {
         let end = rest
             .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .ok_or("Invalid update monitor duration")?;
-        let count: f64 = rest[..end]
-            .parse()
-            .map_err(|_| "Invalid update monitor duration")?;
+            .ok_or_else(invalid)?;
+        let count: f64 = rest[..end].parse().map_err(|_| invalid())?;
         rest = &rest[end..];
         let (unit, multiplier) = [
             ("ms", 0.001),
@@ -423,14 +432,11 @@ pub(crate) fn parse_duration(value: &Value) -> Result<Duration, String> {
         ]
         .into_iter()
         .find(|(unit, _)| rest.starts_with(unit))
-        .ok_or("Invalid update monitor duration")?;
+        .ok_or_else(invalid)?;
         seconds += count * multiplier;
         rest = &rest[unit.len()..];
     }
-    if !seconds.is_finite() || !(0.0..=120.0).contains(&seconds) {
-        return Err("update_config.monitor must be between 0s and 2m".into());
-    }
-    Ok(Duration::from_secs_f64(seconds))
+    Duration::try_from_secs_f64(seconds).map_err(|_| invalid())
 }
 
 #[cfg(test)]
