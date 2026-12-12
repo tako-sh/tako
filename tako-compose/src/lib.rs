@@ -17,7 +17,8 @@ pub const SDK_DATA_MOUNT: &str = "/tako/data";
 pub mod build_context;
 mod client;
 pub use client::{
-    package_compose_images, package_compose_images_with_overrides, push_compose_images,
+    package_compose_images, package_compose_images_with_overrides, preview_model,
+    push_compose_images,
 };
 mod config;
 mod engine;
@@ -134,7 +135,8 @@ pub async fn buildx(context: &Path, args: &[&str]) -> Result<(), String> {
         .map(|_| ())
 }
 
-fn docker_command() -> Command {
+/// Local Docker client with the same restricted environment as image builds.
+pub fn docker_command() -> Command {
     let mut command = Command::new("docker");
     command.env_clear();
     for &key in CLIENT_ENV {

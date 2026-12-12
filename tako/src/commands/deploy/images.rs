@@ -1,6 +1,8 @@
 mod container;
+mod preview;
 mod publish;
 mod roles;
+pub(crate) use preview::PreviewOptions;
 pub(crate) use publish::BuildOptions;
 
 use std::collections::HashMap;
@@ -87,6 +89,37 @@ async fn generated_recipe(
         main,
         assets,
         programs: roles.programs(),
+    })
+}
+
+struct StagedImage {
+    workspace: tempfile::TempDir,
+    context: PathBuf,
+    file: String,
+    runtime: BuildAdapter,
+}
+
+/// Keep preview and publication on the same filtered production inputs.
+async fn stage_image(project: &Path, config: &TakoToml, env: &str) -> Result<StagedImage, String> {
+    let (plan, runtime) = if let Some(file) = &config.container {
+        (container::Plan::Dockerfile(file), BuildAdapter::Unknown)
+    } else {
+        let preset = super::config::resolve_build_preset_ref(project, config)?;
+        let runtime = super::config::resolve_effective_build_adapter(project, config, &preset)?;
+        let roles = roles::resolve(config, project, env, runtime)?;
+        let recipe = generated_recipe(config, project, &preset, runtime, &roles).await?;
+        (container::Plan::Generated(recipe), runtime)
+    };
+    let source = super::project::source_bundle_root(project, runtime.id());
+    let workspace = container::staging_workspace(&source)?;
+    let context = workspace.path().join("context");
+    let file = container::prepare_context(project, &source, &context, config, &plan)?
+        .ok_or("Expected a Dockerfile or generated image")?;
+    Ok(StagedImage {
+        workspace,
+        context,
+        file,
+        runtime,
     })
 }
 

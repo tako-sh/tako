@@ -37,8 +37,8 @@ use format::{
     format_server_deploy_success, format_server_not_found_error, format_server_targets_summary,
     format_servers_summary, print_deploy_summary_with_https_port, should_use_per_server_spinners,
 };
-pub(crate) use images::BuildOptions;
 use images::prepare_build_phase;
+pub(crate) use images::{BuildOptions, PreviewOptions};
 use preflight::run_server_preflight_checks;
 #[cfg(test)]
 use project::deploy_lock_path;

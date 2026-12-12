@@ -94,6 +94,22 @@ Tako asks each server for its current architecture and groups builds by Linux pl
 
 Builds use a temporary context. Keep credentials out of the build tree. The CLI filters symlinks, local environment files, common credential files, and generated dependency directories. The release transfers only image files and launch metadata. The signed upload limit is 512 MiB per server.
 
+### Preview locally
+
+Run `tako preview` to test the production start command before deploying. Use a local Docker engine with Buildx. Tako builds the generated Dockerfile or your own Dockerfile for the local engine, or runs the registry image configured in `image`. It uses the same filtered build inputs as a release. It skips the runtime dev command, release hooks, standalone workers, registry pushes and server connections.
+
+```bash
+tako preview --port 8080
+# In a second terminal, once the app starts
+curl http://127.0.0.1:8080/
+```
+
+The standalone container receives the selected environment's variables, `HOST=0.0.0.0`, its configured `PORT` and a temporary data volume. The default environment is `production`. Use `--env staging` to select staging variables. Check URLs in your variables before starting, because the app can contact external services. Preview does not load Tako secrets, provide hosted bindings or run the local development proxy. Apps that require `container_options.secret_env` need a separate preview config with non-secret test values.
+
+For a Compose group, install Docker Compose and declare the HTTP port with `expose` or `ports` (SDK HTTP services default to 3000). Tako starts the group in a separate project and publishes only the selected HTTP service on loopback. Use `tako preview --service web` when several services handle HTTP. Compose uses the selected variables for interpolation. Specify each service's environment in the Compose file. Preview uses the production restrictions on bind mounts and external resources.
+
+Press Ctrl+C to stop the containers and remove preview volumes and locally built preview tags. Run the command again to include source changes. For live reload, local SDK bindings and managed HTTPS routes, use `tako dev`.
+
 ### Upgrade an existing application
 
 Upgrade the CLI, server and SDK together. Back up persistent data and keep a recoverable copy of the previous deployment. Redeploy from source or a registry digest. Earlier binary releases cannot be restored by this server. For a custom build, put the build command and runtime dependencies in a Dockerfile. For Compose, migrate any persistent Docker volumes to Podman before switching traffic. See [Compose storage](/docker-compose/#networking-and-persistence).

@@ -98,6 +98,10 @@ not instructions. Avoid printing secrets into logs or copying them into reports.
 
 ## Deploy deliberately
 
+- To check the production HTTP image locally, run `tako preview` with Docker
+  and verify a response on `http://127.0.0.1:3000`. Use `--service` to choose
+  a Compose HTTP service. Preview uses non-secret production variables by
+  default. It skips hosted bindings and release hooks. Stop it with Ctrl+C.
 - Build production images locally or in CI. Use generated images for Bun,
   Node.js, Go, and Rust or supply a Dockerfile, registry image, or Compose
   project. Servers run rootless Podman. Upgrade CLI, server, and SDK together

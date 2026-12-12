@@ -220,6 +220,9 @@ pub enum Commands {
         yes: bool,
     },
 
+    /// Run the production container locally without deploying
+    Preview(commands::deploy::PreviewOptions),
+
     /// Build production images locally and push them to a registry
     Build(commands::deploy::BuildOptions),
 
@@ -367,6 +370,7 @@ fn uses_network_identity(command: &Commands) -> bool {
             | Commands::Mcp
             | Commands::Dev { .. }
             | Commands::Run { .. }
+            | Commands::Preview(_)
             | Commands::Build(_)
             | Commands::Generate { .. }
             | Commands::Upgrade
@@ -408,6 +412,7 @@ fn telemetry_command(command: &Commands) -> &'static str {
         Commands::Uninstall { .. } => "uninstall",
         Commands::Generate { .. } => "generate",
         Commands::Run { .. } => "run",
+        Commands::Preview(_) => "preview",
         Commands::Build(_) => "build",
         Commands::Deploy { .. } => "deploy",
         Commands::Delete { .. } => "delete",
@@ -650,6 +655,7 @@ impl Cli {
                 command,
                 self.config.as_deref(),
             ),
+            Commands::Preview(options) => options.run(self.config.as_deref()),
             Commands::Build(options) => options.run(self.config.as_deref(), json),
             Commands::Deploy {
                 images,

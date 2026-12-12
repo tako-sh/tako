@@ -15,6 +15,77 @@ pub use publish::push_compose_images;
 
 use crate::{config, digest, docker_command, image_bundle, process_output, validation};
 
+/// Validate the release inputs, stage a filtered workspace and normalize only
+/// for inspection. Keep the original template for `up` so Docker Compose never
+/// interpolates an already-expanded value a second time.
+pub async fn preview_model(
+    project: &Path,
+    source: &Path,
+    config: &ComposeConfig,
+    workspace: &Path,
+    vars: &BTreeMap<String, String>,
+    name: &str,
+) -> Result<(std::path::PathBuf, Value, Value), String> {
+    config.validate()?;
+    if let Some(key) = vars.keys().find(|key| crate::reserved_client_variable(key)) {
+        return Err(format!("'{key}' is reserved for the Compose client"));
+    }
+    let mut model = config::load_source(project, &config.file)?;
+    if config::service_configs(&model)? != config.services {
+        return Err("Compose settings changed during preview".into());
+    }
+    let (build, tags) = split_models(&mut model, "preview")?;
+    validation::validate_source(&model, project, None)?;
+    validation::validate_resources(&build, true, None)?;
+    let directory = inputs::stage(&build, project, source, workspace)?;
+    // Let Compose allocate project-scoped local tags. Neither the build nor
+    // cleanup should touch the source project's (possibly published) tags.
+    for service in tags.keys() {
+        let target = model["services"][service].as_object_mut().unwrap();
+        target.remove("image");
+        target.remove("pull_policy");
+        target.insert("build".into(), build["services"][service]["build"].clone());
+    }
+    if let Some(secrets) = build["secrets"].as_object() {
+        if model["secrets"].is_null() {
+            model["secrets"] = json!({});
+        }
+        model["secrets"]
+            .as_object_mut()
+            .ok_or("Invalid Compose secrets")?
+            .extend(secrets.clone());
+    }
+    let client = BuildClient {
+        project_dir: &directory,
+        platform: "",
+        vars,
+    };
+    let bytes = client
+        .compose_with_project(&model, &["config", "--format", "json"], name)
+        .await?;
+    let normalized: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "Invalid Compose preview model")?;
+    validation::validate_tako_services(&normalized, config)?;
+    validation::validate_resources(&normalized, false, None)?;
+    for service in normalized["services"]
+        .as_object()
+        .ok_or("Compose has no services")?
+        .values()
+    {
+        if service["volumes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|mount| mount["type"] == "bind")
+        {
+            return Err(
+                "Compose previews require named volumes or tmpfs instead of bind mounts".into(),
+            );
+        }
+    }
+    Ok((directory, model, normalized))
+}
+
 pub async fn package_compose_images(
     project_dir: &Path,
     source_root: &Path,
@@ -326,19 +397,30 @@ struct BuildClient<'a> {
 
 impl BuildClient<'_> {
     async fn compose(&self, model: &Value, args: &[&str]) -> Result<Vec<u8>, String> {
+        // Compose labels built images with the project name. An
+        // attempt-specific name would change every image's identity.
+        self.compose_with_project(model, args, "tako-build").await
+    }
+
+    async fn compose_with_project(
+        &self,
+        model: &Value,
+        args: &[&str],
+        project_name: &str,
+    ) -> Result<Vec<u8>, String> {
         let bytes = serde_json::to_vec(model).map_err(|e| e.to_string())?;
         let mut cmd = docker_command();
+        if !self.platform.is_empty() {
+            cmd.env("DOCKER_DEFAULT_PLATFORM", self.platform);
+        }
         cmd.current_dir(self.project_dir)
             .envs(self.vars)
-            .env("DOCKER_DEFAULT_PLATFORM", self.platform)
             .args([
                 "compose",
                 "--ansi",
                 "never",
                 "--project-name",
-                // Compose labels built images with the project name. An
-                // attempt-specific name would change every image's identity.
-                "tako-build",
+                project_name,
                 "--project-directory",
             ])
             .arg(self.project_dir)

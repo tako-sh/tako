@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::super::{config, project::source_bundle_root};
-use super::{BuildAdapter, TakoToml, container, generated_recipe, output, roles};
+use super::super::project::source_bundle_root;
+use super::{TakoToml, output};
 use crate::commands::project_context;
 
 #[derive(Debug, clap::Args)]
@@ -79,20 +79,12 @@ impl BuildOptions {
             return Ok(Published::Compose { images });
         }
 
-        let (plan, runtime) = if let Some(file) = &config.container {
-            (container::Plan::Dockerfile(file), BuildAdapter::Unknown)
-        } else {
-            let preset = config::resolve_build_preset_ref(project, config)?;
-            let runtime = config::resolve_effective_build_adapter(project, config, &preset)?;
-            let roles = roles::resolve(config, project, &self.env, runtime)?;
-            let recipe = generated_recipe(config, project, &preset, runtime, &roles).await?;
-            (container::Plan::Generated(recipe), runtime)
-        };
-        let source = source_bundle_root(project, runtime.id());
-        let workspace = container::staging_workspace(&source)?;
-        let context = workspace.path().join("context");
-        let file = container::prepare_context(project, &source, &context, config, &plan)?
-            .ok_or("Publishing requires a buildable image")?;
+        let super::StagedImage {
+            workspace,
+            context,
+            file,
+            ..
+        } = super::stage_image(project, config, &self.env).await?;
         // Keep metadata outside the source tree and the Dockerfile's COPY context.
         let metadata = workspace.path().join("metadata.json");
         tako_compose::buildx(
