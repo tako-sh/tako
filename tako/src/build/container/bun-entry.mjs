@@ -4,7 +4,16 @@ import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const { root, main, hook, workerOnly, entry } = JSON.parse(process.argv[1]);
-const loader = (path) => `() => import(${JSON.stringify("./" + path)})`;
+// Keep module specifiers literal for the bundler. JSON handles quotes and
+// backslashes but leaves JS line separators and markup delimiters intact.
+function literal(value) {
+  return JSON.stringify(value).replace(
+    /[<>\u2028\u2029]/g,
+    (char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+}
+
+const loader = (path) => `() => import(${literal("./" + path)})`;
 
 function modules(kind) {
   const dir = join(root, kind);
@@ -22,7 +31,7 @@ function modules(kind) {
       !/\.(js|ts|tsx|mjs|mts)$/.test(name)
     )
       continue;
-    items.push(`{ file: ${JSON.stringify(name)}, load: ${loader(join(dir, name))} }`);
+    items.push(`{ file: ${literal(name)}, load: ${loader(join(dir, name))} }`);
   }
   return `[${items.sort().join(", ")}]`;
 }

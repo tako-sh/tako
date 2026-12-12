@@ -216,6 +216,8 @@ fn bun_compiler_generates_static_lazy_imports_for_every_sdk_role() {
         }
     }
     fs::write(root.path().join("bun.lock"), "").unwrap();
+    let unusual = "quoted\"<>\u{2028}\u{2029}.ts";
+    fs::write(root.path().join("server/channels").join(unusual), "").unwrap();
     fs::write(root.path().join("index.ts"), "").unwrap();
     let config = TakoToml::parse("app_root='server'").unwrap();
     let mut recipe = recipe(BuildAdapter::Bun, "index.ts");
@@ -238,6 +240,8 @@ fn bun_compiler_generates_static_lazy_imports_for_every_sdk_role() {
     assert!(entry.contains(r#"app: () => import("./index.ts")"#));
     assert!(entry.contains(r#"hook: () => import("./migrate.ts")"#));
     assert_eq!(entry.matches("entry.ts\")").count(), 5);
+    assert!(entry.contains(r#"file: "quoted\"\u003c\u003e\u2028\u2029.ts""#));
+    assert!(entry.contains(r#"import("./server/channels/quoted\"\u003c\u003e\u2028\u2029.ts")"#));
     assert!(!entry.contains("types.d.ts"));
     assert!(!entry.contains("_ignored"));
 }
