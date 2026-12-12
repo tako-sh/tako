@@ -376,6 +376,18 @@ impl Service {
         if let Some(value) = self.limits.nofile {
             args.push(format!("--ulimit=nofile={value}"));
         }
+        // A rootless service account cannot always read the host journal.
+        // Keep a bounded log for the follower, including output emitted
+        // between container start and attachment. Respect Compose overrides.
+        if matches!(self.lifecycle, Lifecycle::Create)
+            && !self
+                .options
+                .iter()
+                .any(|arg| arg.starts_with("--log-driver="))
+        {
+            args.push("--log-driver=k8s-file".into());
+            args.push("--log-opt=max-size=10485760".into());
+        }
         args.extend(self.options);
         if self.env_file {
             args.push("--env-file=/dev/stdin".into());
@@ -393,6 +405,18 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_logging_overrides_are_not_duplicated() {
+        for driver in ["none", "k8s-file"] {
+            let mut service = Service::new(Lifecycle::Create, "image", Some("web"));
+            let flag = format!("--log-driver={driver}");
+            service.options.push(flag.clone());
+            let args = service.podman_args();
+            let logging: Vec<_> = args.iter().filter(|a| a.starts_with("--log-")).collect();
+            assert_eq!(logging, [&flag]);
+        }
+    }
 
     #[test]
     fn roles_share_the_deployment_network_without_sharing_ports_or_commands() {
@@ -448,6 +472,9 @@ mod tests {
         assert!(!worker.iter().any(|arg| arg.starts_with("--name=")));
         assert_eq!(&worker[..3], ["--runtime=crun", "container", "create"]);
         assert!(!worker.contains(&"--rm".into()));
+        assert!(worker.contains(&"--log-driver=k8s-file".into()));
+        assert!(worker.contains(&"--log-opt=max-size=10485760".into()));
+        assert!(!hook.iter().any(|arg| arg.starts_with("--log-")));
         assert_eq!(&hook[..3], ["--runtime=crun", "run", "--rm"]);
         for args in [worker, hook] {
             assert!(args.contains(&private));

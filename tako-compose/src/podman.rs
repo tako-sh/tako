@@ -629,6 +629,8 @@ mod tests {
             "--runtime=crun".to_string(),
             "--pull=never".into(),
             "--image-volume=ignore".into(),
+            "--log-driver=k8s-file".into(),
+            "--log-opt=max-size=10485760".into(),
             "--http-proxy=false".into(),
             "--security-opt=no-new-privileges".into(),
             "--group-add=keep-groups".into(),
