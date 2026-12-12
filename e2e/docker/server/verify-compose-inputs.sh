@@ -30,8 +30,11 @@ identity=$(stat -c %G "$root")
 test "$(id -u "$identity")" != "$(id -u tako)"
 private="$root/compose"
 test "$(stat -c %U:%a "$private")" = tako:700
-record=$(find "$private" -name current.json -print -quit)
-test -n "$record"
+record=$(find "$private" -type f -name oci.json -print -quit)
+if [ -z "$record" ]; then
+  echo "No private OCI preparation found under $private" >&2
+  exit 1
+fi
 test "$(stat -c %U:%a "$record")" = tako:600
 source=$(python3 - "$release/app.json" <<'PY'
 import json, pathlib, sys

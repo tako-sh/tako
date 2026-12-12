@@ -1081,7 +1081,11 @@ run_compose_lifecycle_checks() {
   web_id=$(compose_container_id web)
   while IFS= read -r replica_id; do
     [[ "$replica_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]
-    [[ $(ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl exec '$replica_id' printenv ROTATION_TOKEN") == 'rotated$VALUE' ]]
+    # Keep SSH from reading the remaining replica IDs on stdin.
+    if [[ $(ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl exec '$replica_id' printenv ROTATION_TOKEN" </dev/null) != 'rotated$VALUE' ]]; then
+      echo "Compose replica $replica_id did not receive the rotated secret" >&2
+      return 1
+    fi
   done <<< "$web_id"
   # Simulate termination after the durable deployment commit but before the
   # client finalizes the derived current symlink. Restart must repair it.
