@@ -144,7 +144,7 @@ impl NativeNetwork {
             .ok_or_else(|| "Missing Podman network".into())
     }
 
-    fn app_network(&self, data_path: &str) -> String {
+    pub(crate) fn app_network(&self, data_path: &str) -> String {
         // Use the same service-owned app/environment data root for HTTP
         // replicas, hooks and workers. No app path is passed to the engine.
         let scope = crate::digest(&format!("{}:{data_path}", self.network_id));
@@ -184,14 +184,6 @@ impl NativeNetwork {
             return Err(format!("Conflicting Podman application network {name}"));
         }
         Ok(())
-    }
-
-    pub fn standalone_args(&self, data_path: &str) -> [String; 3] {
-        [
-            format!("--network={}", self.app_network(data_path)),
-            format!("--network={}", self.name()),
-            format!("--dns={}", self.gateway()),
-        ]
     }
 
     pub(crate) fn is_resource(name: &str) -> bool {
@@ -269,18 +261,6 @@ mod tests {
             changed[key] = Value::Null;
             assert!(network.verify_bridge(&changed).is_err(), "{key}");
         }
-    }
-
-    #[test]
-    fn standalone_egress_is_scoped_to_the_deployment_and_dns_uses_the_relay() {
-        let network = NativeNetwork::new("00112233445566778899aabbccddeeff").unwrap();
-        let web = network.standalone_args("/opt/tako/apps/shop/prod/data/app");
-        let staging = network.standalone_args("/opt/tako/apps/shop/staging/data/app");
-        assert_ne!(web[0], staging[0]);
-        assert!(!web[0].contains("shop"));
-        assert_eq!(web[1..], staging[1..]);
-        assert_eq!(web[1], "--network=tako-svc-001122334455");
-        assert_eq!(web[2], "--dns=10.70.119.1");
     }
 
     #[test]

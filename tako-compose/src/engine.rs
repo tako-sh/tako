@@ -127,10 +127,16 @@ impl ComposeRuntime {
     pub(crate) async fn remove_container(&self, id: &str) -> Result<(), String> {
         self.stop_container(id).await?;
         if let Some(container) = inspect_container(id, self.development).await? {
-            let mut command = engine_command(self.development);
-            command.args(["container", "rm", id]);
-            engine_output(command, Duration::from_secs(60)).await?;
-            crate::podman::remove_secrets(&self.project, &container).await?;
+            if self.development {
+                let mut command = engine_command(true);
+                command.args(["container", "rm", id]);
+                engine_output(command, Duration::from_secs(60)).await?;
+            } else {
+                crate::service_env::remove_container(id, 0)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                crate::podman::remove_secrets(&self.project, &container).await?;
+            }
         }
         Ok(())
     }

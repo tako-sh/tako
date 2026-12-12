@@ -35,8 +35,7 @@ pub async fn run(
     env: &HashMap<String, String>,
 ) -> Result<ReleaseCommandOutcome, String> {
     let engine = detect_container_engine()?;
-    let mut cmd = TokioCommand::new(engine.binary());
-    let _bootstrap = tako_workflows::supervisor::configure_podman(&mut cmd, args, env)
+    let (mut cmd, _bootstrap) = tako_compose::service_env::attached_command(args, env, None)
         .map_err(|error| error.to_string())?;
     cmd.current_dir(cwd);
     let result = run_command(cmd, RELEASE_COMMAND_TIMEOUT).await;

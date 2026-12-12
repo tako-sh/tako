@@ -10,6 +10,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 #[cfg(all(test, unix))]
 use tako_spawn::ProcessIsolation;
+#[cfg(test)]
 use tokio::process::Command;
 
 #[cfg(test)]
@@ -270,8 +271,8 @@ pub(super) fn spawn_container_process_with_engine(
         container_port,
         &config.container_options,
     );
-    let mut child_cmd = Command::new(engine.binary());
-    let bootstrap = tako_workflows::supervisor::configure_podman(&mut child_cmd, &args, &vars)?;
+    let (mut child_cmd, bootstrap) =
+        tako_compose::service_env::attached_command(&args, &vars, None)?;
     child_cmd
         .current_dir(&config.path)
         .stdout(std::process::Stdio::piped())

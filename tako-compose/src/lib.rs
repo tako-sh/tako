@@ -34,6 +34,9 @@ pub use prepared::remove_release_preparations;
 mod process_output;
 pub use process_output::with_cancellation as with_command_cancellation;
 mod rollout;
+mod service;
+pub mod service_env;
+pub use service::{Service, ServiceRole};
 mod validation;
 pub use engine::ServiceContainer;
 pub use plan::{DependencyCondition, UpdateOrder};
@@ -49,9 +52,9 @@ pub async fn cleanup_pending_project(project: &str) -> Result<(), String> {
     }
     for container in engine::project_containers(project, false).await? {
         engine::stop_container(&container.id, false).await?;
-        let mut remove = engine_command(false);
-        remove.args(["container", "rm", &container.id]);
-        engine_output(remove, Duration::from_secs(60)).await?;
+        service_env::remove_container(&container.id, 0)
+            .await
+            .map_err(|error| error.to_string())?;
     }
     podman::cleanup_project(project).await
 }

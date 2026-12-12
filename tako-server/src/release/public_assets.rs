@@ -64,7 +64,7 @@ pub(super) async fn prepare(dir: &Path, manifest: &ReleaseManifest) -> Result<()
             ],
         )
         .await?;
-        let archive = copy_assets(engine, &format!("{name}:{source}/.")).await?;
+        let archive = copy_assets(&format!("{name}:{source}/.")).await?;
         let stage = tempfile::tempdir_in(dir).map_err(|error| error.to_string())?;
         tokio::task::spawn_blocking(move || {
             extract(archive, &stage.path().join("public"))?;
@@ -88,8 +88,8 @@ pub(super) async fn prepare(dir: &Path, manifest: &ReleaseManifest) -> Result<()
     }
 }
 
-async fn copy_assets(engine: ContainerEngine, source: &str) -> Result<File, String> {
-    let mut child = tokio::process::Command::new(engine.binary())
+async fn copy_assets(source: &str) -> Result<File, String> {
+    let mut child = tako_compose::service_env::podman_command()
         .args(["cp", source, "-"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

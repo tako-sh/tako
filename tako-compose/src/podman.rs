@@ -1,14 +1,11 @@
 //! Direct Podman execution. No shell, Compose provider or daemon socket.
 use crate::production::{array, identifier, keys, scalar, target, text};
-use crate::{ComposeRuntime, NativeNetwork, digest, engine_command, engine_output, process_output};
+use crate::service::{Lifecycle, Limits, Mount, Network, Program, PublishedPort, User};
+use crate::service_env::ServiceEnv;
+pub(crate) use crate::service_env::remove_secrets;
+use crate::{ComposeRuntime, NativeNetwork, Service, digest, engine_command, engine_output};
 use serde_json::Value;
-use std::process::Stdio;
 use std::time::Duration;
-use tako_core::bootstrap::{
-    CONTAINER_BOOTSTRAP_INLINE_LIMIT, CONTAINER_BOOTSTRAP_MARKER, CONTAINER_BOOTSTRAP_PATH,
-    TAKO_BOOTSTRAP_DATA_ENV,
-};
-
 pub(crate) const PROJECT: &str = "sh.tako.compose.project";
 pub(crate) const GENERATION: &str = "sh.tako.compose.generation";
 pub(crate) const SECRET_COUNT: &str = "sh.tako.compose.secret-count";
@@ -19,7 +16,7 @@ fn scoped(project: &str, name: &str) -> String {
     format!("{project}_{name}")
 }
 
-async fn podman(args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) async fn podman(args: &[&str]) -> Result<Vec<u8>, String> {
     let mut cmd = engine_command(false);
     cmd.args(args);
     engine_output(cmd, TIMEOUT).await
@@ -143,8 +140,7 @@ fn check_label(key: &str) -> Result<(), String> {
 // travel over anonymous pipes, including secrets backed by Tako variables.
 pub(crate) struct Create {
     args: Vec<String>,
-    environment: Vec<u8>,
-    secrets: Vec<(String, String)>,
+    env: ServiceEnv,
 }
 
 impl Create {
@@ -160,28 +156,16 @@ impl Create {
         if image.len() != 64 || !image.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("Podman requires a pinned image ID".into());
         }
-        let mut create = Self {
-            args: vec![
-                "--runtime=crun".into(),
-                "container".into(),
-                "create".into(),
-                "--pull=never".into(),
-                "--image-volume=ignore".into(),
-                "--http-proxy=false".into(),
-                "--security-opt=no-new-privileges".into(),
-                format!("--name={name}"),
-                format!("--label={PROJECT}={project}"),
-                format!("--label={GENERATION}={generation}"),
-            ],
-            environment: vec![],
-            secrets: vec![],
-        };
-        let args = &mut create.args;
+        let mut service = Service::new(Lifecycle::Create, image, Some(&name));
+        service.labels.extend([
+            (PROJECT.into(), project.clone()),
+            (GENERATION.into(), generation.into()),
+        ]);
         for (key, v) in s["labels"].as_object().into_iter().flatten() {
             if !key.starts_with("sh.tako.compose.") {
                 check_label(key)?;
             }
-            args.push(format!("--label={key}={}", text(v)?));
+            service.labels.push((key.clone(), text(v)?.into()));
         }
         for (key, definition) in s["networks"]
             .as_object()
@@ -196,129 +180,109 @@ impl Create {
                 if spec["name"] != network.name() || spec["external"] != true {
                     return Err("Invalid managed network".into());
                 }
-                args.push(format!("--network={}", network.name()));
+                service.networks.push(Network::named(network.name().into()));
                 continue;
             }
-            let mut option = format!("--network={}", scoped(project, key));
-            for (index, alias) in array(&definition["aliases"])?.iter().enumerate() {
-                identifier(text(alias)?)?;
-                option.push(if index == 0 { ':' } else { ',' });
-                option.push_str(&format!("alias={}", text(alias)?));
+            let mut network = Network::named(scoped(project, key));
+            for alias in array(&definition["aliases"])? {
+                let alias = text(alias)?;
+                identifier(alias)?;
+                network.aliases.push(alias.into());
             }
-            args.push(option);
+            service.networks.push(network);
         }
         for port in array(&s["ports"])? {
-            let port = port["target"]
+            let target = port["target"]
                 .as_u64()
                 .filter(|v| (1..=65535).contains(v))
                 .ok_or("Expected a TCP port")?;
-            args.push(format!("--publish=127.0.0.1::{port}/tcp"));
+            service.ports.push(PublishedPort {
+                host: None,
+                target: target as u16,
+            });
         }
-        let mut keep_groups = false;
         for volume in array(&s["volumes"])? {
             let path = text(&volume["target"])?;
             target(path)?;
-            let ro = if volume["read_only"] == true {
-                ",ro"
-            } else {
-                ""
-            };
-            match text(&volume["type"])? {
+            let read_only = volume["read_only"] == true;
+            let mount = match text(&volume["type"])? {
                 "bind" => {
-                    // Production source validation rejects every user bind. Only
-                    // the mounts injected by the runtime can reach this branch.
-                    let source = text(&volume["source"])?;
+                    // User binds are rejected during production normalization.
                     if !matches!(
                         path,
                         crate::SDK_DATA_MOUNT | crate::SDK_SOCKET_MOUNT | crate::SHARED_DATA_MOUNT
-                    ) || !source.starts_with('/')
-                        || source.contains([',', '\n', '\r'])
-                    {
+                    ) {
                         return Err("Invalid managed Compose mount".into());
                     }
-                    keep_groups = true;
-                    args.push(format!(
-                        "--mount=type=bind,source={source},target={path}{ro}"
-                    ));
+                    Mount::bind(text(&volume["source"])?, path, read_only)?
                 }
                 "volume" => {
                     if !volume["volume"].is_null() {
                         keys(&volume["volume"], &["nocopy"])?;
                     }
-                    let nocopy = if volume["volume"]["nocopy"] == true {
-                        ",volume-nocopy"
-                    } else {
-                        ""
-                    };
                     let key = text(&volume["source"])?;
                     identifier(key)?;
-                    args.push(format!(
-                        "--mount=type=volume,source={},target={path}{ro}{nocopy}",
-                        scoped(project, key)
-                    ));
+                    Mount::Volume {
+                        source: scoped(project, key),
+                        target: path.into(),
+                        read_only,
+                        nocopy: volume["volume"]["nocopy"] == true,
+                    }
                 }
                 "tmpfs" => {
                     if !volume["tmpfs"].is_null() {
                         keys(&volume["tmpfs"], &["size", "mode"])?;
                     }
-                    let mut flag = format!("--mount=type=tmpfs,target={path}{ro}");
-                    for key in ["size", "mode"] {
-                        if let Some(value) = volume["tmpfs"].get(key) {
-                            let v = scalar(value)?;
-                            if !v.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                                return Err("Invalid Compose tmpfs option".into());
-                            }
-                            flag.push_str(&format!(",tmpfs-{key}={v}"));
+                    let option = |key: &str| -> Result<Option<String>, String> {
+                        let value = volume["tmpfs"].get(key).map(scalar).transpose()?;
+                        if value
+                            .as_ref()
+                            .is_some_and(|v| !v.bytes().all(|b| b.is_ascii_alphanumeric()))
+                        {
+                            return Err("Invalid Compose tmpfs option".into());
                         }
+                        Ok(value)
+                    };
+                    Mount::Tmpfs {
+                        target: path.into(),
+                        read_only,
+                        size: option("size")?,
+                        mode: option("mode")?,
                     }
-                    args.push(flag);
                 }
                 _ => return Err("Unsupported Compose mount".into()),
-            }
+            };
+            service.mounts.push(mount);
         }
-        if keep_groups {
-            args.push("--group-add=keep-groups".into());
-        }
-        options(s, args)?;
+        service.user = s.get("user").map(scalar).transpose()?.map(User::Image);
+        let limit = |key: &str, resource: &str| {
+            s.pointer(&format!("/deploy/resources/limits/{resource}"))
+                .or_else(|| s.get(key))
+                .map(scalar)
+                .transpose()
+        };
+        service.limits = Limits {
+            cpus: limit("cpus", "cpus")?,
+            memory: limit("mem_limit", "memory")?,
+            swap: s.get("memswap_limit").map(scalar).transpose()?,
+            pids: limit("pids_limit", "pids")?,
+            nofile: None,
+        };
+        service.dns = if let Some(dns) = s["dns"].as_str() {
+            vec![dns.to_owned()]
+        } else {
+            words(&s["dns"])?
+        };
+        options(s, &mut service.options)?;
+        let mut env = ServiceEnv::default();
+        let sdk = s["environment"][crate::TAKO_COMPOSE_SERVICE_ENV]
+            .as_str()
+            .and_then(|service| runtime.config.services.get(service))
+            .is_some_and(|settings| settings.sdk);
         for (key, value) in s["environment"].as_object().into_iter().flatten() {
-            if key.is_empty()
-                || key.starts_with(|c: char| c.is_ascii_digit())
-                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                return Err("Invalid Compose environment name".into());
-            }
-            let mut value = text(value)?;
-            if value.contains('\0') {
-                return Err("Invalid Compose environment value".into());
-            }
-            // A type=env secret would still exceed Linux's per-string limit
-            // at exec. Keep the mount with the other generation-owned secrets.
-            if key == TAKO_BOOTSTRAP_DATA_ENV
-                && value.len() > CONTAINER_BOOTSTRAP_INLINE_LIMIT
-                && s["environment"][crate::TAKO_COMPOSE_SERVICE_ENV]
-                    .as_str()
-                    .and_then(|service| runtime.config.services.get(service))
-                    .is_some_and(|settings| settings.sdk)
-            {
-                create.secret(
-                    project,
-                    &name,
-                    value,
-                    &format!("type=mount,target={CONTAINER_BOOTSTRAP_PATH},mode=0444"),
-                )?;
-                value = CONTAINER_BOOTSTRAP_MARKER;
-            }
-            if value.contains(['\n', '\r']) || key.len() + value.len() > 60 * 1024 {
-                create.secret(project, &name, value, &format!("type=env,target={key}"))?;
-            } else {
-                create
-                    .environment
-                    .extend_from_slice(format!("{key}={value}\n").as_bytes());
-            }
+            env.insert(&mut service.options, project, &name, key, text(value)?, sdk)?;
         }
-        if !create.environment.is_empty() {
-            create.args.push("--env-file=/dev/stdin".into());
-        }
+        service.env_file = !env.environment.is_empty();
         for kind in ["secrets", "configs"] {
             for mount in array(&s[kind])? {
                 let source = &model[kind][text(&mount["source"])?];
@@ -355,122 +319,36 @@ impl Create {
                         }
                     }
                 }
-                create.secret(project, &name, content, &flags)?;
+                env.secret(&mut service.options, project, &name, content, &flags)?;
             }
         }
-        if !s["entrypoint"].is_null() {
-            let entrypoint = array(&s["entrypoint"])?;
-            for word in entrypoint {
-                text(word)?;
-            }
-            create
-                .args
-                .push(format!("--entrypoint={}", s["entrypoint"]));
-        }
-        create
-            .args
-            .push(format!("--label={SECRET_COUNT}={}", create.secrets.len()));
-        create.args.push("--".into());
-        create.args.push(image.to_owned());
-        for word in array(&s["command"])? {
-            create.args.push(text(word)?.to_owned());
-        }
-        Ok(create)
-    }
-
-    fn secret(
-        &mut self,
-        project: &str,
-        name: &str,
-        value: &str,
-        flags: &str,
-    ) -> Result<(), String> {
-        // Podman's secrets manager uses a strict decimal byte limit.
-        if !(1..512_000).contains(&value.len()) {
-            return Err("Podman secrets must contain 1 to 511999 bytes".into());
-        }
-        let key = format!("{project}-{}-{}", digest(name), self.secrets.len());
-        self.args.push(format!("--secret={key},{flags}"));
-        self.secrets.push((key, value.to_owned()));
-        Ok(())
+        service.program = Program {
+            entrypoint: s
+                .get("entrypoint")
+                .filter(|v| !v.is_null())
+                .map(words)
+                .transpose()?,
+            command: words(&s["command"])?,
+        };
+        service
+            .labels
+            .push((SECRET_COUNT.into(), env.secrets.len().to_string()));
+        Ok(Self {
+            args: service.podman_args(),
+            env,
+        })
     }
 
     pub(crate) async fn execute(self) -> Result<String, String> {
-        let mut created = vec![];
-        let result = async {
-            for (key, value) in &self.secrets {
-                confidential(
-                    &["secret", "create", "--replace", key, "-"],
-                    value.as_bytes(),
-                )
-                .await?;
-                created.push(key.as_str());
-            }
-            let args = self.args.iter().map(String::as_str).collect::<Vec<_>>();
-            let stdout = confidential(&args, &self.environment).await?;
-            let id = String::from_utf8(stdout)
-                .map_err(|_| "Invalid Podman create output")?
-                .trim()
-                .to_owned();
-            if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
-                return Err("Invalid Podman container ID".to_string());
-            }
-            Ok(id)
-        }
-        .await;
-        // Podman resolves env secrets each time a stopped container starts.
-        // Retain generation-scoped secrets until the container is removed.
-        if result.is_err() && !created.is_empty() {
-            let mut args = vec!["secret", "rm", "--ignore"];
-            args.extend(created);
-            podman(&args).await?;
-        }
-        result
+        self.env.execute(&self.args).await
     }
 }
 
-pub(crate) async fn remove_secrets(
-    project: &str,
-    container: &crate::ServiceContainer,
-) -> Result<(), String> {
-    if container.secret_count == 0 {
-        return Ok(());
-    }
-    let hash = digest(&format!("{project}-{}", container.generation));
-    let names = (0..container.secret_count)
-        .map(|i| format!("{project}-{hash}-{i}"))
-        .collect::<Vec<_>>();
-    let mut args = vec!["secret", "rm", "--ignore"];
-    args.extend(names.iter().map(String::as_str));
-    podman(&args).await.map(|_| ())
-}
-
-async fn confidential(args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
-    process_output::check_cancellation().map_err(|e| e.to_string())?;
-    let child = engine_command(false)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let child = process_output::write_stdin(child, input, TIMEOUT)
-        .await
-        .map_err(|e| e.to_string())?;
-    let result = process_output::capture(
-        child,
-        Some(Duration::from_secs(120)),
-        process_output::StdoutMode::Complete,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    if !result.status.is_some_and(|s| s.success()) {
-        return Err(format!(
-            "Podman {} failed or timed out while preparing a Compose container",
-            args[0]
-        ));
-    }
-    Ok(result.stdout)
+fn words(value: &Value) -> Result<Vec<String>, String> {
+    array(value)?
+        .iter()
+        .map(|value| text(value).map(str::to_owned))
+        .collect()
 }
 
 fn options(s: &Value, args: &mut Vec<String>) -> Result<(), String> {
@@ -490,26 +368,18 @@ fn options(s: &Value, args: &mut Vec<String>) -> Result<(), String> {
         }
     }
     for (key, flag) in [
-        ("user", "user"),
         ("hostname", "hostname"),
         ("working_dir", "workdir"),
         ("restart", "restart"),
         ("stop_signal", "stop-signal"),
-        ("cpus", "cpus"),
         ("cpuset", "cpuset-cpus"),
         ("cpu_period", "cpu-period"),
         ("cpu_quota", "cpu-quota"),
         ("cpu_shares", "cpu-shares"),
-        ("mem_limit", "memory"),
         ("mem_reservation", "memory-reservation"),
         ("mem_swappiness", "memory-swappiness"),
-        ("memswap_limit", "memory-swap"),
-        ("pids_limit", "pids-limit"),
         ("shm_size", "shm-size"),
         ("oom_score_adj", "oom-score-adj"),
-        ("/deploy/resources/limits/cpus", "cpus"),
-        ("/deploy/resources/limits/memory", "memory"),
-        ("/deploy/resources/limits/pids", "pids-limit"),
         (
             "/deploy/resources/reservations/memory",
             "memory-reservation",
@@ -542,7 +412,6 @@ fn options(s: &Value, args: &mut Vec<String>) -> Result<(), String> {
         }
     }
     for (key, flag) in [
-        ("dns", "dns"),
         ("dns_opt", "dns-option"),
         ("dns_search", "dns-search"),
         ("cap_drop", "cap-drop"),
@@ -646,6 +515,7 @@ mod tests {
     use crate::{plan::Plan, production::normalize};
     use serde_json::json;
     use std::collections::HashMap;
+    use tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV;
 
     #[test]
     fn stop_grace_period_is_independent_of_the_rollout_monitor() {
@@ -676,6 +546,12 @@ mod tests {
                     "image":"a".repeat(64),
                     "x-tako":{"sdk":true,"envs":{"production":{"route":"app.test"}}},
                     "command":"sh -c 'echo $$TOKEN'",
+                    "entrypoint":["/app/server"],
+                    "user":"1000:1001",
+                    "cpus":"2",
+                    "mem_limit":"2g",
+                    "memswap_limit":"2g",
+                    "pids_limit":512,
                     "environment":["TOKEN=$TOKEN","MISSING=${MISSING:-hello}","MULTILINE"],
                     "networks":{"default":{"aliases":["public"]}},
                     "volumes":["state:/state:ro"],
@@ -725,6 +601,64 @@ mod tests {
         let instance = plan.container_model(service, 2, &runtime).unwrap();
         let request = Create::new(&runtime, &instance, &generation).unwrap();
         let args = request.args;
+        // The same settings on a single-image app must have the same
+        // runtime policy, even though it runs attached to the server.
+        let standalone = Service::single(
+            &"a".repeat(64),
+            crate::ServiceRole::Http {
+                name: "web",
+                host_port: 49200,
+                container_port: 8080,
+            },
+            &tako_core::container::ContainerOptions {
+                entrypoint: Some("/app/server".into()),
+                command: vec!["sh".into(), "-c".into(), "echo $TOKEN".into()],
+                user: Some(tako_core::container::ContainerUser {
+                    uid: 1000,
+                    gid: 1001,
+                }),
+                ..Default::default()
+            },
+            &runtime.env,
+            Some(&dir.path().join("socket")),
+            Some(&network),
+            0o007,
+        )
+        .unwrap()
+        .podman_args();
+        for shared in [
+            "--runtime=crun".to_string(),
+            "--pull=never".into(),
+            "--image-volume=ignore".into(),
+            "--http-proxy=false".into(),
+            "--security-opt=no-new-privileges".into(),
+            "--group-add=keep-groups".into(),
+            "--user=1000:1001".into(),
+            "--memory=2g".into(),
+            "--memory-swap=2g".into(),
+            "--cpus=2".into(),
+            "--pids-limit=512".into(),
+            "--env-file=/dev/stdin".into(),
+            r#"--entrypoint=["/app/server"]"#.into(),
+            format!(
+                "--mount=type=bind,source={},target=/run/tako,ro",
+                dir.path().join("socket").display()
+            ),
+            format!("--network={}", network.name()),
+            format!("--dns={}", network.gateway()),
+        ] {
+            for command in [&args, &standalone] {
+                assert_eq!(
+                    command.iter().filter(|arg| **arg == shared).count(),
+                    1,
+                    "{shared}"
+                );
+            }
+        }
+        assert_eq!(&args[args.len() - 5..], &standalone[standalone.len() - 5..]);
+        assert_eq!(&args[..3], ["--runtime=crun", "container", "create"]);
+        assert_eq!(&standalone[..2], ["--runtime=crun", "run"]);
+        assert!(standalone.contains(&"--publish=127.0.0.1:49200:8080/tcp".to_string()));
         for arg in [
             "--pull=never".into(),
             "--runtime=crun".into(),
@@ -753,14 +687,15 @@ mod tests {
                 && !a.contains("private")
                 && !a.contains("0.0.0.0"))
         );
-        let env = String::from_utf8(request.environment).unwrap();
+        let env = String::from_utf8(request.env.environment).unwrap();
         assert!(env.contains("TOKEN=sensitive$DO_NOT_EXPAND\n"));
         assert!(env.contains("MISSING=hello\n"));
         assert!(env.contains("TAKO_BOOTSTRAP_DATA=private-envelope\n"));
         assert!(env.contains("PORT=8080\n"));
-        assert_eq!(request.secrets.len(), 3);
+        assert_eq!(request.env.secrets.len(), 3);
         assert!(
             request
+                .env
                 .secrets
                 .iter()
                 .any(|(_, s)| s == "user=sensitive$DO_NOT_EXPAND")
@@ -777,10 +712,16 @@ mod tests {
                 && arg.ends_with(",type=mount,target=/run/tako-bootstrap.json,mode=0444")
         }));
         assert!(request.args.iter().all(|arg| !arg.contains("sensitive")));
-        let env = String::from_utf8(request.environment).unwrap();
+        let env = String::from_utf8(request.env.environment).unwrap();
         assert!(env.contains("TAKO_BOOTSTRAP_DATA=file:/run/tako-bootstrap.json\n"));
         assert!(!env.contains(&payload));
-        assert!(request.secrets.iter().any(|(_, value)| value == &payload));
+        assert!(
+            request
+                .env
+                .secrets
+                .iter()
+                .any(|(_, value)| value == &payload)
+        );
         assert!(request.args.contains(&format!("--label={SECRET_COUNT}=4")));
         large["services"][&generation]["environment"][TAKO_BOOTSTRAP_DATA_ENV] =
             json!("x".repeat(512_000));

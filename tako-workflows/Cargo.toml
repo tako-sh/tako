@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 serde.workspace = true
 tako-core = { path = "../tako-core" }
+tako-compose = { path = "../tako-compose" }
 tako-db = { path = "../tako-db", features = ["client"] }
 tako-socket = { path = "../tako-socket" }
 tako-spawn = { path = "../tako-spawn" }

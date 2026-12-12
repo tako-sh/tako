@@ -7486,6 +7486,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tako-compose",
  "tako-core",
  "tako-db",
  "tako-socket",
