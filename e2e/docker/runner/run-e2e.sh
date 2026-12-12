@@ -859,9 +859,22 @@ run_pruned_container_cold_start_check() {
   return 1
 }
 
+assert_release_response() {
+  local host=$1 route=$2 expected=$3 status
+  local body="$TMP_ROOT/native-release-body" headers="$TMP_ROOT/native-release-headers"
+  for _ in $(seq 1 40); do
+    status=$(fetch_route_path "$host" "$route" /release-check "$headers" "$body" || true)
+    if [[ "$status" == 200 && "$(cat "$body")" == "$expected" ]]; then
+      return
+    fi
+    sleep 0.25
+  done
+  echo "Expected image release response '$expected', got HTTP $status" >&2
+  return 1
+}
+
 run_bun_image_lifecycle_checks() {
   local host=$1 route=$2 first_release=$3
-  local body="$TMP_ROOT/native-release-body" headers="$TMP_ROOT/native-release-headers"
   local input="$PROJECT_DIR/migrations/input.txt"
   local failure_log="$TMP_ROOT/native-release-failure.log"
   local config_backup="$TMP_ROOT/native-tako.toml"
@@ -871,23 +884,11 @@ run_bun_image_lifecycle_checks() {
       if command -v \"\$tool\" >/dev/null; then exit 1; fi
     done
   "
-  assert_release_response() {
-    local expected=$1 status
-    for _ in $(seq 1 40); do
-      status=$(fetch_route_path "$host" "$route" /release-check "$headers" "$body" || true)
-      if [[ "$status" == 200 && "$(cat "$body")" == "$expected" ]]; then
-        return
-      fi
-      sleep 0.25
-    done
-    echo "Expected image release response '$expected', got HTTP $status" >&2
-    return 1
-  }
   deploy_image_release() {
     HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
   }
 
-  assert_release_response first
+  assert_release_response "$host" "$route" first
   # Inspect the running HTTP role, including the actual executable. A JS
   # wrapper or a full build tree in the runtime stage would also pass HTTP.
   local image container
@@ -919,9 +920,9 @@ SH
   done
   require_file_contains "$logs" 'Bun image fixture ready' 'image startup log'
   start_tako_server "$host"
-  assert_release_response first
+  assert_release_response "$host" "$route" first
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 0 --env production
-  assert_release_response first
+  assert_release_response "$host" "$route" first
 
   for failure in fail-hook fail-ready; do
     printf '%s\n' "$failure" > "$input"
@@ -929,7 +930,7 @@ SH
       echo "Expected an image rollout failure for $failure" >&2
       return 1
     fi
-    assert_release_response first
+    assert_release_response "$host" "$route" first
     [[ "$(basename "$(resolve_current_release_link "$host")")" == "$first_release" ]]
   done
 
@@ -941,14 +942,14 @@ SH
   fi
   require_file_contains "$failure_log" 'bin/missing-helper' 'missing image hook helper'
   mv "$config_backup" "$PROJECT_DIR/tako.toml"
-  assert_release_response first
+  assert_release_response "$host" "$route" first
   [[ "$(basename "$(resolve_current_release_link "$host")")" == "$first_release" ]]
 
   printf '%s\n' second > "$input"
   deploy_image_release
-  assert_release_response second
+  assert_release_response "$host" "$route" second
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
-  assert_release_response first
+  assert_release_response "$host" "$route" first
   printf '%s\n' first > "$input"
 }
 
@@ -1167,11 +1168,14 @@ run_archive_rollback_checks() {
   archive="$root/archives/$first_release/images/${image#sha256:}"
   local original_hash second_release release_dir
   original_hash=$(ssh_exec "$server_host" "sha256sum '$archive'/*")
-  cp "$PROJECT_DIR/index.ts" "$TMP_ROOT/archive-original-index.ts"
-  printf '\n// Archive retention E2E release.\n' >> "$PROJECT_DIR/index.ts"
+  # Bun drops comments during compilation. Change a packaged file that the
+  # running app serves so the new image and each rollback are observable.
+  local input="$PROJECT_DIR/migrations/input.txt"
+  printf '%s\n' archive > "$input"
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
   second_release=$(basename "$(resolve_current_release_link "$server_host")")
   [[ "$second_release" != "$first_release" ]]
+  assert_release_response "$server_host" "$route_host" archive
   ssh_exec "$server_host" "test ! -e '$root/releases/$first_release' && test -f '$root/archives/$second_release/image-release'"
   [[ "$(ssh_exec "$server_host" "sha256sum '$archive'/*")" == "$original_hash" ]]
 
@@ -1179,6 +1183,7 @@ run_archive_rollback_checks() {
   [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$first_release" ]]
   ssh_exec "$server_host" "test ! -e '$root/releases/$second_release' && test -f '$root/releases/$first_release/app.json'"
   release_dir=$(verify_image_release_layout "$server_host" "$root/releases/$first_release")
+  assert_release_response "$server_host" "$route_host" first
   [[ "$(ssh_exec "$server_host" "sha256sum '$archive'/*")" == "$original_hash" ]]
   run_universal_http_checks "$server_host" "$route_host" "$release_dir"
 
@@ -1186,9 +1191,11 @@ run_archive_rollback_checks() {
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
   [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$second_release" ]]
   release_dir=$(verify_image_release_layout "$server_host" "$root/releases/$second_release")
+  assert_release_response "$server_host" "$route_host" archive
   run_universal_http_checks "$server_host" "$route_host" "$release_dir"
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
-  mv "$TMP_ROOT/archive-original-index.ts" "$PROJECT_DIR/index.ts"
+  assert_release_response "$server_host" "$route_host" first
+  printf '%s\n' first > "$input"
 }
 
 run_compose_sdk_checks() {
