@@ -10,6 +10,18 @@ use tako_core::container::ContainerOptions;
 #[ignore = "requires a rootless Tako runtime and registry access"]
 async fn detached_lifecycle() {
     let root = tako_oci::run_dir().parent().unwrap().to_owned();
+    // The runtime accepts SDK mounts only under its own data directory.
+    // Use the same empty, disposable root as the serial server tests.
+    let data = std::env::var_os("TAKO_TEST_RUNTIME_DATA").expect("set up a disposable runtime");
+    assert_eq!(std::env::var_os("TAKO_DATA_DIR").as_ref(), Some(&data));
+    let runtime_dir = std::path::PathBuf::from(data).join("runtime");
+    let sockets = runtime_dir.join("compose");
+    fs::create_dir(&runtime_dir).unwrap();
+    fs::create_dir(&sockets).unwrap();
+    let socket_dir = tempfile::Builder::new()
+        .prefix("worker-test-")
+        .tempdir_in(&sockets)
+        .unwrap();
     let image = tako_oci::client::pull("docker.io/library/busybox:1.37", None)
         .await
         .unwrap();
@@ -33,7 +45,7 @@ async fn detached_lifecycle() {
             ServiceRole::Worker { command: &command },
             &ContainerOptions::default(),
             &env,
-            None,
+            Some(socket_dir.path()),
             None,
             0o007,
         )
@@ -91,6 +103,9 @@ async fn detached_lifecycle() {
         detached::remove(&id, 0).await.unwrap();
         assert!(!dir.exists());
     }
+    socket_dir.close().unwrap();
+    fs::remove_dir(sockets).unwrap();
+    fs::remove_dir(runtime_dir).unwrap();
 }
 
 #[tokio::test]
@@ -108,7 +123,10 @@ async fn release_hook_reports_the_command_exit_after_entering_the_mount_namespac
             name: "tako-test-release-hook",
             command: &command,
         },
-        &ContainerOptions::default(),
+        &ContainerOptions {
+            sdk: false,
+            ..Default::default()
+        },
         &HashMap::new(),
         None,
         None,
