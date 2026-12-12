@@ -216,12 +216,53 @@ mod tests {
 
     #[tokio::test]
     async fn sdk_startup_retries_stale_responses_and_measures_detection_delay() {
+        measure_sdk_delay(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "serial timing comparison for benchmarks/runtime"]
+    async fn compare_sdk_detection() {
+        for sample in 0..50 {
+            for fixed in [sample % 2 == 0, sample % 2 != 0] {
+                let (lag, attempts) = measure_sdk_delay(fixed).await;
+                let mode = if fixed { "fixed" } else { "adaptive" };
+                println!("SDK {sample},{mode},{},{attempts}", lag.as_nanos());
+            }
+        }
+    }
+
+    async fn measure_sdk_delay(fixed: bool) -> (Duration, usize) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::time::Instant;
 
         let (config, app, instance, listener) = awaiting_sdk().await;
         let spawner = Spawner::new();
-        let startup = spawner.wait_for_new_container(&app, instance.clone(), &config);
+        let startup = async {
+            if !fixed {
+                return spawner
+                    .wait_for_new_container(&app, instance.clone(), &config)
+                    .await;
+            }
+            // Same authenticated probe and 100 ms retry used before ef0107dc.
+            // This is a timing control with a live, stationary instance.
+            loop {
+                assert!(instance.is_alive().await);
+                if probe_endpoint_tcp(
+                    instance.endpoint().unwrap(),
+                    &config.health_check_path,
+                    &config.health_check_host,
+                    instance.health_token(),
+                    Duration::from_millis(500),
+                )
+                .await
+                .unwrap_or(false)
+                {
+                    assert!(app.set_instance_health_state(&instance, InstanceState::Healthy));
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
         let server = async {
             let mut attempts = 0;
             let ready_at = Instant::now() + Duration::from_millis(8);
@@ -258,12 +299,10 @@ mod tests {
         .await
         .unwrap();
         result.unwrap();
-        eprintln!(
-            "Authenticated SDK ready-to-detected delay {:?} ({attempts} attempts)",
-            ready_at.elapsed()
-        );
+        let lag = ready_at.elapsed();
         assert!(attempts >= 2);
         assert_eq!(app.healthy_instance_count(), 1);
+        (lag, attempts)
     }
 
     #[tokio::test]

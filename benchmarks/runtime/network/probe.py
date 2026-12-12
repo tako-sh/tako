@@ -20,7 +20,7 @@ def helper(name):
     sys.exit(f"Missing {name}")
 
 
-def configure(operation, ns, data):
+def configure(operation, ns, data, config):
     start = time.monotonic_ns()
     result = subprocess.run(
         [helper("netavark"), "--rootless=true", "--firewall-driver=nftables",
@@ -35,7 +35,7 @@ def configure(operation, ns, data):
 
 
 @contextlib.contextmanager
-def endpoint(network, host, alias):
+def endpoint(network, host, alias, owner, config):
     name, base = f"bench{network}", f"10.120.{network}."
     data = json.dumps({
         "container_id": f"{network * 256 + host:064x}", "container_name": f"{name}-{host}",
@@ -55,17 +55,17 @@ def endpoint(network, host, alias):
             os.setns(owner)
             ns = namespace.fileno()
             try:
-                configure("setup", ns, data)
+                configure("setup", ns, data, config)
                 yield ns
             finally:
                 # A failed setup may already have attached the veth.
-                configure("teardown", ns, data)
+                configure("teardown", ns, data, config)
     finally:
         # Restore the owner even if opening the new namespace failed.
         os.setns(owner)
 
 
-def resolve(ns, network):
+def resolve(ns, network, owner):
     os.setns(ns)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns:
@@ -87,9 +87,9 @@ def resolve(ns, network):
         os.setns(owner)
 
 
-def check(web, peer, other):
-    resolve(peer, 1)
-    resolve(other, 2)
+def check(web, peer, other, owner):
+    resolve(peer, 1, owner)
+    resolve(other, 2, owner)
     try:
         os.setns(web)
         with socket.socket() as listener:
@@ -107,20 +107,30 @@ def check(web, peer, other):
         os.setns(owner)
 
 
-if len(sys.argv) == 1 and os.getuid() != 0:
-    os.execvp("unshare", ["unshare", "--user", "--map-root-user", sys.executable, __file__, "inner"])
-if len(sys.argv) != 2 or os.getuid() or Path("/proc/self/uid_map").read_text().split()[1] == "0":
-    sys.exit("Run as a non-root user without arguments")
-os.unshare(os.CLONE_NEWNET)
-subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
-with open("/proc/self/ns/net", "rb", buffering=0) as owner_ns, tempfile.TemporaryDirectory() as config:
-    owner = owner_ns.fileno()
-    with (
-        endpoint(1, 2, "web") as web,
-        endpoint(1, 3, "client") as peer,
-        endpoint(2, 2, "web") as other,
-    ):
-        check(web, peer, other)
-    if [dev for _, dev in socket.if_nameindex() if dev != "lo"]:
-        sys.exit("Leaked links in owner namespace")
-print("PASS scoped DNS, peer TCP, cross-network isolation, teardown")
+@contextlib.contextmanager
+def networks():
+    if os.getuid() or Path("/proc/self/uid_map").read_text().split()[1] == "0":
+        sys.exit("Expected a rootless user namespace")
+    os.unshare(os.CLONE_NEWNET)
+    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+    with open("/proc/self/ns/net", "rb", buffering=0) as owner_ns, tempfile.TemporaryDirectory() as config:
+        owner = owner_ns.fileno()
+        with (
+            endpoint(1, 2, "web", owner, config) as web,
+            endpoint(1, 3, "client", owner, config) as peer,
+            endpoint(2, 2, "web", owner, config) as other,
+        ):
+            check(web, peer, other, owner)
+            yield web, peer, other
+        if [dev for _, dev in socket.if_nameindex() if dev != "lo"]:
+            sys.exit("Leaked links in owner namespace")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 1 and os.getuid() != 0:
+        os.execvp("unshare", ["unshare", "--user", "--map-root-user", sys.executable, __file__, "inner"])
+    if sys.argv[1:] != ["inner"]:
+        sys.exit("Run as a non-root user without arguments")
+    with networks():
+        pass
+    print("PASS scoped DNS, peer TCP, cross-network isolation, teardown")

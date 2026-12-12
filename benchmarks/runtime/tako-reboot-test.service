@@ -1,0 +1,9 @@
+[Unit]
+Description=Rootless crun reboot fixture
+[Service]
+ExecStart=/usr/local/bin/tako-runtime-bench
+WorkingDirectory=%h/tako-reboot-test
+Environment=TAKO_BENCH_BACKEND_PORT=18081
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+[Install]
+WantedBy=default.target

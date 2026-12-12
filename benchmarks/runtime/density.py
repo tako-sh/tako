@@ -204,14 +204,13 @@ def main():
         (work / "states").mkdir()
         (work / "profile.json").write_text(json.dumps(launch.PROFILE))
         program = args.workload + "-http"
-        manifest = launch.prepare(args.layout, root, program)
-        tag = f"localhost/tako-bench-{args.workload}:latest"
+        manifest, image_id = launch.prepare(args.layout, root, program)
         print(json.dumps({"kernel": platform.release(), "machine": platform.machine(),
-                          "manifest": manifest, "workload": args.workload, "settle_s": SETTLE}), flush=True)
+                          "manifest": manifest, "image_id": image_id, "workload": args.workload, "settle_s": SETTLE}), flush=True)
         for n in range(args.samples):
             for count in args.counts:
                 for engine in args.engines:
-                    row = sample(engine, count, work, program, tag, n)
+                    row = sample(engine, count, work, program, image_id, n)
                     print(json.dumps(row), flush=True)
                     if row["remaining_processes"] or row["populated_cgroups"]:
                         raise RuntimeError("benchmark processes did not stop")

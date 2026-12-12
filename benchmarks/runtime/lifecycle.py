@@ -2,6 +2,7 @@
 """Exercise the fixed Go workload through independent systemd user services."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import http.client
 import json
 import os
@@ -21,16 +22,17 @@ now = time.monotonic_ns
 
 
 def wait_for(check, seconds=30):
+    last_error = None
     deadline = now() + seconds * 10**9
     while now() < deadline:
         try:
             result = check()
             if result:
                 return result
-        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError):
-            pass
+        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError) as error:
+            last_error = error
         time.sleep(.005)
-    raise TimeoutError(str(check))
+    raise TimeoutError(str(check)) from last_error
 
 
 def setup(work, layout, runtime):
@@ -52,9 +54,14 @@ def setup(work, layout, runtime):
 def main(args):
     if os.geteuid() == 0:
         raise SystemExit("run as a rootless user")
+    signal.signal(signal.SIGTERM, launch.terminate)
     work = Path(tempfile.mkdtemp(prefix="tako-lab-", dir=Path.home()))
     print(f"working directory: {work}", file=sys.stderr, flush=True)
-    name = setup(work, args.layout, args.runtime)
+    try:
+        name = setup(work, args.layout, args.runtime)
+    except BaseException:
+        shutil.rmtree(work)
+        raise
     ctl = ["systemctl", "--user"]
     service = name + "-runtime"
     proxy = name + "-proxy"
@@ -63,7 +70,7 @@ def main(args):
     def start(unit, program, *argv):
         run("systemd-run", "--quiet", "--user", "--collect", "--service-type=exec",
             "--unit", unit, "--working-directory", str(work),
-            "--setenv=TAKO_BENCH_BACKEND_PORT=18081", "--setenv=TAKO_BENCH_PROXY_PORT=18080",
+            "--setenv=TAKO_BENCH_BACKEND_PORT=" + ("0" if unit == service and args.proxy else "18081"), "--setenv=TAKO_BENCH_PROXY_PORT=18080",
             "--setenv=PATH=" + os.environ["PATH"], str(program.resolve()), *argv)
 
     def control(cmd=b"?"):
@@ -71,7 +78,8 @@ def main(args):
             sock.settimeout(20)
             sock.connect(str(work / "control"))
             sock.sendall(cmd)
-            return int(sock.makefile("rb").readline())
+            with sock.makefile("rb") as response:
+                return int(response.readline())
 
     def request():
         t = now()
@@ -142,7 +150,22 @@ def main(args):
         adoption = (now()-ts)/1e6
         request()
         verify(identity(control()) == before, "runtime restart replaced workload")
-        print(json.dumps({"adoption_ms": adoption, "identity": before}), flush=True)
+        print(json.dumps({"adoption_ms": adoption, "identity": before,
+                          "adopted_waitid": errno.errorcode.get(control(b"W"), "waitable")}), flush=True)
+
+        # Also exercise ungraceful loss. Wait for systemd to collect the old
+        # unit before reusing its name. Neither path signals the application.
+        run(*ctl, "kill", "--signal=KILL", "--kill-whom=main", service)
+        wait_for(lambda: run(*ctl, "show", service, "--property=LoadState", "--value") == "not-found")
+        verify(identity(pid) == before, "supervisor crash stopped application")
+        ts = now()
+        start(service, args.runtime)
+        wait_for(lambda: control() == pid)
+        crash_adoption = (now()-ts)/1e6
+        request()
+        verify(identity(control()) == before, "supervisor crash replaced workload")
+        print(json.dumps({"crash_adoption_ms": crash_adoption, "identity": before,
+                          "adopted_waitid": errno.errorcode.get(control(b"W"), "waitable")}), flush=True)
         with os.fdopen(os.pidfd_open(pid), "rb", 0) as fd:
             verify(identity(control()) == before and identity(pid) == before, "task changed before crash test")
             signal.pidfd_send_signal(fd.fileno(), signal.SIGKILL)
@@ -163,11 +186,22 @@ def main(args):
         subprocess.run(["journalctl", "--user", "-u", service, "-u", proxy, "-n", "20", "--no-pager"], stdout=sys.stderr)
         raise
     finally:
+        # Do not discard OCI state on an incomplete stop. It may be needed
+        # to inspect the task. Still attempt cleanup of every other resource.
+        errors = []
         for unit in [proxy, service]:
-            if subprocess.run([*ctl, "is-active", "--quiet", unit]).returncode == 0:
-                run(*ctl, "stop", unit)
+            try:
+                if run(*ctl, "show", unit, "--property=LoadState", "--value") != "not-found":
+                    run(*ctl, "stop", unit)
+            except (OSError, subprocess.SubprocessError) as exc:
+                errors.append(exc)
         if (work / "states" / name).exists():
-            run("crun", "--root", str(work / "states"), "--systemd-cgroup", "delete", "--force", name)
+            try:
+                run("crun", "--root", str(work / "states"), "--systemd-cgroup", "delete", "--force", name)
+            except (OSError, subprocess.SubprocessError) as exc:
+                errors.append(exc)
+        if errors:
+            raise ExceptionGroup(f"cleanup incomplete, inspect {work}", errors)
         shutil.rmtree(work)
 
 

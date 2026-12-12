@@ -52,6 +52,8 @@ pub(crate) use limits::MAX_REQUEST_BODY_BYTES;
 
 /// Tako HTTP proxy service
 pub struct TakoProxy {
+    #[cfg(all(test, target_os = "linux"))]
+    runtime_benchmark: bool,
     native_control: Option<Arc<crate::native_control::NativeControl>>,
     native_services: Option<Arc<crate::native_proxy::NativeProxy>>,
     draining: Arc<std::sync::atomic::AtomicBool>,
@@ -109,6 +111,8 @@ impl TakoProxy {
             .as_ref()
             .map(ResponseCacheRuntime::new);
         Self {
+            #[cfg(all(test, target_os = "linux"))]
+            runtime_benchmark: false,
             native_control: None,
             native_services: None,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -147,6 +151,8 @@ impl TakoProxy {
             .as_ref()
             .map(ResponseCacheRuntime::new);
         Self {
+            #[cfg(all(test, target_os = "linux"))]
+            runtime_benchmark: false,
             native_control: None,
             native_services: None,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),

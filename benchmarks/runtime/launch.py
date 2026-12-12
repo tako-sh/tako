@@ -54,7 +54,7 @@ def prepare(layout, root, program):
         binary = root / program
         binary.write_bytes(archive.extractfile(member).read())
         binary.chmod(0o555)
-    return entry["digest"]
+    return entry["digest"], manifest["config"]["digest"].removeprefix("sha256:")
 
 
 # The same allowlist is used for the two OCI engines and for Podman. This
@@ -339,16 +339,16 @@ def main():
         (work / "states").mkdir()
         (work / "profile.json").write_text(json.dumps(PROFILE))
         binary = args.workload + "-http"
-        manifest = prepare(args.layout, root, binary)
+        manifest, image_id = prepare(args.layout, root, binary)
         print(json.dumps({"kernel": platform.release(), "machine": platform.machine(),
-                          "manifest": manifest, "prepare_ms": (now() - ts) / 1e6}), flush=True)
+                          "manifest": manifest, "image_id": image_id, "prepare_ms": (now() - ts) / 1e6}), flush=True)
         for n in range(args.samples):
             for engine in args.engines:
                 if args.pause_before_start:
                     print("PREPARED", file=sys.stderr, flush=True)
                     if sys.stdin.readline().strip() != "START":
                         sys.exit("expected START")
-                row = sample(engine, work, root, binary, f"localhost/tako-bench-{args.workload}:latest", n)
+                row = sample(engine, work, root, binary, image_id, n)
                 print(json.dumps(row), flush=True)
 
 

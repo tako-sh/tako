@@ -46,41 +46,64 @@ jobs:
           fi
           echo "/opt/tako-bench" >> "$GITHUB_PATH"
           echo "TAKO_BENCH_CRUN=/opt/tako-bench/crun" >> "$GITHUB_ENV"
-      - name: Verify the private Go image preparer
+      - name: Build and test the runtime supervisor
         working-directory: benchmarks/runtime/supervisor
         run: |
           cargo fmt --check
           cargo test --release --locked
           cargo build --release --locked
-      - name: Compare rootless launch paths
+      - name: Check the rootless environment
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/results"
+          systemctl --user show-environment >/dev/null
+          user_cg=$(systemctl show "user@$(id -u).service" --property=ControlGroup --value)
+          for controller in cpu memory pids; do
+            grep -qw "$controller" "/sys/fs/cgroup$user_cg/cgroup.controllers"
+          done
+          {
+            git rev-parse HEAD
+            lscpu
+            uname -a
+            head /proc/meminfo
+            crun --version
+            youki --version
+            go version
+            rustc --version
+          } | tee "$RUNNER_TEMP/results/host.txt"
+      - name: Measure launch, recovery and shared supervisor memory
         run: |
           set -euo pipefail
           cd benchmarks/runtime
-          lscpu
-          uname -a
-          head /proc/meminfo
-          crun --version
-          youki --version
-          podman --version
-          podman info --format '{{.Host.OCIRuntime.Version}}'
-          go version
-          rustc --version
+          results="$RUNNER_TEMP/results"
           out="$RUNNER_TEMP/workloads"
           mkdir -p "$out"
-          for app in go rust; do
+          runtime="$PWD/supervisor/target/release/tako-runtime-bench"
+          for app in go rust job; do
             "./workloads/build-$app.sh" "$out"
-            podman load -i "$out/$app-image.tar"
           done
           python3 workloads/smoke.py "$out/go-http" "$out/rust-http"
-          failures=0
-          for app in go rust; do
-            for engine in native crun youki crun-split youki-split podman-run podman-cli; do
-              python3 -B launch.py "$out/$app-oci" --workload "$app" --engines "$engine" --samples 32 |
-                sed -u "s/^/BENCH $app /" || failures=1
+          engines=(native crun youki crun-split youki-split)
+          # Historical comparison is opt-in. Normal runtime CI uses no engine.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            podman --version | tee -a "$results/host.txt"
+            for app in go rust; do
+              podman load -i "$out/$app-image.tar"
             done
+            engines+=(podman-cli podman-run)
+          fi
+          for app in go rust; do
+            python3 -B launch.py "$out/$app-oci" --workload "$app" --engines "${engines[@]}" --samples 32 |
+              tee "$results/$app.jsonl"
+            python3 -B report.py "$results/$app.jsonl"
           done
-          python3 -B density.py "$out/go-oci" --counts 1 10 50 |
-            sed -u 's/^/DENSITY go /' || failures=1
-          python3 -B lifecycle.py "$out/go-oci" supervisor/target/release/tako-runtime-bench --samples 32 |
-            sed -u 's/^/LIFECYCLE go /' || failures=1
-          exit "$failures"
+          python3 -B jobs.py "$out/job-oci" "$runtime" | tee "$results/jobs.jsonl"
+          python3 -B lifecycle.py "$out/go-oci" "$runtime" --samples 32 | tee "$results/supervisor.jsonl"
+          python3 -B fleet.py "$out/go-oci" "$runtime" --counts 1 10 50 | tee "$results/fleet.jsonl"
+      - name: Retain raw measurements, including partial runs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: runtime-benchmark
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: warn

@@ -28,7 +28,7 @@ def archive(members):
 
 
 def build(out, name, arch):
-    app = f"{name}-http"
+    app = "release-job" if name == "job" else f"{name}-http"
     tag = f"localhost/tako-bench-{name}:latest"
     binary = (out / app).read_bytes()
     layout = out / f"{name}-oci"

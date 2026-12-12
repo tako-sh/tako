@@ -309,6 +309,22 @@ impl ProxyHttp for TakoProxy {
             .as_ref()
             .ok_or_else(|| Error::new(ErrorType::ConnectNoRoute))?;
 
+        #[cfg(all(test, target_os = "linux"))]
+        if self.runtime_benchmark {
+            let result =
+                tokio::time::timeout(Duration::from_secs(35), Self::activate_fixture()).await;
+            if !matches!(result, Ok(Ok(()))) {
+                return Err(Error::explain(
+                    ErrorType::ConnectNoRoute,
+                    "runtime activation failed",
+                ));
+            }
+            let mut peer = HttpPeer::new_uds("endpoint/http.sock", false, String::new())?;
+            peer.options.connection_timeout = Some(Duration::from_secs(5));
+            peer.options.read_timeout = Some(Duration::from_secs(30));
+            return Ok(Box::new(peer));
+        }
+
         let mut peer = if let Some(endpoint) = backend.endpoint() {
             HttpPeer::new(endpoint, false, String::new())
         } else {

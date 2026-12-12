@@ -29,7 +29,7 @@ fn serve() {
         .enable_all()
         .build()
         .unwrap();
-    let proxy = {
+    let mut proxy = {
         let _runtime = background.enter();
         let manager = Arc::new(AppManager::new(data.path().into()));
         let app = manager.register_app(AppConfig {
@@ -39,8 +39,8 @@ fn serve() {
             max_instances: 1,
             ..Default::default()
         });
-        // Readiness here belongs to the supervisor listener. It alone owns
-        // the lazy Go instance. Never probe it before the timed request.
+        // Reserve one slot in the balancer. Activation runs inside upstream_peer
+        // and Pingora connects directly to the app's Unix socket.
         let instance = app.allocate_instance();
         instance.set_port(backend_port);
         app.set_instance_state(&instance, InstanceState::Healthy);
@@ -65,6 +65,7 @@ fn serve() {
         )
     };
 
+    proxy.runtime_benchmark = true;
     let mut server = Server::new_with_opt_and_conf(None, proxy_server_conf().unwrap());
     server.bootstrap();
     let mut service = pingora_proxy::http_proxy_service(&server.configuration, proxy);
@@ -76,4 +77,23 @@ fn serve() {
     });
     server.add_service(service);
     server.run(RunArgs::default());
+}
+
+impl TakoProxy {
+    // The test service starts in the same private, per-generation directory
+    // as the runtime. Only endpoint/ is mounted in the application's namespace.
+    pub(in crate::proxy) async fn activate_fixture() -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut connection = tokio::net::UnixStream::connect("control").await?;
+        let uid = std::fs::metadata(".")?.uid();
+        if uid == 0 || connection.peer_cred()?.uid() != uid {
+            return Err(std::io::Error::other("unrecognized runtime peer"));
+        }
+        connection.write_all(b"A").await?;
+        if connection.read_u8().await? != b'+' {
+            return Err(std::io::Error::other("runtime rejected activation"));
+        }
+        Ok(())
+    }
 }

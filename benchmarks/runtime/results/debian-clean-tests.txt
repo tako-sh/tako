@@ -1,0 +1,41 @@
+docker absent
+podman absent
+conmon absent
+{"exit_code": 0, "attempts": 1, "recovered": "while-running", "missing_receipt_rejected": true}
+{"exit_code": 42, "attempts": 1, "recovered": "after-collection", "missing_receipt_rejected": true}
+setup bench1-2 2935387 us
+setup bench1-3 251558 us
+setup bench2-2 258936 us
+{"manifest": "sha256:c76e981792063187f991b63b4705032b0c32ce74768f4df5037084920cd237b0", "image_id": "189fdc07c2215cc48bab4269ea552540053557001044ea0643b3054296e370dd"}
+{"ready_ns":1797086276908095757,"pid":1}
+{"first_request_ns":1797086276946675640}
+10.120.1.2 200 b'ok'
+{"ready_ns":1797086277733029315,"pid":1}
+{"first_request_ns":1797086278421858927}
+{"ready_ns":1797086278447350565,"pid":1}
+10.120.1.3 200 b'ok'
+{"first_request_ns":1797086278594694684}
+10.120.2.2 502 b'Get "http://10.120.1.2:3000/": context deadline exceeded (Client.Timeout exceeded while awaiting headers)'
+10.120.1.3 200 b'ok'
+teardown bench2-2 478020 us
+teardown bench1-3 179158 us
+teardown bench1-2 335066 us
+PASS direct crun DNS, HTTP, cross-network denial, teardown
+   • unpacking rootfs ...
+   • ... done
+   • unpacked image rootfs: /out/rootfs
+{"ready_ns":1797086288591515111,"pid":1}
+{"first_request_ns":1797086288642198017}
+Verified HTTP through crun on the prepared overlay with enforced cgroup limits
+Verified plain and gzip layers, late whiteouts, two isolated overlays and cleanup
+working directory: /home/tako/tako-lab-1ehppxcd
+{"manifest": "sha256:c76e981792063187f991b63b4705032b0c32ce74768f4df5037084920cd237b0", "prepare_ms": 335.285404}
+{"sleeping_supervisor_pss_kib": 1596, "proxy": false}
+{"sample": 0, "first_http_ms": 827.601664, "warm_http_ms": 10.550483, "running_supervisor_pss_kib": 1724, "app_pss_kib": 7692, "cgroup_bytes": 2654208, "memory_limit": "134217728", "cpu_limit": "100000 100000", "pids_limit": "64", "stop_cleanup_ms": 400.778303}
+{"sample": 1, "first_http_ms": 590.282411, "warm_http_ms": 11.707607, "running_supervisor_pss_kib": 1724, "app_pss_kib": 9548, "cgroup_bytes": 4771840, "memory_limit": "134217728", "cpu_limit": "100000 100000", "pids_limit": "64", "stop_cleanup_ms": 219.712885}
+{"sample": 2, "first_http_ms": 698.112256, "warm_http_ms": 16.956564, "running_supervisor_pss_kib": 1724, "app_pss_kib": 7496, "cgroup_bytes": 2666496, "memory_limit": "134217728", "cpu_limit": "100000 100000", "pids_limit": "64", "stop_cleanup_ms": 398.160646}
+{"concurrent_ms": [637.397802, 640.588285, 643.979101, 637.289646, 628.702471, 616.341041, 602.382466, 574.847833], "identity": [1127, "17063"]}
+{"adoption_ms": 445.818827, "identity": [1127, "17063"], "adopted_waitid": "ECHILD"}
+{"crash_adoption_ms": 362.93883, "identity": [1127, "17063"], "adopted_waitid": "ECHILD"}
+PASS scale to zero, concurrent activation, service restart, adoption and crash recovery
+ALL-PASS
