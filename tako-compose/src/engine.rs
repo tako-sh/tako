@@ -132,10 +132,10 @@ impl ComposeRuntime {
     }
 }
 
-/// A published TCP port can be accepted by docker-proxy before the container
-/// listens. Require an HTTP response from the app; any status (including 404
+/// A published TCP port can accept connections before the container
+/// listens. Require an HTTP response from the app. Any status (including 404
 /// or 405) is sufficient, without requiring an application health endpoint.
-async fn http_ready(port: u16) -> bool {
+pub(crate) async fn http_ready(port: u16) -> bool {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     tokio::time::timeout(Duration::from_secs(2), async {
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;

@@ -86,6 +86,44 @@ fn check_budget(layout: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// External errors can contain registry credentials, signed blob URLs and
+// attacker-controlled response text. Only expose known failure categories.
+fn copy_failure(stderr: &[u8]) -> &'static str {
+    let detail = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    for (pattern, reason) in [
+        ("policy.json", "image trust policy unavailable"),
+        ("rejected by policy", "image rejected by trust policy"),
+        ("toomanyrequests", "registry rate limit"),
+        ("429 too many requests", "registry rate limit"),
+        ("unauthorized", "registry authentication required"),
+        (
+            "authentication required",
+            "registry authentication required",
+        ),
+        ("manifest unknown", "manifest missing"),
+        ("no such host", "registry name resolution failed"),
+        ("certificate", "registry certificate validation failed"),
+        ("permission denied", "permission denied"),
+        ("no space left", "insufficient storage"),
+        ("no such file", "file unavailable"),
+        ("timeout", "network timeout"),
+        ("connection", "network connection failed"),
+        (
+            "initializing destination",
+            "destination initialization failed",
+        ),
+        ("initializing source", "source initialization failed"),
+        ("writing blob", "blob write failed"),
+        ("reading blob", "blob read failed"),
+        ("digest", "digest verification failed"),
+    ] {
+        if detail.contains(pattern) {
+            return reason;
+        }
+    }
+    "registry copy error"
+}
+
 pub(super) async fn copy(
     source: &str,
     platform: Option<&str>,
@@ -142,6 +180,8 @@ pub(super) async fn copy(
         .ok_or("invalid layout name")?;
     let mut child = skopeo(arch)
         .current_dir(stage)
+        .stderr(Stdio::piped())
+        .env("TMPDIR", stage)
         .stdout(Stdio::null())
         .args([
             "copy",
@@ -154,19 +194,36 @@ pub(super) async fn copy(
         ])
         .spawn()
         .map_err(|e| format!("could not start skopeo: {e}"))?;
-    let status = timeout(Duration::from_secs(1200), async {
+    let mut stderr = child.stderr.take().expect("piped copy stderr");
+    let mut diagnostic = Vec::new();
+    let capture = async {
+        use tokio::io::AsyncReadExt;
+        (&mut stderr)
+            .take(16 * 1024)
+            .read_to_end(&mut diagnostic)
+            .await?;
+        tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
+        Ok::<_, io::Error>(())
+    };
+    let wait = async {
         loop {
             tokio::select! {
                 status=child.wait()=>break status,
                 _=tokio::time::sleep(Duration::from_millis(500))=>check_budget(layout)?,
             }
         }
+    };
+    let (status, ()) = timeout(Duration::from_secs(1200), async {
+        tokio::try_join!(wait, capture)
     })
     .await
     .map_err(|_| "registry download timed out")?
     .map_err(|e| e.to_string())?;
     if !status.success() {
-        return Err("failed to copy the pinned registry image".into());
+        return Err(format!(
+            "failed to copy the pinned registry image ({status}, {})",
+            copy_failure(&diagnostic)
+        ));
     }
     let digest = super::read(&stage.join("digest"), 256).map_err(|e| e.to_string())?;
     let value = std::str::from_utf8(&digest)
@@ -184,6 +241,22 @@ pub(super) async fn copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn registry_diagnostics_omit_remote_text_and_credentials() {
+        assert_eq!(
+            copy_failure(b"reading blob https://host/private?token=secret: unauthorized"),
+            "registry authentication required"
+        );
+        assert_eq!(
+            copy_failure(b"private.example/secrets"),
+            "registry copy error"
+        );
+        assert_eq!(
+            copy_failure(b"open /etc/containers/policy.json: no such file"),
+            "image trust policy unavailable"
+        );
+    }
+
     #[test]
     fn docker_dir_transport_preserves_config_identity_and_healthcheck() -> io::Result<()> {
         use super::super::{Mapping, admission, sha};

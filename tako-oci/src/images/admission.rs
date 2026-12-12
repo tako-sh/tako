@@ -124,9 +124,13 @@ fn symlink_target(link: &Path, target: &Path) -> bool {
     {
         return false;
     }
-    // Alpine's standard mtab points at the container's read-only mount
-    // table. Permit just this literal link. It remains in the symlink set,
-    // so no layer may write through it or name it as a hard-link source.
+    // Log links in official images such as nginx refer to the container's
+    // output streams. Only accept these literal targets, never arbitrary
+    // /dev/fd entries. All links still block archive writes and hard links.
+    if matches!(target.to_str(), Some("/dev/stdout" | "/dev/stderr")) {
+        return true;
+    }
+    // Alpine's standard mtab points at the container's read-only mount table.
     if link == Path::new("etc/mtab")
         && matches!(target.to_str(), Some("../proc/mounts" | "/proc/mounts"))
     {

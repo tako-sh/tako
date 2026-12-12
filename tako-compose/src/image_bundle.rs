@@ -755,6 +755,9 @@ mod tests {
         let marker = root.path().as_os_str().as_encoded_bytes();
         let mut layer = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_ustar();
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
         header.set_mode(0o644);
         header.set_size(marker.len() as u64);
         layer.append_data(&mut header, "marker", marker).unwrap();

@@ -168,6 +168,8 @@ fn resolves_symlinks_in_image_and_rejects_alias_writes() -> Result<()> {
         ("etc/os-release", "../usr/lib/os-release"),
         ("etc/mtab", "../proc/mounts"),
         ("etc/mtab", "/proc/mounts"),
+        ("var/log/nginx/access.log", "/dev/stdout"),
+        ("var/log/nginx/error.log", "/dev/stderr"),
     ] {
         inspect_bytes(&link(path, target, tar::EntryType::Symlink)?, &mapping())?;
     }
@@ -179,6 +181,10 @@ fn resolves_symlinks_in_image_and_rejects_alias_writes() -> Result<()> {
         "../../host",
         "/../host",
         "/proc/self/fd/3",
+        "/dev/fd/1",
+        "/dev/stdout/child",
+        "/dev/stderr/../fd/3",
+        "/dev/stdin",
         "../proc/mounts",
     ] {
         assert!(
@@ -198,6 +204,9 @@ fn resolves_symlinks_in_image_and_rejects_alias_writes() -> Result<()> {
     let hard = |target| link("other", target, tar::EntryType::Link);
     pair(layer(|_| {})?, hard("hello")?)?;
     assert!(pair(symlink()?, hard("hello")?).is_err());
+    let stdout = || link("hello", "/dev/stdout", tar::EntryType::Symlink);
+    assert!(pair(stdout()?, hard("hello")?).is_err());
+    assert!(pair(stdout()?, layer(|h| h.set_path("hello/child").unwrap())?).is_err());
     assert!(pair(layer(|_| {})?, hard("/hello")?).is_err());
     assert!(pair(symlink()?, layer(|h| h.set_path("hello/child").unwrap())?).is_err());
     Ok(())

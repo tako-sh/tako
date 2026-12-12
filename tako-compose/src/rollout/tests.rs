@@ -168,7 +168,17 @@ async fn exec(container: &ServiceContainer, args: &[&str]) -> String {
 }
 
 async fn http(container: &ServiceContainer) -> String {
-    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", container.port.unwrap()))
+    // A rollout with monitor: 0s can finish before httpd binds. Perform the
+    // same HTTP readiness check as the proxy before asserting the response.
+    let port = container.port.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !crate::engine::http_ready(port).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fixture did not start serving HTTP");
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
     socket

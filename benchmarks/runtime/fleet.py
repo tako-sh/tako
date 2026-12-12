@@ -166,6 +166,9 @@ def cleanup(work, unit, tasks, groups):
 def sample(work, runtime, count):
     tasks = prepare_apps(work, count)
     unit = f"tako-fleet-{secrets.token_hex(6)}.service"
+    # User journal access varies across hosted runners. Capture both the
+    # supervisor's errors and crun's stderr before cleanup removes the bundle.
+    errors = work / f"{unit}.log"
     groups = set()
     scope = Path(f"/sys/fs/cgroup/user.slice/user-{os.getuid()}.slice")
     if not (scope / "memory.current").is_file():
@@ -175,6 +178,7 @@ def sample(work, runtime, count):
         start = launch.now()
         launch.run("systemd-run", "--user", "--quiet", "--collect", "--service-type=exec",
                    "--unit", unit, "--working-directory", str(work),
+                   "--property", f"StandardError=append:{errors}",
                    "--setenv=PATH=" + os.environ["PATH"], str(runtime), "fleet")
         pid = int(launch.run("systemctl", "--user", "show", unit, "--property=MainPID", "--value"))
         check(pid > 1, "missing fleet supervisor")
@@ -185,6 +189,10 @@ def sample(work, runtime, count):
         with os.fdopen(os.pidfd_open(pid), "rb", 0) as fd:
             result = measure(work, tasks, pid, groups, scope)
             check(not select.select([fd], [], [], 0)[0], "supervisor exited during sampling")
+    except Exception as error:
+        if errors.is_file():
+            error.add_note(errors.read_text(errors="replace")[-4096:])
+        raise
     finally:
         cleanup(work, unit, tasks, groups)
     emit(engine="fleet", copies=count, supervisor_pid=pid, startup_ms=startup_ms,
