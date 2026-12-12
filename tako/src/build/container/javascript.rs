@@ -227,3 +227,38 @@ await startBunRelease({ hook: () => import(pathToFileURL(path).href), workflows:
     }
     Ok(())
 }
+
+/// A nested project can own its lockfile and still have links such as
+/// node_modules/local-lib -> ../../lib. Follow the installed package graph
+/// after pruning so dev-only links and unrelated workspace siblings stay out.
+pub(super) fn stage_linked_packages(file: &mut Dockerfile, runtime: BuildAdapter, root: &str) {
+    file.run(&[
+        runtime.id(), "-e", r#"
+const fs = require("node:fs");
+const path = require("node:path");
+const [, workspace, root, out] = process.argv;
+fs.mkdirSync(out);
+const packages = new Set([root]);
+function scan(dir) {
+    const modules = path.basename(dir) === "node_modules" ||
+        (path.basename(dir).startsWith("@") && path.basename(path.dirname(dir)) === "node_modules");
+    for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
+        const file = path.join(dir, entry.name);
+        if (entry.isDirectory()) scan(file);
+        if (!modules || !entry.isSymbolicLink()) continue;
+        const target = fs.realpathSync(file);
+        if (target === root || target.startsWith(root + "/")) continue;
+        if (!target.startsWith(workspace + "/") || root.startsWith(target + "/")) {
+            throw new Error("Linked dependency must be a separate package inside the workspace: " + file);
+        }
+        if (fs.existsSync(path.join(target, "package.json"))) packages.add(target);
+    }
+}
+for (const pkg of packages) {
+    scan(pkg);
+    if (pkg !== root) fs.cpSync(pkg, path.join(out, path.relative(workspace, pkg)),
+        {recursive: true, verbatimSymlinks: true});
+}"#,
+        "/app", root, "/out/linked",
+    ]);
+}

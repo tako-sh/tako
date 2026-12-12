@@ -208,11 +208,18 @@ impl ImageRecipe {
                 root,
             ]);
         }
+        let nested_js = js && production_root != "/app";
+        if nested_js {
+            javascript::stage_linked_packages(&mut file, self.runtime, &production_root);
+        }
         file.line(&format!("FROM {runtime} AS runtime"));
         if js {
             // Preserve workspace symlinks while omitting unrelated sibling projects.
             let source = format!("{production_root}/");
             file.exec("COPY --from=build", &[&source, &source]);
+            if nested_js {
+                file.line("COPY --from=build /out/linked/ /app/");
+            }
             file.line(&format!("WORKDIR {directory}"));
             file.line("ENV NODE_ENV=production");
         } else {

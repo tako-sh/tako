@@ -248,3 +248,66 @@ fn bun_production_install_skips_project_hooks_but_builds_trusted_dependencies() 
         manifest
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn nested_lockfile_preserves_only_linked_production_packages() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let app = root.join("web");
+    for dir in [
+        "web/node_modules",
+        "lib/node_modules/@org",
+        "shared",
+        "dev",
+        "unrelated",
+    ] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(app.join("package-lock.json"), "{}").unwrap();
+    fs::write(
+        app.join("package.json"),
+        r#"{"dependencies":{"local-lib":"file:../lib"},"devDependencies":{"tool":"file:../dev"}}"#,
+    )
+    .unwrap();
+    for dir in ["lib", "shared", "dev", "unrelated"] {
+        fs::write(root.join(dir).join("package.json"), "{}").unwrap();
+    }
+    // npm ci and npm prune leave only the production link. Its target may
+    // itself link to another local package through a scoped package name.
+    symlink("../../lib", app.join("node_modules/local-lib")).unwrap();
+    symlink("../../../shared", root.join("lib/node_modules/@org/shared")).unwrap();
+    let file = recipe(BuildAdapter::Node, "index.js")
+        .render(&root, Path::new("web"), &TakoToml::default())
+        .unwrap();
+    let run = file
+        .lines()
+        .find(|line| line.starts_with("RUN ") && line.contains("/out/linked"))
+        .unwrap();
+    assert!(file.find("npm prune").unwrap() < file.find(run).unwrap());
+    assert!(file.contains("COPY --from=build /out/linked/ /app/"));
+    assert!(file.contains(r#"COPY --from=build ["/app/web/","/app/web/"]"#));
+    let args: Vec<String> = serde_json::from_str(run.strip_prefix("RUN ").unwrap()).unwrap();
+    assert_eq!(&args[3..], &["/app", "/app/web", "/out/linked"]);
+    let out = temp.path().join("linked");
+    let result = std::process::Command::new(&args[0])
+        .args(&args[1..3])
+        .arg(&root)
+        .arg(&app)
+        .arg(&out)
+        .current_dir(&app)
+        .status();
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        result => assert!(result.unwrap().success()),
+    }
+    assert!(out.join("lib/package.json").is_file());
+    assert!(
+        out.join("lib/node_modules/@org/shared/package.json")
+            .is_file()
+    );
+    assert!(!out.join("unrelated").exists());
+    assert!(!out.join("dev").exists());
+}
