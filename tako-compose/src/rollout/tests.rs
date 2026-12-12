@@ -107,6 +107,19 @@ async fn package_and_prepare_fixture(
     .await?;
     std::fs::remove_file(runtime.directory.join("Dockerfile"))
         .map_err(|error| error.to_string())?;
+    if release_root.join("images").is_dir() {
+        let fixture = release_root.parent().unwrap();
+        let staging = tempfile::tempdir_in(fixture).map_err(|e| e.to_string())?;
+        std::fs::rename(release_root.join("images"), staging.path().join("images"))
+            .map_err(|e| e.to_string())?;
+        let archive = runtime.retained_archive.as_deref().unwrap_or(release_root);
+        std::fs::create_dir_all(archive).map_err(|e| e.to_string())?;
+        crate::image_bundle::retained::retain(
+            staging.path(),
+            archive,
+            &fixture.join("image-store"),
+        )?;
+    }
     runtime.prepare(release_root).await
 }
 
@@ -927,15 +940,14 @@ async fn pruned_bundled_image_recovers_from_the_retained_release_on_prepare_and_
         "FROM scratch\nCOPY Dockerfile /release-marker\nLABEL recovery=first\nEXPOSE 8080\nCMD [\"/app\"]\n",
     )
     .unwrap();
-    let mut first_prepare = runtime.clone();
-    first_prepare.retained_archive = None;
-    prepare_fixture(&first_prepare).await.unwrap();
+    prepare_fixture(&runtime).await.unwrap();
     let (_, pins) = runtime.prepared().unwrap();
     let alias = &pins["web"];
     let first = crate::inspect_prepared_image(alias, None).await.unwrap();
     let first_fingerprint = crate::image_fingerprint(&first).unwrap();
-    std::fs::create_dir(&archive).unwrap();
-    std::fs::rename(release.join("images"), archive.join("images")).unwrap();
+    let store = fixture.dir.path().join("image-store");
+    assert!(!release.join("images").exists());
+    assert_eq!(crate::image_bundle::retained::collect(&store).unwrap(), 0);
     for start in [false, true] {
         let image = crate::inspect_prepared_image(alias, None).await.unwrap();
         let mut remove = engine_command(false);

@@ -381,7 +381,9 @@ impl crate::ServerState {
         }
         self.channel_credentials_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        if let Err(e) = std::fs::remove_dir_all(&app_root)
+        let removed = std::fs::remove_dir_all(&app_root);
+        self.request_image_gc();
+        if let Err(e) = removed
             && e.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(

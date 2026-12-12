@@ -1,13 +1,13 @@
 //! Image-only release transport. A big-endian u32 length and bounded JSON
 //! control record precede the non-cached ranges of each distinct image, in
 //! config ID order. Only complete, checked layer members can be omitted.
-mod layers;
+pub(crate) mod layers;
 mod sender;
 
 use super::{MAX_IMAGE_BYTES, open_archive, validate_image_id, verify_bundle};
-pub use layers::cached_layers;
+pub use layers::{cached_layers, cached_layers_for_releases};
 
-use layers::{Cache, Layer, cache_miss};
+use layers::{Cache, Inventory, Layer, cache_miss};
 pub use sender::{Upload, UploadImage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use tako_core::compose::ComposeConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-const MAX_CONTROL_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_IMAGES: usize = 128;
+pub const MAX_CONTROL_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_IMAGES: usize = 128;
 
 /// A client can retry once without the retained layer inventory.
 pub fn is_cache_miss(message: &str) -> bool {
@@ -290,15 +290,60 @@ impl PendingImages {
     }
 }
 
-/// Stream into a new, private directory. Registry references consume no payload.
-/// Reading to EOF also drives the transport's final authenticated digest check.
+/// Receive against a single staging source, including a local raw image archive.
 pub async fn receive(
-    mut reader: impl AsyncRead + Unpin,
+    reader: impl AsyncRead + Unpin,
     staging: &tempfile::TempDir,
     app: &str,
     version: &str,
     size: u64,
     cached_root: Option<&Path>,
+    expanded_size: u64,
+) -> io::Result<PendingImages> {
+    receive_inner(
+        reader,
+        staging,
+        app,
+        version,
+        size,
+        cached_root.map(|path| Inventory::Local(path.to_owned())),
+        expanded_size,
+    )
+    .await
+}
+
+/// Only the caller's authorized, retained releases can supply omitted layers.
+/// Their order sets preference, normally with the active release first.
+pub async fn receive_from_releases(
+    reader: impl AsyncRead + Unpin,
+    staging: &tempfile::TempDir,
+    app: &str,
+    version: &str,
+    size: u64,
+    roots: &[PathBuf],
+    expanded_size: u64,
+) -> io::Result<PendingImages> {
+    receive_inner(
+        reader,
+        staging,
+        app,
+        version,
+        size,
+        Some(Inventory::Retained(roots.to_vec())),
+        expanded_size,
+    )
+    .await
+}
+
+/// Stream into a new, private directory. Registry references consume no payload.
+/// Reading to EOF also drives the transport's final authenticated digest check.
+async fn receive_inner(
+    mut reader: impl AsyncRead + Unpin,
+    staging: &tempfile::TempDir,
+    app: &str,
+    version: &str,
+    size: u64,
+    inventory: Option<Inventory>,
     expanded_size: u64,
 ) -> io::Result<PendingImages> {
     let invalid = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
@@ -344,7 +389,7 @@ pub async fn receive(
         ids,
         control.sizes,
         control.omitted,
-        cached_root,
+        inventory,
     )
     .await;
     if let Err(error) = &result {
@@ -373,7 +418,7 @@ async fn receive_images(
     ids: BTreeSet<String>,
     sizes: Vec<u64>,
     omitted: Vec<Vec<Layer>>,
-    mut cached_root: Option<&Path>,
+    mut inventory: Option<Inventory>,
 ) -> io::Result<PendingImages> {
     let invalid = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
     let differential = omitted.iter().any(|layers| !layers.is_empty());
@@ -384,7 +429,7 @@ async fn receive_images(
         let mut at = 0;
         for layer in &omitted {
             copy_range(reader, &mut image, layer.offset - at).await?;
-            cache.restore(&mut cached_root, layer, &mut image).await?;
+            cache.restore(&mut inventory, layer, &mut image).await?;
             at = layer.offset + layer.length;
         }
         copy_range(reader, &mut image, len - at).await?;

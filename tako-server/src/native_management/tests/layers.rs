@@ -1,114 +1,253 @@
 use super::*;
+use std::collections::BTreeMap;
 use std::fs;
-use tako_compose::image_bundle::{stage_archive, transfer};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use tako_compose::image_bundle::{retained, stage_archive, transfer};
 use tokio::io::AsyncReadExt;
 
-#[tokio::test]
-async fn signed_upload_restores_layers_from_only_the_current_app_and_environment() {
-    let (dir, state) = state();
-    let stage = TempDir::new().unwrap();
-    let source = stage.path().join("docker.tar");
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        _ => return,
-    };
-    let layer = vec![42; 1024 * 1024];
-    let diff = format!("sha256:{}", hex::encode(Sha256::digest(&layer)));
-    let config = serde_json::to_vec(&serde_json::json!({
-        "architecture": arch, "os": "linux", "rootfs": {"diff_ids": [diff]}
-    }))
-    .unwrap();
-    let manifest = br#"[{"Config":"config.json","Layers":["base.tar"]}]"#;
-    let mut builder = tar::Builder::new(fs::File::create(&source).unwrap());
-    for (name, data) in [
-        ("manifest.json", manifest.as_slice()),
-        ("config.json", config.as_slice()),
-        ("base.tar", layer.as_slice()),
-    ] {
-        let mut header = tar::Header::new_ustar();
-        header.set_size(data.len() as u64);
-        builder.append_data(&mut header, name, data).unwrap();
+const APP: &str = "demo/production";
+type Inventory = BTreeMap<String, u64>;
+
+struct Image {
+    stage: TempDir,
+    id: String,
+    diff: String,
+}
+
+impl Image {
+    fn new(byte: u8, tag: &str) -> Self {
+        let stage = TempDir::new().unwrap();
+        let source = stage.path().join("docker.tar");
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            arch => panic!("unsupported image architecture {arch}"),
+        };
+        let layer = vec![byte; 1024 * 1024];
+        let diff = format!("sha256:{}", hex::encode(Sha256::digest(&layer)));
+        let config = serde_json::to_vec(&serde_json::json!({
+            "architecture": arch, "os": "linux", "rootfs": {"diff_ids": [diff]},
+            "config": {"Labels": {"version": tag}}
+        }))
+        .unwrap();
+        let manifest = br#"[{"Config":"config.json","Layers":["base.tar"]}]"#;
+        let mut builder = tar::Builder::new(fs::File::create(&source).unwrap());
+        for (name, data) in [
+            ("manifest.json", manifest.as_slice()),
+            ("config.json", config.as_slice()),
+            ("base.tar", layer.as_slice()),
+        ] {
+            let mut header = tar::Header::new_ustar();
+            header.set_size(data.len() as u64);
+            builder.append_data(&mut header, name, data).unwrap();
+        }
+        builder.finish().unwrap();
+        let id = stage_archive(&source, &format!("linux/{arch}"), stage.path()).unwrap();
+        Self { stage, id, diff }
     }
-    builder.finish().unwrap();
-    let id = stage_archive(&source, &format!("linux/{arch}"), stage.path()).unwrap();
-    let app = "demo/production";
-    let file = format!("images/{}.tar", id.strip_prefix("sha256:").unwrap());
-    let active = dir.path().join("apps/demo/production/archives/v1");
-    fs::create_dir_all(active.join("images")).unwrap();
-    fs::copy(stage.path().join(&file), active.join(&file)).unwrap();
+
+    fn assert_reconstructs(&self, archive: &Path) {
+        let mut output = tempfile::NamedTempFile::new().unwrap();
+        retained::reconstruct(archive, &self.id, output.as_file_mut()).unwrap();
+        let bundle = format!("images/{}.tar", self.id.strip_prefix("sha256:").unwrap());
+        assert_eq!(
+            fs::read(output.path()).unwrap(),
+            fs::read(self.stage.path().join(bundle)).unwrap()
+        );
+    }
+
+    fn layer_pin(&self, archive: &Path) -> PathBuf {
+        let dir = archive
+            .join("images")
+            .join(self.id.strip_prefix("sha256:").unwrap());
+        let pins: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().unwrap().len() == 64)
+            .collect();
+        assert_eq!(pins.len(), 1);
+        pins.into_iter().next().unwrap()
+    }
+
+    async fn upload(
+        &self,
+        state: &Arc<ServerState>,
+        app: &str,
+        version: &str,
+        cache: &Inventory,
+    ) -> HttpResponse {
+        let (name, env) = app.split_once('/').unwrap();
+        fs::write(
+            self.stage.path().join("app.json"),
+            serde_json::json!({
+                "protocol_version": tako_core::PROTOCOL_VERSION, "release_kind":"container",
+                "app_name":name, "environment":env, "version":version,
+                "idle_timeout":300, "container_image_id":self.id
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut upload =
+            transfer::prepare_with_cache(self.stage.path(), app, version, cache).unwrap();
+        assert_eq!(
+            upload.expanded_size - upload.size,
+            cache.get(&self.diff).copied().unwrap_or(0)
+        );
+        let digest = upload.sha256().unwrap();
+        let descriptor = tako_core::release_images_upload_auth_body(
+            app,
+            version,
+            upload.size,
+            upload.expanded_size,
+            &digest,
+        );
+        let signed = signed(ManagementAction::ReleaseImages {
+            scope: Some(app.parse().unwrap()),
+            sha256: hex::encode(Sha256::digest(&descriptor)),
+        });
+        let mut bytes = upload.header;
+        for image in upload.images {
+            image.into_reader().read_to_end(&mut bytes).await.unwrap();
+        }
+        let grant = authorized(&signed, permission(app));
+        let mut req = request("/v0/management/release-images", &signed, bytes);
+        for (key, value) in [
+            ("content-type", tako_core::RELEASE_IMAGES_MEDIA_TYPE),
+            ("x-tako-app", app),
+            ("x-tako-version", version),
+            ("x-tako-images-size", &upload.size.to_string()),
+            (
+                "x-tako-images-expanded-size",
+                &upload.expanded_size.to_string(),
+            ),
+            ("x-tako-images-sha256", &digest),
+        ] {
+            req.headers_mut().insert(key, value.parse().unwrap());
+        }
+        handle_using(req, state.clone(), |_| async { Ok(grant) }).await
+    }
+
+    async fn publish(
+        &self,
+        state: &Arc<ServerState>,
+        app: &str,
+        version: &str,
+        cache: &Inventory,
+    ) -> PathBuf {
+        let response = self.upload(state, app, version, cache).await;
+        assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+        let archive = state
+            .runtime_config()
+            .data_dir
+            .join("apps")
+            .join(app)
+            .join("archives")
+            .join(version);
+        // Complete publication without launching Podman in a transport test.
+        fs::remove_file(archive.join("pending")).unwrap();
+        self.assert_reconstructs(&archive);
+        archive
+    }
+}
+
+fn permission(app: &str) -> Permissions {
+    Permissions::Deploy([app.parse().unwrap()].into_iter().collect())
+}
+
+async fn inventory(state: &Arc<ServerState>, app: &str) -> Inventory {
+    let body = serde_json::to_vec(&Command::PrepareReleaseUpload {
+        app: app.into(),
+        version: "v3".into(),
+    })
+    .unwrap();
+    let signed = rpc(&body, Some(app));
+    let grant = authorized(&signed, permission(app));
+    let response = handle_using(
+        request("/v0/management/rpc", &signed, body),
+        state.clone(),
+        |_| async { Ok(grant) },
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let tako_core::Response::Ok { data } = serde_json::from_slice(&bytes).unwrap() else {
+        panic!("expected upload plan");
+    };
+    let plan: tako_core::ReleaseUploadPlan = serde_json::from_value(data).unwrap();
+    assert!(plan.upload_required);
+    plan.cached_layers
+}
+
+#[tokio::test]
+async fn signed_upload_reuses_older_releases_only_within_the_same_app_and_environment() {
+    let (dir, state) = state();
+    let old = Image::new(42, "old");
+    let active = Image::new(43, "active");
+    let next = Image::new(42, "next");
+    old.publish(&state, APP, "v1", &Inventory::new()).await;
+    active.publish(&state, APP, "v2", &Inventory::new()).await;
     state.app_manager.register_app(crate::instances::AppConfig {
         name: "demo".into(),
         environment: "production".into(),
-        version: "v1".into(),
+        version: "v2".into(),
         ..Default::default()
     });
-    let mut cached = None;
-    for scope in ["other/production", "demo/staging", app] {
-        let tako_core::Response::Ok { data } = state.prepare_release_upload(scope, "v2").await
-        else {
-            panic!("expected an upload plan");
-        };
-        let plan: tako_core::ReleaseUploadPlan = serde_json::from_value(data).unwrap();
-        if scope == app {
-            assert!(plan.cached_layers.contains_key(&diff));
-            cached = Some(plan.cached_layers);
-        } else {
-            assert!(plan.cached_layers.is_empty());
-        }
+    let cached = inventory(&state, APP).await;
+    assert!(cached.contains_key(&old.diff));
+    assert!(cached.contains_key(&active.diff));
+    assert_ne!(next.id, old.id);
+    for scope in ["other/production", "demo/staging"] {
+        assert!(inventory(&state, scope).await.is_empty());
+        // Even a client that guesses another deployment's layer and compressed
+        // size must send its own bytes before gaining access to the layer.
+        let response = next.upload(&state, scope, "v3", &cached).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{response:?}");
+        let message = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            std::str::from_utf8(&message)
+                .unwrap()
+                .contains("Image layer cache miss")
+        );
+        assert!(
+            !dir.path()
+                .join("apps")
+                .join(scope)
+                .join("archives/v3")
+                .exists()
+        );
     }
-    fs::write(
-        stage.path().join("app.json"),
-        serde_json::json!({
-            "protocol_version": 0, "release_kind":"container", "app_name":"demo",
-            "environment":"production", "version":"v2", "idle_timeout":300, "container_image_id":id
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let cached = cached.unwrap();
-    let mut upload = transfer::prepare_with_cache(stage.path(), app, "v2", &cached).unwrap();
-    assert_eq!(upload.expanded_size - upload.size, cached[&diff]);
-    let digest = upload.sha256().unwrap();
-    let descriptor = tako_core::release_images_upload_auth_body(
-        app,
-        "v2",
-        upload.size,
-        upload.expanded_size,
-        &digest,
-    );
-    let signed = signed(ManagementAction::ReleaseImages {
-        scope: Some(app.parse().unwrap()),
-        sha256: hex::encode(Sha256::digest(&descriptor)),
-    });
-    let mut bytes = upload.header;
-    for image in upload.images {
-        image.into_reader().read_to_end(&mut bytes).await.unwrap();
-    }
-    let grant = authorized(&signed, scoped());
-    let mut req = request("/v0/management/release-images", &signed, bytes);
-    for (key, value) in [
-        ("content-type", tako_core::RELEASE_IMAGES_MEDIA_TYPE),
-        ("x-tako-app", app),
-        ("x-tako-version", "v2"),
-        ("x-tako-images-size", &upload.size.to_string()),
-        (
-            "x-tako-images-expanded-size",
-            &upload.expanded_size.to_string(),
-        ),
-        ("x-tako-images-sha256", &digest),
-    ] {
-        req.headers_mut().insert(key, value.parse().unwrap());
-    }
-    let response = handle_using(req, state, |_| async { Ok(grant) }).await;
-    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
-    assert_eq!(
-        fs::read(active.join(&file)).unwrap(),
-        fs::read(
-            dir.path()
-                .join("apps/demo/production/archives/v2")
-                .join(file)
-        )
-        .unwrap()
-    );
+    next.publish(&state, APP, "v3", &cached).await;
+}
+
+#[tokio::test]
+async fn collecting_one_apps_layers_preserves_another_apps_shared_pin() {
+    let (dir, state) = state();
+    let store = dir.path().join("image-store");
+    let image = Image::new(11, "first");
+    let other = Image::new(11, "other");
+    let first = image.publish(&state, APP, "v1", &Inventory::new()).await;
+    Image::new(12, "private")
+        .publish(&state, APP, "v2", &Inventory::new())
+        .await;
+    let second = other
+        .publish(&state, "other/production", "v1", &Inventory::new())
+        .await;
+    let first_pin = image.layer_pin(&first);
+    let second_pin = other.layer_pin(&second);
+    let blob = store.join(first_pin.file_name().unwrap());
+    let identity = |path: &Path| {
+        let stat = path.symlink_metadata().unwrap();
+        assert!(stat.is_file());
+        (stat.dev(), stat.ino())
+    };
+    assert_eq!(identity(&first_pin), identity(&blob));
+    assert_eq!(identity(&second_pin), identity(&blob));
+    fs::remove_dir_all(first.parent().unwrap()).unwrap();
+    assert_eq!(retained::collect(&store).unwrap(), 1);
+    assert_eq!(identity(&second_pin), identity(&blob));
+    other.assert_reconstructs(&second);
+    fs::remove_dir_all(second).unwrap();
+    assert_eq!(retained::collect(&store).unwrap(), 1);
+    assert!(!blob.exists());
 }

@@ -194,16 +194,26 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
     } else {
         "linux/amd64"
     };
+    let upload = tempfile::tempdir_in(dir.path()).unwrap();
     tako_compose::package_compose_images(
         project.path(),
         project.path(),
         &compose,
         platform,
         &std::collections::BTreeMap::new(),
-        &release,
+        upload.path(),
     )
     .await
     .unwrap();
+    let archive = crate::release::app_root(dir.path(), APP).join("archives/v1");
+    std::fs::create_dir_all(&archive).unwrap();
+    tako_compose::image_bundle::retained::retain(
+        upload.path(),
+        &archive,
+        &dir.path().join("image-store"),
+    )
+    .unwrap();
+    std::fs::rename(upload.path().join("app"), release.join("app")).unwrap();
     std::fs::write(
         release.join("app.json"),
         serde_json::json!({
@@ -223,7 +233,8 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
             data.app.display().to_string(),
         )]),
     )
-    .unwrap();
+    .unwrap()
+    .with_retained_archive(archive);
     struct Cleanup(ComposeRuntime);
     impl Drop for Cleanup {
         fn drop(&mut self) {

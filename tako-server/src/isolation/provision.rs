@@ -450,6 +450,52 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn provisioning_keeps_retained_layers_outside_app_mounts() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let store = root.join("image-store");
+        let app = root.join("apps/web/production");
+        let archive = app.join("archives/v1/images").join("a".repeat(64));
+        let data = app.join("data/app");
+        for dir in [&store, &archive, &data] {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .unwrap();
+        }
+        let digest = "b".repeat(64);
+        let layer = store.join(&digest);
+        File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&layer)
+            .unwrap();
+        std::fs::hard_link(&layer, archive.join(&digest)).unwrap();
+        let user = tako_spawn::UserIds {
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            supplementary_gids: vec![],
+        };
+        let provision = || prepare_filesystem(root, "web/production", None, user.uid, &user);
+        symlink(&store, data.join("link")).unwrap();
+        provision().unwrap();
+        // A redirected bind source itself must fail before Podman sees it.
+        std::fs::rename(&data, app.join("data/old")).unwrap();
+        symlink(&archive, &data).unwrap();
+        assert!(provision().is_err());
+        for dir in [&store, &archive] {
+            assert_eq!(dir.metadata().unwrap().mode() & 0o7777, 0o700);
+            let object = dir.join(&digest).metadata().unwrap();
+            assert_eq!(object.mode() & 0o7777, 0o600);
+            assert_eq!(object.nlink(), 2);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn rootless_image_data_mount_is_group_writable_behind_private_parent() {
         if !crate::unix::is_root() {
             return;

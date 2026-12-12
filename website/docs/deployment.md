@@ -94,7 +94,13 @@ Tako asks each server for its current architecture and groups builds by Linux pl
 
 Builds use a temporary context. Keep credentials out of the build tree. The CLI filters symlinks, local environment files, common credential files, and generated dependency directories. Only image layers and launch metadata travel to your servers.
 
-For each server, `tako deploy` reuses matching layers from the active release of the same app and environment. It compresses each missing layer separately with Zstandard at level 3. The server verifies the digest of every layer, including reused layers. The signed upload limit is 512 MiB per server. For images supplied by registry reference, the server pulls directly from the registry.
+For each server, `tako deploy` checks for matching layers in retained releases of the same app and environment. Each image layer uses Zstandard level 3. The CLI sends missing layers and retries once with a full upload if a cached layer disappears. The server verifies every layer before accepting the release. Both the upload and reconstructed release must fit the 512 MiB limit. Registry references are pulled directly by the server.
+
+### Retained image layers
+
+Each server stores identical layer bytes once in a private, content-addressed store. Different apps can share those bytes on disk. Uploads can only reuse layers from the authorized app and environment. A new app still uploads its layers even when another app has the same base image.
+
+Each retained release keeps its own image index and hard links to its layers. Rollback can restore an image even after Podman prunes it. Removing an old release frees a layer for garbage collection only after the last release using it is gone. Keep the image store and app archives on the same filesystem with hard link support.
 
 ### Generated images
 

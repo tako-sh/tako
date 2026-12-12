@@ -28,7 +28,7 @@ tako logs --env production --days 1 --json
 
 Rootless Podman needs non-overlapping subordinate UID and GID ranges for the `tako` service account. The installer allocates ranges for a newly created account when the host supports it. On a host with an existing account, verify its ranges with `getsubids tako` and `getsubids -g tako`.
 
-The server verifies the bundled image, imports it into Podman, starts its default command, and probes the app before routing traffic. If the image is pruned while the app is stopped or scaled to zero, the next start restores it from the retained release archive. The server publishes a private loopback port to container port `3000`; Tako's proxy handles public TLS and routing. See [Deployment](/deployment/#rolling-updates) for rollout behavior.
+The server verifies the bundled image, imports it into Podman, starts its default command, and probes the app before routing traffic. If the image is pruned while the app is stopped or scaled to zero, the next start restores it from the [retained image layers](/deployment/#retained-image-layers). The server publishes a private loopback port to container port `3000`; Tako's proxy handles public TLS and routing. See [Deployment](/deployment/#rolling-updates) for rollout behavior.
 
 ## Runtime contract
 

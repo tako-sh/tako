@@ -76,6 +76,25 @@ pub(crate) fn current_release_version(app_root: &Path) -> Option<String> {
     target.file_name()?.to_str().map(|value| value.to_string())
 }
 
+/// Existing components below the trusted data directory must be plain
+/// directories. This applies equally to policy checks and cached releases.
+pub(crate) fn validate_managed_directories(data_dir: &Path, relative: &Path) -> Result<(), ()> {
+    let mut path = std::fs::canonicalize(data_dir).map_err(|_| ())?;
+    for component in relative.components() {
+        let std::path::Component::Normal(segment) = component else {
+            return Err(());
+        };
+        path.push(segment);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => return Err(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn app_root(data_dir: &Path, app_name: &str) -> PathBuf {
     data_dir.join("apps").join(app_name)
 }

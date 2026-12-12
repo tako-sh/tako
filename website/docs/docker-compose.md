@@ -267,7 +267,7 @@ Production Compose deployments target one server. Each Tako app has a configured
 
 Production rejects all user-supplied bind mounts, outside build contexts, `container_name`, `network_mode`, profiles, links, `volumes_from`, shared service namespaces, Compose lifecycle hooks, optional dependencies, and `depends_on.restart`. `update_config` supports `order` and `monitor`; `rollback_config` is unsupported. These restrictions keep replacement and recovery behavior explicit.
 
-Tako rejects `privileged`, added capabilities, devices, host namespaces, custom runtimes, engine socket injection and providers. Production enables `no-new-privileges`. The supported logging choices are `json-file` (mapped to Podman's `k8s-file`, with optional `max-size`) and `none`. Health checks support `test`, `disable`, `interval`, `timeout`, `start_period` and `retries`. Builds reject SSH forwarding, entitlements, host networking and cache import/export settings. Compose `include` and `extends` are unsupported.
+Tako rejects `privileged`, added capabilities, devices, host namespaces, custom runtimes, engine socket injection and providers. Production enables `no-new-privileges`. By default, Tako keeps up to 10 MiB of container output for its log follower. The supported logging choices are `json-file` (mapped to Podman's `k8s-file`, with optional `max-size`) and `none`. Health checks support `test`, `disable`, `interval`, `timeout`, `start_period` and `retries`. Builds reject SSH forwarding, entitlements, host networking and cache import/export settings. Compose `include` and `extends` are unsupported.
 
 ## Start and stop apps
 

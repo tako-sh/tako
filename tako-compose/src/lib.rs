@@ -307,7 +307,7 @@ impl ComposeRuntime {
         })
     }
 
-    /// Service-owned directory containing retained images/<id>.tar files.
+    /// Service-owned release directory containing the retained image indexes and layer links.
     pub fn with_retained_archive(mut self, path: PathBuf) -> Self {
         self.retained_archive = Some(path);
         self

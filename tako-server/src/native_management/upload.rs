@@ -1,5 +1,5 @@
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use tokio_util::io::StreamReader;
@@ -8,8 +8,8 @@ use super::*;
 
 static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
-// Publication copies from private staging into the retained store. Account
-// for both copies until publication or cancellation releases the upload slot.
+// Reserve space for private staging and a worst-case store miss. The
+// reservation cannot disclose deduplication against another app's blobs.
 static RESERVED_BYTES: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
 struct Reservation(u64);
 
@@ -113,7 +113,10 @@ where
     };
     let data_dir = &state.runtime_config().data_dir;
     let upload_dir = data_dir.join("tmp/uploads");
-    if confined_directory(&upload_dir).is_err() || std::fs::create_dir_all(&upload_dir).is_err() {
+    if confined_directory(&upload_dir).is_err()
+        || std::fs::create_dir_all(data_dir.join("tmp")).is_err()
+        || tako_compose::image_bundle::retained::private_dir(&upload_dir).is_err()
+    {
         return error(StatusCode::BAD_REQUEST, "Upload directory unavailable");
     }
     let slot = match Reservation::acquire(data_dir, &upload_dir, metadata.expanded_size) {
@@ -122,6 +125,7 @@ where
     };
     let staging = match tempfile::Builder::new()
         .prefix("images-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(&upload_dir)
     {
         Ok(dir) => dir,
@@ -177,13 +181,18 @@ where
                 Ok(None)
             },
         );
-        tako_compose::image_bundle::transfer::receive(
+        let roots = if metadata.expanded_size > metadata.size {
+            state.retained_image_archives(&metadata.app).await
+        } else {
+            Vec::new()
+        };
+        tako_compose::image_bundle::transfer::receive_from_releases(
             StreamReader::new(Box::pin(stream)),
             &staging,
             &metadata.app,
             &metadata.version,
             metadata.size,
-            state.active_image_archive(&metadata.app).as_deref(),
+            &roots,
             metadata.expanded_size,
         )
         .await

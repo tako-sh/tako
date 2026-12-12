@@ -10,9 +10,44 @@ SOURCE = (ROOT / 'scripts/install-tako-server.sh').read_text()
 CAPABILITIES = SOURCE[SOURCE.index('ensure_privileged_bind_capability() {'):
                       SOURCE.index('\nif is_enabled "$TAKO_RESTART_SERVICE" &&')]
 MAINTENANCE = SOURCE.split('cat > "$helper_dir/service" <<\'EOF\'\n', 1)[1].split('\nEOF\n', 1)[0]
+DIRECTORY_SETUP = SOURCE[SOURCE.index('socket_dir="$(dirname "$TAKO_SOCKET")"'):
+                         SOURCE.index('echo "OK prepared data and socket directories"')]
+
+
+def retained_layer(home):
+    store = home / 'image-store'
+    archive = home / 'apps/web/production/archives'
+    image = archive / 'v1/images' / ('a' * 64)
+    store.mkdir(mode=0o700)
+    archive.mkdir(mode=0o700, parents=True)
+    image.mkdir(parents=True)
+    layer = store / ('b' * 64)
+    layer.write_bytes(b'compressed layer')
+    layer.chmod(0o600)
+    os.link(layer, image / layer.name)
+    return layer, archive
 
 
 class NativeAgentLifecycleTests(unittest.TestCase):
+    def test_reinstall_keeps_retained_layers_private_and_linked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / 'tako'
+            home.mkdir()
+            layer, archive = retained_layer(home)
+            before = layer.stat()
+            result = subprocess.run(
+                ['sh', '-eu'], text=True, capture_output=True, timeout=5,
+                input='chown() { printf "%s\\n" "$*"; }\n' + DIRECTORY_SETUP,
+                env={**os.environ, 'TAKO_USER': 'tako', 'TAKO_HOME': str(home),
+                     'TAKO_SOCKET': f'{tmp}/run/tako.sock'})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [f'tako:tako-app {home}', f'tako:tako {tmp}/run'])
+            for path in (layer.parent, archive):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(layer.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(layer.stat().st_ino, before.st_ino)
+            self.assertEqual(layer.stat().st_nlink, 2)
+
     def test_native_binary_gets_no_file_capabilities(self):
         for provider in ('native',):
             for manager in ('systemd', 'none'):
@@ -28,13 +63,17 @@ setcap() { printf 'setcap %s\\n' "$*"; }
                     self.assertEqual('setcap ' in result.stdout, provider != 'native')
 
     def maintenance(self, action, provider='native', standby=False, fail_agent=False, reset_state=None,
-                    fail_cleanup=False):
+                    fail_cleanup=False, with_layer=False):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         for directory in ('usr/local/bin', 'usr/local/libexec/tako', 'etc/systemd/system',
                           'etc/tako', 'etc/sudoers.d', 'opt/tako', 'run/tako'):
             (root / directory).mkdir(parents=True)
+        if with_layer:
+            layer, _ = retained_layer(root / 'opt/tako')
+            # Observe the number of retained links after the helper exits.
+            os.link(layer, root / 'probe')
         (root / 'usr/local/libexec/tako/vpn-provider').write_text(provider + '\n')
         (root / 'usr/local/libexec/tako/install-settings').write_text(
             f'tako\n{root}/opt/tako\n{root}/run/tako/tako.sock\n')
@@ -122,6 +161,15 @@ rm() { printf 'rm %s\\n' "$*"; command rm "$@"; }
         self.assertNotIn('systemctl stop tako-podman-runtime.service', result.stdout)
         self.assertTrue((root / 'opt/tako').is_dir())
         self.assertTrue((root / 'etc/systemd/system/tako-podman-runtime.service').is_file())
+
+    def test_only_explicit_removal_unlinks_both_copies_of_retained_layer(self):
+        for action in ('upgrade-companions', 'rollback', 'reset', 'implode'):
+            with self.subTest(action=action):
+                root, result = self.maintenance(action, with_layer=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                probe = root / 'probe'
+                self.assertEqual(probe.stat().st_nlink, 1 if action in ('reset', 'implode') else 3)
+                self.assertEqual(probe.read_bytes(), b'compressed layer')
 
     def test_implode_stops_and_removes_agent_before_removing_data(self):
         root, result = self.maintenance('implode')

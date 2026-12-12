@@ -797,11 +797,24 @@ verify_image_release_layout() {
   archive="${release_root%/releases/*}/archives/${release_root##*/}"
   # Release directories carry control data and an optional static cache.
   # All test projects build at least one local image, including Compose stacks.
-  ssh_exec "$host" "
-    test -f '$archive/image-release' &&
-    test ! -e '$release_root/images' &&
-    find '$archive/images' -type f -name '*.tar' -size +0c -print -quit | grep -q .
-  " || return
+  ssh_exec "$host" "python3 - '$archive' '$release_root'" <<'PYTHON' || return
+from pathlib import Path
+import re
+import sys
+archive, release = map(Path, sys.argv[1:])
+assert (archive / "image-release").is_file()
+assert not (release / "images").exists()
+images = list((archive / "images").iterdir())
+assert images, "No bundled images"
+for image in images:
+    assert re.fullmatch("[0-9a-f]{64}", image.name) and image.is_dir(), image
+    assert (image / "index.json").stat().st_size and (image / "metadata").stat().st_size
+    layers = [pin for pin in image.iterdir() if pin.name not in ("index.json", "metadata")]
+    assert layers, f"No layer pins for {image}"
+    for pin in layers:
+        assert re.fullmatch("[0-9a-f]{64}", pin.name) and not pin.is_symlink(), pin
+        assert pin.is_file() and pin.samefile(Path("/opt/tako/image-store") / pin.name), pin
+PYTHON
   if jq -e '.release_kind == "compose"' <<< "$manifest" >/dev/null; then
     printf '%s\n' "$release_root"
     return
@@ -809,7 +822,7 @@ verify_image_release_layout() {
   image=$(jq -er 'select(.release_kind == "container" and (has("native") | not)) | .container_image_id' <<< "$manifest") || return
   [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
   ssh_exec "$host" "
-    test -s '$archive/images/${image#sha256:}.tar' &&
+    test -s '$archive/images/${image#sha256:}/index.json' &&
     test ! -e '$release_root/index.ts' &&
     test ! -e '$release_root/migrations' &&
     test ! -e '$release_root/bin' &&
@@ -1151,22 +1164,22 @@ run_archive_rollback_checks() {
   local image archive
   image=$(ssh_exec "$server_host" "cat '$root/archives/$first_release/app.json'" | jq -er '.container_image_id')
   [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
-  archive="$root/archives/$first_release/images/${image#sha256:}.tar"
+  archive="$root/archives/$first_release/images/${image#sha256:}"
   local original_hash second_release release_dir
-  original_hash=$(ssh_exec "$server_host" "sha256sum '$archive'")
+  original_hash=$(ssh_exec "$server_host" "sha256sum '$archive'/*")
   cp "$PROJECT_DIR/index.ts" "$TMP_ROOT/archive-original-index.ts"
   printf '\n// Archive retention E2E release.\n' >> "$PROJECT_DIR/index.ts"
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
   second_release=$(basename "$(resolve_current_release_link "$server_host")")
   [[ "$second_release" != "$first_release" ]]
   ssh_exec "$server_host" "test ! -e '$root/releases/$first_release' && test -f '$root/archives/$second_release/image-release'"
-  [[ "$(ssh_exec "$server_host" "sha256sum '$archive'")" == "$original_hash" ]]
+  [[ "$(ssh_exec "$server_host" "sha256sum '$archive'/*")" == "$original_hash" ]]
 
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$first_release" ]]
   ssh_exec "$server_host" "test ! -e '$root/releases/$second_release' && test -f '$root/releases/$first_release/app.json'"
   release_dir=$(verify_image_release_layout "$server_host" "$root/releases/$first_release")
-  [[ "$(ssh_exec "$server_host" "sha256sum '$archive'")" == "$original_hash" ]]
+  [[ "$(ssh_exec "$server_host" "sha256sum '$archive'/*")" == "$original_hash" ]]
   run_universal_http_checks "$server_host" "$route_host" "$release_dir"
 
   # Reusing the compacted release must restore its image without reuploading.

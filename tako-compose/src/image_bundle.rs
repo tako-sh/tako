@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 use crate::process_output::{self, StdoutMode};
+pub mod retained;
 pub mod transfer;
 
 const IMAGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
@@ -239,45 +240,20 @@ fn host_platform() -> Result<&'static str, String> {
 
 /// Verify and load a bundled image, returning the engine's immutable image ID.
 pub async fn import_image(release: &Path, id: &str) -> Result<String, String> {
-    let digest = validate_image_id(id)?;
+    validate_image_id(id)?;
     let platform = host_platform()?;
     let already_loaded = inspect_image(id, platform)
         .await
         .is_ok_and(|actual| actual == id);
-    let images = release.join("images");
-    let archive = images.join(format!("{digest}.tar"));
+    let release = release.to_owned();
     let expected_id = id.to_owned();
     let cancel = process_output::cancellation_flag();
     let staged = tokio::task::spawn_blocking(move || {
-        if !std::fs::symlink_metadata(&images)
-            .map_err(|error| format!("Read container images directory: {error}"))?
-            .is_dir()
-        {
-            return Err("Bundled images path is not a directory".to_owned());
-        }
-        let source = open_archive(&archive)?;
-        if already_loaded {
-            verify_bundle(
-                &source,
-                &expected_id,
-                platform,
-                MAX_IMAGE_BYTES,
-                cancel.as_deref(),
-            )?;
-            return Ok(None);
-        }
-        // Podman must load the same bytes that were verified, even if a
-        // concurrent operation replaces the retained release directory.
-        let mut staged = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
-        let mut source = CancellableReader {
-            inner: source,
-            cancel: cancel.as_deref(),
-        }
-        .take(MAX_IMAGE_BYTES + 1);
-        let copied = io::copy(&mut source, &mut staged).map_err(archive_error)?;
-        if copied > MAX_IMAGE_BYTES {
-            return Err("Container image archive exceeds the size limit".into());
-        }
+        check_cancellation(cancel.as_deref())?;
+        let mut staged = tempfile::NamedTempFile::new().map_err(archive_error)?;
+        retained::reconstruct(&release, &expected_id, staged.as_file_mut())?;
+        // Load the precise bytes that passed verification even if the
+        // release is concurrently pruned or replaced during rollback.
         verify_bundle(
             staged.as_file(),
             &expected_id,
@@ -285,7 +261,7 @@ pub async fn import_image(release: &Path, id: &str) -> Result<String, String> {
             MAX_IMAGE_BYTES,
             cancel.as_deref(),
         )?;
-        Ok::<_, String>(Some(staged))
+        Ok::<_, String>((!already_loaded).then_some(staged))
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -734,11 +710,21 @@ mod tests {
         expected_layer: &[u8],
         extra: Option<&str>,
     ) -> (tempfile::NamedTempFile, String) {
+        fixture_for_arch("amd64", repo_tags, layer, expected_layer, extra)
+    }
+
+    fn fixture_for_arch(
+        architecture: &str,
+        repo_tags: &[&str],
+        layer: &[u8],
+        expected_layer: &[u8],
+        extra: Option<&str>,
+    ) -> (tempfile::NamedTempFile, String) {
         let mut source = tempfile::NamedTempFile::new().unwrap();
         let diff_id = hex::encode(Sha256::digest(expected_layer));
         let config = serde_json::to_vec(&serde_json::json!({
             "os": "linux",
-            "architecture": "amd64",
+            "architecture": architecture,
             "rootfs": {"type": "layers", "diff_ids": [format!("sha256:{diff_id}")]},
         }))
         .unwrap();
@@ -765,6 +751,51 @@ mod tests {
         }
         source.as_file_mut().rewind().unwrap();
         (source, format!("sha256:{digest}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires rootless Podman, no registry or builder"]
+    async fn offline_import_from_retained_layers_survives_engine_pruning() {
+        crate::check_runtime().await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("image-store");
+        let stage = tempfile::tempdir_in(root.path()).unwrap();
+        let release = tempfile::tempdir_in(root.path()).unwrap();
+
+        // Give the synthetic image a unique ID so cleanup can only affect
+        // this test. The payload is a valid, entirely offline filesystem.
+        let marker = root.path().as_os_str().as_encoded_bytes();
+        let mut layer = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o644);
+        header.set_size(marker.len() as u64);
+        layer.append_data(&mut header, "marker", marker).unwrap();
+        let layer = layer.into_inner().unwrap();
+        let platform = host_platform().unwrap();
+        let (source, id) = fixture_for_arch(
+            platform.strip_prefix("linux/").unwrap(),
+            &[],
+            &layer,
+            &layer,
+            None,
+        );
+        assert_eq!(
+            stage_archive(source.path(), platform, stage.path()).unwrap(),
+            id
+        );
+        retained::retain(stage.path(), release.path(), &store).unwrap();
+        drop(stage);
+        drop(source);
+        for _ in 0..2 {
+            assert_eq!(retained::collect(&store).unwrap(), 0);
+            assert_eq!(import_image(release.path(), &id).await.unwrap(), id);
+            let mut remove = podman();
+            remove.args(["image", "rm", "--", &id]);
+            run(remove, "remove test image").await.unwrap();
+        }
+        drop(release);
+        assert_eq!(retained::collect(&store).unwrap(), 1);
     }
 
     #[test]

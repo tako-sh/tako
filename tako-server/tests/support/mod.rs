@@ -420,7 +420,15 @@ pub fn package_bun_fixture(app_dir: &Path, main: &str, idle_timeout: u32) {
     } else {
         "linux/amd64"
     };
-    let id = tako_compose::image_bundle::stage_archive(&raw, platform, &archive).unwrap();
+    let id = tako_compose::image_bundle::stage_archive(&raw, platform, context.path()).unwrap();
+    fs::create_dir_all(&archive).unwrap();
+    let store = archive
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("image-store");
+    tako_compose::image_bundle::retained::retain(context.path(), &archive, &store).unwrap();
     let body = serde_json::json!({
         "protocol_version": tako_core::PROTOCOL_VERSION,
         "release_kind": "container",

@@ -1,5 +1,8 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
+use tako_compose::image_bundle::{retained, transfer};
 
 use crate::release::{app_release_root, app_root, validate_app_name, validate_release_version};
 use crate::socket::Response;
@@ -16,11 +19,19 @@ struct ReleasePaths {
 }
 
 impl crate::ServerState {
-    // Only verified, retained archives for this app and environment can
-    // supply layers. Never consult the mutable runtime directory.
-    pub(crate) fn active_image_archive(&self, app: &str) -> Option<PathBuf> {
-        let version = self.app_manager.get_app(app)?.version();
-        Some(self.release_paths(app, &version).ok()?.archive_root)
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn retained_image_archives(&self, app: &str) -> Vec<PathBuf> {
+        let active = self
+            .app_manager
+            .get_app(app)
+            .map(|current| current.version());
+        let data_dir = self.runtime.data_dir.clone();
+        let app = app.to_owned();
+        tokio::task::spawn_blocking(move || {
+            retained_image_archives(&data_dir, &app, active.as_deref())
+        })
+        .await
+        .unwrap_or_default()
     }
 
     pub(crate) async fn prepare_release_upload(&self, app: &str, version: &str) -> Response {
@@ -31,15 +42,16 @@ impl crate::ServerState {
         let active = self
             .app_manager
             .get_app(app)
-            .is_some_and(|app| app.version() == version);
-        let archive = self.active_image_archive(app);
+            .map(|current| current.version());
+        let already_active = active.as_deref() == Some(version);
+        let data_dir = self.runtime.data_dir.clone();
+        let app = app.to_owned();
         let result = tokio::task::spawn_blocking(move || {
-            let mut plan = prepare_release_upload_inner(paths, active)?;
-            if plan.upload_required
-                && let Some(root) = archive
-            {
+            let mut plan = prepare_release_upload_inner(paths, already_active)?;
+            if plan.upload_required {
+                let roots = retained_image_archives(&data_dir, &app, active.as_deref());
                 plan.cached_layers =
-                    tako_compose::image_bundle::transfer::cached_layers(&root).unwrap_or_default();
+                    transfer::cached_layers_for_releases(&roots).unwrap_or_default();
             }
             Ok(plan)
         })
@@ -108,6 +120,7 @@ impl crate::ServerState {
                             "Failed to remove release archive: {error}"
                         ));
                     }
+                    self.request_image_gc();
                 } else {
                     let _ = std::fs::remove_file(paths.archive_root.join("pending"));
                 }
@@ -174,23 +187,31 @@ impl crate::ServerState {
             ));
         }
 
-        // Only the authenticated image receiver constructs this tree. Publish all
-        // image tar files and the control metadata together, across filesystems.
+        // Only the authenticated receiver constructs this tree. Publish the
+        // private links and control metadata together after verification.
         let archives_root = paths.archive_root.parent().ok_or("Invalid archive path")?;
-        std::fs::create_dir_all(archives_root).map_err(|e| e.to_string())?;
+        retained::private_dir(archives_root)?;
         let staged = tempfile::Builder::new()
             .prefix(".upload-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(archives_root)
             .map_err(|e| e.to_string())?;
-        copy_image_release(upload, staged.path(), true)
-            .map_err(|e| format!("retain uploaded images: {e}"))?;
+        copy_release_metadata(upload, staged.path())
+            .map_err(|e| format!("retain release metadata: {e}"))?;
         if !staged.path().join("app.json").is_file() {
             return Err("Missing release manifest".into());
         }
         std::fs::write(staged.path().join("image-release"), b"oci").map_err(|e| e.to_string())?;
         std::fs::write(staged.path().join("pending"), []).map_err(|e| e.to_string())?;
-        std::fs::rename(staged.path(), &paths.archive_root)
-            .map_err(|e| format!("publish release images: {e}"))?;
+        let store = self.runtime.data_dir.join("image-store");
+        if let Err(error) = retained::retain(upload, staged.path(), &store).and_then(|()| {
+            std::fs::rename(staged.path(), &paths.archive_root)
+                .map_err(|e| format!("publish release images: {e}"))
+        }) {
+            drop(staged);
+            self.request_image_gc();
+            return Err(error);
+        }
         restore_release_images(&paths, false)?;
         Ok(release_upload_plan(&paths.release_path, true, true))
     }
@@ -294,9 +315,12 @@ impl crate::ServerState {
                 return Ok(());
             };
             let protected = self.release_references(app).await?;
+            let gc = self.image_gc_pending.clone();
             tokio::task::spawn_blocking(move || {
                 let _lease = lease;
-                prune_old_releases(&paths.releases_root, Some(&paths.release_path), &protected);
+                if prune_old_releases(&paths.releases_root, Some(&paths.release_path), &protected) {
+                    gc.store(true, Ordering::Release);
+                }
                 compact_releases(&paths.releases_root, Some(&paths.release_path), &protected)
             })
             .await
@@ -307,6 +331,10 @@ impl crate::ServerState {
             tracing::warn!(app, %error, "Could not compact inactive releases; periodic cleanup will retry");
         }
         Ok(())
+    }
+
+    pub(super) fn request_image_gc(&self) {
+        self.image_gc_pending.store(true, Ordering::Release);
     }
 
     pub(crate) async fn compact_inactive_releases(&self) {
@@ -343,6 +371,17 @@ impl crate::ServerState {
                 tracing::warn!(%app, %error, "Could not clean up inactive release files");
             }
         }
+        // At most one scan per maintenance tick, outside the management,
+        // release and upload locks. A concurrent deletion queues the next pass.
+        if self.image_gc_pending.swap(false, Ordering::AcqRel) {
+            let data_dir = self.runtime.data_dir.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || collect_image_store(&data_dir)).await,
+                Ok(true)
+            ) {
+                self.request_image_gc();
+            }
+        }
     }
 
     pub(crate) async fn compact_app_releases(&self, app_name: &str) -> Result<(), String> {
@@ -359,6 +398,14 @@ impl crate::ServerState {
         let Ok(guard) = lock.try_lock_owned() else {
             return Ok(());
         };
+        let relative = Path::new("apps").join(app_name);
+        for tree in ["archives", "releases"] {
+            crate::release::validate_managed_directories(
+                &self.runtime.data_dir,
+                &relative.join(tree),
+            )
+            .map_err(|_| "Invalid managed release directory".to_string())?;
+        }
         let app_root = app_root(&self.runtime.data_dir, app_name);
         let releases_root = app_root.join("releases");
         let current = match std::fs::read_link(app_root.join("current")) {
@@ -382,9 +429,12 @@ impl crate::ServerState {
                 .map_err(|_| {
                     "Release reference inspection timed out; deferring compaction".to_string()
                 })??;
+        let gc = self.image_gc_pending.clone();
         tokio::task::spawn_blocking(move || {
             let _guards = (lease, management, guard);
-            prune_old_releases(&releases_root, active.as_deref(), &protected);
+            if prune_old_releases(&releases_root, active.as_deref(), &protected) {
+                gc.store(true, Ordering::Release);
+            }
             compact_releases(&releases_root, active.as_deref(), &protected)
         })
         .await
@@ -437,7 +487,16 @@ impl crate::ServerState {
     fn release_paths(&self, app: &str, version: &str) -> Result<ReleasePaths, String> {
         validate_app_name(app)?;
         validate_release_version(version)?;
-        let app_root = app_root(&self.runtime_config().data_dir, app);
+        let data_dir = &self.runtime.data_dir;
+        let relative = Path::new("apps").join(app);
+        for tree in ["archives", "releases"] {
+            crate::release::validate_managed_directories(
+                data_dir,
+                &relative.join(tree).join(version),
+            )
+            .map_err(|_| "Invalid managed release directory".to_string())?;
+        }
+        let app_root = app_root(data_dir, app);
         let releases_root = app_root.join("releases");
         let release_path = app_release_root(&self.runtime_config().data_dir, app, version);
         let archive_root = app_root.join("archives").join(version);
@@ -450,6 +509,67 @@ impl crate::ServerState {
             shared_logs,
         })
     }
+}
+
+/// The shared blob store is private. Neither upload negotiation nor the
+/// receiver can use it as a global index of other tenants' layer digests.
+fn retained_image_archives(data_dir: &Path, app: &str, active: Option<&str>) -> Vec<PathBuf> {
+    let Some((name, environment)) = tako_core::split_deployment_app_id(app) else {
+        return Vec::new();
+    };
+    let relative = Path::new("apps").join(app).join("archives");
+    if validate_app_name(app).is_err()
+        || crate::release::validate_managed_directories(data_dir, &relative).is_err()
+    {
+        return Vec::new();
+    }
+    let mut roots = release_directories(&data_dir.join(relative))
+        .filter_map(|root| {
+            let version = root.file_name()?.to_str()?;
+            if validate_release_version(version).is_err()
+                || version.starts_with(".upload-")
+                || version.starts_with(".remove-")
+                || !root
+                    .join("pending")
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                || !root
+                    .join("images")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir())
+            {
+                return None;
+            }
+            Some((Some(version) == active, image_marker_time(&root)?, root))
+        })
+        .collect::<Vec<_>>();
+    // Always favor the active generation. A concurrent prune can only turn
+    // an advertised layer into a cache miss at receive time.
+    roots.sort_unstable_by(|a, b| b.cmp(a));
+    roots
+        .into_iter()
+        .take(MAX_RELEASE_RETENTION_COUNT)
+        .filter_map(|(_, _, root)| {
+            let control = root.join("app.json").symlink_metadata().ok()?;
+            if !control.is_file() || control.len() > transfer::MAX_CONTROL_BYTES {
+                return None;
+            }
+            let manifest = crate::app_command::load_release_manifest(&root).ok()?;
+            (manifest.app_name == name
+                && manifest.environment == environment
+                && root.file_name()? == manifest.version.as_str())
+            .then_some(root)
+        })
+        .collect()
+}
+
+fn image_marker_time(root: &Path) -> Option<SystemTime> {
+    let marker = root.join("image-release");
+    let info = marker.symlink_metadata().ok()?;
+    if !info.is_file() || info.len() != 3 || std::fs::read(marker).ok()? != b"oci" {
+        return None;
+    }
+    info.modified().ok()
 }
 
 fn clear_pending_marker(archive_root: &Path) -> Result<(), String> {
@@ -546,6 +666,19 @@ pub(crate) fn sweep_release_staging_dirs(data_dir: &Path, mode: RecoveryMode) {
             }
         }
     }
+    // The abandoned staging directories above may have owned the last
+    // references. A cold boot also recovers a missed maintenance tick.
+    collect_image_store(data_dir);
+}
+
+fn collect_image_store(data_dir: &Path) -> bool {
+    match retained::collect(&data_dir.join("image-store")) {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, "Could not collect unreferenced image blobs");
+            false
+        }
+    }
 }
 
 fn prepare_release_upload_inner(
@@ -574,7 +707,7 @@ fn prepare_release_upload_inner(
 // The receiver whitelists app.json, the Compose model and content-addressed images.
 // Keep large images solely in service-owned storage. Never link mutable runtime
 // files back into retained metadata, or follow links when restoring it.
-fn copy_image_release(source: &Path, dest: &Path, retain_images: bool) -> std::io::Result<()> {
+fn copy_release_metadata(source: &Path, dest: &Path) -> std::io::Result<()> {
     fn copy_dir(source: &Path, dest: &Path, skip_internal: bool) -> std::io::Result<()> {
         for entry in std::fs::read_dir(source)? {
             let entry = entry?;
@@ -595,19 +728,30 @@ fn copy_image_release(source: &Path, dest: &Path, retain_images: bool) -> std::i
         }
         Ok(())
     }
-    copy_dir(source, dest, !retain_images)
+    copy_dir(source, dest, true)
 }
 
 fn restore_release_images(paths: &ReleasePaths, active: bool) -> Result<(PathBuf, bool), String> {
     let archive = paths.archive_root.join("image-release");
-    if std::fs::read(&archive).as_deref().ok() != Some(b"oci") {
+    if image_marker_time(&paths.archive_root).is_none() {
         return Err(format!(
             "Invalid or missing retained image release {}",
             archive.display()
         ));
     }
-    let pending = paths.archive_root.join("pending").exists();
-    std::fs::write(paths.archive_root.join("pending"), [])
+    let marker = paths.archive_root.join("pending");
+    let pending = match marker.symlink_metadata() {
+        Ok(info) if info.is_file() => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        _ => return Err("Invalid release preparation marker".into()),
+    };
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(marker)
         .map_err(|e| format!("mark release preparation: {e}"))?;
     if paths.release_path.is_dir() {
         return Ok((paths.release_path.clone(), pending && !active));
@@ -618,7 +762,7 @@ fn restore_release_images(paths: &ReleasePaths, active: bool) -> Result<(PathBuf
         .prefix(".extract-")
         .tempdir_in(&paths.releases_root)
         .map_err(|e| e.to_string())?;
-    copy_image_release(&paths.archive_root, staged.path(), false)
+    copy_release_metadata(&paths.archive_root, staged.path())
         .map_err(|e| format!("restore image release: {e}"))?;
     replace_logs_with_shared_link(staged.path(), &paths.shared_logs)?;
     std::fs::rename(staged.path(), &paths.release_path)
@@ -735,10 +879,11 @@ fn prune_old_releases(
     releases_root: &Path,
     active_release: Option<&Path>,
     protected: &std::collections::BTreeSet<PathBuf>,
-) {
+) -> bool {
     let Ok(entries) = release_entries(releases_root) else {
-        return;
+        return false;
     };
+    let mut changed = false;
     let now = SystemTime::now();
     let mut retained = Vec::new();
     for (version, metadata_root) in entries {
@@ -764,7 +909,7 @@ fn prune_old_releases(
             .duration_since(modified)
             .is_ok_and(|age| age > OLD_RELEASE_RETENTION)
         {
-            let _ = remove_retained_release(&path);
+            changed |= remove_retained_release(&path).is_ok();
         } else {
             retained.push((path, modified));
         }
@@ -780,8 +925,9 @@ fn prune_old_releases(
         MAX_RELEASE_RETENTION_COUNT
     };
     for (path, _) in retained.into_iter().skip(non_active_limit) {
-        let _ = remove_retained_release(&path);
+        changed |= remove_retained_release(&path).is_ok();
     }
+    changed
 }
 
 fn remove_retained_release(path: &Path) -> Result<(), String> {
@@ -986,10 +1132,16 @@ mod tests {
         std::fs::write(paths.archive_root.join("image-release"), b"oci").unwrap();
         std::fs::create_dir_all(paths.archive_root.join("app")).unwrap();
         std::fs::write(paths.archive_root.join("app/compose.yaml"), compose).unwrap();
+        // Neither a retained layer link nor a transfer tar belongs in the
+        // expanded runtime directory, even when restoring a compacted release.
+        std::fs::create_dir_all(paths.archive_root.join("images/config")).unwrap();
+        std::fs::write(paths.archive_root.join("images/config/layer"), b"layer").unwrap();
+        std::fs::write(paths.archive_root.join("images/config.tar"), b"transfer").unwrap();
 
         compact_releases(&paths.releases_root, None, &Default::default()).unwrap();
         assert!(!paths.release_path.exists());
         restore_release_images(&paths, false).unwrap();
+        assert!(!paths.release_path.join("images").exists());
         assert_eq!(std::fs::read(app.join("compose.yaml")).unwrap(), compose);
         let runtime = tako_compose::ComposeRuntime::new(
             app,
@@ -1014,6 +1166,50 @@ mod tests {
         assert!(!paths.release_path.exists());
         assert!(!paths.archive_root.exists());
         assert!(!prepared.exists());
+    }
+
+    #[test]
+    fn cache_prefers_active_and_skips_unfinished_mismatched_or_redirected_archives() {
+        use std::os::unix::fs::symlink;
+        let data = tempfile::tempdir().unwrap();
+        let app = "demo/production";
+        let archives = app_root(data.path(), app).join("archives");
+        let make =
+            |version: &str, env: &str| {
+                let root = archives.join(version);
+                std::fs::create_dir_all(root.join("images")).unwrap();
+                std::fs::write(root.join("image-release"), b"oci").unwrap();
+                std::fs::write(root.join("app.json"), serde_json::json!({
+                "protocol_version": tako_core::PROTOCOL_VERSION,
+                "release_kind": "container",
+                "app_name": "demo", "environment": env, "version": version,
+                "container_image_id": format!("sha256:{}", "a".repeat(64)), "idle_timeout": 300
+            }).to_string()).unwrap();
+                root
+            };
+        let active = make("v1", "production");
+        let retained = make("v2", "production");
+        make("v3", "staging");
+        make(".upload-partial", "production");
+        let pending = make("v4", "production");
+        symlink("missing", pending.join("pending")).unwrap();
+        let redirected = make("v5", "production");
+        std::fs::remove_dir(redirected.join("images")).unwrap();
+        symlink(active.join("images"), redirected.join("images")).unwrap();
+        let invalid = make("v6", "production");
+        std::fs::remove_file(invalid.join("image-release")).unwrap();
+        symlink(active.join("image-release"), invalid.join("image-release")).unwrap();
+        let wrong_version = make("v7", "production");
+        std::fs::copy(active.join("app.json"), wrong_version.join("app.json")).unwrap();
+        assert_eq!(
+            retained_image_archives(data.path(), app, Some("v1")),
+            vec![active, retained]
+        );
+
+        let outside = data.path().join("outside");
+        std::fs::rename(&archives, &outside).unwrap();
+        symlink(outside, archives).unwrap();
+        assert!(retained_image_archives(data.path(), app, Some("v1")).is_empty());
     }
 
     #[test]

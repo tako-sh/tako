@@ -73,7 +73,9 @@ server.
 The `prepare_image_upload` RPC returns the release path, independent
 `upload_required` and `preparation_required` flags, and `cached_layers`.
 Each cache entry maps an OCI layer diff ID (SHA-256 of uncompressed bytes)
-to its compressed length in the active release for this app and environment.
+to its compressed length in a retained release for this app and environment.
+The active release takes priority. No other app or environment can supply an
+omitted layer, even when two releases share the same bytes on disk.
 The CLI sends any required upload to `POST /v0/management/release-images`
 over pinned HTTPS. The `release_images` authorization action commits to
 the application and environment scope and the SHA-256 of the UTF-8 descriptor
@@ -93,7 +95,7 @@ layer uses its own Zstd level 3 frame. Each omitted range describes a complete
 layer by diff ID (`id`), byte `offset` and compressed `length` in that tar.
 The CLI streams the remaining bytes in order, including tar headers and
 padding. The server fills each range from an earlier image in the upload
-or from its retained active release. It verifies the exact member boundaries
+or from an authorized retained release. It verifies the exact member boundaries
 and digests before publication. On a cache miss the CLI retries once without
 relying on retained layers. Registry references contribute no image bytes.
 
@@ -107,10 +109,17 @@ Before publication the server checks the scope, version, content length,
 body digest, image platform, config ID and uncompressed layer digests. It
 rejects tags, unexpected tar entries, unreferenced bytes, legacy archives
 and executable releases even with `--force`. It rechecks authorization before
-atomically retaining its own directory of control metadata and verified
-`images/<config-digest-hex>.tar` files. The server reconstructs `app.json`
-and the optional Compose model from the control record. A retained image can
-be reimported after a Podman cache miss. `prepare_release` prepares the images
+atomically publishing the control metadata and image indexes. The server
+reconstructs `app.json` and the optional Compose model from the control record.
+
+The private store keys each layer by the SHA-256 of its stored bytes.
+This digest is distinct from the uncompressed diff ID on the wire. A release
+pins its layers using hard links in `images/<config-digest-hex>/`. Rebuilding
+an image reads only the links in that release and verifies the reconstructed
+archive before Podman import. A collector can unlink a store entry when only
+its own link remains. The store and archives must share a filesystem.
+
+`prepare_release` prepares the images
 before activation. Public assets in a declared `public_dir` come from the
 image. Incompatible releases must be rebuilt on the client or in CI.
 

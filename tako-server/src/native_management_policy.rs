@@ -495,20 +495,8 @@ fn validate_release_path(data_dir: &Path, scope: &AppEnv, path: &str) -> Result<
 }
 
 fn validate_managed_directories(data_dir: &Path, relative: &Path) -> Result<(), Denial> {
-    let mut path = std::fs::canonicalize(data_dir).map_err(|_| MANAGED_PATH_DENIED)?;
-    for component in relative.components() {
-        let Component::Normal(segment) = component else {
-            return Err(MANAGED_PATH_DENIED);
-        };
-        path.push(segment);
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => return Err(MANAGED_PATH_DENIED),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(MANAGED_PATH_DENIED),
-        }
-    }
-    Ok(())
+    crate::release::validate_managed_directories(data_dir, relative)
+        .map_err(|_| MANAGED_PATH_DENIED)
 }
 
 /// After authorization checks the original assertions, dispatch a scoped deploy
