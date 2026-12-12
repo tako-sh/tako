@@ -291,3 +291,86 @@ async fn generated_go_image_exports_a_real_platform_image() {
     assert!(path.join(format!("images/{digest}.tar")).is_file());
     assert_eq!(std::fs::read_dir(path).unwrap().count(), 2);
 }
+
+#[tokio::test]
+#[ignore = "requires Docker Buildx"]
+async fn dockerfile_archives_use_each_target_image_and_omit_the_context() {
+    use tako_compose::image_bundle::{transfer, validate_image_id};
+    let project = TempDir::new().unwrap();
+    let app = project.path();
+    // No RUN instructions, so cross-platform export needs neither emulation
+    // nor a registry. Only the marker belongs in the single image layer.
+    std::fs::write(
+        app.join("Dockerfile"),
+        "FROM scratch\nCOPY marker /marker\n",
+    )
+    .unwrap();
+    std::fs::write(app.join("marker"), "image content").unwrap();
+    std::fs::write(app.join("server.conf"), "outside the image").unwrap();
+    let platforms = ["linux/amd64", "linux/arm64"];
+    let groups = super::super::task_tree::build_image_target_groups(
+        &[
+            ("a".into(), platforms[0].into()),
+            ("b".into(), platforms[1].into()),
+        ],
+        false,
+    );
+    let built = prepare_build_phase(
+        app.into(),
+        app.into(),
+        app.into(),
+        "demo".into(),
+        "production".into(),
+        TakoToml::parse("container = 'Dockerfile'").unwrap(),
+        "container".into(),
+        BuildAdapter::Unknown,
+        Default::default(),
+        1,
+        groups,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    for platform in platforms {
+        let stage = &built.images_by_platform[platform];
+        assert_eq!(std::fs::read_dir(stage).unwrap().count(), 2);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(stage.join("app.json")).unwrap()).unwrap();
+        assert_eq!(manifest["version"], built.version);
+        let id = manifest["container_image_id"].as_str().unwrap();
+        assert!(ids.insert(id.to_string()));
+        let digest = validate_image_id(id).unwrap();
+        let path = stage.join(format!("images/{digest}.tar"));
+        let mut archive = tar::Archive::new(std::fs::File::open(path).unwrap());
+        let mut entries = archive.entries().unwrap().map(Result::unwrap);
+        assert_eq!(
+            entries.next().unwrap().path().unwrap(),
+            Path::new("manifest.json")
+        );
+        let config: serde_json::Value = serde_json::from_reader(entries.next().unwrap()).unwrap();
+        assert_eq!(
+            config["architecture"],
+            platform.strip_prefix("linux/").unwrap()
+        );
+        let layer = zstd::stream::read::Decoder::new(entries.next().unwrap()).unwrap();
+        let mut fs = tar::Archive::new(layer);
+        let names = fs
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(names, [Path::new("marker")]);
+        assert!(entries.next().is_none());
+        let cached = transfer::cached_layers(stage).unwrap();
+        assert_eq!(cached.len(), 1);
+        let upload =
+            transfer::prepare_with_cache(stage, "demo/production", &built.version, &cached)
+                .unwrap();
+        assert_eq!(
+            upload.expanded_size - upload.size,
+            *cached.values().next().unwrap()
+        );
+    }
+}
