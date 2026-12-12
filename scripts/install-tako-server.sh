@@ -2385,7 +2385,6 @@ TimeoutStartSec=150s
 EOF
   chmod 0644 /etc/systemd/user/tako-runtime-anchor.service /etc/systemd/user/tako-runtime.service /etc/systemd/user/tako-runtime-network.service /etc/systemd/system/tako-runtime-ready.service
 }
-
 install_systemd_service_unit() {
   mkdir -p /etc/systemd/system
   cat > /etc/systemd/system/tako-server.service <<EOF
