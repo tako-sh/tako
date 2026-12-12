@@ -23,12 +23,15 @@ impl NativeNetwork {
             return Err("native network ID must be 32 lowercase hex characters".into());
         }
         let bytes = hex::decode(network_id).map_err(|e| e.to_string())?;
-        // Stay clear of Podman's default and automatic bridge subnets.
+        // Podman reserves 10.88.0.0/16 and starts its automatic pools at
+        // 10.89.0.0. Keep 10.64–87 stable and move 10.88–95 to 10.56–63.
+        let octet = 64 + bytes[6] % 32;
+        let octet = if octet >= 88 { octet - 32 } else { octet };
         Ok(Self {
             network_id: network_id.into(),
             name: format!("tako-svc-{}", &network_id[..12]),
             bridge: format!("tks{}", &network_id[..12]),
-            gateway: Ipv4Addr::new(10, 64 + bytes[6] % 32, bytes[7], 1),
+            gateway: Ipv4Addr::new(10, octet, bytes[7], 1),
         })
     }
 
@@ -244,6 +247,20 @@ mod tests {
         assert_eq!(network.subnet(), "10.70.119.0/24");
         assert!(NativeNetwork::new("../../evil").is_err());
         assert!(NativeNetwork::new("00112233445566778899AABBCCDDEEFF").is_err());
+    }
+
+    #[test]
+    fn every_network_selector_avoids_podman_default_and_automatic_pools() {
+        let mut subnets = std::collections::BTreeSet::new();
+        for selector in 0..=u8::MAX {
+            let id = format!("001122334455{selector:02x}b38899aabbccddeeff");
+            let network = NativeNetwork::new(&id).unwrap();
+            let [first, second, third, host] = network.gateway().octets();
+            assert_eq!((first, third, host), (10, 179, 1));
+            assert!((56..88).contains(&second), "{}", network.subnet());
+            subnets.insert(network.subnet());
+        }
+        assert_eq!(subnets.len(), 32);
     }
 
     #[test]
