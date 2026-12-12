@@ -858,12 +858,14 @@ services:
         .unwrap();
     let mut previous = None;
     for attempt in 0..2 {
-        // Import exactly the same filesystem and configuration twice. The
-        // creation timestamp changes the image ID, like new attestations do,
-        // without changing anything that a running container consumes.
+        // Podman can derive the creation time from the same tarball both
+        // times. Vary only OCI history to force distinct image IDs without
+        // changing the filesystem or runtime configuration.
         let mut import = engine_command(false);
         import
-            .args(["import", "--change", "CMD [\"sh\"]"])
+            .args(["import", "--message"])
+            .arg(format!("build {attempt}"))
+            .args(["--change", "CMD [\"sh\"]"])
             .arg(&archive);
         let id = String::from_utf8(
             engine_output(import, Duration::from_secs(30))

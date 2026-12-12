@@ -22,3 +22,12 @@ if [ -f /etc/apparmor.d/unix-chkpwd ]; then
   printf '%s\n' 'capability dac_read_search,' | sudo tee -a /etc/apparmor.d/local/unix-chkpwd >/dev/null
   sudo apparmor_parser -r /etc/apparmor.d/unix-chkpwd
 fi
+
+# The host also confines AlmaLinux's pasta inside the fixture. Podman
+# unshare must be able to close its last network namespace on exit.
+# Ubuntu 26.04 has no local include here (actions/runner-images#15182).
+profile=/etc/apparmor.d/usr.bin.pasta
+if [ -f "$profile" ] && ! grep -Fq 'signal (receive) set=(term) peer=podman,' "$profile"; then
+  sudo sed -i '/^}/i\  signal (receive) set=(term) peer=podman,' "$profile"
+  sudo apparmor_parser -r "$profile"
+fi

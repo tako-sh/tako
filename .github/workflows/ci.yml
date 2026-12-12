@@ -69,6 +69,16 @@ jobs:
           }
           trap cleanup EXIT
           docker exec "$fixture" python3 /opt/e2e/verify-native-helper.py
+          # The installed image has a service account but no live installer
+          # run yet. Exercise the Podman startup probe before compiling Rust.
+          docker exec "$fixture" sh -eu -c '
+            uid=$(id -u tako)
+            systemctl unmask systemd-logind.service
+            systemctl start "user@$uid.service"
+            runuser -u tako -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+              DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+              podman unshare --rootless-netns nft list tables
+          '
 
   detect-changes:
     name: Detect changes
