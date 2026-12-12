@@ -9,6 +9,8 @@ A server is a Linux host running `tako-server`. [Native networks](/networks/) en
 
 Install the server on a Linux host with glibc and systemd, using x86_64 or ARM64. Alpine/musl and OpenRC hosts are not supported.
 
+Production applications run under rootless Podman with crun. The installer checks cgroup v2, subordinate UID and GID mappings, and the Netavark and Aardvark DNS stack. The deploy machine handles image builds.
+
 Run the installer on the server.
 
 ```bash

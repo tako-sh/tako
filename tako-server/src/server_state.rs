@@ -8,8 +8,7 @@ pub(crate) use startup::native_channel_client;
 pub(crate) use workflows::WorkflowBindings;
 
 use crate::container_runtime::{
-    build_container_run_env, build_container_workflow_run_args, detect_container_engine,
-    release_image,
+    build_container_role_args, build_container_run_env, detect_container_engine, release_image,
 };
 use crate::instances::{AppManager, clamp_instances_to_limit};
 use crate::lb::LoadBalancer;
@@ -78,7 +77,6 @@ impl ServerRuntimeConfig {
                 "unsupported"
             }
             .into(),
-            bun_executable_target: crate::app_command::host_bun_target().map(str::to_owned),
             mode,
             process_started_at_unix_secs: self.process_started_at_unix_secs,
             socket: self.socket.clone(),

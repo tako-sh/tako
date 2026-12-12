@@ -68,6 +68,13 @@ func GetDB(name string) (DB, bool) {
 	if !ok {
 		return DB{}, false
 	}
+	if connection.URL == "unix:///run/tako/db.sock" {
+		var err error
+		connection.URL, err = databaseURL()
+		if err != nil {
+			return DB{}, false
+		}
+	}
 	return DB{URL: connection.URL, AuthToken: connection.AuthToken}, true
 }
 

@@ -465,7 +465,7 @@ pub(super) fn resolve_dev_worker_command(
             "./cmd/worker".to_string(),
         ]),
         BuildAdapter::Go => None,
-        BuildAdapter::Unknown => None,
+        BuildAdapter::Rust | BuildAdapter::Unknown => None,
     }
 }
 

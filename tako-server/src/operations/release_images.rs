@@ -123,11 +123,11 @@ impl crate::ServerState {
         }
     }
 
-    pub(crate) fn store_uploaded_release_artifact(
+    pub(crate) fn store_uploaded_release_images(
         &self,
         app: &str,
         version: &str,
-        archive_path: &Path,
+        upload: &Path,
     ) -> Result<tako_core::ReleaseUploadPlan, String> {
         let paths = self.release_paths(app, version)?;
         std::fs::create_dir_all(&paths.releases_root)
@@ -144,7 +144,7 @@ impl crate::ServerState {
                 .app_manager
                 .get_app(app)
                 .is_some_and(|app| app.version() == version);
-            let (_, preparation_required) = restore_release_artifact(&paths, active)?;
+            let (_, preparation_required) = restore_release_images(&paths, active)?;
             return Ok(release_upload_plan(
                 &paths.release_path,
                 false,
@@ -158,45 +158,28 @@ impl crate::ServerState {
             ));
         }
 
-        let extracted = tempfile::Builder::new()
-            .prefix(".extract-")
-            .tempdir_in(&paths.releases_root)
+        // Only the authenticated image receiver constructs this tree. Publish all
+        // image tar files and the control metadata together, across filesystems.
+        let archives_root = paths.archive_root.parent().ok_or("Invalid archive path")?;
+        std::fs::create_dir_all(archives_root).map_err(|e| e.to_string())?;
+        let staged = tempfile::Builder::new()
+            .prefix(".upload-")
+            .tempdir_in(archives_root)
             .map_err(|e| e.to_string())?;
-        let temp_release_path = extracted.path();
-
-        let extract_result = (|| {
-            crate::extract_zstd_archive(archive_path, temp_release_path)?;
-            // Publish the original bytes and listing metadata together. Installed
-            // dependencies and runtime-generated files never enter this archive.
-            let archives_root = paths.archive_root.parent().ok_or("Invalid archive path")?;
-            std::fs::create_dir_all(archives_root).map_err(|e| e.to_string())?;
-            let staged = tempfile::Builder::new()
-                .prefix(".upload-")
-                .tempdir_in(archives_root)
-                .map_err(|e| e.to_string())?;
-            std::fs::copy(archive_path, staged.path().join("release.tar.zst"))
-                .map_err(|e| format!("retain uploaded archive: {e}"))?;
-            std::fs::copy(
-                temp_release_path.join("app.json"),
-                staged.path().join("app.json"),
-            )
-            .map_err(|e| format!("retain release metadata: {e}"))?;
-            std::fs::write(staged.path().join("pending"), []).map_err(|e| e.to_string())?;
-            replace_logs_with_shared_link(temp_release_path, &paths.shared_logs)?;
-            std::fs::rename(staged.path(), &paths.archive_root)
-                .map_err(|e| format!("publish release archive: {e}"))?;
-            std::fs::rename(temp_release_path, &paths.release_path).map_err(|e| {
-                format!("activate release dir {}: {e}", paths.release_path.display())
-            })?;
-            Ok::<(), String>(())
-        })();
-
-        extract_result?;
-
+        copy_image_release(upload, staged.path(), true)
+            .map_err(|e| format!("retain uploaded images: {e}"))?;
+        if !staged.path().join("app.json").is_file() {
+            return Err("Missing release manifest".into());
+        }
+        std::fs::write(staged.path().join("image-release"), b"oci").map_err(|e| e.to_string())?;
+        std::fs::write(staged.path().join("pending"), []).map_err(|e| e.to_string())?;
+        std::fs::rename(staged.path(), &paths.archive_root)
+            .map_err(|e| format!("publish release images: {e}"))?;
+        restore_release_images(&paths, false)?;
         Ok(release_upload_plan(&paths.release_path, true, true))
     }
 
-    pub(crate) async fn restore_release_artifact(
+    pub(crate) async fn restore_release_images(
         &self,
         app: &str,
         version: &str,
@@ -206,7 +189,7 @@ impl crate::ServerState {
             .app_manager
             .get_app(app)
             .is_some_and(|app| app.version() == version);
-        tokio::task::spawn_blocking(move || restore_release_artifact(&paths, active))
+        tokio::task::spawn_blocking(move || restore_release_images(&paths, active))
             .await
             .map_err(|error| format!("release restoration worker failed: {error}"))?
     }
@@ -219,7 +202,7 @@ impl crate::ServerState {
         pending_preexisted: bool,
     ) -> Result<(), String> {
         let paths = self.release_paths(app, version)?;
-        if !paths.archive_root.join("release.tar.zst").is_file() {
+        if !paths.archive_root.join("image-release").is_file() {
             return Ok(());
         }
         if !release_preexisted {
@@ -271,7 +254,7 @@ impl crate::ServerState {
                 paths.release_path.display()
             ));
         }
-        if !paths.archive_root.join("release.tar.zst").is_file() {
+        if !paths.archive_root.join("image-release").is_file() {
             return Err("Cannot finalize a release without a retained archive".into());
         }
 
@@ -512,6 +495,21 @@ pub(crate) fn sweep_release_staging_dirs(data_dir: &Path, mode: RecoveryMode) {
     if mode != RecoveryMode::Primary {
         return;
     }
+    let tmp = data_dir.join("tmp");
+    if tmp
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        for path in release_directories(&tmp.join("uploads")) {
+            if path
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"images-"))
+                && let Err(error) = std::fs::remove_dir_all(&path)
+            {
+                tracing::warn!(path = %path.display(), %error, "Could not remove interrupted image upload");
+            }
+        }
+    }
     // Interrupted first deployments may have no durable app record yet.
     for app in release_directories(&data_dir.join("apps")) {
         for environment in release_directories(&app) {
@@ -547,7 +545,7 @@ fn prepare_release_upload_inner(
         )
     })?;
     if paths.archive_root.is_dir() {
-        let (_, preparation_required) = restore_release_artifact(&paths, active)?;
+        let (_, preparation_required) = restore_release_images(&paths, active)?;
         return Ok(release_upload_plan(
             &paths.release_path,
             false,
@@ -557,10 +555,40 @@ fn prepare_release_upload_inner(
     Ok(release_upload_plan(&paths.release_path, true, true))
 }
 
-fn restore_release_artifact(paths: &ReleasePaths, active: bool) -> Result<(PathBuf, bool), String> {
-    let archive = paths.archive_root.join("release.tar.zst");
-    if !archive.is_file() {
-        return Err(format!("Release archive {} not found", archive.display()));
+// The receiver whitelists app.json, the Compose model and content-addressed images.
+// Keep large images solely in service-owned storage. Never link mutable runtime
+// files back into retained metadata, or follow links when restoring it.
+fn copy_image_release(source: &Path, dest: &Path, retain_images: bool) -> std::io::Result<()> {
+    fn copy_dir(source: &Path, dest: &Path, skip_internal: bool) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if skip_internal && (name == "pending" || name == "image-release" || name == "images") {
+                continue;
+            }
+            let path = dest.join(name);
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                std::fs::create_dir(&path)?;
+                copy_dir(&entry.path(), &path, false)?;
+            } else if kind.is_file() {
+                std::fs::copy(entry.path(), path)?;
+            } else {
+                return Err(std::io::Error::other("Unexpected entry in image release"));
+            }
+        }
+        Ok(())
+    }
+    copy_dir(source, dest, !retain_images)
+}
+
+fn restore_release_images(paths: &ReleasePaths, active: bool) -> Result<(PathBuf, bool), String> {
+    let archive = paths.archive_root.join("image-release");
+    if std::fs::read(&archive).as_deref().ok() != Some(b"oci") {
+        return Err(format!(
+            "Invalid or missing retained image release {}",
+            archive.display()
+        ));
     }
     let pending = paths.archive_root.join("pending").exists();
     std::fs::write(paths.archive_root.join("pending"), [])
@@ -574,7 +602,8 @@ fn restore_release_artifact(paths: &ReleasePaths, active: bool) -> Result<(PathB
         .prefix(".extract-")
         .tempdir_in(&paths.releases_root)
         .map_err(|e| e.to_string())?;
-    crate::extract_zstd_archive(&archive, staged.path())?;
+    copy_image_release(&paths.archive_root, staged.path(), false)
+        .map_err(|e| format!("restore image release: {e}"))?;
     replace_logs_with_shared_link(staged.path(), &paths.shared_logs)?;
     std::fs::rename(staged.path(), &paths.release_path)
         .map_err(|e| format!("restore release directory: {e}"))?;
@@ -630,7 +659,7 @@ pub(super) fn release_entries(
         if !entry.file_type()?.is_dir()
             || version.starts_with(".upload-")
             || validate_release_version(&version).is_err()
-            || !entry.path().join("release.tar.zst").is_file()
+            || !entry.path().join("image-release").is_file()
         {
             continue;
         }
@@ -675,7 +704,7 @@ fn compact_releases(
         {
             continue;
         }
-        if metadata_root.join("release.tar.zst").is_file() {
+        if metadata_root.join("image-release").is_file() {
             // Keep immutable Compose source and image choices while the archive can be restored.
             remove_expanded_release(&path)?;
         } else {
@@ -708,7 +737,7 @@ fn prune_old_releases(
         {
             continue;
         }
-        let Ok(metadata) = std::fs::metadata(metadata_root.join("release.tar.zst")) else {
+        let Ok(metadata) = std::fs::metadata(metadata_root.join("image-release")) else {
             continue;
         };
         let Ok(modified) = metadata.modified() else {
@@ -831,7 +860,7 @@ mod tests {
     fn create_retained_release(root: &Path, name: &str, modified: SystemTime) -> PathBuf {
         let release = create_release(root, name, modified);
         let archive_root = create_release(&root.with_file_name("archives"), name, modified);
-        let archive = archive_root.join("release.tar.zst");
+        let archive = archive_root.join("image-release");
         std::fs::write(&archive, b"original").unwrap();
         filetime::set_file_mtime(archive, FileTime::from_system_time(modified)).unwrap();
         release
@@ -847,7 +876,7 @@ mod tests {
         for index in 0..55 {
             let version = format!("r{index:03}");
             let archive_root = create_release(&archives, &version, now);
-            let archive = archive_root.join("release.tar.zst");
+            let archive = archive_root.join("image-release");
             std::fs::write(&archive, b"original").unwrap();
             filetime::set_file_mtime(
                 &archive,
@@ -859,9 +888,9 @@ mod tests {
             }
         }
         let expired = create_release(&archives, "expired", now);
-        std::fs::write(expired.join("release.tar.zst"), b"expired").unwrap();
+        std::fs::write(expired.join("image-release"), b"expired").unwrap();
         filetime::set_file_mtime(
-            expired.join("release.tar.zst"),
+            expired.join("image-release"),
             FileTime::from_system_time(now - OLD_RELEASE_RETENTION * 2),
         )
         .unwrap();
@@ -871,7 +900,7 @@ mod tests {
             MAX_RELEASE_RETENTION_COUNT
         );
         assert!(!expired.exists());
-        assert!(archives.join("r048/release.tar.zst").is_file());
+        assert!(archives.join("r048/image-release").is_file());
         assert!(!archives.join("r049").exists());
         assert!(!root.join("r050").exists());
     }
@@ -884,12 +913,12 @@ mod tests {
         let old = create_release(&root, "old", SystemTime::now());
         let unarchived = create_release(&root, "unarchived", SystemTime::now());
         std::fs::write(
-            unarchived.join("release.tar.zst"),
+            unarchived.join("image-release"),
             b"app-owned file, not a retained upload",
         )
         .unwrap();
         let archive_root = create_release(&temp.path().join("archives"), "old", SystemTime::now());
-        std::fs::write(archive_root.join("release.tar.zst"), b"original").unwrap();
+        std::fs::write(archive_root.join("image-release"), b"original").unwrap();
         let protected = std::collections::BTreeSet::from([old.join("app")]);
         compact_releases(&root, Some(&active), &protected).unwrap();
         assert!(old.is_dir());
@@ -898,7 +927,7 @@ mod tests {
         assert!(active.is_dir());
         assert!(!unarchived.exists());
         assert_eq!(
-            std::fs::read(archive_root.join("release.tar.zst")).unwrap(),
+            std::fs::read(archive_root.join("image-release")).unwrap(),
             b"original"
         );
     }
@@ -937,16 +966,13 @@ mod tests {
         std::fs::write(&pin, record).unwrap();
         let source = prepared.join("prepared-test/source/runtime.txt");
         std::fs::write(&source, "retained mount").unwrap();
-        let archive = std::fs::File::create(paths.archive_root.join("release.tar.zst")).unwrap();
-        let mut archive = tar::Builder::new(zstd::stream::write::Encoder::new(archive, 1).unwrap());
-        archive
-            .append_path_with_name(app.join("compose.yaml"), "app/compose.yaml")
-            .unwrap();
-        archive.into_inner().unwrap().finish().unwrap();
+        std::fs::write(paths.archive_root.join("image-release"), b"oci").unwrap();
+        std::fs::create_dir_all(paths.archive_root.join("app")).unwrap();
+        std::fs::write(paths.archive_root.join("app/compose.yaml"), compose).unwrap();
 
         compact_releases(&paths.releases_root, None, &Default::default()).unwrap();
         assert!(!paths.release_path.exists());
-        restore_release_artifact(&paths, false).unwrap();
+        restore_release_images(&paths, false).unwrap();
         assert_eq!(std::fs::read(app.join("compose.yaml")).unwrap(), compose);
         let runtime = tako_compose::ComposeRuntime::new(
             app,
@@ -978,12 +1004,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let app = temp.path().join("apps/unregistered/production");
         let staged = [
+            temp.path().join("tmp/uploads/images-interrupted"),
             app.join("releases/.extract-interrupted"),
             app.join("archives/.upload-interrupted"),
             app.join("releases/.remove-interrupted"),
             app.join("archives/.remove-interrupted"),
         ];
         let retained = [
+            temp.path().join("tmp/uploads/unrelated"),
             app.join("releases/v1"),
             app.join("archives/v1"),
             app.join("archives/pending"),

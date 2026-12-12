@@ -22,7 +22,7 @@
         },
         "exclude": {
           "default": [],
-          "description": "File globs to exclude from the deploy artifact.",
+          "description": "File globs to exclude from the production image.",
           "items": {
             "type": "string"
           },
@@ -30,7 +30,7 @@
         },
         "include": {
           "default": [],
-          "description": "Project-relative file globs to include in the native archive after the build.",
+          "description": "Project-relative file globs to include in the image after the build.",
           "items": {
             "type": "string"
           },
@@ -57,7 +57,7 @@
         },
         "exclude": {
           "default": [],
-          "description": "File globs to exclude from the deploy artifact.",
+          "description": "File globs to exclude from the production image.",
           "items": {
             "type": "string"
           },
@@ -338,13 +338,21 @@
       "description": "Per-server workflow overrides. Other keys are named worker groups. `retention` belongs in the app's `[workflows]` section.",
       "properties": {
         "concurrency": {
-          "description": "Max parallel task slots per worker. Parsed, but does not yet control production supervision.",
+          "description": "Max parallel task slots per worker.",
           "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },
+        "run": {
+          "description": "Image entrypoint and literal arguments for this workflow worker group.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
         "workers": {
-          "description": "Number of always-on worker processes. `0` means scale-to-zero. Parsed, but does not yet control production supervision.",
+          "description": "Number of always-on worker processes. `0` means scale-to-zero.",
           "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
@@ -415,7 +423,7 @@
           "type": "integer"
         },
         "run": {
-          "description": "Command that runs this workflow worker group, for runtimes that need\none. Container releases translate it to an entrypoint override, while\nnative releases run it directly.",
+          "description": "Image entrypoint and literal arguments for this workflow worker group.",
           "items": {
             "type": "string"
           },
@@ -438,7 +446,7 @@
       "description": "Workflow settings. Other keys are named worker groups, selected by `worker: \"name\"` in workflow definitions.",
       "properties": {
         "concurrency": {
-          "description": "Max parallel task slots per worker. Parsed, but does not yet control production supervision.",
+          "description": "Max parallel task slots per worker.",
           "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
@@ -450,8 +458,16 @@
           "pattern": "^(forever|\\+?[0-9]+[smhd])$",
           "type": "string"
         },
+        "run": {
+          "description": "Image entrypoint and literal arguments for this workflow worker group.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
         "workers": {
-          "description": "Number of always-on worker processes. `0` means scale-to-zero. Parsed, but does not yet control production supervision.",
+          "description": "Number of always-on worker processes. `0` means scale-to-zero.",
           "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
@@ -516,10 +532,10 @@
     },
     "build": {
       "$ref": "#/$defs/BuildConfig",
-      "description": "Simple build and native artifact settings. Use `include` with either build mode. When using `[[build_stages]]`, set `run` and `exclude` on the individual stages."
+      "description": "Generated image build settings. Use `include` with either build mode. When using `[[build_stages]]`, set `run` and `exclude` on the individual stages."
     },
     "build_stages": {
-      "description": "Multi-stage build, run in order. Use `[build].include` to add private runtime files to the native archive.",
+      "description": "Multi-stage build, run in order. Use `[build].include` to add private runtime files to the image.",
       "items": {
         "$ref": "#/$defs/BuildStage"
       },
@@ -535,7 +551,7 @@
     },
     "container_options": {
       "$ref": "#/$defs/ContainerOptions",
-      "description": "Container release options. Require `container` or `image`."
+      "description": "Runtime options for generated and explicit images."
     },
     "db": {
       "additionalProperties": {
@@ -586,7 +602,7 @@
       "type": "object"
     },
     "main": {
-      "description": "Project-relative source entry for Bun or executable path for Go and other native builds.",
+      "description": "JavaScript entry file, Go executable path or Cargo binary name.",
       "pattern": "\\S",
       "type": "string"
     },
@@ -602,13 +618,13 @@
       "type": "string"
     },
     "release": {
-      "description": "One-shot release hook run on the leader before activation. Native releases use a packaged executable or a Bun hook module, followed by arguments. Can be overridden per environment.",
+      "description": "One-shot release hook run on the leader before activation. Use an image executable or a Bun hook module, followed by arguments. Can be overridden per environment.",
       "type": "string"
     },
     "runtime": {
-      "description": "Build and development adapter. Use `bun`, `node`, or `go` without a version suffix. Node production deploys through a container or Compose.",
-      "examples": ["bun", "node", "go"],
-      "pattern": "^\\s*(bun|node|go)\\s*$",
+      "description": "Production image runtime. Use `bun`, `node`, `go`, or `rust` without a version suffix.",
+      "examples": ["bun", "node", "go", "rust"],
+      "pattern": "^\\s*(bun|node|go|rust)\\s*$",
       "type": "string"
     },
     "schemas": {
@@ -636,7 +652,7 @@
       "type": "object"
     },
     "start": {
-      "description": "Native HTTP command. The first item is a path to a packaged executable relative to the project. Remaining items are literal arguments.",
+      "description": "Generated image command. The first item names the program. Remaining items are literal arguments.",
       "items": {
         "type": "string"
       },

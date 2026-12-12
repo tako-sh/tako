@@ -3,30 +3,48 @@ use futures_util::StreamExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 fn upload_request() -> (Request<Full<Bytes>>, SignedRequest) {
-    let archive = release_archive();
-    let digest = hex::encode(Sha256::digest(&archive));
-    let descriptor = tako_core::release_artifact_upload_auth_body(
+    let payload = release_upload();
+    let digest = hex::encode(Sha256::digest(&payload));
+    let descriptor = tako_core::release_images_upload_auth_body(
         "demo/production",
         "v1",
-        archive.len() as u64,
+        payload.len() as u64,
         &digest,
     );
-    let signed = signed(ManagementAction::ReleaseArtifact {
+    let signed = signed(ManagementAction::ReleaseImages {
         scope: Some("demo/production".parse().unwrap()),
         sha256: hex::encode(Sha256::digest(&descriptor)),
     });
-    let request = Request::post("/v0/management/release-artifact")
+    let request = Request::post("/v0/management/release-images")
+        .header("content-type", tako_core::RELEASE_IMAGES_MEDIA_TYPE)
         .header(
             AUTH_HEADER,
             STANDARD.encode(serde_json::to_vec(&signed).unwrap()),
         )
         .header("x-tako-app", "demo/production")
         .header("x-tako-version", "v1")
-        .header("x-tako-artifact-size", archive.len())
-        .header("x-tako-artifact-sha256", digest)
-        .body(Full::new(Bytes::from(archive)))
+        .header("x-tako-images-size", payload.len())
+        .header("x-tako-images-sha256", digest)
+        .body(Full::new(Bytes::from(payload)))
         .unwrap();
     (request, signed)
+}
+
+#[tokio::test]
+async fn image_route_refuses_archive_endpoints_and_media_types() {
+    let (_dir, state) = state();
+    let (mut request, signed) = upload_request();
+    *request.uri_mut() = "/v0/management/release-artifact".parse().unwrap();
+    let grant = authorized(&signed, scoped());
+    let response = handle_using(request, state.clone(), |_| async { Ok(grant) }).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let (mut request, signed) = upload_request();
+    request
+        .headers_mut()
+        .insert("content-type", "application/zstd".parse().unwrap());
+    let grant = authorized(&signed, scoped());
+    let response = handle_using(request, state, |_| async { Ok(grant) }).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -34,11 +52,11 @@ async fn progressing_upload_can_finish_after_five_minutes() {
     let (dir, state) = state();
     let (request, signed) = upload_request();
     let grant = authorized(&signed, scoped());
-    let (parts, archive) = request.into_parts();
-    let archive = archive.collect().await.unwrap().to_bytes();
+    let (parts, payload) = request.into_parts();
+    let payload = payload.collect().await.unwrap().to_bytes();
     // Twelve 25-second gaps plus two seconds exceed the old five-minute deadline.
     let frames = futures_util::stream::iter(0..13).then(move |i| {
-        let bytes = archive.slice(archive.len() * i / 13..archive.len() * (i + 1) / 13);
+        let bytes = payload.slice(payload.len() * i / 13..payload.len() * (i + 1) / 13);
         async move {
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(if i == 12 { 2 } else { 25 })).await;
@@ -52,14 +70,7 @@ async fn progressing_upload_can_finish_after_five_minutes() {
     })
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        std::fs::read(
-            dir.path()
-                .join("apps/demo/production/releases/v1/hello.txt")
-        )
-        .unwrap(),
-        b"hello"
-    );
+    assert_uploaded(&dir);
 }
 
 #[tokio::test]
@@ -67,7 +78,7 @@ async fn stalled_upload_reports_timeout_and_cleans_up() {
     let (dir, state) = state();
     let (request, signed) = upload_request();
     let grant = authorized(&signed, scoped());
-    let size = request.headers()["x-tako-artifact-size"]
+    let size = request.headers()["x-tako-images-size"]
         .to_str()
         .unwrap()
         .to_owned();
@@ -94,7 +105,7 @@ async fn stalled_upload_reports_timeout_and_cleans_up() {
     let result: tako_core::Response = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         result.error_message().unwrap(),
-        format!("Artifact upload stalled (0 of {size} bytes received)")
+        format!("Image upload stalled (0 of {size} bytes received)")
     );
     assert_eq!(
         std::fs::read_dir(dir.path().join("tmp/uploads"))

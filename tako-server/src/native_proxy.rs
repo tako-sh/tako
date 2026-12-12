@@ -1,5 +1,3 @@
-#[cfg(target_os = "linux")]
-use std::net::Ipv4Addr;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,9 +9,7 @@ use tako_network::node_config::protected::Directory;
 use tako_network::{MemberKind, NodeConfig};
 
 use crate::ServerState;
-use crate::native_services::{
-    ComposeGateway, LocalServices, PrivateRoute, ServiceDirectory, ServiceSnapshot,
-};
+use crate::native_services::{LocalServices, PrivateRoute, ServiceDirectory, ServiceSnapshot};
 
 pub(crate) struct NativeProxy {
     directory: RwLock<ServiceDirectory>,
@@ -27,11 +23,31 @@ pub(crate) struct NativeProxy {
     /// Server addresses that database routes were last resolved against.
     database_peers: parking_lot::Mutex<Option<Vec<(String, IpAddr)>>>,
     pub(crate) address: Ipv6Addr,
-    #[cfg(target_os = "linux")]
-    pub(crate) gateway: Ipv4Addr,
 }
 
 impl NativeProxy {
+    /// Restore can start Compose services before the HTTP proxy is ready.
+    /// Bring up the isolated bridge policy and DNS channel first.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn start_relay(
+        runtime: &tokio::runtime::Runtime,
+        config: &NodeConfig,
+        data_dir: &std::path::Path,
+        stop: Arc<AtomicBool>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let path = config.network_dir(data_dir);
+        Directory::open(&path, true)?;
+        let network = tako_compose::NativeNetwork::new(&config.network.id.to_string())?;
+        runtime.spawn(async move {
+            while !stop.load(Ordering::Acquire) {
+                let result = network.run_relay(&path).await;
+                tracing::warn!(?result, "Private Podman relay exited");
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+        Ok(())
+    }
+
     pub(crate) fn start(
         runtime: &tokio::runtime::Runtime,
         state: Arc<ServerState>,
@@ -46,14 +62,10 @@ impl NativeProxy {
                 member.device_id == config.server_id && matches!(member.kind, MemberKind::Server(_))
             })
             .ok_or("native service identity is absent")?;
-        let gateway = ComposeGateway::for_network(&config.network.id);
-        #[cfg(target_os = "linux")]
-        let gateway_address = gateway.address();
         let service = Arc::new(Self {
             directory: RwLock::new(ServiceDirectory::new(
                 config.network.id.clone(),
                 config.server_id.clone(),
-                Some(gateway),
             )),
             path: config.network_dir(&state.runtime_config().data_dir),
             export_owner: (!state.runtime_config().standby).then(|| nanoid::nanoid!(32)),
@@ -61,8 +73,6 @@ impl NativeProxy {
             invocations: Default::default(),
             database_peers: Default::default(),
             address: config.network.id.address(&member.request.wg_public_key),
-            #[cfg(target_os = "linux")]
-            gateway: gateway_address,
         });
         let directory = Directory::open(&service.path, true)?;
         {
@@ -246,6 +256,18 @@ impl NativeProxy {
         self.directory.read().is_server_address(peer, now())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn relay_socket(&self) -> Option<PathBuf> {
+        self.export_owner
+            .as_ref()
+            .map(|_| self.path.join("compose-http.sock"))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn route_relay(&self, host: &str) -> PrivateRoute {
+        self.directory.read().route_relay(host, now())
+    }
+
     pub(crate) fn route(
         &self,
         host: &str,
@@ -352,15 +374,13 @@ mod tests {
             .device_id(&network, tako_network::DeviceKind::Server)
             .unwrap();
         NativeProxy {
-            directory: RwLock::new(ServiceDirectory::new(network, server, None)),
+            directory: RwLock::new(ServiceDirectory::new(network, server)),
             path: path.to_path_buf(),
             export_owner: export_owner.map(str::to_string),
             export_replaced: AtomicBool::new(false),
             invocations: Default::default(),
             database_peers: Default::default(),
             address: Ipv6Addr::LOCALHOST,
-            #[cfg(target_os = "linux")]
-            gateway: Ipv4Addr::LOCALHOST,
         }
     }
 

@@ -213,7 +213,19 @@ case "$action" in
       systemctl stop tako-server tako-server-standby
       systemctl disable tako-server tako-server-standby 2>/dev/null || true
       if [ -f /etc/systemd/system/tako-podman-runtime.service ]; then
+        # The bridge belongs to the rootless account. Prune only unused
+        # networks with our reserved ownership label and never touch volumes.
+        tako_uid="$(id -u "$tako_user")"
+        runtime_dir="/run/user/$tako_uid"
+        if [ -d "$runtime_dir" ]; then
+          runuser -u "$tako_user" -- env XDG_RUNTIME_DIR="$runtime_dir" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" \
+            podman network prune --force --filter=label=sh.tako.network
+        fi
         systemctl stop tako-podman-runtime.service
+        if [ "$action" = implode ]; then
+          rm -f "/etc/systemd/system/user@$tako_uid.service.d/60-tako-podman.conf"
+        fi
       fi
       linger_owner=/usr/local/libexec/tako/podman-linger-owner
       if [ -f "$linger_owner" ] && [ "$(cat "$linger_owner")" = "$tako_user" ]; then

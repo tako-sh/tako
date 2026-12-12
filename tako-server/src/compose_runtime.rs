@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 pub(crate) use tako_compose::ComposeRuntime;
 
-static NATIVE_NETWORK: std::sync::OnceLock<tako_compose::NativeNetwork> =
+pub(crate) static NATIVE_NETWORK: std::sync::OnceLock<tako_compose::NativeNetwork> =
     std::sync::OnceLock::new();
 
 pub(crate) fn configure_native_network(network: &tako_network::NetworkId) -> Result<(), String> {
@@ -55,8 +55,7 @@ pub(crate) fn prepare_socket_dir(
 }
 
 /// The Tako runtime of a group's `sdk: true` services: group identity and
-/// token, all group secrets, S3 storages only and no databases, which
-/// containers cannot reach.
+/// token, all group secrets, S3 storages and application database bindings.
 pub(crate) fn sdk_runtime(
     config: &crate::instances::AppConfig,
 ) -> Option<tako_compose::SdkRuntime> {
@@ -64,7 +63,7 @@ pub(crate) fn sdk_runtime(
         return None;
     }
     let token = config.compose_token.clone()?;
-    let socket_dir = config.compose_socket_dir.clone()?;
+    let socket_dir = config.sdk_socket_dir.clone()?;
     let data_dir = config
         .env_vars
         .get(crate::release::TAKO_APP_DATA_DIR_ENV)?
@@ -80,8 +79,8 @@ pub(crate) fn sdk_runtime(
         tako_core::bootstrap::Bindings {
             secrets: &config.secrets,
             storages: &storages,
-            databases: &HashMap::new(),
-            kv: &HashMap::new(),
+            databases: &crate::databases::container_connections(&config.databases),
+            kv: &crate::databases::kv_connections(&config.databases),
         },
     );
     Some(tako_compose::SdkRuntime {
@@ -114,9 +113,8 @@ fn production_runtime(
         .parent()
         .and_then(Path::parent)
         .ok_or("Invalid app data directory")?;
-    let archive = app.join("archives").join(version).join("release.tar.zst");
-    Ok(ComposeRuntime::new(directory, config, env)?
-        .with_retained_archive(archive, crate::extract_zstd_archive))
+    let archive = app.join("archives").join(version);
+    Ok(ComposeRuntime::new(directory, config, env)?.with_retained_archive(archive))
 }
 
 pub(crate) fn for_config(config: &crate::instances::AppConfig) -> Result<ComposeRuntime, String> {
@@ -196,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn reject_release_relative_writable_data_and_host_networking() {
+    fn reject_release_bind_mounts_and_host_networking() {
         let dir = tempfile::tempdir().unwrap();
         let mut model = json!({"services":{"web":{"image":"nginx","network_mode":"host"}}});
         assert!(
@@ -204,14 +202,18 @@ mod tests {
                 .unwrap_err()
                 .contains("network_mode")
         );
-        model["services"]["web"] =
-            json!({"volumes":[{"type":"bind","source":dir.path(),"read_only":false}]});
-        assert!(
-            validate_model(&model, dir.path(), "web")
-                .unwrap_err()
-                .contains("named volumes")
-        );
-        model["services"]["web"]["volumes"][0]["read_only"] = json!(true);
+        for read_only in [true, false] {
+            model["services"]["web"] = json!({"image":"nginx","volumes":[{
+                "type":"bind","source":dir.path(),"target":"/www","read_only":read_only
+            }]});
+            assert!(
+                validate_model(&model, dir.path(), "web")
+                    .unwrap_err()
+                    .contains("named volumes")
+            );
+        }
+        model["volumes"] = json!({"data":{}});
+        model["services"]["web"]["volumes"] = json!(["data:/www"]);
         validate_model(&model, dir.path(), "web").unwrap();
     }
 
@@ -239,7 +241,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires Docker Compose and registry access"]
+    #[ignore = "requires rootless Podman and registry access"]
     async fn first_compose_prepare_uses_incoming_secrets_without_committing_them() {
         let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
         let app = "compose/production";
@@ -323,7 +325,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires Docker Compose and shared host/container loopback and project paths"]
+    #[ignore = "requires rootless Podman and registry access"]
     async fn delete_then_redeploy_recreates_private_mounts_and_preserves_named_data() {
         use std::sync::Arc;
         use tako_core::{Command, Response};
@@ -349,28 +351,28 @@ mod tests {
             .unwrap(),
         };
         let release = crate::release::app_release_root(dir.path(), name, "v1");
-        let yaml = "services:\n  web:\n    expose: ['8080']\n    x-tako: {envs: {production: {route: delete.localhost}}}\n    image: docker.io/library/busybox:1.37\n    command: [httpd, -f, -p, '8080', -h, /www]\n    volumes: ['./public:/www:ro', 'state:/state']\nvolumes:\n  state:\n";
+        let yaml = "services:\n  web:\n    expose: ['8080']\n    x-tako: {envs: {production: {route: delete.localhost}}}\n    image: docker.io/library/busybox:1.37\n    command: [httpd, -f, -p, '8080']\n    volumes: ['state:/state']\nvolumes:\n  state:\n";
         struct Cleanup(String);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                if let Ok(output) = std::process::Command::new("docker")
+                if let Ok(output) = std::process::Command::new("podman")
                     .args([
                         "ps",
                         "-aq",
                         "--filter",
-                        &format!("label=com.docker.compose.project={}", self.0),
+                        &format!("label=sh.tako.compose.project={}", self.0),
                     ])
                     .output()
                 {
                     let ids = String::from_utf8_lossy(&output.stdout);
                     if !ids.trim().is_empty() {
-                        let _ = std::process::Command::new("docker")
+                        let _ = std::process::Command::new("podman")
                             .args(["rm", "--force", "--volumes"])
                             .args(ids.split_whitespace())
                             .output();
                     }
                 }
-                let _ = std::process::Command::new("docker")
+                let _ = std::process::Command::new("podman")
                     .args(["volume", "rm", &format!("{}_state", self.0)])
                     .output();
             }
@@ -379,8 +381,7 @@ mod tests {
         let mut old = None;
         for attempt in 0..2 {
             let data = crate::release::ensure_app_runtime_data_dirs(dir.path(), name).unwrap();
-            std::fs::create_dir_all(release.join("public")).unwrap();
-            std::fs::write(release.join("public/index.html"), "mounted content").unwrap();
+            std::fs::create_dir_all(&release).unwrap();
             std::fs::write(release.join("compose.yaml"), yaml).unwrap();
             std::fs::write(
                 release.join("app.json"),
@@ -413,7 +414,7 @@ mod tests {
             let id = &containers[0].id;
             if attempt == 0 {
                 assert!(
-                    tokio::process::Command::new("docker")
+                    tokio::process::Command::new("podman")
                         .args(["exec", id, "sh", "-c", "echo retained > /state/marker"])
                         .status()
                         .await
@@ -423,7 +424,7 @@ mod tests {
                 old = Some(id.clone());
             } else {
                 assert_ne!(Some(id), old.as_ref());
-                let output = tokio::process::Command::new("docker")
+                let output = tokio::process::Command::new("podman")
                     .args(["exec", id, "cat", "/state/marker"])
                     .output()
                     .await
@@ -444,7 +445,7 @@ mod tests {
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[tokio::test]
-    #[ignore = "requires Docker Compose, Python 3, and shared host/container loopback and project paths"]
+    #[ignore = "requires rootless Podman and registry access"]
     async fn leaving_compose_stops_background_services_and_failed_native_deploy_restores_them() {
         use std::sync::Arc;
         use tako_core::{Command, Response};
@@ -495,11 +496,18 @@ volumes:
             struct Cleanup(ComposeRuntime);
             impl Drop for Cleanup {
                 fn drop(&mut self) {
-                    let _ = self
-                        .0
-                        .command(false)
-                        .into_std()
-                        .args(["down", "--volumes", "--remove-orphans"])
+                    let project = &self.0.project;
+                    let filter = format!("label=sh.tako.compose.project={project}");
+                    let _ = std::process::Command::new("podman")
+                        .args(["rm", "--force", "--filter", &filter])
+                        .status();
+                    for volume in ["data", "worker-data"] {
+                        let _ = std::process::Command::new("podman")
+                            .args(["volume", "rm", &format!("{project}_{volume}")])
+                            .output();
+                    }
+                    let _ = std::process::Command::new("podman")
+                        .args(["network", "rm", &format!("{project}_default")])
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .status();

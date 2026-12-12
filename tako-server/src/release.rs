@@ -1,3 +1,5 @@
+mod public_assets;
+
 use crate::app_command::{ReleaseKind, load_release_manifest};
 use crate::container_runtime::{prepare_release_image, release_image};
 use crate::instances::{AppConfig, AppLaunch};
@@ -217,7 +219,6 @@ pub(crate) fn apply_release_runtime_to_config(
             .clone()
             .ok_or("Compose release is missing compose settings")?;
         compose.validate()?;
-        config.command.clear();
         config.launch = AppLaunch::Compose;
         // Compose owns health checks; no application HTTP path is assumed.
         config.health_check_path.clear();
@@ -225,7 +226,7 @@ pub(crate) fn apply_release_runtime_to_config(
         config.min_instances = 1;
         config.max_instances = 128;
         config.startup_timeout = Duration::from_secs(150);
-    } else if manifest.release_kind == ReleaseKind::Container {
+    } else {
         manifest.container_options.validate()?;
         config.container_options = manifest.container_options.clone();
         config.health_check_path = manifest.container_options.health_path.clone();
@@ -234,18 +235,22 @@ pub(crate) fn apply_release_runtime_to_config(
             .health_host
             .clone()
             .unwrap_or_default();
-        config.command.clear();
         config.launch = AppLaunch::Container {
             image: release_image(&manifest)?,
             port: manifest.container_options.port,
         };
-    } else {
-        manifest.validate_native(&release_path)?;
-        let native = manifest.native()?;
-        config.command = native.http.resolve(&release_path, native.target)?;
-        config.launch = AppLaunch::Native;
     }
     config.path = manifest.working_dir(&release_path)?;
+    if let Some(path) = public_assets::cache_root(&release_path, &manifest)? {
+        config.path = path;
+    }
+    #[cfg(test)]
+    if manifest.container_image_id.as_deref() == Some(crate::container_runtime::TEST_IMAGE) {
+        let fixture =
+            std::fs::read(release_path.join("test-command.json")).map_err(|e| e.to_string())?;
+        config.command = serde_json::from_slice(&fixture).map_err(|e| e.to_string())?;
+        config.launch = AppLaunch::TestProcess;
+    }
     config.env_vars = manifest.env_vars;
     config.images = manifest.images;
     config.idle_timeout = Duration::from_secs(u64::from(manifest.idle_timeout));
@@ -295,12 +300,40 @@ pub(crate) async fn prepare_release_runtime(
     crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
     let manifest = load_release_manifest(release_dir)?;
     match manifest.release_kind {
-        ReleaseKind::Native => manifest.validate_native(release_dir),
         ReleaseKind::Container => {
-            prepare_release_image(release_dir, &manifest, allow_mutable_pull).await
+            let version = release_dir.file_name().ok_or("Missing release version")?;
+            let retained = release_dir
+                .parent()
+                .ok_or("Missing releases directory")?
+                .with_file_name("archives")
+                .join(version);
+            prepare_release_image(&retained, &manifest, allow_mutable_pull).await?;
+            public_assets::prepare(release_dir, &manifest).await
         }
         ReleaseKind::Compose => crate::compose_runtime::prepare(release_dir, &manifest, env).await,
     }
+}
+
+pub(crate) async fn restore_public_cache(
+    data_dir: &Path,
+    config: &AppConfig,
+) -> Result<(), String> {
+    if config.compose.is_some() || config.path.is_dir() {
+        return Ok(());
+    }
+    let release_dir = release_app_path(data_dir, config);
+    let manifest = load_release_manifest(&release_dir)?;
+    if manifest.public_dir.is_some() {
+        crate::container_runtime::ensure_release_image(
+            data_dir,
+            &config.deployment_id(),
+            &config.version,
+            &release_image(&manifest)?,
+        )
+        .await?;
+        public_assets::prepare(&release_dir, &manifest).await?;
+    }
+    Ok(())
 }
 
 pub(crate) fn is_private_local_hostname(domain: &str) -> bool {

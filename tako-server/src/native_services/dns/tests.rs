@@ -315,3 +315,72 @@ async fn forwards_public_udp_and_tcp_and_rejects_mismatched_replies() {
     assert_eq!(reply.metadata.response_code, ResponseCode::NXDomain);
     worker.await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn compose_relay_answers_both_transports_and_withdraws_stale_placements() {
+    use std::os::unix::fs::PermissionsExt;
+    let (registry, keys, mut directory) = fixture();
+    let timestamp = now();
+    directory
+        .replace(
+            &registry,
+            &[lease(&registry, &keys, &["api/prod"], timestamp)],
+            timestamp,
+        )
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("relay.sock");
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let directory = Arc::new(RwLock::new(directory));
+    let gateway = "10.70.80.1".parse().unwrap();
+    let task = tokio::spawn({
+        let path = path.clone();
+        let directory = directory.clone();
+        async move {
+            serve_compose_dns(
+                directory,
+                &path,
+                gateway,
+                vec!["192.0.2.1".parse().unwrap()],
+                shutdown_rx,
+            )
+            .await
+        }
+    });
+    let request = query("api.prod.tako", RecordType::A).to_vec().unwrap();
+    for (transport, live) in [(0, true), (1, true), (1, false)] {
+        if !live {
+            directory.write().clear();
+        }
+        let mut stream = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(stream) = tokio::net::UnixStream::connect(&path).await {
+                    break stream;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        stream.write_u8(transport).await.unwrap();
+        stream.write_u16(request.len() as u16).await.unwrap();
+        stream.write_all(&request).await.unwrap();
+        let length = stream.read_u16().await.unwrap();
+        let mut reply = vec![0; length as usize];
+        stream.read_exact(&mut reply).await.unwrap();
+        let response = Message::from_vec(&reply).unwrap();
+        if live {
+            assert_eq!(response.answers[0].data, RData::A(A(gateway)));
+        } else {
+            assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+        }
+    }
+    shutdown.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(!path.exists());
+}

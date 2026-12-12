@@ -73,7 +73,8 @@ impl TakoToml {
             }
             if BuildAdapter::from_id(trimmed).is_none() {
                 return Err(ConfigError::Validation(
-                    "runtime must be one of: bun, node, go (without a version suffix)".to_string(),
+                    "runtime must be one of: bun, node, go, rust (without a version suffix)"
+                        .to_string(),
                 ));
             }
         }
@@ -88,7 +89,19 @@ impl TakoToml {
                 ));
             }
             validate_container_release_config(self)?;
-            if self.workflows.base.run.is_some() || !self.workflows.groups.is_empty() {
+            if self.release.is_some() || self.envs.values().any(|env| env.release.is_some()) {
+                return Err(ConfigError::Validation(
+                    "Compose releases cannot set a standalone release hook".into(),
+                ));
+            }
+            if self.workflows.base.run.is_some()
+                || !self.workflows.groups.is_empty()
+                || self
+                    .servers
+                    .per_server
+                    .values()
+                    .any(|s| s.workflows.is_some())
+            {
                 return Err(ConfigError::Validation(
                     "Compose workers belong in compose.yaml".into(),
                 ));
@@ -114,14 +127,9 @@ impl TakoToml {
                 .map_err(ConfigError::Validation)?;
             validate_container_release_config(self)?;
         }
-        if self.container.is_none()
-            && self.image.is_none()
-            && self.container_options != Default::default()
-        {
-            return Err(ConfigError::Validation(
-                "container_options requires container or image".into(),
-            ));
-        }
+        self.container_options
+            .validate()
+            .map_err(ConfigError::Validation)?;
         if let Some(container) = &self.container {
             validate_relative_file(container, "container")?;
             validate_container_release_config(self)?;
@@ -547,10 +555,11 @@ fn validate_relative_file(value: &str, field: &str) -> Result<()> {
 }
 
 fn validate_container_release_config(config: &TakoToml) -> Result<()> {
-    config
-        .container_options
-        .validate()
-        .map_err(ConfigError::Validation)?;
+    if !config.build.include.is_empty() {
+        return Err(ConfigError::Validation(
+            "build.include requires a generated image. Copy runtime files into your Dockerfile or supply bindings.".into(),
+        ));
+    }
     if config
         .main
         .as_deref()
@@ -589,7 +598,7 @@ fn validate_container_release_config(config: &TakoToml) -> Result<()> {
         || !config.build.exclude.is_empty()
     {
         return Err(ConfigError::Validation(
-            "container releases support only build.include for runtime files".to_string(),
+            "container releases cannot use [build] commands or exclusions. Configure the Dockerfile instead.".to_string(),
         ));
     }
     if !config.build_stages.is_empty() {

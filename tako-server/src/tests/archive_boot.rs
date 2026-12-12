@@ -1,32 +1,5 @@
 use super::*;
 
-#[test]
-fn extract_zstd_archive_unpacks_files() {
-    let temp = TempDir::new().unwrap();
-    let archive_path = temp.path().join("payload.tar.zst");
-    let dest = temp.path().join("dest");
-
-    let file = std::fs::File::create(&archive_path).unwrap();
-    let encoder = zstd::stream::write::Encoder::new(file, 3).unwrap();
-    let mut archive = tar::Builder::new(encoder);
-    let mut header = tar::Header::new_gnu();
-    let payload = b"hello";
-    header.set_size(payload.len() as u64);
-    header.set_mode(0o644);
-    header.set_cksum();
-    archive
-        .append_data(&mut header, "app/index.txt", &mut Cursor::new(payload))
-        .unwrap();
-    let encoder = archive.into_inner().unwrap();
-    encoder.finish().unwrap();
-
-    extract_zstd_archive(&archive_path, &dest).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(dest.join("app/index.txt")).unwrap(),
-        "hello"
-    );
-}
-
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn release_preparation_rpc_fits_on_a_default_worker_stack() {
@@ -73,8 +46,8 @@ async fn release_upload_lifecycle_extracts_and_finalizes_release() {
         empty_challenge_tokens(),
     )
     .unwrap();
-    let archive_path = temp.path().join("release.tar.zst");
-    write_test_release_archive(&archive_path);
+    let archive_path = temp.path().join("image-release");
+    write_test_release_images(&archive_path);
 
     let response = state
         .handle_command(Command::PrepareReleaseUpload {
@@ -90,17 +63,17 @@ async fn release_upload_lifecycle_extracts_and_finalizes_release() {
     assert!(initial_plan.preparation_required);
 
     let stored_plan = state
-        .store_uploaded_release_artifact("my-app/production", "v1", &archive_path)
+        .store_uploaded_release_images("my-app/production", "v1", &archive_path)
         .unwrap();
     assert!(stored_plan.upload_required);
     assert!(stored_plan.preparation_required);
     assert!(Path::new(&stored_plan.path).join("app.json").is_file());
     let retained = temp
         .path()
-        .join("apps/my-app/production/archives/v1/release.tar.zst");
+        .join("apps/my-app/production/archives/v1/image-release");
     assert_eq!(
-        std::fs::read(&retained).unwrap(),
-        std::fs::read(&archive_path).unwrap()
+        std::fs::read(retained.with_file_name("app.json")).unwrap(),
+        std::fs::read(archive_path.join("app.json")).unwrap()
     );
     #[cfg(unix)]
     assert!(
@@ -159,7 +132,7 @@ async fn release_upload_lifecycle_extracts_and_finalizes_release() {
     )
     .unwrap();
     let second = state
-        .store_uploaded_release_artifact("my-app/production", "v2", &archive_path)
+        .store_uploaded_release_images("my-app/production", "v2", &archive_path)
         .unwrap();
     assert!(
         state
@@ -170,8 +143,8 @@ async fn release_upload_lifecycle_extracts_and_finalizes_release() {
     assert!(!Path::new(&stored_plan.path).exists());
     assert!(Path::new(&second.path).is_dir());
     assert_eq!(
-        std::fs::read(&retained).unwrap(),
-        std::fs::read(&archive_path).unwrap()
+        std::fs::read(retained.with_file_name("app.json")).unwrap(),
+        std::fs::read(archive_path.join("app.json")).unwrap()
     );
 
     state.app_manager.register_app(AppConfig {
@@ -216,8 +189,8 @@ async fn release_upload_lifecycle_extracts_and_finalizes_release() {
         .unwrap();
     assert!(Path::new(&restored.path).is_dir());
     assert_eq!(
-        std::fs::read(&retained).unwrap(),
-        std::fs::read(&archive_path).unwrap()
+        std::fs::read(retained.with_file_name("app.json")).unwrap(),
+        std::fs::read(archive_path.join("app.json")).unwrap()
     );
 }
 
@@ -236,8 +209,8 @@ async fn periodic_cleanup_expires_archives_without_another_deployment() {
     .unwrap();
     let app_name = "my-app/production";
     let root = temp.path().join("apps").join(app_name);
-    let upload = temp.path().join("upload.tar.zst");
-    write_test_release_archive(&upload);
+    let upload = temp.path().join("upload");
+    write_test_release_images(&upload);
     let expired = filetime::FileTime::from_system_time(
         std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60),
     );
@@ -250,11 +223,11 @@ async fn periodic_cleanup_expires_archives_without_another_deployment() {
         "fresh",
     ] {
         state
-            .store_uploaded_release_artifact(app_name, version, &upload)
+            .store_uploaded_release_images(app_name, version, &upload)
             .unwrap();
         let archive = root.join("archives").join(version);
         if version != "fresh" {
-            filetime::set_file_mtime(archive.join("release.tar.zst"), expired).unwrap();
+            filetime::set_file_mtime(archive.join("image-release"), expired).unwrap();
         }
         match version {
             "abandoned" => filetime::set_file_mtime(archive.join("pending"), expired).unwrap(),
@@ -280,8 +253,8 @@ async fn periodic_cleanup_expires_archives_without_another_deployment() {
     }
     for version in ["current", "pending", "referenced", "fresh"] {
         assert_eq!(
-            std::fs::read(root.join("archives").join(version).join("release.tar.zst")).unwrap(),
-            std::fs::read(&upload).unwrap(),
+            std::fs::read(root.join("archives").join(version).join("app.json")).unwrap(),
+            std::fs::read(upload.join("app.json")).unwrap(),
             "{version}",
         );
         assert_eq!(
@@ -312,24 +285,24 @@ async fn periodic_cleanup_finds_interrupted_first_deployments() {
     .unwrap();
     let app = "unregistered/production";
     let root = temp.path().join("apps").join(app);
-    let upload = temp.path().join("upload.tar.zst");
-    write_test_release_archive(&upload);
+    let upload = temp.path().join("upload");
+    write_test_release_images(&upload);
     let expired = filetime::FileTime::from_system_time(
         std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60),
     );
     for version in ["abandoned", "pending"] {
         state
-            .store_uploaded_release_artifact(app, version, &upload)
+            .store_uploaded_release_images(app, version, &upload)
             .unwrap();
         let archive = root.join("archives").join(version);
-        filetime::set_file_mtime(archive.join("release.tar.zst"), expired).unwrap();
+        filetime::set_file_mtime(archive.join("image-release"), expired).unwrap();
     }
     filetime::set_file_mtime(root.join("archives/abandoned/pending"), expired).unwrap();
     let staged = root.join("releases/.extract-in-progress");
     std::fs::create_dir(&staged).unwrap();
     // Discovery must not follow an app symlink outside the managed tree.
     let outside = temp.path().join("outside/production");
-    let outside_archive = outside.join("archives/expired/release.tar.zst");
+    let outside_archive = outside.join("archives/expired/image-release");
     std::fs::create_dir_all(outside_archive.parent().unwrap()).unwrap();
     std::fs::write(&outside_archive, b"outside").unwrap();
     filetime::set_file_mtime(&outside_archive, expired).unwrap();
@@ -348,8 +321,8 @@ async fn periodic_cleanup_finds_interrupted_first_deployments() {
     assert!(root.join("releases/pending/app.json").is_file());
     assert!(root.join("archives/pending/pending").is_file());
     assert_eq!(
-        std::fs::read(root.join("archives/pending/release.tar.zst")).unwrap(),
-        std::fs::read(&upload).unwrap(),
+        std::fs::read(root.join("archives/pending/app.json")).unwrap(),
+        std::fs::read(upload.join("app.json")).unwrap(),
     );
     assert!(staged.is_dir());
     assert_eq!(std::fs::read(&outside_archive).unwrap(), b"outside");
@@ -358,7 +331,7 @@ async fn periodic_cleanup_finds_interrupted_first_deployments() {
     assert!(state.finalize_release(app, "pending").await.is_ok());
     state.compact_inactive_releases().await;
     assert!(root.join("releases/pending/app.json").is_file());
-    assert!(root.join("archives/pending/release.tar.zst").is_file());
+    assert!(root.join("archives/pending/image-release").is_file());
 }
 
 #[tokio::test]
@@ -376,10 +349,10 @@ async fn interrupted_release_deletion_restores_from_the_unchanged_archive() {
     )
     .unwrap();
     let app = "my-app/production";
-    let upload = temp.path().join("upload.tar.zst");
-    write_test_release_archive(&upload);
+    let upload = temp.path().join("upload");
+    write_test_release_images(&upload);
     let plan = state
-        .store_uploaded_release_artifact(app, "v1", &upload)
+        .store_uploaded_release_images(app, "v1", &upload)
         .unwrap();
     assert!(state.finalize_release(app, "v1").await.is_ok());
     let root = temp.path().join("apps").join(app);
@@ -409,8 +382,8 @@ async fn interrupted_release_deletion_restores_from_the_unchanged_archive() {
         serde_json::to_vec(&plan.path).unwrap(),
     );
     assert_eq!(
-        std::fs::read(root.join("archives/v1/release.tar.zst")).unwrap(),
-        std::fs::read(upload).unwrap(),
+        std::fs::read(root.join("archives/v1/app.json")).unwrap(),
+        std::fs::read(upload.join("app.json")).unwrap(),
     );
     state.app_manager.register_app(AppConfig {
         name: "my-app".into(),
@@ -510,10 +483,10 @@ fn release_finalization_and_compaction_use_the_blocking_pool() {
         )
         .unwrap();
         let app = "my-app/production";
-        let upload = temp.path().join("upload.tar.zst");
-        write_test_release_archive(&upload);
+        let upload = temp.path().join("upload");
+        write_test_release_images(&upload);
         state
-            .store_uploaded_release_artifact(app, "v2", &upload)
+            .store_uploaded_release_images(app, "v2", &upload)
             .unwrap();
         state.app_manager.register_app(AppConfig {
             name: "my-app".into(),
@@ -593,14 +566,14 @@ async fn directory_only_releases_are_not_history_or_rollback_targets() {
         response
             .error_message()
             .unwrap()
-            .contains("Release archive")
+            .contains("retained image release")
     );
     assert!(release.is_dir());
-    let upload = temp.path().join("upload.tar.zst");
-    write_test_release_archive(&upload);
+    let upload = temp.path().join("upload");
+    write_test_release_images(&upload);
     assert!(
         state
-            .store_uploaded_release_artifact(app, "old", &upload)
+            .store_uploaded_release_images(app, "old", &upload)
             .is_err()
     );
     state.compact_app_releases(app).await.unwrap();
@@ -621,10 +594,10 @@ async fn failed_rollback_preserves_existing_working_files_and_preparation_state(
     )
     .unwrap();
     let app = "my-app/production";
-    let upload = temp.path().join("upload.tar.zst");
-    write_test_release_archive(&upload);
+    let upload = temp.path().join("upload");
+    write_test_release_images(&upload);
     let old = state
-        .store_uploaded_release_artifact(app, "v1", &upload)
+        .store_uploaded_release_images(app, "v1", &upload)
         .unwrap();
     assert!(state.finalize_release(app, "v1").await.is_ok());
     let working_file = Path::new(&old.path).join("scratch/results");
@@ -671,14 +644,14 @@ async fn release_finalization_succeeds_when_compaction_fails_and_cleanup_retries
     .unwrap();
     let app = "my-app/production";
     let root = temp.path().join("apps/my-app/production");
-    let upload = temp.path().join("upload.tar.zst");
-    write_test_release_archive(&upload);
+    let upload = temp.path().join("upload");
+    write_test_release_images(&upload);
     let old = state
-        .store_uploaded_release_artifact(app, "v1", &upload)
+        .store_uploaded_release_images(app, "v1", &upload)
         .unwrap();
     assert!(state.finalize_release(app, "v1").await.is_ok());
     let current = state
-        .store_uploaded_release_artifact(app, "v2", &upload)
+        .store_uploaded_release_images(app, "v2", &upload)
         .unwrap();
     // Retained releases keep their prepared inputs. An abandoned tree has
     // no archive and must retire its inputs before its version disappears.
@@ -711,7 +684,7 @@ async fn release_finalization_succeeds_when_compaction_fails_and_cleanup_retries
     state.compact_app_releases(app).await.unwrap();
     assert!(!abandoned.exists());
     assert!(!Path::new(&old.path).exists());
-    assert!(root.join("archives/v1/release.tar.zst").is_file());
+    assert!(root.join("archives/v1/image-release").is_file());
 }
 
 #[tokio::test]
@@ -729,10 +702,10 @@ async fn release_finalization_succeeds_when_pending_cleanup_fails_and_retries() 
     .unwrap();
     let app = "my-app/production";
     let root = temp.path().join("apps").join(app);
-    let upload = temp.path().join("upload.tar.zst");
-    write_test_release_archive(&upload);
+    let upload = temp.path().join("upload");
+    write_test_release_images(&upload);
     let release = state
-        .store_uploaded_release_artifact(app, "v1", &upload)
+        .store_uploaded_release_images(app, "v1", &upload)
         .unwrap();
     let pending = root.join("archives/v1/pending");
     std::fs::remove_file(&pending).unwrap();
@@ -781,10 +754,10 @@ fn archive_restoration_queues_on_the_blocking_pool_for_upload_and_rollback() {
         )
         .unwrap();
         let app = "my-app/production";
-        let upload = temp.path().join("upload.tar.zst");
-        write_test_release_archive(&upload);
+        let upload = temp.path().join("upload");
+        write_test_release_images(&upload);
         let old = state
-            .store_uploaded_release_artifact(app, "v1", &upload)
+            .store_uploaded_release_images(app, "v1", &upload)
             .unwrap();
         state.app_manager.register_app(AppConfig {
             name: "my-app".into(),
@@ -821,17 +794,17 @@ fn archive_restoration_queues_on_the_blocking_pool_for_upload_and_rollback() {
 }
 
 #[tokio::test]
-async fn release_compaction_bounds_slow_docker_inspection_for_waiting_operators() {
-    const CHILD: &str = "TAKO_TEST_SLOW_COMPACTION_DOCKER";
+async fn release_compaction_bounds_slow_podman_inspection_for_waiting_operators() {
+    const CHILD: &str = "TAKO_TEST_SLOW_COMPACTION_PODMAN";
     let temp = TempDir::new().unwrap();
     if std::env::var_os(CHILD).is_none() {
         use std::os::unix::fs::PermissionsExt;
-        let docker = temp.path().join("docker");
-        std::fs::write(&docker, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let podman = temp.path().join("podman");
+        std::fs::write(&podman, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
         // Isolate PATH from the other parallel tests.
         let output = StdCommand::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::archive_boot::release_compaction_bounds_slow_docker_inspection_for_waiting_operators", "--nocapture"])
+            .args(["--exact", "tests::archive_boot::release_compaction_bounds_slow_podman_inspection_for_waiting_operators", "--nocapture"])
             .env(CHILD, "1")
             .env("PATH", std::env::join_paths(
                 std::iter::once(temp.path().to_path_buf())
@@ -900,10 +873,10 @@ async fn corrupt_archived_rollback_preserves_current_release_and_original_archiv
         empty_challenge_tokens(),
     )
     .unwrap();
-    let source = temp.path().join("upload.tar.zst");
-    write_test_release_archive(&source);
+    let source = temp.path().join("upload");
+    write_test_release_images(&source);
     let old = state
-        .store_uploaded_release_artifact("my-app/production", "v1", &source)
+        .store_uploaded_release_images("my-app/production", "v1", &source)
         .unwrap();
     assert!(
         state
@@ -912,7 +885,7 @@ async fn corrupt_archived_rollback_preserves_current_release_and_original_archiv
             .is_ok()
     );
     let current = state
-        .store_uploaded_release_artifact("my-app/production", "v2", &source)
+        .store_uploaded_release_images("my-app/production", "v2", &source)
         .unwrap();
     assert!(
         state
@@ -928,7 +901,7 @@ async fn corrupt_archived_rollback_preserves_current_release_and_original_archiv
     });
     let archive = temp
         .path()
-        .join("apps/my-app/production/archives/v1/release.tar.zst");
+        .join("apps/my-app/production/archives/v1/image-release");
     std::fs::write(&archive, b"broken archive").unwrap();
     let response = state.rollback_app("my-app/production", "v1").await;
     assert!(!response.is_ok(), "{response:?}");
@@ -954,7 +927,7 @@ async fn corrupt_archived_rollback_preserves_current_release_and_original_archiv
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
-async fn archived_rollback_invalid_executable_keeps_current_release_and_history() {
+async fn archived_rollback_invalid_image_keeps_current_release_and_history() {
     let temp = crate::isolation::fixture::TestDataDir::new().unwrap();
     let state = ServerState::new(
         temp.path().to_path_buf(),
@@ -970,19 +943,16 @@ async fn archived_rollback_invalid_executable_keeps_current_release_and_history(
     let source = temp.path().join("source");
     std::fs::create_dir(&source).unwrap();
     write_release_manifest(&source, "native", "", &["/bin/true"], None, 300);
-    std::fs::remove_file(source.join("fixture-http")).unwrap();
-    let upload = temp.path().join("upload.tar.zst");
-    let encoder =
-        zstd::stream::write::Encoder::new(std::fs::File::create(&upload).unwrap(), 3).unwrap();
-    let mut archive = tar::Builder::new(encoder);
-    archive.append_dir_all(".", &source).unwrap();
-    archive.into_inner().unwrap().finish().unwrap();
+    mutate_release_manifest(&source, |manifest| {
+        manifest["container_image_id"] = serde_json::json!("invalid")
+    });
+    let upload = source;
     let old = state
-        .store_uploaded_release_artifact(app_id, "v1", &upload)
+        .store_uploaded_release_images(app_id, "v1", &upload)
         .unwrap();
     assert!(state.finalize_release(app_id, "v1").await.is_ok());
     let current = state
-        .store_uploaded_release_artifact(app_id, "v2", &upload)
+        .store_uploaded_release_images(app_id, "v2", &upload)
         .unwrap();
     assert!(state.finalize_release(app_id, "v2").await.is_ok());
     state.app_manager.register_app(AppConfig {
@@ -996,78 +966,19 @@ async fn archived_rollback_invalid_executable_keeps_current_release_and_history(
         .write()
         .set_app_routes(app_id.into(), vec!["my-app.localhost".into()]);
     let Response::Error { message, .. } = state.rollback_app(app_id, "v1").await else {
-        panic!("rollback must fail when the packaged executable is missing");
+        panic!("rollback must fail when the image id is invalid");
     };
-    assert!(message.contains("fixture-http"), "{message}");
+    assert!(message.to_lowercase().contains("image"), "{message}");
     assert_eq!(state.app_manager.get_app(app_id).unwrap().version(), "v2");
     assert!(Path::new(&current.path).is_dir());
     assert!(!Path::new(&old.path).exists());
     let retained = temp
         .path()
-        .join("apps/my-app/production/archives/v1/release.tar.zst");
+        .join("apps/my-app/production/archives/v1/image-release");
     assert_eq!(
-        std::fs::read(retained).unwrap(),
-        std::fs::read(upload).unwrap()
+        std::fs::read(retained.with_file_name("app.json")).unwrap(),
+        std::fs::read(upload.join("app.json")).unwrap()
     );
-}
-
-#[test]
-fn extract_zstd_archive_rejects_path_traversal() {
-    let temp = TempDir::new().unwrap();
-    let archive_path = temp.path().join("malicious.tar.zst");
-    let dest = temp.path().join("dest");
-
-    // Build a tar with a `../escape.txt` entry by writing raw header bytes,
-    // bypassing the builder's own path validation.
-    let file = std::fs::File::create(&archive_path).unwrap();
-    let mut encoder = zstd::stream::write::Encoder::new(file, 3).unwrap();
-    {
-        use std::io::Write;
-        let mut header = tar::Header::new_gnu();
-        let payload = b"pwned";
-        header.set_size(payload.len() as u64);
-        header.set_mode(0o644);
-        header.set_entry_type(tar::EntryType::Regular);
-        // Write path directly into the header name field
-        let path = b"../escape.txt";
-        let bytes = header.as_mut_bytes();
-        bytes[..path.len()].copy_from_slice(path);
-        header.set_cksum();
-
-        encoder.write_all(header.as_bytes()).unwrap();
-        encoder.write_all(payload).unwrap();
-        // Pad to 512-byte boundary
-        let padding = 512 - (payload.len() % 512);
-        if padding < 512 {
-            encoder.write_all(&vec![0u8; padding]).unwrap();
-        }
-        // Two zero blocks to end archive
-        encoder.write_all(&[0u8; 1024]).unwrap();
-    }
-    encoder.finish().unwrap();
-
-    // tar crate silently skips entries with `..` (returns Ok)
-    extract_zstd_archive(&archive_path, &dest).unwrap();
-    assert!(
-        !temp.path().join("escape.txt").exists(),
-        "path traversal: file escaped dest"
-    );
-    assert!(
-        !dest.join("escape.txt").exists(),
-        "path traversal: file should be skipped entirely"
-    );
-}
-
-#[test]
-fn run_extract_archive_mode_requires_destination_flag() {
-    let args = super::Args::try_parse_from([
-        "tako-server",
-        "--extract-zstd-archive",
-        "/tmp/payload.tar.zst",
-    ])
-    .unwrap();
-    let err = run_extract_archive_mode(&args).unwrap_err();
-    assert!(err.contains("--extract-dest"));
 }
 
 #[test]

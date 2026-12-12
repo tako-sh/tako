@@ -88,4 +88,4 @@ Inspect `tako db status --json`, `tako kv status --json`, and app logs, request 
 
 ## Container data
 
-Standalone container releases mount private app data at `/tako/data` by default and shared data at `/tako/shared-data`. Compose services receive the managed shared mount and `TAKO_SHARED_DATA_DIR`. Neither these mounts nor named volumes are backed up by Tako. Container and Compose releases cannot bind hosted databases yet.
+Standalone container releases mount private app data at `/tako/data` by default and shared data at `/tako/shared-data`. Compose services receive the managed shared mount and `TAKO_SHARED_DATA_DIR`. Neither these mounts nor named volumes are backed up by Tako. Hosted [databases](/databases/) and [KV stores](/kv/) use their own backup settings, including when bound to SDK-enabled containers.

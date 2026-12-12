@@ -24,6 +24,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "j
 # Preserves live schedule registrations during a hosted database restore.
 rusqlite.workspace = true
 
+tempfile = "=3.27.0"
+
 [dev-dependencies]
 tako-db = { path = "../tako-db", features = ["testing"] }
-tempfile = "=3.27.0"

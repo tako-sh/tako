@@ -1022,6 +1022,7 @@ pub fn worker_spec_for_command(
         isolation,
         lanes: Vec::new(),
         external: false,
+        container: false,
     }
 }
 
@@ -1063,6 +1064,7 @@ mod tests {
             isolation: None,
             lanes: Vec::new(),
             external: false,
+            container: false,
         }
     }
 

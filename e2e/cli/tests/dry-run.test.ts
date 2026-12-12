@@ -232,7 +232,7 @@ describe("deploy --dry-run", () => {
     expect(screen).toContain("✘");
   });
 
-  test("directs native Node projects to Docker, Compose, or Bun", async () => {
+  test("plans a Node image without requiring a Dockerfile or local builder", async () => {
     await setupProject({ runtime: "node", servers: { prod: { host: "10.0.0.1" } } });
 
     const { screen, exitCode } = await run(["--ci", "--dry-run", "deploy"], {
@@ -241,10 +241,9 @@ describe("deploy --dry-run", () => {
       cols: 160,
     });
 
-    expect(exitCode).toBe(1);
-    expect(screen).toContain('runtime = "node" cannot produce a native release');
-    expect(screen).toContain('container = "Dockerfile"');
-    expect(screen).toContain("Compose");
+    expect(exitCode).toBe(0);
+    expect(screen).toContain("Build");
+    expect(screen).toContain("prod");
   });
 
   test("skip markers are colored in dry-run", async () => {

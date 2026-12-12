@@ -25,6 +25,7 @@ pub enum BuildAdapter {
     Bun,
     Node,
     Go,
+    Rust,
     Unknown,
 }
 
@@ -34,6 +35,7 @@ impl BuildAdapter {
             "bun" => Some(BuildAdapter::Bun),
             "node" => Some(BuildAdapter::Node),
             "go" => Some(BuildAdapter::Go),
+            "rust" => Some(BuildAdapter::Rust),
             _ => None,
         }
     }
@@ -43,6 +45,7 @@ impl BuildAdapter {
             BuildAdapter::Bun => "bun",
             BuildAdapter::Node => "node",
             BuildAdapter::Go => "go",
+            BuildAdapter::Rust => "rust",
             BuildAdapter::Unknown => "unknown",
         }
     }
@@ -55,7 +58,7 @@ impl BuildAdapter {
         match self {
             BuildAdapter::Bun | BuildAdapter::Node => PresetGroup::Js,
             BuildAdapter::Go => PresetGroup::Go,
-            BuildAdapter::Unknown => PresetGroup::Unknown,
+            BuildAdapter::Rust | BuildAdapter::Unknown => PresetGroup::Unknown,
         }
     }
 
@@ -318,7 +321,7 @@ mod tests {
         assert_eq!(BuildAdapter::from_id("bun"), Some(BuildAdapter::Bun));
         assert_eq!(BuildAdapter::from_id("node"), Some(BuildAdapter::Node));
         assert_eq!(BuildAdapter::from_id("go"), Some(BuildAdapter::Go));
-        assert_eq!(BuildAdapter::from_id("rust"), None);
+        assert_eq!(BuildAdapter::from_id("rust"), Some(BuildAdapter::Rust));
         assert_eq!(BuildAdapter::from_id("python"), None);
     }
 

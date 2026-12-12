@@ -398,7 +398,7 @@ async fn committed_replay_bindings_survive_restart_without_authorizing_applicati
     };
     let release = crate::release::release_app_path(temp.path(), &config);
     std::fs::create_dir_all(&release).unwrap();
-    write_release_manifest(&release, "go", "", &["/bin/true"], None, 300);
+    write_release_manifest(&release, "container", "", &["/bin/true"], None, 300);
     let requested = HashMap::from([(
         CHANNEL_REPLAY_BINDING.into(),
         DatabaseBinding {
@@ -2401,4 +2401,74 @@ async fn administrator_query_results_fit_through_the_management_relay() {
         "refused as too large"
     );
     query(&state, ID, "SELECT randomblob(1024)").await;
+}
+
+#[tokio::test]
+async fn container_sql_socket_is_pinned_to_the_app_and_checks_each_grant() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    async fn status(socket: &Path, token: &str) -> String {
+        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        let body = r#"{"requests":[{"type":"execute","stmt":{"sql":"select 1"}}]}"#;
+        let headers = format!(
+            "POST /v3/pipeline HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(stream)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        line
+    }
+
+    let temp = TempDir::new().unwrap();
+    let state = state(&temp);
+    create(&state, ID, None).await;
+    let mut config = crate::instances::AppConfig {
+        name: "web".into(),
+        environment: "production".into(),
+        ..Default::default()
+    };
+    let app = config.deployment_id();
+    state.prepare_container_sdk(&mut config).unwrap();
+    let socket = config.sdk_socket_dir.as_ref().unwrap().join("db.sock");
+    let foreign = state
+        .prepare_sdk_socket("other/production")
+        .unwrap()
+        .join("db.sock");
+    let requested = HashMap::from([(
+        "main".to_owned(),
+        tako_core::DatabaseBinding {
+            name: ID.into(),
+            server: "local".into(),
+            peer_key: None,
+            engine: tako_core::DatabaseEngine::Sqlite,
+        },
+    )]);
+    config.databases = state
+        .databases
+        .prepare_bindings(&HashMap::new(), requested.clone(), &config)
+        .unwrap();
+    state.databases.apply_bindings(&app, &[&config.databases]);
+    let connections = crate::databases::container_connections(&config.databases);
+    let connection = &connections["main"];
+    assert_eq!(connection.url, "unix:///run/tako/db.sock");
+    let token = &connection.auth_token;
+    assert!(status(&socket, token).await.contains("200 OK"));
+    assert!(status(&foreign, token).await.contains("401 Unauthorized"));
+    let (release, _) = state
+        .databases
+        .begin_release(&app, &config, requested)
+        .unwrap();
+    let hook = &release["main"].auth_token;
+    assert!(status(&socket, hook).await.contains("200 OK"));
+    state.databases.end_release(&app);
+    assert!(status(&socket, hook).await.contains("401 Unauthorized"));
+    assert!(status(&socket, token).await.contains("200 OK"));
+    state.databases.remove_bindings(&app);
+    assert!(status(&socket, token).await.contains("401 Unauthorized"));
+    state.retire_sdk_socket(&app).await;
+    assert!(!socket.exists());
 }

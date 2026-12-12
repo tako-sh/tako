@@ -323,14 +323,13 @@ pub(crate) fn authorize_command(
             if path.is_dir() {
                 validate_release_path(context.data_dir, scope, path.to_str().ok_or(PATH_DENIED)?)?;
             }
-            let archive = context
-                .data_dir
-                .join(&archives)
-                .join(version)
-                .join("release.tar.zst");
-            let metadata = std::fs::symlink_metadata(archive).map_err(|_| PATH_DENIED)?;
-            if !metadata.file_type().is_file() {
-                return Err(PATH_DENIED);
+            let retained = context.data_dir.join(&archives).join(version);
+            for name in ["image-release", "app.json"] {
+                let metadata =
+                    std::fs::symlink_metadata(retained.join(name)).map_err(|_| PATH_DENIED)?;
+                if !metadata.file_type().is_file() {
+                    return Err(PATH_DENIED);
+                }
             }
         }
         Command::Scale { .. }
@@ -544,7 +543,8 @@ mod tests {
                     .unwrap();
                 let archive = dir.path().join("apps").join(app).join("archives/v1");
                 std::fs::create_dir_all(&archive).unwrap();
-                std::fs::write(archive.join("release.tar.zst"), b"original").unwrap();
+                std::fs::write(archive.join("image-release"), b"oci").unwrap();
+                std::fs::write(archive.join("app.json"), b"original").unwrap();
             }
             let scope: AppEnv = tako_core::deployment_app_id("demo", "staging")
                 .parse()
@@ -600,7 +600,6 @@ mod tests {
                 .or_insert(json!(tako_core::SslBinding::default()));
             object.entry("secrets").or_insert(json!({}));
             object.entry("reason").or_insert(json!("release"));
-            object.entry("command_line").or_insert(json!("true"));
             object.entry("payload").or_insert(json!({}));
             object.entry("name").or_insert(json!("job"));
             object.entry("event_name").or_insert(json!("event"));
@@ -620,7 +619,7 @@ mod tests {
 
     const APP_COMMANDS: &[&str] = &[
         "prepare_release",
-        "prepare_release_upload",
+        "prepare_image_upload",
         "prepare_deploy",
         "cleanup_prepared_deploy",
         "cleanup_release",
@@ -856,7 +855,7 @@ mod tests {
     /// scaling, deletion, workflow commands and logs.
     const DEPLOY_CLIENT_COMMANDS: &[&str] = &[
         "prepare_release",
-        "prepare_release_upload",
+        "prepare_image_upload",
         "prepare_deploy",
         "cleanup_prepared_deploy",
         "cleanup_release",
@@ -1114,7 +1113,7 @@ mod tests {
     fn derived_paths_reject_malicious_versions_but_allow_new_uploads() {
         let f = Fixture::new();
         for name in [
-            "prepare_release_upload",
+            "prepare_image_upload",
             "prepare_deploy",
             "cleanup_prepared_deploy",
             "cleanup_release",
@@ -1141,9 +1140,7 @@ mod tests {
         }
         assert_eq!(
             f.authorize(
-                &f.decode_command(
-                    json!({"command":"prepare_release_upload","version":"new-build"})
-                )
+                &f.decode_command(json!({"command":"prepare_image_upload","version":"new-build"}))
             ),
             Ok(())
         );
@@ -1162,12 +1159,14 @@ mod tests {
         );
         let root = f.dir.path().join("apps/demo/staging/archives/old");
         std::fs::create_dir_all(&root).unwrap();
-        let archive = root.join("release.tar.zst");
+        let archive = root.join("app.json");
         std::fs::write(&archive, b"archive").unwrap();
         let command = f.decode_command(json!({"command":"rollback","version":"old"}));
+        assert!(f.authorize(&command).is_err());
+        std::fs::write(root.join("image-release"), b"oci").unwrap();
         assert_eq!(f.authorize(&command), Ok(()));
         std::fs::remove_file(&archive).unwrap();
-        symlink(f.dir.path().join("outside.tar.zst"), &archive).unwrap();
+        symlink(f.dir.path().join("outside.json"), &archive).unwrap();
         assert!(f.authorize(&command).is_err());
         std::fs::remove_dir_all(&root).unwrap();
         symlink(f.release("other/staging"), &root).unwrap();
@@ -1190,7 +1189,7 @@ mod tests {
             assert!(f.authorize(&command).is_err(), "{name}");
         }
         for name in [
-            "prepare_release_upload",
+            "prepare_image_upload",
             "cleanup_prepared_deploy",
             "cleanup_release",
             "finalize_release",

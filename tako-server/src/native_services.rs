@@ -3,62 +3,19 @@ mod dns;
 mod export;
 
 #[cfg(target_os = "linux")]
-pub use dns::{DnsView, host_nameservers, serve_dns};
+pub use dns::{DnsView, host_nameservers, serve_compose_dns, serve_dns};
 pub use export::LocalServices;
 
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv6Addr},
     time::{Duration, Instant},
 };
 use tako_network::services::{MAX_LEASE_SECONDS, ServiceHost, ServiceLease, classify_host};
 use tako_network::{AppEnv, DeviceId, MemberKind, NetworkId, RegistrySnapshot};
 
 const MAX_SERVERS: usize = 256;
-
-#[derive(Clone, Debug)]
-pub struct ComposeGateway {
-    address: Ipv4Addr,
-    subnet: ipnet::Ipv4Net,
-}
-
-impl ComposeGateway {
-    pub fn for_network(network: &NetworkId) -> Self {
-        let settings =
-            tako_compose::NativeNetwork::new(&network.to_string()).expect("canonical NetworkId");
-        Self::new(
-            settings.gateway(),
-            settings.subnet().parse().expect("derived subnet"),
-        )
-        .expect("derived gateway")
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn address(&self) -> Ipv4Addr {
-        self.address
-    }
-
-    fn new(address: Ipv4Addr, subnet: ipnet::Ipv4Net) -> Result<Self, &'static str> {
-        if !address.is_private()
-            || !subnet.contains(&address)
-            || address == subnet.network()
-            || address == subnet.broadcast()
-            || subnet.prefix_len() < 16
-            || subnet.prefix_len() > 29
-        {
-            return Err("invalid managed Compose bridge");
-        }
-        Ok(Self { address, subnet })
-    }
-
-    fn admits(&self, destination: IpAddr, peer: IpAddr) -> bool {
-        destination == IpAddr::V4(self.address)
-            && matches!(peer, IpAddr::V4(peer)
-            if self.subnet.contains(&peer) && peer != self.subnet.network()
-                && peer != self.subnet.broadcast() && peer != self.address)
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placement {
@@ -114,7 +71,6 @@ struct View {
 pub struct ServiceDirectory {
     network: NetworkId,
     local_server: DeviceId,
-    gateway: Option<ComposeGateway>,
     view: Option<View>,
     latest: BTreeMap<DeviceId, (ServiceLease, Instant)>,
     envelope: Option<(u64, Instant)>,
@@ -122,15 +78,10 @@ pub struct ServiceDirectory {
 }
 
 impl ServiceDirectory {
-    pub fn new(
-        network: NetworkId,
-        local_server: DeviceId,
-        gateway: Option<ComposeGateway>,
-    ) -> Self {
+    pub fn new(network: NetworkId, local_server: DeviceId) -> Self {
         Self {
             network,
             local_server,
-            gateway,
             view: None,
             latest: BTreeMap::new(),
             envelope: None,
@@ -378,19 +329,21 @@ impl ServiceDirectory {
         let Some(view) = self.current(now) else {
             return false;
         };
-        (destination == IpAddr::V6(view.address) && view.peers.contains(&peer))
-            || self
-                .gateway
-                .as_ref()
-                .is_some_and(|g| g.admits(destination, peer))
+        destination == IpAddr::V6(view.address) && view.peers.contains(&peer)
     }
 
+    /// Called exclusively for a connection on the network's private Unix
+    /// listener. No host-side address, including a translated or spoofed
+    /// container address, confers access to this route.
     #[cfg(any(target_os = "linux", test))]
-    fn admits_dns(&self, destination: IpAddr, peer: IpAddr, now: u64) -> bool {
-        self.gateway
-            .as_ref()
-            .is_some_and(|g| g.admits(destination, peer))
-            || self.admits(destination, peer, now)
+    pub(crate) fn route_relay(&self, authority: &str, now: u64) -> PrivateRoute {
+        let ServiceHost::App(app) = classify_host(authority) else {
+            return PrivateRoute::Forbidden;
+        };
+        if self.current(now).is_none() {
+            return PrivateRoute::Forbidden;
+        }
+        self.place(app, true, now)
     }
 
     pub fn route(
@@ -410,17 +363,16 @@ impl ServiceDirectory {
         if !self.admits(destination, peer, now) {
             return PrivateRoute::Forbidden;
         }
+        self.place(app, false, now)
+    }
+
+    fn place(&self, app: AppEnv, relay: bool, now: u64) -> PrivateRoute {
         let placements = self.placements(&app, now);
         if placements.iter().any(|p| p.server_id == self.local_server) {
             return PrivateRoute::Local(app);
         }
         // Only the container entrypoint may relay. A peer request cannot loop.
-        if self
-            .gateway
-            .as_ref()
-            .is_some_and(|g| g.admits(destination, peer))
-            && let Some(placement) = placements.first()
-        {
+        if relay && let Some(placement) = placements.first() {
             return PrivateRoute::Remote {
                 app,
                 address: placement.address,

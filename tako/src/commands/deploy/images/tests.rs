@@ -1,0 +1,178 @@
+use super::*;
+use tempfile::TempDir;
+
+#[test]
+fn container_release_sdk_is_detected_only_for_sdk_containers_built_from_source() {
+    let temp = TempDir::new().unwrap();
+    std::fs::write(
+        temp.path().join("Cargo.lock"),
+        "[[package]]\nname = \"tako\"\nversion = \"0.2.1\"\n",
+    )
+    .unwrap();
+    let detect = |config: &TakoToml| container_release_sdk(config, temp.path(), temp.path());
+
+    let dockerfile = TakoToml {
+        container: Some("Dockerfile".to_string()),
+        ..Default::default()
+    };
+    let sdk = detect(&dockerfile).expect("SDK container built from source");
+    assert_eq!(
+        (
+            sdk.language.as_str(),
+            sdk.name.as_str(),
+            sdk.version.as_str()
+        ),
+        ("rust", "tako", "0.2.1")
+    );
+
+    // The local files say nothing about a prebuilt image.
+    let image = TakoToml {
+        image: Some("ghcr.io/example/app:1".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(detect(&image), None);
+
+    let mut plain = dockerfile.clone();
+    plain.container_options.sdk = false;
+    assert_eq!(detect(&plain), None);
+}
+
+#[test]
+fn scoped_build_uses_provisioned_bindings_without_requiring_admin_credentials() {
+    let project = TempDir::new().unwrap();
+    let config = toml::from_str::<TakoToml>(
+        r#"
+name="app"
+[envs.production]
+routes=["*.example.test"]
+ssl="cloudflare"
+"#,
+    )
+    .unwrap();
+    let _ = project;
+    // Neither kind of deploy sends the Cloudflare token: servers supply it
+    // from the pinned secret snapshot.
+    let bindings = deployment_bindings(&config, "production").unwrap();
+    assert_eq!(bindings.ssl.provider, config.get_ssl_provider("production"));
+    assert!(bindings.ssl.cloudflare_api_token.is_none());
+    assert!(bindings.storages.is_empty());
+}
+
+#[tokio::test]
+async fn registry_release_stages_only_manifest_and_retains_worker_overrides() {
+    let project = TempDir::new().unwrap();
+    let app = project.path();
+    std::fs::write(app.join("source.txt"), "private").unwrap();
+    let config = TakoToml::parse(
+        r#"
+image = "registry.example/app:latest"
+release = "./migrate 'a b'"
+[workflows]
+run = ["./worker"]
+[servers.lax.workflows]
+concurrency = 8
+run = ["./custom"]
+"#,
+    )
+    .unwrap();
+    let groups = super::super::task_tree::build_image_target_groups(
+        &[("lax".into(), "linux/amd64".into())],
+        true,
+    );
+    let result = prepare_build_phase(
+        app.into(),
+        app.into(),
+        app.into(),
+        "app".into(),
+        "production".into(),
+        config,
+        "container".into(),
+        BuildAdapter::Unknown,
+        Default::default(),
+        1,
+        groups,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let path = result.images_by_platform["linux/amd64"].clone();
+    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 1);
+    let manifest: super::super::manifest::ImageReleaseManifest =
+        serde_json::from_slice(&std::fs::read(path.join("app.json")).unwrap()).unwrap();
+    assert_eq!(manifest.hook.unwrap(), ["./migrate", "a b"]);
+    assert_eq!(manifest.workers["default"].command, ["./worker"]);
+    assert_eq!(
+        manifest.server_workers["lax"]["default"].command,
+        ["./custom"]
+    );
+    assert_eq!(manifest.server_workers["lax"]["default"].concurrency, 8);
+    assert_eq!(manifest.version, result.version);
+    drop(result);
+    assert!(!path.exists());
+}
+
+#[test]
+fn bun_release_hook_uses_the_sdk_with_literal_arguments() {
+    let app = TempDir::new().unwrap();
+    let config = TakoToml::parse("runtime='bun'\nrelease='scripts/migrate.ts example'").unwrap();
+    let manifest = roles::resolve(&config, app.path(), "production", BuildAdapter::Bun).unwrap();
+    assert_eq!(
+        manifest.hook.unwrap(),
+        [
+            "bun",
+            "./.tako-release.mjs",
+            "scripts/migrate.ts",
+            "example"
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker Buildx with registry access"]
+async fn generated_go_image_exports_a_real_platform_image() {
+    let project = TempDir::new().unwrap();
+    let app = project.path();
+    std::fs::write(
+        app.join("go.mod"),
+        "module example.com/fixture\n\ngo 1.21\n",
+    )
+    .unwrap();
+    std::fs::write(app.join("main.go"), "package main\nfunc main() {}\n").unwrap();
+    let config = TakoToml::parse("runtime = 'go'\n[container_options]\nsdk = false").unwrap();
+    let platform = if cfg!(target_arch = "aarch64") {
+        "linux/arm64"
+    } else {
+        "linux/amd64"
+    };
+    let groups = super::super::task_tree::build_image_target_groups(
+        &[("server".into(), platform.into())],
+        false,
+    );
+    let built = prepare_build_phase(
+        app.into(),
+        app.into(),
+        app.into(),
+        "fixture".into(),
+        "production".into(),
+        config,
+        "go".into(),
+        BuildAdapter::Go,
+        Default::default(),
+        1,
+        groups,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let path = &built.images_by_platform[platform];
+    let manifest: super::super::manifest::ImageReleaseManifest =
+        serde_json::from_slice(&std::fs::read(path.join("app.json")).unwrap()).unwrap();
+    let digest = tako_compose::image_bundle::validate_image_id(
+        manifest.container_image_id.as_deref().unwrap(),
+    )
+    .unwrap();
+    assert!(path.join(format!("images/{digest}.tar")).is_file());
+    assert_eq!(std::fs::read_dir(path).unwrap().count(), 2);
+}

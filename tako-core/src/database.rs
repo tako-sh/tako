@@ -187,8 +187,8 @@ impl std::fmt::Debug for KvConnection {
 }
 
 /// What an app process receives for each binding in its bootstrap envelope.
-/// The field names match libSQL client configuration, so the object can be
-/// passed to `createClient()` directly.
+/// The SDK translates the container's private Unix socket URL to a loopback
+/// HTTP endpoint. The resulting fields match libSQL client configuration.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatabaseConnection {
     pub url: String,

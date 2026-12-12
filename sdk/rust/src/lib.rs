@@ -10,6 +10,8 @@ extern crate self as tako;
 
 #[cfg(all(test, unix, feature = "axum"))]
 mod axum_shutdown_tests;
+#[cfg(unix)]
+mod database_relay;
 pub mod error;
 pub mod handler;
 pub mod internal_http;
@@ -159,6 +161,7 @@ pub enum BootstrapError {
     InvalidJson(String),
     InvalidEnvelope,
     ReadFd(String),
+    DatabaseRelay(String),
 }
 
 impl fmt::Display for BootstrapError {
@@ -169,6 +172,9 @@ impl fmt::Display for BootstrapError {
                 f,
                 "Tako bootstrap must be {{token: string, secrets: object, storages?: object, databases?: object, kv?: object}}",
             ),
+            Self::DatabaseRelay(err) => {
+                write!(f, "failed to open local database connection: {err}")
+            }
             Self::ReadFd(err) => write!(f, "failed to read Tako bootstrap fd: {err}"),
         }
     }
@@ -310,7 +316,17 @@ fn parse_bootstrap_data(data: &str) -> Result<Bootstrap, BootstrapError> {
     {
         return Err(BootstrapError::InvalidEnvelope);
     }
-    serde_json::from_value(value).map_err(|_| BootstrapError::InvalidEnvelope)
+    let mut bootstrap: Bootstrap =
+        serde_json::from_value(value).map_err(|_| BootstrapError::InvalidEnvelope)?;
+    #[cfg(unix)]
+    for db in bootstrap.databases.values_mut() {
+        if db.url == "unix:///run/tako/db.sock" {
+            db.url = database_relay::endpoint()
+                .map_err(|err| BootstrapError::DatabaseRelay(err.to_string()))?
+                .to_string();
+        }
+    }
+    Ok(bootstrap)
 }
 
 fn read_bootstrap_env() -> Option<String> {
@@ -708,6 +724,23 @@ mod tests {
         for name in ["API_KEY", "media", "main", "sessions"] {
             assert!(debug.contains(name), "{name} missing: {debug}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_binding_uses_process_local_http() {
+        let bootstrap = parse_bootstrap_data(
+            r#"{"token":"tok","secrets":{},"databases":{
+             "main":{"url":"unix:///run/tako/db.sock","authToken":"first"},
+             "audit":{"url":"unix:///run/tako/db.sock","authToken":"second"}
+        }}"#,
+        )
+        .unwrap();
+        let main = bootstrap.db("main").unwrap();
+        let audit = bootstrap.db("audit").unwrap();
+        assert!(main.url().starts_with("http://127.0.0.1:"));
+        assert_eq!(audit.url(), main.url());
+        assert_eq!(audit.auth_token(), "second");
     }
 
     #[test]

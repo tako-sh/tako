@@ -271,3 +271,27 @@ fn scale_compose_service_and_reset_arguments() {
     assert!(Cli::try_parse_from(["tako", "scale"]).is_err());
     assert!(Cli::try_parse_from(["tako", "scale", "5", "--reset"]).is_err());
 }
+
+#[test]
+fn deploy_promotes_only_digest_pinned_images() {
+    let image = format!("ghcr.io/team/project@sha256:{}", "a".repeat(64));
+    let web = format!("web={image}");
+    let worker = format!("worker={image}");
+    assert!(Cli::try_parse_from(["tako", "deploy", "--image", &image]).is_ok());
+    assert!(Cli::try_parse_from(["tako", "deploy", "--image", "app:latest"]).is_err());
+    assert!(
+        Cli::try_parse_from([
+            "tako",
+            "deploy",
+            "--service-image",
+            &web,
+            "--service-image",
+            &worker
+        ])
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from(["tako", "deploy", "--service-image", &web, "--image", &image])
+            .is_err()
+    );
+}

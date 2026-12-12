@@ -41,12 +41,6 @@ impl crate::ServerState {
         if routes.is_empty() && manifest.compose.is_none() {
             return Response::error("Deploy rejected: app must define at least one route");
         }
-        if manifest.release_kind == ReleaseKind::Native
-            && let Err(error) = manifest.validate_native(&release_path)
-        {
-            return Response::error(error);
-        }
-
         if let Err(error) = self.validate_deploy_ssl_binding(&routes, &ssl).await {
             return Response::error(format!("Cloudflare credential check failed: {error}"));
         }
@@ -111,9 +105,7 @@ impl crate::ServerState {
             true
         };
         let mut release_env = manifest.env_vars;
-        if manifest.release_kind != ReleaseKind::Native {
-            release_env.extend(secrets);
-        }
+        release_env.extend(secrets);
         let data_paths = match ensure_app_runtime_data_dirs(&self.runtime.data_dir, app_name) {
             Ok(paths) => paths,
             Err(error) => return Response::error(format!("Release preparation failed: {error}")),
@@ -145,7 +137,6 @@ impl crate::ServerState {
             app_name,
             version,
             path,
-            command_line,
             vars,
             secrets,
             storages,
@@ -197,33 +188,37 @@ impl crate::ServerState {
             return Response::error("Release version does not match the release directory");
         }
 
-        let native_command = if manifest.release_kind == ReleaseKind::Native {
-            if command_line.is_some() {
-                return Response::error(
-                    "Native release hooks must be packaged in app.json. Rebuild with the current Tako CLI.",
-                );
-            }
-            if let Err(error) = manifest.validate_native(&release_path) {
-                return Response::error(error);
-            }
-            let native = match manifest.native() {
-                Ok(native) => native,
+        if manifest.release_kind != ReleaseKind::Container {
+            return Response::error("Release hooks require a standalone image");
+        }
+        let Some(hook) = manifest.hook.as_deref() else {
+            return Response::error("Image release has no packaged release hook");
+        };
+        let image = match crate::container_runtime::release_image(&manifest) {
+            Ok(image) => image,
+            Err(error) => return Response::error(error),
+        };
+        if let Err(error) = crate::process_output::during_preparation(
+            self.drain_flag(),
+            crate::container_runtime::ensure_release_image(
+                &self.runtime.data_dir,
+                app_name,
+                version,
+                &image,
+            ),
+        )
+        .await
+        {
+            return Response::error(format!("Release hook image is unavailable: {error}"));
+        }
+        let socket_dir = if manifest.container_options.sdk {
+            match self.prepare_sdk_socket(app_name) {
+                Ok(path) => Some(path),
                 Err(error) => return Response::error(error),
-            };
-            let Some(hook) = native.hook.as_ref() else {
-                return Response::error("Native release has no packaged release hook");
-            };
-            match (
-                hook.resolve(&release_path, native.target),
-                manifest.working_dir(&release_path),
-            ) {
-                (Ok(command), Ok(cwd)) => Some((command, cwd)),
-                (Err(error), _) | (_, Err(error)) => return Response::error(error),
             }
         } else {
             None
         };
-
         let mut env = manifest.env_vars.clone();
         env.extend(vars);
         inject_app_data_dir_env(&mut env, &data_paths);
@@ -235,7 +230,14 @@ impl crate::ServerState {
         let mut connections = (HashMap::new(), HashMap::new());
         let has_database_bindings = !databases.is_empty();
         if has_database_bindings {
-            let mut release_config = crate::instances::AppConfig::default();
+            let mut release_config = crate::instances::AppConfig {
+                launch: crate::instances::AppLaunch::Container {
+                    image: image.clone(),
+                    port: manifest.container_options.port,
+                },
+                container_options: manifest.container_options.clone(),
+                ..Default::default()
+            };
             if let Some(app) = self.app_manager.get_app(app_name) {
                 release_config.databases = app.config.read().databases.clone();
             }
@@ -247,7 +249,7 @@ impl crate::ServerState {
                 Err(error) => return Response::error(format!("Release command failed: {error}")),
             };
         }
-        let storages = if native_command.is_some() {
+        let storages = if manifest.container_options.sdk {
             let applied = match self.state_store.get_storages(app_name) {
                 Ok(storages) => storages,
                 Err(error) => return Response::error(format!("Failed to read storages: {error}")),
@@ -262,63 +264,49 @@ impl crate::ServerState {
         } else {
             HashMap::new()
         };
-        let bindings = tako_core::bootstrap::Bindings {
-            secrets: &secrets,
-            storages: &storages,
-            databases: &connections.0,
-            kv: &connections.1,
-        };
-        if native_command.is_none() {
-            env.extend(secrets.clone());
-        }
-        if native_command.is_some() || !connections.1.is_empty() {
-            env.insert(
-                tako_core::instance_env::TAKO_APP_NAME_ENV.into(),
-                app_name.into(),
-            );
-            env.insert(
-                tako_core::instance_env::TAKO_INTERNAL_SOCKET_ENV.into(),
-                self.workflows.socket_path().display().to_string(),
-            );
-        }
-        if let Ok(path) = std::env::var("PATH") {
-            env.entry("PATH".to_string()).or_insert(path);
-        }
-
-        let isolation =
-            match crate::isolation::app_process_isolation(&self.runtime.data_dir, app_name) {
-                Ok(isolation) => isolation,
-                Err(error) => return Response::error(format!("Release command failed: {error}")),
-            };
-
+        env.insert(
+            tako_core::instance_env::TAKO_APP_NAME_ENV.into(),
+            app_name.into(),
+        );
+        env.insert(
+            tako_core::container::TAKO_RELEASE_ROLE.into(),
+            "hook".into(),
+        );
         let outcome = async {
-            if let Some((command, cwd)) = native_command {
-                env.remove(tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV);
-                env.insert(
-                    tako_core::native_release::TAKO_RELEASE_ROLE.into(),
-                    "hook".into(),
-                );
-                let payload = tako_core::bootstrap::envelope_bytes(&nanoid::nanoid!(32), bindings);
-                return release_command::run_executable(&command, &cwd, &env, payload, isolation)
-                    .await;
-            }
-            let command_line = command_line
-                .filter(|value| !value.trim().is_empty())
-                .ok_or("Release command is empty")?;
-            if has_database_bindings {
-                env.insert(
-                    tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV.into(),
-                    tako_core::bootstrap::envelope_string("", bindings),
-                );
-            }
-            release_command::run(
-                command_line,
-                &release_path,
+            let name = format!("tako-hook-{}", nanoid::nanoid!(16));
+            let args = crate::container_runtime::build_container_role_args(
+                &image,
                 &env,
-                #[cfg(unix)]
-                Some(isolation),
-            )
-            .await
+                hook,
+                socket_dir.as_deref(),
+                &manifest.container_options,
+                Some(&name),
+            )?;
+            let runtime = crate::container_runtime::build_container_run_env(
+                &env,
+                &nanoid::nanoid!(32),
+                tako_core::bootstrap::Bindings {
+                    secrets: &secrets,
+                    storages: &storages,
+                    databases: &crate::databases::for_container(connections.0),
+                    kv: &connections.1,
+                },
+                manifest.container_options.port,
+                &manifest.container_options,
+            );
+            #[cfg(test)]
+            if image == crate::container_runtime::TEST_IMAGE {
+                let mut runtime = runtime;
+                inject_app_data_dir_env(&mut runtime, &data_paths);
+                if let Some(dir) = socket_dir {
+                    runtime.insert(
+                        "TAKO_INTERNAL_SOCKET".into(),
+                        dir.join("internal.sock").to_string_lossy().into_owned(),
+                    );
+                }
+                return release_command::run_fixture(hook, &release_path, &runtime).await;
+            }
+            release_command::run(&name, &args, &release_path, &runtime).await
         };
         let outcome = crate::process_output::during_preparation(self.drain_flag(), outcome).await;
         drop(release_databases);
@@ -357,7 +345,7 @@ impl crate::ServerState {
         let current_version = current_release_version(&app_root);
 
         let mut releases = Vec::new();
-        let entries = match super::release_artifacts::release_entries(&releases_root) {
+        let entries = match super::release_images::release_entries(&releases_root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Response::ok(ListReleasesResponse {
@@ -380,7 +368,7 @@ impl crate::ServerState {
             releases.push(ReleaseInfo {
                 current: current_version.as_deref() == Some(version.as_str()),
                 deployed_at_unix_secs: directory_modified_unix_secs(
-                    &release_root.join("release.tar.zst"),
+                    &release_root.join("image-release"),
                 ),
                 version,
                 commit_message: metadata.commit_message,
@@ -460,7 +448,7 @@ impl crate::ServerState {
         };
 
         let (target_path, needs_preparation) =
-            match self.restore_release_artifact(app_name, version).await {
+            match self.restore_release_images(app_name, version).await {
                 Ok(restored) => restored,
                 Err(error) => return Response::error(error),
             };
@@ -565,7 +553,6 @@ pub(crate) struct ReleaseRun<'a> {
     pub(crate) app_name: &'a str,
     pub(crate) version: &'a str,
     pub(crate) path: &'a str,
-    pub(crate) command_line: Option<&'a str>,
     pub(crate) vars: HashMap<String, String>,
     pub(crate) secrets: HashMap<String, String>,
     pub(crate) storages: Option<HashMap<String, tako_core::StorageBinding>>,

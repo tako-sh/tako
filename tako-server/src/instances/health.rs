@@ -332,7 +332,7 @@ async fn probe_instance_health(
         } else {
             Err(HealthProbeFailure::new(
                 "compose_unhealthy",
-                "Docker health or service connection check failed",
+                "Container health or service connection check failed",
             ))
         };
     }

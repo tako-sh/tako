@@ -1,4 +1,4 @@
-//! Compose materializes containers and resources; Tako owns production updates.
+//! Production uses Podman directly. Development keeps the Docker Compose provider.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,7 +16,9 @@ pub const SDK_SOCKET_MOUNT: &str = "/run/tako";
 pub const SDK_DATA_MOUNT: &str = "/tako/data";
 pub mod build_context;
 mod client;
-pub use client::package_compose_images;
+pub use client::{
+    package_compose_images, package_compose_images_with_overrides, push_compose_images,
+};
 mod config;
 mod engine;
 pub mod image_bundle;
@@ -24,7 +26,9 @@ pub use config::{SDK_DEFAULT_PORT, http_port, ingress_port, load_config};
 mod native_network;
 pub use native_network::NativeNetwork;
 mod plan;
+mod podman;
 mod prepared;
+mod production;
 pub use prepared::remove_release_preparations;
 mod process_output;
 pub use process_output::with_cancellation as with_command_cancellation;
@@ -44,11 +48,11 @@ pub async fn cleanup_pending_project(project: &str) -> Result<(), String> {
     }
     for container in engine::project_containers(project, false).await? {
         engine::stop_container(&container.id, false).await?;
-        let mut remove = docker_command(false);
-        remove.args(["container", "rm", "--volumes", &container.id]);
+        let mut remove = engine_command(false);
+        remove.args(["container", "rm", &container.id]);
         engine_output(remove, Duration::from_secs(60)).await?;
     }
-    Ok(())
+    podman::cleanup_project(project).await
 }
 
 /// Remove every owned container before deleting its prepared inputs. Named
@@ -91,7 +95,46 @@ fn reserved_client_variable(key: &str) -> bool {
         || matches!(key, "EXPERIMENTAL_BUILDKIT_SOURCE_POLICY")
 }
 
-fn docker_command(development: bool) -> Command {
+fn engine_command(development: bool) -> Command {
+    if development {
+        return docker_command();
+    }
+    // Inherit only the service identity and rootless Podman runtime directories.
+    // An app must never control the engine host, auth, plugins or config.
+    let mut command = Command::new("podman");
+    command.env_clear().kill_on_drop(true).process_group(0);
+    for key in [
+        "PATH",
+        "HOME",
+        "USER",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "REGISTRY_AUTH_FILE",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+}
+
+/// Run a client-side build with the Docker environment and bounded command output.
+pub async fn buildx(context: &Path, args: &[&str]) -> Result<(), String> {
+    let mut command = docker_command();
+    command
+        .current_dir(context)
+        .arg("buildx")
+        .args(args)
+        .process_group(0)
+        .kill_on_drop(true);
+    engine_output(command, Duration::from_secs(1800))
+        .await
+        .map(|_| ())
+}
+
+fn docker_command() -> Command {
     let mut command = Command::new("docker");
     command.env_clear();
     for &key in CLIENT_ENV {
@@ -117,20 +160,16 @@ fn docker_command(development: bool) -> Command {
             }
         }
     }
-    if development {
-        for key in [
-            "DOCKER_API_VERSION",
-            "DOCKER_HOST",
-            "DOCKER_CONTEXT",
-            "DOCKER_TLS_VERIFY",
-            "DOCKER_CERT_PATH",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
+    for key in [
+        "DOCKER_API_VERSION",
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
         }
-    } else {
-        command.env("DOCKER_HOST", "unix:///var/run/docker.sock");
     }
     command.kill_on_drop(true);
     command.process_group(0);
@@ -149,19 +188,13 @@ pub struct ComposeRuntime {
     // Bound to one immutable, service-private preparation during a rollout.
     source: Option<PathBuf>,
     bundled_images: BTreeMap<String, String>,
-    retained_archive: Option<RetainedArchive>,
+    retained_archive: Option<PathBuf>,
     replicas: BTreeMap<String, u32>,
     stopped: bool,
     stopped_services: BTreeSet<String>,
     native_network: Option<NativeNetwork>,
     ingress_ports: BTreeMap<String, u16>,
     sdk: Option<SdkRuntime>,
-}
-
-#[derive(Clone)]
-struct RetainedArchive {
-    path: PathBuf,
-    extract: fn(&Path, &Path) -> Result<(), String>,
 }
 
 /// The Tako runtime that `sdk: true` services receive. One group is one Tako
@@ -258,13 +291,9 @@ impl ComposeRuntime {
         })
     }
 
-    /// The service-owned release archive used to restore pruned bundled images.
-    pub fn with_retained_archive(
-        mut self,
-        path: PathBuf,
-        extract: fn(&Path, &Path) -> Result<(), String>,
-    ) -> Self {
-        self.retained_archive = Some(RetainedArchive { path, extract });
+    /// Service-owned directory containing retained images/<id>.tar files.
+    pub fn with_retained_archive(mut self, path: PathBuf) -> Self {
+        self.retained_archive = Some(path);
         self
     }
 
@@ -430,19 +459,10 @@ impl ComposeRuntime {
             service["environment"] = json!({});
         }
         service["environment"][TAKO_SHARED_DATA_DIR_ENV] = json!(SHARED_DATA_MOUNT);
-        #[cfg(unix)]
-        if let Some(source) = self.env.get(TAKO_SHARED_DATA_DIR_ENV) {
-            use std::os::unix::fs::MetadataExt;
-            if let Ok(metadata) = std::fs::metadata(source) {
-                let mut groups = service["group_add"].as_array().cloned().unwrap_or_default();
-                groups.push(json!(metadata.gid().to_string()));
-                service["group_add"] = json!(groups);
-            }
-        }
     }
 
     /// Add the Tako runtime to an `x-tako` service definition, after its
-    /// fingerprint is computed. Values travel to Docker on stdin, never through
+    /// fingerprint is computed. Values travel to Podman on stdin, never through
     /// the client environment or a file.
     fn inject_tako(&self, name: &str, service: &mut Value) -> Result<(), String> {
         let Some(settings) = self.config.services.get(name) else {
@@ -466,18 +486,6 @@ impl ComposeRuntime {
         let mut volumes = service["volumes"].as_array().cloned().unwrap_or_default();
         volumes.extend(sdk_mounts(sdk));
         service["volumes"] = json!(volumes);
-        #[cfg(unix)]
-        if let Ok(metadata) = std::fs::metadata(&sdk.data_dir) {
-            use std::os::unix::fs::MetadataExt;
-            let mut groups = service["group_add"].as_array().cloned().unwrap_or_default();
-            let group = json!(metadata.gid().to_string());
-            // The shared data directory may already have added this group;
-            // Compose rejects duplicates.
-            if !groups.contains(&group) {
-                groups.push(group);
-            }
-            service["group_add"] = json!(groups);
-        }
         Ok(())
     }
 
@@ -526,7 +534,11 @@ impl ComposeRuntime {
     }
 
     pub fn command(&self, with_override: bool) -> Command {
-        let mut command = docker_command(self.development);
+        assert!(
+            self.development,
+            "Docker Compose is only available for development"
+        );
+        let mut command = docker_command();
         command.envs(&self.env);
         command.current_dir(self.working_directory()).args([
             "compose",
@@ -537,14 +549,7 @@ impl ComposeRuntime {
             "--project-directory",
         ]);
         command.arg(self.working_directory()).arg("--file");
-        command.arg(if let Some(source) = &self.source {
-            source.parent().unwrap().join("compose.json")
-        } else {
-            self.directory.join(&self.config.file)
-        });
-        if !self.development {
-            command.args(["--env-file", "/dev/null"]);
-        }
+        command.arg(self.directory.join(&self.config.file));
         if with_override {
             command.arg("--file").arg(&self.override_file);
         }
@@ -588,7 +593,7 @@ impl ComposeRuntime {
             .stderr(std::process::Stdio::piped());
         let child = command
             .spawn()
-            .map_err(|e| format!("Docker Compose v2 is required on this server: {e}"))?;
+            .map_err(|e| format!("Docker Compose v2 is required for development: {e}"))?;
         let result = crate::process_output::capture(child, Some(limit), stdout_mode)
             .await
             .map_err(|e| e.to_string())?;
@@ -609,37 +614,40 @@ impl ComposeRuntime {
     }
 
     async fn model(&self) -> Result<Value, String> {
-        // Docker removes service extensions from normalized output. Validate
-        // metadata against the captured source before giving that source to it.
-        let services = if let Some(source) = &self.source {
-            let bytes = std::fs::read(source.parent().unwrap().join("compose.json"))
-                .map_err(|e| e.to_string())?;
+        let (services, model) = if !self.development {
+            let source = self
+                .source
+                .as_deref()
+                .ok_or("Compose release has no prepared model")?;
+            let bytes = std::fs::read(source.join("compose.json")).map_err(|e| e.to_string())?;
             let raw =
                 serde_json::from_slice(&bytes).map_err(|_| "Invalid captured Compose model")?;
-            config::service_configs(&raw)?
+            let services = config::service_configs(&raw)?;
+            if services != self.config.services {
+                return Err(
+                    "Compose x-tako settings differ from the captured release; deploy again".into(),
+                );
+            }
+            (services, production::normalize(raw, &self.env)?)
         } else {
-            load_config(&self.directory, &self.config.file)?.services
+            let services = load_config(&self.directory, &self.config.file)?.services;
+            let output = self
+                .output(
+                    &["config", "--format", "json"],
+                    false,
+                    Duration::from_secs(30),
+                )
+                .await?;
+            // `compose config` escapes every literal dollar in its exported model
+            // so the output can be parsed by Compose again. Work with actual values
+            // internally, then escape exactly once when rendering a generation.
+            let output = String::from_utf8(output)
+                .map_err(|_| "Compose config is not UTF-8")?
+                .replace("$$", "$");
+            let model: Value = serde_json::from_str(&output)
+                .map_err(|e| format!("Invalid Compose config output: {e}"))?;
+            (services, model)
         };
-        if !self.development && services != self.config.services {
-            return Err(
-                "Compose x-tako settings differ from the captured release; deploy again".into(),
-            );
-        }
-        let output = self
-            .output(
-                &["config", "--format", "json"],
-                false,
-                Duration::from_secs(30),
-            )
-            .await?;
-        // `compose config` escapes every literal dollar in its exported model
-        // so the output can be parsed by Compose again. Work with actual values
-        // internally, then escape exactly once when rendering a generation.
-        let output = String::from_utf8(output)
-            .map_err(|_| "Compose config is not UTF-8")?
-            .replace("$$", "$");
-        let model: Value = serde_json::from_str(&output)
-            .map_err(|e| format!("Invalid Compose config output: {e}"))?;
         validate_model_with_mode(&model, self.working_directory(), "", self.development)?;
         // Profiles and other normalization can drop a service declared in the
         // source; its routes would then point at an app with no containers.
@@ -661,13 +669,12 @@ impl ComposeRuntime {
                 .into_iter()
                 .flat_map(|services| services.values())
             {
-                for volume in service["volumes"].as_array().into_iter().flatten() {
-                    if let Some(target) = volume["target"].as_str()
-                        && (Path::new(target).starts_with(SHARED_DATA_MOUNT)
-                            || Path::new(SHARED_DATA_MOUNT).starts_with(target))
+                for target in validation::mount_targets(service) {
+                    if Path::new(target).starts_with(SHARED_DATA_MOUNT)
+                        || Path::new(SHARED_DATA_MOUNT).starts_with(target)
                     {
                         return Err(
-                            "Compose volumes must not overlap the managed /tako/shared-data mount"
+                            "Compose mounts must not overlap the managed /tako/shared-data mount"
                                 .into(),
                         );
                     }
@@ -713,7 +720,7 @@ impl ComposeRuntime {
             })
             .collect();
         if numbers.as_slice() < [2, 24, 4].as_slice() {
-            return Err("Compose deployments require Docker Compose 2.24.4 or newer".into());
+            return Err("Development requires Docker Compose 2.24.4 or newer".into());
         }
         Ok(())
     }
@@ -730,20 +737,26 @@ impl ComposeRuntime {
             .map_err(|e| e.to_string())?
         {
             let (runtime, images) = self.prepared()?;
-            runtime.ensure_bundled_images(&images).await?;
+            // Registry pins are already durable. Rollout checks the engine
+            // and validates each pin before use. Only bundle restoration
+            // needs to touch the engine during repeat preparation.
+            if !runtime.bundled_images.is_empty() {
+                podman::check_runtime().await?;
+                runtime.ensure_bundled_images(&images).await?;
+            }
             return Ok(());
         }
+        podman::check_runtime().await?;
         let capture = self.clone();
         let (mut runtime, snapshot) = tokio::task::spawn_blocking(move || capture.snapshot())
             .await
             .map_err(|e| format!("Compose source capture failed: {e}"))??;
         process_output::check_cancellation().map_err(|e| e.to_string())?;
-        runtime.check_version().await?;
         let model = runtime.model().await?;
         let services = model["services"]
             .as_object()
             .ok_or("Compose has no services")?;
-        let mut imported = BTreeMap::new();
+        let mut imported: BTreeMap<String, String> = BTreeMap::new();
         let mut resolved = BTreeMap::new();
         let mut images = BTreeMap::new();
         for (service, definition) in services {
@@ -755,36 +768,25 @@ impl ComposeRuntime {
             let (source, hash) = match resolved.entry((reference, platform)) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    let target = if let Some(id) = bundled.as_ref() {
+                    let pulled;
+                    let target: &str = if let Some(id) = bundled.as_ref() {
                         match imported.entry(id.clone()) {
                             std::collections::btree_map::Entry::Occupied(image) => image.into_mut(),
                             std::collections::btree_map::Entry::Vacant(image) => {
-                                let loaded =
-                                    crate::image_bundle::import_image("docker", release_root, id)
-                                        .await?;
+                                let loaded = crate::image_bundle::import_image(
+                                    runtime.retained_archive.as_deref().unwrap_or(release_root),
+                                    id,
+                                )
+                                .await?;
                                 image.insert(loaded)
                             }
                         }
                     } else {
-                        runtime.pull_registry_image(reference, platform).await?;
-                        reference
+                        pulled = runtime.pull_registry_image(reference, platform).await?;
+                        &pulled
                     };
                     let metadata = inspect_prepared_image(target, platform).await?;
-                    let source = if bundled.is_some() {
-                        target
-                    } else {
-                        metadata["Id"]
-                            .as_str()
-                            .and_then(|id| {
-                                id.strip_prefix("sha256:")
-                                    .filter(|hash| {
-                                        hash.len() == 64
-                                            && hash.bytes().all(|b| b.is_ascii_hexdigit())
-                                    })
-                                    .map(|_| id)
-                            })
-                            .ok_or("Docker returned an invalid image ID")?
-                    };
+                    let source = metadata["Id"].as_str().ok_or("Missing Podman image ID")?;
                     entry.insert((source.to_owned(), image_fingerprint(&metadata)?))
                 }
             };
@@ -808,31 +810,39 @@ impl ComposeRuntime {
         &self,
         reference: &str,
         platform: Option<&str>,
-    ) -> Result<(), String> {
-        let mut pull = docker_command(false);
-        pull.args(["image", "pull"]);
+    ) -> Result<String, String> {
+        let mut pull = engine_command(false);
+        pull.args(["pull", "--quiet"]);
         if let Some(platform) = platform {
             pull.args(["--platform", platform]);
         }
-        pull.args(["--", reference]);
+        pull.args(["--", &format!("docker://{reference}")]);
         let result = engine_output(pull, Duration::from_secs(1800)).await;
-        result.map(|_| ()).map_err(|mut detail| {
+        let output = result.map_err(|mut detail| {
             for value in self.env.values().filter(|value| !value.is_empty()) {
                 detail = detail.replace(value, "[redacted]");
             }
             format!("Could not pull Compose release image: {detail}")
-        })
+        })?;
+        let value = std::str::from_utf8(&output)
+            .map_err(|_| "Invalid Podman pull result")?
+            .trim()
+            .trim_start_matches("sha256:");
+        if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Podman did not return a single pulled image ID".into());
+        }
+        Ok(value.to_owned())
     }
 
     fn prepared_alias(&self, service: &str, fingerprint: &str) -> String {
         format!(
-            "tako-compose/{}:{}-{fingerprint}",
+            "localhost/tako-compose/{}:{}-{fingerprint}",
             self.project,
             digest(service)
         )
     }
 
-    /// A private preparation outlives the Docker image cache. Validate its
+    /// A private preparation outlives the Podman image cache. Validate its
     /// aliases before use and re-create them only from the pinned bundle bytes.
     async fn ensure_bundled_images(
         &self,
@@ -862,15 +872,8 @@ impl ComposeRuntime {
             .retained_archive
             .clone()
             .ok_or("The retained release archive is required to restore a bundled Compose image")?;
-        let release = tokio::task::spawn_blocking(move || {
-            let release = tempfile::tempdir().map_err(|e| e.to_string())?;
-            (archive.extract)(&archive.path, release.path())?;
-            Ok::<_, String>(release)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
         for (id, services) in missing {
-            let engine_id = image_bundle::import_image("docker", release.path(), id).await?;
+            let engine_id = image_bundle::import_image(&archive, id).await?;
             let image = inspect_prepared_image(&engine_id, None).await?;
             let fingerprint = image_fingerprint(&image)?;
             for (service, alias) in services {
@@ -912,7 +915,7 @@ impl ComposeRuntime {
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{}-{service}", self.project));
             if self.is_ingress(service) {
-                let mut inspect = docker_command(true);
+                let mut inspect = docker_command();
                 inspect.args([
                     "image",
                     "inspect",
@@ -992,7 +995,7 @@ impl ComposeRuntime {
         }
         // Cleanup must work even when interpolation of a new configuration or
         // rotated secret fails. Select only this stable project's containers.
-        let mut list = docker_command(self.development);
+        let mut list = engine_command(self.development);
         list.args(["container", "ls", "--all", "--quiet", "--filter"])
             .arg(format!("label=com.docker.compose.project={}", self.project));
         let ids = engine_output(list, Duration::from_secs(15)).await?;
@@ -1005,7 +1008,7 @@ impl ComposeRuntime {
             return Err("Docker returned an invalid container ID".into());
         }
         if !ids.is_empty() {
-            let mut stop = docker_command(self.development);
+            let mut stop = engine_command(self.development);
             stop.args(["container", "stop", "--time", "10"]).args(ids);
             engine_output(stop, Duration::from_secs(60)).await?;
         }
@@ -1089,7 +1092,7 @@ fn bundled_image_id(reference: &str) -> Result<Option<String>, String> {
 }
 
 async fn tag_prepared_image(source: &str, alias: &str) -> Result<(), String> {
-    let mut tag = docker_command(false);
+    let mut tag = engine_command(false);
     tag.args(["image", "tag", "--", source, alias]);
     engine_output(tag, Duration::from_secs(30))
         .await
@@ -1097,14 +1100,34 @@ async fn tag_prepared_image(source: &str, alias: &str) -> Result<(), String> {
 }
 
 async fn inspect_prepared_image(reference: &str, platform: Option<&str>) -> Result<Value, String> {
-    let mut inspect = docker_command(false);
+    let mut inspect = engine_command(false);
     inspect.args(["image", "inspect", "--format", "{{json .}}"]);
-    if let Some(platform) = platform {
-        inspect.args(["--platform", platform]);
-    }
-    inspect.args(["--", reference]);
+    inspect.args(["--", reference.trim_start_matches("sha256:")]);
     let metadata = engine_output(inspect, Duration::from_secs(30)).await?;
-    serde_json::from_slice(&metadata).map_err(|_| "Docker returned invalid image metadata".into())
+    let mut image: Value =
+        serde_json::from_slice(&metadata).map_err(|_| "Podman returned invalid image metadata")?;
+    let id = image["Id"]
+        .as_str()
+        .or_else(|| image["ID"].as_str())
+        .ok_or("Missing Podman image ID")?
+        .trim_start_matches("sha256:");
+    if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Invalid Podman image ID".into());
+    }
+    image["Id"] = json!(id);
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        other => other,
+    };
+    let native = format!("linux/{arch}");
+    if image["Os"] != "linux"
+        || image["Architecture"] != arch
+        || platform.is_some_and(|p| p != native && !(arch == "arm64" && p == "linux/arm64/v8"))
+    {
+        return Err(format!("Compose requires a native {native} image"));
+    }
+    Ok(image)
 }
 
 fn image_fingerprint(metadata: &Value) -> Result<String, String> {
@@ -1114,7 +1137,7 @@ fn image_fingerprint(metadata: &Value) -> Result<String, String> {
         || !metadata["Architecture"].is_string()
         || !metadata["Os"].is_string()
     {
-        return Err("Docker image metadata is missing its runtime configuration".into());
+        return Err("Podman image metadata is missing its runtime configuration".into());
     }
     let identity = json!({
         "config":metadata["Config"], "rootfs":metadata["RootFS"],
@@ -1140,7 +1163,7 @@ async fn engine_output(mut command: Command, deadline: Duration) -> Result<Vec<u
             .map_err(|e| e.to_string())?;
     if !output.status.is_some_and(|status| status.success()) {
         return Err(format!(
-            "Docker command failed or timed out: {}",
+            "Container engine command failed or timed out: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
@@ -1179,14 +1202,9 @@ fn validate_model_with_mode(
     }
     let root = directory.canonicalize().map_err(|e| e.to_string())?;
     if !development {
-        validation::validate_resources(model, false, None)?;
-        validation::validate_resource_files(model, &root)?;
+        return validation::validate_source(model, &root, None);
     }
     for (name, service) in services {
-        if !development {
-            validation::validate_service(name, service)?;
-            validation::validate_image_only(name, service)?;
-        }
         for key in ["container_name", "network_mode", "profiles"] {
             if service.get(key).is_some() {
                 return Err(format!(
@@ -1213,9 +1231,9 @@ fn validate_model_with_mode(
                     let source = Path::new(source)
                         .canonicalize()
                         .map_err(|e| format!("Compose bind mount: {e}"))?;
-                    if (!development && volume["read_only"] != true) || !source.starts_with(&root) {
+                    if !source.starts_with(&root) {
                         return Err(format!(
-                            "Compose service '{name}': use named volumes for persistent data; bind mounts must be read-only files inside the app directory"
+                            "Compose service '{name}': bind mounts must remain inside the app directory"
                         ));
                     }
                 }
@@ -1386,7 +1404,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_mount_is_managed_and_preserves_service_environment_and_groups() {
+    fn shared_mount_is_managed_and_preserves_service_environment() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("compose.yaml"), "services: {}\n").unwrap();
         let runtime = ComposeRuntime::new(
@@ -1405,7 +1423,7 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir(directory.path().join("shared")).unwrap();
-        let mut service = json!({"environment":{"APP":"web"}, "volumes":[{"type":"volume", "source":"uploads", "target":"/uploads"}], "group_add":["123"]});
+        let mut service = json!({"environment":{"APP":"web"}, "volumes":[{"type":"volume", "source":"uploads", "target":"/uploads"}]});
         runtime.inject_shared_data(&mut service);
         assert_eq!(service["environment"]["APP"], "web");
         assert_eq!(
@@ -1418,15 +1436,9 @@ mod tests {
             runtime.env[TAKO_SHARED_DATA_DIR_ENV]
         );
         assert_eq!(service["volumes"][1]["bind"]["create_host_path"], false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let gid = std::fs::metadata(directory.path().join("shared"))
-                .unwrap()
-                .gid()
-                .to_string();
-            assert_eq!(service["group_add"], json!(["123", gid]));
-        }
+        // Rootless crun preserves the service account's supplementary groups
+        // at creation. Never copy host group IDs into the container namespace.
+        assert!(service.get("group_add").is_none());
         let development = render_development_override(
             &BTreeMap::from([("web".into(), "image".into())]),
             &BTreeMap::from([("web".into(), (1234, 8080))]),

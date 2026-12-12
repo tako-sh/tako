@@ -1,8 +1,25 @@
 #!/bin/sh
-# Exercise the native app identity against a real production preparation.
+# Exercise private service discovery and the production preparation boundary.
 set -eu
 test "$(id -u)" = 0
 test "$#" = 0
+# A real application request has to traverse Aardvark, the namespace relay
+# and a current service placement. The normal web healthcheck uses localhost.
+runtime="/run/user/$(id -u tako)"
+runuser -u tako -- env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" sh -eu <<'CHECK_RELAY'
+web=$(podman ps --filter label=sh.tako.compose.service=web --format '{{.ID}}' | head -n1)
+test -n "$web"
+podman exec "$web" bun -e '
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      const response = await fetch("http://bun-redis.production.tako/health", {signal: AbortSignal.timeout(1500)});
+      if (response.ok && await response.text() === "ok") process.exit(0);
+    } catch {}
+    await Bun.sleep(500);
+  }
+  throw new Error("private Podman service did not respond");
+'
+CHECK_RELAY
 app=bun-redis/production
 root="/opt/tako/apps/$app"
 release=$(readlink -f "$root/current")

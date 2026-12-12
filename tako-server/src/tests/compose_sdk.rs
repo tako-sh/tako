@@ -159,7 +159,7 @@ async fn container(runtime: &ComposeRuntime, service: &str) -> String {
 }
 
 async fn exec(id: &str, script: &str) -> (bool, String) {
-    let output = tokio::process::Command::new("docker")
+    let output = tokio::process::Command::new("podman")
         .args(["exec", id, "sh", "-c", script])
         .output()
         .await
@@ -171,7 +171,7 @@ async fn exec(id: &str, script: &str) -> (bool, String) {
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose with shared host/container loopback and project paths"]
+#[ignore = "requires a Compose image builder and a rootless Podman runtime on the test host"]
 async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotation() {
     let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
     let data = crate::release::ensure_app_runtime_data_dirs(dir.path(), APP).unwrap();
@@ -227,11 +227,13 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
     struct Cleanup(ComposeRuntime);
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            let _ = self
-                .0
-                .command(false)
-                .into_std()
-                .args(["down", "--volumes", "--remove-orphans"])
+            let _ = StdCommand::new("podman")
+                .args([
+                    "rm",
+                    "--force",
+                    "--filter",
+                    &format!("label=sh.tako.compose.project={}", self.0.project),
+                ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -288,12 +290,13 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
     assert_eq!(
         exec(
             &worker,
-            "test -S /run/tako/internal.sock && printenv TAKO_APP_NAME"
+            "test -S /run/tako/internal.sock && test -S /run/tako/db.sock && printenv TAKO_APP_NAME"
         )
         .await,
         (true, APP.to_string())
     );
     assert!(!exec(&worker, "printenv PORT").await.0);
+    assert!(!exec(&plain, "test -S /run/tako/db.sock").await.0);
     assert!(!exec(&plain, "printenv TAKO_BOOTSTRAP_DATA").await.0);
     assert!(!exec(&plain, "printenv TAKO_COMPOSE_SERVICE").await.0);
     assert!(exec(&web, "echo kept > /tako/data/marker").await.0);
@@ -348,6 +351,7 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
     // which keep matching the stored token.
     server.app_manager.shutdown_all().await;
     server.workflows.shutdown_all(Duration::from_secs(1)).await;
+    server.stop_databases().await;
     drop(server);
     let restarted = state(dir.path()).await;
     restarted.restore_from_state_store().await.unwrap();
@@ -387,4 +391,71 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
     ));
     assert!(!socket_root.join(&runtime.project).exists());
     assert_eq!(restarted.state_store.get_compose_token(APP).unwrap(), None);
+}
+
+#[tokio::test]
+async fn sdk_bootstrap_carries_sql_and_kv_but_no_server_owned_tokens() {
+    use tako_core::{DatabaseBinding, DatabaseEngine};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = state(dir.path()).await;
+    let mut config = AppConfig {
+        name: "sdk".into(),
+        environment: "production".into(),
+        launch: crate::instances::AppLaunch::Compose,
+        compose: Some(tako_core::compose::ComposeConfig {
+            file: "compose.yaml".into(),
+            services: serde_json::from_value(serde_json::json!({
+                "web": {"sdk": true},
+                "plain": {"sdk": false}
+            }))
+            .unwrap(),
+        }),
+        ..Default::default()
+    };
+    config.env_vars.insert(
+        crate::release::TAKO_APP_DATA_DIR_ENV.into(),
+        dir.path().display().to_string(),
+    );
+    for (name, engine) in [
+        ("main", DatabaseEngine::Sqlite),
+        ("sessions", DatabaseEngine::Kv),
+        (tako_core::WORKFLOWS_BINDING, DatabaseEngine::Sqlite),
+        (tako_core::CHANNEL_REPLAY_BINDING, DatabaseEngine::Sqlite),
+    ] {
+        config.databases.insert(
+            name.into(),
+            crate::state_store::AppDatabase {
+                binding: DatabaseBinding {
+                    name: "example".into(),
+                    server: "local".into(),
+                    peer_key: None,
+                    engine,
+                },
+                token: format!("{name}-token"),
+            },
+        );
+    }
+    server.prepare_container_sdk(&mut config).unwrap();
+    let sdk = crate::compose_runtime::sdk_runtime(&config).unwrap();
+    let data: Value = serde_json::from_str(&sdk.envelope).unwrap();
+    assert_eq!(
+        data["databases"],
+        serde_json::json!({
+            "main": {"url":"unix:///run/tako/db.sock", "authToken":"main-token"}
+        })
+    );
+    assert_eq!(
+        data["kv"],
+        serde_json::json!({"sessions":{"token":"sessions-token"}})
+    );
+    assert!(sdk.socket_dir.join("db.sock").exists());
+    assert!(sdk.socket_dir.join("internal.sock").exists());
+
+    config.compose.as_mut().unwrap().services.remove("web");
+    server.prepare_container_sdk(&mut config).unwrap();
+    assert!(config.sdk_socket_dir.is_none());
+    assert!(crate::compose_runtime::sdk_runtime(&config).is_none());
+    server.retire_sdk_socket(APP).await;
+    server.stop_databases().await;
 }

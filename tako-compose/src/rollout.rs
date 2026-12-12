@@ -24,6 +24,7 @@ impl ComposeRuntime {
             return Err("Production rollout requested for a development project".into());
         }
         let (mut runtime, images) = self.prepared()?;
+        crate::podman::check_runtime().await?;
         if let Some(network) = &runtime.native_network {
             network.ensure_bridge().await?;
         }
@@ -44,6 +45,11 @@ impl ComposeRuntime {
                         .await?
                 }
             };
+            if runtime.prepared_alias(name, &crate::image_fingerprint(&image)?) != images[name] {
+                return Err(format!(
+                    "Prepared image for Compose service '{name}' changed after preparation"
+                ));
+            }
             let id = image["Id"].as_str().ok_or("Prepared image has no ID")?;
             if runtime.is_ingress(name) {
                 let port = crate::http_port(
@@ -59,9 +65,8 @@ impl ComposeRuntime {
                 .into_iter()
                 .flat_map(|v| v.keys())
             {
-                // Docker matches image VOLUME declarations by exact target. A
-                // mount on the parent directory still permits an automatically
-                // created anonymous child volume, which replacement would lose.
+                // Require exact image VOLUME coverage. A parent mount alone
+                // does not express whether the child data should persist.
                 let covered = service["volumes"]
                     .as_array()
                     .into_iter()
@@ -93,6 +98,12 @@ impl ComposeRuntime {
         for (service, id) in creation_images {
             plan.model["services"][service]["image"] = Value::String(id);
         }
+        // Render every service before changing running containers.
+        for service in &plan.services {
+            let model = plan.container_model(service, 0, &runtime)?;
+            crate::podman::Create::new(&runtime, &model, &service.generation(0))?;
+        }
+        crate::podman::ensure_resources(&runtime.project, &plan.model).await?;
         let before = self.containers().await?;
         Ok(Rollout {
             runtime,
@@ -195,10 +206,7 @@ impl Rollout {
                     }
                 }
                 if !(candidate.running() || (service.completed && candidate.completed())) {
-                    let model = self.plan.container_model(service, slot, &self.runtime)?;
-                    self.runtime
-                        .start_service(&model, &candidate.generation)
-                        .await?;
+                    self.runtime.start_container(&candidate.id).await?;
                 }
                 candidate = inspect_container(&candidate.id, false)
                     .await?

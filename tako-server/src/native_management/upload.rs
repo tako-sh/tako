@@ -1,11 +1,37 @@
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-use tokio::io::AsyncWriteExt;
+use tokio_util::io::StreamReader;
 
 use super::*;
 
 static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+// Publication copies from private staging into the retained store. Account
+// for both copies until publication or cancellation releases the upload slot.
+static RESERVED_BYTES: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+struct Reservation(u64);
+
+impl Reservation {
+    fn acquire(root: &Path, staging: &Path, size: u64) -> Result<Self, String> {
+        let mut total = RESERVED_BYTES.lock();
+        let bytes = 2 * size;
+        if crate::operations::available_bytes(root)? < *total + bytes
+            || crate::operations::available_bytes(staging)? < *total / 2 + size
+        {
+            return Err("Insufficient disk space for release images".into());
+        }
+        *total += bytes;
+        Ok(Self(bytes))
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        *RESERVED_BYTES.lock() -= self.0;
+    }
+}
 
 pub(super) struct Metadata {
     pub app: String,
@@ -16,17 +42,20 @@ pub(super) struct Metadata {
 
 impl Metadata {
     pub fn parse(headers: &hyper::HeaderMap) -> Result<Self, &'static str> {
-        let get = |name| header(headers, name).ok_or("Invalid artifact metadata");
+        let get = |name| header(headers, name).ok_or("Invalid image metadata");
+        if get("content-type")? != tako_core::RELEASE_IMAGES_MEDIA_TYPE {
+            return Err("Expected a Tako image release");
+        }
         let metadata = Self {
             app: get("x-tako-app")?.into(),
             version: get("x-tako-version")?.into(),
-            size: get("x-tako-artifact-size")?
+            size: get("x-tako-images-size")?
                 .parse()
-                .map_err(|_| "Invalid artifact size")?,
-            sha256: get("x-tako-artifact-sha256")?.into(),
+                .map_err(|_| "Invalid image size")?,
+            sha256: get("x-tako-images-sha256")?.into(),
         };
-        if metadata.size == 0 || metadata.size > tako_core::MAX_RELEASE_ARTIFACT_BYTES {
-            return Err("Artifact size exceeds quota");
+        if metadata.size == 0 || metadata.size > tako_core::MAX_RELEASE_IMAGES_BYTES {
+            return Err("Image size exceeds quota");
         }
         if metadata.sha256.len() != 64
             || !metadata
@@ -34,16 +63,16 @@ impl Metadata {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
-            return Err("Invalid artifact digest");
+            return Err("Invalid image digest");
         }
-        crate::release::validate_app_name(&metadata.app).map_err(|_| "Invalid artifact app")?;
+        crate::release::validate_app_name(&metadata.app).map_err(|_| "Invalid image app")?;
         crate::release::validate_release_version(&metadata.version)
-            .map_err(|_| "Invalid artifact version")?;
+            .map_err(|_| "Invalid image version")?;
         Ok(metadata)
     }
 
     pub fn auth_body(&self) -> Vec<u8> {
-        tako_core::release_artifact_upload_auth_body(
+        tako_core::release_images_upload_auth_body(
             &self.app,
             &self.version,
             self.size,
@@ -52,18 +81,11 @@ impl Metadata {
     }
 }
 
-struct UploadFile(PathBuf);
-impl Drop for UploadFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 pub(super) async fn receive<B, Check>(
     state: Arc<ServerState>,
     scope: AppEnv,
     metadata: Metadata,
-    mut body: B,
+    body: B,
     dispatch: Option<crate::native_management_ownership::NativeDispatchGuard>,
     recheck: Check,
 ) -> HttpResponse
@@ -78,7 +100,7 @@ where
     let Ok(slot) = UPLOAD_SLOTS.try_acquire() else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Artifact upload capacity exhausted",
+            "Image upload capacity exhausted",
         );
     };
     let data_dir = &state.runtime_config().data_dir;
@@ -86,76 +108,122 @@ where
     if confined_directory(&upload_dir).is_err() || std::fs::create_dir_all(&upload_dir).is_err() {
         return error(StatusCode::BAD_REQUEST, "Upload directory unavailable");
     }
-    let temp_path = upload_dir.join(format!("native-{}.tar.zst", nanoid::nanoid!(24)));
-    let file = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temp_path)
+    let slot = match Reservation::acquire(data_dir, &upload_dir, metadata.size) {
+        Ok(reservation) => (slot, reservation),
+        Err(reason) => return error(StatusCode::INSUFFICIENT_STORAGE, &reason),
+    };
+    let staging = match tempfile::Builder::new()
+        .prefix("images-")
+        .tempdir_in(&upload_dir)
     {
-        Ok(file) => file,
+        Ok(dir) => dir,
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Upload unavailable"),
     };
-    let temp = UploadFile(temp_path);
-    let mut file = tokio::fs::File::from_std(file);
     let mut received = 0_u64;
-    let timeout = tako_core::release_artifact_upload_timeout(metadata.size);
+    let timeout = tako_core::release_images_upload_timeout(metadata.size);
     let body_received = tokio::time::timeout(timeout, async {
-        let mut digest = Sha256::new();
-        // Empty frames don't count as progress toward the declared length.
-        let mut idle_deadline = tokio::time::Instant::now() + BODY_TIMEOUT;
-        while let Some(frame) = tokio::time::timeout_at(idle_deadline, body.frame())
-            .await
-            .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "Artifact upload stalled"))?
-        {
-            let frame = frame.map_err(|err| {
-                tracing::debug!(%err, "Failed to read artifact body");
-                (StatusCode::BAD_REQUEST, "Artifact upload interrupted")
-            })?;
-            let Ok(data) = frame.into_data() else {
-                continue;
-            };
-            if data.is_empty() {
-                continue;
-            }
-            if data.len() as u64 > metadata.size - received {
-                return Err((StatusCode::BAD_REQUEST, "Artifact exceeds declared size"));
-            }
-            file.write_all(&data).await.map_err(|err| {
-                tracing::error!(%err, "Failed to write artifact file");
-                (StatusCode::INTERNAL_SERVER_ERROR, "Artifact write failed")
-            })?;
-            received += data.len() as u64;
-            digest.update(&data);
-            idle_deadline = tokio::time::Instant::now() + BODY_TIMEOUT;
-        }
-        if received != metadata.size {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "Artifact ended before declared size",
-            ));
-        }
-        if hex::encode(digest.finalize()) != metadata.sha256 {
-            return Err((StatusCode::BAD_REQUEST, "Artifact SHA-256 mismatch"));
-        }
-        file.flush().await.map_err(|err| {
-            tracing::error!(%err, "Failed to flush artifact file");
-            (StatusCode::INTERNAL_SERVER_ERROR, "Artifact flush failed")
-        })
+        let size = metadata.size;
+        let expected = metadata.sha256.as_str();
+        // Empty and trailer frames do not count as progress. Keep the idle
+        // deadline independent from the overall upload time limit.
+        let stream = futures_util::stream::try_unfold(
+            (body, &mut received, Sha256::new()),
+            |(mut body, received, mut digest)| async move {
+                let deadline = tokio::time::Instant::now() + BODY_TIMEOUT;
+                while let Some(frame) = tokio::time::timeout_at(deadline, body.frame())
+                    .await
+                    .map_err(|_| io::Error::new(ErrorKind::TimedOut, "Image upload stalled"))?
+                {
+                    let frame = frame.map_err(|err| {
+                        tracing::debug!(%err, "Failed to read image body");
+                        io::Error::new(ErrorKind::InvalidData, "Image upload interrupted")
+                    })?;
+                    let Ok(data) = frame.into_data() else {
+                        continue;
+                    };
+                    if data.is_empty() {
+                        continue;
+                    }
+                    if data.len() as u64 > size - *received {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "Image exceeds declared size",
+                        ));
+                    }
+                    *received += data.len() as u64;
+                    digest.update(&data);
+                    return Ok(Some((data, (body, received, digest))));
+                }
+                if *received != size {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "Image ended before declared size",
+                    ));
+                }
+                if hex::encode(digest.finalize()) != expected {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "Image SHA-256 mismatch",
+                    ));
+                }
+                Ok(None)
+            },
+        );
+        tako_compose::image_bundle::transfer::receive(
+            StreamReader::new(Box::pin(stream)),
+            &staging,
+            &metadata.app,
+            &metadata.version,
+            metadata.size,
+        )
+        .await
     })
     .await
-    .unwrap_or(Err((
-        StatusCode::REQUEST_TIMEOUT,
-        "Artifact upload deadline exceeded",
-    )));
-    if let Err((status, reason)) = body_received {
-        return error(
-            status,
-            &format!("{reason} ({received} of {} bytes received)", metadata.size),
-        );
-    }
-    drop(file);
+    .unwrap_or_else(|_| {
+        Err(io::Error::new(
+            ErrorKind::TimedOut,
+            "Image upload deadline exceeded",
+        ))
+    });
+    let pending = match body_received {
+        Ok(images) => images,
+        Err(err) => {
+            let status = match err.kind() {
+                ErrorKind::TimedOut => StatusCode::REQUEST_TIMEOUT,
+                ErrorKind::InvalidData | ErrorKind::UnexpectedEof => StatusCode::BAD_REQUEST,
+                _ => {
+                    tracing::error!(%err, "Failed to stage release images");
+                    return error(StatusCode::INTERNAL_SERVER_ERROR, "Image staging failed");
+                }
+            };
+            return error(
+                status,
+                &format!("{err} ({received} of {} bytes received)", metadata.size),
+            );
+        }
+    };
+    // Hashing and decompressing layers can be expensive. Keep the upload slot
+    // through verification without serializing unrelated management requests.
+    let drain = state.drain_flag();
+    let (staging, slot) = match tokio::task::spawn_blocking(move || {
+        crate::app_command::load_release_manifest(staging.path()).map_err(|reason| {
+            tracing::debug!(%reason, "Invalid release manifest");
+            "Invalid release manifest".to_string()
+        })?;
+        pending.verify(staging.path(), &drain)?;
+        Ok::<_, String>((staging, slot))
+    })
+    .await
+    {
+        Ok(Ok(result)) => result,
+        Ok(Err(reason)) => return error(StatusCode::BAD_REQUEST, &reason),
+        Err(_) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Image verification failed",
+            );
+        }
+    };
     match tokio::spawn(async move {
         let guard = state.management_lock.clone().lock_owned().await;
         if state.is_draining() {
@@ -173,9 +241,9 @@ where
             version: metadata.version.clone(),
         };
         if authorize_command(&state, &permissions, Some(&scope), &command).is_err() {
-            return error(StatusCode::FORBIDDEN, "Artifact destination denied");
+            return error(StatusCode::FORBIDDEN, "Image destination denied");
         }
-        // Blocking extraction retains both the guard and temporary file if its waiter is dropped.
+        // Blocking publication retains both the guard and private directory if its waiter is dropped.
         tokio::task::spawn_blocking(move || {
             let _dispatch = dispatch;
             let _slot = slot;
@@ -185,28 +253,31 @@ where
                     .join("shared/logs"),
             )
             .is_err()
-                || archive::validate(&temp.0).is_err()
             {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    "Artifact archive violates upload limits",
-                );
+                return error(StatusCode::BAD_REQUEST, "Invalid image release destination");
             }
             if state.is_draining() {
                 return error(StatusCode::SERVICE_UNAVAILABLE, "Server is draining");
             }
-            match state.store_uploaded_release_artifact(&metadata.app, &metadata.version, &temp.0) {
+            match state.store_uploaded_release_images(
+                &metadata.app,
+                &metadata.version,
+                staging.path(),
+            ) {
                 Ok(plan) => json_response(StatusCode::OK, &tako_core::Response::ok(plan)),
-                Err(_) => error(StatusCode::BAD_REQUEST, "Artifact extraction failed"),
+                Err(reason) => {
+                    tracing::debug!(%reason, "Image publication failed");
+                    error(StatusCode::BAD_REQUEST, "Image publication failed")
+                }
             }
         })
         .await
-        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Artifact worker failed"))
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Image worker failed"))
     })
     .await
     {
         Ok(response) => response,
-        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Artifact worker failed"),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Image worker failed"),
     }
 }
 

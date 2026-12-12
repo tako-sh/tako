@@ -37,7 +37,7 @@ impl crate::ServerState {
         // operator stopped, even ones the new release removes. Only the
         // configuration committed below drops services that no longer exist.
         // SDK containers need the group's token and socket before they start.
-        if let Err(error) = self.prepare_compose_sdk(&mut config) {
+        if let Err(error) = self.prepare_container_sdk(&mut config) {
             return Response::error(error);
         }
         let runtime = match crate::compose_runtime::for_config(&config) {
@@ -173,8 +173,6 @@ impl crate::ServerState {
             self.state_store
                 .commit_deployment(&config, &routes, ssl.as_ref(), schedule_revision)
                 .map_err(|e| format!("Could not commit Compose deployment: {e}"))?;
-            self.databases
-                .apply_bindings(&app_name, &[&config.databases]);
             self.channel_credentials_generation
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             Ok(())
@@ -298,10 +296,14 @@ impl crate::ServerState {
         if let Err(error) = rollout.finish().await {
             cleanup_errors.push(error);
         }
-        if config.compose_socket_dir.is_none() {
+        // Requests admitted before the traffic switch still need the old
+        // SQL and KV grants until their containers have drained.
+        self.databases
+            .apply_bindings(&app_name, &[&config.databases]);
+        if config.sdk_socket_dir.is_none() {
             // No SDK container of this release, or of its retired
             // predecessors, still uses the group's socket.
-            self.retire_compose_socket(&app_name).await;
+            self.retire_sdk_socket(&app_name).await;
         }
         let cleanup_error = (!cleanup_errors.is_empty()).then(|| cleanup_errors.join("; "));
         app.set_state(if config.stopped {
@@ -421,20 +423,19 @@ impl crate::ServerState {
         }
     }
 
-    /// Give a group with `sdk: true` services its token and pinned internal
-    /// socket. The token is created by the first deploy with an SDK service
-    /// and committed with it; later deploys reuse it.
-    pub(crate) fn prepare_compose_sdk(&self, config: &mut AppConfig) -> Result<(), String> {
+    /// Only SDK containers receive the read-only mount. Compose also needs
+    /// a persistent token, so an unchanged service can survive a rollout.
+    pub(crate) fn prepare_container_sdk(&self, config: &mut AppConfig) -> Result<(), String> {
         if !config
             .compose
             .as_ref()
-            .is_some_and(|compose| compose.has_sdk_services())
+            .map_or(config.container_options.sdk, |c| c.has_sdk_services())
         {
-            config.compose_socket_dir = None;
+            config.sdk_socket_dir = None;
             return Ok(());
         }
         let app = config.deployment_id();
-        if config.compose_token.is_none() {
+        if config.compose.is_some() && config.compose_token.is_none() {
             let stored = self
                 .state_store
                 .get_compose_token(&app)
@@ -444,22 +445,28 @@ impl crate::ServerState {
                 None => generate_compose_token()?,
             });
         }
-        let data = config
-            .env_vars
-            .get(crate::release::TAKO_APP_DATA_DIR_ENV)
-            .ok_or("Compose requires an app data directory")?;
-        let project = tako_compose::production_project(std::path::Path::new(data));
-        let directory =
-            crate::compose_runtime::prepare_socket_dir(&self.runtime.data_dir, &project)?;
-        self.workflows
-            .start_pinned_socket(&app, &directory.join(tako_compose::SDK_SOCKET_FILE), 0o666)
-            .map_err(|e| format!("Could not start the Compose internal socket: {e}"))?;
-        config.compose_socket_dir = Some(directory);
+        config.sdk_socket_dir = Some(self.prepare_sdk_socket(&app)?);
         Ok(())
     }
 
-    /// Stop a group's pinned socket and remove its directory.
-    pub(crate) async fn retire_compose_socket(&self, app: &str) {
+    /// The parent is accessible only to Tako. Inside the container an
+    /// arbitrary image UID may connect, but cannot replace either socket.
+    pub(crate) fn prepare_sdk_socket(&self, app: &str) -> Result<std::path::PathBuf, String> {
+        let data = crate::release::app_runtime_data_paths(&self.runtime.data_dir, app);
+        let project = tako_compose::production_project(&data.app);
+        let directory =
+            crate::compose_runtime::prepare_socket_dir(&self.runtime.data_dir, &project)?;
+        self.workflows
+            .start_pinned_socket(app, &directory.join(tako_compose::SDK_SOCKET_FILE), 0o666)
+            .map_err(|e| format!("Could not start the app internal socket: {e}"))?;
+        self.databases
+            .start_app_socket(app, &directory)
+            .map_err(|e| format!("Could not start the app SQL socket: {e}"))?;
+        Ok(directory)
+    }
+
+    pub(crate) async fn retire_sdk_socket(&self, app: &str) {
+        self.databases.stop_app_socket(app);
         if let Some(path) = self.workflows.stop_pinned_socket(app).await
             && let Some(directory) = path.parent()
         {

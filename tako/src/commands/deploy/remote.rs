@@ -206,18 +206,18 @@ async fn prepare_deploy_metadata(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn upload_release_artifact(
+async fn upload_release_images(
     client: &mut ManagementClient,
     config: &DeployConfig,
     server_name: &str,
-    archive_path: &Path,
-    archive_size_bytes: u64,
+    staging_dir: &Path,
+    upload_size_bytes: u64,
     upload_plan: ReleaseUploadPlan,
     use_spinner: bool,
     task_tree: Option<&DeployTaskTreeController>,
 ) -> Result<ReleaseUploadPlan, Box<dyn std::error::Error + Send + Sync>> {
     if !upload_plan.upload_required {
-        tracing::debug!("Release already exists, skipping artifact upload");
+        tracing::debug!("Release already exists, skipping image upload");
         if let Some(task_tree) = task_tree {
             task_tree.skip_deploy_step(server_name, "uploading", "cached");
         }
@@ -225,10 +225,10 @@ async fn upload_release_artifact(
     }
 
     let upload_timer = output::timed(&format!(
-        "Upload artifact ({})",
-        format_size(archive_size_bytes)
+        "Upload images ({})",
+        format_size(upload_size_bytes)
     ));
-    let upload_detail = Some(format_size(archive_size_bytes));
+    let upload_detail = Some(format_size(upload_size_bytes));
     let result = if let Some(task_tree) = task_tree {
         run_task_tree_deploy_step_with_detail(
             task_tree,
@@ -237,11 +237,11 @@ async fn upload_release_artifact(
             upload_detail,
             async {
                 let response = client
-                    .upload_release_artifact(&config.app_name, &config.version, archive_path)
+                    .upload_release_images(&config.app_name, &config.version, staging_dir)
                     .await?;
                 management_http::parse_ok_data::<ReleaseUploadPlan>(
                     response,
-                    "release artifact upload",
+                    "release image upload",
                 )
             },
         )
@@ -249,9 +249,9 @@ async fn upload_release_artifact(
     } else {
         run_deploy_step("Uploading…", "Uploaded", use_spinner, async {
             let response = client
-                .upload_release_artifact(&config.app_name, &config.version, archive_path)
+                .upload_release_images(&config.app_name, &config.version, staging_dir)
                 .await?;
-            management_http::parse_ok_data::<ReleaseUploadPlan>(response, "release artifact upload")
+            management_http::parse_ok_data::<ReleaseUploadPlan>(response, "release image upload")
         })
         .await
     };
@@ -510,7 +510,7 @@ pub(super) async fn deploy_to_server(
     config: &DeployConfig,
     server_name: &str,
     server: &crate::config::ServerEntry,
-    archive_path: &Path,
+    staging_dir: &Path,
     target_label: &str,
     use_spinner: bool,
     task_tree: Option<DeployTaskTreeController>,
@@ -523,8 +523,13 @@ pub(super) async fn deploy_to_server(
     let mut client = ManagementClient::for_server(server)
         .await
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-    let archive_size_bytes = std::fs::metadata(archive_path)?.len();
-    tracing::debug!("Archive size: {}", format_size(archive_size_bytes));
+    let upload_size_bytes = tako_compose::image_bundle::transfer::prepare(
+        staging_dir,
+        &config.app_name,
+        &config.version,
+    )?
+    .size;
+    tracing::debug!("Image upload size: {}", format_size(upload_size_bytes));
 
     let upload_plan = prepare_release_upload_plan(&mut client, config)
         .await
@@ -534,12 +539,12 @@ pub(super) async fn deploy_to_server(
     let mut release_start_attempted = false;
 
     let result = async {
-        let uploaded_plan = upload_release_artifact(
+        let uploaded_plan = upload_release_images(
             &mut client,
             config,
             server_name,
-            archive_path,
-            archive_size_bytes,
+            staging_dir,
+            upload_size_bytes,
             upload_plan,
             use_spinner,
             task_tree.as_ref(),

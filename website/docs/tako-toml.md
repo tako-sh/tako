@@ -42,13 +42,13 @@ App names are DNS-compatible. They use lowercase letters, numbers, and hyphens, 
 | Field       | Type     | Purpose                                                                                                                                                                                                                                                                                     |
 | ----------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`      | string   | Stable app identity. Must be DNS-friendly lowercase letters, numbers, and hyphens.                                                                                                                                                                                                          |
-| `runtime`   | string   | Build and development adapter. Use `bun`, `node`, or `go` without a version suffix. Node production uses a container or Compose.                                                                                                                                                            |
+| `runtime` | string | Select `bun`, `node`, `go`, or `rust` for a generated production image. |
 | `preset`    | string   | Runtime-local preset alias such as `vite`, `tanstack-start`, or `nextjs`.                                                                                                                                                                                                                   |
-| `main`      | string   | Entrypoint override. Native releases require a file path relative to the app directory.                                                                                                                                                                                                     |
+| `main` | string | Entrypoint override. For Rust, use the Cargo binary name. |
 | `app_root`  | string   | JS channels, presence, stores, and workflows root, relative to `tako.toml`. Defaults to `src`; use `.` for root-level files.                                                                                                                                                                |
 | `schemas`   | string[] | External `tako-schema.json` files or HTTP(S) URLs. File paths are relative to `tako.toml` and may refer to sibling apps with `..`. Defaults to `[]`. `tako gen` compiles them into native types. Remote sources are pinned in `tako-schema.lock`; refresh with `tako gen --update-schemas`. |
 | `dev`       | array    | Custom `tako dev` command. Overrides preset and runtime defaults unless a CLI command is passed.                                                                                                                                                                                            |
-| `start`     | array    | Native deploy start command for prebuilt artifacts.                                                                                                                                                                                                                                         |
+| `start` | array | Program and arguments to start in a generated image. |
 | `assets`    | array    | Additional asset directories merged into deployed `public/`.                                                                                                                                                                                                                                |
 | `container` | string   | Container file path for container releases.                                                                                                                                                                                                                                                 |
 | `release`   | string   | One-shot command run on the leader server before rolling update.                                                                                                                                                                                                                            |
@@ -57,11 +57,11 @@ App names are DNS-compatible. They use lowercase letters, numbers, and hyphens, 
 
 `[container_options]` supports `port` (default 3000), `sdk` (default true), `health_path` (default `/status`), optional `health_host` for plain images, `data_dir` (default `/tako/data`), optional `user = { uid = 1000, gid = 1000 }`, `secret_env = ["DATABASE_URL"]`, `command = ["arg"]`, and `entrypoint = "/program"`. Paths must be absolute, non-root paths without parent traversal. Options require `container` or `image`. See [Container releases](/docker/).
 
-`[compose]` accepts only `file`, inside the app directory. A Compose project is an application group; services with `x-tako` are apps, and services without it remain ordinary Docker services. Put per-app routes in `services.<name>.x-tako.envs.<environment>` in Compose, using `route` or `routes` and optional `source_ip`. Group environments in `tako.toml` keep deployment settings and cannot define routes. Tako infers app ports from Compose exposure or image `EXPOSE` and uses Docker health checks. Each environment targets one server. See [Docker Compose](/docker-compose/) for networking, volumes, and update behavior.
+`[compose]` accepts only `file`, inside the app directory. A Compose project is an application group; services with `x-tako` are apps, and services without it remain ordinary services. Put per-app routes in `services.<name>.x-tako.envs.<environment>` in Compose, using `route` or `routes` and optional `source_ip`. Group environments in `tako.toml` keep deployment settings and cannot define routes. Tako infers app ports from Compose exposure or image `EXPOSE` and uses Docker health checks. Each environment targets one server. See [Docker Compose](/docker-compose/) for networking, volumes, and update behavior.
 
-With `container`, `image`, or `[compose]`, the image or Compose service defines the startup command. `[build].include` selects app-relative files for the release, including Compose runtime mounts and proxy-served `public/` assets. Other build settings, `main`, `start`, and `assets` are invalid. For `container` and `image`, `tako dev` uses a CLI command override, the dev command, or runtime/preset dev defaults. For `[compose]`, `tako dev` builds and starts the Compose stack; configure commands and source mounts in Compose instead of a native dev command.
+With `container`, `image`, or `[compose]`, the image or Compose service defines the startup command. Include all required files in each image.
 
-`start` is for native artifacts such as compiled binaries. The first item identifies an artifact-relative executable. The remaining items are passed as literal arguments. The process must still use a Tako SDK listener so fd 3 bootstrap, fd 4 readiness, secrets, storage bindings, and health checks work.
+For generated images, `start` selects a program inside the image. Specify each argument separately.
 
 ## Routes And Environments
 
@@ -99,7 +99,7 @@ route = "app.example.com"
 
 `idle_timeout` must be greater than zero and defaults to 300 seconds. `ssl` defaults to `letsencrypt` and can be `cloudflare`. `source_ip` can be omitted or set to `auto`, `direct`, `cloudflare-proxy`, or `trusted-proxy`.
 
-Environment-level `release` overrides the top-level release hook. Native hooks use a packaged executable or a Bun module that exports a function. An empty string clears an inherited top-level command for that environment.
+Environment-level `release` overrides the top-level hook. Use an empty string to disable the hook in one environment. See [Release commands](/deployment/#release-commands).
 
 ## Variables
 
@@ -214,7 +214,7 @@ backup = "private_backups"
 | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `backup` | Private S3 storage resource that receives the database's encrypted continuous backups, instead of the deploying environment's `backup.storage`. It must use provider `s3` and no `public_base_url`. Without either, the database is not backed up; removing them and deploying stops its backups. |
 
-`id`, `server`, and `access` are rejected: run `tako db list` to see where databases live. Binding and database names start with a lowercase letter and contain lowercase letters, digits, `-`, and `_`, at most 63 characters. SQL migrations live in `migrations/` (see [Migrations](/databases/#migrations)). Container and Compose releases cannot expose app SQL bindings. See [Databases](/databases/).
+`id`, `server`, and `access` are rejected: run `tako db list` to see where databases live. Binding and database names start with a lowercase letter and contain lowercase letters, digits, `-`, and `_`, at most 63 characters. SQL migrations live in `migrations/` (see [Migrations](/databases/#migrations)). Production SQL bindings require the SDK. In Compose, enable it with `x-tako.sdk: true` on each service that needs access. See [Databases](/databases/).
 
 ## Channel replay
 
@@ -253,7 +253,7 @@ backup = "private_backups"
 
 Development uses `[envs.development].kv` when it is set; otherwise it binds every `kv` name used by any environment, taking the store from the first environment in name order. `tako dev` and `tako run` serve those stores from `.tako/data/kv/<store-name>/`.
 
-`[kv.<name>]` is optional and has one field, `backup`: the private S3 storage resource that receives the store's encrypted snapshots, instead of the deploying environment's `backup.storage`, with the same rules as `[db.<name>].backup`. A name cannot have both a `[db.<name>]` and a `[kv.<name>]` table. `tako kv delete` removes a deleted store's bindings and `[kv.<name>]` table and preserves the rest of the file. Container and Compose releases cannot bind KV stores yet. See [KV stores](/kv/).
+`[kv.<name>]` is optional and has one field, `backup`: the private S3 storage resource that receives the store's encrypted snapshots, instead of the deploying environment's `backup.storage`, with the same rules as `[db.<name>].backup`. A name cannot have both a `[db.<name>]` and a `[kv.<name>]` table. `tako kv delete` removes a deleted store's bindings and `[kv.<name>]` table and preserves the rest of the file. Production KV bindings require the SDK. In Compose, enable it with `x-tako.sdk: true` on each service that needs access. See [KV stores](/kv/).
 
 ## Backups
 
@@ -296,13 +296,13 @@ retention = "184d"
 run = ["./worker", "email"]
 ```
 
-For native releases, `run` identifies a packaged executable relative to the app directory. Tako passes each remaining item as a literal argument. Container releases support one workflow command executed in the image.
+For an image worker, `run` names a program in the image followed by literal arguments.
 
 `retention` controls when finished workflow runs and their saved steps become eligible for cleanup. It defaults to `"184d"`, covering six calendar months; set `"forever"` to keep them. Use a positive whole number followed by `s`, `m`, `h`, or `d`, such as `"1h"` or `"30d"`. Cleanup is best effort and runs in bounded batches while the workflow runtime is active. Pending and running workflows are never pruned. Set retention only in the app's `[workflows]` section, not in a per-server worker group.
 
-Native releases supervise a separate worker pool per group. Bun discovers groups from workflow definitions and adds a default group. Go builds `cmd/worker/main.go` as the default worker when present. Use `run` to override the worker executable or add a group.
+Tako supervises a separate worker pool per group. JavaScript images discover groups from workflow definitions. Go images can include a worker from `cmd/worker`.
 
-Native worker settings resolve in this order, from lowest to highest priority: defaults (`workers = 0`, `concurrency = 10`), `[workflows]`, `[workflows.<group>]`, `[servers.<server>.workflows]`, and `[servers.<server>.workflows.<group>]`. Set `workers = 0` to start a worker on demand and scale it to zero after 300 seconds idle. A positive count sets the number of processes to start for that group. `concurrency` sets how many runs each worker can handle at once. Group and server names follow the app-name rules.
+Worker settings resolve in this order, from lowest to highest priority: defaults (`workers = 0`, `concurrency = 10`), `[workflows]`, `[workflows.<group>]`, `[servers.<server>.workflows]`, and `[servers.<server>.workflows.<group>]`. Set `workers = 0` to start a worker on demand and scale it to zero after 300 seconds idle. A positive count sets the number of processes to start for that group. `concurrency` sets how many runs each worker can handle at once. Group and server names follow the app-name rules.
 
 Workflow runs live in a hosted database that every server of the environment shares. On a one-server network, a full client's deploy creates it and records the binding. On a larger network, create it with `tako db create <name> --server <server>` and name it in `[envs.<env>.workflows].db`. See [Workflows](/workflows/#storage-and-multiple-servers).
 

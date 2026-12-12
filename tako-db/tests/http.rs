@@ -1488,9 +1488,16 @@ async fn forwards_requests_to_the_server_that_hosts_the_database() {
             .body(Full::new(Bytes::from(body.to_string())))
             .unwrap()
     };
+    let app = Access::App("shop/production".into());
+    let probe = || request(json!({"requests": [execute("SELECT 1")]}));
+    let other = Access::App("other/production".into());
+    assert_eq!(
+        send(&edge, &other, probe()).await.0,
+        StatusCode::UNAUTHORIZED
+    );
     let (status, begin) = send(
         &edge,
-        &Access::Apps,
+        &app,
         request(json!({"baton": null, "requests": [execute("CREATE TABLE t (x)"), execute("BEGIN"), execute("INSERT INTO t VALUES (1)")]})),
     )
     .await;
@@ -1498,7 +1505,7 @@ async fn forwards_requests_to_the_server_that_hosts_the_database() {
     assert!(begin["baton"].is_string());
     let (status, commit) = send(
         &edge,
-        &Access::Apps,
+        &app,
         request(json!({"baton": begin["baton"], "requests": [execute("COMMIT"), execute("SELECT count(*) FROM t"), {"type": "close"}]})),
     )
     .await;
@@ -1523,7 +1530,7 @@ async fn forwards_requests_to_the_server_that_hosts_the_database() {
     );
     let (status, release) = send(
         &edge,
-        &Access::Apps,
+        &app,
         Request::post("/v3/pipeline")
             .header("authorization", format!("Bearer {release_token}"))
             .body(Full::new(Bytes::from(
@@ -1582,6 +1589,14 @@ async fn forwards_requests_to_the_server_that_hosts_the_database() {
                 json!({"requests":[execute("SELECT 1")]}).to_string(),
             )))
             .unwrap();
+        if scope != "shop/production#release" {
+            // Even a valid server-owned bearer token is unusable from
+            // the container's pinned listener.
+            assert_eq!(
+                send(&edge, &app, request.clone()).await.0,
+                StatusCode::UNAUTHORIZED,
+            );
+        }
         assert_eq!(send(&edge, &Access::Apps, request).await.0, expected);
     }
 

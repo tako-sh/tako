@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{EnvConfig, ServerEntry, ServerInventory, ServerTarget, TakoToml};
+use crate::config::{EnvConfig, ServerEntry, ServerInventory, TakoToml};
 use tempfile::TempDir;
 
 #[test]
@@ -496,45 +496,14 @@ async fn resolve_deploy_servers_with_setup_reports_the_error_without_a_network()
 }
 
 #[test]
-fn resolve_deploy_server_targets_requires_metadata_for_each_server() {
-    let mut servers = ServerInventory::default();
-    servers.servers.insert(
-        "prod-1".to_string(),
-        ServerEntry {
-            host: "10.0.0.1".to_string(),
-            port: 22,
-            description: None,
-            ..Default::default()
-        },
-    );
-
-    let err = resolve_deploy_server_targets(&servers, &["prod-1".to_string()]).unwrap_err();
-    assert!(err.contains("missing targets"));
-    assert!(err.contains("prod-1"));
-    assert!(err.contains("does not probe"));
-}
-
-#[test]
-fn resolve_deploy_server_targets_rejects_invalid_values() {
-    let mut servers = ServerInventory::default();
-    servers.servers.insert(
-        "prod-1".to_string(),
-        ServerEntry {
-            host: "10.0.0.1".to_string(),
-            port: 22,
-            description: None,
-            ..Default::default()
-        },
-    );
-    servers.server_targets.insert(
-        "prod-1".to_string(),
-        ServerTarget {
-            arch: "sparc".to_string(),
-            libc: "glibc".to_string(),
-        },
-    );
-
-    let err = resolve_deploy_server_targets(&servers, &["prod-1".to_string()]).unwrap_err();
-    assert!(err.contains("invalid targets"));
-    assert!(err.contains("sparc"));
+fn image_platform_accepts_oci_and_kernel_names() {
+    for (arch, platform) in [
+        ("x86_64", "linux/amd64"),
+        ("amd64", "linux/amd64"),
+        ("aarch64", "linux/arm64"),
+        ("arm64", "linux/arm64"),
+    ] {
+        assert_eq!(image_platform(arch).unwrap(), platform);
+    }
+    assert!(image_platform("sparc").is_err());
 }

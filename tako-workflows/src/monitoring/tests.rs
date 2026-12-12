@@ -29,6 +29,7 @@ async fn scrape_exports_claims_without_database_io_and_removes_stopped_apps() {
             isolation: None,
             lanes: Vec::new(),
             external: false,
+            container: false,
         };
         manager.ensure(app, None, spec).await.unwrap();
     }

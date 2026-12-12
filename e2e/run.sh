@@ -165,7 +165,6 @@ fi
 "${COMPOSE[@]}" run --rm --no-deps --entrypoint sh runner \
   -c "rm -f /opt/e2e/keys/id_ed25519 /opt/e2e/keys/id_ed25519.pub && ssh-keygen -t ed25519 -N '' -f /opt/e2e/keys/id_ed25519 -q"
 "${COMPOSE[@]}" up -d --force-recreate server-ubuntu server-alma
-if grep -Eq '^[[:space:]]*(container[[:space:]]*=|\[compose\])' "$REPO_ROOT/$FIXTURE/tako.toml"; then
-  "${COMPOSE[@]}" up -d --wait image-builder
-fi
+# Generated runtime images and user Dockerfiles use the same client-side builder.
+"${COMPOSE[@]}" up -d --wait image-builder
 "${COMPOSE[@]}" run --rm runner "$FIXTURE"

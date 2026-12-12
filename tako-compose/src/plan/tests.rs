@@ -261,73 +261,16 @@ fn generation_model_preserves_restart_and_aliases_without_dependencies_or_builds
 }
 
 #[test]
-fn mounted_file_content_changes_are_part_of_identity() {
-    let (dir, runtime) = runtime();
-    let file = dir.path().join("config.txt");
-    std::fs::write(&file, "first").unwrap();
+fn inline_config_content_changes_replace_only_consumers() {
+    let (_dir, runtime) = runtime();
     let mut input = model();
-    input["services"]["web"]["configs"] = json!([{"source":"settings","target":"/config"}]);
-    input["configs"] = json!({"settings":{"file":file}});
+    input["configs"] = json!({"settings":{"content":"old"}});
+    input["services"]["web"]["configs"] = json!([{"source":"settings"}]);
     let before = Plan::new(input.clone(), &runtime).unwrap();
-    std::fs::write(&file, "second").unwrap();
+    input["configs"]["settings"]["content"] = json!("new");
     let after = Plan::new(input, &runtime).unwrap();
     assert_ne!(fingerprint(&before, "web"), fingerprint(&after, "web"));
     assert_eq!(fingerprint(&before, "redis"), fingerprint(&after, "redis"));
-}
-
-#[test]
-fn mounted_executable_mode_changes_replace_only_the_consumer() {
-    use std::os::unix::fs::PermissionsExt;
-    let (dir, runtime) = runtime();
-    let scripts = dir.path().join("scripts");
-    std::fs::create_dir(&scripts).unwrap();
-    let script = scripts.join("maintenance.sh");
-    std::fs::write(&script, "#!/bin/sh\necho maintenance\n").unwrap();
-    let mut input = model();
-    input["services"]["web"]["volumes"] = json!([
-        {"type":"bind", "source":scripts, "target":"/scripts", "read_only":true}
-    ]);
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let before = Plan::new(input.clone(), &runtime).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let after = Plan::new(input.clone(), &runtime).unwrap();
-    assert_ne!(fingerprint(&before, "web"), fingerprint(&after, "web"));
-    assert_eq!(fingerprint(&before, "redis"), fingerprint(&after, "redis"));
-    // Capture normalizes any executable source file to 0755.
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let normalized = Plan::new(input, &runtime).unwrap();
-    assert_eq!(fingerprint(&after, "web"), fingerprint(&normalized, "web"));
-}
-
-#[test]
-fn identical_mounted_inputs_keep_identity_across_release_directories() {
-    let (_dir, runtime) = runtime();
-    let mut fingerprints = Vec::new();
-    for version in ["v1", "v2", "v3"] {
-        let root = runtime.directory.join(version);
-        std::fs::create_dir(&root).unwrap();
-        let file = root.join("settings.txt");
-        std::fs::write(&file, if version == "v3" { "changed" } else { "same" }).unwrap();
-        let mut release = runtime.clone();
-        release.directory = root;
-        let mut input = model();
-        input["services"]["redis"]["volumes"] = json!([
-            {"type":"bind", "source":file, "target":"/settings", "read_only":true}
-        ]);
-        input["services"]["redis"]["configs"] = json!([{"source":"settings"}]);
-        input["services"]["redis"]["secrets"] = json!([{"source":"token"}]);
-        input["configs"] = json!({"settings":{"file":file}});
-        input["secrets"] = json!({"token":{"file":file}});
-        let plan = Plan::new(input, &release).unwrap();
-        assert_eq!(plan.model["configs"]["settings"]["file"], json!(file));
-        assert_eq!(
-            plan.model["services"]["redis"]["volumes"][0]["source"],
-            json!(file)
-        );
-        fingerprints.push(fingerprint(&plan, "redis"));
-    }
-    assert_eq!(fingerprints[0], fingerprints[1]);
-    assert_ne!(fingerprints[1], fingerprints[2]);
 }
 
 #[test]
@@ -550,7 +493,7 @@ fn sdk_services_receive_the_runtime_and_plain_services_only_the_marker() {
         mount("/tako/data")["source"],
         json!(dir.path().join("data"))
     );
-    assert!(web["group_add"].as_array().is_some_and(|g| g.len() == 1));
+    assert!(web.get("group_add").is_none());
 
     // Workers have no HTTP contract.
     let worker = definition("worker");

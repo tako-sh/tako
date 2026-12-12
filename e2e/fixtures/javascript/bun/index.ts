@@ -45,6 +45,6 @@ export default Object.assign(fetch, {
     if (fixtureBinding !== "available-at-import") throw new Error("missing fixture binding");
     const input = await Bun.file("migrations/input.txt").text();
     if (input.trim() === "fail-ready") throw new Error("fixture readiness failed");
-    tako.logger.info("native Bun fixture ready");
+    tako.logger.info("Bun image fixture ready");
   },
 });

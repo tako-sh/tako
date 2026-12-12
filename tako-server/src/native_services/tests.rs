@@ -145,12 +145,7 @@ pub(super) fn fixture() -> (RegistrySnapshot, LocalDeviceKeys, ServiceDirectory)
         )
         .unwrap();
     registry.members.push(member);
-    let gateway = ComposeGateway::new(
-        "10.70.80.1".parse().unwrap(),
-        "10.70.80.0/24".parse().unwrap(),
-    )
-    .unwrap();
-    let directory = ServiceDirectory::new(network, id, Some(gateway));
+    let directory = ServiceDirectory::new(network, id);
     (registry, keys, directory)
 }
 
@@ -185,6 +180,7 @@ fn private_host_requires_actual_destination_and_peer_even_for_local_app() {
         (wg, "192.0.2.1".parse().unwrap()),
         (wg, "127.0.0.1".parse().unwrap()),
         (wg, "fd00::99".parse().unwrap()),
+        ("10.70.80.1".parse().unwrap(), "10.70.80.2".parse().unwrap()),
         ("10.70.80.1".parse().unwrap(), "10.71.80.2".parse().unwrap()),
         ("10.70.80.2".parse().unwrap(), "10.70.80.3".parse().unwrap()),
     ] {
@@ -194,12 +190,7 @@ fn private_host_requires_actual_destination_and_peer_even_for_local_app() {
         );
     }
     assert_eq!(
-        directory.route(
-            &host,
-            "10.70.80.1".parse().unwrap(),
-            "10.70.80.2".parse().unwrap(),
-            10
-        ),
+        directory.route_relay(&host, 10),
         PrivateRoute::Local("api/prod".parse().unwrap())
     );
     assert_eq!(
@@ -210,6 +201,16 @@ fn private_host_requires_actual_destination_and_peer_even_for_local_app() {
         directory.route("example.com", wg, wg, 10),
         PrivateRoute::Public
     );
+    assert_eq!(
+        directory.route_relay("example.com", 10),
+        PrivateRoute::Forbidden
+    );
+    assert_eq!(
+        directory.route_relay("api.prod.tako.internal", 10),
+        PrivateRoute::Forbidden
+    );
+    directory.clear();
+    assert_eq!(directory.route_relay(&host, 10), PrivateRoute::Forbidden);
 }
 
 #[test]
@@ -365,12 +366,7 @@ fn compose_may_relay_but_wireguard_requests_cannot_loop() {
         PrivateRoute::Unavailable
     );
     assert_eq!(
-        directory.route(
-            &host,
-            "10.70.80.1".parse().unwrap(),
-            "10.70.80.2".parse().unwrap(),
-            10
-        ),
+        directory.route_relay(&host, 10),
         PrivateRoute::Remote {
             app: "api/prod".parse().unwrap(),
             address: remote_ip

@@ -2,14 +2,12 @@
 //! app-writable release. Only source text and image identities are persisted;
 //! interpolated environments remain in memory.
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
+use rustix::fs::{self, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::{ComposeRuntime, digest, write_private};
@@ -41,8 +39,6 @@ impl ComposeRuntime {
         }
         let private = root.parent().unwrap();
         // Keep deployment inputs outside data/, which belongs to the app.
-        // These private ancestors also protect source files whose mounts must
-        // remain readable by non-root containers.
         create_private_directory(private)?;
         create_private_directory(&root)?;
         write_private(
@@ -59,23 +55,25 @@ impl ComposeRuntime {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(root)
             .map_err(|e| e.to_string())?;
-        let source = snapshot.path().join("source");
-        create_source_directory(&source)?;
-        let directory = open_directory(&self.directory)?;
-        copy_tree(
+        // An image release has just one Compose template. Never walk or
+        // capture the rest of an application-owned directory.
+        let source = snapshot.path().to_owned();
+        let path = self.directory.join(&self.config.file);
+        let directory = open_directory(path.parent().ok_or("Missing Compose directory")?)?;
+        let file = fs::openat(
             &directory,
-            &source,
-            &mut CopyBudget {
-                entries: 100_000,
-                bytes: 2 * 1024 * 1024 * 1024,
-            },
-            0,
-        )?;
-        let compose_path = source.join(&self.config.file);
+            path.file_name().ok_or("Missing Compose file")?,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|_| "Could not open Compose release template")?;
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err("Compose template must be a regular file without hard links".into());
+        }
         let mut bytes = Vec::new();
-        File::open(&compose_path)
-            .map_err(|e| format!("Compose file: {e}"))?
-            .take(16 * 1024 * 1024 + 1)
+        file.take(16 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
         if bytes.len() > 16 * 1024 * 1024 {
@@ -154,7 +152,7 @@ impl ComposeRuntime {
             return Err("Invalid private Compose preparation directory".into());
         }
         let mut runtime = self.clone();
-        runtime.source = Some(root.join(&record.attempt).join("source"));
+        runtime.source = Some(root.join(&record.attempt));
         runtime.bundled_images = record.bundled_images;
         Ok((runtime, record.images))
     }
@@ -234,99 +232,6 @@ fn create_private_directory(path: &Path) -> Result<(), String> {
         );
     }
     Ok(())
-}
-
-struct CopyBudget {
-    entries: usize,
-    bytes: u64,
-}
-
-fn copy_tree(
-    directory: &File,
-    destination: &Path,
-    budget: &mut CopyBudget,
-    depth: usize,
-) -> Result<(), String> {
-    if depth > 128 {
-        return Err("Compose source exceeds 128 directory levels".into());
-    }
-    // Walk through directory descriptors. No path component can be exchanged
-    // for a symlink between validation and opening a source file.
-    for entry in Dir::read_from(directory).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name();
-        if matches!(name.to_bytes(), b"." | b"..") {
-            continue;
-        }
-        budget.entries = budget
-            .entries
-            .checked_sub(1)
-            .ok_or("Compose source exceeds 100,000 entries")?;
-        // Only the server's top-level logs symlink is exempt from the snapshot.
-        if depth == 0 && name.to_bytes() == b"logs" {
-            let stat = fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|e| e.to_string())?;
-            if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink {
-                continue;
-            }
-        }
-        let file = fs::openat(
-            directory,
-            name,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        )
-        .map(File::from)
-        .map_err(|_| "Compose source files must be readable and must not contain symlinks")?;
-        let metadata = file.metadata().map_err(|e| e.to_string())?;
-        let target = destination.join(OsStr::from_bytes(name.to_bytes()));
-        if metadata.is_dir() {
-            create_source_directory(&target)?;
-            copy_tree(&file, &target, budget, depth + 1)?;
-        } else if metadata.is_file() && metadata.nlink() == 1 {
-            budget.bytes = budget
-                .bytes
-                .checked_sub(metadata.len())
-                .ok_or("Compose source exceeds 2 GiB")?;
-            let mode = if metadata.mode() & 0o111 != 0 {
-                0o755
-            } else {
-                0o644
-            };
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .open(target)
-                .map_err(|e| e.to_string())?;
-            output
-                .set_permissions(std::fs::Permissions::from_mode(mode))
-                .map_err(|e| e.to_string())?;
-            let count = std::io::copy(&mut file.take(metadata.len()), &mut output)
-                .map_err(|e| e.to_string())?;
-            if count != metadata.len() {
-                return Err("Compose source changed while being copied".into());
-            }
-            output.flush().map_err(|e| e.to_string())?;
-            output.sync_all().map_err(|e| e.to_string())?;
-        } else {
-            return Err(
-                "Compose source must contain only directories and regular files without hard links"
-                    .into(),
-            );
-        }
-    }
-    File::open(destination)
-        .and_then(|file| file.sync_all())
-        .map_err(|e| e.to_string())
-}
-
-fn create_source_directory(path: &Path) -> Result<(), String> {
-    std::fs::create_dir(path).map_err(|e| e.to_string())?;
-    // The enclosing preparation directory stays 0700. Files/directories below
-    // source must remain readable when mounted into a non-root container.
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| e.to_string())
 }
 
 fn open_directory(path: &Path) -> Result<File, String> {
@@ -417,16 +322,15 @@ mod tests {
         let source = captured.source.clone().unwrap();
         assert_ne!(
             std::fs::metadata(&original).unwrap().ino(),
-            std::fs::metadata(source.join("compose.yaml"))
+            std::fs::metadata(source.join("compose.json"))
                 .unwrap()
                 .ino()
         );
-        let canonical =
-            std::fs::read_to_string(source.parent().unwrap().join("compose.json")).unwrap();
+        let canonical = std::fs::read_to_string(source.as_path().join("compose.json")).unwrap();
         assert!(canonical.contains("${APP_TOKEN}"));
         assert!(!canonical.contains("decrypted-test-value"));
         assert_eq!(
-            std::fs::metadata(source.parent().unwrap()).unwrap().mode() & 0o777,
+            std::fs::metadata(source.as_path()).unwrap().mode() & 0o777,
             0o700
         );
         runtime
@@ -457,15 +361,7 @@ mod tests {
         let (prepared, images) = reloaded.prepared().unwrap();
         assert_eq!(images["web"], "approved-image");
         assert_eq!(
-            std::fs::read_to_string(
-                prepared
-                    .source
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .join("compose.json")
-            )
-            .unwrap(),
+            std::fs::read_to_string(prepared.source.unwrap().join("compose.json")).unwrap(),
             canonical
         );
         assert_eq!(
@@ -498,14 +394,12 @@ mod tests {
     }
 
     #[test]
-    fn captures_an_explicit_logs_mount() {
+    fn rejects_an_explicit_logs_mount() {
         let (_dir, runtime) =
             fixture("services: {web: {image: busybox, volumes: ['./logs:/input:ro']}}");
         std::fs::create_dir(runtime.directory.join("logs")).unwrap();
         std::fs::write(runtime.directory.join("logs/settings.txt"), "runtime input").unwrap();
-        let (capture, _snapshot) = runtime.snapshot().unwrap();
-        let path = capture.working_directory().join("logs/settings.txt");
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "runtime input");
+        assert!(runtime.snapshot().err().unwrap().contains("bind mounts"));
     }
 
     #[test]
@@ -541,7 +435,8 @@ mod tests {
             let (dir, runtime) = fixture("services: {web: {image: busybox}}\n");
             let outside = dir.path().join("private-value");
             std::fs::write(&outside, "server-only-value").unwrap();
-            let entry = runtime.directory.join("input");
+            let entry = runtime.directory.join("compose.yaml");
+            std::fs::remove_file(&entry).unwrap();
             match kind {
                 "symlink" => std::os::unix::fs::symlink(outside, &entry).unwrap(),
                 "hardlink" => std::fs::hard_link(outside, &entry).unwrap(),
@@ -553,7 +448,7 @@ mod tests {
             }
             assert!(
                 runtime.snapshot().is_err(),
-                "{kind} must not enter a privileged build context"
+                "{kind} must not be accepted as a release template"
             );
         }
     }
@@ -566,8 +461,7 @@ mod tests {
 
         let (_dir, runtime) = fixture("services: {web: {image: busybox, env_file: runtime.env}}");
         let error = runtime.snapshot().err().unwrap();
-        assert!(error.contains("runtime.env"));
-        assert!(error.contains("[build].include"));
+        assert!(error.contains("env_file"));
     }
 
     #[test]

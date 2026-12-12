@@ -828,25 +828,6 @@ pub fn write_generated_files_with_schemas(
     Ok(result)
 }
 
-pub(crate) fn write_release_declarations(
-    project_dir: &Path,
-    config: &TakoToml,
-    environment: &str,
-    secret_names: &[String],
-) -> std::io::Result<()> {
-    write_tako_declarations_with_network_options(
-        project_dir,
-        BuildAdapter::Bun,
-        config.js_app_root(),
-        &bun_codegen_command,
-        Some(config),
-        Some(environment),
-        false,
-        Some(secret_names),
-    )?;
-    Ok(())
-}
-
 pub(crate) fn js_app_root_dir(project_dir: &Path, app_root: &str) -> PathBuf {
     let trimmed = app_root.trim();
     if trimmed == "." || trimmed.is_empty() {

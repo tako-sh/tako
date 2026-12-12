@@ -31,22 +31,22 @@ Deploys build locally and roll out on every mapped server:
 
 1. Validate config, routes, server targets, secrets, storage credentials, SSL credentials, channel/presence/store/workflow storage requirements, and backup settings.
 2. Resolve the source root, app subdirectory, runtime, preset, entrypoint, assets, variables, and release command.
-3. Build in `.tako/build`, respecting `.gitignore`, omitting symlinks, and excluding `node_modules`, `.git`, `.tako`, and `.env*` from artifacts.
-4. Upload the target artifact over signed private HTTP management.
-5. Ask each server to extract and prepare the release.
+3. Build images on the client or CI runner for each distinct Linux platform.
+4. Transfer images and the release manifest over signed HTTPS.
+5. Ask each server to verify and import the images or pull their registry references.
 6. Run the configured `release` command once on the leader server, if present.
 7. Roll new instances into traffic and drain old instances.
 8. Finalize `current` and prune old or excess releases.
 
-Native releases run from the prepared artifact. For container releases, the client ships a built image or names a registry image. Podman runs it on a private loopback port.
+Rootless Podman runs standalone containers and Compose groups. The proxy routes requests through private loopback ports.
 
 ## Runtime Model
 
-Native HTTP instances bind `HOST=127.0.0.1` and `PORT=0`. The SDK binds an OS-assigned loopback port and reports it on fd 4. `tako-server` then probes the private endpoint and routes traffic through the app load balancer.
+Tako waits for the application to pass its health check before changing traffic.
 
 Container HTTP instances receive `HOST=0.0.0.0`, `PORT=3000`, and `TAKO_BOOTSTRAP_DATA`. The app data directory is mounted into the container at `container_options.data_dir` (`/tako/data` by default), and `TAKO_DATA_DIR` names that container path. They do not receive fd 3, fd 4, or the internal socket in v0. A configured container workflow `run` starts a separate process from the same image with the same data mount and `TAKO_DATA_DIR`, plus the internal socket; container releases support one configured workflow `run` command in v0.
 
-Secrets and storage bindings are stored encrypted on the server. Native app and worker processes receive them through the fd 3 bootstrap envelope. Containers receive the same envelope through `TAKO_BOOTSTRAP_DATA`. Backup storage is not exposed to app code unless it is also configured as an app storage binding.
+Secrets and storage bindings are encrypted on the server. SDK-enabled containers receive their bootstrap envelope through `TAKO_BOOTSTRAP_DATA` at startup.
 
 ## Routing
 
@@ -114,7 +114,7 @@ A [KV store](/kv/) uses an encrypted Limebase database under `databases/<name>/s
 
 Normal app operations use signed, pinned HTTPS authenticated by the enrolled device's identity and network permissions. SSH is used for bootstrap, recovery, and server maintenance. WireGuard carries private network traffic; deploys do not require a workstation WireGuard interface.
 
-Artifact uploads and log reads use dedicated signed HTTP endpoints. App-scoped commands such as deploy, status, logs, scale, release, delete, and secret sync do not use SSH for the normal path.
+Image uploads and log reads use dedicated signed HTTP endpoints. App-scoped commands such as deploy, status, logs, scale, release, delete, and secret sync do not use SSH for the normal path.
 
 ## Observability
 

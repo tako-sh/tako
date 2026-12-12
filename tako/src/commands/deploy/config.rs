@@ -4,10 +4,10 @@ use crate::build::{
     BuildAdapter, infer_adapter_from_preset_reference, qualify_runtime_local_preset_ref,
 };
 use crate::commands::server;
-use crate::config::{SecretsStore, ServerInventory, ServerTarget, TakoToml};
+use crate::config::{SecretsStore, ServerInventory, TakoToml};
 use crate::output;
 
-use super::format::{format_environment_not_found_error, format_server_target_metadata_error};
+use super::format::format_environment_not_found_error;
 
 pub(super) fn resolve_deploy_environment(
     requested_env: Option<&str>,
@@ -141,24 +141,24 @@ pub(super) async fn resolve_deploy_server_names_with_setup(
     resolve_deploy_server_names(tako_config, servers, env)
 }
 
-pub(super) async fn refresh_native_build_targets(
+fn image_platform(arch: &str) -> Result<String, String> {
+    match arch {
+        "x86_64" | "amd64" => Ok("linux/amd64".into()),
+        "aarch64" | "arm64" => Ok("linux/arm64".into()),
+        _ => Err(format!("Unsupported server architecture '{arch}'")),
+    }
+}
+
+pub(super) async fn resolve_image_platforms(
     servers: &mut ServerInventory,
     server_names: &[String],
-    require_bun: bool,
-) -> Result<(), String> {
+) -> Result<Vec<(String, String)>, String> {
     let mut tasks = tokio::task::JoinSet::new();
+    let mut resolved = Vec::with_capacity(server_names.len());
     for name in server_names {
-        let Some(server) = servers.get(name) else {
-            continue;
-        };
-        if server.native.is_none() {
-            if require_bun {
-                return Err(format!(
-                    "{name}: Cannot verify the Bun executable target. Upgrade Tako on this server before deploying."
-                ));
-            }
-            continue;
-        }
+        let server = servers
+            .get(name)
+            .ok_or_else(|| format!("Unknown server '{name}'"))?;
         let target = server.management_target();
         let name = name.clone();
         tasks.spawn(async move {
@@ -171,59 +171,21 @@ pub(super) async fn refresh_native_build_targets(
                 .map_err(|error| format!("{name}: {error}"))?;
             let info = crate::management_http::parse_ok_data::<tako_core::ServerRuntimeInfo>(
                 response,
-                "native server build target",
+                "server image platform",
             )
             .map_err(|error| format!("{name}: {error}"))?;
-            let target = ServerTarget::normalized(&info.arch, &info.libc).map_err(|error| format!("{name}: {error}"))?;
-            if require_bun {
-                let expected = tako_core::native_release::NativeTarget::from_linux(&target.arch, &target.libc)
-                    .ok_or_else(|| format!("{name}: Unsupported Bun target {}", target.label()))?;
-                if info.bun_executable_target.as_deref() != Some(expected.bun_target()) {
-                    return Err(format!("{name}: Bun target {} is unavailable. Upgrade Tako and verify the glibc and CPU requirements, or deploy with Docker.", expected.bun_target()));
-                }
-            }
+            let target = image_platform(&info.arch).map_err(|error| format!("{name}: {error}"))?;
             Ok::<_, String>((name, target, info.http_port))
         });
     }
     while let Some(result) = tasks.join_next().await {
         let (name, target, http_port) = result.map_err(|error| error.to_string())??;
-        servers
-            .set_target(&name, target)
-            .map_err(|error| error.to_string())?;
+        resolved.push((name.clone(), target));
         if let Some(server) = servers.servers.get_mut(&name) {
             server.http_port = http_port;
         }
     }
-    Ok(())
-}
-
-pub(super) fn resolve_deploy_server_targets(
-    servers: &ServerInventory,
-    server_names: &[String],
-) -> Result<Vec<(String, ServerTarget)>, String> {
-    let mut resolved = Vec::with_capacity(server_names.len());
-    let mut missing = Vec::new();
-    let mut invalid = Vec::new();
-
-    for server_name in server_names {
-        let Some(raw_target) = servers.get_target(server_name) else {
-            missing.push(server_name.clone());
-            continue;
-        };
-
-        match ServerTarget::normalized(&raw_target.arch, &raw_target.libc) {
-            Ok(target) => resolved.push((server_name.clone(), target)),
-            Err(err) => invalid.push(format!(
-                "{} (arch='{}', libc='{}': {})",
-                server_name, raw_target.arch, raw_target.libc, err
-            )),
-        }
-    }
-
-    if !missing.is_empty() || !invalid.is_empty() {
-        return Err(format_server_target_metadata_error(&missing, &invalid));
-    }
-
+    resolved.sort();
     Ok(resolved)
 }
 
@@ -243,15 +205,22 @@ pub(super) fn resolve_build_adapter(
     {
         return BuildAdapter::from_id(adapter_override).ok_or_else(|| {
             format!(
-                "Invalid runtime '{}'; expected one of: bun, node, go",
+                "Invalid runtime '{}'; expected one of: bun, node, go, rust",
                 adapter_override
             )
         });
     }
 
+    // A workspace-level frontend lockfile must not select Bun for a compiled service.
+    if project_dir.join("Cargo.toml").is_file() {
+        return Ok(BuildAdapter::Rust);
+    }
+    if project_dir.join("go.mod").is_file() {
+        return Ok(BuildAdapter::Go);
+    }
+
     if !tako_config.start.is_empty() {
-        // An explicit start is a packaged executable. Unrelated workspace
-        // tools should not select an adapter for its release.
+        // Require an explicit runtime for an arbitrary command with only frontend tooling.
         let Some(preset) = tako_config
             .preset
             .as_deref()

@@ -23,7 +23,7 @@ For an image-based release, use the [Docker section](/docker/). A Dockerfile cha
 
 ## Pick a preset first
 
-Built-in JavaScript framework presets are `nextjs`, `tanstack-start`, and `vite`. The Vite preset supplies a dev command, not a universal production server adapter. Go has a runtime preset rather than framework-specific entries. Rust uses explicit native build/start commands or a container release; `runtime = "rust"` is not a supported configuration value.
+Built-in JavaScript presets are `nextjs`, `tanstack-start`, and `vite`. Vite provides a development command. Go and Rust applications can use generated production images.
 
 See [Presets](/presets/) for defaults. A framework being built with Vite does not establish that its server output implements the fetch contract. For frameworks not listed here, inspect and adapt their actual server exports or listener integration before choosing `main`.
 

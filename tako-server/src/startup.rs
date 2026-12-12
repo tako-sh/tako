@@ -248,6 +248,15 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     });
     // Apps restored below reach their databases as soon as they start.
     if !standby {
+        #[cfg(target_os = "linux")]
+        if let Some(config) = &native_config {
+            crate::native_proxy::NativeProxy::start_relay(
+                &rt,
+                config,
+                &data_dir,
+                state.drain_flag(),
+            )?;
+        }
         let server_id = native_config
             .as_ref()
             .map(|config| config.server_id.to_string());

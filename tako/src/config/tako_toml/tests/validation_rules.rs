@@ -189,7 +189,7 @@ container = "../Dockerfile"
 }
 
 #[test]
-fn test_validate_container_rejects_native_release_fields() {
+fn test_validate_explicit_image_rejects_recipe_fields() {
     let main = r#"
 container = "Dockerfile"
 main = "server/index.mjs"
@@ -211,7 +211,7 @@ container = "Dockerfile"
 run = "bun run build"
 "#;
     let err = TakoToml::parse(build).unwrap_err();
-    assert!(err.to_string().contains("support only build.include"));
+    assert!(err.to_string().contains("cannot use [build]"));
 
     let build_stages = r#"
 container = "Dockerfile"
@@ -380,4 +380,12 @@ app_root = "../app"
 "#;
     let err = TakoToml::parse(parent).unwrap_err();
     assert!(err.to_string().contains("'app_root' must not contain '..'"));
+}
+
+#[test]
+fn generated_image_accepts_rust_and_validates_container_options() {
+    let config = TakoToml::parse("runtime = 'rust'\n[container_options]\nport = 8080").unwrap();
+    assert_eq!(config.container_options.port, 8080);
+    assert!(TakoToml::parse("runtime = 'rust'\n[container_options]\nport = 0").is_err());
+    assert!(TakoToml::parse("container = 'Dockerfile'\n[build]\ninclude = ['dist/**']").is_err());
 }

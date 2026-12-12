@@ -737,14 +737,13 @@ async fn release_commands_reach_their_kv_stores_through_the_internal_socket() {
         .join("releases")
         .join("abc1234");
     std::fs::create_dir_all(&release_dir).unwrap();
-    super::write_release_manifest(&release_dir, "native", "", &["/bin/true"], None, 300);
-    std::fs::copy("/bin/sh", release_dir.join("hook")).unwrap();
-    // Report the SDK bootstrap from fd 3 and keep the temporary binding open.
-    let command_line = r#"bootstrap=$(cat <&3)
+    super::write_release_manifest(&release_dir, "container", "", &["/bin/true"], None, 300);
+    // Report the container SDK bootstrap and keep the temporary binding open.
+    let command_line = r#"bootstrap=$TAKO_BOOTSTRAP_DATA
     printf '%s\n%s\n%s' "$TAKO_APP_NAME" "$TAKO_INTERNAL_SOCKET" "$bootstrap" > env.tmp && mv env.tmp env.txt
     i=0; while [ ! -f done ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i+1)); done"#;
     super::mutate_release_manifest(&release_dir, |manifest| {
-        manifest["native"]["hook"] = json!({"executable": "hook", "args": ["-c", command_line]});
+        manifest["hook"] = json!(["/bin/sh", "-c", command_line]);
     });
     let release = tokio::spawn({
         let state = state.clone();
@@ -755,7 +754,6 @@ async fn release_commands_reach_their_kv_stores_through_the_internal_socket() {
                     app: "web/production".into(),
                     version: "abc1234".into(),
                     path,
-                    command_line: None,
                     storages: None,
                     vars: HashMap::new(),
                     secrets_digest: None,
@@ -787,7 +785,7 @@ async fn release_commands_reach_their_kv_stores_through_the_internal_socket() {
     assert_eq!(app, "web/production");
     assert_eq!(
         std::path::Path::new(socket),
-        state.workflows.socket_path().as_path()
+        state.workflows.pinned_socket_path(app).unwrap().as_path()
     );
     let bootstrap: Value = serde_json::from_str(bootstrap).unwrap();
     let token = bootstrap["kv"]["auth"]["token"]
@@ -799,7 +797,24 @@ async fn release_commands_reach_their_kv_stores_through_the_internal_socket() {
         json: "true".into(),
         ttl_ms: None,
     };
-    call(&state, app, &token, request).await.unwrap();
+    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let mut bytes = serde_json::to_vec(&Command::Kv {
+        app: app.to_owned(),
+        token: token.clone(),
+        request,
+    })
+    .unwrap();
+    bytes.push(b'\n');
+    stream.write_all(&bytes).await.unwrap();
+    let mut line = String::new();
+    tokio::io::BufReader::new(stream)
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["status"],
+        "ok"
+    );
     std::fs::write(release_dir.join("done"), "").unwrap();
 
     match release.await.unwrap() {

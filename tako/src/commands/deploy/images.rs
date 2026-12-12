@@ -1,0 +1,274 @@
+mod container;
+mod publish;
+mod roles;
+pub(crate) use publish::BuildOptions;
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+
+use crate::build::{BuildAdapter, BuildExecutor, BuildPreset, ImageRecipe, PresetGroup};
+use crate::config::TakoToml;
+use crate::output;
+
+use super::BuildPhaseResult;
+use super::manifest::{
+    build_image_manifest, build_manifest_env_vars, detect_release_sdk, normalize_main_path,
+    resolve_deploy_main, resolve_git_commit_message,
+};
+use super::task_tree::{DeployTaskTreeController, ImageBuildGroup};
+
+#[derive(Default)]
+struct DeploymentBindings {
+    storages: HashMap<String, tako_core::StorageBinding>,
+    ssl: tako_core::SslBinding,
+}
+
+/// The deploy's bindings without secret parts, the same for every client.
+/// Servers fill access keys and the Cloudflare token from the pinned secret
+/// snapshot.
+fn deployment_bindings(config: &TakoToml, env: &str) -> Result<DeploymentBindings, String> {
+    let ssl = tako_core::SslBinding {
+        provider: config.get_ssl_provider(env),
+        cloudflare_api_token: None,
+    };
+    Ok(DeploymentBindings {
+        storages: crate::commands::storage::plain_storage_bindings(env, config)
+            .map_err(|e| e.to_string())?,
+        ssl,
+    })
+}
+
+async fn generated_recipe(
+    tako_config: &TakoToml,
+    eff_app_dir: &Path,
+    preset_ref: &str,
+    runtime_adapter: BuildAdapter,
+    roles: &roles::Roles,
+) -> Result<ImageRecipe, String> {
+    if runtime_adapter == BuildAdapter::Unknown {
+        return Err("Could not determine the production image runtime. Set runtime to bun, node, go or rust, or set container to a Dockerfile that builds and starts your app.".into());
+    }
+    let mut preset = if tako_config.preset.is_some() {
+        crate::build::load_build_preset(preset_ref)
+            .await
+            .map_err(|e| e.to_string())?
+            .0
+    } else {
+        BuildPreset::default()
+    };
+    crate::build::apply_adapter_base_runtime_defaults(&mut preset, runtime_adapter)
+        .map_err(|e| e.to_string())?;
+    let main = match runtime_adapter {
+        BuildAdapter::Rust => tako_config.main.clone().unwrap_or_default(),
+        BuildAdapter::Go => {
+            normalize_main_path(tako_config.main.as_deref().unwrap_or("app"), "tako.toml")?
+        }
+        _ if !tako_config.start.is_empty() => String::new(),
+        _ if tako_config.preset.is_some()
+            && tako_config.main.is_none()
+            && preset.main.is_some() =>
+        {
+            normalize_main_path(preset.main.as_deref().unwrap(), "build preset")?
+        }
+        _ => resolve_deploy_main(
+            eff_app_dir,
+            runtime_adapter,
+            tako_config,
+            preset.main.as_deref(),
+        )?,
+    };
+    let mut assets = build_asset_roots(&preset, tako_config)?;
+    if eff_app_dir.join("public").is_dir() && !assets.iter().any(|root| root == "public") {
+        assets.insert(0, "public".into());
+    }
+
+    Ok(ImageRecipe {
+        runtime: runtime_adapter,
+        main,
+        assets,
+        programs: roles.programs(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare_build_phase(
+    project_dir: PathBuf,
+    source_root: PathBuf,
+    eff_app_dir: PathBuf,
+    app_name: String,
+    env: String,
+    tako_config: TakoToml,
+    preset_ref: String,
+    runtime_adapter: BuildAdapter,
+    service_images: std::collections::BTreeMap<String, String>,
+    server_count: usize,
+    build_groups: Vec<ImageBuildGroup>,
+    task_tree: Option<DeployTaskTreeController>,
+    description: Option<String>,
+) -> Result<BuildPhaseResult, String> {
+    let phase = if task_tree.is_none() {
+        Some(output::PhaseSpinner::start("Building…"))
+    } else {
+        None
+    };
+    let build_phase_timer = output::timed("Build phase");
+
+    let executor = BuildExecutor::new(&project_dir);
+
+    let mut manifest = build_image_manifest(
+        &app_name,
+        &env,
+        "",
+        tako_config.get_idle_timeout(&env),
+        resolve_git_commit_message(&source_root),
+        executor.is_git_dirty().ok(),
+        description.as_deref(),
+        tako_config.get_merged_vars(&env),
+        tako_config.images.clone(),
+        String::new(),
+        tako_config.workflows.retention_ms,
+    );
+    manifest.container_options = tako_config.container_options.clone();
+    manifest.sdk = container_release_sdk(&tako_config, &eff_app_dir, &source_root);
+    let roles = roles::resolve(&tako_config, &eff_app_dir, &env, runtime_adapter)?;
+    let mut manifest_main = "container".to_string();
+    if runtime_adapter != BuildAdapter::Unknown {
+        let mut vars = HashMap::new();
+        if runtime_adapter.preset_group() == PresetGroup::Js {
+            vars.insert("TAKO_APP_ROOT".into(), tako_config.js_app_root().into());
+        }
+        manifest.env_vars = build_manifest_env_vars(
+            tako_config.get_merged_vars(&env),
+            vars,
+            &env,
+            runtime_adapter.id(),
+        );
+    }
+    let plan = if let Some(compose) = &tako_config.compose {
+        if server_count != 1 {
+            return Err("Compose deployments require exactly one target server".into());
+        }
+        manifest.release_kind = super::manifest::DeployReleaseKind::Compose;
+        manifest.app_dir = "app".into();
+        manifest.compose = Some(compose.clone());
+        container::Plan::Compose(compose, service_images)
+    } else if let Some(image) = &tako_config.image {
+        if runtime_adapter != BuildAdapter::Unknown
+            && (!tako_config.assets.is_empty() || eff_app_dir.join("public").is_dir())
+        {
+            manifest.public_dir = Some("/tako-public".into());
+        }
+        manifest.container_image = Some(image.clone());
+        container::Plan::Registry
+    } else if let Some(file) = &tako_config.container {
+        container::Plan::Dockerfile(file)
+    } else {
+        let recipe = generated_recipe(
+            &tako_config,
+            &eff_app_dir,
+            &preset_ref,
+            runtime_adapter,
+            &roles,
+        )
+        .await?;
+        if !recipe.assets.is_empty() {
+            manifest.public_dir = Some("/tako-public".into());
+        }
+        manifest_main = tako_config
+            .start
+            .first()
+            .cloned()
+            .unwrap_or_else(|| recipe.main.clone());
+        if manifest_main.is_empty() {
+            manifest_main = runtime_adapter.id().to_owned();
+        }
+        container::Plan::Generated(recipe)
+    };
+    manifest.hook = roles.hook;
+    manifest.workers = roles.workers;
+    manifest.server_workers = roles.server_workers;
+    let DeploymentBindings {
+        storages: deploy_storages,
+        ssl: deploy_ssl,
+    } = deployment_bindings(&tako_config, &env)?;
+    let built = container::build_images(
+        &project_dir,
+        &source_root,
+        manifest,
+        &tako_config,
+        &build_groups,
+        task_tree.as_ref(),
+        plan,
+    )
+    .await?;
+    drop(build_phase_timer);
+    if let Some(phase) = phase {
+        phase.finish("Built");
+    }
+    Ok(BuildPhaseResult {
+        version: built.version,
+        manifest_main,
+        deploy_storages,
+        deploy_ssl,
+        images_by_platform: built.paths,
+        _staging: built.staging,
+    })
+}
+
+/// Only a container built from this source with the SDK contract enabled has
+/// a detectable SDK. A prebuilt image, a plain container, and a Compose
+/// project say nothing about one.
+pub(super) fn container_release_sdk(
+    config: &TakoToml,
+    app_dir: &Path,
+    source_root: &Path,
+) -> Option<tako_core::ReleaseSdk> {
+    if config.image.is_some() || config.compose.is_some() || !config.container_options.sdk {
+        return None;
+    }
+    detect_release_sdk("container", app_dir, source_root)
+}
+
+pub(super) fn build_asset_roots(
+    preset: &BuildPreset,
+    config: &TakoToml,
+) -> Result<Vec<String>, String> {
+    let mut merged = Vec::new();
+    for root in preset.assets.iter().chain(config.assets.iter()) {
+        let normalized = normalize_asset_root(root)?;
+        if !merged.contains(&normalized) {
+            merged.push(normalized);
+        }
+    }
+    Ok(merged)
+}
+
+pub(super) fn normalize_asset_root(asset_root: &str) -> Result<String, String> {
+    let trimmed = asset_root.trim();
+    if trimmed.is_empty() {
+        return Err("Configured assets entry cannot be empty".to_string());
+    }
+
+    let normalized = trimmed.replace('\\', "/");
+    let path = Path::new(&normalized);
+    if path.is_absolute() {
+        return Err(format!(
+            "Configured assets entry '{}' must be relative to project root",
+            asset_root
+        ));
+    }
+
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!(
+            "Configured assets entry '{}' must not contain '..'",
+            asset_root
+        ));
+    }
+
+    Ok(normalized)
+}
+#[cfg(test)]
+mod tests;

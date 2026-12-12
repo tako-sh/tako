@@ -27,6 +27,19 @@ fn git_repo_root(project_dir: &Path) -> Option<PathBuf> {
 pub(super) fn source_bundle_root(project_dir: &Path, runtime_id: &str) -> PathBuf {
     match git_repo_root(project_dir) {
         Some(root) if project_dir.starts_with(&root) => root,
+        _ if matches!(runtime_id, "rust" | "go") => project_dir
+            .ancestors()
+            .find(|root| {
+                if runtime_id == "go" {
+                    return root.join("go.work").is_file();
+                }
+                std::fs::read_to_string(root.join("Cargo.toml"))
+                    .ok()
+                    .and_then(|contents| contents.parse::<toml::Table>().ok())
+                    .is_some_and(|manifest| manifest.contains_key("workspace"))
+            })
+            .unwrap_or(project_dir)
+            .to_path_buf(),
         _ => tako_runtime::find_runtime_project_root(runtime_id, project_dir),
     }
 }

@@ -1,21 +1,25 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path};
 
-use crate::build::{BuildAdapter, BuildError, BuildExecutor};
+use crate::build::BuildAdapter;
 use crate::config::TakoToml;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub(super) struct DeployArchiveManifest {
+pub(super) struct ImageReleaseManifest {
     pub(super) protocol_version: u32,
-    #[serde(default)]
     pub(super) release_kind: DeployReleaseKind,
     pub(super) app_name: String,
     pub(super) environment: String,
     pub(super) version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) native: Option<tako_core::native_release::NativeRelease>,
+    pub(super) hook: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) workers: BTreeMap<String, tako_core::container::ContainerWorker>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) server_workers:
+        BTreeMap<String, BTreeMap<String, tako_core::container::ContainerWorker>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) workflow_run: Option<Vec<String>>,
+    pub(super) public_dir: Option<String>,
     #[serde(default = "default_workflow_retention_ms")]
     pub(super) workflow_retention_ms: Option<i64>,
     pub(super) idle_timeout: u32,
@@ -27,8 +31,7 @@ pub(super) struct DeployArchiveManifest {
     pub(super) description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) git_dirty: Option<bool>,
-    /// Path from the archive root to the app directory (where tako.toml lives).
-    /// Empty string means the app is at the archive root (single-app projects).
+    /// Compose model directory relative to the staged metadata root.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) app_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,25 +53,9 @@ fn default_workflow_retention_ms() -> Option<i64> {
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-#[derive(Default)]
 pub(super) enum DeployReleaseKind {
-    #[default]
-    Native,
     Container,
     Compose,
-}
-
-pub(super) fn resolve_deploy_version(
-    executor: &BuildExecutor,
-    source_root: &Path,
-) -> Result<String, BuildError> {
-    // Hashing walks and reads every source file; skip it when the version is
-    // derived from git alone (clean checkout).
-    if !executor.version_needs_content_hash()? {
-        return executor.generate_version(None);
-    }
-    let source_hash = executor.compute_source_hash(source_root)?;
-    executor.generate_version(Some(&source_hash))
 }
 
 fn resolve_release_description(
@@ -210,53 +197,7 @@ pub(crate) fn resolve_deploy_main(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_deploy_archive_manifest(
-    app_name: &str,
-    environment: &str,
-    version: &str,
-    runtime_name: &str,
-    workflow_retention_ms: Option<i64>,
-    idle_timeout: u32,
-    commit_message: Option<String>,
-    git_dirty: Option<bool>,
-    description: Option<&str>,
-    app_env_vars: HashMap<String, String>,
-    runtime_env_vars: HashMap<String, String>,
-    images: tako_images::ImagesConfig,
-    app_dir: String,
-) -> DeployArchiveManifest {
-    let mut env_vars =
-        build_manifest_env_vars(app_env_vars, runtime_env_vars, environment, runtime_name);
-    // TAKO_BUILD is a non-secret env var derived from the version.
-    // It's stored in app.json so the server can read it without the CLI.
-    env_vars.insert("TAKO_BUILD".to_string(), version.to_string());
-
-    DeployArchiveManifest {
-        protocol_version: tako_core::PROTOCOL_VERSION,
-        release_kind: DeployReleaseKind::Native,
-        app_name: app_name.to_string(),
-        environment: environment.to_string(),
-        version: version.to_string(),
-        native: None,
-        workflow_run: None,
-        workflow_retention_ms,
-        idle_timeout,
-        env_vars,
-        images,
-        description: resolve_release_description(description, commit_message.as_deref(), git_dirty),
-        commit_message,
-        git_dirty,
-        app_dir,
-        container_image_id: None,
-        container_image: None,
-        compose: None,
-        container_options: Default::default(),
-        sdk: None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_container_deploy_archive_manifest(
+pub(super) fn build_image_manifest(
     app_name: &str,
     environment: &str,
     version: &str,
@@ -267,21 +208,22 @@ pub(super) fn build_container_deploy_archive_manifest(
     app_env_vars: HashMap<String, String>,
     images: tako_images::ImagesConfig,
     app_dir: String,
-    workflow_run: Option<Vec<String>>,
     workflow_retention_ms: Option<i64>,
-) -> DeployArchiveManifest {
+) -> ImageReleaseManifest {
     let mut env_vars =
         build_manifest_env_vars(app_env_vars, HashMap::new(), environment, "container");
     env_vars.insert("TAKO_BUILD".to_string(), version.to_string());
 
-    DeployArchiveManifest {
+    ImageReleaseManifest {
         protocol_version: tako_core::PROTOCOL_VERSION,
         release_kind: DeployReleaseKind::Container,
         app_name: app_name.to_string(),
         environment: environment.to_string(),
         version: version.to_string(),
-        native: None,
-        workflow_run,
+        hook: None,
+        workers: BTreeMap::new(),
+        server_workers: BTreeMap::new(),
+        public_dir: None,
         workflow_retention_ms,
         idle_timeout,
         env_vars,
@@ -349,7 +291,6 @@ pub(super) fn build_manifest_env_vars(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::build::BuildExecutor;
     use crate::config::TakoToml;
     use std::collections::HashMap;
     use tempfile::TempDir;
@@ -388,46 +329,8 @@ mod tests {
     }
 
     #[test]
-    fn build_deploy_archive_manifest_includes_tako_build_in_env_vars() {
-        let manifest = build_deploy_archive_manifest(
-            "my-app",
-            "production",
-            "v123",
-            "bun",
-            Some(tako_workflows::DEFAULT_RETENTION_MS),
-            300,
-            Some("feat: ship it".to_string()),
-            Some(false),
-            None,
-            HashMap::new(),
-            HashMap::new(),
-            tako_images::ImagesConfig::default(),
-            String::new(),
-        );
-        assert_eq!(manifest.protocol_version, tako_core::PROTOCOL_VERSION);
-        assert_eq!(manifest.idle_timeout, 300);
-        assert_eq!(
-            manifest.env_vars.get("TAKO_BUILD"),
-            Some(&"v123".to_string())
-        );
-        assert_eq!(
-            manifest.env_vars.get("ENV"),
-            Some(&"production".to_string())
-        );
-        assert_eq!(manifest.commit_message.as_deref(), Some("feat: ship it"));
-        assert_eq!(manifest.description, "feat: ship it");
-        assert_eq!(manifest.git_dirty, Some(false));
-        assert_eq!(manifest.release_kind, DeployReleaseKind::Native);
-        assert_eq!(manifest.container_image_id, None);
-        assert_eq!(
-            manifest.workflow_retention_ms,
-            Some(tako_workflows::DEFAULT_RETENTION_MS)
-        );
-    }
-
-    #[test]
-    fn build_container_deploy_archive_manifest_marks_container_release() {
-        let manifest = build_container_deploy_archive_manifest(
+    fn build_image_manifest_marks_container_release() {
+        let manifest = build_image_manifest(
             "my-app",
             "production",
             "v123",
@@ -438,7 +341,6 @@ mod tests {
             HashMap::from([("APP_ENV".to_string(), "prod".to_string())]),
             tako_images::ImagesConfig::default(),
             "apps/web".to_string(),
-            Some(vec!["./worker".to_string(), "video".to_string()]),
             Some(tako_workflows::DEFAULT_RETENTION_MS),
         );
 
@@ -451,10 +353,7 @@ mod tests {
             manifest.workflow_retention_ms,
             Some(tako_workflows::DEFAULT_RETENTION_MS)
         );
-        assert_eq!(
-            manifest.workflow_run,
-            Some(vec!["./worker".to_string(), "video".to_string()])
-        );
+
         assert_eq!(
             manifest.env_vars.get("TAKO_BUILD"),
             Some(&"v123".to_string())
@@ -469,7 +368,7 @@ mod tests {
     #[test]
     fn manifest_records_the_detected_sdk_and_omits_an_unknown_one() {
         let temp = TempDir::new().unwrap();
-        let mut manifest = build_container_deploy_archive_manifest(
+        let mut manifest = build_image_manifest(
             "my-app",
             "production",
             "v123",
@@ -480,7 +379,6 @@ mod tests {
             HashMap::new(),
             tako_images::ImagesConfig::default(),
             String::new(),
-            None,
             None,
         );
         manifest.sdk = detect_release_sdk("container", temp.path(), temp.path());
@@ -499,76 +397,8 @@ mod tests {
             json["sdk"],
             serde_json::json!({"language":"go","name":"tako.sh","version":"v0.4.1"})
         );
-        let parsed: DeployArchiveManifest = serde_json::from_value(json).unwrap();
+        let parsed: ImageReleaseManifest = serde_json::from_value(json).unwrap();
         assert_eq!(parsed, manifest);
-    }
-
-    #[test]
-    fn resolve_deploy_version_uses_source_hash_when_git_commit_missing() {
-        let temp = TempDir::new().unwrap();
-        let source_root = temp.path().join("source");
-        std::fs::create_dir_all(&source_root).unwrap();
-        std::fs::write(source_root.join("index.ts"), "export default 1;\n").unwrap();
-
-        let executor = BuildExecutor::new(temp.path());
-        let source_hash = executor.compute_source_hash(&source_root).unwrap();
-        let version = resolve_deploy_version(&executor, &source_root).unwrap();
-
-        assert_eq!(version, format!("nogit_{}", &source_hash[..8]));
-    }
-
-    #[test]
-    fn build_deploy_archive_manifest_includes_sorted_env_vars() {
-        let app_env_vars = HashMap::from([
-            ("Z_KEY".to_string(), "z".to_string()),
-            ("A_KEY".to_string(), "a".to_string()),
-        ]);
-        let runtime_env_vars = HashMap::from([
-            ("NODE_ENV".to_string(), "production".to_string()),
-            ("BUN_ENV".to_string(), "production".to_string()),
-        ]);
-        let manifest = build_deploy_archive_manifest(
-            "my-app",
-            "staging",
-            "v1",
-            "bun",
-            None,
-            600,
-            None,
-            Some(true),
-            None,
-            app_env_vars,
-            runtime_env_vars,
-            tako_images::ImagesConfig::default(),
-            String::new(),
-        );
-
-        assert_eq!(manifest.app_name, "my-app");
-        assert_eq!(manifest.environment, "staging");
-        assert_eq!(manifest.version, "v1");
-        assert!(serde_json::to_value(&manifest).unwrap()["workflow_retention_ms"].is_null());
-        assert_eq!(manifest.idle_timeout, 600);
-        assert_eq!(manifest.git_dirty, Some(true));
-        assert_eq!(
-            manifest.env_vars.keys().cloned().collect::<Vec<_>>(),
-            vec![
-                "A_KEY".to_string(),
-                "BUN_ENV".to_string(),
-                "ENV".to_string(),
-                "NODE_ENV".to_string(),
-                "TAKO_BUILD".to_string(),
-                "Z_KEY".to_string()
-            ]
-        );
-        assert_eq!(manifest.env_vars.get("ENV"), Some(&"staging".to_string()));
-        assert_eq!(
-            manifest.env_vars.get("NODE_ENV"),
-            Some(&"production".to_string())
-        );
-        assert_eq!(
-            manifest.env_vars.get("BUN_ENV"),
-            Some(&"production".to_string())
-        );
     }
 
     #[test]

@@ -10,6 +10,8 @@ use serde_json::{Map, Value, json};
 use tako_core::compose::ComposeConfig;
 
 mod inputs;
+mod publish;
+pub use publish::push_compose_images;
 
 use crate::{config, digest, docker_command, image_bundle, process_output, validation};
 
@@ -21,11 +23,58 @@ pub async fn package_compose_images(
     vars: &BTreeMap<String, String>,
     staging: &Path,
 ) -> Result<(), String> {
+    package_compose_images_with_overrides(
+        project_dir,
+        source_root,
+        config,
+        platform,
+        vars,
+        staging,
+        &BTreeMap::new(),
+    )
+    .await
+}
+
+fn apply_image_overrides(
+    model: &mut Value,
+    overrides: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    for (name, reference) in overrides {
+        let service = model["services"]
+            .get_mut(name)
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| format!("Unknown Compose service '{name}'"))?;
+        let image = tako_core::container::validate_registry_image(reference)?;
+        if !image.rsplit_once("@sha256:").is_some_and(|(name, hash)| {
+            !name.is_empty()
+                && hash.len() == 64
+                && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
+            return Err(format!(
+                "Pin the image for service '{name}' by sha256 digest"
+            ));
+        }
+        service.remove("build");
+        service.insert("image".into(), json!(image));
+    }
+    Ok(())
+}
+
+pub async fn package_compose_images_with_overrides(
+    project_dir: &Path,
+    source_root: &Path,
+    config: &ComposeConfig,
+    platform: &str,
+    vars: &BTreeMap<String, String>,
+    staging: &Path,
+    overrides: &BTreeMap<String, String>,
+) -> Result<(), String> {
     config.validate()?;
     let mut runtime = config::load_source(project_dir, &config.file)?;
     if config::service_configs(&runtime)? != config.services {
         return Err("Compose x-tako settings changed during deployment; deploy again".into());
     }
+    apply_image_overrides(&mut runtime, overrides)?;
     // Concurrent deploys must never build to, export, or remove each other's tags.
     let attempt = tempfile::tempdir().map_err(|e| e.to_string())?;
     let tag_prefix = format!("tako-build-{}", digest(&attempt.path().to_string_lossy()));
@@ -86,7 +135,7 @@ pub async fn package_compose_images(
         .await;
         // A failed build can still have tagged services. Clean this attempt
         // on both success and failure without touching the user's image tags.
-        let mut remove = docker_command(true);
+        let mut remove = docker_command();
         remove
             .args(["image", "rm"])
             .args(groups.keys().map(|name| &tags[name]));
@@ -278,7 +327,7 @@ struct BuildClient<'a> {
 impl BuildClient<'_> {
     async fn compose(&self, model: &Value, args: &[&str]) -> Result<Vec<u8>, String> {
         let bytes = serde_json::to_vec(model).map_err(|e| e.to_string())?;
-        let mut cmd = tokio::process::Command::new("docker");
+        let mut cmd = docker_command();
         cmd.current_dir(self.project_dir)
             .envs(self.vars)
             .env("DOCKER_DEFAULT_PLATFORM", self.platform)
@@ -306,7 +355,7 @@ impl BuildClient<'_> {
         let child = process_output::write_stdin(child, &bytes, Duration::from_secs(30))
             .await
             .map_err(|e| e.to_string())?;
-        let mode = if args[0] == "config" {
+        let mode = if args[0] == "config" || args.contains(&"--print") {
             process_output::StdoutMode::Complete
         } else {
             process_output::StdoutMode::Tail
@@ -333,8 +382,28 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[test]
+    fn overrides_remove_only_selected_builds_and_require_known_services_and_digests() {
+        let mut model = json!({"services":{"api":{"build":".","environment":{"PORT":"80"}},"other":{"build":"other"}}});
+        let image = format!("ghcr.io/example/api@sha256:{}", "a".repeat(64));
+        let overrides = |service: &str, reference: &str| {
+            BTreeMap::from([(service.to_owned(), reference.to_owned())])
+        };
+        assert!(apply_image_overrides(&mut model, &overrides("unknown", &image)).is_err());
+        assert!(
+            apply_image_overrides(&mut model, &overrides("api", "example/api:latest")).is_err()
+        );
+        apply_image_overrides(&mut model, &overrides("api", &image)).unwrap();
+        let (_, tags) = split_models(&mut model, "example").unwrap();
+        assert_eq!(tags.keys().collect::<Vec<_>>(), vec!["other"]);
+        assert_eq!(
+            model["services"]["api"],
+            json!({"image":image,"environment":{"PORT":"80"}})
+        );
+    }
+
     #[tokio::test]
-    async fn registry_services_require_only_their_declared_runtime_files() {
+    async fn registry_services_reject_loose_files_and_keep_runtime_variables_unexpanded() {
         let project = tempfile::tempdir().unwrap();
         let staging = tempfile::tempdir().unwrap();
         let file = "deploy/compose.yaml";
@@ -368,11 +437,14 @@ configs:
                 staging.path(),
             )
         };
-        let missing = package().await.unwrap_err();
-        assert!(missing.contains("[build].include"));
+        assert!(package().await.unwrap_err().contains("configs"));
         let app = staging.path().join("app");
-        fs::write(app.join("index.html"), "content").unwrap();
-        fs::write(app.join("site.conf"), "settings").unwrap();
+        let project_file = project.path().join(file);
+        let source = fs::read_to_string(&project_file).unwrap();
+        let source = source.replace("file: ./site.conf", "content: safe");
+        fs::write(&project_file, &source).unwrap();
+        assert!(package().await.unwrap_err().contains("bind mount"));
+        fs::write(&project_file, source.replace("./index.html:/", "assets:/")).unwrap();
         package().await.unwrap();
         let runtime = config::load_source(&app, file).unwrap();
         assert_eq!(

@@ -322,12 +322,13 @@ impl crate::ServerState {
             {
                 return Response::error(format!("Delete failed: {error}"));
             }
-            self.retire_compose_socket(app_name).await;
-            let project = tako_compose::production_project(&app_root.join("data/app"));
-            let _ = std::fs::remove_dir_all(
-                crate::compose_runtime::socket_root(&self.runtime.data_dir).join(project),
-            );
         }
+        self.retire_sdk_socket(app_name).await;
+        // Remove a stale directory even if this process never restored the app.
+        let project = tako_compose::production_project(&app_root.join("data/app"));
+        let _ = std::fs::remove_dir_all(
+            crate::compose_runtime::socket_root(&self.runtime.data_dir).join(project),
+        );
         self.app_manager.remove_app(app_name);
         self.databases.remove_bindings(app_name);
         if let Ok(scope) = crate::native_channel_client::app_scope(app_name) {

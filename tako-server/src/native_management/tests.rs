@@ -290,53 +290,73 @@ async fn log_descriptor_matches_scope_and_reads_existing_format() {
     );
 }
 
-fn release_archive() -> Vec<u8> {
-    let mut tar = tar::Builder::new(Vec::new());
-    for (path, contents) in [
-        ("hello.txt", "hello"),
-        ("app.json", r#"{"protocol_version":0,"idle_timeout":300}"#),
-    ] {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(contents.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        tar.append_data(&mut header, path, contents.as_bytes())
+fn release_upload() -> Vec<u8> {
+    let staging = tempfile::tempdir().unwrap();
+    std::fs::write(
+        staging.path().join("app.json"),
+        serde_json::json!({
+            "protocol_version": 0,
+            "release_kind": "container",
+            "app_name": "demo",
+            "environment": "production",
+            "version": "v1",
+            "idle_timeout": 300,
+            "container_image": "docker.io/library/redis:7",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(staging.path().join("hello.txt"), b"must not be sent").unwrap();
+    let upload =
+        tako_compose::image_bundle::transfer::prepare(staging.path(), "demo/production", "v1")
             .unwrap();
+    assert!(upload.images.is_empty());
+    upload.header
+}
+
+fn assert_uploaded(dir: &TempDir) {
+    let root = dir.path().join("apps/demo/production");
+    for path in ["releases/v1", "archives/v1"] {
+        let release = root.join(path);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(release.join("app.json")).unwrap()).unwrap();
+        assert_eq!(manifest["container_image"], "docker.io/library/redis:7");
+        assert!(!release.join("hello.txt").exists());
     }
-    zstd::stream::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap()
 }
 
 #[tokio::test]
-async fn upload_verifies_digest_and_confines_extraction() {
+async fn upload_verifies_digest_and_accepts_only_image_control_data() {
     let (dir, state) = state();
-    let archive = release_archive();
+    let payload = release_upload();
     for bad_digest in [true, false] {
         let digest = if bad_digest {
             "00".repeat(32)
         } else {
-            hex::encode(Sha256::digest(&archive))
+            hex::encode(Sha256::digest(&payload))
         };
-        let descriptor = tako_core::release_artifact_upload_auth_body(
+        let descriptor = tako_core::release_images_upload_auth_body(
             "demo/production",
             "v1",
-            archive.len() as u64,
+            payload.len() as u64,
             &digest,
         );
-        let signed = signed(ManagementAction::ReleaseArtifact {
+        let signed = signed(ManagementAction::ReleaseImages {
             scope: Some("demo/production".parse().unwrap()),
             sha256: hex::encode(Sha256::digest(&descriptor)),
         });
         let response = authorized(&signed, scoped());
-        let req = Request::post("/v0/management/release-artifact")
+        let req = Request::post("/v0/management/release-images")
+            .header("content-type", tako_core::RELEASE_IMAGES_MEDIA_TYPE)
             .header(
                 AUTH_HEADER,
                 STANDARD.encode(serde_json::to_vec(&signed).unwrap()),
             )
             .header("x-tako-app", "demo/production")
             .header("x-tako-version", "v1")
-            .header("x-tako-artifact-size", archive.len())
-            .header("x-tako-artifact-sha256", digest)
-            .body(Full::new(Bytes::from(archive.clone())))
+            .header("x-tako-images-size", payload.len())
+            .header("x-tako-images-sha256", digest)
+            .body(Full::new(Bytes::from(payload.clone())))
             .unwrap();
         let response = handle_using(req, state.clone(), |_| async { Ok(response) }).await;
         if bad_digest {
@@ -348,22 +368,7 @@ async fn upload_verifies_digest_and_confines_extraction() {
             assert_eq!(response.status(), StatusCode::OK);
         }
     }
-    assert_eq!(
-        std::fs::read(
-            dir.path()
-                .join("apps/demo/production/releases/v1/hello.txt")
-        )
-        .unwrap(),
-        b"hello"
-    );
-    assert_eq!(
-        std::fs::read(
-            dir.path()
-                .join("apps/demo/production/archives/v1/release.tar.zst")
-        )
-        .unwrap(),
-        archive
-    );
+    assert_uploaded(&dir);
     assert_eq!(
         std::fs::read_dir(dir.path().join("tmp/uploads"))
             .unwrap()
@@ -380,7 +385,7 @@ fn deploy_clients_make_first_deploys_and_failed_state_reads_deny() {
     std::fs::create_dir_all(&release).unwrap();
     std::fs::write(
         release.join("app.json"),
-        r#"{"protocol_version":0,"idle_timeout":300,"environment":"production"}"#,
+        r#"{"protocol_version":0,"release_kind":"container","container_image":"redis:7","idle_timeout":300,"environment":"production"}"#,
     )
     .unwrap();
     let routes = vec!["demo.example".into()];
@@ -459,26 +464,27 @@ impl Body for QueueBody {
 }
 
 #[tokio::test]
-async fn disconnected_stream_removes_partial_upload_without_extraction() {
+async fn disconnected_stream_removes_partial_upload_without_publication() {
     let (dir, state) = state();
     let digest = hex::encode(Sha256::digest(b"complete"));
     let descriptor =
-        tako_core::release_artifact_upload_auth_body("demo/production", "v1", 8, &digest);
-    let signed = signed(ManagementAction::ReleaseArtifact {
+        tako_core::release_images_upload_auth_body("demo/production", "v1", 8, &digest);
+    let signed = signed(ManagementAction::ReleaseImages {
         scope: Some("demo/production".parse().unwrap()),
         sha256: hex::encode(Sha256::digest(&descriptor)),
     });
     let response = authorized(&signed, scoped());
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    let req = Request::post("/v0/management/release-artifact")
+    let req = Request::post("/v0/management/release-images")
+        .header("content-type", tako_core::RELEASE_IMAGES_MEDIA_TYPE)
         .header(
             AUTH_HEADER,
             STANDARD.encode(serde_json::to_vec(&signed).unwrap()),
         )
         .header("x-tako-app", "demo/production")
         .header("x-tako-version", "v1")
-        .header("x-tako-artifact-size", "8")
-        .header("x-tako-artifact-sha256", digest)
+        .header("x-tako-images-size", "8")
+        .header("x-tako-images-sha256", digest)
         .body(QueueBody(rx))
         .unwrap();
     let task = tokio::spawn(handle_using(req, state, |_| async { Ok(response) }));
@@ -583,37 +589,31 @@ async fn queued_request_checks_authority_only_after_dispatch_lock() {
 #[tokio::test]
 async fn received_upload_cannot_publish_after_authority_is_withdrawn() {
     let (dir, state) = state();
-    let mut tar = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_gnu();
-    header.set_size(5);
-    header.set_mode(0o644);
-    header.set_cksum();
-    tar.append_data(&mut header, "hello.txt", &b"hello"[..])
-        .unwrap();
-    let archive = zstd::stream::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap();
-    let digest = hex::encode(Sha256::digest(&archive));
-    let descriptor = tako_core::release_artifact_upload_auth_body(
+    let payload = release_upload();
+    let digest = hex::encode(Sha256::digest(&payload));
+    let descriptor = tako_core::release_images_upload_auth_body(
         "demo/production",
         "v1",
-        archive.len() as u64,
+        payload.len() as u64,
         &digest,
     );
-    let signed = signed(ManagementAction::ReleaseArtifact {
+    let signed = signed(ManagementAction::ReleaseImages {
         scope: Some("demo/production".parse().unwrap()),
         sha256: hex::encode(Sha256::digest(&descriptor)),
     });
     let response = authorized(&signed, scoped());
     let expected = signed.clone();
-    let req = Request::post("/v0/management/release-artifact")
+    let req = Request::post("/v0/management/release-images")
+        .header("content-type", tako_core::RELEASE_IMAGES_MEDIA_TYPE)
         .header(
             AUTH_HEADER,
             STANDARD.encode(serde_json::to_vec(&signed).unwrap()),
         )
         .header("x-tako-app", "demo/production")
         .header("x-tako-version", "v1")
-        .header("x-tako-artifact-size", archive.len())
-        .header("x-tako-artifact-sha256", digest)
-        .body(Full::new(Bytes::from(archive)))
+        .header("x-tako-images-size", payload.len())
+        .header("x-tako-images-sha256", digest)
+        .body(Full::new(Bytes::from(payload)))
         .unwrap();
     let response = handle_with_authority(
         req,

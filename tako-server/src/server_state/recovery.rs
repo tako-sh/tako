@@ -38,7 +38,7 @@ impl ServerState {
                 false
             };
             // Existing Compose apps reconcile the committed release below.
-            // Interrupted first deployments (or native -> Compose transitions)
+            // Interrupted first deployments (or standalone image -> Compose transitions)
             // have no committed Compose owner and must leave no live candidates.
             if !was_compose {
                 match tako_compose::cleanup_pending_project(&project).await {
@@ -80,6 +80,13 @@ impl ServerState {
             let release_path = release_app_path(&self.runtime.data_dir, &config);
             if let Err(error) = apply_release_runtime_to_config(&mut config, release_path.clone()) {
                 tracing::error!(app = %app_name, "Failed to restore app config: {}", error);
+                errors.push(format!("{app_name}: {error}"));
+                self.record_persisted_restore_failure(&persisted.config, &error);
+                continue;
+            }
+            if let Err(error) =
+                crate::release::restore_public_cache(&self.runtime.data_dir, &config).await
+            {
                 errors.push(format!("{app_name}: {error}"));
                 self.record_persisted_restore_failure(&persisted.config, &error);
                 continue;
@@ -154,19 +161,17 @@ impl ServerState {
                         errors.push(format!("{app_name}: {e}"));
                         None
                     });
-                if let Err(error) = self.prepare_compose_sdk(&mut config) {
-                    tracing::error!(app = %app_name, %error, "Failed to prepare the Compose SDK runtime");
-                    errors.push(format!("{app_name}: {error}"));
-                }
+            }
+            if let Err(error) = self.prepare_container_sdk(&mut config) {
+                tracing::error!(app = %app_name, %error, "Failed to prepare the SDK runtime");
+                errors.push(format!("{app_name}: {error}"));
             }
 
             // An app whose own state could not be read is not registered, so
             // neither a request nor an operator can start it without that state.
             if errors.len() > errors_before {
                 self.databases.remove_bindings(&app_name);
-                if config.compose.is_some() {
-                    self.retire_compose_socket(&app_name).await;
-                }
+                self.retire_sdk_socket(&app_name).await;
                 let error = app_restore_error(&app_name, &errors[errors_before..]);
                 self.record_persisted_restore_failure(&config, &error);
                 if strict {
@@ -225,9 +230,7 @@ impl ServerState {
                 self.load_balancer.unregister_app(&app_name);
                 self.routes.write().remove_app_routes(&app_name);
                 self.databases.remove_bindings(&app_name);
-                if config.compose.is_some() {
-                    self.retire_compose_socket(&app_name).await;
-                }
+                self.retire_sdk_socket(&app_name).await;
                 let error = app_restore_error(&app_name, &errors[errors_before..]);
                 self.record_persisted_restore_failure(&config, &error);
                 continue;

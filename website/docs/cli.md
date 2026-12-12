@@ -197,11 +197,14 @@ Secrets are not process env vars. `tako run` is local-only in v0; it does not ru
 ## Deploy And Runtime Operations
 
 ```bash
-tako deploy [--env <env>] [-y|--yes] [--force] [--description <text>]
+tako build --push <repository:tag> [--platform <linux/amd64|linux/arm64>] [--env <env>]
+tako deploy [--image <repository@sha256:digest> | --service-image <service=repository@sha256:digest>] [--env <env>] [-y|--yes] [--force] [--description <text>]
 tako deploy --env production --dry-run --json
 ```
 
-Uses the environment's [network](#choosing-a-network) and records its ID in `[envs.<env>].network` in the selected TOML config; in an interactive terminal it offers to add a server when that network has none yet. Builds locally, uploads artifacts over signed HTTP management, prepares every mapped server, runs the optional release command on the leader, rolls instances, and finalizes the release. Before the release command, it snapshots each bound [hosted database](/databases/) that changed and has backups configured. `--env` defaults to `production`. `development` is reserved for `tako dev`. Deploy requires the CLI, server, and release artifact to use the same protocol version; a mismatch fails before release commands, workflows, or app processes start. `--force` attempts the deploy despite a mismatch but does not skip normal validation or readiness checks. It is separate from `--yes`, which only skips confirmation.
+`tako build` publishes both Linux platforms by default. Repeat `--platform` to select platforms. The command needs access to a Docker builder and the destination registry. It can run in CI without a Tako network identity. Save the digest references returned by `--json` for promotion. See [Build images](/deployment/#build-images).
+
+`tako deploy` uses the environment's [network](#choosing-a-network) and records its ID in `[envs.<env>].network` in the selected TOML config; in an interactive terminal it offers to add a server when that network has none yet. Builds images on the client, transfers them over signed HTTPS, prepares every mapped server, runs the optional release command on the leader, rolls instances, and finalizes the release. Before the release command, it snapshots each bound [hosted database](/databases/) that changed and has backups configured. `--env` defaults to `production`. `development` is reserved for `tako dev`. Deploy requires the CLI, server, and release manifest to use the same protocol version; a mismatch fails before release commands, workflows, or app processes start. `--force` attempts the deploy despite a mismatch but does not skip normal validation or readiness checks. It is separate from `--yes`, which only skips confirmation.
 
 On a network with one trusted server, a full client's deploy creates missing app SQLite databases and provisions generated databases for workflows and channel replay when the release needs them. Deploy records generated runtime bindings in the selected config file and reports each new database's name and home. A successful `--json` deploy lists these in `created_databases` (`name`, `server`); an empty list means it created none. With several trusted servers, use `tako db create <name> --server <server>` to place a missing database; for replay, set `[envs.<env>.channels].db` to that name. A restricted deploy client needs a full client to provision database access first. See [Deploy Replay Storage](/channels/#deploy-replay-storage).
 
@@ -229,9 +232,9 @@ tako start [--service <service>] [--env <env>] [--server <server>] [--app <app>]
 
 Stops or starts an existing deployment. From a project, pass `--env` to use its configured servers, or select `--server` (defaulting to the production environment when `--env` is omitted). Outside a project, pass `--server` and either `--app <app>/<env>` or `--app <app> --env <env>`. Both commands support global `--dry-run` and `--json`.
 
-For Compose, `--service` selects an `x-tako` service, including SDK workers; omitting it selects the whole group, including its ordinary Docker services. Stopped apps retain their routes and configured replica counts. The stopped state survives deploys, rollbacks, and server restarts; requests do not wake them. Starting a group preserves apps that were individually stopped. Start the group before starting one of its apps. Explicitly stopped dependencies stay stopped even when a consumer starts or is redeployed. See [Compose start and stop](/docker-compose/#start-and-stop-apps).
+For Compose, `--service` selects an `x-tako` service, including SDK workers; omitting it selects the whole group, including its ordinary services. Stopped apps retain their routes and configured replica counts. The stopped state survives deploys, rollbacks, and server restarts; requests do not wake them. Starting a group preserves apps that were individually stopped. Start the group before starting one of its apps. Explicitly stopped dependencies stay stopped even when a consumer starts or is redeployed. See [Compose start and stop](/docker-compose/#start-and-stop-apps).
 
-For native apps, stop also stops workflow workers. Unlike `scale 0`, it prevents automatic cold starts. Start resumes the configured instance count and workflows; for an app configured with zero minimum instances, it warms one instance without changing that minimum.
+For standalone images, stop also stops workflow workers. Unlike `scale 0`, it prevents automatic cold starts. Start resumes the configured instance count and workflows; for an app configured with zero minimum instances, it warms one instance without changing that minimum.
 
 ```bash
 tako delete [--env <env>] [--server <server>] [-y|--yes]
@@ -243,7 +246,7 @@ tako destroy ...
 
 Deletes one deployment target, drains and stops the app, removes runtime state and its database and KV store bindings, and removes the server-side app data tree for that app/environment on the selected server. Hosted databases and KV stores are not deleted; use `tako db delete` or `tako kv delete`.
 
-A Compose service cannot be deleted independently: `tako delete --service <service>` is rejected before contacting a server. Remove the service from the Compose file and redeploy, or delete the whole group. Docker named volumes remain after group deletion.
+A Compose service cannot be deleted independently: `tako delete --service <service>` is rejected before contacting a server. Remove the service from the Compose file and redeploy, or delete the whole group. Podman named volumes remain after group deletion.
 
 ## Releases
 

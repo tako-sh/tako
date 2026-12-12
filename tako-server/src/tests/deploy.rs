@@ -3,7 +3,7 @@ use crate::isolation::fixture::TestDataDir as TempDir;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
-async fn native_deploy_keeps_previous_release_on_failed_commit_and_restart() {
+async fn container_deploy_keeps_previous_release_on_failed_commit_and_restart() {
     if !python3_ok() || !python3_can_bind_loopback_tcp() {
         return;
     }
@@ -126,15 +126,10 @@ server.serve_forever()
     let manifest = release("v2").join("app.json");
     let original = std::fs::read_to_string(&manifest).unwrap();
     let mut metadata: Value = serde_json::from_str(&original).unwrap();
-    metadata["native"]["workers"]["default"] = serde_json::json!({"command":{"executable":"missing-worker","args":[]},"workers":0,"concurrency":1});
+    metadata["workers"]["default"] = serde_json::json!({"command":[],"workers":0,"concurrency":1});
     std::fs::write(&manifest, metadata.to_string()).unwrap();
     let workflow_error = state.handle_command(deploy("v2")).await;
-    assert!(
-        workflow_error
-            .error_message()
-            .unwrap()
-            .contains("missing-worker")
-    );
+    assert!(workflow_error.error_message().unwrap().contains("worker"));
     assert_eq!(app.version(), "v1");
     std::fs::write(manifest, original).unwrap();
 
@@ -368,7 +363,7 @@ fn deploy_rejects_duplicate_routes() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
-async fn native_deploy_must_stop_previous_compose_even_without_http_instances() {
+async fn container_deploy_must_stop_previous_compose_even_without_http_instances() {
     let temp = TempDir::new().unwrap();
     let state = ServerState::new(
         temp.path().into(),
@@ -833,7 +828,7 @@ async fn list_releases_reports_the_sdk_recorded_in_each_manifest() {
             .join("archives")
             .join(version);
         std::fs::create_dir_all(&release).unwrap();
-        std::fs::write(release.join("release.tar.zst"), b"original").unwrap();
+        std::fs::write(release.join("image-release"), b"original").unwrap();
         let mut manifest = serde_json::json!({});
         if let Some(sdk) = sdk {
             manifest["sdk"] = sdk;

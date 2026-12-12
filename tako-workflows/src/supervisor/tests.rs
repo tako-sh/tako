@@ -29,6 +29,7 @@ fn sleep_spec(cwd: PathBuf, workers: u32, sleep_secs: &str) -> WorkerSpec {
         isolation: None,
         lanes: Vec::new(),
         external: false,
+        container: false,
     }
 }
 
@@ -143,6 +144,7 @@ async fn shutdown_reaps_children_that_ignore_sigterm() {
         isolation: None,
         lanes: Vec::new(),
         external: false,
+        container: false,
     };
     let sup = WorkerSupervisor::new(spec);
     sup.start().await.unwrap();
@@ -184,6 +186,7 @@ fn failing_spec(cwd: PathBuf) -> WorkerSpec {
         isolation: None,
         lanes: Vec::new(),
         external: false,
+        container: false,
     }
 }
 
@@ -251,6 +254,7 @@ async fn clean_idle_exit_does_not_mark_unhealthy() {
         isolation: None,
         lanes: Vec::new(),
         external: false,
+        container: false,
     };
     let sup = WorkerSupervisor::new(spec);
     sup.wake().unwrap();
@@ -277,6 +281,7 @@ async fn background_reaper_collects_clean_idle_exit_without_poll() {
         isolation: None,
         lanes: Vec::new(),
         external: false,
+        container: false,
     };
     let sup = WorkerSupervisor::new(spec);
     sup.wake().unwrap();
@@ -309,6 +314,7 @@ async fn wake_accepts_clean_exit_when_worker_closes_bootstrap_pipe() {
         isolation: None,
         lanes: Vec::new(),
         external: false,
+        container: false,
     };
     let sup = WorkerSupervisor::new(spec);
 
@@ -427,6 +433,7 @@ async fn effective_env_sets_concurrency_and_idle_timeout() {
         isolation: None,
         lanes: Vec::new(),
         external: false,
+        container: false,
     };
     let [mut lane] = spec.resolved_lanes().try_into().unwrap();
     let env = spec.effective_env(&lane);
@@ -495,4 +502,34 @@ async fn server_drain_retains_workers_after_cancel_and_reports_forced_kill() {
     sup.wake().unwrap();
     assert_eq!(sup.remaining_children(), 0);
     assert_eq!(sup.force_stop(), (0, 0));
+}
+
+#[test]
+fn podman_env_preserves_credentials_without_exposing_engine_overrides() {
+    let env = HashMap::from([
+        ("LD_PRELOAD".into(), "/app/lib.so".into()),
+        ("APP_KEY".into(), "line 1\nline 2".into()),
+        ("TAKO_BOOTSTRAP_DATA".into(), "x".repeat(65_536)),
+    ]);
+    let (file, inherited) = podman_env_file(&env).unwrap();
+    let contents = std::io::read_to_string(file).unwrap();
+    assert!(
+        contents
+            .lines()
+            .any(|entry| entry == "LD_PRELOAD=/app/lib.so")
+    );
+    assert!(contents.lines().any(|entry| entry == "APP_KEY"));
+    assert!(!inherited.contains_key("LD_PRELOAD"));
+    assert_eq!(inherited["APP_KEY"], "line 1\nline 2");
+    assert_eq!(inherited["TAKO_BOOTSTRAP_DATA"].len(), 65_536);
+    for key in [
+        "LD_PRELOAD",
+        "XDG_RUNTIME_DIR",
+        "PATH",
+        "CONTAINERS_CONF",
+        "A=B",
+        "KEY*",
+    ] {
+        assert!(podman_env_file(&HashMap::from([(key.into(), "foo\nbar".into())])).is_err());
+    }
 }

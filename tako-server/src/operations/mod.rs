@@ -13,8 +13,8 @@ mod drain;
 mod lifecycle;
 pub(crate) mod logs;
 mod queries;
-mod release_artifacts;
-pub(crate) use release_artifacts::{RecoveryMode, available_bytes, sweep_release_staging_dirs};
+mod release_images;
+pub(crate) use release_images::{RecoveryMode, available_bytes, sweep_release_staging_dirs};
 mod releases;
 mod retired_archives;
 #[cfg(test)]

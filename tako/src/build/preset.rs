@@ -292,7 +292,7 @@ pub fn apply_adapter_base_runtime_defaults(
     preset: &mut BuildPreset,
     adapter: BuildAdapter,
 ) -> Result<(), String> {
-    if adapter == BuildAdapter::Unknown {
+    if matches!(adapter, BuildAdapter::Unknown | BuildAdapter::Rust) {
         return Ok(());
     }
 

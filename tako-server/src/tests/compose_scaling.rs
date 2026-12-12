@@ -117,7 +117,7 @@ async fn assert_dependency_logs(state: &ServerState, runtime: &ComposeRuntime, m
         .into_iter()
         .find(|c| c.service == "database")
         .unwrap();
-    let output = tokio::process::Command::new("docker")
+    let output = tokio::process::Command::new("podman")
         .args([
             "exec",
             &container.id,
@@ -194,7 +194,7 @@ async fn rotate_dependency_secret(
         .into_iter()
         .find(|c| c.service == "database")
         .unwrap();
-    let output = tokio::process::Command::new("docker")
+    let output = tokio::process::Command::new("podman")
         .args(["exec", &container.id, "printenv", "ROTATION"])
         .output()
         .await
@@ -204,7 +204,7 @@ async fn rotate_dependency_secret(
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose with shared host/container loopback and project paths"]
+#[ignore = "requires rootless Podman and registry access"]
 async fn compose_service_scaling_survives_deploy_restart_and_failed_commit() {
     let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
     let data = crate::release::ensure_app_runtime_data_dirs(dir.path(), APP).unwrap();
@@ -269,11 +269,18 @@ volumes:
     struct Cleanup(ComposeRuntime);
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            let _ = self
-                .0
-                .command(false)
-                .into_std()
-                .args(["down", "--volumes", "--remove-orphans"])
+            let project = &self.0.project;
+            let filter = format!("label=sh.tako.compose.project={project}");
+            let _ = std::process::Command::new("podman")
+                .args(["rm", "--force", "--filter", &filter])
+                .status();
+            for volume in ["data", "worker-data"] {
+                let _ = std::process::Command::new("podman")
+                    .args(["volume", "rm", &format!("{project}_{volume}")])
+                    .output();
+            }
+            let _ = std::process::Command::new("podman")
+                .args(["network", "rm", &format!("{project}_default")])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -292,7 +299,7 @@ volumes:
         .find(|c| c.service == "worker")
         .unwrap();
     assert!(
-        tokio::process::Command::new("docker")
+        tokio::process::Command::new("podman")
             .args([
                 "exec",
                 &worker.id,
@@ -405,7 +412,7 @@ volumes:
         .into_iter()
         .find(|c| c.service == "worker")
         .unwrap();
-    let marker = tokio::process::Command::new("docker")
+    let marker = tokio::process::Command::new("podman")
         .args(["exec", &worker.id, "cat", "/data/marker"])
         .output()
         .await
@@ -476,7 +483,7 @@ volumes:
 }
 
 #[tokio::test]
-#[ignore = "requires Docker Compose with shared host/container loopback and project paths"]
+#[ignore = "requires rootless Podman and registry access"]
 async fn compose_group_routes_status_scaling_and_restart_keep_app_identity() {
     let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
     let data = crate::release::ensure_app_runtime_data_dirs(dir.path(), APP).unwrap();
@@ -534,11 +541,18 @@ services:
     struct Cleanup(ComposeRuntime);
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            let _ = self
-                .0
-                .command(false)
-                .into_std()
-                .args(["down", "--volumes", "--remove-orphans"])
+            let project = &self.0.project;
+            let filter = format!("label=sh.tako.compose.project={project}");
+            let _ = std::process::Command::new("podman")
+                .args(["rm", "--force", "--filter", &filter])
+                .status();
+            for volume in ["data", "worker-data"] {
+                let _ = std::process::Command::new("podman")
+                    .args(["volume", "rm", &format!("{project}_{volume}")])
+                    .output();
+            }
+            let _ = std::process::Command::new("podman")
+                .args(["network", "rm", &format!("{project}_default")])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -874,7 +888,7 @@ services:
         3
     );
 
-    // A Docker-only group has no app routes/backends, but still recovers its services.
+    // A dependency-only group has no app routes/backends, but still recovers its services.
     let private_release = crate::release::app_release_root(dir.path(), APP, "v2");
     std::fs::create_dir_all(&private_release).unwrap();
     std::fs::write(
@@ -957,11 +971,11 @@ services:
     let containers = private_runtime.containers().await.unwrap();
     assert_eq!(containers.len(), 1);
     assert!(containers.iter().all(|c| c.running() && c.port.is_none()));
-    rotate_dependency_secret(&private_server, &private_runtime, &[], "docker-only").await;
+    rotate_dependency_secret(&private_server, &private_runtime, &[], "podman-only").await;
     assert_dependency_logs(
         &private_server,
         &private_runtime,
-        "docker-only-dependencies",
+        "podman-only-dependencies",
     )
     .await;
     ok(private_server.rollback_app(APP, "v1").await);

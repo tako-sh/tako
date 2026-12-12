@@ -43,6 +43,58 @@ pub struct WorkerLane {
     pub command: Option<Vec<OsString>>,
 }
 
+/// Podman reads --env-file /dev/stdin from an unlinked file. Keep
+/// app-controlled loader, path and engine configuration out of the host
+/// environment. The env-file parser supports a name alone to inherit a
+/// variable; use that only for credentials that cannot fit one scanner line.
+pub fn podman_env_file(
+    env: &HashMap<String, String>,
+) -> std::io::Result<(std::fs::File, HashMap<&str, &str>)> {
+    use std::io::{Seek, Write};
+    let mut file = tempfile::tempfile()?;
+    let mut inherited = HashMap::new();
+    for (name, value) in env {
+        if name.is_empty()
+            || !name.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric())
+            || value.contains('\0')
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid Podman environment name or value",
+            ));
+        }
+        if value.contains(['\n', '\r']) || name.len() + value.len() + 2 >= 65536 {
+            let suffix = name.rsplit('_').next().unwrap_or_default();
+            if name != tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV
+                && !matches!(
+                    suffix,
+                    "KEY"
+                        | "PEM"
+                        | "CERT"
+                        | "CERTIFICATE"
+                        | "CREDENTIALS"
+                        | "SECRET"
+                        | "PASSWORD"
+                        | "TOKEN"
+                )
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "Podman cannot safely forward multiline or oversized variable '{name}'. Use an SDK secret instead."
+                    ),
+                ));
+            }
+            inherited.insert(name.as_str(), value.as_str());
+            writeln!(file, "{name}")?;
+        } else {
+            writeln!(file, "{name}={value}")?;
+        }
+    }
+    file.rewind()?;
+    Ok((file, inherited))
+}
+
 /// Static configuration for a single app's workers.
 #[derive(Clone)]
 pub struct WorkerSpec {
@@ -86,6 +138,8 @@ pub struct WorkerSpec {
     /// Workers run outside Tako, such as always-on Compose services. The
     /// supervisor never spawns them; they claim work through the socket.
     pub external: bool,
+    /// Podman receives app variables through an anonymous env file on stdin.
+    pub container: bool,
 }
 
 impl WorkerSpec {
@@ -109,6 +163,7 @@ impl WorkerSpec {
             isolation: None,
             lanes: Vec::new(),
             external: true,
+            container: false,
         }
     }
 
@@ -164,12 +219,36 @@ pub struct WorkerSupervisor {
 
 struct ChildEntry {
     child: Child,
+    container: Option<String>,
     lane: String,
     spawned_at: Instant,
     /// Value of `health.runs_claimed_total` at spawn time. If the child
     /// exits and this counter hasn't advanced, the worker never managed
     /// to claim a single run — a strong signal its bootstrap is broken.
     claimed_snapshot: u64,
+}
+
+impl ChildEntry {
+    fn force_stop(&mut self) -> std::io::Result<()> {
+        // SIGKILL cannot be forwarded by the Podman client. Explicitly
+        // terminate this worker, never every replica in the same lane.
+        let result = self.child.start_kill();
+        if let Some(name) = self.container.take() {
+            let mut cleanup = Command::new("podman")
+                .args(["rm", "--force", "--ignore", "--time", "0", &name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
+            tokio::spawn(async move {
+                if !matches!(tokio::time::timeout(Duration::from_secs(15), cleanup.wait()).await, Ok(Ok(status)) if status.success())
+                {
+                    tracing::warn!(%name, "Could not remove worker container");
+                }
+            });
+        }
+        result
+    }
 }
 
 #[derive(Default)]
@@ -226,7 +305,7 @@ impl WorkerSupervisor {
         let mut signalled = 0;
         let mut errors = 0;
         for entry in &mut state.children {
-            match entry.child.start_kill() {
+            match entry.force_stop() {
                 Ok(()) => signalled += 1,
                 Err(_) => errors += 1,
             }
@@ -457,7 +536,7 @@ impl WorkerSupervisor {
 
         if !children.is_empty() {
             for entry in &mut children {
-                let _ = entry.child.start_kill();
+                let _ = entry.force_stop();
             }
             for entry in &mut children {
                 let _ = entry.child.wait().await;
@@ -506,7 +585,20 @@ impl WorkerSupervisor {
     ) -> Result<(), SupervisorError> {
         let mut iter = lane.command.as_ref().unwrap_or(&self.spec.command).iter();
         let program = iter.next().ok_or(SupervisorError::EmptyCommand)?;
-        let args: Vec<&OsString> = iter.collect();
+        let mut args: Vec<&OsString> = iter.collect();
+        let container = self
+            .spec
+            .container
+            .then(|| format!("tako-worker-{}", nanoid::nanoid!(16)));
+        let name_flag;
+        if let Some(name) = &container {
+            let run = args
+                .iter()
+                .position(|arg| *arg == "run")
+                .ok_or(SupervisorError::EmptyCommand)?;
+            name_flag = OsString::from(format!("--name={name}"));
+            args.insert(run + 1, &name_flag);
+        }
 
         let mut cmd = Command::new(program);
         let piped = self.spec.log_sink.is_some();
@@ -530,77 +622,92 @@ impl WorkerSupervisor {
                 cmd.env(key, v);
             }
         }
-        for (k, v) in self.spec.effective_env(lane) {
-            cmd.env(k, v);
-        }
-
-        // Bootstrap ABI: the SDK reads a JSON `{token, secrets, storages}` envelope
-        // from fd 3 at startup. The pipe is always created — workers don't
-        // currently serve inbound HTTP, but the envelope shape is pinned by
-        // `tako_core::bootstrap` and the SDK's fd-3 parser rejects anything
-        // else. A unique per-spawn token is cheap and keeps the contract
-        // identical to the HTTP instance spawner. The read end must stay
-        // alive through `spawn()` so the fork copies a valid fd; the writer
-        // thread drains on its own so the parent doesn't deadlock on the
-        // pipe buffer.
-        #[cfg(unix)]
-        let bootstrap_token = nanoid::nanoid!(32);
-        #[cfg(unix)]
-        let (bootstrap_read_end, bootstrap_writer) = create_bootstrap_pipe(
-            &bootstrap_token,
-            tako_core::bootstrap::Bindings {
-                secrets: &self.spec.secrets,
-                storages: &self.spec.storages,
-                databases: &self.spec.databases,
-                kv: &self.spec.kv,
-            },
-        )
-        .map_err(SupervisorError::Spawn)?;
-        #[cfg(unix)]
-        let bootstrap_fd: RawFd = bootstrap_read_end.as_raw_fd();
-        #[cfg(unix)]
-        let isolation = self.spec.isolation.clone();
-
-        #[cfg(unix)]
-        unsafe {
-            cmd.pre_exec(move || {
-                tako_spawn::inherit_fd(bootstrap_fd, 3)?;
-                if let Some(isolation) = &isolation {
-                    tako_spawn::install_process_isolation(isolation)?;
+        let env = self.spec.effective_env(lane);
+        if self.spec.container {
+            let (file, inherited) = podman_env_file(&env).map_err(SupervisorError::Spawn)?;
+            cmd.stdin(file).envs(inherited);
+            for key in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
                 }
-                Ok(())
-            });
+            }
+        } else {
+            cmd.envs(env);
         }
 
-        tracing::info!(
-            app = %self.spec.app,
-            workers = self.spec.workers,
-            "Spawning worker process"
-        );
+        let mut child = if self.spec.container {
+            cmd.spawn().map_err(SupervisorError::Spawn)?
+        } else {
+            // Bootstrap ABI: the SDK reads a JSON `{token, secrets, storages}` envelope
+            // from fd 3 at startup. The pipe is always created — workers don't
+            // currently serve inbound HTTP, but the envelope shape is pinned by
+            // `tako_core::bootstrap` and the SDK's fd-3 parser rejects anything
+            // else. A unique per-spawn token is cheap and keeps the contract
+            // identical to the HTTP instance spawner. The read end must stay
+            // alive through `spawn()` so the fork copies a valid fd; the writer
+            // thread drains on its own so the parent doesn't deadlock on the
+            // pipe buffer.
+            #[cfg(unix)]
+            let bootstrap_token = nanoid::nanoid!(32);
+            #[cfg(unix)]
+            let (bootstrap_read_end, bootstrap_writer) = create_bootstrap_pipe(
+                &bootstrap_token,
+                tako_core::bootstrap::Bindings {
+                    secrets: &self.spec.secrets,
+                    storages: &self.spec.storages,
+                    databases: &self.spec.databases,
+                    kv: &self.spec.kv,
+                },
+            )
+            .map_err(SupervisorError::Spawn)?;
+            #[cfg(unix)]
+            let bootstrap_fd: RawFd = bootstrap_read_end.as_raw_fd();
+            #[cfg(unix)]
+            let isolation = self.spec.isolation.clone();
 
-        let spawn_result = cmd.spawn();
-        // Parent-owned read end drops here after spawn, keeping the child's
-        // fd 3 alive but releasing our end. The writer thread owns the write
-        // end; we join it to surface write errors (or reap it on spawn
-        // failure once the read end is dropped and the writer sees EPIPE).
-        #[cfg(unix)]
-        let mut child = match spawn_result {
-            Ok(child) => {
-                drop(bootstrap_read_end);
-                join_secrets_writer_after_spawn(bootstrap_writer)?;
-                child
+            #[cfg(unix)]
+            unsafe {
+                cmd.pre_exec(move || {
+                    tako_spawn::inherit_fd(bootstrap_fd, 3)?;
+                    if let Some(isolation) = &isolation {
+                        tako_spawn::install_process_isolation(isolation)?;
+                    }
+                    Ok(())
+                });
             }
-            Err(error) => {
-                // Dropping the read end gives the writer thread EPIPE so it
-                // exits instead of wedging on a full pipe buffer. Detaching
-                // the JoinHandle is fine — the thread will exit on its own.
-                drop(bootstrap_read_end);
-                let _ = bootstrap_writer.join();
-                return Err(SupervisorError::Spawn(error));
-            }
+
+            tracing::info!(
+                app = %self.spec.app,
+                workers = self.spec.workers,
+                "Spawning worker process"
+            );
+
+            let spawn_result = cmd.spawn();
+            // Parent-owned read end drops here after spawn, keeping the child's
+            // fd 3 alive but releasing our end. The writer thread owns the write
+            // end; we join it to surface write errors (or reap it on spawn
+            // failure once the read end is dropped and the writer sees EPIPE).
+            #[cfg(unix)]
+            let child = match spawn_result {
+                Ok(child) => {
+                    drop(bootstrap_read_end);
+                    join_secrets_writer_after_spawn(bootstrap_writer)?;
+                    child
+                }
+                Err(error) => {
+                    // Dropping the read end gives the writer thread EPIPE so it
+                    // exits instead of wedging on a full pipe buffer. Detaching
+                    // the JoinHandle is fine — the thread will exit on its own.
+                    drop(bootstrap_read_end);
+                    let _ = bootstrap_writer.join();
+                    return Err(SupervisorError::Spawn(error));
+                }
+            };
+            #[cfg(not(unix))]
+            let child = spawn_result?;
+
+            child
         };
-        #[cfg(not(unix))]
-        let mut child = spawn_result?;
 
         if let Some(sink) = &self.spec.log_sink {
             if let Some(stdout) = child.stdout.take() {
@@ -625,6 +732,7 @@ impl WorkerSupervisor {
 
         state.children.push(ChildEntry {
             child,
+            container,
             lane: lane.name.clone(),
             spawned_at: Instant::now(),
             claimed_snapshot: state.health.runs_claimed_total,

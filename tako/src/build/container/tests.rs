@@ -1,0 +1,129 @@
+use super::*;
+use std::fs;
+use tempfile::TempDir;
+
+fn recipe(runtime: BuildAdapter, main: &str) -> ImageRecipe {
+    ImageRecipe {
+        runtime,
+        main: main.into(),
+        assets: vec![],
+        programs: Default::default(),
+    }
+}
+
+#[test]
+fn cargo_workspace_selects_named_binary_and_requires_lockfile() {
+    let root = TempDir::new().unwrap();
+    let app = root.path().join("services/web");
+    fs::create_dir_all(app.join("src/bin")).unwrap();
+    fs::write(app.join("Cargo.toml"), "[package]\nname = 'web'").unwrap();
+    fs::write(app.join("src/main.rs"), "fn main() {}").unwrap();
+    fs::write(app.join("src/bin/admin.rs"), "fn main() {}").unwrap();
+    let render = |name| {
+        recipe(BuildAdapter::Rust, name).render(
+            root.path(),
+            Path::new("services/web"),
+            &TakoToml::default(),
+        )
+    };
+    assert!(render("web").unwrap_err().contains("Cargo.lock"));
+    fs::write(root.path().join("Cargo.lock"), "").unwrap();
+    assert!(render("").unwrap_err().contains("binary name"));
+    assert!(render("../admin").is_err());
+    let dockerfile = render("admin").unwrap();
+    assert!(dockerfile.contains("WORKDIR /app/services/web"));
+    assert!(dockerfile.contains(r#""--release","--locked","--bin","admin""#));
+    assert!(dockerfile.contains("COPY --from=build /out/ /app/"));
+    assert!(dockerfile.ends_with("CMD [\"./app\"]\n"));
+}
+
+#[test]
+fn go_builds_http_and_worker_in_linux_and_copies_assets_and_selected_files() {
+    let root = TempDir::new().unwrap();
+    fs::create_dir_all(root.path().join("cmd/worker")).unwrap();
+    fs::write(root.path().join("cmd/worker/main.go"), "package main").unwrap();
+    let config = TakoToml::parse("[build]\ninclude = ['private/**']").unwrap();
+    let mut recipe = recipe(BuildAdapter::Go, "web");
+    recipe.assets.push("dist".into());
+    let dockerfile = recipe.render(root.path(), Path::new(""), &config).unwrap();
+    assert!(dockerfile.contains(r#""-o","/out/web",".""#));
+    assert!(dockerfile.contains(r#""/out/worker","./cmd/worker""#));
+    assert!(dockerfile.contains("private/**"));
+    assert!(dockerfile.contains("COPY --from=build /tako-public/"));
+    assert!(!dockerfile.contains("CGO_ENABLED=0"));
+    assert!(dockerfile.ends_with("CMD [\"./web\"]\n"));
+}
+
+#[test]
+fn javascript_installs_from_workspace_lock_and_uses_sdk_launcher() {
+    for (runtime, lock, install) in [
+        (
+            BuildAdapter::Bun,
+            "bun.lock",
+            "bun install --frozen-lockfile",
+        ),
+        (BuildAdapter::Node, "package-lock.json", "npm ci"),
+        (
+            BuildAdapter::Node,
+            "pnpm-lock.yaml",
+            "pnpm install --frozen-lockfile",
+        ),
+        (
+            BuildAdapter::Node,
+            "yarn.lock",
+            "yarn install --frozen-lockfile",
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        let app = root.path().join("apps/web");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(
+            app.join("package.json"),
+            r#"{"scripts":{"build":"echo build"}}"#,
+        )
+        .unwrap();
+        let render = || {
+            recipe(runtime, "dist/server.mjs").render(
+                root.path(),
+                Path::new("apps/web"),
+                &TakoToml::default(),
+            )
+        };
+        assert!(render().unwrap_err().contains("lockfile"));
+        fs::write(root.path().join(lock), "").unwrap();
+        let file = render().unwrap();
+        assert!(file.contains(install));
+        assert!(file.contains(r#""run","build""#));
+        assert!(file.contains(&format!("./.tako-sdk/{}-server.mjs", runtime.id())));
+        assert!(file.contains("ENV NODE_ENV=production"));
+    }
+}
+
+#[test]
+fn stages_and_commands_preserve_argument_boundaries_without_dockerfile_injection() {
+    let root = TempDir::new().unwrap();
+    let app = root.path().join("apps/web");
+    fs::create_dir_all(&app).unwrap();
+    let mut config = TakoToml::parse(
+        r#"
+start = ["bun", "entry file.ts", "$VAR"]
+[[build_stages]]
+install = "prepare"
+run = "echo hello\nFROM scratch"
+cwd = "../.."
+[[build_stages]]
+run = "finish"
+"#,
+    )
+    .unwrap();
+    let render = |config: &TakoToml| {
+        recipe(BuildAdapter::Bun, "").render(root.path(), Path::new("apps/web"), config)
+    };
+    let file = render(&config).unwrap();
+    assert_eq!(file.lines().filter(|l| l.starts_with("FROM ")).count(), 2);
+    assert!(file.find("prepare").unwrap() < file.find("echo hello").unwrap());
+    assert!(file.find("echo hello").unwrap() < file.find("finish").unwrap());
+    assert!(file.ends_with("CMD [\"bun\",\"entry file.ts\",\"$VAR\"]\n"));
+    config.build_stages[0].cwd = Some("../../..".into());
+    assert!(render(&config).unwrap_err().contains("workspace"));
+}

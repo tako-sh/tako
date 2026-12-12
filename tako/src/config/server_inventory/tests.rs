@@ -195,74 +195,9 @@ fn test_remove_server() {
             },
         )
         .unwrap();
-    config
-        .set_target(
-            "la",
-            ServerTarget {
-                arch: "x86_64".to_string(),
-                libc: "glibc".to_string(),
-            },
-        )
-        .unwrap();
-
     let removed = config.remove("la").unwrap();
     assert_eq!(removed.host, "1.2.3.4");
     assert!(config.is_empty());
-    assert!(config.get_target("la").is_none());
-}
-
-#[test]
-fn test_set_target_normalizes_arch_and_libc_aliases() {
-    let mut config = ServerInventory::default();
-    config
-        .add(
-            "la".to_string(),
-            ServerEntry {
-                host: "1.2.3.4".to_string(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-    config
-        .set_target(
-            "la",
-            ServerTarget {
-                arch: "amd64".to_string(),
-                libc: "gnu libc".to_string(),
-            },
-        )
-        .unwrap();
-
-    let target = config.get_target("la").unwrap();
-    assert_eq!(target.arch, "x86_64");
-    assert_eq!(target.libc, "glibc");
-    assert_eq!(target.label(), "linux-x86_64-glibc");
-}
-
-#[test]
-fn test_set_target_rejects_unknown_metadata_values() {
-    let mut config = ServerInventory::default();
-    config
-        .add(
-            "la".to_string(),
-            ServerEntry {
-                host: "1.2.3.4".to_string(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-    let err = config
-        .set_target(
-            "la",
-            ServerTarget {
-                arch: "sparc".to_string(),
-                libc: "glibc".to_string(),
-            },
-        )
-        .unwrap_err();
-    assert!(err.to_string().contains("Invalid target metadata"));
 }
 
 #[test]

@@ -69,15 +69,14 @@ pub(crate) fn build_server_with_acme(build: ServerBuildConfig) -> Result<Server>
         ));
     }
     #[cfg(target_os = "linux")]
-    let private_endpoints = native_services
+    let private_endpoint = native_services
         .as_ref()
         .filter(|_| config.http_port != 80)
-        .map(|services| {
-            [
-                format!("[{}]:80", services.address),
-                format!("{}:80", services.gateway),
-            ]
-        });
+        .map(|services| format!("[{}]:80", services.address));
+    #[cfg(target_os = "linux")]
+    let relay_socket = native_services
+        .as_ref()
+        .and_then(|services| services.relay_socket());
 
     let mut server = Server::new_with_opt_and_conf(None, proxy_server_conf()?);
     server.bootstrap();
@@ -163,10 +162,16 @@ pub(crate) fn build_server_with_acme(build: ServerBuildConfig) -> Result<Server>
         }
 
         #[cfg(target_os = "linux")]
-        if let Some(endpoints) = private_endpoints {
-            for addr in endpoints {
-                proxy_service.add_tcp_with_settings(&addr, private_listener_socket_options(&addr));
-            }
+        if let Some(addr) = private_endpoint {
+            proxy_service.add_tcp_with_settings(&addr, private_listener_socket_options(&addr));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(path) = relay_socket {
+            use std::os::unix::fs::PermissionsExt;
+            let path = path.to_str().ok_or_else(|| {
+                Error::explain(ErrorType::InternalError, "Invalid relay socket path")
+            })?;
+            proxy_service.add_uds(path, Some(std::fs::Permissions::from_mode(0o600)));
         }
 
         if config.enable_https {

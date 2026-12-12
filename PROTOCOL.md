@@ -33,7 +33,7 @@ can read or publish secret records.
 A member's `permissions` is `"full"` or `{"deploy": ["app/env", ...]}`. Full
 members (every server, and clients added without `--deploy`) may do everything,
 including SSH to the `tako` account and WireGuard peering. Deploy clients may
-only release to their scopes: `prepare_release`, `prepare_release_upload`,
+only release to their scopes using `prepare_release`, `prepare_image_upload`,
 `prepare_deploy`, `deploy`, `run_release`, `finalize_release`,
 `cleanup_prepared_deploy`, `cleanup_release`, `snapshot_database` and
 `migrate_database` for their app, `secrets_digest`, `status`, `list_releases` and
@@ -51,48 +51,72 @@ approver was live, unrevoked and validly approved at the approval's
 `created_at`. A device cannot revoke itself, and the last full client cannot be
 revoked.
 
-Tako has one active protocol version. The CLI, server, and every deploy artifact must declare that exact version; compatibility does not negotiate version ranges or capability sets. Deploy artifacts record it as `protocol_version` in `app.json`.
+### Production image releases
 
-Deploy artifacts may also record the Tako SDK the app is built against as `sdk` in `app.json`: `{ "language", "name", "version" }`, where `language` is `javascript`, `go`, or `rust`. The CLI reads it from the app's dependency files at deploy time: the version of the installed `tako.sh` package when the JavaScript app declares it, the `tako.sh` requirement in `go.mod` (`(devel)` when a `replace` points at a local directory, or the replacement module and version), or the `tako` crate in `Cargo.lock`. It is omitted when the SDK version is unknown and for prebuilt images, Compose projects, and containers with `container_options.sdk = false`. The server reports it in `list_releases` and never gates on it.
+The CLI and server use protocol version `0`. The release control record must
+carry the same `protocol_version`. The CLI checks the server before deployment.
+Each deployment reads `server_info.arch` over authenticated management and
+maps it to `linux/amd64` or `linux/arm64`. The inventory does not store the
+architecture. Only the client or CI runs compilers, Dockerfile builds and
+Compose builds. Generated recipes use the same transport as user Dockerfiles.
 
-Normal deploys check the CLI/server protocol before parallel deployment starts. After upload, the server checks the artifact again before validating native executables, preparing container images, running a release hook, synchronizing workflows, or starting app processes. `--force` bypasses only these version gates so an operator can attempt an incompatible deploy; normal validation and readiness checks still apply.
+Every release declares a `release_kind`. A `container` declares exactly one of
+`container_image_id` (the full SHA-256 OCI config ID of a client-built image)
+and `container_image` (a registry reference). A `compose` release carries
+`ComposeConfig` and a JSON service model. Built services use
+`tako-bundle/<config-digest-hex>:release`. Registry services retain their
+image references. The runtime model rejects build directives, bind mounts,
+external environment files and file-based configs or secrets. The server runs
+the supported service model with Podman. No Docker Engine is required on the
+server.
 
-### Native executable releases
+The `prepare_image_upload` RPC returns the server release path and independent
+`upload_required` and `preparation_required` flags. The CLI sends any required
+upload to `POST /v0/management/release-images` over pinned HTTPS. The
+`release_images` authorization action commits to the application and environment
+scope and the SHA-256 of the UTF-8 descriptor
+`release_images_upload\n{app}\n{version}\n{size}\n{sha256}`. The values
+come from `x-tako-app`, `x-tako-version`, `x-tako-images-size` and
+`x-tako-images-sha256`. The size is decimal bytes and the lowercase hex
+digest covers the entire body.
 
-A native archive declares `release_kind = "native"` and a required `native`
-object in `app.json`. The object contains a Linux target
-(`linux-x86_64-glibc` or `linux-aarch64-glibc`) and the HTTP command. It can
-also contain a `workers` object keyed by group name and a `hook` command.
-Each command has an archive-relative `executable` and a literal `args` array.
-Each worker group adds `workers` and `concurrency` to its `command`. The optional `server_workers` object supplies replacement group tables keyed by server name. For example,
-a compiled Bun release can point every role at `bin/app`.
+The `application/vnd.tako.release-images` body begins with a four-byte
+big-endian length followed by that many bytes of JSON containing `manifest`,
+`compose` and `sizes`. The manifest identifies the destination, version,
+images and runtime settings. The Compose model is null for standalone images.
+The rest of the stream contains one untagged image tar per distinct referenced
+config ID in sorted order, with lengths from `sizes`. Registry references
+contribute no image bytes. There is no general file list. The server bounds
+the control record at 4 MiB, the entire body at 512 MiB and the number of
+bundled images at 128. Expanded layers may total up to 2 GiB per release.
+The server allows four concurrent uploads with a 30-second idle
+limit and an overall limit of five minutes plus six seconds per started MiB.
 
-The archive root contains `app.json`. The optional `app_dir`, relative to
-the archive root, sets the working directory for every role. Executables
-retain their mode and must resolve inside the archive. Native preparation
-checks the target and every configured executable before the release leader
-runs its hook. Legacy runtime-based native manifests require a rebuild,
-including when the deploy request uses `--force`.
+Before publication the server checks the scope, version, content length,
+body digest, image platform, config ID and uncompressed layer digests. It
+rejects tags, unexpected tar entries, unreferenced bytes, legacy archives
+and executable releases even with `--force`. It rechecks authorization before
+atomically retaining its own directory of control metadata and verified
+`images/<config-digest-hex>.tar` files. The server reconstructs `app.json`
+and the optional Compose model from the control record. A retained image can
+be reimported after a Podman cache miss. `prepare_release` prepares the images
+before activation. Public assets in a declared `public_dir` come from the
+image. Incompatible releases must be rebuilt on the client or in CI.
 
-The server injects `TAKO_RELEASE_ROLE` as `http`, `worker`, or `hook` and
-sets `TAKO_INSTANCE_ID` for HTTP. The worker group still comes from
-`TAKO_WORKFLOW_WORKER`. These values are independent of command arguments.
-The bootstrap envelope on fd 3 contains secrets and storage bindings. HTTP
-uses fd 4 for the bound port and authenticates internal health requests as
-before. The native `run_release` management request selects the manifest's
-hook without sending a command line. Container and Compose requests retain
-their existing command and image handling.
+The optional `sdk` record carries `language`, `name` and `version` detected
+from the application's dependency files. The server reports it in
+`list_releases` for information only.
 
-The optional `native.bun_version` records the compiler shipped in the
-executable. `server_info.bun_executable_target` reports the Bun standalone
-target the server can run. The x86-64 builder uses the SSE4.2 baseline and
-both Bun targets require glibc 2.28 or later.
+Standalone releases use the same image for HTTP, workflow workers and the
+release hook. The `hook` and worker `command` fields carry argument arrays for
+the container entrypoint. The `workers` map gives each group's command, worker
+count and concurrency. A `server_workers` table can override the groups for
+a named server. The `run_release` RPC selects the release's hook and accepts
+no command line. The server sets `TAKO_RELEASE_ROLE` to `http`, `worker` or
+`hook`. HTTP also receives `TAKO_INSTANCE_ID` and workflow workers receive
+`TAKO_WORKFLOW_WORKER`. Compose services define their roles in the model.
 
 The deploy database plan uses one home per network database name, not per app target. A full client may create missing declared SQL or replay databases when exactly one trusted server belongs to the network. Creation publishes a directory record and generation-specific backup key before the release uses the database. Existing records keep their home. With multiple servers, a missing database requires explicit administrator placement; a deploy-only identity cannot create one, choose a different home, or issue a grant. Planning in `deploy --dry-run` reads cached membership and database records, without provisioning or contacting the home. Successful deploy output reports each database actually created once, with name and server.
-
-Container releases declare one of `container_image_id` (the full OCI config digest of a bundled image) or `container_image` (a registry reference). The archive stores each bundled image under `images/<config-digest-hex>.tar`. Compose releases include a service definition with `build` removed. Built services use `tako-bundle/<config-digest-hex>:release`; registry services retain their image reference. Runtime file paths resolve under `app_dir`. The client stages files selected by `build.include` and builds images for the destination Linux architecture. The server verifies and imports those images before activation. Rebuild container and Compose releases created under the old source-based contract.
-
-Release upload plans report `upload_required` and `preparation_required` independently. When the server re-extracts a retained archive, `PrepareRelease` validates the native executables or prepares the container images before activation.
 
 No management command carries secret values. Before a deploy, the CLI publishes its secret drafts and sends `secrets_digest { app, published }` to the leader server, which waits until it holds every published record version (`{ kind, name, revision }`) and returns `{ digest }`: a hash over the app environment's current record versions, deletions included. `PrepareRelease`, `RunRelease`, `PrepareDeploy` and `Deploy` carry that `secrets_digest`. Each target server waits, bounded, until its own digest matches, then opens the values with its own key grants through the local network agent and supplies app secrets, provider credentials (`ssl.cloudflare`) and S3 access keys itself. Clients send bindings without secret parts: S3 storage bindings name their `resource` and the SSL binding carries only the provider; servers drop any secret parts a client sends. A `Deploy` without a digest keeps the secrets and credentials the server last applied. Preparation uses the pinned app secrets, including Compose interpolation on a first deploy, without persisting them; activation persists them after preparation succeeds. Rollback reuses the release's last-applied values. `get_secrets_hash` returns only a hash of the last-applied app secrets.
 
@@ -201,23 +225,23 @@ JavaScript implements recipient dispatch, including flat `<app_root>/network-han
 
 ## Process bootstrap
 
-Native app and worker processes receive the bootstrap envelope as JSON on file descriptor 3. The envelope contains the app-scoped internal token, decrypted secrets, storage bindings, database connections (`databases`: binding name → `{ "url", "authToken" }`), and KV store bindings (`kv`: binding name → `{ "token" }`, which the SDK sends with each `kv` command). `tako-core::bootstrap` is the only server-side serializer for this shape; SDKs ignore keys they do not know, so a server may add one before apps upgrade. Container processes receive no database or KV store connections.
+Local development app and worker processes receive the bootstrap envelope as JSON on file descriptor 3. The envelope contains the app-scoped internal token, decrypted secrets, storage bindings, database connections (`databases`: binding name → `{ "url", "authToken" }`), and KV store bindings (`kv`: binding name → `{ "token" }`, which the SDK sends with each `kv` command). `tako-core::bootstrap` is the only server-side serializer for this shape; SDKs ignore keys they do not know, so a server may add one before apps upgrade.
 
-Native HTTP processes receive `HOST=127.0.0.1` and `PORT=0`. The SDK binds an available loopback port, completes any readiness hook, and writes the resolved port to file descriptor 4. The server does not route traffic to the process before this handshake completes.
+Local development HTTP processes receive `HOST=127.0.0.1` and `PORT=0`. The SDK binds an available loopback port, completes any readiness hook, and writes the resolved port to file descriptor 4. The server does not route traffic to the process before this handshake completes.
 
 Tako-managed processes also receive `TAKO_APP_NAME` and `TAKO_INTERNAL_SOCKET`. SDKs require those variables as a pair before making workflow or channel RPCs.
 
-Container processes receive the same bootstrap envelope through `TAKO_BOOTSTRAP_DATA`. HTTP containers bind `HOST=0.0.0.0` and `PORT=3000`; they do not use file descriptors 3 and 4. Container workflow processes receive the internal socket mount and the same app identity contract.
+Production SDK containers receive the bootstrap envelope through `TAKO_BOOTSTRAP_DATA`. HTTP containers bind `HOST=0.0.0.0` and the configured `PORT` (default 3000). Container workflow processes receive the internal socket mount and the same app identity contract.
 
-Container release artifacts carry `container_options`, including the container port, persistent data mount, optional numeric user mapping, and SDK mode. The host app data directory is mounted at the configured container path and `TAKO_DATA_DIR` is translated to that path, for HTTP containers and container workflow processes alike. Plain containers (`sdk = false`) receive no bootstrap token and use an ordinary HTTP health probe. Only explicitly selected secrets become environment variables. SDK containers retain the authenticated `/status` contract during both startup and steady-state health checks.
+Standalone image releases carry `container_options`, including the container port, persistent data mount, optional numeric user mapping, and SDK mode. The host app data directory is mounted at the configured container path and `TAKO_DATA_DIR` is translated to that path, for HTTP containers and container workflow processes alike. Plain containers (`sdk = false`) receive no bootstrap token and use an ordinary HTTP health probe. Only explicitly selected secrets become environment variables. SDK containers retain the authenticated `/status` contract during both startup and steady-state health checks.
 
-Compose releases carry `release_kind = "compose"` and the shared `ComposeConfig`. They represent one application group on one server. `ComposeServiceConfig` (from `services.<name>.x-tako`) carries `envs`, `http` and `sdk`; `http` and `sdk` are omitted when false. Routes in any environment, including `development`, or `http: true` make a service an HTTP app with a service-scoped backend pool. `sdk: true` without routes or `http` makes it an SDK worker or job. An `x-tako` with none of these fails validation. Untagged services remain ordinary Docker services. Source metadata is captured in `ComposeConfig.services`, validated before Docker normalization, and resolved for the deployment environment. HTTP ports come from Compose expose/ports or image EXPOSE; an SDK HTTP app with no candidate uses 3000. Readiness of plain HTTP apps uses Docker health plus a private `HEAD /` HTTP response check (any status; `Host: localhost`). The server prepares immutable service images without persisting interpolated secrets. Project identity is derived from the persistent app data path, independent of release version. Production creates immutable service generations with stable network aliases and resources; fingerprints compare resolved configuration and image IDs. Unchanged containers are adopted. Each tagged stateless app defaults to start-first replacement with readiness and draining; writable persistent volumes and other services default to stop-first. `deploy.update_config.order` and `monitor` control per-service updates. A pending marker precedes mutations; active release, routes, per-release route/source-IP history, and encrypted credentials commit atomically. Recovery reconciles the committed release and cleans abandoned generations. HTTP instance cleanup owns only its container. Named volumes survive stop and deletion and are not backed up by Tako. Referenced release files are protected from pruning. `AppStatus.kind` is `application_group` for Compose; `applications` contains each `x-tako` service's identity, `kind` (`http` or `worker`), `sdk`, state, routes and instances, including explicitly stopped apps with no instances. A worker's state comes from its containers. `AppStatus.services` reports original service names, state, health, and exit codes; `services_error` reports query failures.
+Compose releases carry `release_kind = "compose"` and the shared `ComposeConfig`. They represent one application group on one server. `ComposeServiceConfig` (from `services.<name>.x-tako`) carries `envs`, `http` and `sdk`; `http` and `sdk` are omitted when false. Routes in any environment, including `development`, or `http: true` make a service an HTTP app with a service-scoped backend pool. `sdk: true` without routes or `http` makes it an SDK worker or job. An `x-tako` with none of these fails validation. Untagged services remain ordinary Podman containers. Source metadata is captured in `ComposeConfig.services`, validated before service normalization, and resolved for the deployment environment. HTTP ports come from Compose expose/ports or image EXPOSE; an SDK HTTP app with no candidate uses 3000. Readiness of plain HTTP apps uses Podman health plus a private `HEAD /` HTTP response check (any status; `Host: localhost`). The server prepares immutable service images without persisting interpolated secrets. Project identity is derived from the persistent app data path, independent of release version. Production creates immutable service generations with stable network aliases and resources; fingerprints compare resolved configuration and image IDs. Unchanged containers are adopted. Each tagged stateless app defaults to start-first replacement with readiness and draining; writable persistent volumes and other services default to stop-first. `deploy.update_config.order` and `monitor` control per-service updates. A pending marker precedes mutations; active release, routes, per-release route/source-IP history, and encrypted credentials commit atomically. Recovery reconciles the committed release and cleans abandoned generations. HTTP instance cleanup owns only its container. Named volumes survive stop and deletion and are not backed up by Tako. Referenced release files are protected from pruning. `AppStatus.kind` is `application_group` for Compose; `applications` contains each `x-tako` service's identity, `kind` (`http` or `worker`), `sdk`, state, routes and instances, including explicitly stopped apps with no instances. A worker's state comes from its containers. `AppStatus.services` reports original service names, state, health, and exit codes; `services_error` reports query failures.
 
-Compose services with `sdk: true` receive the container runtime contract for their group, which is one Tako app: `TAKO_APP_NAME` (the group's deployment ID), `TAKO_INTERNAL_SOCKET=/run/tako/internal.sock`, `TAKO_BOOTSTRAP_DATA` (`{token, secrets, storages, databases: {}, kv: {}}` with every group secret and S3 storages only), `TAKO_DATA_DIR=/tako/data`, `TAKO_BUILD` and `ENV`, plus `HOST=0.0.0.0` and the selected `PORT` for HTTP apps. The group's socket directory `{data_dir}/runtime/compose/<project>` (root `runtime/compose` 0700, project 0711) is mounted read-only at `/run/tako`; the app data directory is mounted read-write at `/tako/data` with its group added. The socket there is a pinned listener for the group: it serves the shared socket's command set, accepts a command only when its `app` is the group (`internal socket app mismatch` otherwise), checks no Unix identity, and has mode 0666. `internal.sock` is a relative symlink to `internal-<pid>.sock`, so it resolves through the mount and a successor process re-binds it in place; the shared socket's link is relative too. The group token is a random 32-byte value stored encrypted with the group's credentials and committed with the deployment that first has an SDK service; it is reused afterwards and is the internal token of the group's SDK HTTP instances. Every `x-tako` service also receives the non-secret `TAKO_COMPOSE_SERVICE=<service>`, and SDKs use it to explain a missing `sdk: true` on first use of secrets, channels or workflows. SDK service definitions reach Docker on stdin after fingerprinting; their fingerprints add the envelope digest, `TAKO_BUILD` and the mounts, so they are replaced on every deploy and secret change while plain services are not. Production never puts the envelope in the Compose client's environment. SDK HTTP readiness is `GET /status` with `Host: <app>.tako` and `x-tako-internal-token`; it requires a 2xx response that echoes the token, in addition to Docker health. A deploy fails if an SDK service sets the runtime variables (or `HOST`/`PORT` for HTTP apps) itself or mounts over `/run/tako` or `/tako/data`, or if the group binds local storage. Channel, presence and store requests are authorized by the SDK service that owns the matched route, with the group token; on a route owned by a plain service the proxy answers 404 with an error that names `sdk: true`. Publishes from any SDK service go to the group's channel store.
+Compose services with `sdk: true` receive the container runtime contract for their group, which is one Tako app: `TAKO_APP_NAME` (the group's deployment ID), `TAKO_INTERNAL_SOCKET=/run/tako/internal.sock`, `TAKO_BOOTSTRAP_DATA` (`{token, secrets, storages, databases: {}, kv: {}}` with every group secret and S3 storages only), `TAKO_DATA_DIR=/tako/data`, `TAKO_BUILD` and `ENV`, plus `HOST=0.0.0.0` and the selected `PORT` for HTTP apps. The group's socket directory `{data_dir}/runtime/compose/<project>` (root `runtime/compose` 0700, project 0711) is mounted read-only at `/run/tako`; the app data directory is mounted read-write at `/tako/data` with its group added. The socket there is a pinned listener for the group: it serves the shared socket's command set, accepts a command only when its `app` is the group (`internal socket app mismatch` otherwise), checks no Unix identity, and has mode 0666. `internal.sock` is a relative symlink to `internal-<pid>.sock`, so it resolves through the mount and a successor process re-binds it in place; the shared socket's link is relative too. The group token is a random 32-byte value stored encrypted with the group's credentials and committed with the deployment that first has an SDK service; it is reused afterwards and is the internal token of the group's SDK HTTP instances. Every `x-tako` service also receives the non-secret `TAKO_COMPOSE_SERVICE=<service>`, and SDKs use it to explain a missing `sdk: true` on first use of secrets, channels or workflows. The server injects runtime settings into SDK services after fingerprinting. Their fingerprints add the envelope digest, `TAKO_BUILD` and the mounts, so they are replaced on every deploy and secret change while plain services are not. Production never puts the envelope in the Compose client's environment. SDK HTTP readiness is `GET /status` with `Host: <app>.tako` and `x-tako-internal-token`; it requires a 2xx response that echoes the token, in addition to Podman health. A deploy fails if an SDK service sets the runtime variables (or `HOST`/`PORT` for HTTP apps) itself or mounts over `/run/tako` or `/tako/data`, or if the group binds local storage. Channel, presence and store requests are authorized by the SDK service that owns the matched route, with the group token; on a route owned by a plain service the proxy answers 404 with an error that names `sdk: true`. Publishes from any SDK service go to the group's channel store.
 
 A Compose group with an SDK service has a workflow runtime whose workers are external: always-on Compose services that use the group's socket. Its supervisor never spawns processes, waking and schedule bootstrap do nothing, and enqueue is accepted unless the runtime drains. A deploy prepares and installs the new release's runtime before starting its SDK containers; a failed rollout reinstalls the previous release's runtime. Only a worker of the current build registers schedules; schedules stored before a server restart stay active. Compose groups with SDK services reject Tako-managed worker commands, counts and concurrency.
 
-Management `start` and `stop` carry `{app, service?}`. Omitting `service` selects the deployment; for Compose this includes all Docker services. A service selector must name an `x-tako` service. Scale without a service selects the group's only HTTP app. Group and per-app stopped intent is stored separately from replica counts and committed with deployment state, so deploy, rollback, and restart preserve both. Starting a group preserves individually stopped apps; starting an app while its group is stopped is rejected. Explicitly stopped dependencies remain stopped when their consumers start or redeploy, even with `depends_on`. Scale updates the configured count without resuming stopped apps. Child deletion is rejected; remove a service through a group deployment or delete the entire group. Native stop also prevents request-triggered cold starts and stops workflows; native start resumes workflows and the configured minimum, warming one instance when the minimum is zero.
+Management `start` and `stop` carry `{app, service?}`. Omitting `service` selects the deployment; for Compose this includes all Podman services. A service selector must name an `x-tako` service. Scale without a service selects the group's only HTTP app. Group and per-app stopped intent is stored separately from replica counts and committed with deployment state, so deploy, rollback, and restart preserve both. Starting a group preserves individually stopped apps; starting an app while its group is stopped is rejected. Explicitly stopped dependencies remain stopped when their consumers start or redeploy, even with `depends_on`. Scale updates the configured count without resuming stopped apps. Child deletion is rejected; remove a service through a group deployment or delete the entire group. Stopping a standalone application also prevents request-triggered cold starts and stops workflows. Starting it resumes workflows and the configured minimum, warming one instance when the minimum is zero.
 
 ## Local object storage
 

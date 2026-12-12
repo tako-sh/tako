@@ -199,7 +199,10 @@ fn prepare_filesystem(
     }
     let data = open_child(&app, "data", true).map_err(|e| e.to_string())?;
     let writable = ensure_directory(&data, "app").map_err(|e| e.to_string())?;
-    secure_data_tree(&writable, service_uid, ids.gid, false).map_err(|e| e.to_string())?;
+    // A rootless image USER retains the service's tako-app group through
+    // crun's keep-groups. The app-specific parent still blocks traversal
+    // by other deployments, which never receive this bind mount.
+    secure_data_tree(&writable, service_uid, shared_gid, false).map_err(|e| e.to_string())?;
     let private = ensure_directory(&data, "tako").map_err(|e| e.to_string())?;
     secure_data_tree(&private, service_uid, ids.gid, true).map_err(|e| e.to_string())?;
     let shared = open_child(&app, "shared", true).map_err(|e| e.to_string())?;
@@ -208,7 +211,7 @@ fn prepare_filesystem(
     if let Some(version) = version {
         let releases = open_child(&app, "releases", true).map_err(|e| e.to_string())?;
         let release = open_child(&releases, version, true).map_err(|e| e.to_string())?;
-        secure_release(&release, service_uid, ids.gid, ids.uid, true).map_err(|e| e.to_string())?;
+        secure_release(&release, service_uid, ids.gid).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -332,49 +335,15 @@ fn set_owner_mode(file: &File, uid: u32, gid: u32, mode: u32) -> io::Result<()> 
     Ok(())
 }
 
-fn secure_release(file: &File, uid: u32, gid: u32, app_uid: u32, root: bool) -> io::Result<()> {
-    let metadata = file.metadata()?;
-    // Package managers hardlink app-owned dependencies to their cache. Never
-    // change those inodes through a privileged helper, including single links
-    // which the app could hardlink concurrently. app.json has its own strict path.
-    if !root && metadata.is_file() && metadata.uid() == app_uid {
-        return Ok(());
+/// Only the service reads the release metadata. Application files live in
+/// the image, and the proxy cache must keep the permissions set at extraction.
+fn secure_release(directory: &File, uid: u32, gid: u32) -> io::Result<()> {
+    set_owner_mode(directory, uid, gid, 0o750)?;
+    let manifest = open_child(directory, "app.json", false)?;
+    if !manifest.metadata()?.is_file() {
+        return Err(io::Error::other("release app.json must be a regular file"));
     }
-    let mode = if metadata.is_dir() {
-        if root { 0o3770 } else { 0o2770 }
-    } else if metadata.mode() & 0o111 != 0 {
-        0o770
-    } else {
-        0o660
-    };
-    // Remove app write permission while sealing entries; only reopen the directory
-    // once app.json is service-owned, so a concurrent app cannot replace it mid-walk.
-    set_owner_mode(file, uid, gid, if metadata.is_dir() { 0o750 } else { mode })?;
-    if metadata.is_dir() {
-        for entry in std::fs::read_dir(format!("/proc/self/fd/{}", file.as_raw_fd()))? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name
-                .to_str()
-                .ok_or_else(|| io::Error::other("non-UTF8 release name"))?;
-            if root && name == "app.json" {
-                let manifest = open_child(file, name, false)?;
-                if !manifest.metadata()?.is_file() {
-                    return Err(io::Error::other("release app.json must be a regular file"));
-                }
-                set_owner_mode(&manifest, uid, gid, 0o640)?;
-                continue;
-            }
-            match open_child(file, name, false) {
-                Ok(child) => secure_release(&child, uid, gid, app_uid, false)?,
-                // Symlinks remain unchanged; opening their targets is never privileged.
-                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => (),
-                Err(e) => return Err(e),
-            }
-        }
-        set_owner_mode(file, uid, gid, mode)?;
-    }
-    Ok(())
+    set_owner_mode(&manifest, uid, gid, 0o640)
 }
 
 #[cfg(test)]
@@ -382,26 +351,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_owned_dependency_hardlinks_keep_inode_metadata() {
+    fn image_provisioning_preserves_read_only_proxy_assets() {
+        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
-        let cache = temp.path().join("cache");
-        let dependency = temp.path().join("dependency");
-        std::fs::write(&cache, b"dependency").unwrap();
-        std::fs::hard_link(&cache, &dependency).unwrap();
-        let file = File::open(dependency).unwrap();
-        let before = file.metadata().unwrap();
-        secure_release(&file, 65533, 65534, before.uid(), false).unwrap();
-        let after = file.metadata().unwrap();
-        assert_eq!(
-            (
-                after.uid(),
-                after.gid(),
-                after.mode(),
-                after.ino(),
-                after.nlink()
-            ),
-            (before.uid(), before.gid(), before.mode(), before.ino(), 2)
-        );
+        let directory = File::open(temp.path()).unwrap();
+        let manifest = temp.path().join("app.json");
+        std::fs::write(&manifest, b"{}").unwrap();
+        let cache = temp
+            .path()
+            .join(format!(".static-{}/public", "a".repeat(64)));
+        std::fs::create_dir_all(&cache).unwrap();
+        let asset = cache.join("index.html");
+        std::fs::write(&asset, b"content").unwrap();
+        std::fs::set_permissions(&asset, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let metadata = directory.metadata().unwrap();
+        secure_release(&directory, metadata.uid(), metadata.gid()).unwrap();
+        assert_eq!(std::fs::metadata(&asset).unwrap().mode() & 0o777, 0o444);
+        assert_eq!(directory.metadata().unwrap().mode() & 0o777, 0o750);
+        assert_eq!(std::fs::metadata(&manifest).unwrap().mode() & 0o777, 0o640);
+        std::fs::hard_link(&manifest, temp.path().join("alias")).unwrap();
+        assert!(secure_release(&directory, metadata.uid(), metadata.gid()).is_err());
     }
 
     #[test]
@@ -481,57 +450,29 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn app_can_install_dependencies_but_cannot_replace_manifest() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::process::CommandExt;
+    fn rootless_image_data_mount_is_group_writable_behind_private_parent() {
         if !crate::unix::is_root() {
             return;
         }
         let temp = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let release = temp.path().join("release");
-        std::fs::create_dir(&release).unwrap();
-        std::fs::write(release.join("app.json"), b"protected").unwrap();
-        std::fs::write(release.join("package.json"), b"{}").unwrap();
-        secure_release(&File::open(&release).unwrap(), 65533, 65534, 65534, true).unwrap();
-        let mut command = std::process::Command::new("/bin/sh");
-        command.current_dir(&release).args(["-c", "set -eu; printf '{}' > package-lock.json; mkdir node_modules; printf '{}' > package.json; if printf bad > app.json 2>/dev/null; then exit 1; fi; if rm app.json 2>/dev/null; then exit 2; fi; if mv app.json replaced.json 2>/dev/null; then exit 3; fi"]);
-        let policy = tako_spawn::ProcessIsolation {
-            user: Some(tako_spawn::UserIds {
-                uid: 65534,
-                gid: 65534,
-                supplementary_gids: vec![],
-            }),
-            ..Default::default()
+        let app = temp.path().join("apps/web/production");
+        std::fs::create_dir_all(&app).unwrap();
+        let user = tako_spawn::UserIds {
+            uid: 65534,
+            gid: 65534,
+            supplementary_gids: vec![65532],
         };
-        unsafe {
-            command.pre_exec(move || tako_spawn::install_process_isolation(&policy));
-        }
-        let output = command.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        prepare_filesystem(temp.path(), "web/production", None, 65533, &user).unwrap();
+        let ownership = |path: &Path| {
+            let meta = path.metadata().unwrap();
+            (meta.uid(), meta.gid(), meta.mode() & 0o7777)
+        };
+        assert_eq!(ownership(&app.join("data")), (65533, 65534, 0o750));
+        assert_eq!(ownership(&app.join("data/app")), (65533, 65532, 0o2770));
+        assert_eq!(ownership(&app.join("data/tako")), (65533, 65534, 0o700));
         assert_eq!(
-            std::fs::read(release.join("app.json")).unwrap(),
-            b"protected"
+            ownership(&temp.path().join("shared/data/app")),
+            (65533, 65532, 0o2770)
         );
-        assert!(release.join("node_modules").is_dir());
-        secure_release(&File::open(&release).unwrap(), 65533, 65534, 65534, true).unwrap();
-        let mut reinstall = std::process::Command::new("/bin/sh");
-        reinstall.current_dir(&release).args(["-c", "set -eu; rm package-lock.json; mkdir node_modules/package; printf '{}' > node_modules/package/index.js; rm node_modules/package/index.js; rmdir node_modules/package; printf '{}' > package-lock.json"]);
-        let policy = tako_spawn::ProcessIsolation {
-            user: Some(tako_spawn::UserIds {
-                uid: 65534,
-                gid: 65534,
-                supplementary_gids: vec![],
-            }),
-            ..Default::default()
-        };
-        unsafe {
-            reinstall.pre_exec(move || tako_spawn::install_process_isolation(&policy));
-        }
-        assert!(reinstall.status().unwrap().success());
     }
 }

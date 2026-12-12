@@ -93,7 +93,7 @@ pub enum ManagementAction {
         scope: Option<AppEnv>,
         sha256: String,
     },
-    ReleaseArtifact {
+    ReleaseImages {
         scope: Option<AppEnv>,
         sha256: String,
     },
@@ -107,7 +107,7 @@ impl ManagementAction {
     pub fn scope(&self) -> Option<&AppEnv> {
         match self {
             Self::Rpc { scope, .. }
-            | Self::ReleaseArtifact { scope, .. }
+            | Self::ReleaseImages { scope, .. }
             | Self::Logs { scope, .. } => scope.as_ref(),
         }
     }
@@ -115,7 +115,7 @@ impl ManagementAction {
     pub fn sha256(&self) -> &str {
         match self {
             Self::Rpc { sha256, .. }
-            | Self::ReleaseArtifact { sha256, .. }
+            | Self::ReleaseImages { sha256, .. }
             | Self::Logs { sha256, .. } => sha256,
         }
     }

@@ -671,7 +671,9 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
         serde_json::to_vec(&serde_json::json!({
             "protocol_version": tako_core::PROTOCOL_VERSION,
             "release_kind": "container",
-            "container_image": "docker.io/library/alpine:latest",
+            "container_image_id": crate::container_runtime::TEST_IMAGE,
+            "container_options": { "sdk": false },
+            "hook": ["/bin/true"],
             "idle_timeout": 300,
             "app_dir": "",
         }))
@@ -684,7 +686,6 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
             app_name: &name,
             version: "v1",
             path: &release_path,
-            command_line: Some("true"),
             vars: HashMap::new(),
             secrets: HashMap::new(),
             storages: None,

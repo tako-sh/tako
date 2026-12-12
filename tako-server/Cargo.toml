@@ -9,6 +9,7 @@ name = "tako-server"
 path = "src/main.rs"
 
 [dependencies]
+tokio-util = { version = "0.7", features = ["io"] }
 tako-db = { path = "../tako-db" }
 tako-network = { path = "../tako-network" }
 zeroize = "1"

@@ -18,7 +18,7 @@ route = "container.example.com"
 servers = ["prod"]
 ```
 
-Choose an existing [server](/servers/), configure [Secrets](/secrets/) and bindings, and use a [Dockerfile](/dockerfile/) for your application's language. The image owns the production build and command. Use `[build].include` for files that Tako needs outside the image, such as `public/**` for proxy-served assets. Place files the container itself reads in the image.
+Choose a [server](/servers/), configure [secrets](/secrets/) and bindings, and place all runtime files in the image. To supply your own build steps, use a [Dockerfile](/dockerfile/). Tako can also [generate an image](/deployment/#build-images) from a runtime.
 
 ```bash
 tako deploy --env production
@@ -45,7 +45,7 @@ The server verifies the bundled image, imports it into Podman, starts its defaul
 
 Using an SDK preserves the runtime contract; binding port 3000 alone is insufficient. Rust/Axum and Go apps use their SDK servers. JavaScript fetch apps start through the packaged SDK entrypoint shown in [Dockerfiles](/dockerfile/).
 
-HTTP containers receive the app data directory, including across replacement and rollback. Tako does not back this directory up. Container and Compose releases cannot bind [hosted databases](/databases/) or [KV stores](/kv/) yet. Each server has its own data, and instances on that server share the app directory. App deletion removes this data. Workflow RPC calls from the HTTP process need the internal socket and therefore cannot be assumed to work in this v0 container path. Separate [container workflow workers](/docker-workflows/) receive the socket and the same data mount.
+HTTP containers receive the app data directory, including across replacement and rollback. Tako does not back this directory up. Each server has its own data, and instances on that server share the app directory. App deletion removes this data. SDK-enabled HTTP containers and [workflow workers](/docker-workflows/) share a read-only mount at `/run/tako` for workflow calls, [hosted databases](/databases/) and [KV stores](/kv/).
 
 ## Existing images and runtime options
 
@@ -69,7 +69,7 @@ route = "app.example.com"
 servers = ["prod"]
 ```
 
-For a registry image the CLI sends the release manifest and files selected with `build.include`. The server pulls the configured image. Use a digest to pin the same registry content across hosts.
+The server pulls the configured registry image. Use a digest to pin the same content across hosts. Registry-only deploys send launch metadata without a build context.
 
 The image must listen on `0.0.0.0` at the configured port. SDK mode defaults to `true`, port to `3000`, health path to `/status`, and data path to `/tako/data`. Plain mode accepts HTTP 2xx or 3xx from the configured path without an internal token. Set `health_host = "app.example.com"` for applications that restrict allowed Host headers. Only names listed in `secret_env` receive secret environment values; SDK mode continues to read secrets through the bootstrap envelope.
 

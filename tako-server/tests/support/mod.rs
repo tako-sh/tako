@@ -36,16 +36,12 @@ fn apply_coverage_env(cmd: &mut Command) {
 }
 
 pub fn bun_ok() -> bool {
-    if tako_core::native_release::NativeTarget::host().is_none() {
-        return false;
-    }
-    Command::new("bun")
-        .arg("--version")
+    Command::new("podman")
+        .arg("info")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
 pub fn wait_for<F>(timeout: Duration, mut f: F) -> bool
@@ -339,29 +335,20 @@ impl Drop for TestServer {
     }
 }
 
-fn bun_app_source(body: &str) -> String {
+pub fn bun_app_source(body: &str) -> String {
     format!(
         r#"import {{ closeSync, fstatSync, readFileSync, writeSync }} from "node:fs";
 
 const port = Number(process.env.PORT ?? "3000");
 const host = process.env.HOST ?? "127.0.0.1";
-const bootstrap = JSON.parse(readFileSync(3, "utf-8"));
-closeSync(3);
+const bootstrap = JSON.parse(process.env.TAKO_BOOTSTRAP_DATA);
 const internalToken = bootstrap.token;
 const internalAppName = (process.env.TAKO_APP_NAME ?? "app").split("/")[0] || "app";
 const internalHost = `${{internalAppName}}.tako`;
 if (!internalToken) {{
-  throw new Error("bootstrap envelope on fd 3 did not provide a token");
+  throw new Error("bootstrap envelope did not provide a token");
 }}
 
-function signalReady(port) {{
-  try {{
-    const stat = fstatSync(4);
-    if (!stat.isFIFO()) return;
-    writeSync(4, `${{port}}\n`);
-    closeSync(4);
-  }} catch {{}}
-}}
 
 const server = Bun.serve({{
   hostname: host,
@@ -390,43 +377,61 @@ const server = Bun.serve({{
   }},
 }});
 
-signalReady(server.port);
 "#
     )
 }
 
 #[allow(dead_code)]
 pub fn package_bun_fixture(app_dir: &Path, main: &str, idle_timeout: u32) {
-    let target = tako_core::native_release::NativeTarget::host().expect("Linux fixture target");
-    let result = std::process::Command::new("bun")
-        .args([
-            "build",
-            "--compile",
-            "--no-compile-autoload-dotenv",
-            "--outfile=app",
-            main,
-        ])
-        .arg(format!("--target={}", target.bun_target()))
-        .current_dir(app_dir)
+    // Exercise the same verified image format as the deploy client. Use a
+    // separate context so mutable files never enter the application image.
+    let context = tempfile::tempdir().unwrap();
+    fs::copy(app_dir.join(main), context.path().join("index.ts")).unwrap();
+    fs::write(context.path().join("Containerfile"),
+        "FROM docker.io/oven/bun:1-alpine\nCOPY index.ts /index.ts\nENTRYPOINT [\"bun\",\"/index.ts\"]\n").unwrap();
+    let result = Command::new("podman")
+        .args(["build", "--quiet", "--iidfile", "id", "."])
+        .current_dir(context.path())
         .output()
-        .expect("compile Bun fixture");
+        .unwrap();
     assert!(
         result.status.success(),
-        "compile fixture: {}",
+        "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    fs::remove_file(app_dir.join(main)).unwrap();
-    fs::write(
-        app_dir.join("app.json"),
-        serde_json::json!({
-            "protocol_version": tako_core::PROTOCOL_VERSION,
-            "release_kind": "native",
-            "native": { "target": target, "http": {"executable": "app", "args": []} },
-            "idle_timeout": idle_timeout,
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let image = fs::read_to_string(context.path().join("id")).unwrap();
+    let raw = context.path().join("image.tar");
+    assert!(
+        Command::new("podman")
+            .args(["save", "--format", "docker-archive", "--output"])
+            .arg(&raw)
+            .arg(image.trim())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let archive = app_dir
+        .parent()
+        .unwrap()
+        .with_file_name("archives")
+        .join(app_dir.file_name().unwrap());
+    let platform = if cfg!(target_arch = "aarch64") {
+        "linux/arm64"
+    } else {
+        "linux/amd64"
+    };
+    let id = tako_compose::image_bundle::stage_archive(&raw, platform, &archive).unwrap();
+    let body = serde_json::json!({
+        "protocol_version": tako_core::PROTOCOL_VERSION,
+        "release_kind": "container",
+        "container_image_id": id,
+        "container_options": {"sdk":true},
+        "idle_timeout": idle_timeout,
+    })
+    .to_string();
+    fs::write(archive.join("app.json"), &body).unwrap();
+    fs::write(archive.join("image-release"), b"oci").unwrap();
+    fs::write(app_dir.join("app.json"), body).unwrap();
 }
 
 pub fn write_bun_app(app_dir: &Path, body: &str) {
@@ -446,8 +451,7 @@ import {{ join }} from "node:path";
 
 const port = Number(process.env.PORT ?? "3000");
 const host = process.env.HOST ?? "127.0.0.1";
-const bootstrap = JSON.parse(readFileSync(3, "utf-8"));
-closeSync(3);
+const bootstrap = JSON.parse(process.env.TAKO_BOOTSTRAP_DATA);
 const internalToken = bootstrap.token;
 const internalAppName = (process.env.TAKO_APP_NAME ?? "app").split("/")[0] || "app";
 const internalHost = `${{internalAppName}}.tako`;
@@ -456,14 +460,6 @@ const shouldFlap = existsSync(markerPath);
 if (!shouldFlap) writeFileSync(markerPath, "started");
 const startedAt = Date.now();
 
-function signalReady(port) {{
-  try {{
-    const stat = fstatSync(4);
-    if (!stat.isFIFO()) return;
-    writeSync(4, `${{port}}\n`);
-    closeSync(4);
-  }} catch {{}}
-}}
 
 const server = Bun.serve({{
   hostname: host,
@@ -501,7 +497,6 @@ const server = Bun.serve({{
   }},
 }});
 
-signalReady(server.port);
 "#,
         ),
     )

@@ -302,6 +302,9 @@ fn parse_workflows_config(
     let mut config = WorkflowsConfig::default();
     for (field, field_value) in table {
         match field.as_str() {
+            "run" => {
+                config.base.run = Some(parse_command_args(field_value, &format!("{key}.run"))?);
+            }
             "retention" if allow_retention => {
                 config.retention_ms = parse_workflow_retention(field_value)?;
             }

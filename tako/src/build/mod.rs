@@ -1,15 +1,10 @@
-//! Build system for Tako
-//!
-//! Handles:
-//! - Running build commands
-//! - Creating deployment archives
-//! - Build caching
+//! Production image build recipes, runtime presets and code generation.
 
 mod adapter;
-mod artifact;
 mod container;
 mod executor;
 pub mod go;
+mod inputs;
 pub mod js;
 mod preset;
 pub(crate) mod preset_cache;
@@ -17,9 +12,9 @@ pub mod schemas;
 mod workdir;
 
 pub use adapter::*;
-pub use artifact::*;
-pub use container::*;
+pub(crate) use container::ImageRecipe;
 pub use executor::*;
+pub use inputs::*;
 pub use preset::*;
 pub use workdir::*;
 
