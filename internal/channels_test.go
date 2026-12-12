@@ -86,6 +86,52 @@ func TestAuthorizeRunsVerifyAndReturnsSubject(t *testing.T) {
 	}
 }
 
+func TestAuthorizeVerifyWithoutAuthUsesDefaultScheme(t *testing.T) {
+	t.Parallel()
+
+	r := NewChannelRegistry()
+	verified := false
+	r.Register("chat", ChannelDefinition{
+		ParamsSchema: []byte(`{"type":"object"}`),
+		Verify: func(in VerifyInput) ChannelAuthDecision {
+			verified = true
+			if in.Header == nil || in.Header.Scheme != "Bearer" {
+				return RejectChannel()
+			}
+			return AllowChannel(ChannelGrant{Subject: "u1"})
+		},
+	})
+
+	// Without credentials Verify decides, it is not bypassed.
+	_, defined, allowed := r.Authorize(ChannelAuthorizeInput{
+		Channel:   "chat",
+		Operation: ChannelOperationSubscribe,
+		Params:    json.RawMessage(`{}`),
+	})
+	if !defined || allowed || !verified {
+		t.Fatalf("expected Verify to reject anonymous access, defined=%v allowed=%v verified=%v", defined, allowed, verified)
+	}
+
+	resp, _, allowed := r.Authorize(ChannelAuthorizeInput{
+		Channel:   "chat",
+		Operation: ChannelOperationSubscribe,
+		Params:    json.RawMessage(`{}`),
+		Header:    &ChannelHeaderValue{Scheme: "Bearer", Value: "abc"},
+	})
+	if !allowed || !resp.OK || resp.Subject != "u1" {
+		t.Fatalf("unexpected resp allowed=%v %#v", allowed, resp)
+	}
+
+	// Metadata advertises the default scheme, not public auth.
+	b, err := json.Marshal(r.Metadata())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(string(b), `"auth":false`) {
+		t.Fatalf("expected authenticated metadata, got %s", b)
+	}
+}
+
 func TestRegistryMetadataSerializesPublicAuthAsFalse(t *testing.T) {
 	t.Parallel()
 

@@ -89,6 +89,11 @@ fn validate_condition(
 pub(crate) struct PipelineOutcome {
     pub results: Vec<StreamResult>,
     pub closed: bool,
+    /// Whether a change this pipeline made is committed (an autocommit
+    /// write). The caller must still report the results when retaining the
+    /// stream fails: a refusal here would discard them and invite a retry
+    /// that applies the change twice.
+    pub committed: bool,
     /// The pipeline stopped early, its remaining requests did not run, and
     /// the stream is closed.
     pub stopped: Option<Stopped>,
@@ -122,6 +127,7 @@ pub(crate) fn run_pipeline(
     // answer would apply the change twice.
     let mut committed = false;
     stream.wrote = false;
+    stream.committed = false;
     for (index, request) in requests.into_iter().enumerate() {
         // A result's framing is charged before its request runs, so a result
         // always has room for it once the request has run; one that finds
@@ -138,6 +144,7 @@ pub(crate) fn run_pipeline(
             return PipelineOutcome {
                 results,
                 closed: true,
+                committed: false,
                 stopped: Some(stopped),
                 reservation: None,
             };
@@ -175,7 +182,8 @@ pub(crate) fn run_pipeline(
             Ok(response) => StreamResult::Ok { response },
             Err(error) => StreamResult::Error { error },
         };
-        committed |= std::mem::take(&mut stream.wrote) && is_autocommit(stream);
+        committed |= std::mem::take(&mut stream.committed);
+        stream.wrote = false;
         if budget.host_exhausted() {
             if committed {
                 return unbuffered(results, Some(result), total - index - 1, closed, budget);
@@ -183,6 +191,7 @@ pub(crate) fn run_pipeline(
             return PipelineOutcome {
                 results,
                 closed: true,
+                committed: false,
                 stopped: Some(Stopped::HostBusy),
                 reservation: None,
             };
@@ -212,6 +221,7 @@ pub(crate) fn run_pipeline(
                 return PipelineOutcome {
                     results,
                     closed: true,
+                    committed: false,
                     stopped: Some(stopped),
                     reservation: None,
                 };
@@ -223,6 +233,7 @@ pub(crate) fn run_pipeline(
     PipelineOutcome {
         results,
         closed,
+        committed,
         stopped: None,
         reservation: budget.into_reservation(),
     }
@@ -277,6 +288,7 @@ fn unbuffered(
     PipelineOutcome {
         results,
         closed,
+        committed: true,
         stopped: None,
         reservation: budget.into_reservation(),
     }
@@ -329,7 +341,12 @@ pub(crate) fn run_cursor(
     max_row_bytes: usize,
     reserve: &mut dyn FnMut(usize) -> Option<tokio::sync::OwnedSemaphorePermit>,
     emit: &mut dyn FnMut(CursorEntry, Option<tokio::sync::OwnedSemaphorePermit>) -> bool,
-) -> Result<(), Disconnected> {
+) -> Result<bool, Disconnected> {
+    // Whether a step's change is committed (an autocommit write), as in
+    // run_pipeline: the caller still reports a completed cursor whose
+    // stream could not be retained, instead of inviting a retry that
+    // applies the change twice.
+    let mut committed = false;
     let mut outcomes: Vec<Option<bool>> = Vec::with_capacity(batch.steps.len());
     for (index, step) in batch.steps.iter().enumerate() {
         let step_index = index as u32;
@@ -411,12 +428,16 @@ pub(crate) fn run_cursor(
             })
         };
         // A statement can write before it fails or its client goes away.
-        if stream
+        let step_wrote = stream
             .conn
             .as_mut()
-            .is_some_and(engine::Connection::take_wrote)
-        {
+            .is_some_and(engine::Connection::take_wrote);
+        if step_wrote {
             database.mark_changed();
+            committed |= stream
+                .conn
+                .as_ref()
+                .is_some_and(|conn| conn.is_autocommit());
         }
         if disconnected {
             return Err(Disconnected);
@@ -457,7 +478,7 @@ pub(crate) fn run_cursor(
         },
         None,
     ) {
-        Ok(())
+        Ok(committed)
     } else {
         Err(Disconnected)
     }
@@ -483,24 +504,35 @@ fn run_batch(
             step_errors.push(None);
             continue;
         }
+        let committed_before = stream.committed;
         let (result, error) = match execute(stream, database, &step.stmt, budget) {
             Ok(result) => (Some(result), None),
             Err(error) => (None, Some(error)),
         };
+        let step_committed = stream.committed && !committed_before;
         // Charged as each step finishes, so a long batch cannot pile up
         // results beyond the response's and the host's budgets.
         let size = result.as_ref().map_or(SKIPPED_STEP, stmt_size)
             + error.as_ref().map_or(SKIPPED_STEP, error_size);
         if !budget.charge(size) {
-            // The remaining steps do not run, and count as skipped.
+            // The remaining steps do not run, and count as skipped. A step
+            // that committed is still reported as it ran (as unbuffered does
+            // for a pipeline): reporting it failed would invite a retry
+            // that applies it twice.
             let message = if budget.host_exhausted() {
                 "the server is holding too many database responses; the batch stopped here"
             } else {
                 "the batch's results exceed the response size limit; it stopped here"
             };
-            outcomes.push(Some(false));
-            step_results.push(None);
-            step_errors.push(Some(Error::new("RESPONSE_TOO_LARGE", message)));
+            if step_committed {
+                outcomes.push(Some(result.is_some()));
+                step_results.push(result);
+                step_errors.push(error);
+            } else {
+                outcomes.push(Some(false));
+                step_results.push(None);
+                step_errors.push(Some(Error::new("RESPONSE_TOO_LARGE", message)));
+            }
             let skipped = batch.steps.len() - step_results.len();
             step_results.extend(std::iter::repeat_with(|| None).take(skipped));
             step_errors.extend(std::iter::repeat_with(|| None).take(skipped));
@@ -550,16 +582,19 @@ fn execute(
         conn,
         stored_sql,
         wrote,
+        committed,
         ..
     } = stream;
     let (sql, args) = resolve_statement(stored_sql, stmt)?;
     let conn = connection(conn, database)?;
     let result = conn.execute(sql, &args, stmt.want_rows.unwrap_or(true), budget);
-    // A statement can write before it fails, e.g. `INSERT ... RETURNING`
-    // whose rows exceed the response budget.
+    // A statement can write before it fails, e.g. a trigger that wrote
+    // before a later constraint failed. Latch a commit at statement time:
+    // a later BEGIN in the same request must not hide it.
     if conn.take_wrote() {
         database.mark_changed();
         *wrote = true;
+        *committed |= conn.is_autocommit();
     }
     result
 }
@@ -574,16 +609,18 @@ fn sequence(
         conn,
         stored_sql,
         wrote,
+        committed,
         ..
     } = stream;
     let sql = resolve_sql(stored_sql, sql, sql_id)?;
     let conn = connection(conn, database)?;
-    let result = conn.sequence(sql);
-    // A failing statement may follow ones that already wrote.
+    let (committed_now, result) = conn.sequence(sql);
+    // A failing statement may follow ones that already wrote (or committed).
     if conn.take_wrote() {
         database.mark_changed();
         *wrote = true;
     }
+    *committed |= committed_now;
     result
 }
 

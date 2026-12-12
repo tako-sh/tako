@@ -191,10 +191,11 @@ pub(crate) fn run(
         return Ok(report);
     }
     if !exists {
-        conn.sequence(TABLE).map_err(engine_error)?;
+        conn.sequence(TABLE).1.map_err(engine_error)?;
     }
     // Must be set outside a transaction; the connection is not reused.
     conn.sequence("PRAGMA foreign_keys = OFF")
+        .1
         .map_err(engine_error)?;
     for migration in pending {
         let failure = |report: &MigrationReport, message: String| {
@@ -208,6 +209,7 @@ pub(crate) fn run(
             }
         };
         conn.sequence("BEGIN IMMEDIATE")
+            .1
             .map_err(|e| failure(&report, engine_error(e)))?;
         // Another run may have applied it since the history was read.
         let done = conn
@@ -299,7 +301,7 @@ pub(crate) fn run(
                 false,
                 &mut Budget::new(usize::MAX),
             )
-            .and_then(|_| conn.sequence("COMMIT"));
+            .and_then(|_| conn.sequence("COMMIT").1);
         if let Err(error) = recorded {
             conn.rollback();
             return Err(failure(&report, engine_error(error)));

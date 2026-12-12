@@ -184,12 +184,16 @@ class MockServer {
         return { status: "ok", data: {} };
       case "save_step": {
         const task = this.find(cmd["id"] as string);
+        const stepName = cmd["step_name"] as string;
+        let stored = cmd["result"] ?? null;
         if (task) {
-          // Steps table model: append (step_name, result) per call.
-          const stepName = cmd["step_name"] as string;
-          task.stepState = { ...task.stepState, [stepName]: cmd["result"] };
+          // Steps table model: first write wins, stored value returned.
+          if (!Object.prototype.hasOwnProperty.call(task.stepState, stepName)) {
+            task.stepState = { ...task.stepState, [stepName]: cmd["result"] };
+          }
+          stored = task.stepState[stepName];
         }
-        return { status: "ok", data: {} };
+        return { status: "ok", data: { result: stored } };
       }
       case "complete_run": {
         const task = this.find(cmd["id"] as string);

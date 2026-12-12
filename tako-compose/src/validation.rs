@@ -201,6 +201,10 @@ pub(crate) fn validate_service(name: &str, service: &Value) -> Result<(), String
             ));
         }
     }
+    if let Some(grace) = service.get("stop_grace_period") {
+        crate::plan::grace_period_seconds(grace)
+            .map_err(|error| format!("Compose service '{name}': {error}"))?;
+    }
     if let Some(options) = service.get("security_opt")
         && !options.as_array().is_some_and(|options| {
             options.iter().all(|value| {
@@ -496,5 +500,27 @@ mod tests {
         ] {
             assert!(validate_resources(&model, true, None).is_err());
         }
+    }
+
+    #[test]
+    fn stop_grace_period_is_bounded_under_the_stop_timeout() {
+        for value in [
+            json!("600s"),
+            json!("300s"),
+            json!(241),
+            json!(-1),
+            json!("abc"),
+            json!(""),
+        ] {
+            let service = json!({"image": "busybox", "stop_grace_period": value});
+            let error = validate_service("web", &service).unwrap_err();
+            assert!(error.contains("stop_grace_period"), "{value}: {error}");
+        }
+        for value in [json!("30s"), json!("4m"), json!(240), json!(0)] {
+            let service = json!({"image": "busybox", "stop_grace_period": value});
+            validate_service("web", &service).unwrap();
+        }
+        // Absent is the Docker default and stays accepted.
+        validate_service("web", &json!({"image": "busybox"})).unwrap();
     }
 }

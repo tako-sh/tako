@@ -54,7 +54,16 @@
       },
       "reply": {
         "status": "ok",
-        "data": {}
+        "data": {
+          "result": {
+            "wakeAt": {
+              "$var": "wake_at",
+              "is": {
+                "$ms_from_now": [3599000, 3600000]
+              }
+            }
+          }
+        }
       }
     },
     {

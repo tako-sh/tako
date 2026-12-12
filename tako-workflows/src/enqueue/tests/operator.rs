@@ -235,7 +235,8 @@ fn cancel_fences_a_running_attempt_for_good() {
     let db = &store.db;
     let stale = [
         db.heartbeat("r1", &worker, 60_000),
-        db.save_step("r1", &worker, "late", &serde_json::json!(1)),
+        db.save_step("r1", &worker, "late", &serde_json::json!(1))
+            .map(|_| ()),
         db.complete("r1", &worker, &serde_json::Value::Null),
         db.fail("r1", &worker, "boom", Some(0), false),
         db.fail("r1", &worker, "boom", None, true),

@@ -21,7 +21,7 @@ use tako_core::{DatabaseBackupStatus, DatabaseSnapshot, SnapshotReason, StorageB
 use tako_db::DatabaseId;
 
 use super::now_unix_secs;
-use super::objects::{METADATA_TIMEOUT, backup_store, put_json_object, with_deadline};
+use super::objects::{METADATA_TIMEOUT, backup_store, with_deadline};
 use super::work::{
     SpaceReservation, WorkDir, fresh_work_dir, keeping_fresh, remove_stale_work_dirs,
 };
@@ -368,20 +368,29 @@ pub(crate) async fn release_holder(
         .map_err(|e| format!("release the backups of {}: {e}", stored.name))
 }
 
+/// Names `own` the holder, replacing the claim just read. Conditional on
+/// that claim's version, like the restore claim: an unconditional write
+/// here (the delete fence) could silently overwrite a restore's claim.
 async fn claim_holder(
     remote: &dyn ObjectStore,
     stored: &StoredDatabase,
     own: &str,
 ) -> Result<(), String> {
-    put_json_object(
-        remote,
-        &holder_key(stored),
-        &Holder {
-            server: own.to_owned(),
-            since_unix_secs: now_unix_secs(),
-        },
-    )
-    .await
+    let key = ObjectPath::parse(holder_key(stored)).map_err(|e| e.to_string())?;
+    let read = read_claim(remote, &key).await?;
+    if read
+        .as_ref()
+        .is_some_and(|claim| claim.server.as_deref() == Some(own))
+    {
+        return Ok(());
+    }
+    match write_claim(remote, &key, read, Some(own)).await? {
+        true => Ok(()),
+        false => Err(format!(
+            "the backups holder of {} changed while claiming it; retry",
+            stored.name
+        )),
+    }
 }
 
 #[cfg(not(test))]

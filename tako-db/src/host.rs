@@ -348,6 +348,11 @@ pub(crate) struct Stream {
     pub(crate) stored_sql: HashMap<i32, String>,
     /// A statement may have changed the database since this was cleared.
     pub(crate) wrote: bool,
+    /// A statement on this stream committed a change (an autocommit write)
+    /// since this was cleared, even if a later statement in the same
+    /// request opened a transaction. Latched per statement at the moment
+    /// of the write, not read back from the final transaction state.
+    pub(crate) committed: bool,
     /// Where the stored texts' bytes are counted; released on drop.
     budget: Arc<StoredSqlBudget>,
 }
@@ -358,6 +363,7 @@ impl Stream {
             conn: None,
             stored_sql: HashMap::new(),
             wrote: false,
+            committed: false,
             budget,
         }
     }
@@ -1222,10 +1228,11 @@ pub(crate) fn open_local_file(
     create: bool,
     timeout: Duration,
 ) -> Result<File, HostError> {
-    if create && !path.try_exists()? {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if create
+        && !path.try_exists()?
+        && let Some(parent) = path.parent()
+    {
+        std::fs::create_dir_all(parent)?;
     }
     let lock = open_lock(path)?;
     if create {

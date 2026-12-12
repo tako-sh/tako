@@ -1,5 +1,6 @@
 use super::*;
 use crate::instances::AppConfig;
+use crate::state_store::upgrade::promotion_allowed;
 use std::collections::HashMap;
 use tako_core::UpgradeMode;
 use tempfile::TempDir;

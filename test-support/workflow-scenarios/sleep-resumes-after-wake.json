@@ -51,7 +51,9 @@
       },
       "reply": {
         "status": "ok",
-        "data": {}
+        "data": {
+          "result": true
+        }
       }
     },
     {

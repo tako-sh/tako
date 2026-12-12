@@ -190,6 +190,7 @@ describe("workflow commands match the wire fixtures", () => {
       if (name === "signal") socket.reply("replies/signal.json");
       if (name === "signal-run") socket.reply("replies/signal-run.json");
       if (name === "claim_run" || name === "get_run_result") socket.reply("replies/ok-null.json");
+      if (name === "save_step") socket.reply("replies/save_step.json");
       await send();
       expect(socket.take()).toEqual(fixture(`commands/${name}.json`));
     });

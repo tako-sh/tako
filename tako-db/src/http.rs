@@ -488,6 +488,7 @@ async fn pipeline(
             existing,
             stream,
             outcome.closed,
+            outcome.committed,
         );
         (outcome, baton)
     });
@@ -674,21 +675,35 @@ async fn cursor(
         };
         let mut lead = first;
         lead.push(b'\n');
+        let mut committed = false;
         let connected = send(Bytes::from(lead), None)
-            && exec::run_cursor(
+            && match exec::run_cursor(
                 &mut stream,
                 &database,
                 &request.batch,
                 max_row_bytes,
                 &mut reserve,
                 &mut emit,
-            )
-            .is_ok();
+            ) {
+                Ok(was_committed) => {
+                    committed = was_committed;
+                    true
+                }
+                Err(_) => false,
+            };
         // A stream closed meanwhile (the host was closed) rolled back what the
-        // cursor did; the client must not take the end as success.
+        // cursor did; the client must not take the end as success. Committed
+        // autocommit changes stand and every entry was delivered, so the end
+        // is success: dropping the stream rolls back only the uncommitted
+        // tail, and reporting failure would invite a retry that applies the
+        // changes twice.
         if connected {
             if !restore_entry(&task_host, key, stream) {
-                task_aborted.store(true, Ordering::Release);
+                if committed {
+                    remove_entry(&task_host, key);
+                } else {
+                    task_aborted.store(true, Ordering::Release);
+                }
             }
         } else {
             task_aborted.store(true, Ordering::Release);
@@ -777,6 +792,7 @@ fn settle(
     existing: bool,
     mut stream: Stream,
     closed: bool,
+    committed: bool,
 ) -> Result<Option<String>, String> {
     if closed || !stream.has_state() {
         if existing {
@@ -798,8 +814,13 @@ fn settle(
             }
             // The stream was closed while it ran (pause or shutdown), which
             // rolled back its transaction: report that rather than results
-            // the client would take as kept.
+            // the client would take as kept. A committed autocommit change
+            // stands regardless: report the results without a baton instead
+            // of inviting a retry that would apply it twice.
             None => {
+                if committed {
+                    return Ok(None);
+                }
                 return Err(
                     "the stream was closed while the request ran (the database was paused or handed over); its transaction was rolled back"
                         .into(),
@@ -808,7 +829,10 @@ fn settle(
         });
     }
     // On failure the stream is dropped, which rolls back its transaction.
-    host.insert_stream(
+    // A committed autocommit change stands regardless: report the results
+    // without a baton instead of failing the request and inviting a retry
+    // that would apply the change twice.
+    match host.insert_stream(
         database,
         key,
         StreamEntry {
@@ -818,9 +842,11 @@ fn settle(
             last_used: Instant::now(),
             stream: Some(stream),
         },
-    )
-    .map_err(|refused| refused.message)?;
-    Ok(Some(baton(key, 1)))
+    ) {
+        Ok(()) => Ok(Some(baton(key, 1))),
+        Err(_) if committed => Ok(None),
+        Err(refused) => Err(refused.message),
+    }
 }
 
 /// Registers or advances a stream that stays busy while a cursor runs.

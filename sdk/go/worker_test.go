@@ -194,13 +194,19 @@ func (s *mockServer) dispatch(cmd map[string]any) map[string]any {
 			s.saveFailures[stepName]--
 			return map[string]any{"status": "error", "message": "checkpoint unavailable"}
 		}
+		stored := cmd["result"]
 		if t := s.tasks[id]; t != nil {
 			if t.StepState == nil {
 				t.StepState = map[string]any{}
 			}
-			t.StepState[stepName] = cmd["result"]
+			// Steps table model: first write wins, stored value returned.
+			if existing, ok := t.StepState[stepName]; ok {
+				stored = existing
+			} else {
+				t.StepState[stepName] = cmd["result"]
+			}
 		}
-		return map[string]any{"status": "ok", "data": map[string]any{}}
+		return map[string]any{"status": "ok", "data": map[string]any{"result": stored}}
 	case "complete_run":
 		id, _ := cmd["id"].(string)
 		if t := s.tasks[id]; t != nil {

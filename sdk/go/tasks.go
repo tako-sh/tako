@@ -210,11 +210,13 @@ func (c *Client) Heartbeat(ctx context.Context, id, workerID string, leaseMs uin
 	})
 }
 
-// SaveStep persists a single completed step result. Guarded by `workerId`
-// so a stale worker (past its lease) can't scribble into a different
-// worker's run. First-write-wins on (run_id, step_name).
-func (c *Client) SaveStep(ctx context.Context, id, workerID, stepName string, result any) error {
-	return c.workerWrite(ctx, map[string]any{
+// SaveStep persists a single completed step result and returns the stored
+// result. Guarded by `workerId` so a stale worker (past its lease) can't
+// scribble into a different worker's run. First-write-wins on
+// (run_id, step_name): a duplicate save after a lost reply returns the
+// earlier value, which the caller must adopt instead of its own.
+func (c *Client) SaveStep(ctx context.Context, id, workerID, stepName string, result any) (json.RawMessage, error) {
+	data, err := c.workerData(ctx, map[string]any{
 		"command":   "save_step",
 		"app":       c.app,
 		"id":        id,
@@ -222,6 +224,19 @@ func (c *Client) SaveStep(ctx context.Context, id, workerID, stepName string, re
 		"step_name": stepName,
 		"result":    result,
 	})
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Result json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, fmt.Errorf("tako: parse save_step response: %w", err)
+	}
+	if out.Result == nil {
+		return nil, errors.New("tako: save_step response has no result")
+	}
+	return out.Result, nil
 }
 
 // Complete marks the run succeeded and saves result (any JSON-encodable
@@ -507,11 +522,17 @@ func (c *Client) call(ctx context.Context, cmd map[string]any) (json.RawMessage,
 // run_not_owned rejection means the claim lost the run: the same code on any
 // other reply, or that text in any message, does not.
 func (c *Client) workerWrite(ctx context.Context, cmd map[string]any) error {
-	_, err := c.call(ctx, cmd)
-	if errors.Is(err, ErrRunNotOwned) {
-		return &staleOwnerError{message: err.Error(), err: err}
-	}
+	_, err := c.workerData(ctx, cmd)
 	return err
+}
+
+// workerData is workerWrite for commands whose reply data the caller needs.
+func (c *Client) workerData(ctx context.Context, cmd map[string]any) (json.RawMessage, error) {
+	data, err := c.call(ctx, cmd)
+	if errors.Is(err, ErrRunNotOwned) {
+		return nil, &staleOwnerError{message: err.Error(), err: err}
+	}
+	return data, err
 }
 
 // staleOwnerError reports a worker write rejected because the claim no

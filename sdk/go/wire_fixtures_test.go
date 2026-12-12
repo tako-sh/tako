@@ -172,8 +172,15 @@ func TestWorkflowCommandsMatchWireFixtures(t *testing.T) {
 			return err
 		}},
 		{"heartbeat_run", "", func() error { return client.Heartbeat(ctx, wireRunID, wireClaim, wireLeaseMs) }},
-		{"save_step", "", func() error {
-			return client.SaveStep(ctx, wireRunID, wireClaim, "fetch-user", map[string]any{"id": "u1"})
+		{"save_step", "replies/save_step.json", func() error {
+			stored, err := client.SaveStep(ctx, wireRunID, wireClaim, "fetch-user", map[string]any{"id": "u1"})
+			if err != nil {
+				return err
+			}
+			if decoded := decodeJSON(t, stored); decoded == nil {
+				return errors.New("stored result did not decode")
+			}
+			return nil
 		}},
 		{"complete_run", "", func() error {
 			return client.Complete(ctx, wireRunID, wireClaim, map[string]any{"sent": true})

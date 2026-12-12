@@ -385,7 +385,7 @@ impl HostedRunsDb {
         worker_id: &str,
         step_name: &str,
         result: &Value,
-    ) -> Result<(), RunsDbError> {
+    ) -> Result<Value, RunsDbError> {
         let args = self.args([
             run_id.into(),
             worker_id.into(),
@@ -394,7 +394,10 @@ impl HostedRunsDb {
             self.now().into(),
         ]);
         // First write wins; a duplicate save after a lost reply is no error.
-        let [_, owned] = split(self.client.batch(&[
+        // The stored result is returned either way, so a retry that produces
+        // a different value adopts the stored one instead of diverging from
+        // what replay will read.
+        let [_, owned, stored] = split(self.client.batch(&[
             stmt(
                 format!(
                     "INSERT INTO tako_workflow_steps (app, run_id, name, result, completed_at)
@@ -404,11 +407,16 @@ impl HostedRunsDb {
                 &args,
             ),
             stmt(format!("SELECT {OWNED}"), &args),
+            stmt(
+                "SELECT result FROM tako_workflow_steps
+                 WHERE app = ?1 AND run_id = ?2 AND name = ?4",
+                &args,
+            ),
         ])?)?;
         if one::<(i64,)>(owned)?.0 == 0 {
             return Err(RunsDbError::StaleWorker);
         }
-        Ok(())
+        Ok(serde_json::from_str(&one::<(String,)>(stored)?.0)?)
     }
 
     pub(super) fn result(&self, name: &str, id: &str) -> Result<Option<RunResult>, RunsDbError> {

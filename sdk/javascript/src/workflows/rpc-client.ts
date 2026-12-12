@@ -167,9 +167,13 @@ export class WorkflowsClient {
     });
   }
 
-  /** Persist the memoized result for one durable step. */
-  async saveStep(id: RunId, workerId: string, stepName: string, result: unknown): Promise<void> {
-    await this.workerWrite({
+  /**
+   * Persist the memoized result for one durable step and return the stored
+   * result. First write wins server-side, so a duplicate save after a lost
+   * reply returns the earlier value, which the caller must adopt.
+   */
+  async saveStep(id: RunId, workerId: string, stepName: string, result: unknown): Promise<unknown> {
+    const data = await this.workerWrite({
       command: "save_step",
       app: this.app,
       id,
@@ -177,6 +181,11 @@ export class WorkflowsClient {
       step_name: stepName,
       result: result ?? null,
     });
+    const d = data as { result?: unknown } | null;
+    if (!d || !("result" in d)) {
+      throw new TakoError("TAKO_PROTOCOL", "Invalid save_step response.");
+    }
+    return d.result;
   }
 
   /** Mark a workflow run as succeeded. */

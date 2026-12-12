@@ -472,12 +472,14 @@ fn sequence_runs_statements_and_stops_at_the_first_failure() {
     let fixture = fixture();
     let mut conn = open(&fixture);
     conn.sequence("CREATE TABLE t (x); INSERT INTO t VALUES (1); SELECT * FROM t;")
+        .1
         .unwrap();
     assert!(conn.take_wrote());
     let error = conn
         .sequence(
             "INSERT INTO t VALUES (2); INSERT INTO missing VALUES (3); INSERT INTO t VALUES (4)",
         )
+        .1
         .unwrap_err();
     assert_eq!(error.code, "SQLITE_ERROR");
     assert!(
@@ -487,7 +489,7 @@ fn sequence_runs_statements_and_stops_at_the_first_failure() {
     let count = run(&mut conn, "SELECT count(*) FROM t").unwrap();
     assert_eq!(count.rows, vec![vec![Value::Integer(2)]]);
     conn.take_wrote();
-    conn.sequence("SELECT 1; SELECT 2").unwrap();
+    conn.sequence("SELECT 1; SELECT 2").1.unwrap();
     assert!(!conn.take_wrote());
 }
 
@@ -518,14 +520,15 @@ fn columns_are_charged_before_they_are_copied() {
 }
 
 #[test]
-fn a_write_that_fails_afterwards_still_counts() {
+fn a_write_that_fails_afterwards_rolls_back() {
     let fixture = fixture();
     let mut conn = open(&fixture);
     run(&mut conn, "CREATE TABLE t (x)").unwrap();
     conn.take_wrote();
     // RETURNING applies every change before the first row; the budget,
-    // room for the columns but not a row, then fails the statement, but the
-    // rows are committed.
+    // room for the columns but not a row, then fails the statement. The
+    // savepoint rolls the statement back, so no row is committed behind
+    // the reported error and a retry cannot apply the write twice.
     let error = conn
         .execute(
             "INSERT INTO t SELECT value FROM json_each('[1,2,3,4]') RETURNING x",
@@ -535,9 +538,36 @@ fn a_write_that_fails_afterwards_still_counts() {
         )
         .unwrap_err();
     assert_eq!(error.code, "RESPONSE_TOO_LARGE");
-    assert!(conn.take_wrote());
+    assert!(!conn.take_wrote());
     let count = run(&mut conn, "SELECT count(*) FROM t").unwrap();
-    assert_eq!(count.rows, vec![vec![Value::Integer(4)]]);
+    assert_eq!(count.rows, vec![vec![Value::Integer(0)]]);
+}
+
+#[test]
+fn a_failed_returning_write_rolls_back_only_itself_in_a_transaction() {
+    let fixture = fixture();
+    let mut conn = open(&fixture);
+    run(&mut conn, "CREATE TABLE t (x)").unwrap();
+    run(&mut conn, "BEGIN").unwrap();
+    run(&mut conn, "INSERT INTO t VALUES (1)").unwrap();
+    let error = conn
+        .execute(
+            "INSERT INTO t VALUES (2) RETURNING x",
+            &Args::Positional(&[]),
+            true,
+            &mut Budget::new(100),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "RESPONSE_TOO_LARGE");
+    assert!(
+        !conn.is_autocommit(),
+        "the transaction survives the rollback"
+    );
+    let count = run(&mut conn, "SELECT count(*) FROM t").unwrap();
+    assert_eq!(count.rows, vec![vec![Value::Integer(1)]]);
+    run(&mut conn, "COMMIT").unwrap();
+    let count = run(&mut conn, "SELECT count(*) FROM t").unwrap();
+    assert_eq!(count.rows, vec![vec![Value::Integer(1)]]);
 }
 
 #[test]

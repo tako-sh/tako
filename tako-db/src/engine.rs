@@ -513,7 +513,7 @@ impl Connection {
     pub(crate) fn sequence_in_transaction(&mut self, sql: &str) -> Result<bool, Error> {
         self.transactions.forbidden.store(true, Ordering::Relaxed);
         self.transactions.refused.store(false, Ordering::Relaxed);
-        let result = self.sequence(sql);
+        let (_, result) = self.sequence(sql);
         self.transactions.forbidden.store(false, Ordering::Relaxed);
         let refused = self.transactions.refused.swap(false, Ordering::Relaxed);
         match result {
@@ -526,11 +526,18 @@ impl Connection {
     /// Executes semicolon-separated statements, discarding rows, and stops at
     /// the first failure. The statements share one time limit, so a long
     /// script cannot hold the connection for the limit once per statement.
-    pub fn sequence(&mut self, sql: &str) -> Result<(), Error> {
+    /// Returns whether any statement committed a change (latched per
+    /// statement), alongside the outcome.
+    pub fn sequence(&mut self, sql: &str) -> (bool, Result<(), Error>) {
         let mut wrote = false;
+        // Latched per statement: a statement that committed (an autocommit
+        // write) counts even if a later statement opens a transaction. The
+        // caller needs it even when a later statement fails.
+        let mut committed = false;
         let mut batch = rusqlite::Batch::new(&self.conn, sql);
         self.arm_deadline();
         loop {
+            let before = self.conn.total_changes();
             let next = batch.next();
             let result = match next {
                 Ok(Some(mut stmt)) => {
@@ -546,6 +553,7 @@ impl Connection {
                     };
                     drop(rows);
                     wrote |= in_transaction && self.conn.is_autocommit();
+                    committed |= self.conn.total_changes() > before && self.conn.is_autocommit();
                     result
                 }
                 Ok(None) => Ok(false),
@@ -556,11 +564,11 @@ impl Connection {
                 Ok(true) => continue,
                 Ok(false) => {
                     self.disarm_deadline();
-                    return Ok(());
+                    return (committed, Ok(()));
                 }
                 Err(error) => {
                     self.disarm_deadline();
-                    return Err(self.map_run_error(error));
+                    return (committed, Err(self.map_run_error(error)));
                 }
             }
         }
@@ -641,6 +649,18 @@ impl Connection {
             return Err(error);
         }
         let width = stmt.column_count();
+        // Rows reach the sink after the statement's changes apply
+        // (RETURNING), so a sink failure would otherwise leave a committed
+        // write behind a reported error, and a client retry would apply it
+        // twice. A savepoint makes the statement atomic: the failure path
+        // below rolls it back instead of reporting the write as done.
+        // Readonly statements never write; a write without rows cannot fail
+        // at the sink.
+        let wrap = width > 0 && !readonly;
+        if wrap && let Err(error) = self.conn.execute_batch("SAVEPOINT tako_stmt") {
+            self.disarm_deadline();
+            return Err(self.map_timeout(error));
+        }
 
         let mut count = 0u64;
         let mut failure = None;
@@ -688,10 +708,34 @@ impl Connection {
         // Reset the statement (returning a cached one to the cache) before
         // reading the transaction state.
         drop((cached, fresh));
+        if wrap {
+            // A failed statement rolls back to its savepoint, so it changed
+            // nothing. A successful release can still fail, on deferred
+            // constraints at commit: roll back and report that instead.
+            let sql = if failure.is_some() {
+                "ROLLBACK TO tako_stmt; RELEASE tako_stmt"
+            } else {
+                "RELEASE tako_stmt"
+            };
+            match self.conn.execute_batch(sql) {
+                Ok(()) => {}
+                Err(error) => {
+                    if failure.is_none() {
+                        let _ = self
+                            .conn
+                            .execute_batch("ROLLBACK TO tako_stmt; RELEASE tako_stmt");
+                        failure = Some(self.map_timeout(error));
+                    }
+                }
+            }
+        }
+        let rolled_back = wrap && failure.is_some();
         // Counted after stepping, whether or not the statement then failed:
-        // RETURNING applies every change before its first row.
-        let modified = self.conn.total_changes() > before_changes
-            || (!readonly && !statement_verb(sql).is_some_and(changes_only_rows));
+        // RETURNING applies every change before its first row — unless the
+        // savepoint above rolled the statement back, when it changed nothing.
+        let modified = !rolled_back
+            && (self.conn.total_changes() > before_changes
+                || (!readonly && !statement_verb(sql).is_some_and(changes_only_rows)));
         self.note_write(in_transaction, modified);
         if let Some(error) = failure {
             return Err(error);
