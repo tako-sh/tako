@@ -1491,6 +1491,21 @@ run_admin_recovery_checks() {
       sleep 2
     done
   done
+  # The secret predates both joins. Reading it does not mean AlmaLinux
+  # has received the Ubuntu membership yet. Wait before issuing one revoke.
+  deadline=$((SECONDS + 60))
+  while :; do
+    HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci --json \
+      network client list --network e2e > "$client_home/clients.json"
+    if jq -e 'any(.clients[]; .name == "recovered-server-ubuntu")' "$client_home/clients.json" >/dev/null; then
+      break
+    fi
+    if (( SECONDS >= deadline )); then
+      echo "The recovered AlmaLinux client never saw the Ubuntu client" >&2
+      return 1
+    fi
+    sleep 2
+  done
   HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci \
     network client revoke recovered-server-ubuntu --network e2e
   HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci network sync e2e
