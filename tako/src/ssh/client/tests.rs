@@ -454,7 +454,14 @@ fn install_server_script_installs_and_verifies_runtime_dependencies() {
     assert!(script.contains("missing_runtime_libraries /usr/local/bin/tako-server"));
     assert!(script.contains("install_podman_runtime"));
     assert!(script.contains("if ! need_cmd podman"));
-    assert!(script.contains("for dependency in podman crun pasta newuidmap newgidmap"));
+    for helper in ["pasta", "slirp4netns"] {
+        assert!(script.contains(&format!("podman_network_helper={helper}")));
+    }
+    assert!(
+        script.contains(
+            r#"for dependency in podman crun "$podman_network_helper" newuidmap newgidmap"#
+        )
+    );
     assert!(script.contains("for helper in netavark aardvark-dns"));
     assert!(script.contains("verify_podman_subids"));
     assert!(script.contains("not found"));

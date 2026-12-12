@@ -217,6 +217,7 @@ fi
 getent group tako-app >/dev/null 2>&1 || groupadd --system tako-app
 usermod -a -G tako-app "$TAKO_USER"
 verify_podman_subids
+configure_podman_network "/etc/containers/containers.rootless.conf.d/$(id -u "$TAKO_USER")"
 if ! id -u tako-images >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tako-images
 fi

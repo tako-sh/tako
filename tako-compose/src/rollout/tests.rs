@@ -5,6 +5,33 @@ use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[test]
+fn clearing_compose_command_never_restores_image_cmd() {
+    use serde_json::json;
+    let image = json!({"Config": {"Entrypoint":["/app", "--prod"], "Cmd":["migrate"]}});
+    for command in [json!([]), json!(""), Value::Null, json!(["serve"])] {
+        let mut model = crate::production::normalize(
+            json!({"services":{"web":{"image":"example/app","command":command}}}),
+            &HashMap::new(),
+        )
+        .unwrap();
+        let web = &mut model["services"]["web"];
+        resolve_empty_command(web, &image).unwrap();
+        if command == json!([]) || command == "" {
+            assert_eq!(web["entrypoint"], image["Config"]["Entrypoint"]);
+            assert_eq!(web["command"], json!([]));
+        } else {
+            assert!(web["entrypoint"].is_null());
+            assert_eq!(web["command"], command);
+        }
+    }
+    let mut explicit = json!({"entrypoint":["run"], "command":[]});
+    resolve_empty_command(&mut explicit, &image).unwrap();
+    assert_eq!(explicit["entrypoint"], json!(["run"]));
+    assert!(resolve_empty_command(&mut json!({"command":[]}), &json!({})).is_err());
+    assert!(resolve_empty_command(&mut json!({"entrypoint":[]}), &image).is_err());
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     env: HashMap<String, String>,
@@ -531,14 +558,15 @@ async fn production_rollouts_preserve_dependencies_and_recover_interrupted_gener
             .trim(),
         "literal$VALUE/${UNKNOWN}/$$"
     );
-    // Use the project network resolver configured in the container.
-    assert!(
-        exec(service(&initial, "web"), &["nslookup", "-type=A", "redis"])
-            .await
-            .matches("redis")
-            .count()
-            > 0
-    );
+    // Resolve the service name through the app's resolver and check the
+    // actual peer. BusyBox nslookup also queries unrelated host search domains
+    // and can exit nonzero despite a successful answer from Aardvark.
+    let reply = exec(
+        service(&initial, "web"),
+        &["sh", "-c", r"printf 'PING\r\nQUIT\r\n' | nc redis 6379"],
+    )
+    .await;
+    assert_eq!(reply.lines().next(), Some("+PONG"), "{reply}");
     let mut inspect = engine_command(false);
     inspect.args([
         "inspect",
@@ -843,7 +871,9 @@ services:
                 .unwrap(),
         )
         .unwrap();
-        let id = id.trim();
+        // Podman import may include the digest algorithm. The rollout
+        // uses the full hexadecimal ID returned by inspect.
+        let id = id.trim().trim_start_matches("sha256:");
         let mut inspect = engine_command(false);
         inspect.args(["image", "inspect", "--format", "{{json .}}", id]);
         let metadata: Value = serde_json::from_slice(

@@ -260,6 +260,13 @@ except Exception:
 RESET_NETWORKS
     fi
     if [ "$action" = implode ]; then
+      if [ -d /etc/containers/containers.rootless.conf.d ]; then
+        podman_conf="/etc/containers/containers.rootless.conf.d/$(id -u "$tako_user")/60-tako-network.conf"
+        if [ -f "$podman_conf" ] && [ ! -L "$podman_conf" ] &&
+           printf '%s\n' '# Managed by Tako' '[network]' 'default_rootless_network_cmd = "slirp4netns"' | cmp -s - "$podman_conf"; then
+          rm -f "$podman_conf"
+        fi
+      fi
       rm -f /etc/systemd/system/tako-server.service \
         /etc/systemd/system/tako-server-standby.service \
         /etc/systemd/system/tako-network-agent.service \

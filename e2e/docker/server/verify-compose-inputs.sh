@@ -41,8 +41,14 @@ set -eu
 if ls "$2" >/dev/null 2>&1; then exit 1; fi
 if cat "$3" >/dev/null 2>&1; then exit 2; fi
 if (printf '{}' > "$3") 2>/dev/null; then exit 3; fi
-# These are deliberately writable release files. Adoption, secret rotation,
-# and rollback must continue to use the private prepared input instead.
+# The app cannot change release metadata or add new build inputs.
+if (printf bad > "$1/compose.yaml") 2>/dev/null; then exit 4; fi
+if (printf bad > "$1/Dockerfile") 2>/dev/null; then exit 5; fi
+SH
+# Simulate corruption of the service-owned working copy. Restart and rollback
+# must use the private prepared model and retained images.
+runuser -u tako -- sh -eu -s -- "$source" <<'SH'
+test -s "$1/compose.yaml"
 printf '%s\n' 'services: {web: {image: busybox, privileged: true, pid: host}}' > "$1/compose.yaml"
 printf '%s\n' '{"web":"untrusted-image"}' > "$1/.tako-compose-images.json"
 printf '%s\n' 'FROM invalid-build-input' > "$1/Dockerfile"

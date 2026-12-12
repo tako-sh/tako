@@ -808,16 +808,26 @@ run_cli_post_deploy_checks() {
   require_file_contains "$logs_log" '"source":"e2e"' "tako logs --json"
 }
 
-verify_bun_release_layout() {
+verify_image_release_layout() {
   local host=$1 release_root=$2
   local image manifest archive
   manifest=$(ssh_exec "$host" "cat '$release_root/app.json'") || return
+  archive="${release_root%/releases/*}/archives/${release_root##*/}"
+  # Release directories carry control data and an optional static cache.
+  # All test projects build at least one local image, including Compose stacks.
+  ssh_exec "$host" "
+    test -f '$archive/image-release' &&
+    test ! -e '$release_root/images' &&
+    find '$archive/images' -type f -name '*.tar' -size +0c -print -quit | grep -q .
+  " || return
+  if jq -e '.release_kind == "compose"' <<< "$manifest" >/dev/null; then
+    printf '%s\n' "$release_root"
+    return
+  fi
   image=$(jq -er 'select(.release_kind == "container" and (has("native") | not)) | .container_image_id' <<< "$manifest") || return
   [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
-  archive="${release_root%/releases/*}/archives/${release_root##*/}"
   ssh_exec "$host" "
     test -s '$archive/images/${image#sha256:}.tar' &&
-    test -f '$archive/image-release' &&
     test ! -e '$release_root/index.ts' &&
     test ! -e '$release_root/migrations' &&
     test ! -e '$release_root/bin' &&
@@ -825,6 +835,10 @@ verify_bun_release_layout() {
     test ! -e '$release_root/node_modules' &&
     podman image exists -- '$image'
   " || return
+  if jq -e '.public_dir != null' <<< "$manifest" >/dev/null; then
+    release_root="$release_root/.static-${image#sha256:}"
+    ssh_exec "$host" "test -d '$release_root/public'" || return
+  fi
   printf '%s\n' "$release_root"
 }
 
@@ -851,9 +865,7 @@ run_pruned_container_cold_start_check() {
 }
 
 run_bun_image_lifecycle_checks() {
-  local host=$1 route=$2 first_release=$3 release_root=$4
-  local release_dir
-  release_dir=$(verify_bun_release_layout "$host" "$release_root")
+  local host=$1 route=$2 first_release=$3
   local body="$TMP_ROOT/native-release-body" headers="$TMP_ROOT/native-release-headers"
   local input="$PROJECT_DIR/migrations/input.txt"
   local failure_log="$TMP_ROOT/native-release-failure.log"
@@ -897,7 +909,7 @@ run_bun_image_lifecycle_checks() {
   for failure in fail-hook fail-ready; do
     printf '%s\n' "$failure" > "$input"
     if deploy_image_release >"$failure_log" 2>&1; then
-      echo "Expected a image rollout failure for $failure" >&2
+      echo "Expected an image rollout failure for $failure" >&2
       return 1
     fi
     assert_release_response first
@@ -1061,7 +1073,7 @@ run_compose_lifecycle_checks() {
   compose_assert_response 'Updated Bun release!'
   compose_assert_redis_unchanged
   [[ $(compose_container_id web) == "$web_id" ]]
-  # Simulate Docker garbage collection after the old release was compacted.
+  # Simulate Podman image pruning after the old release was compacted.
   # The web service must be recoverable from its retained archive while Redis stays live.
   if [[ -n $(ssh_exec "$server_host" "podman ps --filter ancestor='$first_web_image' --format '{{.ID}}'") ]]; then
     echo "The previous Compose web image still has a running container" >&2
@@ -1149,14 +1161,14 @@ run_archive_rollback_checks() {
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$first_release" ]]
   ssh_exec "$server_host" "test ! -e '$root/releases/$second_release' && test -f '$root/releases/$first_release/app.json'"
-  release_dir=$(verify_bun_release_layout "$server_host" "$root/releases/$first_release")
+  release_dir=$(verify_image_release_layout "$server_host" "$root/releases/$first_release")
   [[ "$(ssh_exec "$server_host" "sha256sum '$archive'")" == "$original_hash" ]]
   run_universal_http_checks "$server_host" "$route_host" "$release_dir"
 
   # Reusing the compacted release must restore its image without reuploading.
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
   [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$second_release" ]]
-  release_dir=$(verify_bun_release_layout "$server_host" "$root/releases/$second_release")
+  release_dir=$(verify_image_release_layout "$server_host" "$root/releases/$second_release")
   run_universal_http_checks "$server_host" "$route_host" "$release_dir"
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   mv "$TMP_ROOT/archive-original-index.ts" "$PROJECT_DIR/index.ts"
@@ -1319,7 +1331,7 @@ run_universal_http_checks() {
 
   echo "Root response kind: $response_kind"
 
-  static_path=$(ssh_exec "$server_host" "cd '$release_app_dir' && find static -type f 2>/dev/null | head -n 1 | sed 's#^#/#'" || true)
+  static_path=$(ssh_exec "$server_host" "cd '$release_app_dir/public' 2>/dev/null && find static -type f 2>/dev/null | head -n 1 | sed 's#^#/#'" || true)
   static_path=$(echo "$static_path" | tr -d '\r' | head -n 1)
   if [[ -n "$static_path" ]]; then
     check_http_ok_optional "$server_host" "$route_host" "$static_path" "Static file"
@@ -1352,7 +1364,7 @@ run_universal_http_checks() {
     else
       require_file_contains "$root_body" 'Tako app' 'TanStack Start SSR'
       framework_asset=$(grep -aoE '/assets/[^"<>[:space:]]+\.(js|css)' "$root_body" | sed -n '1p')
-      ssh_exec "$server_host" "test -f '$release_app_dir/dist/client$framework_asset'"
+      ssh_exec "$server_host" "test -s '$release_app_dir/public$framework_asset'"
     fi
     local framework_body="$TMP_ROOT/framework-asset"
     [[ "$(fetch_route_path "$server_host" "$route_host" "$framework_asset" "$TMP_ROOT/framework-headers" "$framework_body")" == 200 ]]
@@ -1360,7 +1372,7 @@ run_universal_http_checks() {
   fi
 
   if (( compiled_checked == 0 )); then
-    compiled_release_path=$(ssh_exec "$server_host" "cd '$release_app_dir' && { find static -type f \\( -name '*.js' -o -name '*.mjs' -o -name '*.css' \\) 2>/dev/null; find assets -type f \\( -name '*.js' -o -name '*.mjs' -o -name '*.css' \\) 2>/dev/null; } | head -n 1 | sed 's#^#/#'" || true)
+    compiled_release_path=$(ssh_exec "$server_host" "cd '$release_app_dir/public' 2>/dev/null && { find static -type f \\( -name '*.js' -o -name '*.mjs' -o -name '*.css' \\) 2>/dev/null; find assets -type f \\( -name '*.js' -o -name '*.mjs' -o -name '*.css' \\) 2>/dev/null; } | head -n 1 | sed 's#^#/#'" || true)
     compiled_release_path=$(echo "$compiled_release_path" | tr -d '\r' | head -n 1)
     if [[ -n "$compiled_release_path" ]]; then
       check_http_ok_optional "$server_host" "$route_host" "$compiled_release_path" "Compiled asset"
@@ -1645,18 +1657,8 @@ for entry in "${SERVERS[@]}"; do
     exit 1
   fi
 
-  # Read app_dir from the manifest to find the actual app directory
-  MANIFEST_APP_DIR=$(ssh_exec "$server" "cat '$CURRENT_LINK/app.json'" | jq -r '.app_dir // empty')
-  if [[ -n "$MANIFEST_APP_DIR" ]]; then
-    APP_RELEASE_DIR="$CURRENT_LINK/$MANIFEST_APP_DIR"
-  else
-    APP_RELEASE_DIR="$CURRENT_LINK"
-  fi
-
+  APP_RELEASE_DIR=$(verify_image_release_layout "$server" "$CURRENT_LINK")
   if [[ -f "$PROJECT_DIR/Dockerfile" ]]; then
-    # The extracted release must run after every build input has been left behind.
-    image_bundle=$(ssh_exec "$server" "find '$CURRENT_LINK/images' -type f -name '*.tar' -print -quit")
-    [[ -n "$image_bundle" ]] || { echo "Missing bundled image" >&2; exit 1; }
     source_entry=$(ssh_exec "$server" "find '$CURRENT_LINK' \( -name Dockerfile -o -name tako.toml -o -name tako-sdk.tgz -o -name node_modules -o -name server.ts -o -name index.ts \) -print -quit")
     [[ -z "$source_entry" ]] || { echo "Container release included a build input: $source_entry" >&2; exit 1; }
   fi
@@ -1665,7 +1667,7 @@ for entry in "${SERVERS[@]}"; do
   run_secret_checks "$server" "$ROUTE_HOST"
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
     post_route_json "$server" "$ROUTE_HOST" /cache '{}' "Server-owned cache"
-    run_bun_image_lifecycle_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION" "$CURRENT_LINK"
+    run_bun_image_lifecycle_checks "$server" "$ROUTE_HOST" "$CURRENT_VERSION"
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/go/basic" ]]; then
     run_go_image_rollback_check "$server" "$ROUTE_HOST" "$CURRENT_VERSION"

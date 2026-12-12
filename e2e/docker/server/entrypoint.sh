@@ -119,7 +119,7 @@ StandardOutput=append:/tmp/tako-server.log
 StandardError=append:/tmp/tako-server.log
 UNIT
 
-# Fixed fixture commands restart the managed proxy and inspect app-owned Compose inputs.
+# Fixed fixture commands restart the managed proxy and inspect service-owned Compose inputs.
 install -o root -g root -m 0755 /opt/e2e/start-server.sh /usr/local/bin/tako-e2e-start-server
 install -o root -g root -m 0755 /opt/e2e/verify-compose-inputs.sh /usr/local/bin/tako-e2e-verify-compose-inputs
 printf '%s\n' \

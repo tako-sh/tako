@@ -166,6 +166,20 @@ jobs:
 
       - name: Run container and Compose integration tests
         run: |
+          set -euo pipefail
+          source scripts/server-installer/50-dependencies.sh
+          if podman_needs_slirp4netns; then
+            if ! command -v slirp4netns >/dev/null; then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends slirp4netns
+            fi
+            XDG_CONFIG_HOME="$(mktemp -d "$RUNNER_TEMP/tako-podman.XXXXXXXX")"
+            export XDG_CONFIG_HOME
+            configure_podman_network "$XDG_CONFIG_HOME/containers/containers.conf.d"
+          fi
+          # Exercise the complete rootless namespace lifecycle, including
+          # teardown, before running the longer rollout tests.
+          podman unshare --rootless-netns true
           cargo test -p tako-cli --locked --bin tako dockerfile_archives_use_each_target_image -- --ignored
           cargo test -p tako-compose --locked --lib -- --ignored --test-threads=1
           cargo test -p tako-server --locked --bin tako-server compose_runtime::tests -- --ignored --test-threads=1

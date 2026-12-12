@@ -87,7 +87,8 @@ class Relay:
             response = await asyncio.wait_for(self.resolve(packet, True), 4)
             transport.sendto(response, peer)
         except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
-            pass
+            # Drop incomplete replies so the DNS client can retry the query.
+            return
 
     async def tcp_dns(self, reader, writer):
         length = int.from_bytes(await reader.readexactly(2), 'big')
@@ -111,7 +112,8 @@ class Relay:
                 finally:
                     destination.close()
         except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
-            pass
+            # End only this stream when either peer disconnects or times out.
+            return
         finally:
             writer.close()
 

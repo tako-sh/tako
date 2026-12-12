@@ -939,6 +939,13 @@ except Exception:
 RESET_NETWORKS
     fi
     if [ "$action" = implode ]; then
+      if [ -d /etc/containers/containers.rootless.conf.d ]; then
+        podman_conf="/etc/containers/containers.rootless.conf.d/$(id -u "$tako_user")/60-tako-network.conf"
+        if [ -f "$podman_conf" ] && [ ! -L "$podman_conf" ] &&
+           printf '%s\n' '# Managed by Tako' '[network]' 'default_rootless_network_cmd = "slirp4netns"' | cmp -s - "$podman_conf"; then
+          rm -f "$podman_conf"
+        fi
+      fi
       rm -f /etc/systemd/system/tako-server.service \
         /etc/systemd/system/tako-server-standby.service \
         /etc/systemd/system/tako-network-agent.service \
@@ -1463,7 +1470,13 @@ install_podman_runtime() {
   set --
   if ! need_cmd podman; then set -- "$@" podman; fi
   if ! need_cmd crun; then set -- "$@" crun; fi
-  if ! need_cmd pasta; then set -- "$@" passt; fi
+  podman_network_helper=pasta
+  if podman_needs_slirp4netns; then
+    podman_network_helper=slirp4netns
+    if ! need_cmd slirp4netns; then set -- "$@" slirp4netns; fi
+  elif ! need_cmd pasta; then
+    set -- "$@" passt
+  fi
   for helper in netavark aardvark-dns; do
     if ! need_cmd "$helper" && [ ! -x "/usr/libexec/podman/$helper" ] && [ ! -x "/usr/lib/podman/$helper" ]; then
       set -- "$@" "$helper"
@@ -1479,13 +1492,43 @@ install_podman_runtime() {
     set -- "$@" dbus-user-session
   fi
   if [ "$#" -gt 0 ]; then install_pkgs "$@"; fi
-  for dependency in podman crun pasta newuidmap newgidmap; do
+  for dependency in podman crun "$podman_network_helper" newuidmap newgidmap; do
     need_cmd "$dependency" || { echo "error: missing rootless Podman dependency: $dependency" >&2; exit 1; }
   done
   if ! podman --version | awk '$1 == "podman" && $2 == "version" && int($3) >= 5 { found=1 } END { exit !found }'; then
     echo "error: rootless application networking requires Podman 5 or newer" >&2
     exit 1
   fi
+}
+
+# Ubuntu 26.04's AppArmor profile prevents Podman from sending SIGTERM to
+# pasta when the last bridge user exits (https://bugs.launchpad.net/bugs/2154379).
+# Keep AppArmor intact and select Podman's other rootless network helper.
+podman_needs_slirp4netns() {
+  [ -r /etc/os-release ] && (
+    . /etc/os-release
+    [ "${ID:-}:${VERSION_ID:-}" = ubuntu:26.04 ]
+  )
+}
+
+podman_network_config() {
+  printf '%s\n' '# Managed by Tako' '[network]' 'default_rootless_network_cmd = "slirp4netns"'
+}
+
+configure_podman_network() {
+  podman_needs_slirp4netns || return 0
+  # Podman reads this UID's defaults before its user configuration. Existing
+  # service account overrides still win, including for direct SSH commands.
+  podman_conf="$1/60-tako-network.conf"
+  if [ -L "$podman_conf" ] || [ -e "$podman_conf" ]; then
+    if [ -L "$podman_conf" ] || [ ! -f "$podman_conf" ] ||
+        ! podman_network_config | cmp -s - "$podman_conf"; then
+      echo "error: refusing to overwrite existing $podman_conf" >&2
+      exit 1
+    fi
+    return 0
+  fi
+  podman_network_config | install -D -m 0644 /dev/stdin "$podman_conf"
 }
 
 verify_podman_subids() {
@@ -1881,6 +1924,7 @@ fi
 getent group tako-app >/dev/null 2>&1 || groupadd --system tako-app
 usermod -a -G tako-app "$TAKO_USER"
 verify_podman_subids
+configure_podman_network "/etc/containers/containers.rootless.conf.d/$(id -u "$TAKO_USER")"
 if ! id -u tako-images >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tako-images
 fi

@@ -16,20 +16,58 @@ CHECK = SOURCE[START:SOURCE.index('\nPY\n', START)]
 
 class PodmanRuntimeTests(unittest.TestCase):
     def test_install_minimal_apt_dependencies_and_reject_unsupported_engines(self):
-        for major in (4, 5, 6):
-            with self.subTest(major=major):
-                script = DEPENDENCIES + '''
+        for major, distro, version, helper in (
+            (4, 'ubuntu', '24.04', 'passt'),
+            (5, 'ubuntu', '26.04', 'slirp4netns'),
+            (5, 'ubuntu', '24.04', 'passt'),
+            (6, 'debian', '13', 'passt'),
+        ):
+            with self.subTest(major=major, distro=distro, version=version), tempfile.TemporaryDirectory() as tmp:
+                os_release = Path(tmp) / 'os-release'
+                os_release.write_text(f'ID={distro}\nVERSION_ID="{version}"\n')
+                script = DEPENDENCIES.replace('/etc/os-release', str(os_release)) + """
 SERVICE_MANAGER=systemd
 installed=no
 need_cmd() { [ "$1" = apt-get ] || [ "$installed" = yes ]; }
 install_pkgs() { printf '%s\\n' "$@"; installed=yes; }
 podman() { echo "podman version $major.0.1"; }
 install_podman_runtime
-'''
+"""
                 result = subprocess.run(['sh', '-eu'], input=script, text=True, capture_output=True,
                                         env={'major': str(major)}, timeout=5)
                 self.assertEqual(result.returncode == 0, major >= 5)
-                self.assertTrue({'podman', 'crun', 'passt', 'uidmap'} <= set(result.stdout.splitlines()))
+                self.assertLessEqual({'podman', 'crun', helper, 'uidmap'}, set(result.stdout.splitlines()))
+
+    def test_only_the_affected_service_account_gets_a_network_helper_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os_release = root / 'os-release'
+            conf = root / 'containers.rootless.conf.d/990/60-tako-network.conf'
+            script = DEPENDENCIES.replace('/etc/os-release', str(os_release)) + """
+configure_podman_network "$1"
+"""
+
+            def install():
+                return subprocess.run(['sh', '-eu', '-s', '--', str(conf.parent)],
+                                      input=script, text=True, capture_output=True, timeout=5)
+
+            os_release.write_text('ID=debian\nVERSION_ID="13"\n')
+            self.assertEqual(install().returncode, 0)
+            self.assertFalse(conf.exists())
+            os_release.write_text('ID=ubuntu\nVERSION_ID="26.04"\n')
+            for _ in range(2):
+                result = install()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(conf.read_text(), '# Managed by Tako\n[network]\ndefault_rootless_network_cmd = "slirp4netns"\n')
+                self.assertEqual(list(root.rglob('*.conf')), [conf])
+            conf.write_text('administrator changes')
+            self.assertNotEqual(install().returncode, 0)
+            self.assertEqual(conf.read_text(), 'administrator changes')
+            conf.unlink()
+            conf.symlink_to(os_release)
+            self.assertNotEqual(install().returncode, 0)
+            self.assertTrue(conf.is_symlink())
+            self.assertEqual(os_release.read_text(), 'ID=ubuntu\nVERSION_ID="26.04"\n')
 
     def test_fails_on_missing_subordinate_ranges_without_rewriting(self):
         with tempfile.TemporaryDirectory() as tmp:

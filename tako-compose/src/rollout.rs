@@ -18,6 +18,21 @@ pub struct Rollout {
     selected: Vec<ServiceContainer>,
 }
 
+/// Podman falls back to the image CMD when no arguments or explicit
+/// entrypoint are passed. Compose allows an empty command to clear CMD.
+fn resolve_empty_command(service: &mut Value, image: &Value) -> Result<(), String> {
+    let cleared = service["command"].as_array().is_some_and(Vec::is_empty);
+    if cleared && service["entrypoint"].is_null() {
+        service["entrypoint"] = image["Config"]["Entrypoint"].clone();
+    }
+    if (cleared || (service["command"].is_null() && !service["entrypoint"].is_null()))
+        && service["entrypoint"][0].as_str().is_none_or(str::is_empty)
+    {
+        return Err("Clearing the image command leaves no executable entrypoint".into());
+    }
+    Ok(())
+}
+
 impl ComposeRuntime {
     pub async fn begin_rollout(&self) -> Result<Rollout, String> {
         if self.development {
@@ -88,6 +103,8 @@ impl ComposeRuntime {
                     ));
                 }
             }
+            resolve_empty_command(service, &image)
+                .map_err(|error| format!("Compose service '{name}': {error}"))?;
             creation_images.insert(name.clone(), id.to_owned());
             service["image"] = Value::String(images[name].clone());
         }

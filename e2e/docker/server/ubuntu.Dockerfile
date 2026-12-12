@@ -33,7 +33,7 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
         netcat-openbsd \
         sudo \
         systemd systemd-sysv systemd-resolved libpam-systemd dbus iproute2 wireguard-tools nftables python3 dbus-user-session \
-        podman crun passt uidmap netavark aardvark-dns \
+        podman crun slirp4netns uidmap netavark aardvark-dns \
         xz-utils \
         zstd; then \
       rm -rf /var/lib/apt/lists/*; rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub; \
