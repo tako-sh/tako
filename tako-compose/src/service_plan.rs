@@ -143,24 +143,25 @@ impl Create {
                     }
                 }
                 "tmpfs" => {
-                    if !volume["tmpfs"].is_null() {
-                        keys(&volume["tmpfs"], &["size", "mode"])?;
+                    let tmpfs = &volume["tmpfs"];
+                    if !tmpfs.is_null() {
+                        keys(tmpfs, &["size", "mode"])?;
                     }
-                    let option = |key: &str| -> Result<Option<String>, String> {
-                        let value = volume["tmpfs"].get(key).map(scalar).transpose()?;
-                        if value
-                            .as_ref()
-                            .is_some_and(|v| !v.bytes().all(|b| b.is_ascii_alphanumeric()))
-                        {
-                            return Err("Invalid Compose tmpfs option".into());
-                        }
-                        Ok(value)
-                    };
+                    let size = tmpfs.get("size").map(scalar).transpose()?;
+                    if size
+                        .as_ref()
+                        .is_some_and(|v| !v.bytes().all(|b| b.is_ascii_alphanumeric()))
+                    {
+                        return Err("Invalid Compose tmpfs option".into());
+                    }
                     Mount::Tmpfs {
                         target: path.into(),
                         read_only,
-                        size: option("size")?,
-                        mode: option("mode")?,
+                        size,
+                        mode: tmpfs
+                            .get("mode")
+                            .map(|v| mount_mode(v, 0o1777))
+                            .transpose()?,
                     }
                 }
                 _ => return Err("Unsupported Compose mount".into()),
@@ -210,26 +211,16 @@ impl Create {
                 let path = text(&mount["target"])?;
                 target(path)?;
                 let mut flags = format!("type=mount,target={path}");
-                for key in ["uid", "gid", "mode"] {
+                for key in ["uid", "gid"] {
                     if let Some(v) = mount.get(key) {
                         let n = scalar(v)?
                             .parse::<u32>()
                             .map_err(|_| "Invalid secret mount permissions")?;
-                        if key == "mode" {
-                            let mode = if v.is_string() {
-                                u32::from_str_radix(text(v)?, 8)
-                                    .map_err(|_| "Expected octal mount permissions")?
-                            } else {
-                                n
-                            };
-                            if mode > 0o777 {
-                                return Err("Invalid mount permissions".into());
-                            }
-                            flags.push_str(&format!(",mode={mode:04o}"));
-                        } else {
-                            flags.push_str(&format!(",{key}={n}"));
-                        }
+                        flags.push_str(&format!(",{key}={n}"));
                     }
+                }
+                if let Some(mode) = mount.get("mode") {
+                    flags.push_str(&format!(",mode={}", mount_mode(mode, 0o777)?));
                 }
                 env.secret(&mut service.options, content, &flags);
             }
@@ -258,6 +249,18 @@ impl Create {
         crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
         tako_oci::client::create(&self.args, &self.env.values, self.job).await
     }
+}
+
+// YAML has already decoded numeric modes. Quoted modes are still octal text.
+fn mount_mode(value: &Value, max: u64) -> Result<String, String> {
+    let mode = match value {
+        Value::String(s) => u64::from_str_radix(s, 8).ok(),
+        _ => value.as_u64(),
+    };
+    let mode = mode
+        .filter(|mode| *mode <= max)
+        .ok_or("Invalid mount permissions")?;
+    Ok(format!("{mode:04o}"))
 }
 
 fn words(value: &Value) -> Result<Vec<String>, String> {
@@ -471,6 +474,48 @@ mod tests {
         }
         for key in ["tty", "init", "stdin_open", "mem_swappiness"] {
             assert!(options(&json!({(key):true}), &mut Vec::new()).is_err());
+        }
+    }
+
+    #[test]
+    fn tmpfs_permissions_survive_yaml_and_runtime_argument_rendering() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("compose.yaml"),
+            r#"
+services:
+  web:
+    image: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    x-tako: {http: true}
+    volumes:
+      - {type: tmpfs, target: /private, tmpfs: {size: 1m, mode: 0o700}}
+      - {type: tmpfs, target: /shared, tmpfs: {mode: '1777'}}
+      - {type: tmpfs, target: /group, tmpfs: {mode: 0o710}}
+"#,
+        )
+        .unwrap();
+        let model = crate::config::load_source(dir.path(), "compose.yaml").unwrap();
+        let config = crate::load_config(dir.path(), "compose.yaml").unwrap();
+        let env = HashMap::from([(
+            crate::TAKO_APP_DATA_DIR_ENV.into(),
+            dir.path().join("data/app").display().to_string(),
+        )]);
+        let runtime = ComposeRuntime::new(dir.path().into(), config, env).unwrap();
+        let plan = Plan::new(normalize(model, &runtime.env).unwrap(), &runtime).unwrap();
+        let web = &plan.services[0];
+        let instance = plan.container_model(web, 0, &runtime).unwrap();
+        let request = Create::new(&runtime, &instance, &web.generation(0)).unwrap();
+        for mount in [
+            "target=/private,tmpfs-size=1m,tmpfs-mode=0700",
+            "target=/shared,tmpfs-mode=1777",
+            "target=/group,tmpfs-mode=0710",
+        ] {
+            assert!(
+                request
+                    .args
+                    .contains(&format!("--mount=type=tmpfs,{mount}")),
+                "{mount}"
+            );
         }
     }
 
