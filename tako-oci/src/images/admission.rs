@@ -10,9 +10,10 @@ use rustix::fs::{self as sys, Mode, OFlags, ResolveFlags};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs::{self, File},
     io::{Error, Read, Result, Seek, Write},
+    ops::Bound,
     os::{fd::AsRawFd, unix::fs::FileExt},
     path::{Component, Path, PathBuf},
 };
@@ -230,16 +231,32 @@ impl Extensions {
     }
 }
 
+// Path ordering keeps descendants adjacent. Avoid scanning the entire
+// image's symlink set for every whiteout in a large layer.
+fn remove_link_tree(links: &mut BTreeSet<PathBuf>, root: &Path) {
+    let paths: Vec<_> = links
+        .range::<Path, _>((Bound::Included(root), Bound::Unbounded))
+        .take_while(|path| path.starts_with(root))
+        .cloned()
+        .collect();
+    for path in paths {
+        links.remove(&path);
+    }
+}
+
 fn inspect(
     file: &mut File,
     map: &Mapping,
     remaining: &mut usize,
-    links: &mut HashSet<PathBuf>,
+    links: &mut BTreeSet<PathBuf>,
 ) -> Result<bool> {
     let owners = ranges(&map.uid)?;
     let groups = ranges(&map.gid)?;
     let editor = file.try_clone()?;
     let mut changed = false;
+    // OCI whiteouts affect lower layers only, even when a whiteout
+    // follows the new entry in the tar stream.
+    let mut new_links = HashSet::new();
     let mut regular = HashSet::new();
     let mut archive = tar::Archive::new(&mut *file);
     let mut names = HashSet::new();
@@ -301,7 +318,10 @@ fn inspect(
             "duplicate or empty archive path",
         )?;
         check(
-            !clean.ancestors().skip(1).any(|p| links.contains(p)),
+            !clean
+                .ancestors()
+                .skip(1)
+                .any(|p| links.contains(p) || new_links.contains(p)),
             "archive write through symlink",
         )?;
         if let Some(name) = path.file_name().and_then(|s| s.to_str())
@@ -311,7 +331,19 @@ fn inspect(
                 ty.is_file() && entry.size() == 0 && !matches!(hidden, "" | "." | ".."),
                 "invalid whiteout",
             )?;
+            if name == ".wh..wh..opq" {
+                remove_link_tree(links, clean.parent().unwrap());
+            } else {
+                remove_link_tree(links, &clean.with_file_name(hidden));
+            }
             continue;
+        }
+        // umoci unpacks without --keep-dirlinks. A directory replaces an
+        // exact symlink, but merges with a lower directory and its children.
+        if ty.is_dir() {
+            links.remove(&clean);
+        } else if !links.is_empty() {
+            remove_link_tree(links, &clean);
         }
         if ty.is_file() {
             regular.insert(clean);
@@ -325,13 +357,15 @@ fn inspect(
             };
             if ty.is_symlink() {
                 check(symlink_target(&clean, &target), "unsafe symlink target")?;
-                links.insert(clean);
+                new_links.insert(clean);
             } else {
                 // No forward, cross-layer, symlink or parent-based hard links.
                 check(
                     simple(&target)
                         && regular.contains(target.as_path())
-                        && !target.ancestors().any(|p| links.contains(p)),
+                        && !target
+                            .ancestors()
+                            .any(|p| links.contains(p) || new_links.contains(p)),
                     "unsafe hard link target",
                 )?;
             }
@@ -358,6 +392,7 @@ fn inspect(
         padding >= 512 && padding % 512 == 0,
         "incomplete tar termination",
     )?;
+    links.extend(new_links);
     Ok(changed)
 }
 
@@ -444,7 +479,7 @@ pub(super) fn stage(layout: &Path, image: &Path, pin: &str, map: &Mapping) -> Re
     let mut stored = STORED;
     let mut expanded = EXPANDED;
     let mut entries = ENTRIES;
-    let mut links = HashSet::new();
+    let mut links = BTreeSet::new();
     let mut layers = Vec::new();
     for (desc, diff) in image_manifest.layers().iter().zip(diffs) {
         local(desc)?;

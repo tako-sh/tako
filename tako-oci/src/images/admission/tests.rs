@@ -23,11 +23,15 @@ fn layer(change: impl FnOnce(&mut tar::Header)) -> Result<Vec<u8>> {
 }
 
 fn inspect_bytes(bytes: &[u8], map: &Mapping) -> Result<()> {
+    inspect_layer(bytes, map, &mut BTreeSet::new())
+}
+
+fn inspect_layer(bytes: &[u8], map: &Mapping, links: &mut BTreeSet<PathBuf>) -> Result<()> {
     let mut file = tempfile::tempfile()?;
     file.write_all(bytes)?;
     file.rewind()?;
     let mut left = 100;
-    inspect(&mut file, map, &mut left, &mut HashSet::new()).map(|_| ())
+    inspect(&mut file, map, &mut left, links).map(|_| ())
 }
 
 #[test]
@@ -286,5 +290,56 @@ fn bounded_path_extensions_obey_the_same_confinement_rules() -> Result<()> {
     ] {
         assert!(inspect_bytes(&archive(key, val)?, &map).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn whiteouts_remove_only_lower_links_and_directory_replacements_allow_children() -> Result<()> {
+    use tar::EntryType::{Directory, Regular, Symlink};
+    let inspect_entries = |links: &mut BTreeSet<PathBuf>, entries: &[(&str, tar::EntryType)]| {
+        let mut bytes = Vec::new();
+        for &(name, kind) in entries {
+            let entry = layer(|h| {
+                h.set_path(name).unwrap();
+                h.set_entry_type(kind);
+                if kind == Symlink {
+                    h.set_link_name("/usr/lib").unwrap();
+                }
+            })?;
+            bytes.extend_from_slice(&entry[..512]);
+        }
+        bytes.extend([0; 1024]);
+        inspect_layer(&bytes, &mapping(), links)
+    };
+    let mut links = BTreeSet::new();
+    inspect_entries(&mut links, &[("cache", Symlink), ("cache2", Symlink)])?;
+    assert!(inspect_entries(&mut links, &[("cache/file", Regular)]).is_err());
+    inspect_entries(&mut links, &[(".wh.cache", Regular)])?;
+    assert!(!links.contains(Path::new("cache")));
+    inspect_entries(&mut links, &[("cache", Directory), ("cache/file", Regular)])?;
+    assert!(inspect_entries(&mut links, &[("cache2/file", Regular)]).is_err());
+    inspect_entries(
+        &mut links,
+        &[("cache2", Directory), ("cache2/file", Regular)],
+    )?;
+
+    for marker in [".wh.cache", "cache/.wh..wh..opq", ".wh..wh..opq"] {
+        let mut links = BTreeSet::new();
+        inspect_entries(&mut links, &[("cache/old", Symlink)])?;
+        inspect_entries(&mut links, &[("cache/new", Symlink), (marker, Regular)])?;
+        inspect_entries(&mut links, &[("cache/old/file", Regular)])?;
+        assert!(inspect_entries(&mut links, &[("cache/new/file", Regular)]).is_err());
+    }
+    assert!(
+        inspect_entries(
+            &mut links,
+            &[
+                ("cache", Symlink),
+                (".wh.cache", Regular),
+                ("cache/file", Regular),
+            ]
+        )
+        .is_err()
+    );
     Ok(())
 }
