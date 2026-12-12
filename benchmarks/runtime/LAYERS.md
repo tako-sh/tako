@@ -51,3 +51,54 @@ This check exercised preparation of the base filesystem only. The HTTP exercise 
 - The caller is trusted. A digest from an unauthenticated sender cannot establish provenance. The overlay command executes a **trusted host program** in the caller's namespace. Never derive it from an image entrypoint or application request. The host owner can still modify the backing directory. Immutability relies on a private trusted store and the application seeing only its isolated runtime mounts.
 - A flattened lower shares files among replicas of one prepared image. Different image chains can duplicate extracted files. Staging needs space for verified bytes, expanded layers and the extracted tree. The preparation process still needs independent resource and disk quotas. Bounding tar bytes and entry count does not bound filesystem allocation or total CPU.
 - The test assumes orderly shutdown. A crash can leave private staging or instance directories. Durable generation leases, recovery after interruption, garbage collection, storage migration, target-platform testing and a review of the sandbox and tar parser boundaries remain necessary before production use. See [storage assessment](../../RUNTIME_STORAGE.md).
+
+## Compiled Bun on the pinned Debian root
+
+Use an amd64 Linux builder with Bun and Skopeo. The comparison packager
+uses the same build flags and Debian base as the Bun benchmark Dockerfile.
+It adds the compiled executable and an empty socket mount point in a new
+gzip layer. The OCI config selects the executable. No separate runtime
+installation or node_modules directory is copied into the root.
+
+```sh
+out=$(mktemp -d)
+ref=sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+skopeo --override-os linux --override-arch amd64 copy \
+  "docker://docker.io/library/debian@$ref" "oci:$out/bookworm:slim"
+(
+  cd workloads/bun
+  bun install --frozen-lockfile --ignore-scripts
+  for app in minimal framework; do
+    bun build --compile --bytecode --format=esm --target=bun --no-install \
+      --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
+      "$app.ts" --outfile "$out/$app-http"
+  done
+)
+for app in minimal framework; do
+  python3 -B bun_image.py build "$out/bookworm" "$out/$app-http" "$out/$app-image" >"$out/$app.pin"
+done
+```
+
+Transfer the two OCI layouts and their trusted pins to the disposable test
+guest. Use absolute paths for `out` and `runtime`. Run the next commands as
+the test user from the directory containing the scripts. Each preparation
+needs both the caller's mapping and subordinate IDs. Run only known fixtures.
+
+```sh
+for app in minimal framework; do
+  work=$(mktemp -d "$HOME/bun-$app-XXXXXXXX")
+  pin=$(cat "$out/$app.pin")
+  (cd "$work" && unshare --map-auto --map-root-user --mount --net --pid --fork --mount-proc \
+    -- "$runtime" layers prepare "$out/$app-image" "$pin")
+  python3 -B bun_image.py measure "$work" "$pin" "$app" "$runtime" > "$out/$app.jsonl"
+  python3 -B report.py "$out/$app.jsonl"
+done
+```
+
+The guest records one fresh scope, private overlay and crun invocation
+per measurement. The app runs with a restricted syscall profile and no
+capabilities. The scope limits apply to all processes involved. The inner
+request timer begins at the crun invocation after mounting. The outer timer
+includes scope creation, overlay and teardown. The runtime reads the app
+from the prepared root. This does not exercise a registry pull or the
+production release command.

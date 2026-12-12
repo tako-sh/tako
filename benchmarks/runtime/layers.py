@@ -99,17 +99,21 @@ def replica(name):
     verify(Path("prepared/rootfs"))
 
 
-def serve():
+def serve(work, bun=False):
     import launch
 
     root = Path(os.environ["TAKO_BENCH_ROOTFS"])
-    verify(root)
-    work = Path.cwd()
+    if not bun:
+        verify(root)
     endpoint = work / "endpoint"
     endpoint.mkdir()
     (work / "states").mkdir()
     name = "layer-fixture"
-    spec = launch.bundle(root, endpoint, "go-http", name)
+    spec = launch.bundle(root, endpoint, "bun-http" if bun else "go-http", name)
+    if bun:
+        # The compiled fixture uses newer epoll, thread and file operations.
+        policy = spec["linux"]["seccomp"]["syscalls"][0]["names"]
+        policy.extend(["epoll_pwait2", "close_range", "open", "sysinfo", "getrusage"])
     # unshare already supplied a private, mapped user namespace, and the
     # enclosing user scope enforces the budget across crun and the app.
     policy = spec["linux"]
@@ -121,14 +125,18 @@ def serve():
                "--cgroup-manager=disabled"]
     pidfile = work / "pid"
     try:
-        subprocess.run([*runtime, "run", "-d", "--pid-file", str(pidfile), "-b", str(work),
-                        name], check=True, timeout=30)
+        start = time.monotonic_ns()
+        with subprocess.Popen([*runtime, "run", "-d", "--pid-file", str(pidfile),
+                               "-b", str(work), name]) as child:
+            with os.fdopen(os.pidfd_open(child.pid), "rb", 0) as fd:
+                if not select.select([fd], [], [], 30)[0]:
+                    child.kill()
+                    raise TimeoutError("crun launch")
+            if child.wait():
+                raise RuntimeError("crun run failed")
+        launched = time.monotonic_ns()
         pid = int(pidfile.read_text())
         with os.fdopen(os.pidfd_open(pid), "rb", 0) as pidfd:
-            actual = launch.memory(pid)
-            if (actual["memory_limit"] != str(launch.LIMIT) or actual["pids_limit"] != "64"
-                    or actual["cpu_limit"] != "100000 100000"):
-                raise RuntimeError(f"missing scope limits: {actual}")
             deadline = time.monotonic() + 15
             while True:
                 try:
@@ -137,6 +145,17 @@ def serve():
                 except (FileNotFoundError, ConnectionRefusedError):
                     if time.monotonic() >= deadline or select.select([pidfd], [], [], .01)[0]:
                         raise
+            first = time.monotonic_ns()
+            launch.request(endpoint / "http.sock", pid)
+            warm = time.monotonic_ns()
+            actual = launch.memory(pid)
+            if (actual["memory_limit"] != str(launch.LIMIT) or actual["pids_limit"] != "64"
+                    or actual["cpu_limit"] != "100000 100000"):
+                raise RuntimeError(f"missing scope limits: {actual}")
+            print(json.dumps({"run_ms": (launched - start) / 1e6,
+                              "first_http_ms": (first - start) / 1e6,
+                              "warm_http_ms": (warm - first) / 1e6,
+                              **actual}), flush=True)
             signal.pidfd_send_signal(pidfd.fileno(), signal.SIGTERM)
             if not select.select([pidfd], [], [], 10)[0]:
                 raise RuntimeError("fixture failed to stop")
@@ -177,7 +196,8 @@ def exercise(binary, app=None):
 if __name__ == "__main__":
     if sys.argv[1] == "--replica":
         replica(sys.argv[2])
-    elif sys.argv[1] == "--serve":
-        serve()
+    elif sys.argv[1] in ("--serve", "--serve-bun"):
+        with tempfile.TemporaryDirectory(prefix="trial-", dir=Path.cwd()) as trial:
+            serve(Path(trial), sys.argv[1] == "--serve-bun")
     else:
         exercise(*sys.argv[1:])
