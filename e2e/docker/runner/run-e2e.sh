@@ -39,6 +39,10 @@ fi
 TMP_ROOT=$(mktemp -d)
 cleanup() {
   local exit_code=$?
+  if [[ -n "${HANDOVER_PROBE_PID:-}" ]]; then
+    kill "$HANDOVER_PROBE_PID" >/dev/null 2>&1 || true
+    wait "$HANDOVER_PROBE_PID" >/dev/null 2>&1 || true
+  fi
   if [[ -n "${COMPOSE_PROBE_PID:-}" ]]; then
     kill "$COMPOSE_PROBE_PID" >/dev/null 2>&1 || true
     wait "$COMPOSE_PROBE_PID" >/dev/null 2>&1 || true
@@ -56,6 +60,8 @@ cleanup() {
   rm -rf "$TMP_ROOT"
 }
 trap cleanup EXIT
+
+source "$WORKSPACE/e2e/docker/runner/lifecycle.sh"
 
 HOME_DIR="$TMP_ROOT/home"
 TAKO_HOME="$TMP_ROOT/tako-home"
@@ -329,30 +335,6 @@ post_route_json() {
     cat "$body_file" >&2 || true
     exit 1
   fi
-}
-
-# After a restart, a group's workflows start once the private network
-# reaches the server that holds its workflow database; until then enqueues fail.
-wait_for_workflow_enqueue() {
-  local server_host=$1
-  local route_host=$2
-  local body_file="$TMP_ROOT/workflow-probe.json"
-  local status payload
-  for _ in $(seq 1 60); do
-    payload="{\"message\":\"probe\",\"id\":\"probe-${server_host}-$(date +%s%N)\"}"
-    status=$(curl -sS --http1.1 --connect-timeout 3 --max-time 10 \
-      -H "Host: ${route_host}" -H "X-Forwarded-Proto: https" -H "Forwarded: proto=https" \
-      -H "Connection: close" -H "Content-Type: application/json" \
-      -o "$body_file" -w "%{http_code}" -d "$payload" \
-      "http://${server_host}:8080/enqueue" || true)
-    if [[ "$status" == 200 ]] && jq -e '.ok == true' "$body_file" >/dev/null 2>&1; then
-      return 0
-    fi
-    sleep 0.5
-  done
-  echo "Workflows did not start after the server restart (last status=$status)" >&2
-  cat "$body_file" >&2 || true
-  exit 1
 }
 
 fixture_has_secrets_for_env() {
@@ -1133,9 +1115,9 @@ run_compose_lifecycle_checks() {
     sleep 0.25
   done
   if (( candidate_seen != 1 )); then echo "No pending Compose candidate appeared" >&2; return 1; fi
-  ssh_exec "$server_host" 'pkill -KILL -x tako-server'
+  lifecycle_host "$server_host" crash
   if wait "$deployment_pid"; then echo "Interrupted deployment unexpectedly succeeded" >&2; return 1; fi
-  start_tako_server "$server_host"
+  wait_tako_management_http "$server_host"
   compose_assert_redis_unchanged
   [[ $(compose_container_id web) == "$web_id" ]]
   compose_assert_release
@@ -1270,15 +1252,9 @@ run_compose_sdk_checks() {
   sdk_assert_data
   run_channels_workflows_checks "$server_host" "$route_host"
 
-  # A server restart re-binds the group socket and re-attaches containers.
-  web_id=$(sdk_container_ids web)
-  ssh_exec "$server_host" 'pkill -KILL -x tako-server'
-  start_tako_server "$server_host"
-  [[ $(sdk_container_ids web) == "$web_id" ]]
+  run_lifecycle_checks "$server_host" "$route_host" compose
   run_universal_http_checks "$server_host" "$route_host" /opt/tako
   sdk_assert_data
-  wait_for_workflow_enqueue "$server_host" "$route_host"
-  run_channels_workflows_checks "$server_host" "$route_host"
 
   # A secret rotation replaces web and worker, but not redis or nginx.
   web_id=$(sdk_container_ids web)
@@ -1706,6 +1682,7 @@ for entry in "${SERVERS[@]}"; do
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
     run_channels_workflows_checks "$server" "$ROUTE_HOST"
+    run_lifecycle_checks "$server" "$ROUTE_HOST" standalone
     run_run_signal_checks "$server" "$ROUTE_HOST"
     cp /workspace/e2e/shared-channels.ts "$PROJECT_DIR/check-shared-channels.ts"
     (cd "$PROJECT_DIR" && bun check-shared-channels.ts "$server" "$ROUTE_HOST")

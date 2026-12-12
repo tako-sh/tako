@@ -12,11 +12,33 @@ async fn registry_only_lifecycle() {
         let dir = scratch.path().canonicalize().unwrap();
         let executable = dir.join("podman");
         fs::write(&executable, include_str!("podman.py")).unwrap();
-        fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::hard_link(&executable, dir.join("systemd-run")).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
             .args(["--exact", "registry_only_lifecycle", "--nocapture"])
             .env("TAKO_PODMAN_FIXTURE", &dir)
-            .env("PATH", &dir)
+            .env("PATH", &dir);
+        // A hot upgrade inherits the old unit's environment. It must still
+        // use a user scope and must not retry a failed start unscoped.
+        fs::write(dir.join("deny-scope"), "").unwrap();
+        let denied = child
+            .env_remove("TAKO_PODMAN_USER_SCOPE")
+            .env("INVOCATION_ID", "old-unit")
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/fake/bus")
+            .output()
+            .unwrap();
+        assert!(
+            denied.status.success(),
+            "{}",
+            String::from_utf8_lossy(&denied.stderr)
+        );
+        assert!(!dir.join("events").exists());
+        fs::remove_file(dir.join("deny-scope")).unwrap();
+        let result = child
+            .env_remove("INVOCATION_ID")
+            .env("TAKO_PODMAN_USER_SCOPE", "1")
             .output()
             .unwrap();
         assert!(
@@ -28,6 +50,13 @@ async fn registry_only_lifecycle() {
         return;
     };
     let root = std::path::PathBuf::from(root);
+    if root.join("deny-scope").exists() {
+        let err = tako_compose::start_detached(&"b".repeat(64))
+            .await
+            .unwrap_err();
+        assert!(err.contains("user scope unavailable"), "{err}");
+        return;
+    }
     let release = root.join("release");
     fs::create_dir(&release).unwrap();
     fs::write(
@@ -126,6 +155,13 @@ secrets: {password: {environment: TOKEN}}
     let events = fs::read_to_string(root.join("events")).unwrap();
     assert_eq!(events.matches("container create").count(), 1);
     assert_eq!(events.matches("container start").count(), 2);
+    assert_eq!(
+        fs::read_to_string(root.join("scopes"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
     assert_eq!(events.matches("pull --quiet").count(), 1);
     assert!(!events.contains("sensitive"));
 }

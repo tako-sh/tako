@@ -1,0 +1,220 @@
+//! Reconnect a server process to the committed HTTP generation. Neither a
+//! matching image nor a matching release version proves the bindings match.
+use super::*;
+use crate::container_runtime::{self, DetachedContainer};
+
+fn adoptable(replica: &DetachedContainer, config: &AppConfig) -> bool {
+    let valid_id = |value: &str, len| {
+        value.len() == len
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    !config.stopped
+        && replica.running
+        && replica.port != 0
+        && !config.http_generation.is_empty()
+        && replica.fingerprint == config.http_generation
+        && replica.version == config.version
+        && valid_id(&replica.instance_id, 8)
+        && (!config.container_options.sdk
+            || replica
+                .token
+                .as_deref()
+                .is_some_and(|token| valid_id(token, 32)))
+}
+
+impl Spawner {
+    pub(super) async fn attach_http(
+        app: &App,
+        instance: &Arc<Instance>,
+        container: &DetachedContainer,
+        owned: bool,
+    ) {
+        // Attach the wait guard before awaiting anything that could cancel
+        // startup. The rollout can then remove this exact candidate.
+        instance.attach_container(container, owned);
+        app.set_instance_state(instance, InstanceState::Starting);
+        match container_runtime::logs(&container.id).await {
+            Ok(child) => instance.follow_container_logs(child),
+            Err(error) => {
+                tracing::warn!(%error, id = %container.id, "Could not follow container logs")
+            }
+        }
+    }
+
+    pub(in crate::instances) async fn adopt_http(
+        &self,
+        app: &App,
+        config: &AppConfig,
+        cold_start: bool,
+    ) -> Result<(), InstanceError> {
+        let Some(data) = config.env_vars.get(crate::release::TAKO_APP_DATA_DIR_ENV) else {
+            return Err(InstanceError::HealthCheckFailed(
+                "Missing HTTP application data path".into(),
+            ));
+        };
+        let replicas = container_runtime::http_containers(data)
+            .await
+            .map_err(InstanceError::HealthCheckFailed)?;
+        Self::adopt_replicas(app, config, cold_start, replicas).await
+    }
+
+    async fn adopt_replicas(
+        app: &App,
+        config: &AppConfig,
+        cold_start: bool,
+        replicas: Vec<DetachedContainer>,
+    ) -> Result<(), InstanceError> {
+        let mut accepted = 0usize;
+        let limit = super::super::effective_instance_limit(config.max_instances) as usize;
+        for replica in replicas {
+            // A standby or reload can overlap the primary's deployment.
+            // Never evict another process's candidates on that path.
+            if !adoptable(&replica, config)
+                || accepted >= limit
+                || app.get_instance(&replica.instance_id).is_some()
+            {
+                if cold_start && !config.observe_http {
+                    container_runtime::remove_container(&replica.id)
+                        .await
+                        .map_err(InstanceError::StopError)?;
+                }
+                continue;
+            }
+            let instance = app.adopt_http_instance(&replica.instance_id, replica.token.clone());
+            instance.set_sdk_health(config.container_options.sdk);
+            instance.set_health_probe(
+                config.health_check_host.clone(),
+                config.health_check_path.clone(),
+            );
+            // Keep ownership provisional until the original token authenticates
+            // the HTTP listener. Failed takeover must leave the old server live.
+            Self::attach_http(app, &instance, &replica, false).await;
+            let health = timeout(
+                config.startup_timeout,
+                wait_for_container_health(app, instance.clone(), config),
+            )
+            .await;
+            if matches!(health, Ok(Ok(()))) {
+                instance.own_http_container(!config.observe_http);
+                instance.finish_startup_output();
+                app.set_instance_state(&instance, InstanceState::Healthy);
+                crate::metrics::set_instance_health(&app.name(), &instance.id, true);
+                accepted += 1;
+            } else {
+                tracing::warn!(id = %replica.id, "Could not confirm HTTP readiness during adoption");
+                instance.own_http_container(cold_start && !config.observe_http);
+                instance.kill().await.map_err(InstanceError::StopError)?;
+                app.remove_instance(&instance.id);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn committed() -> (AppConfig, DetachedContainer) {
+        let mut cfg = AppConfig {
+            name: "demo".into(),
+            version: "v1".into(),
+            http_generation: "committed".into(),
+            ..Default::default()
+        };
+        cfg.container_options.sdk = true;
+        let replica = DetachedContainer {
+            // Invalid engine ID prevents spawning a Podman client in the test.
+            id: String::new(),
+            instance_id: "iD_-1234".into(),
+            version: cfg.version.clone(),
+            fingerprint: cfg.http_generation.clone(),
+            port: 3500,
+            pid: 42,
+            uptime: Duration::from_secs(70),
+            running: true,
+            token: Some("a".repeat(32)),
+        };
+        (cfg, replica)
+    }
+
+    #[test]
+    fn adopt_only_running_replicas_from_the_committed_generation() {
+        let (mut config, mut replica) = committed();
+        assert!(adoptable(&replica, &config));
+        config.stopped = true;
+        assert!(!adoptable(&replica, &config));
+        config.stopped = false;
+        replica.fingerprint = "uncommitted-same-version".into();
+        assert!(!adoptable(&replica, &config));
+        replica.fingerprint = config.http_generation.clone();
+        replica.running = false;
+        assert!(!adoptable(&replica, &config));
+        replica.running = true;
+        replica.port = 0;
+        assert!(!adoptable(&replica, &config));
+        replica.port = 3500;
+        replica.token = None;
+        assert!(!adoptable(&replica, &config));
+        config.container_options.sdk = false;
+        assert!(adoptable(&replica, &config));
+        replica.instance_id.clear();
+        assert!(!adoptable(&replica, &config));
+    }
+
+    #[tokio::test]
+    async fn handover_keeps_replica_identity_and_relinquishes_removal() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (mut config, mut replica) = committed();
+        config.apply_internal_defaults();
+        config.startup_timeout = Duration::from_secs(3);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        replica.port = port;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = tokio::io::BufReader::new(&mut socket).lines();
+            let token = format!("X-Tako-Internal-Token: {}", "a".repeat(32));
+            let mut authenticated = false;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+                authenticated |= line == token;
+            }
+            assert!(authenticated);
+            socket
+                .write_all(format!("HTTP/1.1 200 OK\r\n{token}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        let (tx, _) = tokio::sync::mpsc::channel(2);
+        let app = App::new(
+            config.clone(),
+            tx,
+            crate::instances::logger::noop_log_handle(),
+        );
+        Spawner::adopt_replicas(&app, &config, false, vec![replica])
+            .await
+            .unwrap();
+        server.await.unwrap();
+        let instance = app.get_instance("iD_-1234").unwrap();
+        assert_eq!(app.healthy_instance_count(), 1);
+        assert_eq!(instance.internal_token(), "a".repeat(32));
+        assert_eq!(instance.pid(), Some(42));
+        assert_eq!(instance.port(), Some(port));
+        assert!(instance.uptime() >= Duration::from_secs(70));
+        // Losing the wait or logs client isn't a container exit.
+        tokio::task::yield_now().await;
+        assert!(instance.is_alive().await);
+        instance.detach_containers();
+        instance.kill().await.unwrap();
+        assert!(!instance.is_alive().await);
+    }
+}

@@ -34,9 +34,66 @@ impl ServerState {
         self.restore_apps(Restore::Resume).await
     }
 
-    async fn restore_apps(&self, mode: Restore) -> Result<(), StateStoreError> {
+    /// Call only with an exclusive startup or deployment lease. A second
+    /// deployment may use the same version with different credentials.
+    pub(crate) async fn discard_http_deployment(
+        &self,
+        app: &str,
+        generation: &str,
+    ) -> Result<(), String> {
+        let data = crate::release::app_runtime_data_paths(&self.runtime.data_dir, app);
+        for replica in
+            crate::container_runtime::http_containers(&data.app.to_string_lossy()).await?
+        {
+            if replica.fingerprint == generation {
+                crate::container_runtime::remove_container(&replica.id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        self.state_store
+            .clear_http_deployment(app, generation)
+            .map_err(|error| error.to_string())
+    }
+
+    fn restore_apps(&self, mode: Restore) -> impl Future<Output = Result<(), StateStoreError>> {
+        // Resume runs through the same dispatcher as deploy and rollback.
+        Box::pin(self.restore_runtime(mode))
+    }
+
+    async fn restore_runtime(&self, mode: Restore) -> Result<(), StateStoreError> {
         let strict = mode == Restore::Resume;
         if !strict && self.is_draining() {
+            // The old process might have died after persisting a drain but
+            // before it could stop detached tasks. Never infer teardown from
+            // an in-memory gate or a failed read of the shared intent.
+            if mode == Restore::Startup(RecoveryMode::Primary)
+                && self.owns_sdk_sockets()
+                && let Some(_operation) = self.state_store.try_drain_operation()?
+                && let Some(_exclusive) = self.state_store.try_drain_activity(true)?
+                && self.state_store.drain_requested()?
+            {
+                let mut apps: std::collections::BTreeSet<_> = self
+                    .state_store
+                    .load_apps()?
+                    .into_iter()
+                    .filter(|row| !row.config.http_generation.is_empty())
+                    .map(|row| row.config.deployment_id())
+                    .collect();
+                apps.extend(
+                    self.state_store
+                        .pending_http_deployments()?
+                        .into_iter()
+                        .map(|(app, _)| app),
+                );
+                for app in apps {
+                    let paths =
+                        crate::release::app_runtime_data_paths(&self.runtime.data_dir, &app);
+                    crate::container_runtime::cleanup_app_containers(&paths.app.to_string_lossy())
+                        .await
+                        .map_err(StateStoreError::InvalidData)?;
+                }
+            }
             return Ok(());
         }
         let mut errors = Vec::new();
@@ -44,6 +101,43 @@ impl ServerState {
         // removed. Their app is not started over containers left running.
         let mut pending_cleanup_errors = HashMap::new();
         let mut apps = self.state_store.load_apps()?;
+        let authoritative = self.owns_sdk_sockets();
+        let exclusive = authoritative && !matches!(mode, Restore::Startup(RecoveryMode::Successor));
+        if mode == Restore::Promotion {
+            // Standby observations may be stale after an intervening deploy,
+            // stop or delete. Detach them and reload the committed generation.
+            for name in self.app_manager.list_apps() {
+                if let Some(app) = self.app_manager.get_app(&name)
+                    && app.config.read().observe_http
+                {
+                    let _gate = app.lifecycle_gate.write().await;
+                    for instance in app.get_instances() {
+                        instance.detach_containers();
+                        let _ = instance.kill().await;
+                        app.remove_instance(&instance.id);
+                    }
+                    self.app_manager.remove_app(&name);
+                    self.load_balancer.unregister_app(&name);
+                    self.routes.write().remove_app_routes(&name);
+                    self.workflows_waiting.lock().remove(&name);
+                    if !apps.iter().any(|app| app.config.deployment_id() == name) {
+                        self.databases.remove_bindings(&name);
+                        self.retire_sdk_socket(&name).await;
+                    }
+                }
+            }
+        }
+        if authoritative {
+            self.reconcile_workflow_workers(exclusive).await?;
+        }
+        if exclusive {
+            for (app, generation) in self.state_store.pending_http_deployments()? {
+                if let Err(error) = self.discard_http_deployment(&app, &generation).await {
+                    tracing::error!(%app, %error, "Could not remove interrupted HTTP deployment");
+                    errors.push(format!("{app}: {error}"));
+                }
+            }
+        }
         let mut pending = self.state_store.pending_compose_deployments()?;
         if !self.owns_sdk_sockets() {
             // The primary may still be rolling out these projects. Even
@@ -139,7 +233,7 @@ impl ServerState {
                 continue;
             }
             if config.compose.is_none() {
-                if self.runtime.standby && config.min_instances > 1 {
+                if !authoritative && config.min_instances > 1 {
                     config.min_instances = 1;
                     config.max_instances = config.max_instances.max(1);
                 }
@@ -154,7 +248,11 @@ impl ServerState {
                     );
                 }
             }
-            let should_start = config.compose.is_some() || config.min_instances > 0;
+            let http = matches!(config.launch, crate::instances::AppLaunch::Container { .. });
+            config.observe_http = http && !authoritative;
+            // An on-demand replica may still be serving traffic despite its
+            // minimum of zero. Reconnect it before deciding the app is idle.
+            let should_start = http || config.compose.is_some() || config.min_instances > 0;
             match ensure_app_runtime_data_dirs(&self.runtime.data_dir, &app_name) {
                 Ok(paths) => inject_app_data_dir_env(&mut config.env_vars, &paths),
                 Err(error) => {
@@ -169,14 +267,13 @@ impl ServerState {
                 errors.push(format!("{app_name}: {e}"));
                 HashMap::new()
             });
-            // The data-directory label covers every process's containers.
-            // Only a cold start can treat all of them as orphans.
-            if mode == Restore::Startup(RecoveryMode::Primary)
-                && matches!(config.launch, crate::instances::AppLaunch::Container { .. })
+            if http
+                && config.stopped
+                && !config.http_generation.is_empty()
+                && exclusive
                 && let Some(path) = config.env_vars.get(crate::release::TAKO_APP_DATA_DIR_ENV)
                 && let Err(error) = crate::container_runtime::cleanup_app_containers(path).await
             {
-                tracing::error!(app = %app_name, %error, "Failed to reconcile app containers");
                 errors.push(format!("{app_name}: {error}"));
                 self.record_persisted_restore_failure(&persisted.config, &error);
                 continue;
@@ -230,6 +327,23 @@ impl ServerState {
                 continue;
             }
 
+            // An interrupted transition to Compose can leave the retired
+            // standalone generation serving after the new commit.
+            if config.compose.is_some() && !config.http_generation.is_empty() && exclusive {
+                if let Err(error) = self
+                    .discard_http_deployment(&app_name, &config.http_generation)
+                    .await
+                {
+                    tracing::warn!(%app_name, %error, "Could not remove retired HTTP generation");
+                } else {
+                    config.http_generation.clear();
+                    self.state_store.upsert_app(&config, &routes)?;
+                }
+            }
+            if http && config.http_generation.is_empty() && authoritative {
+                config.http_generation = nanoid::nanoid!(24);
+                self.state_store.upsert_app(&config, &routes)?;
+            }
             let app = self.app_manager.register_app(config.clone());
             self.load_balancer.register_app(app.clone());
 
@@ -287,11 +401,21 @@ impl ServerState {
             }
 
             if should_start {
-                let cold_start = mode == Restore::Startup(RecoveryMode::Primary);
+                let cold_start = if http {
+                    exclusive
+                } else {
+                    mode == Restore::Startup(RecoveryMode::Primary)
+                };
                 match self.app_manager.restore_app(&app_name, cold_start).await {
                     Ok(()) => {
                         app.set_state(if config.stopped {
                             AppState::Stopped
+                        } else if http
+                            && config.min_instances == 0
+                            && app.get_instances().is_empty()
+                        {
+                            self.cold_start.reset(&app_name);
+                            AppState::Idle
                         } else {
                             AppState::Running
                         });

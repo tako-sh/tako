@@ -25,7 +25,13 @@ install_podman_runtime() {
   if need_cmd apt-get && [ "$SERVICE_MANAGER" = systemd ] && [ ! -e /usr/lib/systemd/user/dbus.socket ]; then
     set -- "$@" dbus-user-session
   fi
+  if [ "$SERVICE_MANAGER" = systemd ] && ! need_cmd runuser; then set -- "$@" util-linux; fi
   if [ "$#" -gt 0 ]; then install_pkgs "$@"; fi
+  if [ "$SERVICE_MANAGER" = systemd ]; then
+    for dependency in systemd-run runuser; do
+      need_cmd "$dependency" || { echo "error: missing rootless Podman dependency: $dependency" >&2; exit 1; }
+    done
+  fi
   for dependency in podman crun "$podman_network_helper" newuidmap newgidmap; do
     need_cmd "$dependency" || { echo "error: missing rootless Podman dependency: $dependency" >&2; exit 1; }
   done

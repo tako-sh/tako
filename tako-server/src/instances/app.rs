@@ -441,6 +441,19 @@ impl App {
         instance
     }
 
+    /// A detached HTTP replica retains both its SDK identity and the ID
+    /// already visible in logs, status and the container environment.
+    pub(super) fn adopt_http_instance(&self, id: &str, token: Option<String>) -> Arc<Instance> {
+        let instance = Arc::new(Instance::new_inner_with_token(
+            id.to_owned(),
+            self.version(),
+            self.log_handle.clone(),
+            token,
+        ));
+        self.instances.insert(id.to_owned(), instance.clone());
+        instance
+    }
+
     pub(super) fn allocate_instance_for(&self, version: &str) -> Arc<Instance> {
         let id = generate_instance_id();
         let instance = Arc::new(Instance::new_inner(

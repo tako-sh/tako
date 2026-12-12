@@ -1,0 +1,131 @@
+# Sourced by run-e2e.sh. Use the installed systemd service and its actual
+# management socket. Never signal every process named tako-server.
+lifecycle_host() {
+  local host=$1
+  shift
+  timeout 180 ssh "${SSH_OPTS[@]}" "tako@$host" timeout 170 python3 - "$@" \
+    < "$WORKSPACE/e2e/docker/server/lifecycle.py"
+}
+
+# Use a fresh TCP connection on every request. A keepalive connection to the
+# old proxy cannot establish that new clients can reach the successor.
+lifecycle_http() {
+  local host=$1 route=$2 marker=$3 status
+  status=$(curl --silent --show-error --max-time 3 --http1.1 \
+    -H "Host: $route" -H 'X-Forwarded-Proto: https' -H 'Forwarded: proto=https' \
+    -H 'Connection: close' -o "$TMP_ROOT/handover.body" -w '%{http_code}' \
+    "http://$host:8080/") || return 1
+  if [[ "$status" != 200 ]] || ! grep -Fq "$marker" "$TMP_ROOT/handover.body"; then
+    echo "Unexpected response from $route: HTTP $status" >&2
+    return 1
+  fi
+}
+
+probe_handover() {
+  local host=$1 route=$2 kind=$3 deadline=$((SECONDS + 340))
+  while [[ ! -e "$TMP_ROOT/handover.done" ]]; do
+    if (( SECONDS > deadline )); then echo 'Handover timed out' >&2; return 1; fi
+    if [[ "$kind" == compose ]]; then
+      lifecycle_http "$host" "$route" "$APP_NAME/production" || return 1
+      echo "$route"
+      lifecycle_http "$host" "nginx.$route" 'Baked-in Compose fixture' || return 1
+      echo "nginx.$route"
+    else
+      lifecycle_http "$host" "$route" "Tako app" || return 1
+      echo "$route"
+    fi
+    sleep 0.05
+  done
+}
+
+upgrade_under_traffic() {
+  local host=$1 route=$2 kind=$3 pid
+  pid=$(lifecycle_host "$host" enter)
+  [[ "$pid" =~ ^[0-9]+$ ]]
+  rm -f "$TMP_ROOT/handover.done"
+  : > "$TMP_ROOT/handover.log"
+  probe_handover "$host" "$route" "$kind" > "$TMP_ROOT/handover.log" 2>&1 &
+  HANDOVER_PROBE_PID=$!
+  for _ in {1..100}; do
+    if [[ $(wc -l < "$TMP_ROOT/handover.log") -ge 5 ]]; then break; fi
+    sleep 0.05
+  done
+  [[ $(wc -l < "$TMP_ROOT/handover.log") -ge 5 ]]
+  # Exercise the real upgrade installer against the same verified local
+  # archive. The external GitHub release endpoint is outside this fixture.
+  timeout 150 ssh "${SSH_OPTS[@]}" "e2e-admin@$host" \
+    'sudo -n timeout 140 env TAKO_RESTART_SERVICE=0 TAKO_SERVER_URL=file:///opt/e2e-tako-server.tar.zst sh /opt/e2e/install-server.sh' \
+    > "$TMP_ROOT/upgrade-installer.log" 2>&1
+  lifecycle_host "$host" upgrade "$pid"
+  sleep 1
+  touch "$TMP_ROOT/handover.done"
+  wait "$HANDOVER_PROBE_PID"
+  unset HANDOVER_PROBE_PID
+  echo "Graceful handover served $(wc -l < "$TMP_ROOT/handover.log") consecutive HTTP requests"
+}
+
+lifecycle_check_sdk() {
+  local host=$1 route=$2 kind=$3
+  wait_tako_management_http "$host"
+  # Network-backed workflow storage can take longer than HTTP to return.
+  local deadline=$((SECONDS + 60)) nonce="probe-$host-$(date +%s%N)"
+  until curl --fail --silent --show-error --max-time 8 --http1.1 \
+      -H "Host: $route" -H 'X-Forwarded-Proto: https' -H 'Forwarded: proto=https' \
+      --data "$nonce" "http://$host:8080/lifecycle" |
+    jq -e --arg nonce "$nonce" '.delivered == $nonce' >/dev/null; do
+    if (( SECONDS >= deadline )); then
+      echo "No successful workflow after server recovery on $host" >&2
+      return 1
+    fi
+    sleep 0.5
+  done
+  if [[ "$kind" == compose ]]; then
+    lifecycle_http "$host" "nginx.$route" 'Baked-in Compose fixture'
+  fi
+  # A fresh subscription, SDK publish, enqueue and worker-delivered event
+  # verify that both ends reconnected to the successor's private sockets.
+  run_channels_workflows_checks "$host" "$route"
+}
+
+run_lifecycle_checks() {
+  local host=$1 route=$2 kind=$3 before after phase
+  before=$(lifecycle_host "$host" snapshot "$kind")
+  for phase in upgrade restart crash; do
+    echo "Checking warm $kind $phase on $host"
+    if [[ "$phase" == upgrade ]]; then
+      upgrade_under_traffic "$host" "$route" "$kind"
+    else
+      # The proxy can be unavailable until systemd starts the successor.
+      lifecycle_host "$host" "$phase"
+    fi
+    lifecycle_check_sdk "$host" "$route" "$kind"
+    after=$(lifecycle_host "$host" snapshot "$kind")
+    if [[ "$before" != "$after" ]]; then
+      printf 'Container identity changed during %s\nBefore: %s\nAfter: %s\n' \
+        "$phase" "$before" "$after" >&2
+      return 1
+    fi
+  done
+
+  # Exercise loss of one forwarding helper, then loss of every workload
+  # process. This is a cold runtime test, not a host reboot.
+  if [[ "$host" != server-ubuntu ]]; then return 0; fi
+  for phase in lose-port cold; do
+    echo "Checking $kind $phase recovery on $host"
+    ssh_admin "$host" sudo -n timeout 90 systemctl stop tako-server.service
+    lifecycle_host "$host" "$phase" "$kind"
+    ssh_admin "$host" sudo -n timeout 90 systemctl start tako-server.service
+    lifecycle_check_sdk "$host" "$route" "$kind"
+    after=$(lifecycle_host "$host" snapshot "$kind")
+    if [[ "$phase" == lose-port ]]; then
+      # The damaged HTTP replica can be repaired or replaced. Its worker,
+      # database, and any other healthy listener must continue uninterrupted.
+      jq -e --argjson before "$before" \
+        'del(.http, .web) == ($before | del(.http, .web))' <<<"$after" >/dev/null
+    else
+      jq -e --argjson before "$before" \
+        'to_entries | all(.value.started != $before[.key].started)' <<<"$after" >/dev/null
+    fi
+    before=$after
+  done
+}

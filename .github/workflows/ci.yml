@@ -161,6 +161,7 @@ jobs:
           cargo test --workspace --locked --lib --bins
           cargo test -p tako-cli --locked --test cli_integration -- --test-threads=1
           cargo test -p tako-network --locked --test '*'
+          cargo test -p tako-compose --locked --test podman --test detached
           cargo test -p tako-db --locked
           cargo test -p tako-backup --locked --test recovery
           cargo test --locked --manifest-path vendor/terse-litestream/Cargo.toml

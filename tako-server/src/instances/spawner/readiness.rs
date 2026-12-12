@@ -81,6 +81,10 @@ async fn check_process_alive(instance: &Instance) {
 }
 
 pub(super) async fn startup_exit_detail(instance: Arc<Instance>) -> String {
+    if let Some(status) = instance.container_exit() {
+        let (stdout, stderr) = instance.startup_output(STARTUP_TIMEOUT_OUTPUT_WAIT).await;
+        return format_startup_exit_error(status, &stdout, &stderr);
+    }
     let Some(child) = instance.take_process() else {
         return "Process exited during startup".to_string();
     };

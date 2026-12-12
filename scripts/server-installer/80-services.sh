@@ -57,6 +57,8 @@ Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
 Delegate=yes
 TimeoutStartSec=60s
 ExecStartPre=/usr/local/libexec/tako/check-podman
+# Verify the user manager accepts scopes from a system service before deploy.
+ExecStartPre=systemd-run --user --scope --quiet --collect -- /usr/bin/true
 # Keep Podman's pause process alive for CLI calls from the capability-bounded server.
 ExecStart=podman unshare --rootless-netns nft list tables
 EOF
@@ -84,6 +86,7 @@ NoNewPrivileges=false
 SupplementaryGroups=tako-app
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+Environment=TAKO_PODMAN_USER_SCOPE=1
 Delegate=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
@@ -120,6 +123,7 @@ NoNewPrivileges=false
 SupplementaryGroups=tako-app
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+Environment=TAKO_PODMAN_USER_SCOPE=1
 Delegate=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
@@ -165,7 +169,7 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
     echo 'This server is already enrolled. Using its existing network membership.'
     systemctl enable tako-server
     if systemctl is-active --quiet tako-server; then
-      # Restart also replaces children started under the previous security policy.
+      # Leave the independent Podman runtime and existing user scopes running.
       echo "Restarting tako-server service"
       systemctl restart tako-server
       echo "OK tako-server restarted with updated service settings"

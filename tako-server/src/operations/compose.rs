@@ -16,7 +16,16 @@ pub(super) struct ComposeDeployment {
 impl crate::ServerState {
     /// Caller holds the per-app deployment lock. Preparation and application
     /// readiness precede the durable commit; cleanup follows traffic draining.
-    pub(super) async fn deploy_compose(&self, request: ComposeDeployment) -> Response {
+    pub(super) fn deploy_compose(
+        &self,
+        request: ComposeDeployment,
+    ) -> impl Future<Output = Response> {
+        // This branch is reachable from deploy, scale, start and stop. Don't
+        // embed a full rollout in each branch of the management dispatcher.
+        Box::pin(self.perform_compose_deployment(request))
+    }
+
+    async fn perform_compose_deployment(&self, request: ComposeDeployment) -> Response {
         let ComposeDeployment {
             mut config,
             routes,

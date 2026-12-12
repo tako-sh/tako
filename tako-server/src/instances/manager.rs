@@ -91,6 +91,10 @@ impl AppManager {
             .ok_or_else(|| InstanceError::AppNotFound(name.to_string()))?;
 
         let _lifecycle = app.lifecycle_gate.write().await;
+        let config = app.config.read().clone();
+        if matches!(config.launch, super::AppLaunch::Container { .. }) {
+            self.spawner.adopt_http(&app, &config, cold_start).await?;
+        }
         self.start_locked(&app, cold_start).await
     }
 
@@ -111,7 +115,11 @@ impl AppManager {
             return self.spawner.reconcile_compose(app, cold_start).await;
         }
 
-        if app.config.read().stopped {
+        let skip_http = {
+            let config = app.config.read();
+            config.stopped || config.observe_http
+        };
+        if skip_http {
             return Ok(());
         }
         for _ in app.get_instances().len() as u32..min_instances {
@@ -165,7 +173,16 @@ impl AppManager {
         Ok(())
     }
 
-    /// Stop every app instance owned by this server process.
+    /// Relinquish ownership without changing the retiring proxy's routing.
+    pub(crate) fn detach_containers(&self) {
+        for app in self.apps.iter() {
+            for instance in app.get_instances() {
+                instance.detach_containers();
+            }
+        }
+    }
+
+    /// Close local observers only after the proxy has finished serving.
     pub async fn shutdown_all(&self) {
         let apps: Vec<(String, Arc<App>)> = self
             .apps
@@ -178,9 +195,8 @@ impl AppManager {
             app.stop_compose_logs();
             for instance in app.get_instances() {
                 app.set_instance_state(&instance, InstanceState::Draining);
-                // Docker owns these processes across Tako server restarts.
-                // Detach log clients and adopt the same containers on startup.
-                instance.own_compose_container(false);
+                // Detached replicas belong to the deployment, not this process.
+                instance.detach_containers();
                 if let Err(error) = instance.kill().await {
                     tracing::warn!(
                         app = %name,

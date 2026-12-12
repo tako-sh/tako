@@ -152,6 +152,9 @@ pub(crate) fn build_server_with_acme(build: ServerBuildConfig) -> Result<Server>
     } else {
         let mut proxy_service = pingora_proxy::http_proxy_service(&server.configuration, proxy);
 
+        // Keep the old proxy accepting until the successor has bound its
+        // own listeners. Starting the server runtime alone is too early.
+        proxy_service.set_on_listening(crate::boot::sd_notify_ready);
         if let Some(app) = proxy_service.app_logic_mut() {
             app.server_options = Some(public_http_server_options());
         }
@@ -228,7 +231,9 @@ fn proxy_server_conf() -> Result<ServerConf> {
     conf.threads = proxy_service_threads();
     conf.upstream_keepalive_pool_size = upstream_keepalive_pool_size_for_threads(conf.threads);
     conf.max_retries = 1;
-    conf.grace_period_seconds = Some(0);
+    // Pingora broadcasts shutdown to the accept loops before this grace
+    // period. Tokio cancels in-flight requests when runtime shutdown begins.
+    conf.grace_period_seconds = Some(5);
     conf.graceful_shutdown_timeout_seconds = Some(5);
     Ok(conf)
 }

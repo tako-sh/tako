@@ -39,6 +39,7 @@ From repo root:
 ```bash
 just e2e e2e/fixtures/javascript/bun
 just e2e e2e/fixtures/javascript/channels-workflows
+just e2e e2e/fixtures/compose/sdk
 just e2e e2e/fixtures/javascript/node
 just e2e e2e/fixtures/javascript/nextjs
 just e2e e2e/fixtures/javascript/tanstack-start
@@ -59,6 +60,28 @@ The runner uses its proxy and CA settings to install JavaScript build dependenci
 The AlmaLinux image freezes DNF metadata after installing system dependencies. Enrollment runs the real installer against those packages. Container fixtures still use the network to obtain their images and in-container dependencies.
 
 The Bun + Redis example checks first deployment, service status, logs, code updates, server restart, explicit rollback, and recovery after a failed HTTP health check. The Redis counter must increase across every transition. `just test e2e` includes this example after the generated-image fixtures.
+
+### Proxy and workload lifecycle
+
+The `javascript/channels-workflows` and `compose/sdk` fixtures run three checks on Ubuntu and AlmaLinux. Each records live Podman container IDs, PIDs, start timestamps and loopback ports for the HTTP and workflow processes. The Compose check also covers nginx and Redis. Each transition must preserve those values, complete a new SDK workflow, and deliver events to a new channel subscription.
+
+- **Graceful upgrade** uses the server upgrade lock, the real installer with `TAKO_RESTART_SERVICE=0`, the reload marker, the installed reload helper and the companion refresh. The test uses the same verified local build for both processes. It checks that systemd keeps the same service invocation while the primary PID changes and the predecessor exits. Every fresh HTTP connection must return the expected response during the installer refresh and handover.
+- **Service restart** runs the installed restart helper. The proxy may be briefly unavailable while systemd starts its replacement.
+- **Proxy crash** sends SIGKILL to the primary PID alone and waits for systemd to recover it. The runner never manually starts a replacement during this check.
+
+Ubuntu also tests recovery after losing an individual `rootlessport` listener while the proxy is stopped. Healthy peers must survive. Hosts using pasta’s own port forwarding skip this fault. A separate cold start stops every fixture container with the proxy offline, then checks that all processes start again and serve new work. The Docker hosts share the outer kernel, so neither check exercises a machine reboot.
+
+### Disposable VM reboot
+
+Use a dedicated Linux VM with the installed service, its default `tako` account and **one** deployed fixture. Use `standalone` for `e2e/fixtures/javascript/channels-workflows` or `compose` for `e2e/fixtures/compose/sdk`. Point a valid HTTPS hostname directly at this VM. Ensure no other host can claim the test workflows. From a workstation with Bash, GNU `timeout`, SSH, curl and jq, use a trusted SSH host alias with passwordless sudo access for the service account.
+
+```bash
+e2e/verify-host-reboot.sh standalone admin@disposable-vm https://cw.example.com
+```
+
+After the baseline succeeds, reboot the VM from its console. The script observes the host for five minutes. It requires a changed kernel boot ID, an active systemd service, fresh container start times, and a result from a newly enqueued workflow via HTTPS. A proxy restart alone cannot pass this check.
+
+### Production integration tests
 
 Production Compose tests use rootless Podman on Linux. Local development tests use Docker Compose 2.24.4 or newer.
 

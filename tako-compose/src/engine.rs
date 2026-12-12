@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::process::Child;
+use tokio::process::{Child, Command};
 
 use crate::plan::{
     DEPENDENCIES_LABEL, FINGERPRINT_LABEL, RELEASE_LABEL, SERVICE_LABEL, SLOT_LABEL,
@@ -41,6 +41,42 @@ impl ServiceContainer {
     pub fn completed(&self) -> bool {
         self.state == "exited" && self.exit_code == 0
     }
+}
+
+/// Start an already created production container. Conmon and the container
+/// have their own cgroups, but rootlessport inherits the launcher's cgroup.
+/// Give the start operation a user scope that lasts until its helpers exit.
+/// A failed scope must never silently fall back to the server's cgroup.
+pub async fn start_detached(id: &str) -> Result<(), String> {
+    // A hot upgrade can still carry the previous systemd unit's environment.
+    let user_scope = std::env::var_os("TAKO_PODMAN_USER_SCOPE").as_deref() == Some("1".as_ref())
+        || [
+            "INVOCATION_ID",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_RUNTIME_DIR",
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_some());
+    let command = detached_start_command(id, user_scope)?;
+    engine_output(command, Duration::from_secs(60)).await?;
+    Ok(())
+}
+
+fn detached_start_command(id: &str, user_scope: bool) -> Result<Command, String> {
+    // Only the inspected full ID crosses this boundary, never the app's
+    // arguments, environment, bootstrap, or user-selected unit properties.
+    crate::detached::validate_id(id).map_err(|err| err.to_string())?;
+    let mut command = if user_scope {
+        let mut scope = crate::production_command("systemd-run");
+        scope.args(["--user", "--scope", "--quiet", "--collect", "--", "podman"]);
+        scope
+    } else {
+        engine_command(false)
+    };
+    command
+        .args(["container", "start", "--", id])
+        .stdin(Stdio::null());
+    Ok(command)
 }
 
 impl ComposeRuntime {
@@ -118,7 +154,10 @@ impl ComposeRuntime {
     }
 
     pub(crate) async fn start_container(&self, id: &str) -> Result<(), String> {
-        let mut command = engine_command(self.development);
+        if !self.development {
+            return start_detached(id).await;
+        }
+        let mut command = engine_command(true);
         command.args(["container", "start", id]);
         engine_output(command, Duration::from_secs(60)).await?;
         Ok(())
@@ -355,6 +394,38 @@ pub(crate) async fn inspect_container(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_scope_only_receives_the_container_id() {
+        let id = "a".repeat(64);
+        let direct = detached_start_command(&id, false).unwrap();
+        let scoped = detached_start_command(&id, true).unwrap();
+        let direct = direct.as_std();
+        let scoped = scoped.as_std();
+        assert_eq!(direct.get_program(), "podman");
+        assert_eq!(scoped.get_program(), "systemd-run");
+        assert_eq!(
+            scoped.get_args().collect::<Vec<_>>(),
+            [
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--",
+                "podman",
+                "container",
+                "start",
+                "--",
+                &id
+            ]
+        );
+        assert_eq!(
+            scoped.get_envs().collect::<Vec<_>>(),
+            direct.get_envs().collect::<Vec<_>>()
+        );
+        assert!(detached_start_command("--latest", true).is_err());
+        assert!(detached_start_command("deadbeef", false).is_err());
+    }
 
     #[test]
     fn stop_command_allows_the_configured_grace_period_to_expire() {

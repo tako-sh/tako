@@ -11,6 +11,8 @@
 //! `shutdown(timeout)` SIGTERMs all workers, waits, and SIGKILLs anything
 //! still alive after the timeout. Used by the drain path.
 
+pub(crate) mod detached;
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 #[cfg(unix)]
@@ -86,7 +88,7 @@ pub struct WorkerSpec {
     /// Workers run outside Tako, such as always-on Compose services. The
     /// supervisor never spawns them; they claim work through the socket.
     pub external: bool,
-    /// Podman receives app variables through an anonymous env file on stdin.
+    /// Run detached workers with release-scoped identities under Podman.
     pub container: bool,
 }
 
@@ -163,33 +165,63 @@ pub enum SupervisorError {
 pub struct WorkerSupervisor {
     spec: WorkerSpec,
     state: Arc<Mutex<State>>,
+    generation: Option<detached::Generation>,
 }
 
 struct ChildEntry {
-    child: Child,
-    container: Option<String>,
-    _bootstrap: Option<tempfile::TempDir>,
+    process: Process,
     lane: String,
+    replica: u32,
     spawned_at: Instant,
-    /// Value of `health.runs_claimed_total` at spawn time. If the child
-    /// exits and this counter hasn't advanced, the worker never managed
-    /// to claim a single run — a strong signal its bootstrap is broken.
+    /// A worker that dies before claiming any runs likely failed to bootstrap.
     claimed_snapshot: u64,
 }
 
-impl ChildEntry {
-    fn force_stop(&mut self) -> std::io::Result<()> {
-        // SIGKILL cannot be forwarded by the Podman client. Explicitly
-        // terminate this worker, never every replica in the same lane.
-        let result = self.child.start_kill();
-        if let Some(name) = self.container.take() {
-            tokio::spawn(async move {
-                if let Err(error) = tako_compose::service_env::remove_container(&name, 0).await {
-                    tracing::warn!(%name, %error, "Could not remove worker container");
+enum Process {
+    Native(Child),
+    Container(detached::Worker),
+}
+
+impl Process {
+    fn terminate(&self) {
+        match self {
+            Self::Container(worker) => worker.terminate(),
+            Self::Native(child) =>
+            {
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGTERM);
+                    }
                 }
-            });
+            }
         }
-        result
+    }
+
+    fn force_stop(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Native(child) => child.start_kill(),
+            Self::Container(worker) => {
+                worker.force_stop();
+                Ok(())
+            }
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<Option<i32>>> {
+        match self {
+            Self::Native(child) => child.try_wait().map(|status| status.map(|s| s.code())),
+            Self::Container(worker) => Ok(worker.try_wait().map(Some)),
+        }
+    }
+
+    async fn wait(&mut self) {
+        match self {
+            Self::Native(child) => {
+                let _ = child.wait().await;
+            }
+            Self::Container(worker) => worker.wait().await,
+        }
     }
 }
 
@@ -224,12 +256,7 @@ impl WorkerSupervisor {
         }
         state.shutting_down = true;
         for entry in &state.children {
-            #[cfg(unix)]
-            unsafe {
-                if let Some(pid) = entry.child.id() {
-                    libc::kill(pid as i32, libc::SIGTERM);
-                }
-            }
+            entry.process.terminate();
         }
     }
 
@@ -237,7 +264,7 @@ impl WorkerSupervisor {
         let mut state = self.state.lock();
         state
             .children
-            .retain_mut(|entry| !matches!(entry.child.try_wait(), Ok(Some(_))));
+            .retain_mut(|entry| !matches!(entry.process.try_wait(), Ok(Some(_))));
         state.children.len()
     }
 
@@ -247,7 +274,7 @@ impl WorkerSupervisor {
         let mut signalled = 0;
         let mut errors = 0;
         for entry in &mut state.children {
-            match entry.force_stop() {
+            match entry.process.force_stop() {
                 Ok(()) => signalled += 1,
                 Err(_) => errors += 1,
             }
@@ -262,7 +289,11 @@ impl WorkerSupervisor {
             health: WorkerHealth::default(),
         }));
         Self::spawn_reaper(Arc::downgrade(&state), spec.log_sink.clone());
-        Self { spec, state }
+        Self {
+            spec,
+            state,
+            generation: None,
+        }
     }
 
     /// Launch all always-on workers. No-op when `workers == 0`
@@ -385,10 +416,9 @@ impl WorkerSupervisor {
         let mut still_live = Vec::with_capacity(entries.len());
         let mut cold_crashes: Vec<(Option<i32>, Duration)> = Vec::new();
         for mut entry in entries {
-            match entry.child.try_wait() {
+            match entry.process.try_wait() {
                 Ok(None) => still_live.push(entry),
-                Ok(Some(status)) => {
-                    let code = status.code();
+                Ok(Some(code)) => {
                     let crashed = code != Some(0);
                     let claimed = state
                         .health
@@ -454,19 +484,12 @@ impl WorkerSupervisor {
         };
 
         for entry in &children {
-            #[cfg(unix)]
-            unsafe {
-                if let Some(pid) = entry.child.id() {
-                    libc::kill(pid as i32, libc::SIGTERM);
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = entry;
+            entry.process.terminate();
         }
 
         let deadline = tokio::time::Instant::now() + drain_timeout;
         loop {
-            children.retain_mut(|entry| matches!(entry.child.try_wait(), Ok(None)));
+            children.retain_mut(|entry| matches!(entry.process.try_wait(), Ok(None)));
             if children.is_empty() {
                 return;
             }
@@ -478,10 +501,10 @@ impl WorkerSupervisor {
 
         if !children.is_empty() {
             for entry in &mut children {
-                let _ = entry.force_stop();
+                let _ = entry.process.force_stop();
             }
             for entry in &mut children {
-                let _ = entry.child.wait().await;
+                entry.process.wait().await;
             }
         }
     }
@@ -525,18 +548,21 @@ impl WorkerSupervisor {
         state: &mut State,
         lane: &WorkerLane,
     ) -> Result<(), SupervisorError> {
-        let mut iter = lane.command.as_ref().unwrap_or(&self.spec.command).iter();
-        let program = iter.next().ok_or(SupervisorError::EmptyCommand)?;
-        let args = iter.as_slice();
-        let container = self
-            .spec
-            .container
-            .then(|| format!("tako-worker-{}", nanoid::nanoid!(16)));
-        let env = self.spec.effective_env(lane);
-        let (mut cmd, bootstrap) = if self.spec.container {
-            tako_compose::service_env::attached_command(args, &env, container.as_deref())
-                .map_err(SupervisorError::Spawn)?
-        } else {
+        let command = lane.command.as_ref().unwrap_or(&self.spec.command);
+        if self.spec.container {
+            let slot = (0..lane.workers.max(1)).find(|replica| {
+                !state
+                    .children
+                    .iter()
+                    .any(|child| child.lane == lane.name && child.replica == *replica)
+            });
+            if let Some(replica) = slot {
+                self.monitor_worker(state, lane, replica, None)?;
+            }
+            return Ok(());
+        }
+        let (program, args) = command.split_first().ok_or(SupervisorError::EmptyCommand)?;
+        let mut cmd = {
             let mut cmd = Command::new(program);
             cmd.stdin(Stdio::null()).env_clear();
             for key in ["PATH", "HOME"] {
@@ -544,8 +570,8 @@ impl WorkerSupervisor {
                     cmd.env(key, value);
                 }
             }
-            cmd.args(args).envs(env);
-            (cmd, None)
+            cmd.args(args).envs(self.spec.effective_env(lane));
+            cmd
         };
         let piped = self.spec.log_sink.is_some();
         cmd.current_dir(&self.spec.cwd)
@@ -560,9 +586,7 @@ impl WorkerSupervisor {
                 Stdio::inherit()
             });
 
-        let mut child = if self.spec.container {
-            cmd.spawn().map_err(SupervisorError::Spawn)?
-        } else {
+        let mut child = {
             // Bootstrap ABI: the SDK reads a JSON `{token, secrets, storages}` envelope
             // from fd 3 at startup. The pipe is always created — workers don't
             // currently serve inbound HTTP, but the envelope shape is pinned by
@@ -656,9 +680,8 @@ impl WorkerSupervisor {
         }
 
         state.children.push(ChildEntry {
-            child,
-            container,
-            _bootstrap: bootstrap,
+            process: Process::Native(child),
+            replica: 0,
             lane: lane.name.clone(),
             spawned_at: Instant::now(),
             claimed_snapshot: state.health.runs_claimed_total,

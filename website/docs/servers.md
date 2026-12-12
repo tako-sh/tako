@@ -9,7 +9,7 @@ A server is a Linux host running `tako-server`. [Native networks](/networks/) en
 
 Install the server on a Linux host with glibc and systemd, using x86_64 or ARM64. Alpine/musl and OpenRC hosts are not supported.
 
-Production applications run under rootless Podman with crun. The installer checks cgroup v2, subordinate UID and GID mappings, and the Netavark and Aardvark DNS stack. The deploy machine handles image builds.
+Production applications run under rootless Podman with crun. The installer checks cgroup v2, subordinate UID and GID mappings, and the Netavark and Aardvark DNS stack. The deploy machine handles image builds. The installer enables lingering for the service account and delegates CPU, memory, and process limits to its systemd user manager. Keep that manager running even when nobody is logged in.
 
 Run the installer on the server.
 
@@ -97,6 +97,20 @@ Drain and resume use the enrolled full client's signed HTTPS access. For reload,
 Use the exact selector shown by `tako network server list --json`, or a bare server name. The selector has the form `<alias>/<server>`, where the alias is this machine's name for the network. Aliases are unique on a machine, so networks that share a name still get distinct selectors. Duplicate server names within a network also append `/<device-id>`. A bare name resolves in `--network`, or in the only network; with several networks, pass `--network`. Interactive server pickers list every `<alias>/<server>`. `tako network server upgrade` without a name upgrades every server in that network. Ambiguous short names are rejected. App placement in `[envs.<env>].servers` uses enrolled server names or device IDs within that environment's network; do not put maintenance selectors there.
 
 `reload` is zero-downtime by default. Its `--force` flag performs a restart. `upgrade` installs a candidate `tako-server` binary, enters upgrade mode, and checks its protocol against the CLI and every active release before reloading. It checks again after readiness, then restarts the running network agent and optional running standby on the installed binary before leaving upgrade mode. An intentionally stopped standby stays stopped. Rollback also refreshes these companion processes. A mismatch fails before reload; any failure after reload begins restores and restarts the previous binary before upgrade mode ends. `upgrade --force` attempts a protocol mismatch but keeps readiness and rollback enabled. `network server revoke <selector>` revokes the server's network membership after confirmation. Enforcement on offline peers remains pending until they reconnect. It does not uninstall the service or delete app data.
+
+### What happens to running apps
+
+Tako starts production containers in separate systemd user scopes. During a graceful upgrade the new proxy takes over traffic and reconnects to healthy HTTP containers, workflow workers, and Compose services. They keep their container IDs, processes, and start times. A forced restart or crash can interrupt the proxy and SDK connections while the server recovers.
+
+Stopping `tako-server` leaves the workloads running. Use **drain** for planned maintenance that requires applications to stop. After a host reboot the server restores the desired workloads from retained releases. Expect new processes and start times. Keep persistent data on volumes or in storage bindings.
+
+To check a handover, run the following as the service account before and after a reload. Compare the IDs, PIDs and start times for the same active replicas and make a request to each public route.
+
+```bash
+podman ps -q | xargs -r podman inspect --format '{{.Id}} {{.State.Pid}} {{.State.StartedAt}}'
+```
+
+### Remove a server
 
 `network server remove <selector>` takes a server out of its network and wipes it, to retire it or move it to another network. Using the maintenance SSH connection, it lists the server's apps, publishes a revocation of its membership, then deletes every app with its releases, volumes, databases, and backups, and the server's network identity and state. Stopping the network agent withdraws its peers and network SSH keys. Tako stays installed, so rerunning the installer produces a fresh token for another enrollment. `--uninstall` also removes the service, binaries, and service files. If revocation cannot be confirmed, removal fails and leaves the server intact. Offline peers enforce the revocation when they reconnect. If cleanup fails after revocation, removal reports it as incomplete and names the helper to finish it over SSH. The network's last server is removed, or revoked with `network server revoke`, only with `--yes`: without a server, the network has nowhere to deploy and no server to [recover client access](/networks/#recover-access) from.
 

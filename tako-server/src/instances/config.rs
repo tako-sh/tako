@@ -13,6 +13,11 @@ pub struct AppConfig {
     pub environment: String,
     /// Current version
     pub version: String,
+    /// Random identity committed with each standalone deployment, including
+    /// same-version redeploys with different credentials.
+    pub http_generation: String,
+    /// Standby attachments can observe an existing replica but cannot replace it.
+    pub observe_http: bool,
     /// Derived path to the active app directory
     pub path: PathBuf,
     /// Test fixture for the recovery and health state machines.
@@ -106,6 +111,8 @@ impl Default for AppConfig {
             name: String::new(),
             environment: String::new(),
             version: String::new(),
+            http_generation: String::new(),
+            observe_http: false,
             path: PathBuf::new(),
             #[cfg(test)]
             command: vec![],

@@ -18,6 +18,8 @@ thiserror = "2.0"
 parking_lot = "0.13"
 prometheus = "0.14"
 nanoid = "0.5"
+sha2 = "0.11"
+hex = "0.4"
 cron = "0.17"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 libc = "0.2"

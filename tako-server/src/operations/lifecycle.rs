@@ -104,13 +104,19 @@ impl crate::ServerState {
             .stop(app_name, Duration::from_secs(120))
             .await;
 
-        match self.app_manager.stop_app_locked(&app).await {
-            Ok(()) => Response::ok(serde_json::json!({
-                "status": "stopped",
-                "app": app_name
-            })),
-            Err(e) => Response::error(format!("Stop failed: {}", e)),
+        if let Err(error) = self.app_manager.stop_app_locked(&app).await {
+            return Response::error(format!("Stop failed: {error}"));
         }
+        if !previous.http_generation.is_empty()
+            && let Some(path) = previous.env_vars.get(crate::release::TAKO_APP_DATA_DIR_ENV)
+            && let Err(error) = crate::container_runtime::cleanup_app_containers(path).await
+        {
+            return Response::error(format!("Stop failed: {error}"));
+        }
+        Response::ok(serde_json::json!({
+            "status": "stopped",
+            "app": app_name
+        }))
     }
 
     pub(crate) async fn scale_app(
@@ -315,6 +321,28 @@ impl crate::ServerState {
             if let Err(e) = self.app_manager.stop_app(app_name).await {
                 return Response::error(format!("Delete failed: {}", e));
             }
+        }
+        // A failed restore or interrupted first deployment can leave no
+        // in-memory app. Resolve ownership from durable state before removing
+        // the files backing any detached HTTP or worker container.
+        let owns_http = match self.state_store.load_apps() {
+            Ok(apps) => apps.iter().any(|stored| {
+                stored.config.deployment_id() == app_name
+                    && !stored.config.http_generation.is_empty()
+            }),
+            Err(error) => return Response::error(format!("Delete failed: {error}")),
+        };
+        let pending_http = match self.state_store.pending_http_deployments() {
+            Ok(entries) => entries.iter().any(|(name, _)| name == app_name),
+            Err(error) => return Response::error(format!("Delete failed: {error}")),
+        };
+        if (owns_http || pending_http)
+            && let Err(error) = crate::container_runtime::cleanup_app_containers(
+                &app_root.join("data/app").to_string_lossy(),
+            )
+            .await
+        {
+            return Response::error(format!("Delete failed: {error}"));
         }
         if owns_compose {
             if let Err(error) =

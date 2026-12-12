@@ -31,7 +31,7 @@ pub enum ServiceRole<'a> {
 
 pub(crate) enum Lifecycle {
     Create,
-    Run { remove_on_exit: bool },
+    Hook,
 }
 
 #[derive(Default)]
@@ -248,13 +248,12 @@ impl Service {
                 (None, "worker", Program::override_command(command)?, None)
             }
         };
-        let mut service = Self::new(
-            Lifecycle::Run {
-                remove_on_exit: port.is_none(),
-            },
-            image,
-            name,
-        );
+        let lifecycle = if kind == "hook" {
+            Lifecycle::Hook
+        } else {
+            Lifecycle::Create
+        };
+        let mut service = Self::new(lifecycle, image, name);
         service.program = program;
         service.ports.extend(port);
         service.env_file = true;
@@ -317,14 +316,10 @@ impl Service {
         let mut args = vec!["--runtime=crun".into()];
         match self.lifecycle {
             Lifecycle::Create => args.extend(["container".into(), "create".into()]),
-            Lifecycle::Run { remove_on_exit } => {
-                args.push("run".into());
-                if remove_on_exit {
-                    args.push("--rm".into());
-                }
-            }
+            Lifecycle::Hook => args.extend(["run".into(), "--rm".into()]),
         }
         args.extend([
+            "--label=sh.tako.managed=true".into(),
             "--pull=never".into(),
             "--image-volume=ignore".into(),
             "--http-proxy=false".into(),
@@ -451,11 +446,13 @@ mod tests {
         assert!(http(dir).contains(&private));
         assert!(hook.contains(&"--name=before".into()));
         assert!(!worker.iter().any(|arg| arg.starts_with("--name=")));
+        assert_eq!(&worker[..3], ["--runtime=crun", "container", "create"]);
+        assert!(!worker.contains(&"--rm".into()));
+        assert_eq!(&hook[..3], ["--runtime=crun", "run", "--rm"]);
         for args in [worker, hook] {
             assert!(args.contains(&private));
             assert!(args.contains(&format!("--network={}", network.name())));
             assert!(args.contains(&"--dns=10.70.119.1".into()));
-            assert!(args.contains(&"--rm".into()));
             assert!(!args.iter().any(|arg| arg.starts_with("--publish=")));
             assert_eq!(
                 &args[args.len() - 6..],

@@ -5,10 +5,10 @@ use sha2::{Digest, Sha256};
 use std::process::ExitStatus;
 
 use crate::release::{TAKO_APP_DATA_DIR_ENV, TAKO_SHARED_DATA_DIR_ENV};
-use tako_compose::{Service, ServiceRole, service_env};
+pub(crate) use tako_compose::detached::{logs, wait};
+use tako_compose::{Service, ServiceRole, detached, service_env};
 use tako_core::bootstrap::{Bindings, TAKO_BOOTSTRAP_DATA_ENV, envelope_string};
 use tako_core::container::{ContainerOptions, validate_registry_image};
-use tokio::process::Command as TokioCommand;
 
 use crate::app_command::ReleaseManifest;
 
@@ -16,49 +16,12 @@ use crate::app_command::ReleaseManifest;
 pub(crate) const TEST_IMAGE: &str =
     "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContainerEngine {
-    Podman,
-}
-
-impl ContainerEngine {
-    fn command(self) -> TokioCommand {
-        match self {
-            Self::Podman => service_env::podman_command(),
-        }
-    }
-
-    pub(crate) fn binary(self) -> &'static str {
-        match self {
-            Self::Podman => "podman",
-        }
-    }
-}
-
-pub(crate) async fn remove_container(engine: ContainerEngine, name: &str) -> std::io::Result<()> {
-    match engine {
-        ContainerEngine::Podman => service_env::remove_container(name, 10).await,
-    }
-}
-
-pub(crate) fn detect_container_engine() -> Result<ContainerEngine, String> {
-    let engine = ContainerEngine::Podman;
-    if engine
-        .command()
-        .into_std()
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-    {
-        return Ok(engine);
-    }
-    Err("Container deploys require Podman on the server.".to_string())
+pub(crate) async fn remove_container(id: &str) -> std::io::Result<()> {
+    detached::remove(id, 10).await
 }
 
 pub(crate) async fn release_image_exists(image: &str) -> bool {
-    run_image_command(ContainerEngine::Podman, &["image", "exists", "--", image])
+    run_image_command(&["image", "exists", "--", image])
         .await
         .is_ok()
 }
@@ -120,7 +83,7 @@ pub(crate) async fn prepare_release_image(
     if manifest.container_image_id.as_deref() == Some(TEST_IMAGE) {
         return Ok(());
     }
-    let engine = detect_container_engine()?;
+    tako_compose::check_runtime().await?;
     manifest.container_options.validate()?;
     if let Some(id) = &manifest.container_image_id {
         return tako_compose::image_bundle::import_image(release_dir, id)
@@ -143,7 +106,7 @@ pub(crate) async fn prepare_release_image(
     // Entry points use the release-local alias, which is set by the pulled
     // config ID so another pull cannot change this release's image.
     let source = format!("docker://{name}");
-    let output = run_image_command(engine, &["pull", "--quiet", "--", &source]).await?;
+    let output = run_image_command(&["pull", "--quiet", "--", &source]).await?;
     let reported_id = output.lines().last().unwrap_or_default().trim();
     let id = if reported_id.starts_with("sha256:") {
         reported_id.to_owned()
@@ -151,7 +114,7 @@ pub(crate) async fn prepare_release_image(
         format!("sha256:{reported_id}")
     };
     tako_compose::image_bundle::validate_image_id(&id)?;
-    run_image_command(engine, &["tag", "--", &id, &tag]).await?;
+    run_image_command(&["tag", "--", &id, &tag]).await?;
     Ok(())
 }
 
@@ -161,13 +124,9 @@ pub(crate) fn is_pinned_registry_reference(reference: &str) -> bool {
         .is_some_and(|(_, digest)| tako_compose::image_bundle::validate_image_id(digest).is_ok())
 }
 
-pub(crate) async fn run_image_command(
-    engine: ContainerEngine,
-    args: &[&str],
-) -> Result<String, String> {
+pub(crate) async fn run_image_command(args: &[&str]) -> Result<String, String> {
     crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
-    let child = engine
-        .command()
+    let child = service_env::podman_command()
         .args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -334,31 +293,94 @@ pub(crate) fn build_container_run_env(
     merged
 }
 
-/// A server crash can leave the engine's containers running after the client
-/// exits. Reconcile only this server's app data path before restoring instances.
-pub(crate) async fn cleanup_app_containers(data_path: &str) -> Result<(), String> {
-    let engine = detect_container_engine()?;
-    let mut command = engine.command();
-    command
-        .args(["ps", "--all", "--quiet", "--filter"])
-        .arg(format!("label=sh.tako.data={data_path}"));
-    let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
-        .await
-        .map_err(|_| "timed out listing app containers".to_string())?
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(format_process_failure(
-            "list app containers",
-            output.status,
-            &output.stdout,
-            &output.stderr,
-        ));
-    }
-    for id in String::from_utf8_lossy(&output.stdout).split_whitespace() {
-        if !id.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err("container engine returned an invalid container ID".into());
+const INSTANCE: &str = "sh.tako.http.instance";
+const VERSION: &str = "sh.tako.http.version";
+const FINGERPRINT: &str = "sh.tako.http.fingerprint";
+const PORT: &str = "sh.tako.http.port";
+
+pub(crate) struct DetachedContainer {
+    pub(crate) id: String,
+    pub(crate) instance_id: String,
+    pub(crate) version: String,
+    pub(crate) fingerprint: String,
+    pub(crate) port: u16,
+    pub(crate) pid: u32,
+    pub(crate) uptime: std::time::Duration,
+    pub(crate) running: bool,
+    pub(crate) token: Option<String>,
+}
+
+impl From<detached::Container> for DetachedContainer {
+    fn from(mut container: detached::Container) -> Self {
+        let mut label = |key| container.labels.remove(key).unwrap_or_default();
+        let started = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(container.started_at.max(0) as u64);
+        Self {
+            id: container.id,
+            instance_id: label(INSTANCE),
+            version: label(VERSION),
+            fingerprint: label(FINGERPRINT),
+            port: label(PORT).parse().unwrap_or_default(),
+            pid: container.pid,
+            uptime: started.elapsed().unwrap_or_default(),
+            running: container.running,
+            token: container.token,
         }
-        remove_container(engine, id)
+    }
+}
+
+pub(crate) async fn start_http(
+    config: ContainerRunConfig<'_>,
+    env: &HashMap<String, String>,
+    instance_id: &str,
+    version: &str,
+    fingerprint: &str,
+) -> Result<DetachedContainer, String> {
+    let name = config.name;
+    let labels = HashMap::from([
+        (INSTANCE.into(), instance_id.to_owned()),
+        (VERSION.into(), version.to_owned()),
+        (FINGERPRINT.into(), fingerprint.to_owned()),
+        (PORT.into(), config.host_port.to_string()),
+    ]);
+    let args = build_container_run_args(config)?;
+    let id = detached::start(&args, env, name, &labels).await?;
+    match detached::inspect(&id).await {
+        Ok(Some(item)) => Ok(item.into()),
+        Ok(None) => Err("HTTP container disappeared after starting".into()),
+        Err(error) => {
+            detached::remove(&id, 0)
+                .await
+                .map_err(|e| format!("{error}. Cleanup failed: {e}"))?;
+            Err(error)
+        }
+    }
+}
+
+pub(crate) async fn http_containers(data_path: &str) -> Result<Vec<DetachedContainer>, String> {
+    let labels = HashMap::from([
+        ("sh.tako.kind".into(), "http".into()),
+        ("sh.tako.data".into(), data_path.to_owned()),
+    ]);
+    Ok(detached::list(&labels)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
+/// Only for explicit deletion or a failed first deployment. Normal server
+/// startup adopts live instances instead of tearing them down.
+pub(crate) async fn cleanup_app_containers(data_path: &str) -> Result<(), String> {
+    let labels = HashMap::from([("sh.tako.data".into(), data_path.to_owned())]);
+    for container in detached::list(&labels).await? {
+        if !matches!(
+            container.labels.get("sh.tako.kind").map(String::as_str),
+            Some("http" | "worker" | "hook")
+        ) {
+            continue;
+        }
+        remove_container(&container.id)
             .await
             .map_err(|e| e.to_string())?;
     }
@@ -494,8 +516,11 @@ mod tests {
         };
         let worker = run(None);
         let hook = run(Some("tako-hook-test"));
+        assert_eq!(&worker[..3], ["--runtime=crun", "container", "create"]);
+        assert_eq!(&http[..3], &worker[..3]);
+        assert!(!worker.contains(&"--rm".into()));
+        assert_eq!(&hook[..3], ["--runtime=crun", "run", "--rm"]);
         for args in [&worker, &hook] {
-            assert!(args.contains(&"--rm".into()));
             assert!(args.ends_with(&[
                 r#"--entrypoint=["./task"]"#.into(),
                 "--".into(),

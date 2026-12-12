@@ -51,6 +51,7 @@ pub struct Service<A> {
     /// The number of preferred threads. `None` to follow global setting.
     pub threads: Option<usize>,
     runtime_opts_override: Option<RuntimeOptsOverride>,
+    on_listening: Option<fn()>,
     #[cfg(feature = "connection_filter")]
     connection_filter: Arc<dyn ConnectionFilter>,
 }
@@ -64,6 +65,7 @@ impl<A> Service<A> {
             app_logic: Some(app_logic),
             threads: None,
             runtime_opts_override: None,
+            on_listening: None,
             #[cfg(feature = "connection_filter")]
             connection_filter: Arc::new(AcceptAllFilter),
         }
@@ -78,9 +80,15 @@ impl<A> Service<A> {
             app_logic: Some(app_logic),
             threads: None,
             runtime_opts_override: None,
+            on_listening: None,
             #[cfg(feature = "connection_filter")]
             connection_filter: Arc::new(AcceptAllFilter),
         }
+    }
+
+    /// Run once after binding every endpoint and scheduling its accept loop.
+    pub fn set_on_listening(&mut self, notify: fn()) {
+        self.on_listening = Some(notify);
     }
 
     /// Set a runtime options override for this service.
@@ -314,6 +322,9 @@ impl<A: ServerApp + Send + Sync + 'static> ServiceTrait for Service<A> {
             }
         });
 
+        if let Some(notify) = self.on_listening.take() {
+            notify();
+        }
         futures::future::join_all(handlers).await;
         self.listeners.cleanup();
         app_logic.cleanup().await;

@@ -5,16 +5,59 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = (ROOT / 'scripts/install-tako-server.sh').read_text()
 DEPENDENCIES = SOURCE[SOURCE.index('install_podman_runtime() {'):SOURCE.index('missing_runtime_libraries() {')]
 START = SOURCE.index('#!/usr/bin/python3 -I\nimport grp\n')
 CHECK = SOURCE[START:SOURCE.index('\nPY\n', START)]
+RESET = SOURCE.split("<<'RESET_PODMAN'\n", 1)[1].split('\nRESET_PODMAN\n', 1)[0]
 
 
 class PodmanRuntimeTests(unittest.TestCase):
+    def test_primary_and_standby_use_independent_user_scopes(self):
+        def unit(name):
+            start = f'cat > /etc/systemd/system/{name}.service <<EOF\n'
+            return SOURCE.split(start, 1)[1].split('\nEOF\n', 1)[0]
+
+        runtime = unit('tako-podman-runtime')
+        self.assertIn('Requires=user@$tako_uid.service', runtime)
+        self.assertIn('RemainAfterExit=yes', runtime)
+        self.assertIn('ExecStartPre=systemd-run --user --scope --quiet --collect -- /usr/bin/true', runtime)
+        self.assertNotIn('PartOf=tako-server', runtime)
+        for server in ('tako-server', 'tako-server-standby'):
+            service = unit(server)
+            self.assertIn('Requires=tako-podman-runtime.service', service)
+            self.assertIn('Environment=TAKO_PODMAN_USER_SCOPE=1', service)
+            self.assertIn('Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus', service)
+            self.assertIn('Delegate=yes', service)
+            self.assertIn('KillMode=mixed', service)
+
+    @patch('subprocess.check_output')
+    def test_reset_cleans_only_owned_containers_secrets_and_networks(self, output):
+        secrets = [
+            {'ID': 'own', 'Spec': {'Labels': {'sh.tako.managed': 'true'}}},
+            {'ID': 'other', 'Spec': {'Labels': {'sh.tako.managed': 'false'}}},
+            {'ID': 'unlabeled', 'Spec': {'Name': 'tako-app'}},
+        ]
+        output.side_effect = ['live\nstopped\n', '', 'own\nother\nunlabeled\n', json.dumps(secrets), '', '', '']
+        exec(RESET, {})
+        self.assertEqual(output.call_args_list, [
+            call(['podman', 'ps', '--all', '--quiet', '--no-trunc', '--filter=label=sh.tako.managed=true'], text=True),
+            call(['podman', 'container', 'rm', '--force', '--ignore', '--', 'live', 'stopped'], text=True),
+            call(['podman', 'secret', 'ls', '--quiet'], text=True),
+            call(['podman', 'secret', 'inspect', '--', 'own', 'other', 'unlabeled'], text=True),
+            call(['podman', 'secret', 'rm', '--ignore', '--', 'own'], text=True),
+            call(['podman', 'network', 'prune', '--force', '--filter=label=sh.tako.network'], text=True),
+            call(['podman', 'network', 'prune', '--force', '--filter=label=sh.tako.compose.project'], text=True),
+        ])
+
+    @patch('subprocess.check_output', return_value='')
+    def test_reset_with_empty_runtime_issues_no_remove_commands(self, output):
+        exec(RESET, {})
+        self.assertEqual([args[0][1] for args, _ in output.call_args_list], ['ps', 'secret', 'network', 'network'])
+
     def test_install_minimal_apt_dependencies_and_reject_unsupported_engines(self):
         for major, distro, version, helper in (
             (4, 'ubuntu', '24.04', 'passt'),

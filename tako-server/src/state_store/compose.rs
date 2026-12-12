@@ -1,4 +1,4 @@
-use super::schema::{PENDING, REVISIONS, TOKENS};
+use super::schema::{PENDING, PENDING_HTTP, REVISIONS, TOKENS};
 use super::{StateStore, StateStoreError, app_registry::upsert_app_on, encryption};
 use crate::instances::AppConfig;
 use redb::{ReadableDatabase, ReadableTable};
@@ -52,6 +52,54 @@ impl StateStore {
     pub(crate) fn clear_compose_deployment(&self, app: &str) -> Result<(), StateStoreError> {
         self.write(|tx| {
             tx.open_table(PENDING)?.remove(app)?;
+            Ok(())
+        })
+    }
+
+    /// Keep first-deploy candidates discoverable even if the server dies
+    /// before the application has a committed registry row.
+    pub(crate) fn begin_http_deployment(
+        &self,
+        app: &str,
+        generation: &str,
+    ) -> Result<(), StateStoreError> {
+        self.write(|tx| {
+            tx.open_table(PENDING_HTTP)?.insert(app, generation)?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn pending_http_deployments(
+        &self,
+    ) -> Result<Vec<(String, String)>, StateStoreError> {
+        let tx = self.db.begin_read()?;
+        let table = match tx.open_table(PENDING_HTTP) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(vec![]),
+            Err(error) => return Err(error.into()),
+        };
+        table
+            .iter()?
+            .map(|entry| {
+                let (app, generation) = entry?;
+                Ok((app.value().to_owned(), generation.value().to_owned()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn clear_http_deployment(
+        &self,
+        app: &str,
+        generation: &str,
+    ) -> Result<(), StateStoreError> {
+        self.write(|tx| {
+            let mut table = tx.open_table(PENDING_HTTP)?;
+            if table
+                .get(app)?
+                .is_some_and(|entry| entry.value() == generation)
+            {
+                table.remove(app)?;
+            }
             Ok(())
         })
     }
@@ -124,6 +172,7 @@ impl StateStore {
                     .insert(app.as_str(), bytes.as_slice())?;
             }
             tx.open_table(PENDING)?.remove(app.as_str())?;
+            tx.open_table(PENDING_HTTP)?.remove(app.as_str())?;
             Ok(())
         })
     }

@@ -59,7 +59,8 @@ pub(crate) async fn handle_health_event(state: &ServerState, event: HealthEvent)
             };
             // The updater owns candidates until cutover. It removes a failed
             // candidate from the registry before clearing routing suppression.
-            if app_ref.is_instance_routing_suppressed(&instance_id)
+            if app_ref.config.read().observe_http
+                || app_ref.is_instance_routing_suppressed(&instance_id)
                 || app_ref.get_instance(&instance_id).is_none()
             {
                 return;
@@ -114,7 +115,7 @@ pub(crate) async fn handle_idle_event(state: &ServerState, event: IdleEvent) {
     let Ok(lifecycle) = app_ref.lifecycle_gate.try_write() else {
         return;
     };
-    if app_ref.state() == AppState::Stopped {
+    if app_ref.state() == AppState::Stopped || app_ref.config.read().observe_http {
         return;
     }
     match event {
@@ -451,6 +452,9 @@ fn survey(app: &App) -> Survey {
 /// the next replacement to the reconcile. An app in `Error` with neither was
 /// left stopped on purpose.
 fn reconciles(app: &App) -> bool {
+    if app.config.read().observe_http {
+        return false;
+    }
     match app.state() {
         AppState::Running => true,
         AppState::Error => app.has_recovery_history() || !app.get_instances().is_empty(),

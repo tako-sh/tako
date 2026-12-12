@@ -975,7 +975,7 @@ async fn standby_borrows_primary_sdk_sockets_until_it_opens_the_stores() {
     .await;
     assert_eq!(get(&primary, "sessions", "ready").await, json!("true"));
 
-    primary.shutdown_runtime(Duration::ZERO).await;
+    primary.shutdown_runtime().await;
     standby.promote_standby_services().await.unwrap();
     assert!(standby.app_manager.get_app(pending_app).is_some());
     assert_eq!(
@@ -998,5 +998,5 @@ async fn standby_borrows_primary_sdk_sockets_until_it_opens_the_stores() {
     let promoted = inodes();
     standby.promote_standby_services().await.unwrap();
     assert_eq!(inodes(), promoted);
-    standby.shutdown_runtime(Duration::ZERO).await;
+    standby.shutdown_runtime().await;
 }

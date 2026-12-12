@@ -16,6 +16,31 @@ pub(crate) struct WorkflowBindings<'a> {
 }
 
 impl ServerState {
+    /// Snapshot the workers belonging to this data directory only when this
+    /// process owns the SDK sockets. A standby cannot signal the primary's tasks.
+    pub(crate) async fn reconcile_workflow_workers(
+        &self,
+        exclusive: bool,
+    ) -> Result<(), StateStoreError> {
+        if !self.owns_sdk_sockets() {
+            return Ok(());
+        }
+        let active: HashMap<_, _> = self
+            .state_store
+            .load_apps()?
+            .into_iter()
+            .map(|app| app.config)
+            .filter(|config| !config.stopped)
+            .map(|config| (config.deployment_id(), config.version))
+            .collect();
+        if let Err(error) = self.workflows.reconcile_workers(&active, exclusive).await {
+            // Deterministic Podman names also guard against a predecessor
+            // creating the slot after this scan or a temporarily failed scan.
+            tracing::warn!(%error, "Could not list detached workflow workers");
+        }
+        Ok(())
+    }
+
     /// Reconcile workflow + channel runtime support for the active release.
     ///
     /// Deploys, restores, and secret rotations all funnel through here so the
@@ -228,7 +253,7 @@ impl ServerState {
         let workers = server
             .and_then(|key| manifest.server_workers.get(key))
             .unwrap_or(&manifest.workers);
-        if workers.is_empty() {
+        if workers.is_empty() || !self.owns_sdk_sockets() {
             return Ok(None);
         }
         let Some(store) = store else {
@@ -259,7 +284,6 @@ impl ServerState {
             if image == crate::container_runtime::TEST_IMAGE {
                 return Ok(run.iter().map(std::ffi::OsString::from).collect());
             }
-            let engine = detect_container_engine().map_err(StateStoreError::InvalidData)?;
             let args = build_container_role_args(
                 &image,
                 &worker_env,
@@ -269,11 +293,7 @@ impl ServerState {
                 None,
             )
             .map_err(StateStoreError::InvalidData)?;
-            Ok::<Vec<_>, StateStoreError>(
-                std::iter::once(std::ffi::OsString::from(engine.binary()))
-                    .chain(args.into_iter().map(std::ffi::OsString::from))
-                    .collect(),
-            )
+            Ok::<Vec<_>, StateStoreError>(args.into_iter().map(std::ffi::OsString::from).collect())
         };
         let mut lanes = Vec::new();
         for (name, worker) in workers {

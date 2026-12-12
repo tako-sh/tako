@@ -21,6 +21,7 @@ pub use client::{
     push_compose_images,
 };
 mod config;
+pub mod detached;
 mod engine;
 pub mod image_bundle;
 pub use config::{SDK_DEFAULT_PORT, http_port, ingress_port, load_config};
@@ -28,6 +29,7 @@ mod native_network;
 pub use native_network::NativeNetwork;
 mod plan;
 mod podman;
+pub use podman::check_runtime;
 mod prepared;
 mod production;
 pub use prepared::remove_release_preparations;
@@ -38,9 +40,9 @@ mod service;
 pub mod service_env;
 pub use service::{Service, ServiceRole};
 mod validation;
-pub use engine::ServiceContainer;
+pub use engine::{ServiceContainer, start_detached};
 pub use plan::{DependencyCondition, UpdateOrder};
-pub use rollout::Rollout;
+pub use rollout::{Rollout, listener_gone};
 
 /// Remove containers from an interrupted first deployment, retaining its data.
 pub async fn cleanup_pending_project(project: &str) -> Result<(), String> {
@@ -103,9 +105,13 @@ fn engine_command(development: bool) -> Command {
     if development {
         return docker_command();
     }
-    // Inherit only the service identity and rootless Podman runtime directories.
-    // An app must never control the engine host, auth, plugins or config.
-    let mut command = Command::new("podman");
+    production_command("podman")
+}
+
+// Inherit only the service identity and rootless Podman runtime directories.
+// This policy applies to systemd-run as well as direct Podman commands.
+fn production_command(program: &str) -> Command {
+    let mut command = Command::new(program);
     command.env_clear().kill_on_drop(true).process_group(0);
     for key in [
         "PATH",

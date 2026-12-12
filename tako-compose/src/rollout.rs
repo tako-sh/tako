@@ -232,9 +232,9 @@ impl Rollout {
                         }
                     }
                 }
-                // The container can outlive its rootlessport helper when
-                // systemd cleans up a killed proxy. Restart the same ID once
-                // to recreate the listener. Inspect again for the new port.
+                // A helper can fail independently of the container. Only
+                // repair a missing listener during cold recovery. A healthy
+                // scope retains its ID, start time and published port.
                 if cold_start
                     && matched.is_some()
                     && candidate.running()
@@ -455,7 +455,9 @@ impl Rollout {
     }
 }
 
-async fn listener_gone(port: u16) -> bool {
+/// Only a cold primary may act on a missing forwarder. A live TCP listener
+/// is independent of application readiness and must survive a handover.
+pub async fn listener_gone(port: u16) -> bool {
     // Timeouts and HTTP errors do not establish that the forwarder exited.
     for attempt in 0..3 {
         if attempt > 0 {

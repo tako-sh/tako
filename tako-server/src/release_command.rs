@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::container_runtime::{detect_container_engine, remove_container};
 use tokio::process::Command as TokioCommand;
 
 /// Hard cap on a single release-command invocation. The deploy flow
@@ -34,14 +33,13 @@ pub async fn run(
     cwd: &Path,
     env: &HashMap<String, String>,
 ) -> Result<ReleaseCommandOutcome, String> {
-    let engine = detect_container_engine()?;
-    let (mut cmd, _bootstrap) = tako_compose::service_env::attached_command(args, env, None)
+    let (mut cmd, _bootstrap) = tako_compose::service_env::attached_command(args, env)
         .map_err(|error| error.to_string())?;
     cmd.current_dir(cwd);
     let result = run_command(cmd, RELEASE_COMMAND_TIMEOUT).await;
     // A timeout or drain can terminate the Podman client before its container.
     if !result.as_ref().is_ok_and(|outcome| !outcome.timed_out) {
-        remove_container(engine, name)
+        tako_compose::service_env::remove_container(name, 10)
             .await
             .map_err(|error| format!("Could not remove release hook: {error}"))?;
     }

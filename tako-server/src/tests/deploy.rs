@@ -2,8 +2,21 @@ use super::*;
 use crate::isolation::fixture::TestDataDir as TempDir;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-#[tokio::test]
-async fn container_deploy_keeps_previous_release_on_failed_commit_and_restart() {
+#[test]
+fn container_deploy_keeps_previous_release_on_failed_commit_and_restart() {
+    // Serve the management RPC on Tokio's default worker stack, even when
+    // the test harness itself has RUST_MIN_STACK set to a larger value.
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_stack_size(2 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(exercise_deployment());
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+async fn exercise_deployment() {
     if !python3_ok() || !python3_can_bind_loopback_tcp() {
         return;
     }
@@ -36,7 +49,7 @@ async fn container_deploy_keeps_previous_release_on_failed_commit_and_restart() 
         )
         .unwrap()
     };
-    let state = open_server();
+    let state = Arc::new(open_server());
     let app_id = "commit-test/production";
     let release = |version: &str| crate::release::app_release_root(temp.path(), app_id, version);
     let deploy = |version: &str| Command::Deploy {
@@ -101,7 +114,7 @@ server.serve_forever()
 
     // Fail the commit after all records have been staged.
     state.state_store.fail_app_commits(true);
-    let first = state.handle_command(deploy("v1")).await;
+    let first = crate::management_http::handle_rpc_command(state.clone(), deploy("v1")).await;
     assert!(
         first
             .error_message()
@@ -114,7 +127,7 @@ server.serve_forever()
     assert!(state.state_store.get_secrets(app_id).unwrap().is_empty());
     state.state_store.fail_app_commits(false);
 
-    let baseline = state.handle_command(deploy("v1")).await;
+    let baseline = crate::management_http::handle_rpc_command(state.clone(), deploy("v1")).await;
     assert!(baseline.is_ok(), "initial deployment should succeed");
     let app = state.app_manager.get_app(app_id).unwrap();
     let backend = state.load_balancer.get_backend(app_id).unwrap();
@@ -185,6 +198,12 @@ server.serve_forever()
         served_build(&state.load_balancer.get_backend(app_id).unwrap()).await,
         "v1"
     );
+    // A request accepted during SIGUSR1 must still reach the old proxy's
+    // healthy upstream until Pingora has finished draining its listeners.
+    state.shutdown_runtime().await;
+    let handover = state.load_balancer.get_backend(app_id).unwrap();
+    assert_eq!(handover.instance_id(), predecessor.id);
+    assert_eq!(served_build(&handover).await, "v1");
     state.app_manager.shutdown_all().await;
     drop(state);
     let restarted = open_server();

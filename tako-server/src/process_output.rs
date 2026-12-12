@@ -67,17 +67,16 @@ async fn stop_and_reap(child: &mut Child, group: Option<i32>) -> io::Result<()> 
     Ok(())
 }
 
-pub(crate) async fn during_preparation<F: std::future::Future>(
+pub(crate) fn during_preparation<F: std::future::Future>(
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     operation: F,
-) -> F::Output {
-    // Preparation futures are large; moving them through nested task-local scopes
-    // can exhaust a worker's stack in debug builds.
+) -> impl std::future::Future<Output = F::Output> {
+    // Box before returning the future. An async wrapper would still capture
+    // the full operation in the caller's state until the first poll.
     tako_compose::with_command_cancellation(
         flag.clone(),
         DRAIN_REQUESTED.scope(flag, Box::pin(operation)),
     )
-    .await
 }
 
 pub(crate) const PREPARATION_TIMEOUT: Duration = Duration::from_secs(600);
@@ -91,7 +90,9 @@ pub(crate) struct CapturedOutput {
 }
 
 async fn drain(mut pipe: impl AsyncRead + Unpin, tail: &mut Vec<u8>) -> io::Result<()> {
-    let mut buffer = [0; 8192];
+    // Two of these readers are nested inside try_join!, timeout and select!.
+    // Inline arrays inflate every parent future through management dispatch.
+    let mut buffer = vec![0; 8192];
     loop {
         let count = pipe.read(&mut buffer).await?;
         if count == 0 {

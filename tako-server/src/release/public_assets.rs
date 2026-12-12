@@ -1,6 +1,6 @@
 //! Build the proxy's cold static cache from a stopped, verified image.
 use crate::app_command::ReleaseManifest;
-use crate::container_runtime::{ContainerEngine, remove_container, run_image_command};
+use crate::container_runtime::run_image_command;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek};
 use std::path::{Component, Path, PathBuf};
@@ -40,7 +40,6 @@ pub(super) async fn prepare(dir: &Path, manifest: &ReleaseManifest) -> Result<()
     if root.is_dir() {
         return Ok(());
     }
-    let engine = ContainerEngine::Podman;
     let name = format!("tako-assets-{}", nanoid::nanoid!(16));
     let image = crate::container_runtime::release_image(manifest)?;
     let source = manifest
@@ -50,19 +49,18 @@ pub(super) async fn prepare(dir: &Path, manifest: &ReleaseManifest) -> Result<()
         .trim_end_matches('/');
     // Supply a dummy command for images without a CMD. Never start it.
     let result = async {
-        run_image_command(
-            engine,
-            &[
-                "--runtime=crun",
-                "create",
-                "--pull=never",
-                "--image-volume=ignore",
-                "--name",
-                &name,
-                &image,
-                "/unused",
-            ],
-        )
+        run_image_command(&[
+            "--runtime=crun",
+            "create",
+            "--pull=never",
+            "--image-volume=ignore",
+            "--label=sh.tako.managed=true",
+            "--label=sh.tako.kind=assets",
+            "--name",
+            &name,
+            &image,
+            "/unused",
+        ])
         .await?;
         let archive = copy_assets(&format!("{name}:{source}/.")).await?;
         let stage = tempfile::tempdir_in(dir).map_err(|error| error.to_string())?;
@@ -75,7 +73,7 @@ pub(super) async fn prepare(dir: &Path, manifest: &ReleaseManifest) -> Result<()
         .map_err(|error| error.to_string())
     }
     .await;
-    remove_container(engine, &name)
+    tako_compose::service_env::remove_container(&name, 10)
         .await
         .map_err(|error| error.to_string())?;
     let stage = result?;

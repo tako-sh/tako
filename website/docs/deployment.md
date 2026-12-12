@@ -158,7 +158,7 @@ Dockerfile releases upload one locally built image per target architecture. Regi
 
 Use a Tako SDK inside the image for authenticated health checks, storage, database bindings, and secrets. For plain HTTP apps, set `container_options.sdk = false` and configure the port and health path.
 
-A configured workflow `run` starts a separate container from the same image. Tako uses `run[0]` as the entrypoint and passes the remaining arguments literally. SDK-enabled HTTP and worker containers receive the internal socket and `TAKO_BOOTSTRAP_DATA`.
+A single app can run multiple services. Its HTTP replicas and any configured workflow workers use the same release image. A workflow `run` starts a separate container. Tako uses `run[0]` as the entrypoint and passes the remaining arguments literally. SDK-enabled HTTP and worker containers receive the internal socket and `TAKO_BOOTSTRAP_DATA`. They run independently of the server process. See [server maintenance](/servers/#what-happens-to-running-apps) for reload and recovery behavior.
 
 ## Release Commands
 

@@ -56,9 +56,15 @@ pub(super) fn decode_instance_state(encoded: u8) -> InstanceState {
 }
 
 struct StandaloneContainer {
-    engine: crate::container_runtime::ContainerEngine,
-    name: String,
-    _bootstrap: Option<tempfile::TempDir>,
+    id: String,
+    owned: bool,
+    wait: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for StandaloneContainer {
+    fn drop(&mut self) {
+        self.wait.abort();
+    }
 }
 
 /// A running instance of an app
@@ -250,21 +256,69 @@ impl Instance {
         *self.started_at.write() = Some(Instant::now());
     }
 
+    pub(super) fn container_exit(&self) -> Option<std::process::ExitStatus> {
+        self.container.read().as_ref()?;
+        self.observed_exit
+            .read()
+            .as_ref()
+            .map(|(status, _)| *status)
+    }
+
     pub fn take_process(&self) -> Option<Child> {
         self.process.write().take()
     }
 
-    pub(crate) fn set_container(
-        &self,
-        engine: crate::container_runtime::ContainerEngine,
-        name: String,
-        bootstrap: Option<tempfile::TempDir>,
+    /// The Podman log follower is disposable. Only an actual container exit
+    /// should mark the replica dead, including across a server handover.
+    pub(super) fn attach_container(
+        self: &Arc<Self>,
+        container: &crate::container_runtime::DetachedContainer,
+        owned: bool,
     ) {
-        *self.container.write() = Some(StandaloneContainer {
-            engine,
-            name,
-            _bootstrap: bootstrap,
+        self.set_port(container.port);
+        self.set_pid(container.pid);
+        let now = Instant::now();
+        *self.started_at.write() = Some(now.checked_sub(container.uptime).unwrap_or(now));
+        let instance = Arc::downgrade(self);
+        let id = container.id.clone();
+        let wait = tokio::spawn(async move {
+            match crate::container_runtime::wait(&id).await {
+                Ok(code) =>
+                {
+                    #[cfg(unix)]
+                    if let Some(instance) = instance.upgrade() {
+                        use std::os::unix::process::ExitStatusExt;
+                        instance.note_exit(std::process::ExitStatus::from_raw((code & 0xff) << 8));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%id, %error, "Container wait failed, continuing HTTP health probes")
+                }
+            }
         });
+        *self.container.write() = Some(StandaloneContainer {
+            id: container.id.clone(),
+            owned,
+            wait,
+        });
+    }
+
+    pub(super) fn follow_container_logs(&self, child: Child) {
+        *self.process.write() = Some(child);
+        self.drain_pipes_keeping_startup_output();
+    }
+
+    pub(super) fn own_http_container(&self, owned: bool) {
+        if let Some(container) = self.container.write().as_mut() {
+            container.owned = owned;
+        }
+    }
+
+    /// A server shutdown only closes this process's wait/log clients. App
+    /// stop, delete and drain retain the default destructive ownership.
+    pub(crate) fn detach_containers(&self) {
+        self.own_compose_container(false);
+        self.own_http_container(false);
     }
 
     pub(crate) fn set_sdk_health(&self, enabled: bool) {
@@ -409,6 +463,9 @@ impl Instance {
 
     /// Check if process is still running
     pub async fn is_alive(&self) -> bool {
+        if self.container.read().is_some() {
+            return self.observed_exit.read().is_none();
+        }
         let mut process = self.process.write();
         if let Some(ref mut child) = *process {
             match child.try_wait() {
@@ -509,10 +566,18 @@ impl Instance {
             .container
             .read()
             .as_ref()
-            .map(|c| (c.engine, c.name.clone()));
-        if let Some((engine, name)) = container {
-            crate::container_runtime::remove_container(engine, &name).await?;
+            .map(|c| (c.owned, c.id.clone()));
+        if let Some((owned, id)) = container {
+            if owned {
+                crate::container_runtime::remove_container(&id).await?;
+            }
             *self.container.write() = None;
+            // Terminate only the follower. The container has already been
+            // removed or was explicitly left running for another owner.
+            let follower = self.process.write().take();
+            if let Some(mut child) = follower {
+                let _ = child.kill().await;
+            }
         }
         let deadline = {
             let mut process = self.process.write();

@@ -23,7 +23,7 @@ pub(crate) async fn podman(args: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 /// Check as the actual service account, including on restart after cache loss.
-pub(crate) async fn check_runtime() -> Result<(), String> {
+pub async fn check_runtime() -> Result<(), String> {
     let result = podman(&[
         "--runtime=crun",
         "info",
@@ -31,11 +31,9 @@ pub(crate) async fn check_runtime() -> Result<(), String> {
         "{{.Host.Security.Rootless}}",
     ])
     .await
-    .map_err(|e| format!("Compose production requires rootless Podman with crun: {e}"))?;
+    .map_err(|e| format!("Production requires rootless Podman with crun: {e}"))?;
     if result.trim_ascii() != b"true" {
-        return Err(
-            "Compose production requires rootless Podman under the Tako service account".into(),
-        );
+        return Err("Production requires rootless Podman under the Tako service account".into());
     }
     Ok(())
 }
@@ -158,6 +156,7 @@ impl Create {
         }
         let mut service = Service::new(Lifecycle::Create, image, Some(&name));
         service.labels.extend([
+            ("sh.tako.kind".into(), "compose".into()),
             (PROJECT.into(), project.clone()),
             (GENERATION.into(), generation.into()),
         ]);
@@ -657,7 +656,7 @@ mod tests {
         }
         assert_eq!(&args[args.len() - 5..], &standalone[standalone.len() - 5..]);
         assert_eq!(&args[..3], ["--runtime=crun", "container", "create"]);
-        assert_eq!(&standalone[..2], ["--runtime=crun", "run"]);
+        assert_eq!(&standalone[..3], &args[..3]);
         assert!(standalone.contains(&"--publish=127.0.0.1:49200:8080/tcp".to_string()));
         for arg in [
             "--pull=never".into(),

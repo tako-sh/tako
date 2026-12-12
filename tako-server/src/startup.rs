@@ -1,4 +1,4 @@
-use crate::boot::{read_server_config, sd_notify_ready, should_signal_parent_on_ready};
+use crate::boot::{read_server_config, should_signal_parent_on_ready};
 use crate::identity::load_or_create_server_identity;
 use crate::metrics;
 use crate::proxy::{self, ProxyConfig};
@@ -417,13 +417,11 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         channel_registry: state.channel_registry.clone(),
     })?;
 
-    sd_notify_ready();
+    let apps = state.app_manager();
     server.run(RunArgs {
-        shutdown_signal: Box::new(TakoShutdownSignalWatch::new(
-            state,
-            Duration::from_secs(120),
-        )),
+        shutdown_signal: Box::new(TakoShutdownSignalWatch::new(state)),
     });
+    rt.block_on(apps.shutdown_all());
 
     Ok(())
 }

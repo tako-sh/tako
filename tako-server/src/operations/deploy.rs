@@ -33,7 +33,16 @@ impl crate::ServerState {
         self.deploy_app_locked(request).await
     }
 
-    pub(super) async fn deploy_app_locked(&self, request: DeployRequest<'_>) -> Response {
+    // Deployment is also nested under rollback. Keep both paths small on
+    // the default Tokio worker stack, including unoptimized server builds.
+    pub(super) fn deploy_app_locked(
+        &self,
+        request: DeployRequest<'_>,
+    ) -> impl Future<Output = Response> {
+        Box::pin(self.perform_deployment(request))
+    }
+
+    async fn perform_deployment(&self, request: DeployRequest<'_>) -> Response {
         let DeployRequest {
             app_name,
             version,
@@ -218,6 +227,11 @@ impl crate::ServerState {
                 })
                 .await;
         }
+        if matches!(config.launch, AppLaunch::Container { .. }) {
+            // The generation changes even when an operator redeploys a
+            // version in place with new secrets or database bindings.
+            config.http_generation = nanoid::nanoid!(24);
+        }
         if let Err(error) = validate_requested_instances(config.min_instances, config.max_instances)
         {
             return Response::error(format!("Deploy failed: {error}"));
@@ -317,6 +331,15 @@ impl crate::ServerState {
             .await;
         }
 
+        if matches!(config.launch, AppLaunch::Container { .. })
+            && let Err(error) = self
+                .state_store
+                .begin_http_deployment(app_name, &config.http_generation)
+        {
+            self.databases
+                .apply_bindings(app_name, &[&previous_databases]);
+            return Response::error(format!("Could not record pending HTTP deployment: {error}"));
+        }
         let first_deploy = existing.is_none();
         let app = existing.unwrap_or_else(|| self.app_manager.prepare_app(config.clone()));
         let previous_compose = app.config.read().compose.is_some();
@@ -327,6 +350,12 @@ impl crate::ServerState {
                 self.databases
                     .apply_bindings(app_name, &[&previous_databases]);
                 app.set_state(AppState::Error);
+                if let Err(error) = self
+                    .state_store
+                    .clear_http_deployment(app_name, &config.http_generation)
+                {
+                    tracing::warn!(%app_name, %error, "Failed to clear unused HTTP deployment marker");
+                }
                 app.set_last_error(format!("Failed to stop the previous stack: {error}"));
                 return Response::error(format!("Failed to stop the previous stack: {error}"));
             }
@@ -383,7 +412,16 @@ impl crate::ServerState {
                 result
             }
             failed => {
-                let served = if committed.load(std::sync::atomic::Ordering::Acquire) {
+                let committed = committed.load(std::sync::atomic::Ordering::Acquire);
+                if !committed
+                    && !config.http_generation.is_empty()
+                    && let Err(error) = self
+                        .discard_http_deployment(app_name, &config.http_generation)
+                        .await
+                {
+                    tracing::warn!(%app_name, %error, "HTTP rollback cleanup will retry at startup");
+                }
+                let served = if committed {
                     &config.databases
                 } else {
                     &previous_databases

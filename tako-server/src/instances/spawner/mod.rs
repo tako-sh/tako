@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod bootstrap;
 mod compose;
+mod detached;
 mod health_probe;
 mod readiness;
 mod spawn_command;
@@ -62,6 +63,11 @@ impl Spawner {
             ));
         }
         if let AppLaunch::Container { image, port } = config.launch.clone() {
+            if config.observe_http {
+                return Err(InstanceError::HealthCheckFailed(
+                    "Standby cannot launch HTTP replicas".into(),
+                ));
+            }
             return self
                 .spawn_container(app, instance, config, image, port)
                 .await;
@@ -221,21 +227,12 @@ impl Spawner {
             "http".into(),
         );
         instance.set_sdk_health(config.container_options.sdk);
-        let child = spawn_container_process(
-            config,
-            &image,
-            container_port,
-            host_port,
-            &env,
-            &config.secrets,
-            &instance,
-        )
-        .map_err(InstanceError::SpawnError)?;
+        let container =
+            spawn_container_process(config, &image, container_port, host_port, &env, &instance)
+                .await
+                .map_err(|error| InstanceError::SpawnError(std::io::Error::other(error)))?;
 
-        instance.set_process(child);
-        instance.drain_pipes_keeping_startup_output();
-        instance.set_port(host_port);
-        app.set_instance_state(&instance, InstanceState::Starting);
+        Self::attach_http(app, &instance, &container, true).await;
 
         let _ = app
             .instance_tx

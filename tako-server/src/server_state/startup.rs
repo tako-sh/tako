@@ -249,6 +249,7 @@ impl ServerState {
             drain_activity,
             standby_lock: parking_lot::Mutex::new(standby_lock),
             drain_observer_started: AtomicBool::new(false),
+            retiring: AtomicBool::new(false),
             proxy_requests,
             server_mode: AsyncRwLock::new(server_mode),
             databases,

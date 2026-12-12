@@ -892,15 +892,40 @@ case "$action" in
       systemctl stop tako-server tako-server-standby
       systemctl disable tako-server tako-server-standby 2>/dev/null || true
       if [ -f /etc/systemd/system/tako-podman-runtime.service ]; then
-        # The bridge belongs to the rootless account. Prune only unused
-        # networks with our reserved ownership label and never touch volumes.
+        # Detached containers outlive the server. Run cleanup as their owner
+        # before stopping the user runtime, even after a reboot or failed start.
         tako_uid="$(id -u "$tako_user")"
         runtime_dir="/run/user/$tako_uid"
-        if [ -d "$runtime_dir" ]; then
-          runuser -u "$tako_user" -- env XDG_RUNTIME_DIR="$runtime_dir" \
-            DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" \
-            podman network prune --force --filter=label=sh.tako.network
-        fi
+        systemctl start "user@$tako_uid.service"
+        runuser -u "$tako_user" -- env XDG_RUNTIME_DIR="$runtime_dir" \
+          DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" \
+          /usr/bin/python3 -I - <<'RESET_PODMAN'
+import json
+import subprocess
+
+def podman(*args):
+    return subprocess.check_output(['podman', *args], text=True)
+
+def batches(ids):
+    for start in range(0, len(ids), 128):
+        yield ids[start:start + 128]
+
+containers = podman('ps', '--all', '--quiet', '--no-trunc', '--filter=label=sh.tako.managed=true')
+for ids in batches(containers.split()):
+    podman('container', 'rm', '--force', '--ignore', '--', *ids)
+
+# Secret listing lacks labels. Inspect metadata only, including orphaned
+# secrets from interrupted creates. Never remove by name or prefix.
+for ids in batches(podman('secret', 'ls', '--quiet').split()):
+    metadata = json.loads(podman('secret', 'inspect', '--', *ids))
+    owned = [s['ID'] for s in metadata if (s['Spec'].get('Labels') or {}).get('sh.tako.managed') == 'true']
+    if owned:
+        podman('secret', 'rm', '--ignore', '--', *owned)
+
+# Only unused Tako bridges. Preserve named volumes and unrelated resources.
+for label in ('sh.tako.network', 'sh.tako.compose.project'):
+    podman('network', 'prune', '--force', '--filter=label=' + label)
+RESET_PODMAN
         systemctl stop tako-podman-runtime.service
         if [ "$action" = implode ]; then
           rm -f "/etc/systemd/system/user@$tako_uid.service.d/60-tako-podman.conf"
@@ -1491,7 +1516,13 @@ install_podman_runtime() {
   if need_cmd apt-get && [ "$SERVICE_MANAGER" = systemd ] && [ ! -e /usr/lib/systemd/user/dbus.socket ]; then
     set -- "$@" dbus-user-session
   fi
+  if [ "$SERVICE_MANAGER" = systemd ] && ! need_cmd runuser; then set -- "$@" util-linux; fi
   if [ "$#" -gt 0 ]; then install_pkgs "$@"; fi
+  if [ "$SERVICE_MANAGER" = systemd ]; then
+    for dependency in systemd-run runuser; do
+      need_cmd "$dependency" || { echo "error: missing rootless Podman dependency: $dependency" >&2; exit 1; }
+    done
+  fi
   for dependency in podman crun "$podman_network_helper" newuidmap newgidmap; do
     need_cmd "$dependency" || { echo "error: missing rootless Podman dependency: $dependency" >&2; exit 1; }
   done
@@ -2225,6 +2256,8 @@ Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
 Delegate=yes
 TimeoutStartSec=60s
 ExecStartPre=/usr/local/libexec/tako/check-podman
+# Verify the user manager accepts scopes from a system service before deploy.
+ExecStartPre=systemd-run --user --scope --quiet --collect -- /usr/bin/true
 # Keep Podman's pause process alive for CLI calls from the capability-bounded server.
 ExecStart=podman unshare --rootless-netns nft list tables
 EOF
@@ -2252,6 +2285,7 @@ NoNewPrivileges=false
 SupplementaryGroups=tako-app
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+Environment=TAKO_PODMAN_USER_SCOPE=1
 Delegate=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
@@ -2288,6 +2322,7 @@ NoNewPrivileges=false
 SupplementaryGroups=tako-app
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+Environment=TAKO_PODMAN_USER_SCOPE=1
 Delegate=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
@@ -2333,7 +2368,7 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
     echo 'This server is already enrolled. Using its existing network membership.'
     systemctl enable tako-server
     if systemctl is-active --quiet tako-server; then
-      # Restart also replaces children started under the previous security policy.
+      # Leave the independent Podman runtime and existing user scopes running.
       echo "Restarting tako-server service"
       systemctl restart tako-server
       echo "OK tako-server restarted with updated service settings"

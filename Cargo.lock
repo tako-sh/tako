@@ -7478,6 +7478,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "cron",
+ "hex",
  "libc",
  "nanoid",
  "parking_lot 0.13.0",
@@ -7486,6 +7487,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tako-compose",
  "tako-core",
  "tako-db",

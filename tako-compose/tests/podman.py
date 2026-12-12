@@ -9,6 +9,15 @@ from pathlib import Path
 root = Path(__file__).parent
 args = sys.argv[1:]
 assert "TOKEN" not in os.environ
+if Path(__file__).name == "systemd-run":
+    assert "TAKO_PODMAN_USER_SCOPE" not in os.environ
+    assert args == ["--user", "--scope", "--quiet", "--collect", "--",
+                    "podman", "container", "start", "--", "b" * 64]
+    if (root / "deny-scope").exists():
+        sys.exit("user scope unavailable")
+    with (root / "scopes").open("a") as scopes:
+        print(args[-1], file=scopes)
+    os.execvp("podman", args[5:])
 with (root / "events").open("a") as events:
     print(*args, file=events)
 image = "a" * 64

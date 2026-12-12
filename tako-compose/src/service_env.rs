@@ -42,7 +42,7 @@ pub async fn remove_container(name: &str, grace_seconds: u64) -> io::Result<()> 
     .await
 }
 
-async fn cleanup(args: &[&str], deadline: Duration) -> io::Result<()> {
+pub(crate) async fn cleanup(args: &[&str], deadline: Duration) -> io::Result<()> {
     let mut command = podman_command();
     command
         .args(args)
@@ -161,7 +161,14 @@ impl ServiceEnv {
         let result = async {
             for (key, value) in &self.secrets {
                 confidential(
-                    &["secret", "create", "--replace", key, "-"],
+                    &[
+                        "secret",
+                        "create",
+                        "--replace",
+                        "--label=sh.tako.managed=true",
+                        key,
+                        "-",
+                    ],
                     value.as_bytes(),
                 )
                 .await?;
@@ -173,9 +180,7 @@ impl ServiceEnv {
                 .map_err(|_| "Invalid Podman create output")?
                 .trim()
                 .to_owned();
-            if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
-                return Err("Invalid Podman container ID".to_string());
-            }
+            crate::detached::validate_id(&id).map_err(|e| e.to_string())?;
             Ok(id)
         }
         .await;
@@ -194,16 +199,30 @@ pub(crate) async fn remove_secrets(
     project: &str,
     container: &crate::ServiceContainer,
 ) -> Result<(), String> {
-    if container.secret_count == 0 {
+    remove_generation_secrets(
+        project,
+        &format!("{project}-{}", container.generation),
+        container.secret_count,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) async fn remove_generation_secrets(
+    project: &str,
+    generation: &str,
+    count: u16,
+) -> io::Result<()> {
+    if count == 0 {
         return Ok(());
     }
-    let hash = digest(&format!("{project}-{}", container.generation));
-    let names = (0..container.secret_count)
+    let hash = digest(generation);
+    let names = (0..count)
         .map(|i| format!("{project}-{hash}-{i}"))
         .collect::<Vec<_>>();
     let mut args = vec!["secret", "rm", "--ignore"];
     args.extend(names.iter().map(String::as_str));
-    cleanup(&args, TIMEOUT).await.map_err(|e| e.to_string())
+    cleanup(&args, TIMEOUT).await
 }
 
 async fn confidential(args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
@@ -227,11 +246,28 @@ async fn confidential(args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
     .map_err(|e| e.to_string())?;
     if !result.status.is_some_and(|s| s.success()) {
         return Err(format!(
-            "Podman {} failed or timed out while preparing a Compose container",
+            "Podman {} failed or timed out while preparing a container",
             args[0]
         ));
     }
     Ok(result.stdout)
+}
+
+/// The mount is readable by the image USER, while its parent stays private
+/// to the service account. Never expose a sibling identity file in the bind.
+pub(crate) fn bootstrap_mount(directory: &Path, value: &str) -> io::Result<String> {
+    let path = directory.join("bootstrap.json");
+    let source = path
+        .to_str()
+        .filter(|s| path.is_absolute() && !s.contains([',', '\n', '\r']))
+        .ok_or_else(|| io::Error::other("Invalid bootstrap mount path"))?;
+    std::fs::write(&path, value)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))?;
+    Ok(crate::service::bind_mount_arg(
+        source,
+        CONTAINER_BOOTSTRAP_PATH,
+        true,
+    ))
 }
 
 /// Build a sanitized `podman run` command for a process supervised by the
@@ -242,7 +278,6 @@ async fn confidential(args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
 pub fn attached_command(
     args: &[impl AsRef<std::ffi::OsStr>],
     env: &HashMap<String, String>,
-    replica_name: Option<&str>,
 ) -> io::Result<(Command, Option<tempfile::TempDir>)> {
     #[cfg(target_os = "linux")]
     let root = std::env::var_os("XDG_RUNTIME_DIR")
@@ -251,7 +286,7 @@ pub fn attached_command(
     #[cfg(not(target_os = "linux"))]
     let root = std::env::temp_dir();
     let mut cmd = podman_command();
-    let guard = configure_attached(&mut cmd, args, env, replica_name, &root)?;
+    let guard = configure_attached(&mut cmd, args, env, &root)?;
     Ok((cmd, guard))
 }
 
@@ -259,7 +294,6 @@ fn configure_attached(
     cmd: &mut Command,
     args: &[impl AsRef<std::ffi::OsStr>],
     env: &HashMap<String, String>,
-    replica_name: Option<&str>,
     root: &Path,
 ) -> io::Result<Option<tempfile::TempDir>> {
     let run = args
@@ -268,9 +302,6 @@ fn configure_attached(
         .position(|arg| arg.as_ref() == "run")
         .ok_or_else(|| io::Error::other("Missing Podman run command"))?;
     cmd.args(&args[..=run]);
-    if let Some(name) = replica_name {
-        cmd.arg(format!("--name={name}"));
-    }
     let mut file = tempfile::tempfile()?;
     let mut bootstrap = None;
     for (key, value) in env {
@@ -311,18 +342,7 @@ fn configure_attached(
                     .prefix("tako-bootstrap-")
                     .permissions(std::fs::Permissions::from_mode(0o700))
                     .tempdir_in(root)?;
-                let path = directory.path().join("bootstrap.json");
-                std::fs::write(&path, value)?;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))?;
-                let source = path
-                    .to_str()
-                    .filter(|s| path.is_absolute() && !s.contains([',', '\n', '\r']))
-                    .ok_or_else(|| io::Error::other("Invalid bootstrap mount path"))?;
-                cmd.arg(crate::service::bind_mount_arg(
-                    source,
-                    CONTAINER_BOOTSTRAP_PATH,
-                    true,
-                ));
+                cmd.arg(bootstrap_mount(directory.path(), value)?);
                 writeln!(file, "{key}={CONTAINER_BOOTSTRAP_MARKER}")?;
                 bootstrap = Some(directory);
             }
@@ -359,40 +379,10 @@ mod tests {
             } else {
                 assert!(!managed.unwrap_err().contains(value));
                 let attached =
-                    attached_command(&["run"], &HashMap::from([(key.into(), value.into())]), None);
+                    attached_command(&["run"], &HashMap::from([(key.into(), value.into())]));
                 assert!(attached.is_err());
             }
         }
-    }
-
-    #[test]
-    fn worker_name_is_scoped_to_the_attached_replica() {
-        let (command, _) = attached_command(
-            &["--runtime=crun", "run", "--rm", "--", "image", "run"],
-            &HashMap::new(),
-            Some("worker-123"),
-        )
-        .unwrap();
-        let argv: Vec<_> = command
-            .as_std()
-            .get_args()
-            .map(|s| s.to_string_lossy())
-            .collect();
-        assert_eq!(
-            argv,
-            [
-                "--runtime=crun",
-                "run",
-                "--name=worker-123",
-                "--rm",
-                "--",
-                "image",
-                "run"
-            ]
-        );
-        assert!(
-            attached_command(&["--", "image", "run"], &HashMap::new(), Some("worker-123")).is_err()
-        );
     }
 
     #[tokio::test]
@@ -406,7 +396,7 @@ mod tests {
         let mut cmd = Command::new("sh");
         let args = ["-c", "cat", "run"];
         assert!(
-            configure_attached(&mut cmd, &args, &env, None, tmp.path())
+            configure_attached(&mut cmd, &args, &env, tmp.path())
                 .unwrap()
                 .is_none()
         );
@@ -444,7 +434,6 @@ mod tests {
                     &mut cmd,
                     &args,
                     &HashMap::from([(key.into(), "foo\nbar".into())]),
-                    None,
                     tmp.path()
                 )
                 .is_err()
@@ -455,7 +444,6 @@ mod tests {
                 &mut cmd,
                 &args,
                 &HashMap::from([("APP_KEY".into(), "x".repeat(128 * 1024))]),
-                None,
                 tmp.path()
             )
             .is_err()
@@ -463,60 +451,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn podman_mounts_large_bootstraps_privately_for_every_role() {
+    async fn podman_mounts_large_hook_bootstraps_privately() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempdir().unwrap();
         let data =
             serde_json::json!({"token":"private-token","secrets":{"KEY":"界".repeat(65_536)}})
                 .to_string();
         let env = HashMap::from([("TAKO_BOOTSTRAP_DATA".into(), data.clone())]);
-        for role in ["http", "worker", "hook"] {
-            let mut cmd = Command::new("sh");
-            // Simulate Podman reading the env file. execve itself would fail
-            // if the large payload reached this child as an environment entry.
-            let args = [
-                "-c",
-                "cat",
-                "--runtime=crun",
-                "run",
-                "--env-file=/dev/stdin",
-                "image",
-                role,
-            ];
-            let dir = configure_attached(&mut cmd, &args, &env, None, tmp.path())
-                .unwrap()
-                .unwrap();
-            let source = dir.path().join("bootstrap.json");
-            assert_eq!(std::fs::read_to_string(&source).unwrap(), data);
-            assert_eq!(
-                dir.path().metadata().unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-            assert_eq!(
-                source.metadata().unwrap().permissions().mode() & 0o777,
-                0o444
-            );
-            assert_eq!(cmd.as_std().get_envs().count(), 0);
-            let argv: Vec<_> = cmd.as_std().get_args().collect();
-            assert_eq!(
-                argv[4],
-                std::ffi::OsStr::new(&format!(
-                    "--mount=type=bind,source={},target=/run/tako-bootstrap.json,ro",
-                    source.display()
-                ))
-            );
-            assert!(
-                argv.iter()
-                    .all(|arg| !arg.to_string_lossy().contains("private-token"))
-            );
-            let result = cmd.output().await.unwrap();
-            assert!(result.status.success());
-            assert_eq!(
-                result.stdout,
-                b"TAKO_BOOTSTRAP_DATA=file:/run/tako-bootstrap.json\n"
-            );
-            drop(dir);
-            assert!(!source.exists());
-        }
+
+        let mut cmd = Command::new("sh");
+        // Simulate Podman reading the env file. execve itself would fail
+        // if the large payload reached this child as an environment entry.
+        let args = [
+            "-c",
+            "cat",
+            "--runtime=crun",
+            "run",
+            "--env-file=/dev/stdin",
+            "image",
+            "hook",
+        ];
+        let dir = configure_attached(&mut cmd, &args, &env, tmp.path())
+            .unwrap()
+            .unwrap();
+        let source = dir.path().join("bootstrap.json");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), data);
+        assert_eq!(
+            dir.path().metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            source.metadata().unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        assert_eq!(cmd.as_std().get_envs().count(), 0);
+        let argv: Vec<_> = cmd.as_std().get_args().collect();
+        assert_eq!(
+            argv[4],
+            std::ffi::OsStr::new(&format!(
+                "--mount=type=bind,source={},target=/run/tako-bootstrap.json,ro",
+                source.display()
+            ))
+        );
+        assert!(
+            argv.iter()
+                .all(|arg| !arg.to_string_lossy().contains("private-token"))
+        );
+        let result = cmd.output().await.unwrap();
+        assert!(result.status.success());
+        assert_eq!(
+            result.stdout,
+            b"TAKO_BOOTSTRAP_DATA=file:/run/tako-bootstrap.json\n"
+        );
+        drop(dir);
+        assert!(!source.exists());
     }
 }
