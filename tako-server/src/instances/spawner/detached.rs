@@ -99,7 +99,6 @@ impl Spawner {
             if matches!(health, Ok(Ok(()))) {
                 instance.own_http_container(!config.observe_http);
                 instance.finish_startup_output();
-                app.set_instance_state(&instance, InstanceState::Healthy);
                 crate::metrics::set_instance_health(&app.name(), &instance.id, true);
                 accepted += 1;
             } else {
@@ -163,6 +162,108 @@ mod tests {
         assert!(adoptable(&replica, &config));
         replica.instance_id.clear();
         assert!(!adoptable(&replica, &config));
+    }
+
+    async fn awaiting_sdk() -> (AppConfig, App, Arc<Instance>, tokio::net::TcpListener) {
+        let (mut config, mut replica) = committed();
+        config.apply_internal_defaults();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        replica.port = listener.local_addr().unwrap().port();
+        let (tx, _) = tokio::sync::mpsc::channel(2);
+        let app = App::new(
+            config.clone(),
+            tx,
+            crate::instances::logger::noop_log_handle(),
+        );
+        let instance = app.adopt_http_instance(&replica.instance_id, replica.token.clone());
+        instance.attach_container(&replica, false);
+        (config, app, instance, listener)
+    }
+
+    #[tokio::test]
+    async fn startup_interrupts_blocked_probe_on_exit_removal_or_drain() {
+        use std::os::unix::process::ExitStatusExt;
+        for event in ["exit", "removal", "drain"] {
+            let (config, app, instance, listener) = awaiting_sdk().await;
+            let spawner = Spawner::new();
+            let wait = spawner.wait_for_new_container(&app, instance.clone(), &config);
+            tokio::pin!(wait);
+            let (_stalled, _) = tokio::select! {
+                result = &mut wait => panic!("unexpected startup result: {result:?}"),
+                accepted = listener.accept() => accepted.unwrap(),
+            };
+            match event {
+                "exit" => instance.note_exit(std::process::ExitStatus::from_raw(17 << 8)),
+                "removal" => {
+                    app.remove_instance(&instance.id);
+                }
+                _ => spawner.readiness.suspend(),
+            }
+            // No pending read timeout or retry interval should be required.
+            let std::task::Poll::Ready(Err(error)) = futures_util::poll!(&mut wait) else {
+                panic!("startup failed to wake immediately on {event}");
+            };
+            assert!(error.to_string().contains(if event == "exit" {
+                "exit code 17"
+            } else {
+                "cancelled"
+            }));
+            assert_eq!(app.healthy_instance_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_startup_retries_stale_responses_and_measures_detection_delay() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        use tokio::time::Instant;
+
+        let (config, app, instance, listener) = awaiting_sdk().await;
+        let spawner = Spawner::new();
+        let startup = spawner.wait_for_new_container(&app, instance.clone(), &config);
+        let server = async {
+            let mut attempts = 0;
+            let ready_at = Instant::now() + Duration::from_millis(8);
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = tokio::io::BufReader::new(&mut socket).lines();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                attempts += 1;
+                let ready = attempts > 1 && Instant::now() >= ready_at;
+                let token = if ready {
+                    instance.internal_token()
+                } else {
+                    "stale"
+                };
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nX-Tako-Internal-Token: {token}\r\n\r\n")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                if ready {
+                    break (ready_at, attempts);
+                }
+            }
+        };
+        let (result, (ready_at, attempts)) = timeout(Duration::from_secs(3), async {
+            tokio::join!(startup, server)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        eprintln!(
+            "Authenticated SDK ready-to-detected delay {:?} ({attempts} attempts)",
+            ready_at.elapsed()
+        );
+        assert!(attempts >= 2);
+        assert_eq!(app.healthy_instance_count(), 1);
     }
 
     #[tokio::test]

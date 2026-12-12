@@ -193,13 +193,21 @@ impl ServerState {
         self.app_manager.clone()
     }
 
+    pub(crate) fn signal_drain(&self) {
+        // A persisted drain stays set until restoration succeeds. Subsequent
+        // observations must not cancel the resume operation's new launches.
+        if !self.drain_requested.swap(true, Ordering::AcqRel) {
+            self.app_manager.spawner().readiness.suspend();
+        }
+    }
+
     pub fn is_draining(&self) -> bool {
         if self.retiring.load(Ordering::Acquire) {
             return true;
         }
         match self.state_store.drain_requested() {
             Ok(true) => {
-                self.drain_requested.store(true, Ordering::Release);
+                self.signal_drain();
                 true
             }
             Ok(false) => self.drain_requested.load(Ordering::Acquire),
@@ -285,6 +293,7 @@ impl ServerState {
     pub(crate) async fn shutdown_runtime(&self) {
         tracing::info!("Shutting down managed app runtime");
         self.retiring.store(true, Ordering::Release);
+        self.app_manager.spawner().readiness.suspend();
         self.workflows.detach_workers();
         // Prevent replacements racing with the snapshot. The shared drain
         // flag stays untouched because the successor is already serving.

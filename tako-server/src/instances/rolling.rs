@@ -13,8 +13,6 @@ pub struct RollingUpdateConfig {
     /// How long a newly healthy batch must remain healthy before old instances
     /// are drained.
     pub health_stability_window: Duration,
-    /// Poll interval while checking rollout health stability.
-    pub health_stability_check_interval: Duration,
     /// How long to wait for an old instance to drain
     pub drain_timeout: Duration,
     /// How many instances to update at once
@@ -26,7 +24,6 @@ impl Default for RollingUpdateConfig {
         Self {
             health_timeout: Duration::from_secs(30),
             health_stability_window: Duration::from_secs(8),
-            health_stability_check_interval: Duration::from_millis(100),
             drain_timeout: Duration::from_secs(30),
             batch_size: 1,
         }
@@ -262,19 +259,26 @@ impl RollingUpdater {
 
     /// Wait for an instance to become healthy
     async fn wait_for_healthy(&self, instance: &Instance) -> Result<(), InstanceError> {
-        let mut interval = tokio::time::interval(Duration::from_millis(100));
-
         loop {
-            interval.tick().await;
-
+            let changed = instance.lifecycle_changed();
+            if instance.stopping() || instance.container_exit().is_some() {
+                return Err(InstanceError::HealthCheckFailed(
+                    "Instance stopped during startup".into(),
+                ));
+            }
             match instance.state() {
                 InstanceState::Healthy => return Ok(()),
-                InstanceState::Stopped | InstanceState::Unhealthy => {
+                InstanceState::Stopped | InstanceState::Unhealthy | InstanceState::Draining => {
                     return Err(InstanceError::HealthCheckFailed(
                         "Instance became unhealthy during startup".to_string(),
                     ));
                 }
-                _ => continue, // Still starting/ready
+                _ => tokio::select! {
+                    _ = self.spawner.readiness.cancelled() => return Err(InstanceError::HealthCheckFailed(
+                        "Instance startup cancelled".into(),
+                    )),
+                    _ = changed => {},
+                },
             }
         }
     }
@@ -291,34 +295,32 @@ impl RollingUpdater {
         }
 
         let deadline = tokio::time::Instant::now() + self.config.health_stability_window;
-        let check_interval = self
-            .config
-            .health_stability_check_interval
-            .max(Duration::from_millis(1));
-        loop {
-            for instance in instances {
-                match instance.state() {
-                    InstanceState::Healthy => {}
-                    InstanceState::Stopped | InstanceState::Unhealthy => {
-                        return Err(InstanceError::HealthCheckFailed(format!(
-                            "Instance became {} during rollout stability check",
-                            instance.state()
-                        )));
-                    }
-                    state => {
-                        return Err(InstanceError::HealthCheckFailed(format!(
-                            "Instance left healthy state during rollout stability check: {state}"
-                        )));
-                    }
-                }
+        // Subscribe before checking the batch. A transition away from Healthy
+        // invalidates stability even when a replica recovers before we wake.
+        let changes = instances
+            .iter()
+            .map(|instance| Box::pin(instance.lifecycle_changed()));
+        let changed = futures_util::future::select_all(changes);
+        for instance in instances {
+            if instance.state() != InstanceState::Healthy
+                || instance.stopping()
+                || instance.container_exit().is_some()
+            {
+                return Err(InstanceError::HealthCheckFailed(format!(
+                    "Instance {} not healthy during rollout stability check",
+                    instance.id
+                )));
             }
-
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Ok(());
-            }
-
-            tokio::time::sleep((deadline - now).min(check_interval)).await;
+        }
+        tokio::select! {
+            biased;
+            _ = self.spawner.readiness.cancelled() => Err(InstanceError::HealthCheckFailed(
+                "Rollout stability check cancelled".into()
+            )),
+            (_, index, _) = changed => Err(InstanceError::HealthCheckFailed(format!(
+                "Instance {} changed during rollout stability check", instances[index].id
+            ))),
+            _ = tokio::time::sleep_until(deadline) => Ok(()),
         }
     }
 
@@ -401,10 +403,6 @@ mod tests {
         let config = RollingUpdateConfig::default();
         assert_eq!(config.health_timeout, Duration::from_secs(30));
         assert_eq!(config.health_stability_window, Duration::from_secs(8));
-        assert_eq!(
-            config.health_stability_check_interval,
-            Duration::from_millis(100)
-        );
         assert_eq!(config.drain_timeout, Duration::from_secs(30));
         assert_eq!(config.batch_size, 1);
     }
@@ -437,16 +435,11 @@ mod tests {
         let config = RollingUpdateConfig {
             health_timeout: Duration::from_secs(60),
             health_stability_window: Duration::from_secs(4),
-            health_stability_check_interval: Duration::from_millis(200),
             drain_timeout: Duration::from_secs(10),
             batch_size: 2,
         };
         assert_eq!(config.health_timeout, Duration::from_secs(60));
         assert_eq!(config.health_stability_window, Duration::from_secs(4));
-        assert_eq!(
-            config.health_stability_check_interval,
-            Duration::from_millis(200)
-        );
         assert_eq!(config.drain_timeout, Duration::from_secs(10));
         assert_eq!(config.batch_size, 2);
     }
@@ -535,6 +528,25 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn stability_rejects_transient_loss_between_observations() {
+        let app = create_test_app("unstable");
+        let instances = [app.allocate_instance(), app.allocate_instance()];
+        for instance in &instances {
+            instance.set_state(InstanceState::Healthy);
+        }
+        let updater = RollingUpdater::new(Arc::new(Spawner::new()), RollingUpdateConfig::default());
+        let wait = updater.wait_for_stable_health(&instances);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        instances[1].set_state(InstanceState::Unhealthy);
+        instances[1].set_state(InstanceState::Healthy);
+        assert!(matches!(
+            futures_util::poll!(&mut wait),
+            std::task::Poll::Ready(Err(_))
+        ));
+    }
+
     #[tokio::test]
     async fn stable_health_wait_succeeds_when_instance_stays_healthy() {
         let app = create_test_app("stable-app");
@@ -546,7 +558,6 @@ mod tests {
             spawner,
             RollingUpdateConfig {
                 health_stability_window: Duration::from_millis(50),
-                health_stability_check_interval: Duration::from_millis(10),
                 ..Default::default()
             },
         );
@@ -574,7 +585,6 @@ mod tests {
             spawner,
             RollingUpdateConfig {
                 health_stability_window: Duration::from_millis(200),
-                health_stability_check_interval: Duration::from_millis(10),
                 ..Default::default()
             },
         );
@@ -784,7 +794,6 @@ mod tests {
         let config = RollingUpdateConfig {
             health_timeout: Duration::from_secs(45),
             health_stability_window: Duration::from_secs(3),
-            health_stability_check_interval: Duration::from_millis(250),
             drain_timeout: Duration::from_secs(15),
             batch_size: 3,
         };

@@ -89,6 +89,8 @@ pub struct Instance {
     pid: AtomicU32,
     /// Current state
     state: AtomicU8,
+    lifecycle: tokio::sync::Notify,
+    stopping: AtomicBool,
     /// Set once the instance has been healthy; tells a crash from a failed start.
     was_healthy: AtomicBool,
     /// Exit status and wall-clock time of the process, where its exit was observed.
@@ -159,6 +161,8 @@ impl Instance {
             terminate_at: RwLock::new(None),
             pid: AtomicU32::new(0),
             state: AtomicU8::new(encode_instance_state(InstanceState::Starting)),
+            lifecycle: tokio::sync::Notify::new(),
+            stopping: AtomicBool::new(false),
             was_healthy: AtomicBool::new(false),
             observed_exit: RwLock::new(None),
             started_at: RwLock::new(None),
@@ -183,7 +187,25 @@ impl Instance {
         }
         let encoded = encode_instance_state(state);
         let previous = self.state.swap(encoded, Ordering::AcqRel);
+        if encoded != previous {
+            self.lifecycle.notify_waiters();
+        }
         decode_instance_state(previous)
+    }
+
+    /// Register before reading state so even a transition before the first
+    /// poll wakes the waiter. A notification never authorizes routing.
+    pub(super) fn lifecycle_changed(&self) -> impl Future<Output = ()> {
+        self.lifecycle.notified()
+    }
+
+    pub(super) fn cancel_startup(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.lifecycle.notify_waiters();
+    }
+
+    pub(super) fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
     }
 
     /// Describe the loss of this instance for status reporting. Call before
@@ -455,10 +477,11 @@ impl Instance {
 
     /// Keep the first exit this server observed without having stopped the
     /// process itself.
-    fn note_exit(&self, status: std::process::ExitStatus) {
+    pub(super) fn note_exit(&self, status: std::process::ExitStatus) {
         self.observed_exit
             .write()
             .get_or_insert((status, now_unix_millis()));
+        self.lifecycle.notify_waiters();
     }
 
     /// Check if process is still running
@@ -550,6 +573,7 @@ impl Instance {
     }
 
     pub(super) async fn kill_with_grace(&self, grace: Duration) -> Result<(), std::io::Error> {
+        self.cancel_startup();
         let _guard = self.stop_lock.lock().await;
         let compose = self.compose.read().clone();
         if let Some(compose) = compose {

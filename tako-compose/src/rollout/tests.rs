@@ -1425,3 +1425,31 @@ services:
     pending.rollback().await.unwrap();
     assert!(original.container_healthy(&web.id).await.unwrap());
 }
+
+#[test]
+fn startup_backoff_is_bounded_and_nonzero() {
+    let mut backoff = ReadinessBackoff::new(Duration::from_millis(64));
+    for delay in [1, 2, 4, 8, 16, 32, 64, 64, 64] {
+        assert_eq!(backoff.next_delay(), Duration::from_millis(delay));
+    }
+}
+
+#[tokio::test]
+async fn suspended_readiness_interrupts_checks_and_allows_resume() {
+    let gate = ReadinessGate::default();
+    let close = gate.clone();
+    let pending = gate.check(std::future::pending::<Result<(), String>>());
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("check unexpectedly finished"),
+        _ = std::future::ready(()) => close.suspend(),
+    }
+    let result = tokio::time::timeout(Duration::from_secs(1), pending)
+        .await
+        .unwrap();
+    assert!(result.unwrap_err().contains("cancelled"));
+    assert!(gate.check(async { Ok(()) }).await.is_err());
+    gate.resume();
+    assert!(gate.check(async { Ok(()) }).await.is_ok());
+}

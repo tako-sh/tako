@@ -192,10 +192,18 @@ impl App {
         state: InstanceState,
     ) -> bool {
         let _transition = self.instance_transitions.lock();
-        if matches!(
-            instance.state(),
-            InstanceState::Draining | InstanceState::Stopped
-        ) {
+        // A probe may finish after removal or replacement under a reused ID.
+        // Only the exact replica that started the check can become routable.
+        if instance.stopping()
+            || !self
+                .get_instance(&instance.id)
+                .is_some_and(|current| Arc::ptr_eq(&current, instance))
+            || (state == InstanceState::Healthy && instance.container_exit().is_some())
+            || matches!(
+                instance.state(),
+                InstanceState::Draining | InstanceState::Stopped
+            )
+        {
             return false;
         }
         self.set_instance_state_locked(instance, state);
@@ -260,7 +268,10 @@ impl App {
         let _transition = self.instance_transitions.lock();
         for instance in candidates {
             let state = instance.state();
-            if state != InstanceState::Healthy {
+            if state != InstanceState::Healthy
+                || instance.stopping()
+                || instance.container_exit().is_some()
+            {
                 return Err(format!(
                     "Health check failed: Instance {} became {state} before rollout cutover",
                     instance.id
@@ -467,8 +478,10 @@ impl App {
 
     /// Remove an instance
     pub fn remove_instance(&self, id: &str) -> Option<Arc<Instance>> {
+        let _transition = self.instance_transitions.lock();
         let removed = self.instances.remove(id).map(|(_, v)| v);
-        if removed.is_some() {
+        if let Some(instance) = &removed {
+            instance.cancel_startup();
             self.routing_suppressed_instances.write().remove(id);
             self.remove_healthy_instance(id);
         }

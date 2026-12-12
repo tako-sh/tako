@@ -65,6 +65,7 @@ impl crate::ServerState {
             Ok(rollout) => rollout,
             Err(error) => return Response::error(error),
         };
+        rollout.set_readiness_gate(self.app_manager.spawner().readiness.clone());
         let replicas = rollout.replicas();
         config.min_instances = runtime.ingress_count(&replicas);
         config
@@ -227,7 +228,7 @@ impl crate::ServerState {
                     recovery = self
                         .app_manager
                         .spawner()
-                        .reconcile_compose(&app, false)
+                        .restore_previous_compose(&app)
                         .await
                         .map_err(|e| e.to_string());
                 }

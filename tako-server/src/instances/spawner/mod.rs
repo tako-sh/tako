@@ -25,12 +25,14 @@ use tokio::time::timeout;
 pub struct Spawner {
     /// Server data directory used to derive app cgroup paths.
     data_dir: PathBuf,
+    pub(crate) readiness: tako_compose::ReadinessGate,
 }
 
 impl Spawner {
     pub fn new() -> Self {
         Self {
             data_dir: PathBuf::new(),
+            readiness: tako_compose::ReadinessGate::default(),
         }
     }
 
@@ -209,6 +211,9 @@ impl Spawner {
         image: String,
         container_port: u16,
     ) -> Result<(), InstanceError> {
+        if self.readiness.suspended() {
+            return Err(readiness_cancelled());
+        }
         let app_name = config.deployment_id();
         crate::container_runtime::ensure_release_image(
             &self.data_dir,
@@ -244,12 +249,11 @@ impl Spawner {
 
         match timeout(
             config.startup_timeout,
-            wait_for_container_health(app, instance.clone(), config),
+            self.wait_for_new_container(app, instance.clone(), config),
         )
         .await
         {
             Ok(Ok(())) => {
-                app.set_instance_state(&instance, InstanceState::Healthy);
                 instance.finish_startup_output();
                 let _ = app
                     .instance_tx
@@ -271,6 +275,21 @@ impl Spawner {
                 let _ = instance.kill().await;
                 Err(InstanceError::StartupTimeoutWithDetail(detail))
             }
+        }
+    }
+
+    // Cancellation of a fresh launch rolls back its candidate. Adoption of
+    // an existing healthy generation remains independent of local retirement.
+    async fn wait_for_new_container(
+        &self,
+        app: &App,
+        instance: Arc<Instance>,
+        config: &AppConfig,
+    ) -> Result<(), InstanceError> {
+        tokio::select! {
+            biased;
+            _ = self.readiness.cancelled() => Err(readiness_cancelled()),
+            result = wait_for_container_health(app, instance, config) => result,
         }
     }
 
@@ -326,37 +345,63 @@ fn allocate_loopback_port() -> std::io::Result<u16> {
     Ok(port)
 }
 
+fn readiness_cancelled() -> InstanceError {
+    InstanceError::HealthCheckFailed("Instance startup cancelled".into())
+}
+
 async fn wait_for_container_health(
     app: &App,
     instance: Arc<Instance>,
-    config: &super::AppConfig,
+    config: &AppConfig,
 ) -> Result<(), InstanceError> {
+    let mut retry = tako_compose::ReadinessBackoff::new(Duration::from_millis(64));
     loop {
+        let changed = instance.lifecycle_changed();
+        if instance.stopping() || instance.state() != InstanceState::Starting {
+            return Err(readiness_cancelled());
+        }
+        if !instance.is_alive().await {
+            return Err(InstanceError::HealthCheckFailed(
+                startup_exit_detail(instance.clone()).await,
+            ));
+        }
+        // A detached container can exit while HTTP is blocked, or the operator
+        // can withdraw the replica during backoff. Interrupt both immediately.
+        let check = async {
+            let healthy = if let Some(healthy) = instance.compose_healthy().await {
+                healthy
+            } else {
+                probe_endpoint_tcp(
+                    instance.endpoint().ok_or_else(|| {
+                        InstanceError::HealthCheckFailed("missing endpoint".into())
+                    })?,
+                    &config.health_check_path,
+                    &config.health_check_host,
+                    instance.health_token(),
+                    Duration::from_millis(500),
+                )
+                .await
+                .unwrap_or(false)
+            };
+            if !healthy {
+                tokio::time::sleep(retry.next_delay()).await;
+            }
+            Ok::<bool, InstanceError>(healthy)
+        };
+        tokio::select! {
+            biased;
+            _ = changed => continue,
+            result = check => if !result? { continue; },
+        }
         if !instance.is_alive().await {
             return Err(InstanceError::HealthCheckFailed(
                 startup_exit_detail(instance).await,
             ));
         }
-        let healthy = if let Some(healthy) = instance.compose_healthy().await {
-            healthy
-        } else {
-            probe_endpoint_tcp(
-                instance.endpoint().ok_or_else(|| {
-                    InstanceError::HealthCheckFailed("missing endpoint".to_string())
-                })?,
-                &config.health_check_path,
-                &config.health_check_host,
-                instance.health_token(),
-                Duration::from_millis(500),
-            )
-            .await
-            .unwrap_or(false)
-        };
-        if healthy {
-            app.set_instance_state(&instance, InstanceState::Ready);
-            return Ok(());
+        if !app.set_instance_health_state(&instance, InstanceState::Healthy) {
+            return Err(readiness_cancelled());
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        return Ok(());
     }
 }
 

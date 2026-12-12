@@ -560,6 +560,10 @@ async fn competing_operation_returns_without_waiting_under_local_management_lock
 async fn prelock_drain_persists_and_closes_gate_while_preparation_owns_management() {
     let (_dir, state) = fixture();
     let management = state.management_lock.lock().await;
+    let gate = state.app_manager.spawner().readiness.clone();
+    let cancel = gate.cancelled();
+    tokio::pin!(cancel);
+    assert!(futures_util::poll!(&mut cancel).is_pending());
     let response = tokio::time::timeout(
         Duration::from_millis(100),
         state.drain_server_before_management(0),
@@ -571,6 +575,7 @@ async fn prelock_drain_persists_and_closes_gate_while_preparation_owns_managemen
     assert!(state.state_store.drain_requested().unwrap());
     assert!(state.drain_flag().load(Ordering::Acquire));
     assert!(state.drain_activity.lock().is_some());
+    assert!(futures_util::poll!(&mut cancel).is_ready());
     // A preparation already admitted can finish unwinding before observer cleanup.
     let app = app(&state, "finishing-preparation");
     app.allocate_instance();

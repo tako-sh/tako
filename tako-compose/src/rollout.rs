@@ -8,6 +8,66 @@ use crate::engine::inspect_container;
 use crate::plan::Plan;
 use crate::{ComposeRuntime, DependencyCondition, ServiceContainer, UpdateOrder};
 
+/// Probe immediately, then back off between failed attempts. Engine inspections
+/// are substantially heavier than loopback HTTP, so callers choose the ceiling.
+pub struct ReadinessBackoff {
+    delay: Duration,
+    ceiling: Duration,
+}
+
+impl ReadinessBackoff {
+    pub fn new(ceiling: Duration) -> Self {
+        Self {
+            delay: Duration::from_millis(1),
+            ceiling: ceiling.max(Duration::from_millis(1)),
+        }
+    }
+
+    pub fn next_delay(&mut self) -> Duration {
+        let current = self.delay;
+        self.delay = current.saturating_mul(2).min(self.ceiling);
+        current
+    }
+}
+
+/// Shared by one server's production launches. Cancellation interrupts only
+/// readiness checks, leaving container creation, rollback and cleanup intact.
+#[derive(Clone)]
+pub struct ReadinessGate(tokio::sync::watch::Sender<bool>);
+
+impl Default for ReadinessGate {
+    fn default() -> Self {
+        Self(tokio::sync::watch::Sender::new(false))
+    }
+}
+
+impl ReadinessGate {
+    pub fn suspend(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn resume(&self) {
+        self.0.send_replace(false);
+    }
+
+    pub fn suspended(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub async fn cancelled(&self) {
+        let mut state = self.0.subscribe();
+        let _ = state.wait_for(|suspended| *suspended).await;
+    }
+
+    async fn check<T>(&self, check: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => Err("Compose readiness cancelled during server drain".into()),
+            result = check => result,
+        }
+    }
+}
+
 /// A pending production update. The caller owns commit/rollback; dropping this
 /// value does not delete containers. Durable server state and labels make an
 /// interrupted update recoverable without executing asynchronous work in Drop.
@@ -16,6 +76,7 @@ pub struct Rollout {
     plan: Plan,
     before: Vec<ServiceContainer>,
     selected: Vec<ServiceContainer>,
+    readiness: ReadinessGate,
 }
 
 /// Podman falls back to the image CMD when no arguments or explicit
@@ -127,11 +188,16 @@ impl ComposeRuntime {
             plan,
             before,
             selected: Vec::new(),
+            readiness: ReadinessGate::default(),
         })
     }
 }
 
 impl Rollout {
+    pub fn set_readiness_gate(&mut self, gate: ReadinessGate) {
+        self.readiness = gate;
+    }
+
     pub fn containers(&self) -> &[ServiceContainer] {
         &self.selected
     }
@@ -182,6 +248,9 @@ impl Rollout {
         }
         for service in &self.plan.services {
             for slot in 0..service.replicas {
+                if self.readiness.suspended() {
+                    return Err("Compose readiness cancelled during server drain".into());
+                }
                 let existing = self.runtime.containers().await?;
                 let matched = existing.iter().find(|c| {
                     c.service == service.name
@@ -201,7 +270,9 @@ impl Rollout {
                             continue;
                         }
                         for container in self.selected.iter().filter(|c| &c.service == dependency) {
-                            wait_ready(container, Some(*condition), Duration::ZERO).await?;
+                            self.readiness
+                                .check(wait_ready(container, Some(*condition), Duration::ZERO))
+                                .await?;
                         }
                     }
                 }
@@ -283,12 +354,16 @@ impl Rollout {
         // Observe replicas concurrently so a service's monitor window does not
         // grow with its desired replica count. Dropping the set cancels probes
         // before the caller rolls back any failed attempt.
-        while let Some(result) = readiness.join_next().await {
-            let (index, container) =
-                result.map_err(|e| format!("Compose readiness task failed: {e}"))?;
-            self.selected[index] = container?;
-        }
-        Ok(())
+        self.readiness
+            .check(async {
+                while let Some(result) = readiness.join_next().await {
+                    let (index, container) =
+                        result.map_err(|e| format!("Compose readiness task failed: {e}"))?;
+                    self.selected[index] = container?;
+                }
+                Ok(())
+            })
+            .await
     }
 
     /// Roll back only this attempt's changes. Unchanged containers are neither
@@ -482,6 +557,8 @@ async fn wait_ready(
     let started = Instant::now();
     let deadline = started + Duration::from_secs(120) + monitor;
     let mut ready_since = None;
+    let inspection_interval = Duration::from_millis(200);
+    let mut retry = ReadinessBackoff::new(inspection_interval);
     loop {
         let current = inspect_container(&container.id, false)
             .await?
@@ -554,7 +631,13 @@ async fn wait_ready(
                 current.service
             ));
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Keep the monitor window intact. Once healthy, inspect at the normal
+        // cadence and once more exactly at the end of the stability window.
+        let next = match ready_since {
+            Some(since) => (since + monitor).min(Instant::now() + inspection_interval),
+            None => Instant::now() + retry.next_delay(),
+        };
+        tokio::time::sleep_until(next.min(deadline)).await;
     }
 }
 

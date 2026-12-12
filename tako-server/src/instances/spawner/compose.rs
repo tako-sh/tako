@@ -1,6 +1,15 @@
 use super::*;
 
 impl Spawner {
+    /// A drain can interrupt a candidate. Finish restoring its predecessor
+    /// before releasing the deployment lock to the drain operation.
+    pub(crate) async fn restore_previous_compose(&self, app: &App) -> Result<(), InstanceError> {
+        Self::new()
+            .with_data_dir(self.data_dir.clone())
+            .reconcile_compose(app, false)
+            .await
+    }
+
     /// Reconcile the committed stack once, adopting every HTTP replica. Used
     /// at startup, after health failures, and to restore a failed deployment.
     pub(crate) async fn reconcile_compose(
@@ -15,6 +24,7 @@ impl Spawner {
             .begin_rollout()
             .await
             .map_err(InstanceError::HealthCheckFailed)?;
+        rollout.set_readiness_gate(self.readiness.clone());
         config.min_instances = runtime.ingress_count(&rollout.replicas());
         app.set_compose_desired_replicas(rollout.replicas());
         app.update_config(config.clone());
@@ -115,12 +125,11 @@ impl Spawner {
         instance.drain_pipes();
         match timeout(
             config.startup_timeout,
-            wait_for_container_health(app, instance.clone(), &config),
+            self.wait_for_new_container(app, instance.clone(), &config),
         )
         .await
         {
             Ok(Ok(())) => {
-                app.set_instance_state(&instance, InstanceState::Healthy);
                 let _ = app
                     .instance_tx
                     .send(InstanceEvent::Ready {

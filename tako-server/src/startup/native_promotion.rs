@@ -1,7 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tako_core::{AppState, InstanceState, UpgradeMode};
@@ -75,7 +74,7 @@ async fn promote(state: Arc<ServerState>, startup_exe: Option<PathBuf>) -> Resul
     }
     reject_reload_marker(&state.runtime_config().data_dir)?;
 
-    state.drain_flag().store(true, Ordering::Release);
+    state.signal_drain();
     state.proxy_requests.begin_drain();
     let deadline = Instant::now() + RETIREMENT_TIMEOUT;
     if let Err(error) = retire_local_runtime(&state, deadline).await {

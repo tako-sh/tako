@@ -17,8 +17,7 @@ pub struct HealthConfig {
     pub check_interval: Duration,
     /// Faster interval used while any instance is still in startup
     /// (Starting/Ready, not yet Healthy) or withheld from routing during rollout
-    /// stability. Drops cold-start and rollout probe slack from up to 1s down
-    /// to ~100ms.
+    /// stability. Initial container readiness is handled by the spawner.
     pub startup_check_interval: Duration,
     /// Number of consecutive failures before marking unhealthy
     pub unhealthy_threshold: u32,
@@ -110,11 +109,9 @@ impl HealthChecker {
     ///
     /// Uses `startup_check_interval` while any instance is still in startup
     /// (Starting or Ready) or withheld from routing during rollout stability;
-    /// falls back to `check_interval` once all instances are stable. This
-    /// collapses the worst-case probe slack on cold start and rollout
-    /// validation from `check_interval` (typically 1s) to
-    /// `startup_check_interval` (typically 100ms) without paying for
-    /// high-frequency probes at steady state.
+    /// falls back to `check_interval` once all instances are stable. The
+    /// spawner checks Starting instances separately, including the first
+    /// request after scale-to-zero.
     pub async fn monitor_app(&self, app: Arc<App>) {
         let concurrency = Self::effective_probe_concurrency(self.config.max_probe_concurrency);
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
