@@ -36,6 +36,8 @@ async fn registry_only_lifecycle() {
 services:
   worker:
     image: docker.io/library/busybox:1.37
+    x-tako: {http: true}
+    expose: ["8080"]
     command: [sleep, "3600"]
     stop_grace_period: 3m
     environment: [TOKEN=$TOKEN]
@@ -81,10 +83,29 @@ secrets: {password: {environment: TOKEN}}
     );
     initial.finish().await.unwrap();
     fs::remove_file(release.join("compose.yaml")).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    fs::write(root.join("port"), port.to_string()).unwrap();
     let mut adopted = runtime.begin_rollout().await.unwrap();
-    adopted.apply().await.unwrap();
+    adopted.restore_after_shutdown().await.unwrap();
     assert_eq!(adopted.containers()[0].id, first.id);
+    assert_eq!(adopted.containers()[0].port, Some(port));
     adopted.finish().await.unwrap();
+    drop(listener);
+    // Normal reconciliation never restarts a running peer, even with
+    // a dead forwarder. A cold primary repairs it once and keeps its ID.
+    let mut normal = runtime.begin_rollout().await.unwrap();
+    normal.apply().await.unwrap();
+    normal.finish().await.unwrap();
+    assert!(
+        !fs::read_to_string(root.join("events"))
+            .unwrap()
+            .contains("container stop")
+    );
+    let mut recovered = runtime.begin_rollout().await.unwrap();
+    recovered.restore_after_shutdown().await.unwrap();
+    assert_eq!(recovered.containers()[0].id, first.id);
+    recovered.finish().await.unwrap();
     let output = runtime
         .logs(adopted.containers())
         .await
@@ -104,6 +125,7 @@ secrets: {password: {environment: TOKEN}}
     assert!(root.join("volume").exists());
     let events = fs::read_to_string(root.join("events")).unwrap();
     assert_eq!(events.matches("container create").count(), 1);
+    assert_eq!(events.matches("container start").count(), 2);
     assert_eq!(events.matches("pull --quiet").count(), 1);
     assert!(!events.contains("sensitive"));
 }

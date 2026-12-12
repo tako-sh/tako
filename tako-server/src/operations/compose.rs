@@ -218,7 +218,7 @@ impl crate::ServerState {
                     recovery = self
                         .app_manager
                         .spawner()
-                        .reconcile_compose(&app)
+                        .reconcile_compose(&app, false)
                         .await
                         .map_err(|e| e.to_string());
                 }

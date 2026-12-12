@@ -319,7 +319,12 @@ async fn replace_instance_if_needed(
 
 async fn recover_compose(state: &ServerState, app_name: &str, app: &App) {
     app.record_restart();
-    if let Err(error) = state.app_manager.spawner().reconcile_compose(app).await {
+    if let Err(error) = state
+        .app_manager
+        .spawner()
+        .reconcile_compose(app, false)
+        .await
+    {
         app.set_last_error(format!("Compose recovery failed: {error}"));
         app.record_instance_exit(tako_core::InstanceExit {
             reason: tako_core::InstanceExitReason::FailedToStart,

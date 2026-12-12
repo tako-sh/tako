@@ -56,7 +56,7 @@ elif args[:3] == ["--runtime=crun", "container", "create"]:
     assert args[-3:] == [image, "sleep", "3600"]
     assert "--stop-timeout=180" in args
     assert "--pull=never" in args and "--env-file=/dev/stdin" in args
-    assert sys.stdin.read() == "TOKEN=sensitive$literal\n"
+    assert set(sys.stdin.read().splitlines()) == {"TOKEN=sensitive$literal", "TAKO_COMPOSE_SERVICE=worker"}
     labels = dict(v[8:].split("=", 1) for v in args if v.startswith("--label="))
     assert "--network=" + json.loads(network.read_text())["name"] + ":alias=worker" in args
     mount = {"Name": json.loads(volume.read_text())["name"], "Type": "volume", "RW": True}
@@ -70,6 +70,8 @@ elif args[0] == "container":
     assert args[-1] == container
     state = json.loads(record.read_text())
     if args[1] == "inspect":
+        if (root / "port").exists():
+            state["ports"] = {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": (root / "port").read_text()}]}
         assert "Config.Env" not in args[-2] and ".State.Health" in args[-2]
         assert ".Config.StopTimeout" in args[-2]
         print(json.dumps(state))

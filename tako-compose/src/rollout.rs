@@ -167,6 +167,16 @@ impl Rollout {
     }
 
     pub async fn apply(&mut self) -> Result<(), String> {
+        self.apply_inner(false).await
+    }
+
+    /// Only the first primary after a shutdown can repair the previous
+    /// server's port helpers. A standby must leave live peers alone.
+    pub async fn restore_after_shutdown(&mut self) -> Result<(), String> {
+        self.apply_inner(true).await
+    }
+
+    async fn apply_inner(&mut self, cold_start: bool) -> Result<(), String> {
         if !self.selected.is_empty() {
             return Err("A Compose rollout can only be applied once".into());
         }
@@ -222,7 +232,19 @@ impl Rollout {
                         }
                     }
                 }
-                if !(candidate.running() || (service.completed && candidate.completed())) {
+                // The container can outlive its rootlessport helper when
+                // systemd cleans up a killed proxy. Restart the same ID once
+                // to recreate the listener. Inspect again for the new port.
+                if cold_start
+                    && matched.is_some()
+                    && candidate.running()
+                    && self.runtime.is_ingress(&candidate.service)
+                    && let Some(port) = candidate.port
+                    && listener_gone(port).await
+                {
+                    self.runtime.stop_container(&candidate.id).await?;
+                    self.runtime.start_container(&candidate.id).await?;
+                } else if !(candidate.running() || (service.completed && candidate.completed())) {
                     self.runtime.start_container(&candidate.id).await?;
                 }
                 candidate = inspect_container(&candidate.id, false)
@@ -431,6 +453,23 @@ impl Rollout {
             .map(|s| (s.name.clone(), s.order))
             .collect()
     }
+}
+
+async fn listener_gone(port: u16) -> bool {
+    // Timeouts and HTTP errors do not establish that the forwarder exited.
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let probe = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(1), probe).await,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 async fn wait_ready(

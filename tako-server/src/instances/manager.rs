@@ -85,17 +85,21 @@ impl AppManager {
     }
 
     /// Start an app (spawn minimum instances)
-    pub async fn start_app(&self, name: &str) -> Result<(), InstanceError> {
+    pub async fn restore_app(&self, name: &str, cold_start: bool) -> Result<(), InstanceError> {
         let app = self
             .get_app(name)
             .ok_or_else(|| InstanceError::AppNotFound(name.to_string()))?;
 
         let _lifecycle = app.lifecycle_gate.write().await;
-        self.start_app_locked(&app).await
+        self.start_locked(&app, cold_start).await
     }
 
     /// Caller must hold the app's lifecycle write guard.
     pub(crate) async fn start_app_locked(&self, app: &Arc<App>) -> Result<(), InstanceError> {
+        self.start_locked(app, false).await
+    }
+
+    async fn start_locked(&self, app: &Arc<App>, cold_start: bool) -> Result<(), InstanceError> {
         let min_instances = app.config.read().min_instances;
         app.set_state(if app.config.read().stopped {
             AppState::Stopped
@@ -104,7 +108,7 @@ impl AppManager {
         });
 
         if app.config.read().compose.is_some() {
-            return self.spawner.reconcile_compose(app).await;
+            return self.spawner.reconcile_compose(app, cold_start).await;
         }
 
         if app.config.read().stopped {

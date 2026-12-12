@@ -354,7 +354,7 @@ async fn status_reports_restarts_the_real_exit_and_the_next_attempt() {
         "a quiet app must not report recovery"
     );
 
-    state.app_manager.start_app(&name).await.unwrap();
+    state.app_manager.restore_app(&name, true).await.unwrap();
     release(app.get_instances()[0].pid());
     // Run the real checker so the exit is observed where production observes it.
     // Nothing listens on the reported port, so failed probes must never count

@@ -287,7 +287,8 @@ impl ServerState {
             }
 
             if should_start {
-                match self.app_manager.start_app(&app_name).await {
+                let cold_start = mode == Restore::Startup(RecoveryMode::Primary);
+                match self.app_manager.restore_app(&app_name, cold_start).await {
                     Ok(()) => {
                         app.set_state(if config.stopped {
                             AppState::Stopped
