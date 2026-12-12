@@ -94,12 +94,15 @@ sdk=false
 entrypoint="/start"
 command=["serve", "two words"]
 port=9000
+user={uid=1000,gid=1001}
 `,
     `
 if [ "$1" = run ]; then
   for arg do last="$arg"; done
   test "$last" = "two words" || exit 9
   exit 17
+elif [ "$1" = rm ]; then
+  exit 12
 fi`,
   );
   try {
@@ -113,7 +116,11 @@ fi`,
     const calls = f.calls();
     expect(calls).toHaveLength(2);
     expect(calls[0]).toContain("127.0.0.1:3000:9000");
+    expect(result.stderr.toString()).toContain("cleanup failed for " + calls[1]!.split(" ").at(-1));
     expect(calls[0]).toContain("--env PORT=9000");
+    expect(calls[0]).toContain(
+      "--user 1000:1001 --tmpfs /tako/data:rw,uid=1000,gid=1001,mode=0700",
+    );
     expect(calls[0]).toContain("--entrypoint /start example.test/app:1 serve two words");
     expect(calls[1]).toStartWith("rm --force --volumes tako-preview-");
   } finally {
@@ -121,28 +128,67 @@ fi`,
   }
 });
 
-test("preview interruption stops the attached app and removes its disposable volume", async () => {
+test("preview cleans up a tag when Buildx fails after loading it", () => {
   const f = fixture(
-    'image="example.test/app:1"\n',
+    'container="Dockerfile"\n',
     `
+case "$1 $2" in
+  "buildx build") echo "late failure" >&2; exit 1 ;;
+  "image ls") echo 123abc ;;
+  "image rm") exit 0 ;;
+  *) exit 9 ;;
+esac`,
+  );
+  try {
+    writeFileSync(join(f.cwd, "Dockerfile"), "FROM scratch\n");
+    const result = Bun.spawnSync([tako, "preview"], f.options);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain("late failure");
+    const calls = f.calls();
+    const tag = calls[0]!.match(/--tag (tako-preview-[a-f0-9]+:local)/)![1];
+    expect(calls.slice(1)).toEqual([
+      "image ls --quiet --filter reference=" + tag,
+      "image rm " + tag,
+    ]);
+  } finally {
+    f.remove();
+  }
+});
+
+for (const cleanup of [0, 1]) {
+  test(
+    "preview interruption reports the result of volume cleanup (exit " + cleanup + ")",
+    async () => {
+      const f = fixture(
+        'image="example.test/app:1"\n',
+        `
 if [ "$1" = run ]; then
   trap 'exit 0' INT TERM
   touch "$HOME/running"
   while :; do sleep 1; done
+elif [ "$1" = rm ]; then
+  exit ${cleanup}
 fi`,
+      );
+      const child = Bun.spawn([tako, "preview"], { ...f.options, stdout: "pipe", stderr: "pipe" });
+      try {
+        for (let n = 0; n < 150 && !existsSync(join(f.home, "running")); n++) await Bun.sleep(20);
+        expect(existsSync(join(f.home, "running"))).toBe(true);
+        child.kill("SIGINT");
+        expect(await child.exited).toBe(130);
+        const message = await new Response(child.stderr).text();
+        expect(message.includes("cleanup failed for " + f.calls()[1]!.split(" ").at(-1))).toBe(
+          cleanup !== 0,
+        );
+        expect(f.calls()[1]).toStartWith("rm --force --volumes tako-preview-");
+      } finally {
+        if (child.exitCode === null) child.kill();
+        f.remove();
+      }
+    },
+    15000,
   );
-  const child = Bun.spawn([tako, "preview"], { ...f.options, stdout: "pipe", stderr: "pipe" });
-  try {
-    for (let n = 0; n < 150 && !existsSync(join(f.home, "running")); n++) await Bun.sleep(20);
-    expect(existsSync(join(f.home, "running"))).toBe(true);
-    child.kill("SIGINT");
-    expect(await child.exited).toBe(130);
-    expect(f.calls()[1]).toStartWith("rm --force --volumes tako-preview-");
-  } finally {
-    if (child.exitCode === null) child.kill();
-    f.remove();
-  }
-}, 15000);
+}
 
 test("Compose preview isolates build tags, host ports and project state", () => {
   const f = fixture(

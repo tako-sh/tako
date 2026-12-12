@@ -57,7 +57,7 @@ impl PreviewOptions {
             cancelled.store(true, Ordering::Release);
             stop.notify_one();
             if let Err(error) = preview.await {
-                tracing::debug!("Preview interrupted: {error}");
+                output::error_stderr(&error);
             }
             Err(output::operation_cancelled_error().into())
         })
@@ -93,7 +93,7 @@ impl PreviewOptions {
         } else {
             output::hint("Building production image locally…");
             let staged = super::stage_image(project, config, &self.env).await?;
-            tako_compose::buildx(
+            let built = tako_compose::buildx(
                 &staged.context,
                 &[
                     "build",
@@ -105,7 +105,12 @@ impl PreviewOptions {
                     ".",
                 ],
             )
-            .await?;
+            .await;
+            if let Err(error) = built {
+                // Buildx may already have loaded the tag when its client exits.
+                // Check this attempt's exact tag before removing anything.
+                return remove_failed_build(&tag, error).await;
+            }
             (tag.as_str(), staged.runtime)
         };
         let mut defaults = std::collections::HashMap::new();
@@ -132,8 +137,7 @@ impl PreviewOptions {
             &name,
             "--publish",
             &format!("127.0.0.1:{}:{}", self.port, options.port),
-        ])
-        .args(["--mount", &format!("type=volume,dst={}", options.data_dir)]);
+        ]);
         if config.image.is_none() {
             up.arg("--pull=never");
         }
@@ -141,7 +145,15 @@ impl PreviewOptions {
             up.arg("--env").arg(format!("{key}={value}"));
         }
         if let Some(user) = &options.user {
+            // An anonymous Docker volume defaults to root ownership. A local
+            // tmpfs lets the configured container identity write preview data.
             up.arg("--user").arg(format!("{}:{}", user.uid, user.gid));
+            up.arg("--tmpfs").arg(format!(
+                "{}:rw,uid={},gid={},mode=0700",
+                options.data_dir, user.uid, user.gid
+            ));
+        } else {
+            up.args(["--mount", &format!("type=volume,dst={}", options.data_dir)]);
         }
         if let Some(entrypoint) = &options.entrypoint {
             up.arg("--entrypoint").arg(entrypoint);
@@ -149,36 +161,73 @@ impl PreviewOptions {
         up.arg(image).args(&options.command);
         let mut down = docker_command();
         down.args(["rm", "--force", "--volumes", &name]);
-        let result = run_preview(up, down, self.port, stop).await;
+        let result = run_preview(up, down, self.port, &name, stop).await;
         if config.image.is_none() {
-            let mut remove = docker_command();
-            remove.args(["image", "rm", &tag]);
-            let removed = cleanup(remove).await;
-            result.and(removed)
+            remove_image(&tag, result).await
         } else {
             result
         }
     }
 }
 
-async fn cleanup(mut command: Command) -> Result<(), String> {
-    let status = timeout(
+async fn remove_failed_build(tag: &str, error: String) -> Result<(), String> {
+    let mut list = docker_command();
+    list.args([
+        "image",
+        "ls",
+        "--quiet",
+        "--filter",
+        &format!("reference={tag}"),
+    ]);
+    match timeout(Duration::from_secs(10), list.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            if output.stdout.is_empty() {
+                return Err(error);
+            }
+        }
+        _ => {
+            return Err(format!(
+                "{error}\nCould not check for leftover preview image {tag}"
+            ));
+        }
+    }
+    remove_image(tag, Err(error)).await
+}
+
+async fn remove_image(tag: &str, result: Result<(), String>) -> Result<(), String> {
+    let mut remove = docker_command();
+    remove.args(["image", "rm", tag]);
+    cleanup(remove, tag, result).await
+}
+
+async fn cleanup(
+    mut command: Command,
+    name: &str,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    let reason = match timeout(
         Duration::from_secs(60),
         command.stdout(Stdio::null()).status(),
     )
     .await
-    .map_err(|_| "Docker preview cleanup timed out")?
-    .map_err(|e| format!("Clean up Docker preview: {e}"))?;
-    if !status.success() {
-        return Err(format!("Docker preview cleanup failed ({status})"));
-    }
-    Ok(())
+    {
+        Ok(Ok(status)) if status.success() => return result,
+        Ok(Ok(status)) => status.to_string(),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "timed out".into(),
+    };
+    let failure = format!("Docker preview cleanup failed for {name} ({reason})");
+    Err(match result {
+        Ok(()) => failure,
+        Err(error) => format!("{error}\n{failure}"),
+    })
 }
 
 async fn run_preview(
     mut up: Command,
     down: Command,
     port: u16,
+    name: &str,
     stop: &Notify,
 ) -> Result<(), String> {
     let url = format!("http://127.0.0.1:{port}");
@@ -215,6 +264,5 @@ async fn run_preview(
             Ok(())
         }
     };
-    let cleaned = cleanup(down).await;
-    result.and(cleaned)
+    cleanup(down, name, result).await
 }

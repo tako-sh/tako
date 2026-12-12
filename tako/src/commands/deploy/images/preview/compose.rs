@@ -62,6 +62,7 @@ pub(super) async fn run(
         compose(&["up", "--build"]),
         compose(&["down", "--volumes", "--remove-orphans", "--rmi", "local"]),
         port,
+        name,
         stop,
     )
     .await
