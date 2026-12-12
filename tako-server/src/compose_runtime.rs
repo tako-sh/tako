@@ -406,10 +406,11 @@ mod tests {
             let deploy = serde_json::from_value(json!({"command":"deploy", "app":name,
                 "version":"v1", "path":release, "routes":["delete.localhost"]}))
             .unwrap();
-            assert!(matches!(
-                state.handle_command(deploy).await,
-                Response::Ok { .. }
-            ));
+            let response = state.handle_command(deploy).await;
+            assert!(
+                matches!(response, Response::Ok { .. }),
+                "deploy attempt {attempt} failed: {response:?}"
+            );
             let containers = runtime.containers().await.unwrap();
             let id = &containers[0].id;
             if attempt == 0 {
@@ -432,12 +433,13 @@ mod tests {
                 assert!(output.status.success());
                 assert_eq!(output.stdout, b"retained\n");
             }
-            assert!(matches!(
-                state
-                    .handle_command(Command::Delete { app: name.into() })
-                    .await,
-                Response::Ok { .. }
-            ));
+            let response = state
+                .handle_command(Command::Delete { app: name.into() })
+                .await;
+            assert!(
+                matches!(response, Response::Ok { .. }),
+                "delete attempt {attempt} failed: {response:?}"
+            );
             assert!(runtime.containers().await.unwrap().is_empty());
             assert!(!crate::release::app_root(dir.path(), name).exists());
         }
@@ -535,10 +537,11 @@ volumes:
                 }))
                 .unwrap()
             };
-            assert!(matches!(
-                state.handle_command(deploy("compose")).await,
-                Response::Ok { .. }
-            ));
+            let response = state.handle_command(deploy("compose")).await;
+            assert!(
+                matches!(response, Response::Ok { .. }),
+                "Compose deploy failed: {response:?}"
+            );
             let app = state.app_manager.get_app(app_name).unwrap();
             let initial_worker = runtime
                 .containers()
@@ -591,7 +594,7 @@ server.serve_forever()
                     .error_message()
                     .is_some_and(|error| error
                         .starts_with("Deploy failed; rolled back to previous release:")),
-                "the failed native startup must reach the rollback path"
+                "the failed startup must reach the rollback path: {broken:?}"
             );
             assert!(app.config.read().compose.is_some());
             assert_eq!(app.config.read().version, "compose");
@@ -619,10 +622,11 @@ server.serve_forever()
                         .any(|container| container.service == "worker" && container.running())
                 );
             }
-            assert!(matches!(
-                state.handle_command(deploy("native")).await,
-                Response::Ok { .. }
-            ));
+            let response = state.handle_command(deploy("native")).await;
+            assert!(
+                matches!(response, Response::Ok { .. }),
+                "standalone deploy failed: {response:?}"
+            );
             assert!(app.config.read().compose.is_none());
             assert_eq!(app.config.read().version, "native");
             let containers = runtime.containers().await.unwrap();

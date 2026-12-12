@@ -5,6 +5,11 @@ use tako_core::container::ContainerWorker;
 /// Join `base/subpath` and verify the result stays within `base`.
 /// Rejects `..` components and absolute subpaths.
 pub(crate) fn safe_subdir(base: &Path, subpath: &str) -> Result<PathBuf, String> {
+    // Compose keys prepared releases by the directory's spelling. Joining
+    // an empty path would append a slash to an otherwise unchanged root.
+    if subpath.is_empty() {
+        return Ok(base.to_owned());
+    }
     if Path::new(subpath).components().any(|component| {
         !matches!(
             component,
@@ -193,6 +198,14 @@ impl ReleaseManifest {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn empty_app_dir_preserves_the_compose_preparation_key() {
+        let release = Path::new("/srv/app/releases/v1");
+        let directory = safe_subdir(release, "").unwrap();
+        // Path equality ignores trailing separators, but the key includes them.
+        assert_eq!(directory.as_os_str(), release.as_os_str());
+    }
 
     #[test]
     fn rejects_invalid_image_role_contracts() {
