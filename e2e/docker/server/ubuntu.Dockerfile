@@ -28,7 +28,6 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
         bash \
         ca-certificates \
         curl \
-        git \
         iptables \
         netcat-openbsd \
         sudo \

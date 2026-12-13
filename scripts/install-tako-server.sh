@@ -1799,12 +1799,6 @@ fi
 if ! need_cmd zstd; then
   install_pkgs zstd
 fi
-if ! need_cmd git; then
-  install_pkgs git
-fi
-if ! need_cmd which; then
-  install_pkgs which
-fi
 if ! need_cmd python3; then
   if need_cmd pacman; then install_pkgs python; else install_pkgs python3; fi
 fi
