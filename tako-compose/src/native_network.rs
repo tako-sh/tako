@@ -49,8 +49,7 @@ impl NativeNetwork {
         if pid <= 1 {
             return Err(std::io::Error::other("Invalid network owner PID"));
         }
-        let namespaces = tako_oci::namespaces::NamespaceSet::process(pid, true, false, true)
-            .map_err(std::io::Error::other)?;
+        let namespaces = tako_oci::namespaces::NamespaceSet::relay(pid)?;
         let mut command = tokio::process::Command::new("/usr/bin/python3");
         command.env_clear().kill_on_drop(true).process_group(0).env(
             "PATH",

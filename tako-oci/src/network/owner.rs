@@ -164,21 +164,16 @@ async fn run(path: &Path) -> io::Result<()> {
     fs::write(&resolv, "nameserver 10.0.2.3\n")?;
     // Host resolver stubs on 127.0.0.53 are unreachable in a private netns.
     // Bind only inside the private mount namespace, including for skopeo.
-    let anchor_pid: u32 = pid.parse().map_err(io::Error::other)?;
-    let bound = PathBuf::from(format!("/proc/{pid}/root/etc/resolv.conf"));
-    if !same_file(&bound, &resolv) {
-        let namespaces = namespaces::NamespaceSet::process(anchor_pid, true, true, false)?;
-        let mut command = Command::new("/usr/bin/true");
-        command.kill_on_drop(true);
-        namespaces::attach_bind_mount(
-            command.as_std_mut(),
-            namespaces,
-            &resolv,
-            "/etc/resolv.conf",
-        )?;
-        if !command.status().await?.success() {
-            return Err(io::Error::other("Setting runtime DNS failed"));
-        }
+    let namespaces = namespaces::NamespaceSet::resolver(raw as u32)?;
+    let mut command = helper("/usr/bin/true");
+    namespaces::attach_bind_mount(
+        command.as_std_mut(),
+        namespaces,
+        &resolv,
+        c"/etc/resolv.conf",
+    )?;
+    if !command.status().await?.success() {
+        return Err(io::Error::other("Setting runtime DNS failed"));
     }
     let listener = tokio::net::UnixListener::bind(&socket)?;
     fs::write(path.join("owner.pid.tmp"), format!("{pid}\n"))?;
@@ -191,13 +186,6 @@ async fn run(path: &Path) -> io::Result<()> {
     };
     let _ = fs::remove_file(pidfile);
     result
-}
-
-fn same_file(left: &Path, right: &Path) -> bool {
-    match (fs::metadata(left), fs::metadata(right)) {
-        (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
-        _ => false,
-    }
 }
 
 fn anchor_ready(pid: &str) -> bool {
