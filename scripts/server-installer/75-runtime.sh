@@ -12,47 +12,59 @@ install_systemd_runtime_units() {
     chmod 0644 /usr/local/libexec/tako/runtime-linger-owner
   fi
 
-  # Keep the previous Python entry for a binary restored by rollback. It is
-  # only used when the installed server predates `runtime-enter`.
-  if [ -f /usr/local/libexec/tako/enter-runtime ] &&
-     head -n 1 /usr/local/libexec/tako/enter-runtime 2>/dev/null | grep -q '^#!/usr/bin/python3' &&
-     [ ! -e /usr/local/libexec/tako/enter-runtime-legacy ]; then
-    cp /usr/local/libexec/tako/enter-runtime /usr/local/libexec/tako/enter-runtime-legacy
-    chmod 0755 /usr/local/libexec/tako/enter-runtime-legacy
-  fi
   cat > /usr/local/libexec/tako/enter-runtime.new <<'SH_ENTER'
 #!/bin/sh
 set -eu
 server=/usr/local/bin/tako-server
-legacy=/usr/local/libexec/tako/enter-runtime-legacy
-
-# The daemon survives a binary rollback. Select the launcher in the transient
-# unit, where the installed binary may already differ from the running daemon.
-# Only an older server's unknown-command exit (clap usage error) permits the
-# legacy path. Never retry a failed entry or a job that may have executed.
 if [ "$#" -gt 0 ]; then
   [ "$1" = runtime-exec ] && [ "$#" -ge 3 ] || exit 2
 fi
-if [ -x "$legacy" ]; then
-  status=0
-  "$server" runtime-enter --probe >/dev/null 2>&1 || status=$?
-  case "$status" in
-    0) export TAKO_RUNTIME_LAUNCHER="$0" ;;
-    2)
-      if [ "$#" -eq 0 ]; then exec "$legacy"; fi
-      pid="$2"
-      shift 2
-      nsenter=/usr/bin/nsenter
-      if [ -x /usr/local/libexec/tako/userns/nsenter ]; then
-        nsenter=/usr/local/libexec/tako/userns/nsenter
-      fi
-      exec "$nsenter" --target="$pid" --user --net --mount --preserve-credentials -- "$@"
-      ;;
-    *) exit "$status" ;;
+
+# A runtime started during an upgrade can outlive rollback. Its transient
+# jobs must select the entry mode when systemd actually starts them.
+if "$server" runtime-enter --probe >/dev/null 2>&1; then
+  if [ "$#" -gt 0 ]; then exec "$server" "$@"; fi
+  if [ -f "$server.prev" ]; then export TAKO_RUNTIME_LAUNCHER="$0"; fi
+  exec "$server" runtime-enter
+else
+  status=$?
+  # Only an old server's unknown-command exit permits the rollback path.
+  [ "$status" -eq 2 ] || exit "$status"
+fi
+
+# Older releases need the same directory, group and namespace checks.
+root="${XDG_RUNTIME_DIR:?}/tako-oci"
+uid="$(id -u)"
+[ "$uid" != 0 ] && [ -d "$root" ] && [ ! -L "$root" ] && [ "$(stat -c %u "$root")" = "$uid" ] ||
+  { echo 'invalid Tako runtime directory' >&2; exit 1; }
+if [ -f /usr/local/libexec/tako/install-settings ]; then
+  case " $(id -Gn) " in
+    *" tako-app "*) ;;
+    *) echo 'The service account user manager must include the tako-app group' >&2; exit 1 ;;
   esac
 fi
-if [ "$#" -eq 0 ]; then exec "$server" runtime-enter; fi
-exec "$server" "$@"
+pid="$(cat "$root/owner.pid")"
+case "$pid" in ''|*[!0-9]*) exit 1 ;; esac
+[ "$pid" -ge 2 ] && [ "$(stat -c %u "/proc/$pid")" = "$uid" ] ||
+  { echo 'invalid Tako namespace owner' >&2; exit 1; }
+for ns in user net mnt; do
+  local_ns="$(readlink "/proc/self/ns/$ns")"
+  owner_ns="$(readlink "/proc/$pid/ns/$ns")"
+  [ "$local_ns" != "$owner_ns" ] ||
+    { echo "namespace owner lacks a private $ns namespace" >&2; exit 1; }
+done
+TAKO_RUNTIME_NSENTER=/usr/bin/nsenter
+if [ -x /usr/local/libexec/tako/userns/nsenter ]; then
+  TAKO_RUNTIME_NSENTER=/usr/local/libexec/tako/userns/nsenter
+fi
+export TAKO_RUNTIME_NSENTER
+if [ "$#" -eq 0 ]; then
+  set -- "$server" runtime
+else
+  [ "$2" = "$pid" ] || { echo 'runtime namespace owner changed' >&2; exit 1; }
+  shift 2
+fi
+exec "$TAKO_RUNTIME_NSENTER" --target "$pid" --user --net --mount --preserve-credentials -- "$@"
 SH_ENTER
   chmod 0755 /usr/local/libexec/tako/enter-runtime.new
   mv -f /usr/local/libexec/tako/enter-runtime.new /usr/local/libexec/tako/enter-runtime
@@ -99,10 +111,6 @@ RestartSec=1
 TimeoutStartSec=60s
 LimitNOFILE=1048576
 EOF
-  runtime_nsenter=/usr/bin/nsenter
-  if [ -x /usr/local/libexec/tako/userns/nsenter ]; then
-    runtime_nsenter=/usr/local/libexec/tako/userns/nsenter
-  fi
   cat > /etc/systemd/user/tako-runtime.service <<EOF
 [Unit]
 Description=Tako OCI runtime
@@ -115,7 +123,6 @@ Type=exec
 # Keep future task launches and completion recorders on the stable installed
 # path, even when an upgrade replaces the running daemon's executable.
 Environment=TAKO_RUNTIME_BINARY=/usr/local/bin/tako-server
-Environment=TAKO_RUNTIME_NSENTER=$runtime_nsenter
 Environment=TAKO_DATA_DIR=$TAKO_HOME
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus

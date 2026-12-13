@@ -46,12 +46,12 @@ The probe contains a working request. [1.14](https://github.com/containers/netav
 
 All four projects publish libraries. I checked the following stable releases against the crates.io index checksums and inspected the packaged Rust sources. This comparison has no build or speed measurements. The Debian probe exercises the packaged executables only.
 
-| Crate | Minimum Rust | License | Candidate use |
-| --- | --- | --- | --- |
-| [netavark 2.1.0](https://crates.io/crates/netavark/2.1.0) | 1.88 | Apache-2.0 | Bridge and firewall driver in an isolated launcher |
-| [aardvark-dns 2.1.0](https://crates.io/crates/aardvark-dns/2.1.0) | 1.88 | Apache-2.0 | Shared service discovery with in-memory updates |
-| [hickory-server 0.26.4](https://crates.io/crates/hickory-server/0.26.4) | 1.88 | MIT or Apache-2.0 | DNS transport with Tako-owned query policy |
-| [rtnetlink 0.24.0](https://crates.io/crates/rtnetlink/0.24.0) | 1.85 | MIT | Configure kernel interfaces, addresses and routes directly |
+| Crate                                                                   | Minimum Rust | License           | Candidate use                                              |
+| ----------------------------------------------------------------------- | ------------ | ----------------- | ---------------------------------------------------------- |
+| [netavark 2.1.0](https://crates.io/crates/netavark/2.1.0)               | 1.88         | Apache-2.0        | Bridge and firewall driver in an isolated launcher         |
+| [aardvark-dns 2.1.0](https://crates.io/crates/aardvark-dns/2.1.0)       | 1.88         | Apache-2.0        | Shared service discovery with in-memory updates            |
+| [hickory-server 0.26.4](https://crates.io/crates/hickory-server/0.26.4) | 1.88         | MIT or Apache-2.0 | DNS transport with Tako-owned query policy                 |
+| [rtnetlink 0.24.0](https://crates.io/crates/rtnetlink/0.24.0)           | 1.85         | MIT               | Configure kernel interfaces, addresses and routes directly |
 
 **Netavark.** [`Setup::exec`](https://github.com/containers/netavark/blob/v2.1.0/src/commands/setup.rs#L36-L165) loads a file or stdin, prints JSON and returns `Result<()>`. It [switches network namespaces](https://github.com/containers/netavark/blob/v2.1.0/src/network/core_utils.rs#L295-L351). Linking the crate still leaves [nft command execution](https://docs.rs/nftables/0.6.3/src/nftables/helper.rs.html#90-106) and Aardvark process management. The [build script](https://github.com/containers/netavark/blob/v2.1.0/build.rs#L1-L42) also compiles DHCP proxy protobufs. A typed integration via [`DriverInfo` and `NetworkDriver`](https://github.com/containers/netavark/blob/v2.1.0/src/network/driver.rs#L20-L65) would move validation, driver sequencing, DNS commits and partial rollback into Tako. Keep the packaged interface for the first integrated test. Pin and regression-test any lower-level adapter separately.
 
@@ -68,7 +68,7 @@ Measure one change at a time on native hardware. Separate process launch, namesp
 - Preserve the [validated model](tako-compose/src/validation.rs) and [production mapping](tako-compose/src/service_plan.rs). Project bridges require IPv4, allow additional IPv6, support internal networks and multiple attachments, and retain the service name and explicit aliases across replicas. Preserve hostname, extra hosts, DNS search and options. Continue rejecting host networking, arbitrary external networks, custom IPAM and attachable networks. Keep standalone HTTP, hooks and workers on their own [app-scoped bridge](tako-compose/src/native_network.rs) with project DNS disabled.
 - Set isolation on every routed bridge. The [bridge driver](https://github.com/containers/netavark/blob/v1.16.1/src/network/bridge.rs#L284-L297) skips firewall setup for internal bridges. Test internal-only and mixed attachments explicitly. Enforce ingress to owner services, source-address checks and isolation independently of link naming or DNS.
 - Aardvark can serve all project networks in the owner namespace. [Lookup](https://github.com/containers/aardvark-dns/blob/v2.1.0/src/backend/mod.rs#L60-L112) uses requester IP membership and falls back to the receiving network for unknown sources. Restrict DNS to valid interfaces and addresses. Provide the private gateway as the managed upstream via `dns_servers`. [Forwarding](https://github.com/containers/aardvark-dns/blob/v1.16.0/src/dns/coredns.rs#L209-L242) suppresses external lookups for internal-only clients. Test aliases, multi-network membership, duplicate aliases, internal DNS, TCP fallback, dual stack and negative responses. Explicitly preflight the DNS executable because [Netavark can warn and continue when it is missing](https://github.com/containers/netavark/blob/v2.1.0/src/commands/setup.rs#L132-L163).
-- Preserve the separate, deterministic, internal IPv4 service bridge with Aardvark disabled. Install and verify [the relay's bridge and inet filters](tako-compose/src/native_relay.py) before attaching tasks. Permit only DNS over UDP/TCP 53 and HTTP over TCP 80 to the gateway, plus local DNS forwarding. Block peer switching and routing through this bridge. Preserve its subnet mapping and account for its /24 capacity during overlapping rollouts.
+- Preserve the separate, deterministic, internal IPv4 service bridge with Aardvark disabled. Install and verify [the relay's bridge and inet filters](tako-compose/src/native_relay.rs) before attaching tasks. Permit only DNS over UDP/TCP 53 and HTTP over TCP 80 to the gateway, plus local DNS forwarding. Block peer switching and routing through this bridge. Preserve its subnet mapping and account for its /24 capacity during overlapping rollouts.
 - Replace `podman unshare --rootless-netns` with the owner launcher. Keep the relay independent of proxy lifetime. Preserve the existing protected Unix sockets from the relay to [the DNS agent](tako-server/src/native_services/dns.rs) and [private HTTP proxy](tako-server/src/native_proxy.rs). Private `.tako` answers use the gateway and live placements. Private misses must never reach public DNS. The host retains WireGuard keys, membership, revocation, placement leases and [signed invocation checks](PROTOCOL.md#network-primitives). Never treat a bridge address as caller authority or route raw workload traffic into the management mesh.
 
 ### Uplink and private HTTP ingress
@@ -89,11 +89,11 @@ Keep an atomic version-`0` operation journal outside app mounts. Reconcile the o
 
 Inspected amd64 package metadata and file locations, including direct dependencies. Neither network helper requires the Podman package. Paths containing `podman` are distro layout. Install nftables explicitly.
 
-| Platform | Netavark and Aardvark DNS | Helper directory | Uplink candidates |
-| --- | --- | --- | --- |
-| [Debian 13](https://packages.debian.org/trixie/netavark) | 1.14.0-2 and 1.14.0-3 | `/usr/lib/podman` | slirp4netns 1.2.1, passt 20250503 |
-| [Ubuntu 26.04](https://archive.ubuntu.com/ubuntu/dists/resolute/universe/binary-amd64/) | 1.16.1-3.1 and 1.16.0-3 | `/usr/lib/podman` | slirp4netns 1.3.3, passt 20260120 |
-| [AlmaLinux 10](https://repo.almalinux.org/almalinux/10/AppStream/x86_64/os/Packages/) | 2.1.0-1.el10 for both | `/usr/libexec/podman` | slirp4netns 1.3.4, passt 20260728 |
+| Platform                                                                                | Netavark and Aardvark DNS | Helper directory      | Uplink candidates                 |
+| --------------------------------------------------------------------------------------- | ------------------------- | --------------------- | --------------------------------- |
+| [Debian 13](https://packages.debian.org/trixie/netavark)                                | 1.14.0-2 and 1.14.0-3     | `/usr/lib/podman`     | slirp4netns 1.2.1, passt 20250503 |
+| [Ubuntu 26.04](https://archive.ubuntu.com/ubuntu/dists/resolute/universe/binary-amd64/) | 1.16.1-3.1 and 1.16.0-3   | `/usr/lib/podman`     | slirp4netns 1.3.3, passt 20260120 |
+| [AlmaLinux 10](https://repo.almalinux.org/almalinux/10/AppStream/x86_64/os/Packages/)   | 2.1.0-1.el10 for both     | `/usr/libexec/podman` | slirp4netns 1.3.4, passt 20260728 |
 
 Ubuntu's [AppArmor package](https://archive.ubuntu.com/ubuntu/pool/main/a/apparmor/) supplies executable-specific `userns` rules for crun and Podman. A Tako launcher creating its own namespace needs its own verified policy. Keep the [existing slirp4netns selection](scripts/server-installer/50-dependencies.sh) until [pasta signal handling](https://bugs.launchpad.net/bugs/2154379) is tested under the actual launcher profile. Verify enforcing SELinux on AlmaLinux, including service transitions, socket permissions and mount labels. Do not disable either security mechanism.
 

@@ -10,14 +10,14 @@ aliases, update order and persistent volume names. Local development and
 
 ## Who owns a running application
 
-| Process | Responsibility |
-| --- | --- |
-| `tako-server` | Authorization, rollout, routing, readiness, scale decisions and SDK listeners |
-| `tako-server runtime` | Task records, crun, pidfds, health checks, restart policy, logs and image leases |
-| `tako-server runtime-network` | Rootless uplink and host loopback port reservations |
-| `tako-runtime-anchor.service` | Holds the mapped user, mount and network namespaces open |
-| Per-task user scope | Application process and delegated CPU, memory and PID limits |
-| Transient job unit | Foreground crun and exit recording for one-shot commands |
+| Process                       | Responsibility                                                                   |
+| ----------------------------- | -------------------------------------------------------------------------------- |
+| `tako-server`                 | Authorization, rollout, routing, readiness, scale decisions and SDK listeners    |
+| `tako-server runtime`         | Task records, crun, pidfds, health checks, restart policy, logs and image leases |
+| `tako-server runtime-network` | Rootless uplink and host loopback port reservations                              |
+| `tako-runtime-anchor.service` | Holds the mapped user, mount and network namespaces open                         |
+| Per-task user scope           | Application process and delegated CPU, memory and PID limits                     |
+| Transient job unit            | Foreground crun and exit recording for one-shot commands                         |
 
 The systemd user manager runs as the service account with lingering enabled.
 The proxy neither owns the workload scopes nor enters their namespaces.

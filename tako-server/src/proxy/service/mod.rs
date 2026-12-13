@@ -35,6 +35,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl TakoProxy {
     pub(crate) async fn load_balancer_cleanup(&self, app_name: &str) {
         self.lb.unregister_app(app_name);
@@ -182,6 +184,9 @@ impl ProxyHttp for TakoProxy {
     fn init_downstream_modules(&self, _modules: &mut pingora_core::modules::http::HttpModules) {}
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
+        // Static files and image transforms write directly, before any peer
+        // is selected. A stalled client must eventually release its image slot.
+        session.set_write_timeout(Some(WRITE_TIMEOUT));
         self.filter_app_request(session, ctx).await
     }
 
@@ -299,7 +304,7 @@ impl ProxyHttp for TakoProxy {
             peer.options.bind_to = Some(bind);
             peer.options.connection_timeout = Some(Duration::from_secs(5));
             peer.options.read_timeout = Some(Duration::from_secs(60));
-            peer.options.write_timeout = Some(Duration::from_secs(30));
+            peer.options.write_timeout = Some(WRITE_TIMEOUT);
             return Ok(Box::new(peer));
         }
         // ctx.is_https was already computed in request_filter
@@ -340,7 +345,7 @@ impl ProxyHttp for TakoProxy {
 
         peer.options.connection_timeout = Some(Duration::from_secs(5));
         peer.options.read_timeout = Some(Duration::from_secs(60));
-        peer.options.write_timeout = Some(Duration::from_secs(30));
+        peer.options.write_timeout = Some(WRITE_TIMEOUT);
 
         Ok(Box::new(peer))
     }

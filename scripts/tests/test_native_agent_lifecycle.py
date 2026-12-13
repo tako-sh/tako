@@ -87,16 +87,13 @@ setcap() { printf 'setcap %s\\n' "$*"; }
             state = root / 'var/lib/tako-network-helper'
             state.mkdir(parents=True)
             (state / 'state.json').write_text(reset_state)
-            (root / 'usr/local/libexec/tako/tako-network-helper.py').write_text(f'''
-from contextlib import nullcontext
-from pathlib import Path
-STATE = Path({str(state)!r})
-def directory(path): return nullcontext(path)
-def read_file(path, name): return (path / name).read_text()
-def operation(args):
-    print('withdraw', *args)
-    if args[0] == 'foreign': raise ValueError()
+            helper = root / 'usr/local/libexec/tako/tako-network-helper'
+            helper.write_text(f'''#!/bin/sh
+[ "$1" = --reset ] || exit 1
+echo 'withdraw network'
+! grep -q foreign "{state}/state.json"
 ''')
+            helper.chmod(0o755)
         for prefix in ('/usr/local/', '/etc/', '/opt/', '/run/', '/var/lib/'):
             script = script.replace(prefix, str(root) + prefix)
         result = subprocess.run(['sh', '-s', '--', action], input='''
@@ -201,7 +198,7 @@ rm() { printf 'rm %s\\n' "$*"; command rm "$@"; }
     def test_reset_removes_owned_link_even_without_a_node_config(self):
         root, result = self.maintenance('reset', reset_state='{"networks":{"owned":{}}}')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('withdraw owned remove', result.stdout)
+        self.assertIn('withdraw network', result.stdout)
         self.assertFalse((root / 'opt/tako').exists())
 
     def test_reset_stops_before_deleting_data_when_link_ownership_check_fails(self):

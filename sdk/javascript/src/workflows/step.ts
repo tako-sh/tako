@@ -182,9 +182,9 @@ export function createStepAPI(
     if (ownership.lost) throw new OwnershipLostSignal();
   }
 
-  async function save(name: string, value: unknown): Promise<void> {
+  async function save(name: string, value: unknown): Promise<unknown> {
     try {
-      await client.saveStep(runId, workerId, name, value);
+      return await client.saveStep(runId, workerId, name, value);
     } catch (err) {
       if (isStaleOwnerError(err)) {
         loseOwnership(ownership);
@@ -206,9 +206,11 @@ export function createStepAPI(
     const timeoutAt = Date.now() + timeout;
     // `timeout: Infinity` waits indefinitely, as an omitted timeout does.
     if (!Number.isFinite(timeoutAt)) return null;
-    await save(key, { timeoutAt });
-    stepState[key] = { timeoutAt };
-    return new Date(timeoutAt);
+    const saved = await save(key, { timeoutAt });
+    const savedTimeoutAt = (saved as { timeoutAt?: unknown } | null)?.timeoutAt;
+    const effectiveTimeoutAt = typeof savedTimeoutAt === "number" ? savedTimeoutAt : timeoutAt;
+    stepState[key] = { timeoutAt: effectiveTimeoutAt };
+    return new Date(effectiveTimeoutAt);
   }
 
   // Names used by run/sleep/waitFor in this execution of the handler. They
@@ -272,10 +274,13 @@ export function createStepAPI(
         ensureOwned();
         try {
           const result = await fn(context);
-          await save(name, result ?? null);
-          stepState[name] = result as unknown;
+          // Adopt the stored value: first write wins, so a retried save
+          // after a lost reply returns the earlier value, and this execution
+          // continues with it rather than the value just produced.
+          const saved = await save(name, result ?? null);
+          stepState[name] = saved;
           log.info("Step completed", { step: name, ms: Date.now() - startedAt });
-          return result;
+          return saved as T;
         } catch (err) {
           // Control signals (success/bail/fail/defer/wait) are how the
           // handler talks to the worker — never retry, never wrap, just
@@ -304,8 +309,7 @@ export function createStepAPI(
       if (stored) {
         if (Date.now() >= stored.wakeAt) {
           if (!Object.prototype.hasOwnProperty.call(stepState, name)) {
-            await save(name, true);
-            stepState[name] = true;
+            stepState[name] = await save(name, true);
             log.info("Sleep completed", { step: name, ms: durationMs });
           } else {
             log.debug("Sleep cached", { step: name });
@@ -331,17 +335,19 @@ export function createStepAPI(
         );
       }
       const wakeAt = Date.now() + durationMs;
-      await save(key, { wakeAt });
-      stepState[key] = { wakeAt };
+      const saved = await save(key, { wakeAt });
+      const savedWakeAt = (saved as { wakeAt?: unknown } | null)?.wakeAt;
+      const effectiveWakeAt = typeof savedWakeAt === "number" ? savedWakeAt : wakeAt;
+      stepState[key] = { wakeAt: effectiveWakeAt };
 
-      if (durationMs < INLINE_SLEEP_THRESHOLD_MS) {
-        await new Promise((r) => setTimeout(r, durationMs));
-        await save(name, true);
-        stepState[name] = true;
+      const remaining = effectiveWakeAt - Date.now();
+      if (durationMs < INLINE_SLEEP_THRESHOLD_MS && remaining < INLINE_SLEEP_THRESHOLD_MS) {
+        if (remaining > 0) await new Promise((r) => setTimeout(r, remaining));
+        stepState[name] = await save(name, true);
         log.info("Sleep completed", { step: name, ms: durationMs });
         return;
       }
-      throw new DeferSignal(new Date(wakeAt));
+      throw new DeferSignal(new Date(effectiveWakeAt));
     },
 
     async waitFor<T = unknown>(name: string, opts?: StepWaitOptions): Promise<T | null> {

@@ -490,11 +490,16 @@ fn install_server_script_supports_explicit_stopped_bootstrap_install() {
 }
 
 #[test]
-fn install_server_script_preserves_existing_config_when_writing_server_name() {
+fn install_server_script_uses_bundled_helper_without_an_interpreter() {
     let script = super::tako::INSTALL_SERVER_SCRIPT;
-
-    assert!(script.contains("data[\"server_name\"] = server_name"));
-    assert!(script.contains("json.dump(data, fh)"));
+    assert!(script.contains(
+        r#"runuser -u "$TAKO_USER" -- /usr/local/bin/tako-server --data-dir "$TAKO_HOME""#
+    ));
+    assert!(script.contains(r#"run_tako_server --server-name="$TAKO_SERVER_NAME""#));
+    assert!(!script.contains("tako-network-helper --server-name"));
+    assert!(script.contains("tako-network-helper --enroll"));
+    assert!(script.contains("tako-network-helper --serve"));
+    assert!(!script.contains("python"));
 }
 
 #[tokio::test]

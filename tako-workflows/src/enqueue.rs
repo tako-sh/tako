@@ -294,15 +294,16 @@ impl RunsDb {
     /// Persist a single completed step result. Guarded by the run's
     /// current `worker_id` so a stale worker that lost its lease can't
     /// write step results into a different worker's in-flight run.
-    /// First-write-wins on `(run_id, name)` - a duplicate save after a
-    /// failed RPC is silently deduped.
+    /// First-write-wins on `(run_id, name)`: a duplicate save after a
+    /// failed RPC is deduped, and the stored result is returned either way
+    /// so the caller adopts it instead of its own new value.
     pub fn save_step(
         &self,
         run_id: &str,
         worker_id: &str,
         step_name: &str,
         result: &serde_json::Value,
-    ) -> Result<(), RunsDbError> {
+    ) -> Result<serde_json::Value, RunsDbError> {
         self.store.save_step(run_id, worker_id, step_name, result)
     }
 

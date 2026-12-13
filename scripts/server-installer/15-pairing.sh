@@ -99,7 +99,7 @@ systemctl enable --now tako-network-agent.service
 # Give the listener time to finish its response and the agent time to apply
 # the signed network membership. The helper verifies the assigned address.
 count=0
-while systemctl is-active --quiet tako-pairing.service || ! /usr/local/libexec/tako/native-address >/dev/null; do
+while systemctl is-active --quiet tako-pairing.service || ! /usr/local/libexec/tako/tako-network-helper --native-address "" >/dev/null; do
   count=$((count + 1))
   if [ "$count" -ge 30 ]; then
     echo 'error: enrollment is saved. Check tako-pairing and tako-network-agent service status.' >&2
@@ -128,49 +128,15 @@ issue_pairing_token() {
   case "$address" in *:*) address="[$address]";; esac
   endpoint="${TAKO_PAIRING_ENDPOINT:-$address:$TAKO_HTTPS_PORT}"
   wg_endpoint="${TAKO_WIREGUARD_ENDPOINT:-$address:51820}"
-  set -- runuser -u "$TAKO_USER" -- /usr/local/bin/tako-server pairing issue \
-    --data-dir "$TAKO_HOME" --endpoint "$endpoint" --wireguard-endpoint "$wg_endpoint" \
+  set -- --data-dir "$TAKO_HOME" --endpoint "$endpoint" --wireguard-endpoint "$wg_endpoint" \
     --https-port "${TAKO_ADVERTISED_HTTPS_PORT:-$TAKO_HTTPS_PORT}" --listen-port "$TAKO_HTTPS_PORT" --ssh-port "${TAKO_SSH_PORT:-22}"
   if [ -n "${TAKO_PAIRING_TOKEN_FILE:-}" ]; then
     # Drop privileges for the issuer. Only this root process opens the
     # destination, with exclusive creation relative to a verified directory.
-    python3 -I - "$TAKO_PAIRING_TOKEN_FILE" "$@" --token-only <<'PAIR_FILE'
-import os
-from pathlib import Path
-import subprocess
-import sys
-
-path = Path(sys.argv[1])
-if not path.is_absolute() or '..' in path.parts or not path.name:
-    raise SystemExit('error: use an absolute path for the new token file')
-directory = os.open('/', os.O_DIRECTORY)
-try:
-    for part in path.parts[1:-1]:
-        child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-        os.close(directory)
-        directory = child
-        st = os.fstat(directory)
-        if st.st_uid != 0 or st.st_mode & 0o022:
-            raise SystemExit('error: token file requires a root-owned directory without group or other write access')
-    fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
-    try:
-        with os.fdopen(fd, 'wb') as stream:
-            subprocess.run(sys.argv[2:], stdout=stream, check=True)
-            os.fsync(stream.fileno())
-            if not stream.tell():
-                raise ValueError('no token issued')
-        os.fsync(directory)
-    except BaseException:
-        os.unlink(path.name, dir_fd=directory)
-        raise SystemExit('error: failed to write the pairing token')
-except OSError:
-    raise SystemExit('error: provide a new file in an existing root-owned directory') from None
-finally:
-    os.close(directory)
-PAIR_FILE
+    /usr/local/libexec/tako/tako-network-helper --pairing-file "$TAKO_PAIRING_TOKEN_FILE" "$@"
     echo 'OK wrote the one-time pairing token to the protected handoff file'
   else
-    "$@" > /dev/tty
+    runuser -u "$TAKO_USER" -- /usr/local/bin/tako-server pairing issue "$@" > /dev/tty
   fi
 }
 
@@ -184,12 +150,13 @@ can_handoff_pairing_token() {
 can_rotate_installed_token() {
   [ "$SERVICE_MANAGER" = systemd ] && is_enabled "$TAKO_RESTART_SERVICE" &&
     [ "$TAKO_USER:$TAKO_HOME" = tako:/opt/tako ] && can_handoff_pairing_token &&
-    [ -z "${TAKO_SERVER_URL:-}$TAKO_DOWNLOAD_BASE_URL$TAKO_HTTP_PORT$TAKO_HTTPS_PORT${TAKO_SSH_PUBKEY:-}$TAKO_VPN$TAKO_MANAGEMENT_HOST${TAKO_SERVER_NAME:-}${TAKO_NETWORK_HELPER_SOURCE:-}" ] &&
+    [ -z "${TAKO_SERVER_URL:-}$TAKO_DOWNLOAD_BASE_URL$TAKO_HTTP_PORT$TAKO_HTTPS_PORT${TAKO_SSH_PUBKEY:-}$TAKO_VPN$TAKO_MANAGEMENT_HOST${TAKO_SERVER_NAME:-}" ] &&
     [ "$TAKO_RELEASE_TAG:$TAKO_REPO_OWNER/$TAKO_REPO_NAME" = latest:tako-sh/tako ] &&
     [ -f "$TAKO_HOME/pairing-state.json" ] &&
     systemctl is-active --quiet tako-pairing.service &&
     systemctl is-active --quiet tako-pairing-complete.path &&
     systemctl is-enabled --quiet tako-pairing-complete.path &&
+    grep -q "  /usr/local/libexec/tako/tako-network-helper$" /usr/local/libexec/tako/installed-pairing.sha256 2>/dev/null &&
     sha256sum --check --status /usr/local/libexec/tako/installed-pairing.sha256 2>/dev/null
 }
 

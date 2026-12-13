@@ -11,15 +11,15 @@ The difference is where the engine lives.
 
 ## At a glance
 
-|                       | **Inngest**                                 | **Trigger.dev**                             | **Tako**                              |
-| --------------------- | ------------------------------------------- | ------------------------------------------- | ------------------------------------- |
-| **Deployment model**  | SaaS (self-host available)                  | SaaS (self-host available)                  | Embedded in your app's server         |
-| **Durable primitive** | `step.run`, `sleep`, `waitForEvent`         | `retry.onThrow`, `wait.for`, schedules      | `ctx.run`, `ctx.sleep`, `ctx.waitFor` |
-| **Queue storage**     | Hosted (self-host: multi-service stack)     | Hosted (self-host: database and Redis)      | Tako-hosted database on your VPS       |
-| **Billing unit**      | Per execution (~$0.00005/exec on Pro)       | Per-second compute + per-run                | None — runs on a box you already own  |
-| **Free tier**         | 50k executions / month                      | $5 monthly credits                          | Unlimited                             |
-| **Self-host effort**  | Separate stack (queue, executor, state, UI) | Docker Compose or Helm stack                | Zero — it's already in `tako-server`  |
-| **Open source**       | Yes (5.2k stars)                            | Yes, Apache 2.0 (14.6k stars)               | Yes, part of Tako                     |
+|                       | **Inngest**                                 | **Trigger.dev**                        | **Tako**                              |
+| --------------------- | ------------------------------------------- | -------------------------------------- | ------------------------------------- |
+| **Deployment model**  | SaaS (self-host available)                  | SaaS (self-host available)             | Embedded in your app's server         |
+| **Durable primitive** | `step.run`, `sleep`, `waitForEvent`         | `retry.onThrow`, `wait.for`, schedules | `ctx.run`, `ctx.sleep`, `ctx.waitFor` |
+| **Queue storage**     | Hosted (self-host: multi-service stack)     | Hosted (self-host: database and Redis) | Tako-hosted database on your VPS      |
+| **Billing unit**      | Per execution (~$0.00005/exec on Pro)       | Per-second compute + per-run           | None — runs on a box you already own  |
+| **Free tier**         | 50k executions / month                      | $5 monthly credits                     | Unlimited                             |
+| **Self-host effort**  | Separate stack (queue, executor, state, UI) | Docker Compose or Helm stack           | Zero — it's already in `tako-server`  |
+| **Open source**       | Yes (5.2k stars)                            | Yes, Apache 2.0 (14.6k stars)          | Yes, part of Tako                     |
 
 ## What Inngest and Trigger.dev get right
 

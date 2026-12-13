@@ -479,6 +479,8 @@ fn replies() -> Vec<Fixture> {
     let mut replies = vec![
         // Worker writes acknowledge with an empty object.
         reply("ok", Response::ok(json!({}))),
+        // save_step returns the stored step result.
+        reply("save_step", Response::ok(json!({"result": {"id": "u1"}}))),
         reply("cache-hit-null", Response::ok("null")),
         // Nothing due on claim_run; no retained run on get_run_result.
         reply("ok-null", Response::ok(Value::Null)),

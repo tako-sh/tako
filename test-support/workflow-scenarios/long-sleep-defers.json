@@ -1,5 +1,5 @@
 {
-  "description": "A sleep of one hour saves its wake time and defers the run until then instead of sleeping inline.",
+  "description": "A one-hour sleep defers until the wake time returned by save_step, even if a previous attempt stored a different time.",
   "drive": "run",
   "workflows": ["sleeps"],
   "steps": [
@@ -45,16 +45,17 @@
         "step_name": "__sleep:nap",
         "result": {
           "wakeAt": {
-            "$var": "wake_at",
-            "is": {
-              "$ms_from_now": [3599000, 3600000]
-            }
+            "$ms_from_now": [3599000, 3600000]
           }
         }
       },
       "reply": {
         "status": "ok",
-        "data": {}
+        "data": {
+          "result": {
+            "wakeAt": 4102444800000
+          }
+        }
       }
     },
     {
@@ -63,9 +64,7 @@
         "app": "scenario-app",
         "id": "run-1",
         "worker_id": "claim-1",
-        "wake_at_ms": {
-          "$var": "wake_at"
-        }
+        "wake_at_ms": 4102444800000
       },
       "reply": {
         "status": "ok",

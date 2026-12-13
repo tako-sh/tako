@@ -5,6 +5,7 @@ members = [
   "tako-core",
   "tako-backup",
   "tako-network",
+  "tako-network-helper",
   "tako-compose",
   "tako-oci",
   "tako-socket",

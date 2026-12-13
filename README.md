@@ -4,6 +4,9 @@
 [![cargo: tako](https://img.shields.io/crates/v/tako?label=cargo%3A%20tako&color=9BC4B6)](https://crates.io/crates/tako)
 [![skills.sh](https://skills.sh/b/tako-sh/tako)](https://skills.sh/tako-sh/tako)
 
+> [!NOTE]
+> **Tako is in early beta.** APIs, configuration, and deployment formats are still evolving, and breaking changes — including server reinstalls and app redeploys — are likely until v1. Please back up your data, keep your CLI, server, and SDK versions matched, and let us know what breaks: issues are very welcome as we get to v1.
+
 ## What is Tako?
 
 Tako is a complete, opinionated application platform for solo builders, running on your own VPS.

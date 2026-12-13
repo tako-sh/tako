@@ -255,6 +255,10 @@ pub struct Args {
     #[arg(long, global = true)]
     pub data_dir: Option<String>,
 
+    /// Print the configured server name, or update it and exit.
+    #[arg(long, hide = true, num_args = 0..=1, value_name = "NAME")]
+    pub server_name: Option<Option<String>>,
+
     /// Run the separately supervised native network agent.
     #[arg(long, conflicts_with = "network_bootstrap")]
     pub network_agent: bool,
@@ -323,8 +327,20 @@ fn run_protocol_compatibility_mode(args: &Args) -> Result<(), String> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
-    if let Some(mode) = std::env::args().nth(1) {
+    if let Some(mode) = std::env::args().nth(1)
+        && matches!(
+            mode.as_str(),
+            "runtime"
+                | "runtime-enter"
+                | "runtime-exec"
+                | "runtime-relay"
+                | "runtime-network"
+                | "runtime-record"
+                | "runtime-ctl"
+        )
+    {
         let args = std::env::args().skip(2).collect::<Vec<_>>();
+        // Enter the owner namespaces before starting any runtime threads.
         match mode.as_str() {
             "runtime-record" => {
                 return tako_oci::task::record(&args).map_err(|e| std::io::Error::other(e).into());
@@ -333,37 +349,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return tako_oci::namespaces::exec_in_owner(&args)
                     .map_err(|e| std::io::Error::other(e).into());
             }
-            "runtime" | "runtime-enter" | "runtime-network" | "runtime-ctl" => {
-                if mode == "runtime-enter" {
-                    // Capability probe for the installer's entry shim. Only a
-                    // binary that predates this mode may fall back to nsenter;
-                    // validation failures below must fail the unit instead.
-                    if args.first().is_some_and(|arg| arg == "--probe") {
-                        return Ok(());
-                    }
-                    tako_oci::namespaces::enter_runtime().map_err(std::io::Error::other)?;
-                }
-                tracing_subscriber::fmt()
-                    .with_writer(std::io::stderr)
-                    .init();
-                let executor = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                executor
-                    .block_on(async {
-                        match mode.as_str() {
-                            "runtime-network" => {
-                                tako_oci::network::serve_owner(&tako_oci::run_dir()).await
-                            }
-                            "runtime" | "runtime-enter" => tako_oci::serve().await,
-                            _ => tako_oci::control::run(&args).await,
-                        }
-                    })
-                    .map_err(std::io::Error::other)?;
-                return Ok(());
+            "runtime-enter" if args == ["--probe"] => return Ok(()),
+            "runtime-enter" => {
+                tako_oci::namespaces::enter_runtime().map_err(std::io::Error::other)?
             }
             _ => {}
         }
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .init();
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        executor
+            .block_on(async {
+                match mode.as_str() {
+                    "runtime-relay" => tako_compose::native_relay::run(&args)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    "runtime-network" => tako_oci::network::serve_owner(&tako_oci::run_dir()).await,
+                    "runtime" | "runtime-enter" => tako_oci::serve().await,
+                    _ => tako_oci::control::run(&args).await,
+                }
+            })
+            .map_err(std::io::Error::other)?;
+        return Ok(());
     }
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some("--provision-app") {
@@ -373,6 +383,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     install_rustls_crypto_provider();
 
     let args = Args::parse();
+    if let Some(name) = &args.server_name {
+        let data_dir = Path::new(args.data_dir.as_deref().unwrap_or("/opt/tako"));
+        println!("{}", boot::server_name(data_dir, name.as_deref())?);
+        return Ok(());
+    }
     if let Some(command) = &args.command {
         return admin_cli::run(
             command,

@@ -5,13 +5,13 @@ description: "Back up Tako-hosted databases continuously with restore points, an
 
 Tako backs up the data it hosts. Everything else is yours to protect:
 
-| Data                                                   | Protection                                                                                                                                   | Configure                                             |
-| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| Data                                                   | Protection                                                                                                         | Configure                                             |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
 | [Hosted databases](/databases/)                        | Continuous encrypted backups: changes every 10 seconds, with restore points and daily and on-demand full snapshots | `[envs.<env>].backup.storage` or `[db.<name>].backup` |
-| [KV stores](/kv/)                                      | Encrypted snapshots: hourly while changing, before release commands and restores, and on demand                                              | `[envs.<env>].backup.storage` or `[kv.<name>].backup` |
-| Files in `TAKO_DATA_DIR` and `TAKO_SHARED_DATA_DIR`    | Not backed up by Tako; copy them yourself, or keep objects that must survive in an S3 [storage](/storage/)                                   | —                                                     |
-| Compose named volumes, external databases, S3 contents | Protect separately                                                                                                                           | —                                                     |
-| Network membership, shared secrets, device keys        | Protect separately                                                                                                                           | —                                                     |
+| [KV stores](/kv/)                                      | Encrypted snapshots: hourly while changing, before release commands and restores, and on demand                    | `[envs.<env>].backup.storage` or `[kv.<name>].backup` |
+| Files in `TAKO_DATA_DIR` and `TAKO_SHARED_DATA_DIR`    | Not backed up by Tako; copy them yourself, or keep objects that must survive in an S3 [storage](/storage/)         | —                                                     |
+| Compose named volumes, external databases, S3 contents | Protect separately                                                                                                 | —                                                     |
+| Network membership, shared secrets, device keys        | Protect separately                                                                                                 | —                                                     |
 
 Use [release rollback](/operations/#logs-and-releases) to recover code and a backup to recover data.
 

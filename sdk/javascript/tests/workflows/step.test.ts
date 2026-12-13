@@ -10,7 +10,11 @@ function checkpointFixture(state: StepState = {}, failSave = 1) {
   const client = {
     async saveStep(_run: string, _worker: string, name: string, value: unknown) {
       if (++saves === failSave) throw new Error("checkpoint unavailable");
-      persisted[name] = value;
+      // First write wins, as on the server: the stored value is returned.
+      if (!Object.prototype.hasOwnProperty.call(persisted, name)) {
+        persisted[name] = value;
+      }
+      return persisted[name];
     },
   } as WorkflowsClient;
   const logger = new Logger("checkpoint-test");
@@ -87,6 +91,29 @@ test("retrying a failed checkpoint cannot return an unpersisted cached result", 
   expect(await fixture.execution().run("charge", body)).toBe(2);
   expect(fixture.saves()).toBe(2);
   expect(executions).toBe(2);
+});
+
+test("a retried save adopts the stored value instead of the new one", async () => {
+  const fixture = checkpointFixture({}, 0);
+  // The server already stored an earlier value (a first save whose reply
+  // was lost); this execution produces a different one and must adopt the
+  // stored value, or replay would diverge from this execution.
+  fixture.persisted["charge"] = "receipt-1";
+  const result = await fixture.api.run("charge", async () => "receipt-2");
+  expect(result).toBe("receipt-1");
+  expect(fixture.persisted["charge"]).toBe("receipt-1");
+});
+
+test("retried sleep and wait use the first saved deadlines", async () => {
+  const fixture = checkpointFixture({}, 0);
+  const deadline = Date.now() + 120_000;
+  fixture.persisted["__sleep:pause"] = { wakeAt: deadline };
+  fixture.persisted["__wait:approval"] = { timeoutAt: deadline };
+  const sleep = await fixture.api.sleep("pause", 0).catch((err: unknown) => err);
+  expect(sleep).toEqual(new DeferSignal(new Date(deadline)));
+  expect(fixture.persisted["pause"]).toBeUndefined();
+  const wait = await fixture.api.waitFor("approval", { timeout: 10 }).catch((err: unknown) => err);
+  expect((wait as WaitSignal).timeoutAt).toEqual(new Date(deadline));
 });
 
 test("a failed durable sleep marker is retried before deferring", async () => {

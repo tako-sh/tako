@@ -50,21 +50,13 @@ impl NativeNetwork {
             return Err(std::io::Error::other("Invalid network owner PID"));
         }
         let namespaces = tako_oci::namespaces::NamespaceSet::relay(pid)?;
-        let mut command = tokio::process::Command::new("/usr/bin/python3");
+        let mut command = tokio::process::Command::new("/usr/local/bin/tako-server");
         command.env_clear().kill_on_drop(true).process_group(0).env(
             "PATH",
             std::env::var_os("PATH").unwrap_or_else(|| "/usr/sbin:/usr/bin:/sbin:/bin".into()),
         );
         tako_oci::namespaces::attach(command.as_std_mut(), namespaces);
-        command.args([
-            "-I",
-            "-c",
-            include_str!("native_relay.py"),
-            self.network_id(),
-            self.bridge(),
-            &self.subnet(),
-            &self.gateway().to_string(),
-        ]);
+        command.args(["runtime-relay", self.network_id()]);
         Ok(command)
     }
 

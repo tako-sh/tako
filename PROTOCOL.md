@@ -307,6 +307,15 @@ SDK process identities also include randomness to avoid PID reuse across hosts
 or restarts. Ownership checks fence database writes, not external side effects;
 workflow execution remains at least once.
 
+## Workflow checkpoints
+
+`save_step` stores the first JSON result for a step name within an app and run.
+A successful reply contains `data.result`, including when the result is null.
+If a reply is lost and the worker saves a different value on retry, the server
+returns the original result. Workers cache and use that result for the current
+execution, including child calls, sleep wake times and wait deadlines. This
+keeps execution consistent with replay. Step bodies can still run more than once.
+
 ## Workflow results and child calls
 
 `CompleteRun` carries a JSON `result` (null for no return value). The store atomically commits it with the succeeded status, guarded by the current claim owner. The hosted store persists it in `tako_workflow_runs.result` and removes it with retained run history. `GetRunResult {app,name,id}` is an authenticated runtime-socket command; a mismatched workflow name is a missing run, and the app/environment scope is enforced by the same peer authentication as enqueue. It is not a management command.
@@ -556,6 +565,15 @@ For a store on another server, the app's server checks the token and sends one J
 The server embeds Limebase. A per-store worker serializes access and groups up to 64 adjacent queued mutations into one durable transaction. Reads and exports use a pinned revision. Reads, exports and reported key counts exclude expired entries at the operation's clock time. Charged size includes the encoded key, JSON and 64 bytes per live key. A private key and an encrypted native database live in the store directory. File locks let overlapping server processes hand off exclusive engine ownership. An idle worker releases its engine after ten seconds.
 
 KV stores are backed up with snapshots, not continuously: hourly while the store changed, before release commands, before restores and imports, and on demand. A snapshot is an export file, SHA-256, zstd level 3, and AES-256-GCM with the record's key, uploaded to `_tako/databases/<name>/<generation>/snapshots/<snapshot-id>.redb.zst.enc` before its manifest `<snapshot-id>.json` (format 0, naming the store and generation, which a listing must match). Retention keeps the newest snapshot, every snapshot of the last 24 hours, and the newest per day for 7 days and per week for 4 weeks; a failed snapshot retries after 5 minutes. `ListDatabaseSnapshots` lists a store's snapshots. `RestoreDatabase` takes a snapshot ID or `latest`, which selects the newest snapshot whose reason is not `restore`. Transfers use the database machinery with a KV export file in place of a SQLite file. An export is a separate redb file with tables `entries` (`&str` → `(u64 expires_at_ms, &[u8] json)`) and `meta` (`format` = 0, `created_at_ms`, `keys`), written to `<path>.partial` and renamed into place; readers refuse other formats. A store counts as changed when it opens and after any committed put, delete, or replace, and a snapshot clears that until the next write; a new store starts unchanged. `RestoreDatabase` and `FinishDatabaseImport` verify every entry of the file, then export the previous revision to `previous.redb` and replace the contents in one Limebase transaction under the same ownership lock. Requests queue until the operation finishes. When backups are configured and the store changed since its last snapshot, `previous.redb` is uploaded as a snapshot with reason `restore`.
+
+The KV snapshot holder at `_tako/databases/<name>/<generation>/holder` records
+`server`, `since_unix_secs` and a unique `claim_id`. A missing field makes the holder invalid.
+A restore claims the store
+before listing snapshots and checks that exact object version again before
+replacing local data. Claim changes use conditional creation or replacement.
+A failed restore may return only the claim it acquired. Releasing a claim
+writes `(none)` as the server. Deletion writes `(deleted)` and leaves that
+object in place so stale copies cannot resume publishing.
 
 `tako dev` and `tako run` serve KV bindings from `.tako/data/kv/<name>/` through their internal sockets: the dev daemon finds the calling app's registration by its socket app name, and `tako run` pins its socket to `local/<env>`. Dev registration carries `kv` as binding name → absolute store directory path.
 

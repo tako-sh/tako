@@ -10,7 +10,7 @@ The protected GitHub `release` environment supplies
 PKCS#8 PEM private key matching `ml-dsa-65.pem`. The publisher checks both public
 keys before signing any asset and fails if either key is absent or mismatched.
 
-Run `python3 scripts/build-server-installer.py` after changing the verifier.
+Run `sh scripts/build-server-installer.sh` after changing the verifier.
 `python3 -m unittest discover -s scripts/tests -v` checks installer embedding and
 signature enforcement. The Rust verifier tests the same PyCryptodome-generated
 fixtures, using OpenSSL. `test-fixtures/` contains independent public test roots

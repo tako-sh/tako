@@ -79,7 +79,7 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
   install_systemd_standby_unit
   install_systemd_pairing_units
   sha256sum /usr/local/bin/tako-server \
-    /usr/local/libexec/tako/tako-network-helper.py /usr/local/libexec/tako/complete-pairing \
+    /usr/local/libexec/tako/tako-network-helper /usr/local/libexec/tako/complete-pairing \
     /etc/systemd/system/tako-pairing.service /etc/systemd/system/tako-pairing-complete.service \
     /etc/systemd/system/tako-pairing-complete.path > /usr/local/libexec/tako/installed-pairing.sha256
 fi
