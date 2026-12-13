@@ -12,9 +12,27 @@ install_systemd_runtime_units() {
     chmod 0644 /usr/local/libexec/tako/runtime-linger-owner
   fi
 
-  cat > /usr/local/libexec/tako/enter-runtime <<'SH_ENTER'
+  cat > /usr/local/libexec/tako/enter-runtime.new <<'SH_ENTER'
 #!/bin/sh
 set -eu
+server=/usr/local/bin/tako-server
+if [ "$#" -gt 0 ]; then
+  [ "$1" = runtime-exec ] && [ "$#" -ge 3 ] || exit 2
+fi
+
+# A runtime started during an upgrade can outlive rollback. Its transient
+# jobs must select the entry mode when systemd actually starts them.
+if "$server" runtime-enter --probe >/dev/null 2>&1; then
+  if [ "$#" -gt 0 ]; then exec "$server" "$@"; fi
+  if [ -f "$server.prev" ]; then export TAKO_RUNTIME_LAUNCHER="$0"; fi
+  exec "$server" runtime-enter
+else
+  status=$?
+  # Only an old server's unknown-command exit permits the rollback path.
+  [ "$status" -eq 2 ] || exit "$status"
+fi
+
+# Older releases need the same directory, group and namespace checks.
 root="${XDG_RUNTIME_DIR:?}/tako-oci"
 uid="$(id -u)"
 [ "$uid" != 0 ] && [ -d "$root" ] && [ ! -L "$root" ] && [ "$(stat -c %u "$root")" = "$uid" ] ||
@@ -35,9 +53,21 @@ for ns in user net mnt; do
   [ "$local_ns" != "$owner_ns" ] ||
     { echo "namespace owner lacks a private $ns namespace" >&2; exit 1; }
 done
-exec "$TAKO_RUNTIME_NSENTER" --target "$pid" --user --net --mount --preserve-credentials \
-  -- /usr/local/bin/tako-server runtime
+TAKO_RUNTIME_NSENTER=/usr/bin/nsenter
+if [ -x /usr/local/libexec/tako/userns/nsenter ]; then
+  TAKO_RUNTIME_NSENTER=/usr/local/libexec/tako/userns/nsenter
+fi
+export TAKO_RUNTIME_NSENTER
+if [ "$#" -eq 0 ]; then
+  set -- "$server" runtime
+else
+  [ "$2" = "$pid" ] || { echo 'runtime namespace owner changed' >&2; exit 1; }
+  shift 2
+fi
+exec "$TAKO_RUNTIME_NSENTER" --target "$pid" --user --net --mount --preserve-credentials -- "$@"
 SH_ENTER
+  chmod 0755 /usr/local/libexec/tako/enter-runtime.new
+  mv -f /usr/local/libexec/tako/enter-runtime.new /usr/local/libexec/tako/enter-runtime
   cat > /usr/local/libexec/tako/check-runtime <<'SH_CHECK'
 #!/bin/sh
 set -eu
@@ -47,7 +77,7 @@ for retry in $(seq 1 300); do
 done
 exec /usr/local/bin/tako-server runtime-ctl check
 SH_CHECK
-  chmod 0755 /usr/local/libexec/tako/enter-runtime /usr/local/libexec/tako/check-runtime
+  chmod 0755 /usr/local/libexec/tako/check-runtime
   cat > /etc/systemd/user/tako-runtime-anchor.service <<EOF
 [Unit]
 Description=Tako rootless user, mount and network namespaces
@@ -81,10 +111,6 @@ RestartSec=1
 TimeoutStartSec=60s
 LimitNOFILE=1048576
 EOF
-  runtime_nsenter=/usr/bin/nsenter
-  if [ -x /usr/local/libexec/tako/userns/nsenter ]; then
-    runtime_nsenter=/usr/local/libexec/tako/userns/nsenter
-  fi
   cat > /etc/systemd/user/tako-runtime.service <<EOF
 [Unit]
 Description=Tako OCI runtime
@@ -97,7 +123,6 @@ Type=exec
 # Keep future task launches and completion recorders on the stable installed
 # path, even when an upgrade replaces the running daemon's executable.
 Environment=TAKO_RUNTIME_BINARY=/usr/local/bin/tako-server
-Environment=TAKO_RUNTIME_NSENTER=$runtime_nsenter
 Environment=TAKO_DATA_DIR=$TAKO_HOME
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus

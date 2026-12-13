@@ -1,6 +1,7 @@
 //! The network owner has an independent systemd lifetime. Runtime replacement
 //! rejoins its user, mount and network namespaces without changing live links.
 use super::ports;
+use crate::namespaces;
 use std::{
     fs::{self, File},
     io,
@@ -163,24 +164,15 @@ async fn run(path: &Path) -> io::Result<()> {
     fs::write(&resolv, "nameserver 10.0.2.3\n")?;
     // Host resolver stubs on 127.0.0.53 are unreachable in a private netns.
     // Bind only inside the private mount namespace, including for skopeo.
-    let entered = ["--target", &pid, "--user", "--mount", "--net", "--"];
-    let bound = helper("nsenter")
-        .args(entered)
-        .arg("test")
-        .arg(&resolv)
-        .args(["-ef", "/etc/resolv.conf"])
-        .status()
-        .await?;
-    if !bound.success()
-        && !helper("nsenter")
-            .args(entered)
-            .args(["mount", "--bind"])
-            .arg(&resolv)
-            .arg("/etc/resolv.conf")
-            .status()
-            .await?
-            .success()
-    {
+    let namespaces = namespaces::NamespaceSet::resolver(raw as u32)?;
+    let mut command = helper("/usr/bin/true");
+    namespaces::attach_bind_mount(
+        command.as_std_mut(),
+        namespaces,
+        &resolv,
+        c"/etc/resolv.conf",
+    )?;
+    if !command.status().await?.success() {
         return Err(io::Error::other("Setting runtime DNS failed"));
     }
     let listener = tokio::net::UnixListener::bind(&socket)?;

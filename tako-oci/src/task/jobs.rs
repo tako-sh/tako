@@ -105,12 +105,13 @@ pub(super) async fn launch(bundle: &Path, id: &str, logs: bool) -> Result<String
         None => env::current_exe()?,
     };
     let exe = literal(&exe)?;
-    let nsenter = env::var_os("TAKO_RUNTIME_NSENTER");
-    let nsenter = nsenter
-        .as_ref()
-        .map(|path| literal(Path::new(path)))
-        .transpose()?
-        .unwrap_or("nsenter");
+    // The installed entry script also dispatches jobs after a rollback.
+    // Direct invocations without the installer use the server itself.
+    let launcher = env::var_os("TAKO_RUNTIME_LAUNCHER");
+    let launcher = match &launcher {
+        Some(path) => literal(Path::new(path))?,
+        None => exe,
+    };
     let work = literal(bundle)?;
     let owner = fs::read_to_string(crate::run_dir().join("owner.pid"))?
         .trim()
@@ -147,9 +148,9 @@ pub(super) async fn launch(bundle: &Path, id: &str, logs: bool) -> Result<String
         .arg(format!(
             "--property=ExecStopPost={exe} runtime-record {attempt}"
         ))
-        .arg(nsenter)
-        .arg(format!("--target={owner}"))
-        .args(["--user", "--net", "--mount", "--preserve-credentials", "--"]);
+        .arg(launcher)
+        .arg("runtime-exec")
+        .arg(owner.to_string());
     if logs {
         // The shell only redirects descriptors and execs crun. Both FIFO
         // ends stay open across a daemon restart, including for short jobs.

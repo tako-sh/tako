@@ -3,6 +3,7 @@ use super::{
     plan::{self, Lease, NetworkState},
     ports,
 };
+use crate::namespaces;
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -52,11 +53,12 @@ fn mounted(path: &Path) -> bool {
 // An incomplete journal can be discarded only after establishing that the
 // namespace is empty and no DNS entry can direct traffic to its address.
 fn detached(root: &Path, ns: &Path, id: &str) -> Result<bool, String> {
-    let output = Command::new("nsenter")
-        .arg(format!("--net={}", ns.display()))
-        .args(["--", "ip", "-j", "link", "show"])
-        .output()
-        .map_err(err)?;
+    let mut command = Command::new("ip");
+    namespaces::attach(
+        &mut command,
+        namespaces::NamespaceSet::net_path(ns).map_err(err)?,
+    );
+    let output = command.args(["-j", "link", "show"]).output().map_err(err)?;
     if !output.status.success() {
         return Ok(false);
     }
@@ -266,13 +268,11 @@ impl Manager {
             fs::rename(dir.join("lease.tmp"), dir.join("lease.json")).map_err(err)?;
             let ns = &lease.state.namespace;
             File::create_new(ns).map_err(err)?;
-            // Only the util-linux child unshares. The private bind mount lives
-            // in the owner's mount namespace and outlives runtime restarts.
-            command(
-                Command::new("unshare")
-                    .arg(format!("--net={}", ns.display()))
-                    .arg("/usr/bin/true"),
-            )?;
+            // Only the child unshares. The private bind mount lives in the
+            // owner's mount namespace and outlives runtime restarts.
+            let mut create = Command::new("/usr/bin/true");
+            namespaces::attach_new_net(&mut create, ns).map_err(err)?;
+            command(&mut create)?;
             if !mounted(ns) {
                 return Err("Task namespace did not persist".into());
             }
