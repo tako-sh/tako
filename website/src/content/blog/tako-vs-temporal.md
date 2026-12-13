@@ -15,8 +15,8 @@ The difference is what comes with the durability.
 |                       | **Temporal**                                           | **Tako**                              |
 | --------------------- | ------------------------------------------------------ | ------------------------------------- |
 | **Deployment model**  | Cluster (Frontend, History, Matching, Worker)          | Embedded in `tako-server`             |
-| **Persistence**       | External persistence database                         | Tako-hosted database                   |
-| **Visibility**        | Elasticsearch (advanced) or DB (basic)                 | Rows in the workflow database          |
+| **Persistence**       | External persistence database                          | Tako-hosted database                  |
+| **Visibility**        | Elasticsearch (advanced) or DB (basic)                 | Rows in the workflow database         |
 | **Workers**           | Separate fleet, any language                           | Subprocess, scale-to-zero             |
 | **Durable primitive** | `workflow.sleep`, `workflow.waitForSignal`, activities | `ctx.run`, `ctx.sleep`, `ctx.waitFor` |
 | **Billing (cloud)**   | $50 per million Actions                                | None — runs on your VPS               |

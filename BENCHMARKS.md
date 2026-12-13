@@ -109,15 +109,15 @@ The [reproduction guide](benchmarks/runtime/README.md) describes the harness. [R
 
 [Ubuntu runner, job 150665927143](https://github.com/tako-sh/tako/actions/runs/48984878154/job/150665927143) at a8d03dab. Linux 7.0.0-1020-azure x86-64, four virtual CPUs on a Xeon Platinum 8370C, 16,365,612 KiB RAM. Go 1.26.11, Rust 1.100.1, crun 1.31, Youki 0.8.0 and Podman 5.7.0. Both Podman creation paths explicitly selected the same pinned crun as the direct test. The distro default was crun 1.21. Each row has 32 starts per workload, nearest-rank percentiles in milliseconds. With 32 samples p99 is the maximum. The runner ran engines in blocks. Repeat on dedicated hardware before doing capacity planning.
 
-| Launch to first successful HTTP response | Go p50 | p95 | p99 | Rust p50 | p95 | p99 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Native control | 3.89 | 3.94 | 3.94 | 1.63 | 1.69 | 1.71 |
-| Direct crun run | 16.12 | 18.60 | 20.43 | 14.58 | 18.30 | 19.45 |
-| crun create then start | 20.38 | 24.50 | 26.58 | 18.40 | 23.25 | 23.90 |
-| Youki run | 37.73 | 39.51 | 113.38 | 36.39 | 37.31 | 42.31 |
-| Youki create then start | 44.29 | 45.81 | 46.03 | 41.87 | 42.70 | 42.88 |
-| Podman run without wait or log clients | 61.22 | 76.11 | 240.74 | 59.43 | 66.17 | 66.23 |
-| Podman CLI sequence with both observers | 162.65 | 176.56 | 178.68 | 161.84 | 172.04 | 177.16 |
+| Launch to first successful HTTP response | Go p50 |    p95 |    p99 | Rust p50 |    p95 |    p99 |
+| ---------------------------------------- | -----: | -----: | -----: | -------: | -----: | -----: |
+| Native control                           |   3.89 |   3.94 |   3.94 |     1.63 |   1.69 |   1.71 |
+| Direct crun run                          |  16.12 |  18.60 |  20.43 |    14.58 |  18.30 |  19.45 |
+| crun create then start                   |  20.38 |  24.50 |  26.58 |    18.40 |  23.25 |  23.90 |
+| Youki run                                |  37.73 |  39.51 | 113.38 |    36.39 |  37.31 |  42.31 |
+| Youki create then start                  |  44.29 |  45.81 |  46.03 |    41.87 |  42.70 |  42.88 |
+| Podman run without wait or log clients   |  61.22 |  76.11 | 240.74 |    59.43 |  66.17 |  66.23 |
+| Podman CLI sequence with both observers  | 162.65 | 176.56 | 178.68 |   161.84 | 172.04 | 177.16 |
 
 The incremental first-response time for direct crun over native was **12.24 / 14.66 ms** for Go and **12.95 / 16.61 ms** for Rust at p50 / p95. These are differences of quantiles, not paired samples. Both medians missed 10 ms and both p95 differences came in below 30 ms. The alternative time to the app's own readiness marker had p50 differences of 13.41 ms and 13.55 ms. The native process ran the identical executable without container isolation. The benchmark never installs a native deployment path.
 
@@ -135,13 +135,13 @@ In a separate Go experiment, an HTTP client hit the sleeping Rust supervisor ove
 
 The [Ubuntu density run](benchmarks/runtime/results/ubuntu-amd64-density.jsonl) started identical Go instances sequentially and waited a second before sampling. Each cell is one observation of total tracked proportional set size (PSS), in KiB. The first two controls include only the application processes. Engine paths include conmon and both CLI observers where present.
 
-| Path | 1 app | 10 apps | 50 apps |
-| --- | ---: | ---: | ---: |
-| Native | 6,596 | 14,190 | 47,950 |
-| Direct crun | 6,608 | 14,218 | 47,998 |
-| Youki | 6,592 | 14,194 | 47,994 |
-| Single Podman invocation | 6,287 | 16,988 | 62,150 |
-| Historical CLI sequence | 54,296 | 221,647 | 968,143 |
+| Path                     |  1 app | 10 apps | 50 apps |
+| ------------------------ | -----: | ------: | ------: |
+| Native                   |  6,596 |  14,190 |  47,950 |
+| Direct crun              |  6,608 |  14,218 |  47,998 |
+| Youki                    |  6,592 |  14,194 |  47,994 |
+| Single Podman invocation |  6,287 |  16,988 |  62,150 |
+| Historical CLI sequence  | 54,296 | 221,647 | 968,143 |
 
 At 50 apps, the 100 CLI observers alone accounted for 906,317 KiB. Direct crun has no resident per-app monitor. Host available-memory deltas were noisy and some processes were outside the measured harness cgroup. PSS excludes kernel allocations. Do not add PSS to cgroup charges or interpret the 48 KiB difference as the system cost of 50 containers.
 
@@ -152,20 +152,20 @@ At 50 apps, the 100 CLI observers alone accounted for 906,317 KiB. Direct crun h
 [Direct Go](benchmarks/runtime/results/ubuntu-aws-go.jsonl) measured 18.66 / 28.94 / 100.59 ms, compared with native at 1.43 / 1.82 / 3.62 ms. [Direct Rust](benchmarks/runtime/results/ubuntu-aws-rust.jsonl) measured 16.27 / 20.59 / 27.60 ms, compared with native at 1.36 / 1.41 / 1.52 ms. Both median differences again exceeded the target. The 100.59 ms Go maximum merits further sampling. Runner and measurement paths differ, so the supervisor result cannot establish a speedup over the underlying OCI command.
 
 | [Fleet](benchmarks/runtime/results/ubuntu-aws-fleet.jsonl) | Supervisor PSS (KiB) | App PSS (KiB) | Total tracked PSS (KiB) | Remaining task cgroups |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 1,535 | 5,756 | 7,291 | 0 |
-| 10 | 1,499 | 13,324 | 14,823 | 0 |
-| 50 | 1,743 | 47,180 | 48,923 | 0 |
+| ---------------------------------------------------------: | -------------------: | ------------: | ----------------------: | ---------------------: |
+|                                                          1 |                1,535 |         5,756 |                   7,291 |                      0 |
+|                                                         10 |                1,499 |        13,324 |                  14,823 |                      0 |
+|                                                         50 |                1,743 |        47,180 |                  48,923 |                      0 |
 
 #### One supervisor on a 1 GiB VPS-sized guest
 
 [Clean Debian 13 run](benchmarks/runtime/results/debian-clean-fleet.jsonl) on Linux 6.12.121+deb13-amd64, two emulated QEMU CPUs, 1 GiB RAM, no swap, systemd cgroups v2, crun 1.31. No Docker, Podman or conmon. A single Rust service handles all registered apps in each row. The 6,352,896-byte prepared root is shared. Each HTTP process has a separate generation, namespaces, socket and verified resource limits. One observation per size, all values in KiB except the last column.
 
 | Apps | Sleeping supervisor PSS | Running supervisor PSS | App PSS | Total running PSS | Supervisor after stop | User slice growth (MiB) |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1,591 | 1,659 | 9,672 | 11,331 | 1,659 | 4.74 |
-| 10 | 1,594 | 1,650 | 42,876 | 44,526 | 1,650 | 41.60 |
-| 50 | 1,616 | 1,688 | 175,716 | 177,404 | 1,688 | 190.50 |
+| ---: | ----------------------: | ---------------------: | ------: | ----------------: | --------------------: | ----------------------: |
+|    1 |                   1,591 |                  1,659 |   9,672 |            11,331 |                 1,659 |                    4.74 |
+|   10 |                   1,594 |                  1,650 |  42,876 |            44,526 |                 1,650 |                   41.60 |
+|   50 |                   1,616 |                  1,688 | 175,716 |           177,404 |                 1,688 |                  190.50 |
 
 The user slice delta is running minus sleeping memory.current, including service and page-cache activity. The 50 app cgroups charged 188,342,272 bytes. The idle supervisor stayed below the 20 MiB goal. Registering 49 additional sleeping apps changed supervisor PSS by 25 KiB across two separate runs. At stop, the harness verified all task pidfds readable, all task cgroups gone and no per-task OCI state or socket left. This supports a small idle footprint. A matched whole-system comparison on a dedicated host is still required for the 2 MiB incremental limit.
 
@@ -183,10 +183,10 @@ Each workload ran ten times under QEMU TCG with the CPU model changed to max for
 
 The [release-build comparison](benchmarks/runtime/results/sdk-loopback-release.csv) ran 50 alternating pairs on a Linux x86-64 host with a four-CPU quota. A synthetic loopback SDK listener answered HTTP 200 with a stale token until 8 ms after startup. Both loops had to reject the stale generation and verify the current token. Lag is the time from scheduled readiness to detection. This isolates the retry policy from OCI startup.
 
-| Retry policy | p50 lag (ms) | p95 | p99 | Attempts |
-| --- | ---: | ---: | ---: | ---: |
-| Historical 100 ms interval | 93.80 | 97.92 | 117.42 | 2 |
-| Adaptive HTTP probes | 3.09 | 4.37 | 7.75 | 3–4 |
+| Retry policy               | p50 lag (ms) |   p95 |    p99 | Attempts |
+| -------------------------- | -----------: | ----: | -----: | -------: |
+| Historical 100 ms interval |        93.80 | 97.92 | 117.42 |        2 |
+| Adaptive HTTP probes       |         3.09 |  4.37 |   7.75 |      3–4 |
 
 The production HTTP path probes immediately, backs off from 1 ms to 64 ms, and interrupts blocked probes on exit or retirement. This costs extra early probes. A fast app can still wait for a timer after a failed check. The direct runtime experiment separately uses an inotify hint, pidfd exit notification and peer identity checks. Reproduce the timing comparison with the ignored release test in the [guide](benchmarks/runtime/README.md).
 
@@ -211,12 +211,12 @@ On a clean Debian 13 x86-64 guest with 1 GiB of RAM and two emulated CPUs, the i
 
 The following tests checked functionality under emulation. Each request established a new TLS connection with the route’s SNI and checked for HTTP 200 and the expected body. The caller waited 100 ms between requests. The proxy process changed in every row. Container ID, PID 1712, kernel start tick 59171 and application start time stayed constant.
 
-| Proxy operation | Successful requests | Failed requests |
-| --- | ---: | ---: |
-| Graceful reload | 32 | 0 |
-| Binary replacement and graceful reload | 41 | 0 |
-| Full service restart | 7 | 78 |
-| SIGKILL and recovery | 12 | 78 |
+| Proxy operation                        | Successful requests | Failed requests |
+| -------------------------------------- | ------------------: | --------------: |
+| Graceful reload                        |                  32 |               0 |
+| Binary replacement and graceful reload |                  41 |               0 |
+| Full service restart                   |                   7 |              78 |
+| SIGKILL and recovery                   |                  12 |              78 |
 
 A full restart closed the public listener. Killing the proxy also interrupted connections. The graceful handover path is required for continuous traffic. In a separate runtime restart and SIGKILL check, a directly published Go workload kept its ID, PID 1394, start time and port 34225. HTTP succeeded after each recovery. Those checks do not measure availability during the interruption.
 

@@ -26,11 +26,11 @@ The Debian 13 guest passed both variants using the backports umoci package `0.6.
 
 A second Debian 13 guest check prepared the pinned Linux amd64 Debian Bookworm slim manifest `sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f` using `unshare --map-auto --map-root-user --mount --net --pid --fork --mount-proc`. A local check of the staged tar verified that all eleven privileged regular files lost their set-ID bits. Both setgid directories kept group inheritance in the guest. Host IDs depend on the account and subordinate ranges. The observed results were
 
-| Image path | Mode | Host UID | Host GID |
-| --- | --- | --- | --- |
-| `/usr/bin/passwd` | `0755` | 1000 | 1000 |
-| `/var/local` | `2775` | 1000 | 100049 |
-| `/var/mail` | `2775` | 1000 | 100007 |
+| Image path        | Mode   | Host UID | Host GID |
+| ----------------- | ------ | -------- | -------- |
+| `/usr/bin/passwd` | `0755` | 1000     | 1000     |
+| `/var/local`      | `2775` | 1000     | 100049   |
+| `/var/mail`       | `2775` | 1000     | 100007   |
 
 This check exercised preparation of the base filesystem only. The HTTP exercise uses the controlled Go fixture.
 

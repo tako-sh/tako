@@ -25,10 +25,10 @@ The network-only probe configures three independent endpoints. Each bridge has i
 
 The direct crun probe runs those checks and launches three copies of the verified Go image. The owner namespace sends HTTP requests directly to each task address. There is no host port publishing.
 
-| Task | Address | Expected response |
-| --- | --- | --- |
-| Backend | `10.120.1.2` | HTTP 200 with body `ok` |
-| Peer | `10.120.1.3` | Fetches `http://web:3000/` through the first bridge's DNS and returns `ok` |
+| Task          | Address      | Expected response                                                                           |
+| ------------- | ------------ | ------------------------------------------------------------------------------------------- |
+| Backend       | `10.120.1.2` | HTTP 200 with body `ok`                                                                     |
+| Peer          | `10.120.1.3` | Fetches `http://web:3000/` through the first bridge's DNS and returns `ok`                  |
 | Isolated peer | `10.120.2.2` | Fetching the backend by literal IP fails, producing HTTP 502 with a dial failure or timeout |
 
 The successful peer request is repeated after the denial. Each task has a read-only scratch root, its own resolver file, the benchmark seccomp policy, empty capabilities and no host data mounts. The probe checks process exit through pidfds, container state deletion and removal of bridge links. A successful run ends with a `PASS` line.
