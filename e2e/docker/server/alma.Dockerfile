@@ -9,10 +9,8 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
   fi; \
   sed -i -e 's/^mirrorlist=/#mirrorlist=/' -e 's/^# *baseurl=/baseurl=/' /etc/yum.repos.d/almalinux*.repo \
     && dnf install -y --setopt=install_weak_deps=False \
-      git \
       iptables \
       nmap-ncat \
-      which \
       openssh-server \
       openssh-clients \
       procps-ng \
