@@ -22,13 +22,13 @@ python3 /checkout/e2e/cli/rootless-ssh.py /checkout/target/debug/deps/tako-TEST_
 
 Use the test executable reported by `cargo test -p tako-cli --bin tako --no-run` for `tako-TEST_HASH`. The first script exercises two embedded tunnels in isolated namespaces; it substitutes the resolver adapter because D-Bus cannot see those namespaces. The second uses real systemd-resolved and a peer DNS server to check private names, split DNS, conflict rollback, and disconnect cleanup even with a stopped resolver or damaged hosts block. The third drops privileges before exercising a 1 MiB TCP round trip and a slow reader across TCP closure, then checks concurrent OpenSSH channels, paths with spaces and percent signs, and exclusion between active SSH sessions and system connection changes. It also enables nonlocal binding to check that unassigned addresses are not mistaken for active system tunnels. The reference WireGuard executable is a test peer, not a Tako runtime dependency.
 
-## Native Image Dependency
+## Build Dependencies
 
-Run `mise bootstrap` to install the repository toolchain, the image codec build tools, and package dependencies. Its CMake comes from the distro; where that is older than 3.22 (Debian 11), run `sh scripts/install-image-build-deps.sh` as well. Full E2E also requires a running Docker engine with Compose support.
+Run `mise bootstrap` to install the repository toolchain and package dependencies. Full E2E also requires a running Docker engine with Compose support.
 
 The Docker host kernel must support WireGuard interfaces. Privileged containers cannot supply a missing kernel module. An `ip link add ... type wireguard` failure prevents native enrollment. The pinned HTTPS CLI integration tests run independently of that requirement.
 
-`tako-images` statically links libwebp, libavif, and dav1d, so Tako binaries need no image libraries at runtime. Building them requires CMake 3.22 or newer, Meson, Ninja, and NASM on x86; `scripts/install-image-build-deps.sh` installs them on apt-based Linux and Homebrew hosts.
+`tako-images` decodes AVIF with Heifer and encodes it with ravif. The x86-64 builder installs NASM for ravif; no image libraries are needed at runtime.
 
 Deploy E2E builds Linux binaries inside a pinned glibc builder image, so their glibc floor does not depend on the host operating system.
 

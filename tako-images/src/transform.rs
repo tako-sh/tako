@@ -243,12 +243,7 @@ fn detect_source_format(source: &[u8]) -> Result<SourceFormat, ImageError> {
     if source.len() >= 12 && &source[0..4] == b"RIFF" && &source[8..12] == b"WEBP" {
         return Ok(SourceFormat::Webp);
     }
-    if source.len() >= 12
-        && &source[4..8] == b"ftyp"
-        && source[8..]
-            .windows(4)
-            .any(|brand| brand == b"avif" || brand == b"avis")
-    {
+    if avif::is_source(source) {
         return Ok(SourceFormat::Avif);
     }
 
