@@ -54,6 +54,25 @@ async fn request(proxy: TakoProxy, request: &str) -> String {
 }
 
 #[tokio::test]
+async fn static_responses_have_a_downstream_write_timeout() {
+    let temp = TempDir::new().unwrap();
+    std::fs::create_dir(temp.path().join("public")).unwrap();
+    std::fs::write(temp.path().join("public/app.css"), "body {}").unwrap();
+    let proxy = proxy_for_app(temp.path());
+    let (mut client, stream) = tokio::io::duplex(8192);
+    client
+        .write_all(b"GET /app.css HTTP/1.1\r\nHost: app.example\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut session = Session::new_h1(Box::new(stream));
+    session.read_request().await.unwrap();
+    let mut ctx = proxy.new_ctx();
+    assert!(proxy.request_filter(&mut session, &mut ctx).await.unwrap());
+    assert_eq!(session.get_write_timeout(), Some(Duration::from_secs(30)));
+    assert_eq!(session.response_written().unwrap().status, 200);
+}
+
+#[tokio::test]
 async fn public_request_cannot_read_symlinked_directory_index() {
     let temp = TempDir::new().unwrap();
     std::fs::create_dir_all(temp.path().join("public/leak.css")).unwrap();
