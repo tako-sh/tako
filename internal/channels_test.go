@@ -86,6 +86,46 @@ func TestAuthorizeRunsVerifyAndReturnsSubject(t *testing.T) {
 	}
 }
 
+func TestAuthorizeVerifyWithoutAuthUsesDefaultScheme(t *testing.T) {
+	t.Parallel()
+
+	r := NewChannelRegistry()
+	verified := false
+	r.Register("chat", ChannelDefinition{
+		ParamsSchema: []byte(`{"type":"object"}`),
+		Verify: func(in VerifyInput) ChannelAuthDecision {
+			verified = true
+			if in.Header == nil || in.Header.Scheme != "Bearer" {
+				return RejectChannel()
+			}
+			return AllowChannel(ChannelGrant{Subject: "u1"})
+		},
+	})
+
+	_, defined, allowed := r.Authorize(ChannelAuthorizeInput{
+		Channel:   "chat",
+		Operation: ChannelOperationSubscribe,
+		Params:    json.RawMessage(`{}`),
+	})
+	if !defined || allowed || !verified {
+		t.Fatalf("expected Verify to reject anonymous access, defined=%v allowed=%v verified=%v", defined, allowed, verified)
+	}
+
+	resp, _, allowed := r.Authorize(ChannelAuthorizeInput{
+		Channel:   "chat",
+		Operation: ChannelOperationSubscribe,
+		Params:    json.RawMessage(`{}`),
+		Header:    &ChannelHeaderValue{Scheme: "Bearer", Value: "abc"},
+	})
+	if !allowed || !resp.OK || resp.Subject != "u1" {
+		t.Fatalf("unexpected resp allowed=%v %#v", allowed, resp)
+	}
+
+	if auth := r.Metadata()[0].Auth; auth.Public || auth.Scheme.HeaderName != "authorization" {
+		t.Fatalf("expected Authorization header metadata, got %+v", auth)
+	}
+}
+
 func TestRegistryMetadataSerializesPublicAuthAsFalse(t *testing.T) {
 	t.Parallel()
 
