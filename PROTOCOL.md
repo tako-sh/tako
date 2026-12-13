@@ -560,3 +560,11 @@ KV stores are backed up with snapshots, not continuously: hourly while the store
 `tako dev` and `tako run` serve KV bindings from `.tako/data/kv/<name>/` through their internal sockets: the dev daemon finds the calling app's registration by its socket app name, and `tako run` pins its socket to `local/<env>`. Dev registration carries `kv` as binding name → absolute store directory path.
 
 Development registration carries raw `ComposeConfig` plus `compose_default_host` and optional `compose_base_host`. The daemon applies development hostname defaults (HTTP apps only) and variant substitution, reloads `x-tako` metadata on restart, and replaces the route patterns and service ports after readiness. `sdk: true` services receive the production contract with development values: the dev app name, the registration's bootstrap token, `TAKO_BUILD=dev`, and a pinned socket under `{dev data dir}/runtime/compose/<project>` mounted at `/run/tako`. The override file under `.tako/compose/` references `${TAKO_DEV_BOOTSTRAP_DATA}`, which only the development Compose client's environment holds, so no secret value is written into the project. The daemon registers an external-worker workflow runtime for the group.
+
+The KV snapshot holder at `_tako/databases/<name>/<generation>/holder` records
+`server`, `since_unix_secs` and a unique `claim_id`. A restore claims the store
+before listing snapshots and checks that exact object version again before
+replacing local data. Claim changes use conditional creation or replacement.
+A failed restore may return only the claim it acquired. Releasing a claim
+writes `(none)` as the server. Deletion writes `(deleted)` and leaves that
+object in place so stale copies cannot resume publishing.
