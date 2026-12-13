@@ -151,7 +151,8 @@ type ChannelDefinition struct {
 	// property uses one. Verify must still check that the caller may use the
 	// requested params.
 	ParamsSchema json.RawMessage
-	// Auth configures where credentials are read from. Nil means public.
+	// Auth selects the credential source. With Verify, nil defaults to the
+	// Authorization header. Without either field, the channel is public.
 	Auth *ChannelAuthScheme
 	// Verify authorizes authenticated channel operations.
 	Verify func(VerifyInput) ChannelAuthDecision
@@ -257,6 +258,9 @@ func (r *ChannelRegistry) Register(name string, definition ChannelDefinition) {
 		} else {
 			definition.ParamsSchema = json.RawMessage(`{"type":"object","additionalProperties":false}`)
 		}
+	}
+	if definition.Auth == nil && definition.Verify != nil {
+		definition.Auth = &ChannelAuthScheme{}
 	}
 	if definition.Auth != nil && definition.Auth.HeaderName == "" && definition.Auth.CookieName == "" {
 		definition.Auth.HeaderName = "authorization"
