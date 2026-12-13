@@ -84,7 +84,7 @@ verify_release_checksum() {
 #!/usr/bin/env python3
 """Verify release checksums with both independent RSA and ML-DSA-65 roots.
 
-Embedded in the standalone installers by build-server-installer.py. PyCryptodome
+Embedded in the CLI installer by build-server-installer.sh. PyCryptodome
 4.2.0 uses mldsa-native; its wheel is SHA-256 pinned before any code is loaded.
 Nothing is installed into the user's Python environment. Initial trust is the
 installer itself, just as the installed CLI embeds these same public roots.

@@ -25,129 +25,22 @@ install_native_network() {
     exit 1
   }
   if need_cmd pacman; then
-    install_pkgs wireguard-tools iproute2 nftables python openssh
+    install_pkgs wireguard-tools iproute2 nftables openssh
   elif need_cmd apt-get || need_cmd zypper; then
-    install_pkgs wireguard-tools iproute2 nftables python3 openssh-server
+    install_pkgs wireguard-tools iproute2 nftables openssh-server
   else
-    install_pkgs wireguard-tools iproute nftables python3 openssh-server
+    install_pkgs wireguard-tools iproute nftables openssh-server
   fi
-  for native_command in wg ip nft python3; do
+  for native_command in wg ip nft; do
     need_cmd "$native_command" || { echo "error: missing $native_command" >&2; exit 1; }
   done
 
-  native_source="${TAKO_NETWORK_HELPER_SOURCE:-}"
-  if [ -n "$native_source" ]; then
-    [ -f "$native_source" ] && [ ! -L "$native_source" ] || {
-      echo 'error: native helper source must be a regular local file' >&2; exit 1;
-    }
-    native_expected="${TAKO_NETWORK_HELPER_SHA256:-}"
-    case "$native_expected" in
-      ''|*[!0-9a-f]*) echo 'error: native helper requires an explicit SHA256' >&2; exit 1 ;;
-    esac
-    [ "${#native_expected}" -eq 64 ] || { echo 'error: invalid helper SHA256' >&2; exit 1; }
-    cp "$native_source" "$tmp_extract/native-helper.py"
-    native_source="$tmp_extract/native-helper.py"
-  else
-    native_expected="dca5957bb69812d72be65be2c6f9a9adc74e4c8b392479f37fbd065698d657f1"
-    native_source="$tmp_extract/scripts/tako-network-helper.py"
-    if [ ! -f "$native_source" ] || [ -L "$native_source" ]; then
-      native_source="$tmp_extract/native-helper.py"
-      download_file "https://raw.githubusercontent.com/$TAKO_REPO_OWNER/$TAKO_REPO_NAME/$TAKO_RELEASE_TAG/scripts/tako-network-helper.py" "$native_source"
-    fi
-  fi
-  native_actual="$(sha256sum "$native_source" | awk '{print $1}')"
-  [ "$native_actual" = "$native_expected" ] || { echo 'error: native helper checksum mismatch' >&2; exit 1; }
-
-  # Validate the desired-state, root-state, and network SSH directories without following links.
-  python3 -I - <<'PY'
-import os
-import pwd
-uid = pwd.getpwnam('tako').pw_uid
-gid = pwd.getpwnam('tako').pw_gid
-for path in ('/opt/tako/networks', '/var/lib/tako-network-helper',
-             '/etc/ssh/tako-network', '/etc/wireguard/tako'):
-    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in path.split('/')[1:]:
-            try:
-                os.mkdir(part, 0o755, dir_fd=fd)
-            except FileExistsError:
-                pass
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = child
-            info = os.fstat(fd)
-            allowed = (0, uid) if path == '/opt/tako/networks' else (0,)
-            if info.st_uid not in allowed or info.st_mode & 0o022:
-                raise SystemExit('error: unsafe network directory')
-        os.fchown(fd, uid if path == '/opt/tako/networks' else 0,
-                  gid if path == '/opt/tako/networks' else 0)
-        os.fchmod(fd, 0o755 if path == '/etc/ssh/tako-network' else 0o700)
-    finally:
-        os.close(fd)
-PY
-  install -m 0644 "$native_source" /usr/local/libexec/tako/tako-network-helper.py
-  cat > /usr/local/libexec/tako/tako-network-helper <<'EOF'
-#!/bin/sh
-exec /usr/bin/python3 -I /usr/local/libexec/tako/tako-network-helper.py "$@"
-EOF
-  chmod 0755 /usr/local/libexec/tako/tako-network-helper
-  chown root:root /usr/local/libexec/tako/tako-network-helper /usr/local/libexec/tako/tako-network-helper.py
-  cat > /usr/local/libexec/tako/native-address <<'EOF'
-#!/usr/bin/python3 -I
-import importlib.util
-import json
-import sys
-spec = importlib.util.spec_from_file_location('network', '/usr/local/libexec/tako/tako-network-helper.py')
-network = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(network)
-try:
-    with network.directory(network.STATE) as fd:
-        state = json.loads(network.read_file(fd, 'state.json'))
-    host = network.Host(network.Runner(), state, None, None)
-    candidates = []
-    for ident, config in state['networks'].items():
-        desired = network.read_desired(ident)
-        link = host.owned_link(ident)
-        if not link or 'UP' not in link.get('flags', []):
-            continue
-        value = desired['address'].split('/')[0]
-        if config['address'] != desired['address']:
-            continue
-        addresses = json.loads(host.runner.run('ip', '-j', '-6', 'address', 'show', 'dev', network.interface(ident)))
-        if any(a.get('local') == value and a.get('prefixlen') == 128
-               for entry in addresses for a in entry.get('addr_info', [])):
-            candidates.append(value)
-    preferred = sys.argv[1] if len(sys.argv) == 2 else ''
-    if preferred:
-        candidates = [value for value in candidates if value == preferred]
-    if len(candidates) != 1:
-        raise ValueError('ambiguous or unavailable native management address')
-    print(candidates[0])
-except (OSError, ValueError, KeyError, network.Rejected):
-    sys.exit(1)
-EOF
-  chown root:root /usr/local/libexec/tako/native-address
-  chmod 0755 /usr/local/libexec/tako/native-address
-
-  mkdir -p /etc/ssh/sshd_config.d /etc/systemd/system
-  cat > /usr/local/libexec/tako/network-authorized-keys <<'EOF'
-#!/usr/bin/python3 -I
-import importlib.util
-import sys
-if sys.argv[1:] != ['tako']:
-    sys.exit(1)
-spec = importlib.util.spec_from_file_location('network', '/usr/local/libexec/tako/tako-network-helper.py')
-network = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(network)
-try:
-    with network.directory(network.SSH) as fd:
-        sys.stdout.write(network.read_file(fd, 'authorized_keys', private=False))
-except (OSError, ValueError, network.Rejected):
-    sys.exit(1)
-EOF
-  chown root:root /usr/local/libexec/tako/network-authorized-keys
-  chmod 0755 /usr/local/libexec/tako/network-authorized-keys
+  # The verified server archive supplies both binaries. Use rename so an
+  # active socket service can finish with its current executable.
+  helper=/usr/local/libexec/tako/tako-network-helper
+  install -o root -g root -m 0755 "$tmp_extract/tako-network-helper" "$helper.new"
+  mv -f "$helper.new" "$helper"
+  mkdir -p /etc/ssh/sshd_config.d /etc/systemd/system /run/sshd
   if is_enabled "$TAKO_RESTART_SERVICE"; then
     ensure_pairing_host_key /etc/ssh/ssh_host_ed25519_key
   fi
@@ -156,130 +49,7 @@ EOF
     validation_key="$tmp_extract/sshd-validation"
     ssh-keygen -q -t ed25519 -N '' -f "$validation_key"
   fi
-  TAKO_SSH_VALIDATION_KEY="$validation_key" python3 -I - <<'SSH_POLICY_PY'
-import glob
-import os
-from pathlib import Path
-import re
-import secrets
-import shlex
-import stat
-import subprocess
-
-ssh_dir = Path('/etc/ssh')
-config_path = ssh_dir / 'sshd_config'
-policy_path = ssh_dir / 'sshd_config.d/00-tako-network.conf'
-policy = '''Match User tako
-    AuthorizedKeysCommand /usr/local/libexec/tako/network-authorized-keys %u
-    AuthorizedKeysCommandUser tako
-Match all
-'''
-
-
-def read_config(path, *, included=False):
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    if included:
-        # Distributions such as AlmaLinux symlink their SSH crypto policy.
-        # Only follow administrator-owned links while inspecting includes;
-        # files we rewrite must remain regular files, checked without following.
-        link = path.lstat()
-        if stat.S_ISLNK(link.st_mode):
-            if link.st_uid != os.geteuid():
-                raise SystemExit('error: unsafe SSH configuration symlink')
-            flags &= ~os.O_NOFOLLOW
-    fd = os.open(path, flags)
-    with os.fdopen(fd, 'rb') as stream:
-        info = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(info.st_mode) or (not included and info.st_nlink != 1)
-                or info.st_uid != os.geteuid() or info.st_mode & 0o022):
-            raise SystemExit(f'error: unsafe SSH configuration file: {path}')
-        content = stream.read(1024 * 1024 + 1)
-        if len(content) > 1024 * 1024:
-            raise SystemExit('error: SSH configuration too large')
-        return content.decode(), stat.S_IMODE(info.st_mode)
-
-
-try:
-    old_policy, policy_mode = read_config(policy_path)
-except FileNotFoundError:
-    old_policy, policy_mode = None, 0o644
-if old_policy is not None and old_policy != policy and not re.fullmatch(
-        r'Match User tako\n    AuthorizedKeysFile [^\n]* /etc/ssh/tako-network/authorized_keys\nMatch all\n', old_policy):
-    raise SystemExit('error: refusing to replace an administrator-owned network SSH policy')
-
-seen = set()
-
-def inspect(path):
-    if path == policy_path or path in seen:
-        return
-    if len(seen) >= 256:
-        raise SystemExit('error: too many SSH configuration includes')
-    seen.add(path)
-    text, _ = read_config(path, included=path != config_path)
-    for line in text.splitlines():
-        if not line.strip() or line.lstrip().startswith('#'):
-            continue
-        match = re.fullmatch(r'\s*([A-Za-z][A-Za-z0-9]*)\s*(?:=\s*)?(.*)', line)
-        if not match:
-            raise SystemExit('error: unsupported SSH configuration syntax')
-        keyword, raw = match.groups()
-        arguments = shlex.split(raw, comments=True)
-        if keyword.lower() == 'authorizedkeyscommand' and arguments != ['none']:
-            raise SystemExit('error: existing AuthorizedKeysCommand requires administrator integration')
-        if keyword.lower() == 'include':
-            for pattern in arguments:
-                if not os.path.isabs(pattern):
-                    pattern = str(ssh_dir / pattern)
-                for included in sorted(glob.glob(pattern)):
-                    inspect(Path(included))
-
-
-inspect(config_path)
-original, config_mode = read_config(config_path)
-include = f'Include {policy_path}\n'
-updated = original if original.startswith(include) else include + original
-
-
-def replace(path, text, mode):
-    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    temporary = '.tako-ssh-' + secrets.token_hex(16)
-    try:
-        info = os.fstat(parent)
-        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-            raise SystemExit('error: unsafe SSH configuration directory')
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=parent)
-        with os.fdopen(fd, 'w') as stream:
-            os.fchmod(stream.fileno(), mode)
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.rename(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
-        os.fsync(parent)
-    finally:
-        try:
-            os.unlink(temporary, dir_fd=parent)
-        except FileNotFoundError:
-            pass
-        os.close(parent)
-
-
-try:
-    replace(policy_path, policy, policy_mode)
-    replace(config_path, updated, config_mode)
-    command = ['/usr/sbin/sshd', '-t']
-    if validation_key := os.environ.get('TAKO_SSH_VALIDATION_KEY'):
-        command.extend(['-h', validation_key])
-    result = subprocess.run(command, capture_output=True)
-    if result.returncode:
-        raise RuntimeError('sshd validation failed')
-except Exception:
-    replace(config_path, original, config_mode)
-    if old_policy is None:
-        policy_path.unlink(missing_ok=True)
-    else:
-        replace(policy_path, old_policy, policy_mode)
-    raise SystemExit('error: SSH configuration validation failed; original policy restored') from None
-SSH_POLICY_PY
+  "$helper" --setup "$validation_key"
   if [ "$SERVICE_MANAGER" = systemd ]; then
     if systemctl is-active --quiet ssh; then systemctl reload ssh; fi
     if systemctl is-active --quiet sshd; then systemctl reload sshd; fi
@@ -303,7 +73,7 @@ Description=Tako privileged network reconciler
 Requires=tako-network-helper.socket
 After=tako-network-helper.socket
 [Service]
-ExecStart=/usr/bin/python3 -I /usr/local/libexec/tako/tako-network-helper.py --serve
+ExecStart=/usr/local/libexec/tako/tako-network-helper --serve
 User=root
 Group=root
 NoNewPrivileges=true
@@ -376,6 +146,9 @@ After=tako-network.target'
     fi
     systemctl enable tako-network-agent.service
   fi
+  # Retire the old entry points only after SSH and systemd have switched.
+  rm -f "$helper.py" /usr/local/libexec/tako/native-address \
+    /usr/local/libexec/tako/vpn-address /usr/local/libexec/tako/network-authorized-keys
   # The running agent owns peer grants. With the agent stopped, restore only the link.
   if [ "$SERVICE_MANAGER" = systemd ] && ! systemctl is-active --quiet tako-network-agent.service; then
     for desired_file in /opt/tako/networks/*/desired.json; do

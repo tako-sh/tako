@@ -10,16 +10,10 @@ DOCKER_SSH_PORT := "2222"
 
 DOCKER_PLATFORM := "linux/arm64"
 
-# For local testbed installs, we serve a built `tako-server` binary from the host
-# and have the Docker container download it.
-
 ARTIFACTS_DIR := "dist"
-ARTIFACTS_PORT := "8000"
+SERVER_ARCHIVE := "tako-server-linux-aarch64-glibc.tar.zst"
 TESTBED_TMP_DIR := "local-dev/tmp"
 DOCKER_SSH_KEY_FILE := "local-dev/tmp/docker_ssh_key"
-
-# Docker Linux containers can reach the macOS host via this hostname.
-# If this doesn't resolve for you, try `host.docker.internal`.
 
 create:
     # Create a named testbed container with sshd for VPS-like installer behavior.
@@ -62,15 +56,10 @@ create:
 
 install:
     # Install tako-server in the temporary Docker testbed server container.
-    # Starts a temporary local artifacts server for this install run.
     test -f {{ DOCKER_SSH_KEY_FILE }} || (echo "Missing {{ DOCKER_SSH_KEY_FILE }}. Run 'just testbed::create' first." >&2; exit 1)
-    mkdir -p {{ ARTIFACTS_DIR }}
-    mkdir -p {{ TESTBED_TMP_DIR }}
+    docker cp {{ ARTIFACTS_DIR }}/{{ SERVER_ARCHIVE }} {{ CONTAINER_NAME }}:/root/tako-server.tar.zst
+    docker cp {{ ARTIFACTS_DIR }}/{{ SERVER_ARCHIVE }}.sha256 {{ CONTAINER_NAME }}:/root/tako-server.tar.zst.sha256
     sh -eu -c '\
-        python3 -m http.server {{ ARTIFACTS_PORT }} --directory {{ ARTIFACTS_DIR }} >/dev/null 2>&1 & \
-        artifacts_pid=$!; \
-        trap "kill $artifacts_pid >/dev/null 2>&1 || true" EXIT INT TERM; \
-        sleep 1; \
         ssh -F /dev/null \
             -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null \
@@ -79,7 +68,7 @@ install:
             -i "$(cat {{ DOCKER_SSH_KEY_FILE }})" \
             -p {{ DOCKER_SSH_PORT }} \
             root@localhost \
-            '\''TAKO_RESTART_SERVICE=0 TAKO_ALLOW_INSECURE_DOWNLOAD_BASE=1 TAKO_DOWNLOAD_BASE_URL=http://host.docker.internal:{{ ARTIFACTS_PORT }} TAKO_SSH_PUBKEY="$(cat /root/.ssh/authorized_keys)" sh -s'\'' \
+            '\''TAKO_RESTART_SERVICE=0 TAKO_SERVER_URL=file:///root/tako-server.tar.zst TAKO_SSH_PUBKEY="$(cat /root/.ssh/authorized_keys)" sh -s'\'' \
             < ./scripts/install-tako-server.sh; \
         ssh -F /dev/null \
             -o StrictHostKeyChecking=no \

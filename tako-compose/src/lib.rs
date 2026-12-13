@@ -26,6 +26,8 @@ mod engine;
 pub mod image_bundle;
 pub use config::{SDK_DEFAULT_PORT, http_port, ingress_port, load_config};
 mod native_network;
+#[cfg(target_os = "linux")]
+pub mod native_relay;
 pub use native_network::NativeNetwork;
 mod plan;
 mod service_plan;

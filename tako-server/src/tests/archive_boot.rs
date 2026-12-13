@@ -1091,3 +1091,77 @@ fn read_server_config_returns_defaults_when_missing() {
     let config = read_server_config(dir.path());
     assert!(config.server_name.is_none());
 }
+
+#[test]
+fn server_name_command_distinguishes_missing_flag_read_and_write() {
+    let parse = |args: &[&str]| {
+        Args::try_parse_from(["tako-server"].into_iter().chain(args.iter().copied()))
+            .unwrap()
+            .server_name
+    };
+    assert_eq!(parse(&[]), None);
+    assert_eq!(parse(&["--server-name"]), Some(None));
+    assert_eq!(parse(&["--server-name", "prod"]), Some(Some("prod".into())));
+    assert_eq!(parse(&["--server-name=-prod"]), Some(Some("-prod".into())));
+}
+
+#[test]
+fn server_name_updates_only_the_requested_setting() {
+    use crate::boot::server_name;
+    let dir = crate::isolation::fixture::private_tempdir();
+    let path = dir.path().join("config.json");
+    assert_eq!(server_name(dir.path(), None).unwrap(), "");
+    assert!(!path.exists());
+
+    let mut expected = serde_json::json!({
+        "server_name": "original",
+        "trusted_proxy": {"proxy_protocol": true, "future_option": 42},
+        "custom": [true, null]
+    });
+    std::fs::write(&path, expected.to_string()).unwrap();
+    assert_eq!(server_name(dir.path(), None).unwrap(), "original");
+    let name = r#"-a "server" \ name"#;
+    server_name(dir.path(), Some(name)).unwrap();
+    assert_eq!(server_name(dir.path(), None).unwrap(), name);
+    assert_eq!(
+        read_server_config(dir.path()).server_name.as_deref(),
+        Some(name)
+    );
+    expected["server_name"] = name.into();
+    let actual: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn server_name_refuses_malformed_oversized_and_unsafe_config() {
+    use crate::boot::server_name;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = crate::isolation::fixture::private_tempdir();
+    let path = dir.path().join("config.json");
+    let reject = || {
+        assert!(server_name(dir.path(), None).is_err());
+        assert!(server_name(dir.path(), Some("new")).is_err());
+    };
+    for contents in [
+        "invalid".into(),
+        "[]".into(),
+        format!("{{}}{}", " ".repeat(1024 * 1024)),
+    ] {
+        fs::write(&path, &contents).unwrap();
+        reject();
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+    }
+    fs::write(&path, "{}").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    reject();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let target = dir.path().join("target");
+    fs::hard_link(&path, &target).unwrap();
+    reject();
+    fs::remove_file(&path).unwrap();
+    symlink(&target, &path).unwrap();
+    reject();
+    assert!(path.is_symlink());
+    assert_eq!(fs::read_to_string(target).unwrap(), "{}");
+}

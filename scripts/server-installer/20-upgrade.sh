@@ -29,13 +29,6 @@ EOF
   printf '%s\n' "$TAKO_VPN" > "$helper_dir/vpn-provider"
   chown root:root "$helper_dir/vpn-provider"
   chmod 0644 "$helper_dir/vpn-provider"
-  {
-    printf '#!/bin/sh\nset -eu\n'
-    vpn_functions
-    printf 'detect_management_ip "$@"\n'
-  } > "$helper_dir/vpn-address"
-  chown root:root "$helper_dir/vpn-address"
-  chmod 0755 "$helper_dir/vpn-address"
   cat > "$TAKO_SERVER_INSTALL_REFRESH_HELPER" <<'EOF'
 #!/bin/sh
 set -eu
@@ -165,8 +158,8 @@ case "$action" in
     exit 0
     ;;
   configure)
-    [ "$saved_vpn" = "$4" ] || { echo "error: server uses $saved_vpn; reinstall as administrator to change its VPN provider" >&2; exit 1; }
-    management_host="$(/usr/local/libexec/tako/vpn-address "$saved_vpn" "${5:-}")" || {
+    [ "$saved_vpn" = native ] && [ "$saved_vpn" = "$4" ] || { echo "error: server uses $saved_vpn; reinstall as administrator to change its VPN provider" >&2; exit 1; }
+    management_host="$(/usr/local/libexec/tako/tako-network-helper --native-address "${5:-}")" || {
       echo "error: connect this server to $saved_vpn before starting tako-server" >&2; exit 1;
     }
     for service_file in /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service; do
@@ -248,22 +241,10 @@ case "$action" in
     # An isolated link still owns its UDP port after the agent stops. Remove
     # only networks recorded by the root helper, even if node data is missing.
     if [ -e /var/lib/tako-network-helper/state.json ]; then
-      /usr/bin/python3 -I - <<'RESET_NETWORKS'
-import importlib.util
-import json
-import sys
-
-spec = importlib.util.spec_from_file_location('network', '/usr/local/libexec/tako/tako-network-helper.py')
-network = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(network)
-try:
-    with network.directory(network.STATE) as fd:
-        owned = json.loads(network.read_file(fd, 'state.json'))['networks']
-    for ident in owned:
-        network.operation([ident, 'remove'])
-except Exception:
-    sys.exit('error: unable to remove Tako-owned host networking; correct the host state and retry reset')
-RESET_NETWORKS
+      /usr/local/libexec/tako/tako-network-helper --reset || {
+        echo 'error: unable to remove Tako-owned host networking. Correct the host state and retry reset.' >&2
+        exit 1
+      }
     fi
     if [ "$action" = implode ]; then
       rm -f /etc/systemd/system/tako-server.service \

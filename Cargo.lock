@@ -7385,6 +7385,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha2 0.11.0",
  "shlex 2.0.1",
+ "socket2 0.6.5",
  "tako-core",
  "tako-oci",
  "tar",
@@ -7512,6 +7513,25 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "x25519-dalek 2.0.1",
+ "zeroize",
+]
+
+[[package]]
+name = "tako-network-helper"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "getrandom 0.4.3",
+ "glob",
+ "hex",
+ "ipnet",
+ "nix 0.31.3",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "shlex 2.0.1",
+ "tempfile",
+ "unicode-general-category",
  "zeroize",
 ]
 

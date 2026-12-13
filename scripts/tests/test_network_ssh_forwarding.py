@@ -4,7 +4,6 @@ A key line OpenSSH cannot parse is ignored without an error, which would lock
 every network administrator out, so the options are checked end to end.
 """
 import getpass
-import importlib.util
 from pathlib import Path
 import shutil
 import socket
@@ -15,10 +14,7 @@ import time
 import unittest
 
 
-SOURCE = Path(__file__).resolve().parents[1] / 'tako-network-helper.py'
-spec = importlib.util.spec_from_file_location('network_helper_forwarding', SOURCE)
-helper = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(helper)
+OPTIONS = (Path(__file__).resolve().parents[2] / 'tako-network-helper/src/linux/loopback-options').read_text().strip()
 
 
 def free_port(host='127.0.0.1'):
@@ -66,10 +62,8 @@ class ForwardingPolicyTests(unittest.TestCase):
         for name in ('client', 'host'):
             subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(root / name)], check=True)
         public = (root / 'client.pub').read_text().split()
-        state = {'networks': {'ab' * 16: {'peers': [
-            {'address': '127.0.0.1/128', 'ssh_public_key': f'{public[0]} {public[1]}'}]}}}
         authorized = root / 'authorized_keys'
-        authorized.write_text(helper.ssh_authorizations(state, helper.LOOPBACK_FORWARDING))
+        authorized.write_text(f'from="127.0.0.1",no-agent-forwarding,no-X11-forwarding,{OPTIONS} {public[0]} {public[1]}\n')
         port = free_port()
         (root / 'known_hosts').write_text(f'[127.0.0.1]:{port} ' + (root / 'host.pub').read_text())
         self.sshd = subprocess.Popen(

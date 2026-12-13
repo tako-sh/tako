@@ -60,14 +60,9 @@ impl NativeNetwork {
             "--user",
             "--net",
             "--",
-            "/usr/bin/python3",
-            "-I",
-            "-c",
-            include_str!("native_relay.py"),
+            "/usr/local/bin/tako-server",
+            "runtime-relay",
             self.network_id(),
-            self.bridge(),
-            &self.subnet(),
-            &self.gateway().to_string(),
         ]);
         Ok(command)
     }

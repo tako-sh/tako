@@ -57,7 +57,9 @@ checks that both protected signing keys match the embedded roots before publishi
 Missing or invalid signatures fail closed. The server archive also contains its
 installer, so a verified server update cannot execute a separately fetched script.
 
-The Rust verifier uses vendored OpenSSL. Standalone installers use a SHA-256-pinned
+The Rust verifier uses vendored OpenSSL. The standalone server installer verifies
+both signatures with the host's OpenSSL 3.5+ before extraction. The CLI installer
+uses a SHA-256-pinned
 PyCryptodome 4.2.0 wheel in an isolated temporary directory, supporting CPython 3.9+
 on Linux x86_64/aarch64 and macOS. No verifier code runs before the dependency hash
 is checked. Explicit local `file://` builds remain an administrator trust decision.

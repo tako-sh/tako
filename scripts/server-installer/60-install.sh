@@ -90,9 +90,6 @@ fi
 if ! need_cmd zstd; then
   install_pkgs zstd
 fi
-if ! need_cmd python3; then
-  if need_cmd pacman; then install_pkgs python; else install_pkgs python3; fi
-fi
 ensure_nc
 install_oci_runtime
 
@@ -117,14 +114,38 @@ case "$download_url" in
     ;;
 esac
 
-# BEGIN GENERATED RELEASE VERIFIER
-verify_release_checksum() {
+# Verify both signatures with the host's OpenSSL before extracting any code.
+verify_release_checksum() (
   manifest="$1" rsa_signature="$2" pq_signature="$3" artifact="$4"
-  python3 -I - "$manifest" "$rsa_signature" "$pq_signature" "$artifact" <<'TAKO_RELEASE_VERIFIER_PY'
-@TAKO_RELEASE_VERIFIER@
-TAKO_RELEASE_VERIFIER_PY
-}
-# END GENERATED RELEASE VERIFIER
+  export LC_ALL=C
+  [ "$(wc -c < "$manifest")" -le 65536 ] &&
+    [ "$(wc -c < "$rsa_signature")" -eq 384 ] &&
+    [ "$(wc -c < "$pq_signature")" -eq 3309 ] || {
+      echo 'error: invalid release signature or manifest size' >&2
+      exit 1
+    }
+  cat > "$tmp_extract/rsa.pem" <<'RSA_PEM'
+@TAKO_RSA_PEM@
+RSA_PEM
+  cat > "$tmp_extract/ml-dsa-65.pem" <<'MLDSA_PEM'
+@TAKO_MLDSA_PEM@
+MLDSA_PEM
+  openssl dgst -sha256 -verify "$tmp_extract/rsa.pem" -signature "$rsa_signature" "$manifest" >/dev/null &&
+    openssl pkeyutl -verify -pubin -inkey "$tmp_extract/ml-dsa-65.pem" -rawin -in "$manifest" -sigfile "$pq_signature" >/dev/null || {
+      echo 'error: release signature verification failed. Both RSA and ML-DSA-65 are required (OpenSSL 3.5+).' >&2
+      exit 1
+    }
+  ARTIFACT="$artifact" awk '
+    {
+      digest = substr($0, 1, 64)
+      name = substr($0, 67)
+      if (digest !~ /^[0-9a-f]+$/ || substr($0, 65, 2) != "  " ||
+          name !~ /^[a-zA-Z0-9._-]+$/ || seen[name]++) { invalid=1; exit }
+      if ("x" name == "x" ENVIRON["ARTIFACT"]) found=digest
+    }
+    END { if (invalid || length(found) != 64) exit 1; print found }
+  ' "$manifest" || { echo 'error: invalid manifest or missing release artifact' >&2; exit 1; }
+)
 sha_url="${download_url}.sha256"
 
 tmp_payload="$(mktemp)"
@@ -139,6 +160,7 @@ download_file "$sha_url" "$tmp_extract/checksum"
 case "$download_url" in
   file://*) expected_sha="$(awk 'NR == 1 {print $1}' "$tmp_extract/checksum")" ;;
   *)
+    if ! need_cmd openssl; then install_pkgs openssl; fi
     download_file "$sha_url.sig" "$tmp_extract/checksum.sig"
     download_file "$sha_url.ml-dsa-65.sig" "$tmp_extract/checksum.ml-dsa-65.sig"
     expected_sha="$(verify_release_checksum "$tmp_extract/checksum" "$tmp_extract/checksum.sig" "$tmp_extract/checksum.ml-dsa-65.sig" "${download_url##*/}")"
@@ -170,11 +192,13 @@ case "$download_url" in
     tar -xzf "$tmp_payload" -C "$tmp_extract"
     ;;
 esac
-tmp_bin="$(find "$tmp_extract" -type f -name tako-server | head -n 1 || true)"
-if [ -z "$tmp_bin" ]; then
-  echo "error: archive did not contain a tako-server binary" >&2
-  exit 1
-fi
+for binary in tako-server tako-network-helper; do
+  [ -f "$tmp_extract/$binary" ] && [ ! -L "$tmp_extract/$binary" ] && [ -s "$tmp_extract/$binary" ] || {
+    echo "error: archive must contain a regular, nonempty $binary binary" >&2
+    exit 1
+  }
+done
+tmp_bin="$tmp_extract/tako-server"
 
 install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
 
@@ -235,109 +259,7 @@ validate_ssh_pubkey
 
 # Install authorized_keys for SSH and remote management (optional).
 if [ -n "${TAKO_SSH_PUBKEY:-}" ]; then
-  if ! need_cmd python3; then
-    if need_cmd pacman; then install_pkgs python; else install_pkgs python3; fi
-  fi
-  home_dir="$(tako_home_dir)"
-  TAKO_ENROLL_KEY="$TAKO_SSH_PUBKEY" python3 -I - "$TAKO_USER" "$TAKO_HOME" "$home_dir" <<'ENROLL_PY'
-import contextlib
-import fcntl
-import os
-from pathlib import Path
-import pwd
-import stat
-import sys
-
-user = pwd.getpwnam(sys.argv[1])
-key = os.environ['TAKO_ENROLL_KEY']
-if not key or '\n' in key or '\r' in key or len(key) > 16384:
-    raise SystemExit('error: enrollment requires one public key line')
-
-
-def check_directory(fd):
-    info = os.fstat(fd)
-    if info.st_uid not in (0, user.pw_uid) or info.st_mode & 0o022:
-        raise ValueError('unsafe directory')
-
-
-@contextlib.contextmanager
-def anchor(path):
-    if not Path(path).is_absolute() or '..' in Path(path).parts:
-        raise ValueError('invalid enrollment directory')
-    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in Path(path).parts[1:]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = child
-            check_directory(fd)
-        yield fd
-    finally:
-        os.close(fd)
-
-
-@contextlib.contextmanager
-def service_identity():
-    uid, gid = os.geteuid(), os.getegid()
-    try:
-        os.setegid(user.pw_gid)
-        os.seteuid(user.pw_uid)
-        yield
-    finally:
-        os.seteuid(uid)
-        os.setegid(gid)
-
-
-@contextlib.contextmanager
-def enrollment_file(parent, name):
-    flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
-    with service_identity():
-        try:
-            fd = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
-        except FileExistsError:
-            fd = os.open(name, flags, dir_fd=parent)
-    with os.fdopen(fd, 'r+b') as stream:
-        info = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != user.pw_uid or
-                info.st_mode & 0o022 or info.st_size > 1024 * 1024):
-            raise ValueError('unsafe enrollment file')
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        content = stream.read(1024 * 1024 + 1)
-        if len(content) > 1024 * 1024:
-            raise ValueError('enrollment file too large')
-        yield stream, content
-
-
-try:
-    with anchor(sys.argv[2]) as data, anchor(sys.argv[3]) as home:
-        with service_identity():
-            try:
-                os.mkdir('.ssh', 0o700, dir_fd=home)
-            except FileExistsError:
-                pass
-            ssh_fd = os.open('.ssh', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home)
-        try:
-            check_directory(ssh_fd)
-            if os.fstat(ssh_fd).st_uid != user.pw_uid:
-                raise ValueError('unexpected SSH directory owner')
-            with enrollment_file(data, 'management-authorized-keys') as management, enrollment_file(ssh_fd, 'authorized_keys') as ssh:
-                for stream, content in (management, ssh):
-                    os.fchmod(stream.fileno(), 0o600)
-                    os.fchown(stream.fileno(), user.pw_uid, user.pw_gid)
-                    encoded = key.encode()
-                    if encoded not in content.splitlines():
-                        if content and not content.endswith(b'\n'):
-                            stream.write(b'\n')
-                        stream.write(encoded + b'\n')
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.fchmod(ssh_fd, 0o700)
-                os.fchown(ssh_fd, user.pw_uid, user.pw_gid)
-        finally:
-            os.close(ssh_fd)
-except (OSError, ValueError):
-    raise SystemExit('error: unsafe or unavailable SSH enrollment files; existing files must belong to the service user') from None
-ENROLL_PY
+  printf '%s' "$TAKO_SSH_PUBKEY" | /usr/local/libexec/tako/tako-network-helper --enroll
   echo 'OK enrolled SSH and management key; existing keys retained'
 else
   echo 'No new SSH key supplied; existing SSH and management keys retained'

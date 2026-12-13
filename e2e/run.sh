@@ -135,7 +135,7 @@ cd "$REPO_ROOT"
 EXPECTED_E2E_BIN_STAMP=$(current_e2e_build_stamp)
 
 # Build Linux binaries when missing or stale for the current checkout.
-if [[ "$E2E_USE_PREBUILT" != 1 ]] && { [[ ! -f "$E2E_BIN_DIR/glibc/tako" ]] || [[ ! -f "$E2E_BIN_STAMP_FILE" ]] || [[ "$(cat "$E2E_BIN_STAMP_FILE" 2>/dev/null)" != "$EXPECTED_E2E_BIN_STAMP" ]]; }; then
+if [[ "$E2E_USE_PREBUILT" != 1 ]] && { [[ ! -f "$E2E_BIN_DIR/glibc/tako" ]] || [[ ! -x "$E2E_BIN_DIR/glibc/tako-network-helper" ]] || [[ ! -f "$E2E_BIN_STAMP_FILE" ]] || [[ "$(cat "$E2E_BIN_STAMP_FILE" 2>/dev/null)" != "$EXPECTED_E2E_BIN_STAMP" ]]; }; then
   echo "Building fresh E2E binaries at $E2E_BIN_DIR..."
   mkdir -p "$E2E_BIN_DIR/glibc" "$E2E_CARGO_TARGET_DIR"
 
@@ -157,12 +157,13 @@ if [[ "$E2E_USE_PREBUILT" != 1 ]] && { [[ ! -f "$E2E_BIN_DIR/glibc/tako" ]] || [
     --volume tako-e2e-cargo-registry:/usr/local/cargo/registry \
     --workdir /workspace \
     "$GLIBC_BUILDER_IMAGE" \
-    cargo build -p tako-server -p tako-cli \
-      --bin tako --bin tako-dev-server --bin tako-server \
+    cargo build -p tako-server -p tako-network-helper -p tako-cli \
+      --bin tako --bin tako-dev-server --bin tako-server --bin tako-network-helper \
       --locked --release
   cp "$E2E_CARGO_TARGET_DIR/release/tako" \
      "$E2E_CARGO_TARGET_DIR/release/tako-dev-server" \
      "$E2E_CARGO_TARGET_DIR/release/tako-server" \
+     "$E2E_CARGO_TARGET_DIR/release/tako-network-helper" \
      "$E2E_BIN_DIR/glibc/"
 
   chmod +x "$E2E_BIN_DIR/glibc/"* 2>/dev/null || true
@@ -171,7 +172,7 @@ fi
 
 remove_fixture
 if [[ "$E2E_USE_PREBUILT" == 1 ]]; then
-  for binary in tako tako-dev-server tako-server; do
+  for binary in tako tako-dev-server tako-server tako-network-helper; do
     test -x "$E2E_BIN_DIR/glibc/$binary"
   done
   for service in server-ubuntu server-alma runner; do

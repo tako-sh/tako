@@ -197,29 +197,13 @@ mod unix {
     }
 
     pub(super) fn validate_ingress(data_dir: &Path) -> Result<()> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(data_dir.join("config.json"))
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
+        let Some(config) = crate::boot::checked_server_config::<crate::boot::ServerConfigFile>(
+            data_dir,
+            64 * 1024,
+        )?
+        else {
+            return Ok(());
         };
-        let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.nlink() != 1
-            || metadata.mode() & 0o022 != 0
-            || (metadata.uid() != 0 && metadata.uid() != unsafe { libc::geteuid() })
-        {
-            return Err("unsafe server ingress configuration".into());
-        }
-        let mut bytes = Vec::new();
-        file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > 64 * 1024 {
-            return Err("server ingress configuration exceeds 64 KiB".into());
-        }
-        let config: crate::boot::ServerConfigFile = serde_json::from_slice(&bytes)?;
         if config
             .trusted_proxy
             .is_some_and(|proxy| proxy.proxy_protocol)
