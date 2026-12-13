@@ -36,7 +36,7 @@ class OciRuntimeTests(unittest.TestCase):
         self.assertIn('ExecStartPost=/usr/local/libexec/tako/check-runtime', runtime)
         enter = SOURCE.split("cat > /usr/local/libexec/tako/enter-runtime <<'SH_ENTER'\n", 1)[1]
         enter = enter.split('\nSH_ENTER\n', 1)[0]
-        self.assertIn('runtime-enter --check', enter)
+        self.assertIn('runtime-enter --probe', enter)
         self.assertIn('enter-runtime-legacy', enter)
         ready = unit('system', 'tako-runtime-ready')
         self.assertIn('Requires=user@$tako_uid.service', ready)

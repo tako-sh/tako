@@ -335,9 +335,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "runtime" | "runtime-enter" | "runtime-network" | "runtime-ctl" => {
                 if mode == "runtime-enter" {
-                    if args.first().is_some_and(|arg| arg == "--check") {
-                        return tako_oci::namespaces::check_runtime()
-                            .map_err(|e| std::io::Error::other(e).into());
+                    // Capability probe for the installer's entry shim. Only a
+                    // binary that predates this mode may fall back to nsenter;
+                    // validation failures below must fail the unit instead.
+                    if args.first().is_some_and(|arg| arg == "--probe") {
+                        return Ok(());
                     }
                     tako_oci::namespaces::enter_runtime().map_err(std::io::Error::other)?;
                 }

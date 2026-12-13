@@ -166,12 +166,6 @@ mod imp {
         Ok(())
     }
 
-    /// Validate the runtime directory and namespace owner without entering.
-    /// The installer's entry shim probes this before choosing the server mode.
-    pub fn check_runtime() -> Result<(), String> {
-        runtime_owner().map(|_| ())
-    }
-
     /// Validate the runtime directory and enter the network owner's namespaces.
     pub fn enter_runtime() -> Result<(), String> {
         let pid = runtime_owner()?;

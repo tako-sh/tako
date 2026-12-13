@@ -23,9 +23,11 @@ install_systemd_runtime_units() {
   cat > /usr/local/libexec/tako/enter-runtime <<'SH_ENTER'
 #!/bin/sh
 set -eu
-# The server enters the owner namespaces itself. A binary restored by rollback
-# may predate that mode and still needs the legacy nsenter entry.
-if /usr/local/bin/tako-server runtime-enter --check >/dev/null 2>&1; then
+# The server validates and enters the owner namespaces itself. Probe only for
+# the mode: a binary restored by rollback predates it and needs the legacy
+# nsenter entry. A validation failure from this binary must fail the unit, not
+# fall through to an unchecked entry.
+if /usr/local/bin/tako-server runtime-enter --probe >/dev/null 2>&1; then
   exec /usr/local/bin/tako-server runtime-enter
 fi
 if [ -x /usr/local/libexec/tako/enter-runtime-legacy ]; then
