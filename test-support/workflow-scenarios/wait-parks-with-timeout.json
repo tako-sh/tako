@@ -1,5 +1,5 @@
 {
-  "description": "Waiting for an event with a ten-minute timeout saves the deadline on first reach, then parks the run with a timeout ten minutes away.",
+  "description": "A ten-minute wait parks until the deadline returned by save_step, even if a previous attempt stored a different deadline.",
   "drive": "run",
   "workflows": ["wait-timeout"],
   "steps": [
@@ -45,16 +45,17 @@
         "step_name": "__wait:approval",
         "result": {
           "timeoutAt": {
-            "$var": "timeout_at",
-            "is": {
-              "$ms_from_now": [599000, 600000]
-            }
+            "$ms_from_now": [599000, 600000]
           }
         }
       },
       "reply": {
         "status": "ok",
-        "data": {}
+        "data": {
+          "result": {
+            "timeoutAt": 4102444800000
+          }
+        }
       }
     },
     {
@@ -65,9 +66,7 @@
         "worker_id": "claim-1",
         "step_name": "approval",
         "event_name": "approval",
-        "timeout_at_ms": {
-          "$var": "timeout_at"
-        }
+        "timeout_at_ms": 4102444800000
       },
       "reply": {
         "status": "ok",

@@ -210,10 +210,11 @@ func (s *StepAPI) run(name string, out any, fn func() (any, error), opts ...Step
 		}
 		value, err := fn()
 		if err == nil {
-			if perr := s.saveStep(name, value); perr != nil {
+			saved, perr := s.saveStep(name, value)
+			if perr != nil {
 				return fmt.Errorf("persist step state: %w", perr)
 			}
-			return assignCached(value, out)
+			return assignCached(saved, out)
 		}
 		// Control signals propagate immediately — never retry them.
 		if isControlSignal(err) {
@@ -235,19 +236,25 @@ func (s *StepAPI) run(name string, out any, fn func() (any, error), opts ...Step
 	return lastErr
 }
 
-// Cache only acknowledged checkpoints. A caller may catch a persistence error
-// and retry the same step without ending this execution.
-func (s *StepAPI) saveStep(name string, value any) error {
-	if err := s.client.SaveStep(s.ctx, s.runID, s.workerID, name, value); err != nil {
+// Cache only acknowledged checkpoints, storing the server's returned value:
+// first write wins server-side, so after a lost reply a retried save returns
+// the earlier value and this execution must adopt it instead of diverging
+// from what replay will read. A caller may catch a persistence error and
+// retry the same step without ending this execution.
+func (s *StepAPI) saveStep(name string, value any) (json.RawMessage, error) {
+	stored, err := s.client.SaveStep(s.ctx, s.runID, s.workerID, name, value)
+	if err != nil {
 		if isStaleOwner(err) && s.lost != nil {
 			s.lost.Store(true)
 		}
-		return err
+		return nil, err
 	}
+	// Keep the original JSON until assignCached decodes it into the target
+	// type. Decoding via float64 would round large integers.
 	s.mu.Lock()
-	s.state[name] = value
+	s.state[name] = stored
 	s.mu.Unlock()
-	return nil
+	return stored, nil
 }
 
 func isControlSignal(err error) bool {
@@ -282,20 +289,26 @@ func (s *StepAPI) sleep(name string, d time.Duration) error {
 		_, complete := s.state[name]
 		s.mu.Unlock()
 		if !complete {
-			return s.saveStep(name, true)
+			_, err := s.saveStep(name, true)
+			return err
 		}
 		return nil
 	}
 	s.mu.Unlock()
 
-	wakeAt := time.Now().Add(d)
-	marker := map[string]any{"wakeAt": wakeAt.UnixMilli()}
-	if err := s.saveStep(key, marker); err != nil {
+	saved, err := s.saveStep(key, map[string]any{"wakeAt": time.Now().Add(d).UnixMilli()})
+	if err != nil {
 		return err
 	}
-	if d < inlineSleepThreshold {
-		time.Sleep(d)
-		return s.saveStep(name, true)
+	var marker struct{ WakeAt int64 }
+	if err := json.Unmarshal(saved, &marker); err != nil {
+		return err
+	}
+	wakeAt := time.UnixMilli(marker.WakeAt)
+	if remaining := time.Until(wakeAt); remaining < inlineSleepThreshold && d < inlineSleepThreshold {
+		time.Sleep(remaining)
+		_, err := s.saveStep(name, true)
+		return err
 	}
 	return &deferSignal{wakeAt: &wakeAt}
 }
@@ -333,24 +346,26 @@ func (s *StepAPI) waitDeadline(name string, timeout time.Duration) (time.Time, e
 	s.mu.Lock()
 	stored, ok := s.state[key]
 	s.mu.Unlock()
-	if ok {
-		var marker struct {
-			TimeoutAt *int64 `json:"timeoutAt"`
-		}
-		if err := assignCached(stored, &marker); err == nil && marker.TimeoutAt != nil {
-			return time.UnixMilli(*marker.TimeoutAt), nil
+	if !ok {
+		var err error
+		stored, err = s.saveStep(key, map[string]any{"timeoutAt": time.Now().Add(timeout).UnixMilli()})
+		if err != nil {
+			return time.Time{}, err
 		}
 	}
-	timeoutAt := time.Now().Add(timeout).UnixMilli()
-	if err := s.saveStep(key, map[string]any{"timeoutAt": timeoutAt}); err != nil {
+	var marker struct{ TimeoutAt int64 }
+	if err := assignCached(stored, &marker); err != nil {
 		return time.Time{}, err
 	}
-	return time.UnixMilli(timeoutAt), nil
+	return time.UnixMilli(marker.TimeoutAt), nil
 }
 
 func assignCached(cached, out any) error {
 	if out == nil {
 		return nil
+	}
+	if raw, ok := cached.(json.RawMessage); ok {
+		return json.Unmarshal(raw, out)
 	}
 	bs, err := json.Marshal(cached)
 	if err != nil {

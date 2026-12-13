@@ -64,7 +64,9 @@
       },
       "reply": {
         "status": "ok",
-        "data": {}
+        "data": {
+          "result": "a-done"
+        }
       }
     }
   ]

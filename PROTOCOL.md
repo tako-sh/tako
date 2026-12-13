@@ -307,6 +307,15 @@ SDK process identities also include randomness to avoid PID reuse across hosts
 or restarts. Ownership checks fence database writes, not external side effects;
 workflow execution remains at least once.
 
+## Workflow checkpoints
+
+`save_step` stores the first JSON result for a step name within an app and run.
+A successful reply contains `data.result`, including when the result is null.
+If a reply is lost and the worker saves a different value on retry, the server
+returns the original result. Workers cache and use that result for the current
+execution, including child calls, sleep wake times and wait deadlines. This
+keeps execution consistent with replay. Step bodies can still run more than once.
+
 ## Workflow results and child calls
 
 `CompleteRun` carries a JSON `result` (null for no return value). The store atomically commits it with the succeeded status, guarded by the current claim owner. The hosted store persists it in `tako_workflow_runs.result` and removes it with retained run history. `GetRunResult {app,name,id}` is an authenticated runtime-socket command; a mismatched workflow name is a missing run, and the app/environment scope is enforced by the same peer authentication as enqueue. It is not a management command.
