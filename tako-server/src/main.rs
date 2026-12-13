@@ -323,32 +323,45 @@ fn run_protocol_compatibility_mode(args: &Args) -> Result<(), String> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
-    if let Some(mode) = std::env::args().nth(1)
-        && matches!(
-            mode.as_str(),
-            "runtime" | "runtime-network" | "runtime-record" | "runtime-ctl"
-        )
-    {
+    if let Some(mode) = std::env::args().nth(1) {
         let args = std::env::args().skip(2).collect::<Vec<_>>();
-        if mode == "runtime-record" {
-            return tako_oci::task::record(&args).map_err(|e| std::io::Error::other(e).into());
-        }
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .init();
-        let executor = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        executor
-            .block_on(async {
-                match mode.as_str() {
-                    "runtime-network" => tako_oci::network::serve_owner(&tako_oci::run_dir()).await,
-                    "runtime" => tako_oci::serve().await,
-                    _ => tako_oci::control::run(&args).await,
+        match mode.as_str() {
+            "runtime-record" => {
+                return tako_oci::task::record(&args).map_err(|e| std::io::Error::other(e).into());
+            }
+            "runtime-exec" => {
+                return tako_oci::namespaces::exec_in_owner(&args)
+                    .map_err(|e| std::io::Error::other(e).into());
+            }
+            "runtime" | "runtime-enter" | "runtime-network" | "runtime-ctl" => {
+                if mode == "runtime-enter" {
+                    if args.first().is_some_and(|arg| arg == "--check") {
+                        return tako_oci::namespaces::check_runtime()
+                            .map_err(|e| std::io::Error::other(e).into());
+                    }
+                    tako_oci::namespaces::enter_runtime().map_err(std::io::Error::other)?;
                 }
-            })
-            .map_err(std::io::Error::other)?;
-        return Ok(());
+                tracing_subscriber::fmt()
+                    .with_writer(std::io::stderr)
+                    .init();
+                let executor = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                executor
+                    .block_on(async {
+                        match mode.as_str() {
+                            "runtime-network" => {
+                                tako_oci::network::serve_owner(&tako_oci::run_dir()).await
+                            }
+                            "runtime" | "runtime-enter" => tako_oci::serve().await,
+                            _ => tako_oci::control::run(&args).await,
+                        }
+                    })
+                    .map_err(std::io::Error::other)?;
+                return Ok(());
+            }
+            _ => {}
+        }
     }
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some("--provision-app") {

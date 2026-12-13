@@ -49,18 +49,15 @@ impl NativeNetwork {
         if pid <= 1 {
             return Err(std::io::Error::other("Invalid network owner PID"));
         }
-        let mut command = tokio::process::Command::new("nsenter");
+        let namespaces = tako_oci::namespaces::NamespaceSet::process(pid, true, false, true)
+            .map_err(std::io::Error::other)?;
+        let mut command = tokio::process::Command::new("/usr/bin/python3");
         command.env_clear().kill_on_drop(true).process_group(0).env(
             "PATH",
             std::env::var_os("PATH").unwrap_or_else(|| "/usr/sbin:/usr/bin:/sbin:/bin".into()),
         );
+        tako_oci::namespaces::attach(command.as_std_mut(), namespaces);
         command.args([
-            "--target",
-            &pid.to_string(),
-            "--user",
-            "--net",
-            "--",
-            "/usr/bin/python3",
             "-I",
             "-c",
             include_str!("native_relay.py"),

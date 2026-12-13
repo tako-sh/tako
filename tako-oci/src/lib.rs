@@ -8,6 +8,7 @@ mod daemon;
 pub use daemon::serve;
 #[cfg(target_os = "linux")]
 pub mod images;
+pub mod namespaces;
 // Protocol includes network settings on all client platforms.
 pub mod network;
 #[cfg(target_os = "linux")]

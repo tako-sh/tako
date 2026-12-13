@@ -5,7 +5,7 @@ install_oci_runtime() {
     if ! need_cmd "$helper"; then set -- "$@" "$helper"; fi
   done
   if ! need_cmd bwrap; then set -- "$@" bubblewrap; fi
-  if ! need_cmd unshare || ! need_cmd nsenter || ! need_cmd runuser; then
+  if ! need_cmd unshare || ! need_cmd runuser; then
     set -- "$@" util-linux
   fi
   for helper in netavark aardvark-dns; do
@@ -32,7 +32,7 @@ install_oci_runtime() {
       install_pkgs "$@"
     fi
   fi
-  for dependency in crun slirp4netns skopeo bwrap newuidmap newgidmap unshare nsenter mount umount runuser; do
+  for dependency in crun slirp4netns skopeo bwrap newuidmap newgidmap unshare runuser; do
     need_cmd "$dependency" || { echo "error: missing rootless runtime dependency: $dependency" >&2; exit 1; }
   done
   # Older helpers lack nftables isolation. Check before replacing the proxy.
@@ -115,6 +115,9 @@ install_umoci() (
 # children. Limit the exception to root-owned, service-group-only copies.
 # Do not relax host-wide policy or replace the distribution's helper profiles.
 runtime_apparmor_profile() {
+  # The nsenter line stays so the generated profile remains byte-identical
+  # during upgrades. New installs no longer copy that helper; existing hosts
+  # keep it for a binary restored by rollback.
   cat <<'APPARMOR'
 abi <abi/4.0>,
 profile tako-runtime-unshare /usr/local/libexec/tako/userns/unshare flags=(unconfined) { userns, }
@@ -128,7 +131,7 @@ install_runtime_userns_helpers() (
   [ -r "$restriction" ] && [ "$(cat "$restriction")" = 1 ] || exit 0
   root=/usr/local/libexec/tako/userns
   install -d -o root -g "$TAKO_USER" -m 0750 "$root"
-  for program in unshare nsenter bwrap; do
+  for program in unshare bwrap; do
     install -o root -g "$TAKO_USER" -m 0750 "/usr/bin/$program" "$root/$program.new"
     mv -f "$root/$program.new" "$root/$program"
   done

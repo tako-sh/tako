@@ -12,29 +12,29 @@ install_systemd_runtime_units() {
     chmod 0644 /usr/local/libexec/tako/runtime-linger-owner
   fi
 
-  cat > /usr/local/libexec/tako/enter-runtime <<'PY'
-#!/usr/bin/python3 -I
-import grp
-import os
-from pathlib import Path
-
-# Run as the service account only. The namespace owner announces readiness
-# after publishing its PID and bringing up the private network.
-root = Path(os.environ['XDG_RUNTIME_DIR']) / 'tako-oci'
-if os.geteuid() == 0 or root.is_symlink() or root.stat().st_uid != os.geteuid():
-    raise SystemExit('invalid Tako runtime directory')
-if (Path('/usr/local/libexec/tako/install-settings').is_file()
-        and grp.getgrnam('tako-app').gr_gid not in os.getgroups()):
-    raise SystemExit('The service account user manager must include the tako-app group')
-pid = int((root / 'owner.pid').read_text())
-if pid < 2 or Path(f'/proc/{pid}').stat().st_uid != os.geteuid():
-    raise SystemExit('invalid Tako namespace owner')
-for ns in ('user', 'net', 'mnt'):
-    if os.path.samefile(f'/proc/self/ns/{ns}', f'/proc/{pid}/ns/{ns}'):
-        raise SystemExit(f'namespace owner lacks a private {ns} namespace')
-os.execv(os.environ['TAKO_RUNTIME_NSENTER'], ['nsenter', '--target', str(pid), '--user', '--net', '--mount', '--preserve-credentials',
-                     '--', '/usr/local/bin/tako-server', 'runtime'])
-PY
+  # Keep the previous Python entry for a binary restored by rollback. It is
+  # only used when the installed server predates `runtime-enter`.
+  if [ -f /usr/local/libexec/tako/enter-runtime ] &&
+     head -n 1 /usr/local/libexec/tako/enter-runtime 2>/dev/null | grep -q '^#!/usr/bin/python3' &&
+     [ ! -e /usr/local/libexec/tako/enter-runtime-legacy ]; then
+    cp /usr/local/libexec/tako/enter-runtime /usr/local/libexec/tako/enter-runtime-legacy
+    chmod 0755 /usr/local/libexec/tako/enter-runtime-legacy
+  fi
+  cat > /usr/local/libexec/tako/enter-runtime <<'SH_ENTER'
+#!/bin/sh
+set -eu
+# The server enters the owner namespaces itself. A binary restored by rollback
+# may predate that mode and still needs the legacy nsenter entry.
+if /usr/local/bin/tako-server runtime-enter --check >/dev/null 2>&1; then
+  exec /usr/local/bin/tako-server runtime-enter
+fi
+if [ -x /usr/local/libexec/tako/enter-runtime-legacy ]; then
+  exec /usr/local/libexec/tako/enter-runtime-legacy
+fi
+pid="$(cat "${XDG_RUNTIME_DIR}/tako-oci/owner.pid")"
+exec "${TAKO_RUNTIME_NSENTER:-nsenter}" --target "$pid" --user --net --mount --preserve-credentials \
+  -- /usr/local/bin/tako-server runtime
+SH_ENTER
   cat > /usr/local/libexec/tako/check-runtime <<'SH_CHECK'
 #!/bin/sh
 set -eu
