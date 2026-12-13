@@ -747,6 +747,13 @@ case "$action" in
     management_host="$(/usr/local/libexec/tako/tako-network-helper --native-address "${5:-}")" || {
       echo "error: connect this server to $saved_vpn before starting tako-server" >&2; exit 1;
     }
+    # The helper validates the assigned ULA. Keep its output safe for sed
+    # even if the installed helper is stale or prints an extra diagnostic.
+    case "$management_host" in
+      *[!0-9a-f:]*) exit 1 ;;
+      fc??:*|fd??:*) ;;
+      *) exit 1 ;;
+    esac
     for service_file in /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service; do
       [ -f "$service_file" ] || continue
       if [ "$service_file" != /etc/systemd/system/tako-server-standby.service ]; then
