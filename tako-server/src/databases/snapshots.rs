@@ -220,7 +220,6 @@ struct Holder {
     server: String,
     since_unix_secs: u64,
     // Keep ETags distinct even if the same server reclaims within one second.
-    #[serde(default)]
     claim_id: String,
 }
 
@@ -265,10 +264,10 @@ async fn read_claim(remote: &dyn ObjectStore, key: &ObjectPath) -> Result<Option
             .bytes()
             .await
             .map_err(|e| format!("read the database's holder: {e}"))?;
-        let server = serde_json::from_slice::<Holder>(&bytes)
-            .ok()
-            .map(|holder| holder.server)
-            .filter(|server| server != UNCLAIMED_HOLDER);
+        // A malformed holder cannot authorize this server to publish.
+        let holder = serde_json::from_slice::<Holder>(&bytes)
+            .map_err(|e| format!("invalid snapshot holder: {e}"))?;
+        let server = (holder.server != UNCLAIMED_HOLDER).then_some(holder.server);
         Ok(Some(Claim { server, version }))
     })
     .await
@@ -1596,6 +1595,16 @@ mod tests {
             b"tako".repeat(10_000)
         );
         assert_eq!(sha256_file(&input).unwrap().1, 40_000);
+    }
+
+    #[tokio::test]
+    async fn incomplete_holder_does_not_grant_ownership() {
+        let remote = object_store::memory::InMemory::new();
+        let key = ObjectPath::from("_tako/databases/main/1/holder");
+        let incomplete = r#"{"server":"a","since_unix_secs":1}"#;
+        remote.put(&key, incomplete.into()).await.unwrap();
+        assert!(read_claim(&remote, &key).await.is_err());
+        assert!(RestoreClaim::take(&remote, key, "b").await.is_err());
     }
 
     #[tokio::test]
