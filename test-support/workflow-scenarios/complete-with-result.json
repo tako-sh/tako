@@ -47,7 +47,9 @@
       },
       "reply": {
         "status": "ok",
-        "data": {}
+        "data": {
+          "result": "a-done"
+        }
       }
     },
     {
@@ -61,7 +63,9 @@
       },
       "reply": {
         "status": "ok",
-        "data": {}
+        "data": {
+          "result": 2
+        }
       }
     },
     {

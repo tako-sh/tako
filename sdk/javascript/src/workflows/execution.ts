@@ -33,9 +33,11 @@ class Execution implements DurableWorkflowExecution {
   async checkpoint<T>(key: string, fn: () => Promise<T>): Promise<T> {
     if (Object.prototype.hasOwnProperty.call(this.state, key)) return this.state[key] as T;
     const value = await fn();
-    await this.client.saveStep(this.runId, this.owner, key, value);
-    this.state[key] = value;
-    return value;
+    // Adopt the stored value: first write wins, so a retry after a lost
+    // reply returns the earlier value instead of the one just produced.
+    const saved = await this.client.saveStep(this.runId, this.owner, key, value);
+    this.state[key] = saved;
+    return saved as T;
   }
   saved(key: string): { hit: true; value: unknown } | { hit: false } {
     return Object.prototype.hasOwnProperty.call(this.state, key)

@@ -74,9 +74,18 @@ fn apps_sharing_a_database_never_see_each_others_runs_or_schedules() {
     assert_eq!(shop.in_flight_by_worker().unwrap().len(), 1);
     shop.save_step("order-1", &run.worker_id, "charge", &json!(1))
         .unwrap();
+    // A duplicate save (a retry after a lost reply, producing a different
+    // value) returns the stored result, so the retry adopts it instead of
+    // diverging from what replay will read.
+    assert_eq!(
+        shop.save_step("order-1", &run.worker_id, "charge", &json!(2))
+            .unwrap(),
+        json!(1)
+    );
     // Another app cannot write the run, even with its owner's claim.
     for result in [
-        blog.save_step("order-1", &run.worker_id, "forged", &json!(0)),
+        blog.save_step("order-1", &run.worker_id, "forged", &json!(0))
+            .map(|_| ()),
         blog.heartbeat("order-1", &run.worker_id, 60_000),
         blog.complete("order-1", &run.worker_id, &json!(0)),
         blog.wait_for_event("order-1", &run.worker_id, "approval", "approval", None)
@@ -308,7 +317,8 @@ fn a_worker_whose_run_was_reclaimed_can_no_longer_write_it() {
     let stale = |db: &RunsDb| {
         [
             db.heartbeat(&id, &old.worker_id, 60_000),
-            db.save_step(&id, &old.worker_id, "late", &json!(2)),
+            db.save_step(&id, &old.worker_id, "late", &json!(2))
+                .map(|_| ()),
             db.complete(&id, &old.worker_id, &json!(null)),
             db.fail(&id, &old.worker_id, "late", Some(0), false),
             db.fail(&id, &old.worker_id, "late", None, true),

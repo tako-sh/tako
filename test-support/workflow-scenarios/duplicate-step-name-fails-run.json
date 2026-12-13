@@ -47,7 +47,9 @@
       },
       "reply": {
         "status": "ok",
-        "data": {}
+        "data": {
+          "result": 1
+        }
       }
     },
     {

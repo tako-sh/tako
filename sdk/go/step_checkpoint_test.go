@@ -79,6 +79,36 @@ func TestReplayedStepReturnsItsResultOncePerExecution(t *testing.T) {
 	}
 }
 
+func TestRetryAdoptsPersistedCheckpointAndDeadlines(t *testing.T) {
+	api, server := checkpointAPI(t, map[string]any{}, "")
+	// A lost reply left these values on the server but out of the local cache.
+	const receipt int64 = 9007199254740993
+	deadline := time.Now().Add(time.Hour).UnixMilli()
+	server.mu.Lock()
+	server.tasks[api.runID].StepState = map[string]any{
+		"charge":          receipt,
+		"__sleep:pause":   map[string]any{"wakeAt": deadline},
+		"__wait:approval": map[string]any{"timeoutAt": deadline},
+	}
+	server.mu.Unlock()
+
+	for _, execution := range []*StepAPI{api, nextExecution(api)} {
+		var got int64
+		err := execution.Run("charge", &got, func() (any, error) { return 2, nil })
+		if err != nil || got != receipt {
+			t.Fatalf("charge returned %d, %v", got, err)
+		}
+		var deferred *deferSignal
+		if err := execution.Sleep("pause", 0); !errors.As(err, &deferred) || deferred.wakeAt.UnixMilli() != deadline {
+			t.Fatalf("expected to defer to the stored wake time, got %v", err)
+		}
+		at, err := execution.waitDeadline("approval", time.Minute)
+		if err != nil || at.UnixMilli() != deadline {
+			t.Fatalf("wait deadline = %v, %v", at, err)
+		}
+	}
+}
+
 func TestClaimReplaysExactCheckpointAndSleepDeadline(t *testing.T) {
 	const wantID int64 = 9007199254740993
 	wakeMs := time.Now().Add(time.Hour).UnixMilli()
