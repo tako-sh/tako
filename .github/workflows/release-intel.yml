@@ -53,9 +53,12 @@ jobs:
           rustup toolchain install stable --profile minimal --target x86_64-apple-darwin
           rustup default stable
 
-      - name: Install image codec build tools
+      - name: Install NASM
         if: steps.release.outputs.current == 'true'
-        run: sh scripts/install-image-build-deps.sh
+        run: |
+          if ! command -v nasm >/dev/null; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install nasm
+          fi
 
       - name: Build and test
         if: steps.release.outputs.current == 'true'

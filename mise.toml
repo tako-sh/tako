@@ -10,16 +10,13 @@ zig = "0.16.0"
 [bootstrap.packages]
 "brew:lychee" = "latest"
 "brew:cmake" = "latest"
+"brew:nasm" = "latest"
 "brew:openssl@3" = "latest"
 "brew:pkgconf" = "latest"
-"brew:meson" = "latest"
-"brew:nasm" = "latest"
 "apt:build-essential" = "latest"
 "apt:cmake" = "latest"
 "apt:libssl-dev" = "latest"
-"apt:meson" = "latest"
 "apt:nasm" = "latest"
-"apt:ninja-build" = "latest"
 "apt:pkg-config" = "latest"
 
 [tasks.bootstrap]

@@ -932,6 +932,26 @@ fn round_trips_transparent_images_through_avif() {
 }
 
 #[test]
+fn converts_tagged_avif_and_applies_container_rotation() {
+    let decoded = transform_to_rgba(include_bytes!("fixtures/display-p3-icc-rotated.avif"));
+    assert_eq!(decoded.dimensions(), (16, 32));
+    assert_close(&decoded.get_pixel(8, 16).0, &[215, 93, 31, 255], 5);
+}
+
+#[test]
+fn converts_avif_display_p3_color_tags() {
+    let decoded = transform_to_rgba(include_bytes!("fixtures/display-p3-cicp.avif"));
+    assert_close(&decoded.get_pixel(16, 8).0, &[215, 93, 31, 255], 5);
+}
+
+#[test]
+fn uses_only_the_first_avif_sequence_frame() {
+    let decoded = transform_to_rgba(include_bytes!("fixtures/red-blue-sequence.avif"));
+    assert_eq!(decoded.dimensions(), (32, 16));
+    assert_close(&decoded.get_pixel(16, 8).0, &[240, 25, 20, 255], 7);
+}
+
+#[test]
 fn rejects_avif_above_dimension_limits_before_decoding() {
     let source = BASE64_STANDARD
         .decode(super::AVIF_16X8)

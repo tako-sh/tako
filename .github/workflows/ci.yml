@@ -154,8 +154,12 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt
           rustup default stable
 
-      - name: Install image codec build tools
-        run: sh scripts/install-image-build-deps.sh
+      - name: Install NASM
+        run: |
+          if ! command -v nasm >/dev/null; then
+            sudo apt-get -o Acquire::Retries=5 update
+            sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends nasm
+          fi
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -499,13 +503,10 @@ jobs:
           # Bullseye is retained for glibc 2.31; its security packages left the live mirror after EOL.
           sed -i 's|^deb http://deb.debian.org/debian-security |deb [check-valid-until=no] https://archive.debian.org/debian-security |' /etc/apt/sources.list
           apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
-          apt-get -o Acquire::Retries=5 install -y --no-install-recommends cmake pkg-config libssl-dev
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends cmake pkg-config libssl-dev nasm
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install image codec build tools
-        run: sh scripts/install-image-build-deps.sh
 
       - name: Build
         env:
@@ -556,9 +557,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Install image codec build tools
-        run: sh scripts/install-image-build-deps.sh
-
       - name: Build
         env:
           TAKO_BUILD_SHA: ${{ github.sha }}
@@ -599,9 +597,6 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
           rustup default stable
-
-      - name: Install image codec build tools
-        run: sh scripts/install-image-build-deps.sh
 
       - name: Verify release signatures
         run: python3 -I scripts/tests/test_release_verifier.py

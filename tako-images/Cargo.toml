@@ -13,6 +13,8 @@ base64 = "0.23"
 hmac = "0.13"
 fast_image_resize = "6.1.0"
 gif = "0.14.2"
+heifer = { version = "1.3.0", default-features = false, features = ["avif"] }
+heifer-isobmff = "1.3.0"
 image = { version = "=0.25.10", default-features = false, features = [
   "gif",
   "jpeg",
@@ -21,8 +23,6 @@ image = { version = "=0.25.10", default-features = false, features = [
 ] }
 image-webp = "0.2.4"
 imgref = "1.12"
-# Statically builds libavif with dav1d; needs cmake, meson, ninja and nasm (x86) at build time.
-libavif-sys = { version = "0.18.0", default-features = false, features = ["codec-dav1d"] }
 # Statically builds the vendored libwebp; no system libwebp is linked.
 libwebp-sys = "0.14.4"
 # ICC and CICP color conversion to sRGB; the same version image uses.

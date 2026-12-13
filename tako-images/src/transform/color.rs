@@ -7,8 +7,7 @@
 use super::{Layout, Raster};
 use crate::ImageError;
 use moxcms::{
-    CicpColorPrimaries, CicpProfile, ColorProfile, DataColorSpace, Layout as CmsLayout,
-    MatrixCoefficients, RenderingIntent, TransferCharacteristics, TransformOptions,
+    ColorProfile, DataColorSpace, Layout as CmsLayout, RenderingIntent, TransformOptions,
 };
 
 /// Larger embedded profiles are ignored. Display profiles are a few
@@ -30,41 +29,6 @@ pub(super) fn profile_from_icc(icc: &[u8]) -> Option<ColorProfile> {
     ColorProfile::new_from_slice(icc)
         .ok()
         .filter(|profile| profile.color_space == DataColorSpace::Rgb)
-}
-
-/// Builds a profile from AVIF/HEIF CICP color tags when they describe a
-/// non-sRGB gamut with an SDR transfer curve. sRGB-equivalent and HDR (PQ,
-/// HLG) tags return `None`: the former need nothing, the latter would need
-/// tone mapping.
-///
-/// SDR transfer tags (sRGB, BT.709, BT.601, BT.2020, unspecified) are all
-/// read as the sRGB display curve. BT.709-family codes name a camera curve,
-/// but such stills are displayed with a display-referred curve close to sRGB,
-/// and that is how BT.709-primary images were shown before (libheif ignored
-/// CICP). Applying the inverse camera curve would brighten shadows instead.
-pub(super) fn profile_from_cicp(primaries: u16, transfer: u16) -> Option<ColorProfile> {
-    let primaries = CicpColorPrimaries::try_from(u8::try_from(primaries).ok()?).ok()?;
-    if matches!(
-        primaries,
-        CicpColorPrimaries::Bt709 | CicpColorPrimaries::Unspecified | CicpColorPrimaries::Reserved
-    ) {
-        return None;
-    }
-    let transfer = match TransferCharacteristics::try_from(u8::try_from(transfer).ok()?).ok()? {
-        TransferCharacteristics::Unspecified
-        | TransferCharacteristics::Srgb
-        | TransferCharacteristics::Bt709
-        | TransferCharacteristics::Bt601
-        | TransferCharacteristics::Bt202010bit
-        | TransferCharacteristics::Bt202012bit => TransferCharacteristics::Srgb,
-        _ => return None,
-    };
-    Some(ColorProfile::new_from_cicp(CicpProfile {
-        color_primaries: primaries,
-        transfer_characteristics: transfer,
-        matrix_coefficients: MatrixCoefficients::Identity,
-        full_range: true,
-    }))
 }
 
 /// Converts every frame from `profile` to sRGB in place. Profiles that are
@@ -229,36 +193,9 @@ mod tests {
     }
 
     #[test]
-    fn treats_sdr_video_transfers_as_the_srgb_curve() {
-        // P3 tagged with the BT.709 transfer converts exactly like P3 + sRGB.
-        let bt709 = profile_from_cicp(12, 1).expect("P3 + BT.709");
-        let srgb = profile_from_cicp(12, 13).expect("P3 + sRGB");
-        let mut via_bt709 = vec![uniform(Layout::Rgb, &[30, 60, 90])];
-        let mut via_srgb = via_bt709.clone();
-        convert_to_srgb(&mut via_bt709, &bt709).expect("convert");
-        convert_to_srgb(&mut via_srgb, &srgb).expect("convert");
-        assert_eq!(via_bt709, via_srgb);
-        // BT.709 primaries with the BT.709 transfer are left as sRGB.
-        assert!(profile_from_cicp(1, 1).is_none());
-    }
-
-    #[test]
     fn ignores_malformed_cmyk_and_oversized_profiles() {
         assert!(profile_from_icc(b"not an icc profile").is_none());
         assert!(profile_from_icc(&[]).is_none());
         assert!(profile_from_icc(&vec![0; MAX_ICC_BYTES + 1]).is_none());
-    }
-
-    #[test]
-    fn builds_profiles_only_for_wide_gamut_sdr_cicp() {
-        // BT.709 / sRGB and unspecified primaries need no conversion.
-        assert!(profile_from_cicp(1, 13).is_none());
-        assert!(profile_from_cicp(2, 13).is_none());
-        // Display P3 (SMPTE EG 432-1) with the sRGB transfer converts.
-        assert!(profile_from_cicp(12, 13).is_some());
-        // PQ and HLG would need tone mapping.
-        assert!(profile_from_cicp(12, 16).is_none());
-        assert!(profile_from_cicp(9, 18).is_none());
-        assert!(profile_from_cicp(300, 13).is_none());
     }
 }
