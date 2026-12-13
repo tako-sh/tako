@@ -20,8 +20,6 @@ set -eu
 #   TAKO_HTTP_PORT          public HTTP port for tako-server (default: 80)
 #   TAKO_HTTPS_PORT         public HTTPS port for tako-server (default: 443)
 #   TAKO_VPN_PROVIDER       native only (alias: TAKO_VPN; default: native)
-#   TAKO_NETWORK_HELPER_SOURCE / TAKO_NETWORK_HELPER_SHA256
-#                           optional local native helper and required digest
 #   TAKO_MANAGEMENT_HOST    assigned native network IP to bind remote management on (optional)
 #                           if unset, installer reads applied native network state
 #   TAKO_SSH_PUBKEY         public key line to authorize for TAKO_USER (optional)
@@ -72,7 +70,6 @@ TAKO_PUBLIC_PORT_ARGS=""
 TAKO_SERVER_CAPABILITIES="cap_net_bind_service,cap_setuid,cap_setgid,cap_kill"
 TAKO_SERVER_INSTALL_REFRESH_HELPER="/usr/local/bin/tako-server-install-refresh"
 TAKO_SERVER_SERVICE_HELPER="/usr/local/bin/tako-server-service"
-TAKO_MANAGEMENT_AUTH_KEYS="$TAKO_HOME/management-authorized-keys"
 
 need_cmd() { command -v "$1" >/dev/null 2>&1; }
 
@@ -203,64 +200,6 @@ is_enabled() {
 
 # Shared by installation and the root-owned recovery helper. Accept only an
 # address reported by the selected local agent, never an arbitrary private IP.
-vpn_functions() {
-  cat <<'VPN_EOF'
-valid_management_ip() {
-  case "$1" in
-    *:*)
-      printf '%s\n' "$1" | awk -F: '
-        {
-          first = tolower($1)
-          if (length(first) != 4 || (substr(first, 1, 2) != "fc" && substr(first, 1, 2) != "fd")) exit 1
-          value = $0
-          compressed = sub(/::/, ":", value)
-          if (value ~ /::/ || (!compressed && NF != 8)) exit 1
-          groups = 0
-          for (i = 1; i <= NF; i++) {
-            if ($i == "") continue
-            if ($i !~ /^[a-fA-F0-9]+$/ || length($i) > 4) exit 1
-            groups++
-          }
-          if (compressed && groups >= 8) exit 1
-          if (!compressed && groups != 8) exit 1
-        }
-      '
-      ;;
-    *)
-      printf '%s\n' "$1" | awk -F. '
-        NF == 4 {
-          for (i = 1; i <= 4; i++) {
-            if ($i !~ /^[0-9]+$/ || $i < 0 || $i > 255) exit 1
-          }
-          if ($1 == 10 || ($1 == 172 && $2 >= 16 && $2 <= 31) ||
-              ($1 == 192 && $2 == 168) || ($1 == 100 && $2 >= 64 && $2 <= 127)) exit 0
-        }
-        { exit 1 }
-      '
-      ;;
-  esac
-}
-
-detect_management_ip() {
-  provider="$1"
-  preferred="${2:-}"
-  case "$provider" in
-    native)
-      addresses="$(/usr/local/libexec/tako/native-address "$preferred" 2>/dev/null)" || return 1
-      ;;
-    *) echo "error: only native Tako networking is supported; enroll with tako network server add --network <network>" >&2; return 1 ;;
-  esac
-  for address in $addresses; do
-    if valid_management_ip "$address" && { [ -z "$preferred" ] || [ "$address" = "$preferred" ]; }; then
-      printf '%s\n' "$address"
-      return 0
-    fi
-  done
-  return 1
-}
-VPN_EOF
-}
-eval "$(vpn_functions)"
 
 configure_management_http() {
   saved_vpn=native
@@ -278,9 +217,9 @@ configure_management_http() {
   if [ -z "$preferred_management_host" ] && [ "$TAKO_VPN" = "$saved_vpn" ]; then
     preferred_management_host="$(existing_service_arg_value --management-host || true)"
   fi
-  TAKO_MANAGEMENT_HOST="$(detect_management_ip "$TAKO_VPN" "$preferred_management_host" || true)"
-  if [ -z "$TAKO_MANAGEMENT_HOST" ] && [ -z "$requested_management_host" ]; then
-    TAKO_MANAGEMENT_HOST="$(detect_management_ip "$TAKO_VPN" || true)"
+  TAKO_MANAGEMENT_HOST="$(/usr/local/libexec/tako/tako-network-helper --native-address "$preferred_management_host" 2>/dev/null || true)"
+  if [ -z "$TAKO_MANAGEMENT_HOST" ] && [ -z "$requested_management_host" ] && [ -n "$preferred_management_host" ]; then
+    TAKO_MANAGEMENT_HOST="$(/usr/local/libexec/tako/tako-network-helper --native-address "" 2>/dev/null || true)"
   fi
   if [ -n "$requested_management_host" ] && [ -z "$TAKO_MANAGEMENT_HOST" ]; then
     echo "error: TAKO_MANAGEMENT_HOST must be an address assigned to this server by $TAKO_VPN." >&2
@@ -574,7 +513,7 @@ systemctl enable --now tako-network-agent.service
 # Give the listener time to finish its response and the agent time to apply
 # the signed network membership. The helper verifies the assigned address.
 count=0
-while systemctl is-active --quiet tako-pairing.service || ! /usr/local/libexec/tako/native-address >/dev/null; do
+while systemctl is-active --quiet tako-pairing.service || ! /usr/local/libexec/tako/tako-network-helper --native-address "" >/dev/null; do
   count=$((count + 1))
   if [ "$count" -ge 30 ]; then
     echo 'error: enrollment is saved. Check tako-pairing and tako-network-agent service status.' >&2
@@ -603,49 +542,15 @@ issue_pairing_token() {
   case "$address" in *:*) address="[$address]";; esac
   endpoint="${TAKO_PAIRING_ENDPOINT:-$address:$TAKO_HTTPS_PORT}"
   wg_endpoint="${TAKO_WIREGUARD_ENDPOINT:-$address:51820}"
-  set -- runuser -u "$TAKO_USER" -- /usr/local/bin/tako-server pairing issue \
-    --data-dir "$TAKO_HOME" --endpoint "$endpoint" --wireguard-endpoint "$wg_endpoint" \
+  set -- --data-dir "$TAKO_HOME" --endpoint "$endpoint" --wireguard-endpoint "$wg_endpoint" \
     --https-port "${TAKO_ADVERTISED_HTTPS_PORT:-$TAKO_HTTPS_PORT}" --listen-port "$TAKO_HTTPS_PORT" --ssh-port "${TAKO_SSH_PORT:-22}"
   if [ -n "${TAKO_PAIRING_TOKEN_FILE:-}" ]; then
     # Drop privileges for the issuer. Only this root process opens the
     # destination, with exclusive creation relative to a verified directory.
-    python3 -I - "$TAKO_PAIRING_TOKEN_FILE" "$@" --token-only <<'PAIR_FILE'
-import os
-from pathlib import Path
-import subprocess
-import sys
-
-path = Path(sys.argv[1])
-if not path.is_absolute() or '..' in path.parts or not path.name:
-    raise SystemExit('error: use an absolute path for the new token file')
-directory = os.open('/', os.O_DIRECTORY)
-try:
-    for part in path.parts[1:-1]:
-        child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-        os.close(directory)
-        directory = child
-        st = os.fstat(directory)
-        if st.st_uid != 0 or st.st_mode & 0o022:
-            raise SystemExit('error: token file requires a root-owned directory without group or other write access')
-    fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
-    try:
-        with os.fdopen(fd, 'wb') as stream:
-            subprocess.run(sys.argv[2:], stdout=stream, check=True)
-            os.fsync(stream.fileno())
-            if not stream.tell():
-                raise ValueError('no token issued')
-        os.fsync(directory)
-    except BaseException:
-        os.unlink(path.name, dir_fd=directory)
-        raise SystemExit('error: failed to write the pairing token')
-except OSError:
-    raise SystemExit('error: provide a new file in an existing root-owned directory') from None
-finally:
-    os.close(directory)
-PAIR_FILE
+    /usr/local/libexec/tako/tako-network-helper --pairing-file "$TAKO_PAIRING_TOKEN_FILE" "$@"
     echo 'OK wrote the one-time pairing token to the protected handoff file'
   else
-    "$@" > /dev/tty
+    runuser -u "$TAKO_USER" -- /usr/local/bin/tako-server pairing issue "$@" > /dev/tty
   fi
 }
 
@@ -659,12 +564,13 @@ can_handoff_pairing_token() {
 can_rotate_installed_token() {
   [ "$SERVICE_MANAGER" = systemd ] && is_enabled "$TAKO_RESTART_SERVICE" &&
     [ "$TAKO_USER:$TAKO_HOME" = tako:/opt/tako ] && can_handoff_pairing_token &&
-    [ -z "${TAKO_SERVER_URL:-}$TAKO_DOWNLOAD_BASE_URL$TAKO_HTTP_PORT$TAKO_HTTPS_PORT${TAKO_SSH_PUBKEY:-}$TAKO_VPN$TAKO_MANAGEMENT_HOST${TAKO_SERVER_NAME:-}${TAKO_NETWORK_HELPER_SOURCE:-}" ] &&
+    [ -z "${TAKO_SERVER_URL:-}$TAKO_DOWNLOAD_BASE_URL$TAKO_HTTP_PORT$TAKO_HTTPS_PORT${TAKO_SSH_PUBKEY:-}$TAKO_VPN$TAKO_MANAGEMENT_HOST${TAKO_SERVER_NAME:-}" ] &&
     [ "$TAKO_RELEASE_TAG:$TAKO_REPO_OWNER/$TAKO_REPO_NAME" = latest:tako-sh/tako ] &&
     [ -f "$TAKO_HOME/pairing-state.json" ] &&
     systemctl is-active --quiet tako-pairing.service &&
     systemctl is-active --quiet tako-pairing-complete.path &&
     systemctl is-enabled --quiet tako-pairing-complete.path &&
+    grep -q "  /usr/local/libexec/tako/tako-network-helper$" /usr/local/libexec/tako/installed-pairing.sha256 2>/dev/null &&
     sha256sum --check --status /usr/local/libexec/tako/installed-pairing.sha256 2>/dev/null
 }
 
@@ -708,13 +614,6 @@ EOF
   printf '%s\n' "$TAKO_VPN" > "$helper_dir/vpn-provider"
   chown root:root "$helper_dir/vpn-provider"
   chmod 0644 "$helper_dir/vpn-provider"
-  {
-    printf '#!/bin/sh\nset -eu\n'
-    vpn_functions
-    printf 'detect_management_ip "$@"\n'
-  } > "$helper_dir/vpn-address"
-  chown root:root "$helper_dir/vpn-address"
-  chmod 0755 "$helper_dir/vpn-address"
   cat > "$TAKO_SERVER_INSTALL_REFRESH_HELPER" <<'EOF'
 #!/bin/sh
 set -eu
@@ -844,10 +743,17 @@ case "$action" in
     exit 0
     ;;
   configure)
-    [ "$saved_vpn" = "$4" ] || { echo "error: server uses $saved_vpn; reinstall as administrator to change its VPN provider" >&2; exit 1; }
-    management_host="$(/usr/local/libexec/tako/vpn-address "$saved_vpn" "${5:-}")" || {
+    [ "$saved_vpn" = native ] && [ "$saved_vpn" = "$4" ] || { echo "error: server uses $saved_vpn; reinstall as administrator to change its VPN provider" >&2; exit 1; }
+    management_host="$(/usr/local/libexec/tako/tako-network-helper --native-address "${5:-}")" || {
       echo "error: connect this server to $saved_vpn before starting tako-server" >&2; exit 1;
     }
+    # The helper validates the assigned ULA. Keep its output safe for sed
+    # even if the installed helper is stale or prints an extra diagnostic.
+    case "$management_host" in
+      *[!0-9a-f:]*) exit 1 ;;
+      fc??:*|fd??:*) ;;
+      *) exit 1 ;;
+    esac
     for service_file in /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service; do
       [ -f "$service_file" ] || continue
       if [ "$service_file" != /etc/systemd/system/tako-server-standby.service ]; then
@@ -927,22 +833,10 @@ case "$action" in
     # An isolated link still owns its UDP port after the agent stops. Remove
     # only networks recorded by the root helper, even if node data is missing.
     if [ -e /var/lib/tako-network-helper/state.json ]; then
-      /usr/bin/python3 -I - <<'RESET_NETWORKS'
-import importlib.util
-import json
-import sys
-
-spec = importlib.util.spec_from_file_location('network', '/usr/local/libexec/tako/tako-network-helper.py')
-network = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(network)
-try:
-    with network.directory(network.STATE) as fd:
-        owned = json.loads(network.read_file(fd, 'state.json'))['networks']
-    for ident in owned:
-        network.operation([ident, 'remove'])
-except Exception:
-    sys.exit('error: unable to remove Tako-owned host networking; correct the host state and retry reset')
-RESET_NETWORKS
+      /usr/local/libexec/tako/tako-network-helper --reset || {
+        echo 'error: unable to remove Tako-owned host networking. Correct the host state and retry reset.' >&2
+        exit 1
+      }
     fi
     if [ "$action" = implode ]; then
       rm -f /etc/systemd/system/tako-server.service \
@@ -1104,129 +998,22 @@ install_native_network() {
     exit 1
   }
   if need_cmd pacman; then
-    install_pkgs wireguard-tools iproute2 nftables python openssh
+    install_pkgs wireguard-tools iproute2 nftables openssh
   elif need_cmd apt-get || need_cmd zypper; then
-    install_pkgs wireguard-tools iproute2 nftables python3 openssh-server
+    install_pkgs wireguard-tools iproute2 nftables openssh-server
   else
-    install_pkgs wireguard-tools iproute nftables python3 openssh-server
+    install_pkgs wireguard-tools iproute nftables openssh-server
   fi
-  for native_command in wg ip nft python3; do
+  for native_command in wg ip nft; do
     need_cmd "$native_command" || { echo "error: missing $native_command" >&2; exit 1; }
   done
 
-  native_source="${TAKO_NETWORK_HELPER_SOURCE:-}"
-  if [ -n "$native_source" ]; then
-    [ -f "$native_source" ] && [ ! -L "$native_source" ] || {
-      echo 'error: native helper source must be a regular local file' >&2; exit 1;
-    }
-    native_expected="${TAKO_NETWORK_HELPER_SHA256:-}"
-    case "$native_expected" in
-      ''|*[!0-9a-f]*) echo 'error: native helper requires an explicit SHA256' >&2; exit 1 ;;
-    esac
-    [ "${#native_expected}" -eq 64 ] || { echo 'error: invalid helper SHA256' >&2; exit 1; }
-    cp "$native_source" "$tmp_extract/native-helper.py"
-    native_source="$tmp_extract/native-helper.py"
-  else
-    native_expected="dca5957bb69812d72be65be2c6f9a9adc74e4c8b392479f37fbd065698d657f1"
-    native_source="$tmp_extract/scripts/tako-network-helper.py"
-    if [ ! -f "$native_source" ] || [ -L "$native_source" ]; then
-      native_source="$tmp_extract/native-helper.py"
-      download_file "https://raw.githubusercontent.com/$TAKO_REPO_OWNER/$TAKO_REPO_NAME/$TAKO_RELEASE_TAG/scripts/tako-network-helper.py" "$native_source"
-    fi
-  fi
-  native_actual="$(sha256sum "$native_source" | awk '{print $1}')"
-  [ "$native_actual" = "$native_expected" ] || { echo 'error: native helper checksum mismatch' >&2; exit 1; }
-
-  # Validate the desired-state, root-state, and network SSH directories without following links.
-  python3 -I - <<'PY'
-import os
-import pwd
-uid = pwd.getpwnam('tako').pw_uid
-gid = pwd.getpwnam('tako').pw_gid
-for path in ('/opt/tako/networks', '/var/lib/tako-network-helper',
-             '/etc/ssh/tako-network', '/etc/wireguard/tako'):
-    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in path.split('/')[1:]:
-            try:
-                os.mkdir(part, 0o755, dir_fd=fd)
-            except FileExistsError:
-                pass
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = child
-            info = os.fstat(fd)
-            allowed = (0, uid) if path == '/opt/tako/networks' else (0,)
-            if info.st_uid not in allowed or info.st_mode & 0o022:
-                raise SystemExit('error: unsafe network directory')
-        os.fchown(fd, uid if path == '/opt/tako/networks' else 0,
-                  gid if path == '/opt/tako/networks' else 0)
-        os.fchmod(fd, 0o755 if path == '/etc/ssh/tako-network' else 0o700)
-    finally:
-        os.close(fd)
-PY
-  install -m 0644 "$native_source" /usr/local/libexec/tako/tako-network-helper.py
-  cat > /usr/local/libexec/tako/tako-network-helper <<'EOF'
-#!/bin/sh
-exec /usr/bin/python3 -I /usr/local/libexec/tako/tako-network-helper.py "$@"
-EOF
-  chmod 0755 /usr/local/libexec/tako/tako-network-helper
-  chown root:root /usr/local/libexec/tako/tako-network-helper /usr/local/libexec/tako/tako-network-helper.py
-  cat > /usr/local/libexec/tako/native-address <<'EOF'
-#!/usr/bin/python3 -I
-import importlib.util
-import json
-import sys
-spec = importlib.util.spec_from_file_location('network', '/usr/local/libexec/tako/tako-network-helper.py')
-network = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(network)
-try:
-    with network.directory(network.STATE) as fd:
-        state = json.loads(network.read_file(fd, 'state.json'))
-    host = network.Host(network.Runner(), state, None, None)
-    candidates = []
-    for ident, config in state['networks'].items():
-        desired = network.read_desired(ident)
-        link = host.owned_link(ident)
-        if not link or 'UP' not in link.get('flags', []):
-            continue
-        value = desired['address'].split('/')[0]
-        if config['address'] != desired['address']:
-            continue
-        addresses = json.loads(host.runner.run('ip', '-j', '-6', 'address', 'show', 'dev', network.interface(ident)))
-        if any(a.get('local') == value and a.get('prefixlen') == 128
-               for entry in addresses for a in entry.get('addr_info', [])):
-            candidates.append(value)
-    preferred = sys.argv[1] if len(sys.argv) == 2 else ''
-    if preferred:
-        candidates = [value for value in candidates if value == preferred]
-    if len(candidates) != 1:
-        raise ValueError('ambiguous or unavailable native management address')
-    print(candidates[0])
-except (OSError, ValueError, KeyError, network.Rejected):
-    sys.exit(1)
-EOF
-  chown root:root /usr/local/libexec/tako/native-address
-  chmod 0755 /usr/local/libexec/tako/native-address
-
-  mkdir -p /etc/ssh/sshd_config.d /etc/systemd/system
-  cat > /usr/local/libexec/tako/network-authorized-keys <<'EOF'
-#!/usr/bin/python3 -I
-import importlib.util
-import sys
-if sys.argv[1:] != ['tako']:
-    sys.exit(1)
-spec = importlib.util.spec_from_file_location('network', '/usr/local/libexec/tako/tako-network-helper.py')
-network = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(network)
-try:
-    with network.directory(network.SSH) as fd:
-        sys.stdout.write(network.read_file(fd, 'authorized_keys', private=False))
-except (OSError, ValueError, network.Rejected):
-    sys.exit(1)
-EOF
-  chown root:root /usr/local/libexec/tako/network-authorized-keys
-  chmod 0755 /usr/local/libexec/tako/network-authorized-keys
+  # The verified server archive supplies both binaries. Use rename so an
+  # active socket service can finish with its current executable.
+  helper=/usr/local/libexec/tako/tako-network-helper
+  install -o root -g root -m 0755 "$tmp_extract/tako-network-helper" "$helper.new"
+  mv -f "$helper.new" "$helper"
+  mkdir -p /etc/ssh/sshd_config.d /etc/systemd/system /run/sshd
   if is_enabled "$TAKO_RESTART_SERVICE"; then
     ensure_pairing_host_key /etc/ssh/ssh_host_ed25519_key
   fi
@@ -1235,130 +1022,7 @@ EOF
     validation_key="$tmp_extract/sshd-validation"
     ssh-keygen -q -t ed25519 -N '' -f "$validation_key"
   fi
-  TAKO_SSH_VALIDATION_KEY="$validation_key" python3 -I - <<'SSH_POLICY_PY'
-import glob
-import os
-from pathlib import Path
-import re
-import secrets
-import shlex
-import stat
-import subprocess
-
-ssh_dir = Path('/etc/ssh')
-config_path = ssh_dir / 'sshd_config'
-policy_path = ssh_dir / 'sshd_config.d/00-tako-network.conf'
-policy = '''Match User tako
-    AuthorizedKeysCommand /usr/local/libexec/tako/network-authorized-keys %u
-    AuthorizedKeysCommandUser tako
-Match all
-'''
-
-
-def read_config(path, *, included=False):
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    if included:
-        # Distributions such as AlmaLinux symlink their SSH crypto policy.
-        # Only follow administrator-owned links while inspecting includes;
-        # files we rewrite must remain regular files, checked without following.
-        link = path.lstat()
-        if stat.S_ISLNK(link.st_mode):
-            if link.st_uid != os.geteuid():
-                raise SystemExit('error: unsafe SSH configuration symlink')
-            flags &= ~os.O_NOFOLLOW
-    fd = os.open(path, flags)
-    with os.fdopen(fd, 'rb') as stream:
-        info = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(info.st_mode) or (not included and info.st_nlink != 1)
-                or info.st_uid != os.geteuid() or info.st_mode & 0o022):
-            raise SystemExit(f'error: unsafe SSH configuration file: {path}')
-        content = stream.read(1024 * 1024 + 1)
-        if len(content) > 1024 * 1024:
-            raise SystemExit('error: SSH configuration too large')
-        return content.decode(), stat.S_IMODE(info.st_mode)
-
-
-try:
-    old_policy, policy_mode = read_config(policy_path)
-except FileNotFoundError:
-    old_policy, policy_mode = None, 0o644
-if old_policy is not None and old_policy != policy and not re.fullmatch(
-        r'Match User tako\n    AuthorizedKeysFile [^\n]* /etc/ssh/tako-network/authorized_keys\nMatch all\n', old_policy):
-    raise SystemExit('error: refusing to replace an administrator-owned network SSH policy')
-
-seen = set()
-
-def inspect(path):
-    if path == policy_path or path in seen:
-        return
-    if len(seen) >= 256:
-        raise SystemExit('error: too many SSH configuration includes')
-    seen.add(path)
-    text, _ = read_config(path, included=path != config_path)
-    for line in text.splitlines():
-        if not line.strip() or line.lstrip().startswith('#'):
-            continue
-        match = re.fullmatch(r'\s*([A-Za-z][A-Za-z0-9]*)\s*(?:=\s*)?(.*)', line)
-        if not match:
-            raise SystemExit('error: unsupported SSH configuration syntax')
-        keyword, raw = match.groups()
-        arguments = shlex.split(raw, comments=True)
-        if keyword.lower() == 'authorizedkeyscommand' and arguments != ['none']:
-            raise SystemExit('error: existing AuthorizedKeysCommand requires administrator integration')
-        if keyword.lower() == 'include':
-            for pattern in arguments:
-                if not os.path.isabs(pattern):
-                    pattern = str(ssh_dir / pattern)
-                for included in sorted(glob.glob(pattern)):
-                    inspect(Path(included))
-
-
-inspect(config_path)
-original, config_mode = read_config(config_path)
-include = f'Include {policy_path}\n'
-updated = original if original.startswith(include) else include + original
-
-
-def replace(path, text, mode):
-    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    temporary = '.tako-ssh-' + secrets.token_hex(16)
-    try:
-        info = os.fstat(parent)
-        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-            raise SystemExit('error: unsafe SSH configuration directory')
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=parent)
-        with os.fdopen(fd, 'w') as stream:
-            os.fchmod(stream.fileno(), mode)
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.rename(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
-        os.fsync(parent)
-    finally:
-        try:
-            os.unlink(temporary, dir_fd=parent)
-        except FileNotFoundError:
-            pass
-        os.close(parent)
-
-
-try:
-    replace(policy_path, policy, policy_mode)
-    replace(config_path, updated, config_mode)
-    command = ['/usr/sbin/sshd', '-t']
-    if validation_key := os.environ.get('TAKO_SSH_VALIDATION_KEY'):
-        command.extend(['-h', validation_key])
-    result = subprocess.run(command, capture_output=True)
-    if result.returncode:
-        raise RuntimeError('sshd validation failed')
-except Exception:
-    replace(config_path, original, config_mode)
-    if old_policy is None:
-        policy_path.unlink(missing_ok=True)
-    else:
-        replace(policy_path, old_policy, policy_mode)
-    raise SystemExit('error: SSH configuration validation failed; original policy restored') from None
-SSH_POLICY_PY
+  "$helper" --setup "$validation_key"
   if [ "$SERVICE_MANAGER" = systemd ]; then
     if systemctl is-active --quiet ssh; then systemctl reload ssh; fi
     if systemctl is-active --quiet sshd; then systemctl reload sshd; fi
@@ -1382,7 +1046,7 @@ Description=Tako privileged network reconciler
 Requires=tako-network-helper.socket
 After=tako-network-helper.socket
 [Service]
-ExecStart=/usr/bin/python3 -I /usr/local/libexec/tako/tako-network-helper.py --serve
+ExecStart=/usr/local/libexec/tako/tako-network-helper --serve
 User=root
 Group=root
 NoNewPrivileges=true
@@ -1455,6 +1119,9 @@ After=tako-network.target'
     fi
     systemctl enable tako-network-agent.service
   fi
+  # Retire the old entry points only after SSH and systemd have switched.
+  rm -f "$helper.py" /usr/local/libexec/tako/native-address \
+    /usr/local/libexec/tako/vpn-address /usr/local/libexec/tako/network-authorized-keys
   # The running agent owns peer grants. With the agent stopped, restore only the link.
   if [ "$SERVICE_MANAGER" = systemd ] && ! systemctl is-active --quiet tako-network-agent.service; then
     for desired_file in /opt/tako/networks/*/desired.json; do
@@ -1662,20 +1329,6 @@ verify_tako_server_runtime_deps() {
   fi
 }
 
-tako_home_dir() {
-  _home=""
-  if need_cmd getent; then
-    _home="$(getent passwd "$TAKO_USER" 2>/dev/null | awk -F: '{print $6}' || true)"
-  fi
-  if [ -z "$_home" ]; then
-    _home="$(awk -F: -v u="$TAKO_USER" '$1==u {print $6}' /etc/passwd 2>/dev/null || true)"
-  fi
-  if [ -z "$_home" ]; then
-    _home="/home/$TAKO_USER"
-  fi
-  printf '%s' "$_home"
-}
-
 detect_libc() {
   if need_cmd ldd; then
     ldd_out="$(ldd --version 2>&1 || true)"
@@ -1799,9 +1452,6 @@ fi
 if ! need_cmd zstd; then
   install_pkgs zstd
 fi
-if ! need_cmd python3; then
-  if need_cmd pacman; then install_pkgs python; else install_pkgs python3; fi
-fi
 ensure_nc
 install_oci_runtime
 
@@ -1826,100 +1476,91 @@ case "$download_url" in
     ;;
 esac
 
-# BEGIN GENERATED RELEASE VERIFIER
-verify_release_checksum() {
+# Verify both signatures with the host's OpenSSL before extracting any code.
+verify_release_checksum() (
   manifest="$1" rsa_signature="$2" pq_signature="$3" artifact="$4"
-  python3 -I - "$manifest" "$rsa_signature" "$pq_signature" "$artifact" <<'TAKO_RELEASE_VERIFIER_PY'
-#!/usr/bin/env python3
-"""Verify release checksums with both independent RSA and ML-DSA-65 roots.
-
-Embedded in the standalone installers by build-server-installer.py. PyCryptodome
-4.2.0 uses mldsa-native; its wheel is SHA-256 pinned before any code is loaded.
-Nothing is installed into the user's Python environment. Initial trust is the
-installer itself, just as the installed CLI embeds these same public roots.
-"""
-import hashlib
-import io
-import platform
-import re
-import sys
-import tempfile
-import urllib.request
-import zipfile
-from pathlib import Path
-
-RSA_PEM = '-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAuSti08sNCTG7S1oGDSB3\nvThbzAfQQzGq+wQjVkjN1VEPFk21eWqYMEAN2jU3FhTZDrsfl5iEMv1NsE6bimjd\nLN3UtdvqnxdF08wlCmbu4tO7thJE4CNY1uY4qHjI1aqBSozJ92x8vkel1DZKUxG0\naK1YdrP0bqbuikK8f5wFgMGPO0sfSH5FKH7N0SseEoMZt1bGh7bL8G2EEDo91uEb\nw0OcbZGhZ/G3Kbv9dBQAS16eEgH/d0ssruPjdsQbFD+hnywgiqC8lOro1cmr1bBN\nd+Q7l60r6e3Y4kmH3OCqRzmIcKnv+6Piot9YHqMxptd6BuiE6x72w9j2loOLnB5j\nytknLq3YykchWrbwLYqVspjN6FcqPZgI6bIEhsaFLRD6tjTqYBmEHcpLk//26p7a\n1/r22DyKdHO3/GS0L2sYVKkD/7R9N5QfnRd3erbx7je0pzDDe/x31h4X7vGgjCTy\nxm4tDiIHBg92bd3+ag9qnvulBH1uEb2i+grxFYefUkKpAgMBAAE=\n-----END PUBLIC KEY-----\n'
-MLDSA_PEM = '-----BEGIN PUBLIC KEY-----\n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\nCA0zE5yl\n-----END PUBLIC KEY-----\n'
-WHEELS = {'linux-x86_64': ('https://files.pythonhosted.org/packages/18/88/33df6b1176b63aed427745696d88ed38f7877104cf0f6004ee9ad600f897/pycryptodome-4.2.0-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl', '76777686de3a354c41710727988c2284448d5db9bd82e5ddb9a9b6710d17d9df'), 'linux-aarch64': ('https://files.pythonhosted.org/packages/1a/82/693940a8e4a20c3db91050480429daf39c818be3c7ec59f992ded4567ce6/pycryptodome-4.2.0-cp39-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl', 'f6f30a457bd83a3074747d11bcb95375397a2e9b9a6b9179ab001e0cdd8ed0c5'), 'darwin': ('https://files.pythonhosted.org/packages/41/4c/954a9a1451f7bcc89d66db39bf6499ef5701e8ff35b6c898c659a7ec8546/pycryptodome-4.2.0-cp39-abi3-macosx_10_9_universal2.whl', '3e430168f767ecec60c1f850df4abbd0b9f94786b9cc8041a00e976f6d5190c6')}
-
-
-def read_bounded(path, limit):
-    with open(path, 'rb') as stream:
-        data = stream.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError('release verification input too large')
-    return data
-
-
-def load_crypto(directory):
-    if sys.version_info < (3, 9) or sys.implementation.name != 'cpython':
-        raise ValueError('release verification requires CPython 3.9 or newer')
-    machine = {'arm64': 'aarch64', 'AMD64': 'x86_64'}.get(platform.machine(), platform.machine())
-    target = 'darwin' if sys.platform == 'darwin' else f'{sys.platform}-{machine}'
-    if target not in WHEELS:
-        raise ValueError('release verification is unavailable for this platform')
-    url, expected = WHEELS[target]
-    with urllib.request.urlopen(url, timeout=30) as response:
-        wheel = response.read(4 * 1024 * 1024 + 1)
-    if hashlib.sha256(wheel).hexdigest() != expected:
-        raise ValueError('release verifier dependency checksum mismatch')
-    with zipfile.ZipFile(io.BytesIO(wheel)) as archive:
-        archive.extractall(directory)
-    # The callers run with -I. Never import an ambient Crypto installation.
-    sys.path.insert(0, str(directory))
-
-
-def verify(manifest, rsa_signature, pq_signature, name, rsa_pem=RSA_PEM, pq_pem=MLDSA_PEM):
-    from Crypto.Hash import SHA256
-    from Crypto.PublicKey import RSA, MLDSA
-    from Crypto.Signature import pkcs1_15, mldsa
-    if len(manifest) > 65536 or len(rsa_signature) != 384 or len(pq_signature) != 3309:
-        raise ValueError('invalid release signature or manifest size')
-    pkcs1_15.new(RSA.import_key(rsa_pem)).verify(SHA256.new(manifest), rsa_signature)
-    key = MLDSA.import_key(pq_pem)
-    if key.param_set != MLDSA.ML_DSA_65:
-        raise ValueError('wrong release signature algorithm')
-    mldsa.new(key).verify(manifest, pq_signature)
-    entries = {}
-    for line in manifest.decode('ascii').splitlines():
-        match = re.fullmatch(r'([0-9a-f]{64})  ([a-zA-Z0-9._-]+)', line)
-        if not match or match[2] in entries:
-            raise ValueError('invalid or duplicate release checksum entry')
-        entries[match[2]] = match[1]
-    if name not in entries:
-        raise ValueError('release checksum does not name the requested artifact')
-    return entries[name]
-
-
-def main():
-    if len(sys.argv) != 5:
-        raise ValueError('expected checksum, RSA signature, ML-DSA signature and artifact name')
-    manifest, rsa, pq, name = sys.argv[1:]
-    with tempfile.TemporaryDirectory(prefix='tako-verify-') as directory:
-        load_crypto(Path(directory))
-        print(verify(read_bounded(manifest, 65536), read_bounded(rsa, 384),
-                     read_bounded(pq, 3309), name))
-
-
-if __name__ == '__main__':
-    try:
-        main()
-    except Exception as error:
-        print(f'error: release signature verification failed: {error}', file=sys.stderr)
-        sys.exit(1)
-TAKO_RELEASE_VERIFIER_PY
-}
-# END GENERATED RELEASE VERIFIER
+  export LC_ALL=C
+  [ "$(wc -c < "$manifest")" -le 65536 ] &&
+    [ "$(wc -c < "$rsa_signature")" -eq 384 ] &&
+    [ "$(wc -c < "$pq_signature")" -eq 3309 ] || {
+      echo 'error: invalid release signature or manifest size' >&2
+      exit 1
+    }
+  cat > "$tmp_extract/rsa.pem" <<'RSA_PEM'
+-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAuSti08sNCTG7S1oGDSB3
+vThbzAfQQzGq+wQjVkjN1VEPFk21eWqYMEAN2jU3FhTZDrsfl5iEMv1NsE6bimjd
+LN3UtdvqnxdF08wlCmbu4tO7thJE4CNY1uY4qHjI1aqBSozJ92x8vkel1DZKUxG0
+aK1YdrP0bqbuikK8f5wFgMGPO0sfSH5FKH7N0SseEoMZt1bGh7bL8G2EEDo91uEb
+w0OcbZGhZ/G3Kbv9dBQAS16eEgH/d0ssruPjdsQbFD+hnywgiqC8lOro1cmr1bBN
+d+Q7l60r6e3Y4kmH3OCqRzmIcKnv+6Piot9YHqMxptd6BuiE6x72w9j2loOLnB5j
+ytknLq3YykchWrbwLYqVspjN6FcqPZgI6bIEhsaFLRD6tjTqYBmEHcpLk//26p7a
+1/r22DyKdHO3/GS0L2sYVKkD/7R9N5QfnRd3erbx7je0pzDDe/x31h4X7vGgjCTy
+xm4tDiIHBg92bd3+ag9qnvulBH1uEb2i+grxFYefUkKpAgMBAAE=
+-----END PUBLIC KEY-----
+RSA_PEM
+  cat > "$tmp_extract/ml-dsa-65.pem" <<'MLDSA_PEM'
+-----BEGIN PUBLIC KEY-----
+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
+CA0zE5yl
+-----END PUBLIC KEY-----
+MLDSA_PEM
+  openssl dgst -sha256 -verify "$tmp_extract/rsa.pem" -signature "$rsa_signature" "$manifest" >/dev/null &&
+    openssl pkeyutl -verify -pubin -inkey "$tmp_extract/ml-dsa-65.pem" -rawin -in "$manifest" -sigfile "$pq_signature" >/dev/null || {
+      echo 'error: release signature verification failed. Both RSA and ML-DSA-65 are required (OpenSSL 3.5+).' >&2
+      exit 1
+    }
+  ARTIFACT="$artifact" awk '
+    {
+      digest = substr($0, 1, 64)
+      name = substr($0, 67)
+      if (digest !~ /^[0-9a-f]+$/ || substr($0, 65, 2) != "  " ||
+          name !~ /^[a-zA-Z0-9._-]+$/ || seen[name]++) { invalid=1; exit }
+      if ("x" name == "x" ENVIRON["ARTIFACT"]) found=digest
+    }
+    END { if (invalid || length(found) != 64) exit 1; print found }
+  ' "$manifest" || { echo 'error: invalid manifest or missing release artifact' >&2; exit 1; }
+)
 sha_url="${download_url}.sha256"
 
 tmp_payload="$(mktemp)"
@@ -1934,6 +1575,7 @@ download_file "$sha_url" "$tmp_extract/checksum"
 case "$download_url" in
   file://*) expected_sha="$(awk 'NR == 1 {print $1}' "$tmp_extract/checksum")" ;;
   *)
+    if ! need_cmd openssl; then install_pkgs openssl; fi
     download_file "$sha_url.sig" "$tmp_extract/checksum.sig"
     download_file "$sha_url.ml-dsa-65.sig" "$tmp_extract/checksum.ml-dsa-65.sig"
     expected_sha="$(verify_release_checksum "$tmp_extract/checksum" "$tmp_extract/checksum.sig" "$tmp_extract/checksum.ml-dsa-65.sig" "${download_url##*/}")"
@@ -1965,11 +1607,13 @@ case "$download_url" in
     tar -xzf "$tmp_payload" -C "$tmp_extract"
     ;;
 esac
-tmp_bin="$(find "$tmp_extract" -type f -name tako-server | head -n 1 || true)"
-if [ -z "$tmp_bin" ]; then
-  echo "error: archive did not contain a tako-server binary" >&2
-  exit 1
-fi
+for binary in tako-server tako-network-helper; do
+  [ -f "$tmp_extract/$binary" ] && [ ! -L "$tmp_extract/$binary" ] && [ -s "$tmp_extract/$binary" ] || {
+    echo "error: archive must contain a regular, nonempty $binary binary" >&2
+    exit 1
+  }
+done
+tmp_bin="$tmp_extract/tako-server"
 
 install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
 
@@ -2030,224 +1674,36 @@ validate_ssh_pubkey
 
 # Install authorized_keys for SSH and remote management (optional).
 if [ -n "${TAKO_SSH_PUBKEY:-}" ]; then
-  if ! need_cmd python3; then
-    if need_cmd pacman; then install_pkgs python; else install_pkgs python3; fi
-  fi
-  home_dir="$(tako_home_dir)"
-  TAKO_ENROLL_KEY="$TAKO_SSH_PUBKEY" python3 -I - "$TAKO_USER" "$TAKO_HOME" "$home_dir" <<'ENROLL_PY'
-import contextlib
-import fcntl
-import os
-from pathlib import Path
-import pwd
-import stat
-import sys
-
-user = pwd.getpwnam(sys.argv[1])
-key = os.environ['TAKO_ENROLL_KEY']
-if not key or '\n' in key or '\r' in key or len(key) > 16384:
-    raise SystemExit('error: enrollment requires one public key line')
-
-
-def check_directory(fd):
-    info = os.fstat(fd)
-    if info.st_uid not in (0, user.pw_uid) or info.st_mode & 0o022:
-        raise ValueError('unsafe directory')
-
-
-@contextlib.contextmanager
-def anchor(path):
-    if not Path(path).is_absolute() or '..' in Path(path).parts:
-        raise ValueError('invalid enrollment directory')
-    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in Path(path).parts[1:]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = child
-            check_directory(fd)
-        yield fd
-    finally:
-        os.close(fd)
-
-
-@contextlib.contextmanager
-def service_identity():
-    uid, gid = os.geteuid(), os.getegid()
-    try:
-        os.setegid(user.pw_gid)
-        os.seteuid(user.pw_uid)
-        yield
-    finally:
-        os.seteuid(uid)
-        os.setegid(gid)
-
-
-@contextlib.contextmanager
-def enrollment_file(parent, name):
-    flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
-    with service_identity():
-        try:
-            fd = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
-        except FileExistsError:
-            fd = os.open(name, flags, dir_fd=parent)
-    with os.fdopen(fd, 'r+b') as stream:
-        info = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != user.pw_uid or
-                info.st_mode & 0o022 or info.st_size > 1024 * 1024):
-            raise ValueError('unsafe enrollment file')
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        content = stream.read(1024 * 1024 + 1)
-        if len(content) > 1024 * 1024:
-            raise ValueError('enrollment file too large')
-        yield stream, content
-
-
-try:
-    with anchor(sys.argv[2]) as data, anchor(sys.argv[3]) as home:
-        with service_identity():
-            try:
-                os.mkdir('.ssh', 0o700, dir_fd=home)
-            except FileExistsError:
-                pass
-            ssh_fd = os.open('.ssh', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home)
-        try:
-            check_directory(ssh_fd)
-            if os.fstat(ssh_fd).st_uid != user.pw_uid:
-                raise ValueError('unexpected SSH directory owner')
-            with enrollment_file(data, 'management-authorized-keys') as management, enrollment_file(ssh_fd, 'authorized_keys') as ssh:
-                for stream, content in (management, ssh):
-                    os.fchmod(stream.fileno(), 0o600)
-                    os.fchown(stream.fileno(), user.pw_uid, user.pw_gid)
-                    encoded = key.encode()
-                    if encoded not in content.splitlines():
-                        if content and not content.endswith(b'\n'):
-                            stream.write(b'\n')
-                        stream.write(encoded + b'\n')
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.fchmod(ssh_fd, 0o700)
-                os.fchown(ssh_fd, user.pw_uid, user.pw_gid)
-        finally:
-            os.close(ssh_fd)
-except (OSError, ValueError):
-    raise SystemExit('error: unsafe or unavailable SSH enrollment files; existing files must belong to the service user') from None
-ENROLL_PY
+  printf '%s' "$TAKO_SSH_PUBKEY" | /usr/local/libexec/tako/tako-network-helper --enroll
   echo 'OK enrolled SSH and management key; existing keys retained'
 else
   echo 'No new SSH key supplied; existing SSH and management keys retained'
 fi
 
-# ── Server config (config.json) ──────────────────────────────────────
-# Stores server_name (metrics label).
-
-TAKO_CONFIG="$TAKO_HOME/config.json"
-
-# Read a field from config.json. Uses jq > python3 > sed fallback.
-config_get() {
-  local key="$1"
-  if [ ! -f "$TAKO_CONFIG" ]; then return; fi
-  if command -v jq >/dev/null 2>&1; then
-    jq -r ".$key // empty" "$TAKO_CONFIG" 2>/dev/null
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c "
-import json, sys, functools, operator
-d = json.load(open(sys.argv[1]))
-keys = sys.argv[2].split('.')
-try: v = functools.reduce(operator.getitem, keys, d)
-except (KeyError, TypeError): v = ''
-print(v if isinstance(v, str) and v else '')
-" "$TAKO_CONFIG" "$key" 2>/dev/null
-  else
-    # Flat keys only (e.g. server_name), not nested
-    sed -n 's/.*"'"$key"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TAKO_CONFIG" 2>/dev/null | head -1
-  fi
+run_tako_server() {
+  runuser -u "$TAKO_USER" -- /usr/local/bin/tako-server --data-dir "$TAKO_HOME" "$@"
 }
-
-# Write config.json from CONFIG_SERVER_NAME.
-# Preserve non-installer keys such as trusted_proxy when updating installer-owned fields.
-write_config() {
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "$TAKO_CONFIG" "$CONFIG_SERVER_NAME" <<'PY'
-import json
-import os
-import sys
-
-path, server_name = sys.argv[1:3]
-try:
-    with open(path) as fh:
-        data = json.load(fh)
-    if not isinstance(data, dict):
-        data = {}
-except (FileNotFoundError, json.JSONDecodeError):
-    data = {}
-
-if server_name:
-    data["server_name"] = server_name
-
-tmp = f"{path}.tmp"
-with open(tmp, "w") as fh:
-    json.dump(data, fh)
-    fh.write("\n")
-os.replace(tmp, path)
-PY
-  elif command -v jq >/dev/null 2>&1; then
-    local existing
-    existing="$(cat "$TAKO_CONFIG" 2>/dev/null || echo '{}')"
-    printf '%s\n' "$existing" | jq \
-      --arg server_name "$CONFIG_SERVER_NAME" \
-      'if $server_name != "" then .server_name = $server_name else . end' \
-      > "$TAKO_CONFIG.tmp"
-    mv "$TAKO_CONFIG.tmp" "$TAKO_CONFIG"
-  else
-    local json="{"
-    if [ -n "$CONFIG_SERVER_NAME" ]; then
-      json="${json}\"server_name\":\"$CONFIG_SERVER_NAME\""
-    fi
-    json="${json}}"
-    printf '%s\n' "$json" > "$TAKO_CONFIG"
-  fi
-  chown "$TAKO_USER":"$TAKO_USER" "$TAKO_CONFIG" 2>/dev/null || true
-  chmod 0644 "$TAKO_CONFIG"
-}
-
-CONFIG_SERVER_NAME=""
-if [ -f "$TAKO_CONFIG" ]; then
-  CONFIG_SERVER_NAME="$(config_get server_name)"
-fi
 
 configure_server_name() {
-  default_name="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo "")"
-
-  # Env var takes precedence
-  if [ -n "${TAKO_SERVER_NAME:-}" ]; then
-    CONFIG_SERVER_NAME="$TAKO_SERVER_NAME"
-    write_config
-    echo "OK server name set to '$CONFIG_SERVER_NAME'"
-    return
+  if [ -z "${TAKO_SERVER_NAME:-}" ]; then
+    existing="$(run_tako_server --server-name)"
+    if [ -n "$existing" ]; then
+      echo "OK server name already configured: $existing"
+      return
+    fi
+    if ! is_enabled "$TAKO_RESTART_SERVICE"; then
+      return
+    fi
+    TAKO_SERVER_NAME="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)"
   fi
-
-  # Preserve existing name on re-installs
-  if [ -n "$CONFIG_SERVER_NAME" ]; then
-    echo "OK server name already configured: $CONFIG_SERVER_NAME"
-    return
-  fi
-
-  if ! is_enabled "$TAKO_RESTART_SERVICE"; then
-    return
-  fi
-
-  TAKO_SERVER_NAME="$default_name"
 
   if [ -n "$TAKO_SERVER_NAME" ]; then
-    CONFIG_SERVER_NAME="$TAKO_SERVER_NAME"
-    write_config
-    echo "OK server name set to '$CONFIG_SERVER_NAME'"
+    run_tako_server --server-name="$TAKO_SERVER_NAME" >/dev/null
+    echo "OK server name set to '$TAKO_SERVER_NAME'"
   fi
 }
 
 configure_server_name
-
 configure_public_ports
 install_systemd_runtime_units() {
   tako_uid="$(id -u "$TAKO_USER")"
@@ -2263,29 +1719,32 @@ install_systemd_runtime_units() {
     chmod 0644 /usr/local/libexec/tako/runtime-linger-owner
   fi
 
-  cat > /usr/local/libexec/tako/enter-runtime <<'PY'
-#!/usr/bin/python3 -I
-import grp
-import os
-from pathlib import Path
-
-# Run as the service account only. The namespace owner announces readiness
-# after publishing its PID and bringing up the private network.
-root = Path(os.environ['XDG_RUNTIME_DIR']) / 'tako-oci'
-if os.geteuid() == 0 or root.is_symlink() or root.stat().st_uid != os.geteuid():
-    raise SystemExit('invalid Tako runtime directory')
-if (Path('/usr/local/libexec/tako/install-settings').is_file()
-        and grp.getgrnam('tako-app').gr_gid not in os.getgroups()):
-    raise SystemExit('The service account user manager must include the tako-app group')
-pid = int((root / 'owner.pid').read_text())
-if pid < 2 or Path(f'/proc/{pid}').stat().st_uid != os.geteuid():
-    raise SystemExit('invalid Tako namespace owner')
-for ns in ('user', 'net', 'mnt'):
-    if os.path.samefile(f'/proc/self/ns/{ns}', f'/proc/{pid}/ns/{ns}'):
-        raise SystemExit(f'namespace owner lacks a private {ns} namespace')
-os.execv(os.environ['TAKO_RUNTIME_NSENTER'], ['nsenter', '--target', str(pid), '--user', '--net', '--mount', '--preserve-credentials',
-                     '--', '/usr/local/bin/tako-server', 'runtime'])
-PY
+  cat > /usr/local/libexec/tako/enter-runtime <<'SH_ENTER'
+#!/bin/sh
+set -eu
+root="${XDG_RUNTIME_DIR:?}/tako-oci"
+uid="$(id -u)"
+[ "$uid" != 0 ] && [ -d "$root" ] && [ ! -L "$root" ] && [ "$(stat -c %u "$root")" = "$uid" ] ||
+  { echo 'invalid Tako runtime directory' >&2; exit 1; }
+if [ -f /usr/local/libexec/tako/install-settings ]; then
+  case " $(id -Gn) " in
+    *" tako-app "*) ;;
+    *) echo 'The service account user manager must include the tako-app group' >&2; exit 1 ;;
+  esac
+fi
+pid="$(cat "$root/owner.pid")"
+case "$pid" in ''|*[!0-9]*) exit 1 ;; esac
+[ "$pid" -ge 2 ] && [ "$(stat -c %u "/proc/$pid")" = "$uid" ] ||
+  { echo 'invalid Tako namespace owner' >&2; exit 1; }
+for ns in user net mnt; do
+  local_ns="$(readlink "/proc/self/ns/$ns")"
+  owner_ns="$(readlink "/proc/$pid/ns/$ns")"
+  [ "$local_ns" != "$owner_ns" ] ||
+    { echo "namespace owner lacks a private $ns namespace" >&2; exit 1; }
+done
+exec "$TAKO_RUNTIME_NSENTER" --target "$pid" --user --net --mount --preserve-credentials \
+  -- /usr/local/bin/tako-server runtime
+SH_ENTER
   cat > /usr/local/libexec/tako/check-runtime <<'SH_CHECK'
 #!/bin/sh
 set -eu
@@ -2460,7 +1919,7 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
   install_systemd_standby_unit
   install_systemd_pairing_units
   sha256sum /usr/local/bin/tako-server \
-    /usr/local/libexec/tako/tako-network-helper.py /usr/local/libexec/tako/complete-pairing \
+    /usr/local/libexec/tako/tako-network-helper /usr/local/libexec/tako/complete-pairing \
     /etc/systemd/system/tako-pairing.service /etc/systemd/system/tako-pairing-complete.service \
     /etc/systemd/system/tako-pairing-complete.path > /usr/local/libexec/tako/installed-pairing.sha256
 fi

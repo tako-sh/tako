@@ -1,6 +1,4 @@
-import hashlib
 import os
-import pwd
 import shutil
 from pathlib import Path
 import subprocess
@@ -12,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = (ROOT / 'scripts/install-tako-server.sh').read_text()
 HOST_KEY = SOURCE[SOURCE.index('ensure_pairing_host_key() ('):SOURCE.index('install_systemd_pairing_units() {')]
 NATIVE = HOST_KEY + SOURCE[SOURCE.index('install_native_network() {'):SOURCE.index('install_oci_runtime() {')]
-IS_ENABLED = SOURCE[SOURCE.index('is_enabled() {'):SOURCE.index('vpn_functions() {')]
+IS_ENABLED = SOURCE[SOURCE.index('is_enabled() {'):SOURCE.index('configure_management_http() {')]
 
 
 @unittest.skipUnless(shutil.which('ssh-keygen'), 'ssh-keygen is unavailable')
@@ -122,7 +120,7 @@ class ImageHostKeyTests(unittest.TestCase):
 
 
 class NativeInstallerTests(unittest.TestCase):
-    def install(self, *, provider='native', source=True, digest=True, packaged=None, download=False,
+    def install(self, *, provider='native',
                 manager='none', restart='0', prepared=False, agent_fails=False):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -131,25 +129,19 @@ class NativeInstallerTests(unittest.TestCase):
                           'var/lib/tako-network-helper', 'opt/tako/networks', 'extract/scripts'):
             (root / directory).mkdir(parents=True)
         (root / 'etc/ssh/sshd_config').write_text('Include /etc/ssh/sshd_config.d/*.conf\n')
-        payload = b'# local helper fixture\n'
-        local = root / 'source.py'
-        local.write_bytes(payload)
-        if packaged is not None:
-            (root / 'extract/scripts/tako-network-helper.py').write_bytes(packaged)
+        (root / 'extract/tako-network-helper').write_text('#!/bin/sh\n[ "$1" = --setup ]\n')
         if prepared:
             (root / 'opt/tako/native-network.json').write_text('{}\n')
         script = NATIVE
         # Relocate privileged paths; command fakes never alter this machine's services.
-        for prefix in ('/usr/local/', '/etc/', '/var/lib/', '/opt/tako/'):
+        for prefix in ('/usr/local/', '/etc/', '/var/lib/', '/opt/tako/', '/run/sshd'):
             script = script.replace(prefix, str(root) + prefix)
         script = script.replace('[ "$TAKO_USER:$TAKO_HOME" = tako:/opt/tako ]', '[ "$TAKO_USER" = tako ]')
-        script = script.replace('/usr/sbin/sshd', 'fake_sshd')
         result = subprocess.run(['sh', '-eu'], input=IS_ENABLED + '''
-need_cmd() { case "$1" in apt-get|wg|ip|nft|python3) return 0;; *) return 1;; esac; }
+need_cmd() { case "$1" in apt-get|wg|ip|nft) return 0;; *) return 1;; esac; }
 install_pkgs() { printf 'packages %s\\n' "$*"; }
-download_file() { [ "$TEST_DOWNLOAD" = 1 ] || return 1; cp "$TEST_HELPER" "$2"; }
+install() { shift 4; command install "$@"; }
 chown() { :; }
-python3() { cat >/dev/null; }
 id() { printf '1001\\n'; }
 systemctl() {
   printf '%s\\n' "$*" >> "$TEST_ROOT/systemctl.log"
@@ -158,33 +150,25 @@ systemctl() {
     restart) [ "$TEST_AGENT_FAILS" = 0 ] ;;
   esac
 }
-fake_sshd() {
-  [ "$1" != -T ] || printf 'authorizedkeysfile .ssh/authorized_keys /etc/admin-keys/tako %s/etc/ssh/tako-network/authorized_keys\\n' "$TEST_ROOT"
-}
 ''' + script + '\ninstall_native_network\n', text=True, capture_output=True, timeout=10,
             env={**os.environ, 'TEST_ROOT': str(root), 'TAKO_VPN': provider,
-                 'TEST_DOWNLOAD': '1' if download else '0',
-                 'TEST_HELPER': str(ROOT / 'scripts/tako-network-helper.py'),
-                 'TAKO_REPO_OWNER': 'tako-sh', 'TAKO_REPO_NAME': 'tako', 'TAKO_RELEASE_TAG': 'latest',
                  'TAKO_USER': 'tako', 'TAKO_HOME': '/opt/tako', 'SERVICE_MANAGER': manager,
                  'TAKO_RESTART_SERVICE': restart, 'TEST_AGENT_FAILS': '1' if agent_fails else '0',
-                 'tmp_extract': str(root / 'extract'),
-                 'TAKO_NETWORK_HELPER_SOURCE': str(local) if source else '',
-                 'TAKO_NETWORK_HELPER_SHA256': hashlib.sha256(payload).hexdigest() if digest else ''})
+                 'tmp_extract': str(root / 'extract')})
         return root, result
 
     def test_bootstrap_installs_verified_helper_and_independent_boot_unit(self):
         root, result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('packages wireguard-tools iproute2 nftables python3 openssh-server', result.stdout)
-        self.assertEqual((root / 'usr/local/libexec/tako/tako-network-helper.py').read_text(), '# local helper fixture\n')
+        self.assertIn('packages wireguard-tools iproute2 nftables openssh-server', result.stdout)
+        self.assertTrue((root / 'usr/local/libexec/tako/tako-network-helper').is_file())
+        self.assertNotIn('python', SOURCE)
         unit = (root / 'etc/systemd/system/tako-network@.service').read_text()
         self.assertIn('%i isolate', unit)
         self.assertNotIn('ExecStop', unit)
         self.assertNotIn('PartOf=tako-server', unit)
-        command = (root / 'usr/local/libexec/tako/network-authorized-keys').read_text()
-        self.assertIn("sys.argv[1:] != ['tako']", command)
-        self.assertIn("network.read_file(fd, 'authorized_keys', private=False)", command)
+        service = (root / 'etc/systemd/system/tako-network-helper.service').read_text()
+        self.assertIn('tako-network-helper --serve', service)
 
     def test_agent_unit_owns_its_children_without_proxy_lifetime_or_privileges(self):
         root, result = self.install()
@@ -249,28 +233,24 @@ fake_sshd() {
             self.skipTest('sandbox blocks systemd-analyze credential socket setup')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_bootstrap_accepts_helper_in_verified_archive(self):
-        _, result = self.install(source=False, packaged=(ROOT / 'scripts/tako-network-helper.py').read_bytes())
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_packaged_helper_must_match_installers_pin(self):
-        root, result = self.install(source=False, packaged=b'# altered release helper\n')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('native helper checksum mismatch', result.stderr)
-        self.assertFalse((root / 'usr/local/libexec/tako/tako-network-helper.py').exists())
-
-    def test_default_download_is_pinned_to_this_helper(self):
-        root, result = self.install(source=False, download=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((root / 'usr/local/libexec/tako/tako-network-helper.py').read_bytes(),
-                         (ROOT / 'scripts/tako-network-helper.py').read_bytes())
-
-    def test_missing_helper_or_unverified_local_source_fails(self):
-        for options in ({'source': False}, {'digest': False}):
-            with self.subTest(options=options):
-                root, result = self.install(**options)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertFalse((root / 'usr/local/libexec/tako/tako-network-helper').exists())
+    def test_server_and_helper_are_required_before_replacing_either(self):
+        check = SOURCE[SOURCE.index('for binary in tako-server'):SOURCE.index('install_umoci "$arch"')]
+        with tempfile.TemporaryDirectory() as tmp:
+            server = Path(tmp) / 'tako-server'
+            helper = Path(tmp) / 'tako-network-helper'
+            def valid():
+                return subprocess.run(['sh', '-eu'], input=check, text=True, capture_output=True,
+                                      env={**os.environ, 'tmp_extract': tmp}).returncode == 0
+            server.write_text('server')
+            self.assertFalse(valid())
+            helper.touch()
+            self.assertFalse(valid())
+            helper.unlink()
+            helper.symlink_to(server)
+            self.assertFalse(valid())
+            helper.unlink()
+            helper.write_text('helper')
+            self.assertTrue(valid())
 
     def test_removed_providers_fail_before_installing_dependencies(self):
         for provider in ('netbird', 'tailscale'):
@@ -278,7 +258,7 @@ fake_sshd() {
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('only native Tako networking', result.stderr)
             self.assertNotIn('packages', result.stdout)
-            self.assertFalse((root / 'usr/local/libexec/tako/tako-network-helper.py').exists())
+            self.assertFalse((root / 'usr/local/libexec/tako/tako-network-helper').exists())
             self.assertFalse((root / 'etc/systemd/system/tako-network-agent.service').exists())
             self.assertFalse((root / 'systemctl.log').exists())
 
@@ -301,28 +281,6 @@ fake_sshd() {
         self.assertIn('SocketMode=0660', socket)
         self.assertIn('SocketGroup=tako', socket)
         self.assertIn('ListenStream=/run/tako-network-helper.sock', socket)
-
-    def test_installer_refresh_preserves_admin_and_management_keys(self):
-        block = SOURCE[SOURCE.index('# Install authorized_keys for SSH'):SOURCE.index('# ── Server config')]
-        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
-            root = Path(tmp)
-            (root / '.ssh').mkdir()
-            admin = root / '.ssh/authorized_keys'
-            admin.write_text('ssh-ed25519 existing-admin\n')
-            management = root / 'management-authorized-keys'
-            management.write_text('ssh-ed25519 existing-management\n')
-            script = 'tako_home_dir() { printf "%s\\n" "$TEST_ROOT"; }\nneed_cmd() { command -v "$1" >/dev/null; }\n' + block
-            for _ in range(2):
-                result = subprocess.run(['sh', '-eu'], input=script, text=True, capture_output=True,
-                    env={**os.environ, 'TEST_ROOT': str(root), 'TAKO_USER': pwd.getpwuid(os.getuid()).pw_name,
-                         'TAKO_HOME': str(root),
-                         'TAKO_SSH_PUBKEY': 'ssh-ed25519 new-admin',
-                         'TAKO_MANAGEMENT_AUTH_KEYS': str(management)}, timeout=5)
-                self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('existing-admin', admin.read_text())
-            self.assertIn('existing-management', management.read_text())
-            self.assertEqual(admin.read_text().count('new-admin'), 1)
-            self.assertEqual(management.read_text().count('new-admin'), 1)
 
 
 if __name__ == '__main__':

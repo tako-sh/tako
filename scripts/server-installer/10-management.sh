@@ -1,61 +1,3 @@
-vpn_functions() {
-  cat <<'VPN_EOF'
-valid_management_ip() {
-  case "$1" in
-    *:*)
-      printf '%s\n' "$1" | awk -F: '
-        {
-          first = tolower($1)
-          if (length(first) != 4 || (substr(first, 1, 2) != "fc" && substr(first, 1, 2) != "fd")) exit 1
-          value = $0
-          compressed = sub(/::/, ":", value)
-          if (value ~ /::/ || (!compressed && NF != 8)) exit 1
-          groups = 0
-          for (i = 1; i <= NF; i++) {
-            if ($i == "") continue
-            if ($i !~ /^[a-fA-F0-9]+$/ || length($i) > 4) exit 1
-            groups++
-          }
-          if (compressed && groups >= 8) exit 1
-          if (!compressed && groups != 8) exit 1
-        }
-      '
-      ;;
-    *)
-      printf '%s\n' "$1" | awk -F. '
-        NF == 4 {
-          for (i = 1; i <= 4; i++) {
-            if ($i !~ /^[0-9]+$/ || $i < 0 || $i > 255) exit 1
-          }
-          if ($1 == 10 || ($1 == 172 && $2 >= 16 && $2 <= 31) ||
-              ($1 == 192 && $2 == 168) || ($1 == 100 && $2 >= 64 && $2 <= 127)) exit 0
-        }
-        { exit 1 }
-      '
-      ;;
-  esac
-}
-
-detect_management_ip() {
-  provider="$1"
-  preferred="${2:-}"
-  case "$provider" in
-    native)
-      addresses="$(/usr/local/libexec/tako/native-address "$preferred" 2>/dev/null)" || return 1
-      ;;
-    *) echo "error: only native Tako networking is supported; enroll with tako network server add --network <network>" >&2; return 1 ;;
-  esac
-  for address in $addresses; do
-    if valid_management_ip "$address" && { [ -z "$preferred" ] || [ "$address" = "$preferred" ]; }; then
-      printf '%s\n' "$address"
-      return 0
-    fi
-  done
-  return 1
-}
-VPN_EOF
-}
-eval "$(vpn_functions)"
 
 configure_management_http() {
   saved_vpn=native
@@ -73,9 +15,9 @@ configure_management_http() {
   if [ -z "$preferred_management_host" ] && [ "$TAKO_VPN" = "$saved_vpn" ]; then
     preferred_management_host="$(existing_service_arg_value --management-host || true)"
   fi
-  TAKO_MANAGEMENT_HOST="$(detect_management_ip "$TAKO_VPN" "$preferred_management_host" || true)"
-  if [ -z "$TAKO_MANAGEMENT_HOST" ] && [ -z "$requested_management_host" ]; then
-    TAKO_MANAGEMENT_HOST="$(detect_management_ip "$TAKO_VPN" || true)"
+  TAKO_MANAGEMENT_HOST="$(/usr/local/libexec/tako/tako-network-helper --native-address "$preferred_management_host" 2>/dev/null || true)"
+  if [ -z "$TAKO_MANAGEMENT_HOST" ] && [ -z "$requested_management_host" ] && [ -n "$preferred_management_host" ]; then
+    TAKO_MANAGEMENT_HOST="$(/usr/local/libexec/tako/tako-network-helper --native-address "" 2>/dev/null || true)"
   fi
   if [ -n "$requested_management_host" ] && [ -z "$TAKO_MANAGEMENT_HOST" ]; then
     echo "error: TAKO_MANAGEMENT_HOST must be an address assigned to this server by $TAKO_VPN." >&2

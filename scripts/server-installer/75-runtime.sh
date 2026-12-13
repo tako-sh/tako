@@ -12,29 +12,32 @@ install_systemd_runtime_units() {
     chmod 0644 /usr/local/libexec/tako/runtime-linger-owner
   fi
 
-  cat > /usr/local/libexec/tako/enter-runtime <<'PY'
-#!/usr/bin/python3 -I
-import grp
-import os
-from pathlib import Path
-
-# Run as the service account only. The namespace owner announces readiness
-# after publishing its PID and bringing up the private network.
-root = Path(os.environ['XDG_RUNTIME_DIR']) / 'tako-oci'
-if os.geteuid() == 0 or root.is_symlink() or root.stat().st_uid != os.geteuid():
-    raise SystemExit('invalid Tako runtime directory')
-if (Path('/usr/local/libexec/tako/install-settings').is_file()
-        and grp.getgrnam('tako-app').gr_gid not in os.getgroups()):
-    raise SystemExit('The service account user manager must include the tako-app group')
-pid = int((root / 'owner.pid').read_text())
-if pid < 2 or Path(f'/proc/{pid}').stat().st_uid != os.geteuid():
-    raise SystemExit('invalid Tako namespace owner')
-for ns in ('user', 'net', 'mnt'):
-    if os.path.samefile(f'/proc/self/ns/{ns}', f'/proc/{pid}/ns/{ns}'):
-        raise SystemExit(f'namespace owner lacks a private {ns} namespace')
-os.execv(os.environ['TAKO_RUNTIME_NSENTER'], ['nsenter', '--target', str(pid), '--user', '--net', '--mount', '--preserve-credentials',
-                     '--', '/usr/local/bin/tako-server', 'runtime'])
-PY
+  cat > /usr/local/libexec/tako/enter-runtime <<'SH_ENTER'
+#!/bin/sh
+set -eu
+root="${XDG_RUNTIME_DIR:?}/tako-oci"
+uid="$(id -u)"
+[ "$uid" != 0 ] && [ -d "$root" ] && [ ! -L "$root" ] && [ "$(stat -c %u "$root")" = "$uid" ] ||
+  { echo 'invalid Tako runtime directory' >&2; exit 1; }
+if [ -f /usr/local/libexec/tako/install-settings ]; then
+  case " $(id -Gn) " in
+    *" tako-app "*) ;;
+    *) echo 'The service account user manager must include the tako-app group' >&2; exit 1 ;;
+  esac
+fi
+pid="$(cat "$root/owner.pid")"
+case "$pid" in ''|*[!0-9]*) exit 1 ;; esac
+[ "$pid" -ge 2 ] && [ "$(stat -c %u "/proc/$pid")" = "$uid" ] ||
+  { echo 'invalid Tako namespace owner' >&2; exit 1; }
+for ns in user net mnt; do
+  local_ns="$(readlink "/proc/self/ns/$ns")"
+  owner_ns="$(readlink "/proc/$pid/ns/$ns")"
+  [ "$local_ns" != "$owner_ns" ] ||
+    { echo "namespace owner lacks a private $ns namespace" >&2; exit 1; }
+done
+exec "$TAKO_RUNTIME_NSENTER" --target "$pid" --user --net --mount --preserve-credentials \
+  -- /usr/local/bin/tako-server runtime
+SH_ENTER
   cat > /usr/local/libexec/tako/check-runtime <<'SH_CHECK'
 #!/bin/sh
 set -eu

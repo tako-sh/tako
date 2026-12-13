@@ -58,6 +58,7 @@ fn configure_helper_recovers_management_binding_after_native_connects() {
 #[test]
 fn configure_helper_rejects_non_native_management_address() {
     check_configure_helper("", "8.8.8.8", "native", false);
+    check_configure_helper("", "fd00::1/128", "native", false);
 }
 
 #[test]
@@ -104,10 +105,9 @@ fn service_maintenance_fails_without_restarting_when_boot_startup_cannot_be_enab
 
 #[cfg(unix)]
 #[test]
-fn configure_helper_recovers_native_and_refreshes_stale_address() {
-    check_configure_helper("", "fd00::2", "native", true);
+fn configure_helper_refreshes_stale_address_and_rejects_removed_providers() {
     check_configure_helper(" --management-host fd00::1", "fd00::2", "native", true);
-    check_configure_helper("", "fd00::2", "native", true);
+    check_configure_helper("", "fd00::2", "tailscale", false);
 }
 
 #[cfg(unix)]
@@ -140,28 +140,12 @@ fn check_configure_helper(
         &root.join("sed"),
         "#!/bin/sh\nshift\nexec /usr/bin/sed -i '' \"$@\"\n",
     );
-    let vpn_address = root.join("vpn-address");
-    let functions = INSTALL_SERVER_SCRIPT
-        .split_once("cat <<'VPN_EOF'\n")
-        .unwrap()
-        .1
-        .split_once("\nVPN_EOF")
-        .unwrap()
-        .0
-        .replace(
-            "/usr/local/libexec/tako/native-address",
-            native_address.to_str().unwrap(),
-        );
-    executable(
-        &vpn_address,
-        &format!("#!/bin/sh\nset -eu\n{functions}\ndetect_management_ip \"$@\"\n"),
-    );
     let vpn_provider = root.join("vpn-provider");
     std::fs::write(&vpn_provider, format!("{vpn}\n")).unwrap();
     let command = helper_body("service")
         .replace(
-            "/usr/local/libexec/tako/vpn-address",
-            vpn_address.to_str().unwrap(),
+            "/usr/local/libexec/tako/tako-network-helper --native-address",
+            native_address.to_str().unwrap(),
         )
         .replace(
             "/usr/local/libexec/tako/vpn-provider",

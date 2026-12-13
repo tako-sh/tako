@@ -67,7 +67,7 @@ chown -R tako:tako /home/tako/.ssh /var/run/tako /opt/tako || true
 
 # Install the exact tested build on the host using the normal image handoff.
 archive=/opt/e2e-tako-server.tar.zst
-tar -cf - -C /opt/e2e/bin/glibc tako-server -C /opt/e2e scripts/tako-network-helper.py | zstd -f -o "$archive"
+tar -cf - -C /opt/e2e/bin/glibc tako-server tako-network-helper | zstd -f -o "$archive"
 sha256sum "$archive" | awk '{print $1}' > "$archive.sha256"
 
 # The host-recovery fixture needs an administrator. Keep the tako account restricted

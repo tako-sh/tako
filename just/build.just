@@ -24,19 +24,26 @@ tako-linux: _require-zigbuild
     @echo "Built binaries:"
     ls -la {{ ARTIFACTS_DIR }}/tako-linux-* {{ ARTIFACTS_DIR }}/tako-dev-server-linux-*
 
-# Build a single tako-server artifact.
+# Build the server and its privileged helper for one architecture.
 # arch: x86_64 | aarch64
 tako-server arch: _require-zigbuild
-    #!/usr/bin/env sh
-    set -eu
+    #!/usr/bin/env bash
+    set -euo pipefail
     mkdir -p {{ ARTIFACTS_DIR }}
     case "{{ arch }}" in x86_64|aarch64) ;; *) echo "Invalid arch '{{ arch }}' (expected: x86_64 or aarch64)" >&2; exit 1 ;; esac
     target="{{ arch }}-unknown-linux-gnu"
     rustup target add "$target" 2>/dev/null || true
-    cargo zigbuild -p tako-server --release --target "$target"
+    cargo zigbuild -p tako-server -p tako-network-helper --release --target "$target"
     cp "target/$target/release/tako-server" "{{ ARTIFACTS_DIR }}/tako-server-linux-{{ arch }}-glibc"
-    echo "Built binaries:"
-    ls -la "{{ ARTIFACTS_DIR }}/tako-server-linux-{{ arch }}-glibc"
+    name="tako-server-linux-{{ arch }}-glibc.tar.zst"
+    tar -cf - -C "target/$target/release" tako-server tako-network-helper | zstd -f -o "{{ ARTIFACTS_DIR }}/$name"
+    cd "{{ ARTIFACTS_DIR }}"
+    if command -v sha256sum >/dev/null; then
+        sha256sum "$name" > "$name.sha256"
+    else
+        shasum -a 256 "$name" > "$name.sha256"
+    fi
+    echo "Built server archive {{ ARTIFACTS_DIR }}/$name"
 
 tako-server-all: _require-zigbuild
     for arch in x86_64 aarch64; do \

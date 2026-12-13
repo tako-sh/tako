@@ -189,20 +189,6 @@ verify_tako_server_runtime_deps() {
   fi
 }
 
-tako_home_dir() {
-  _home=""
-  if need_cmd getent; then
-    _home="$(getent passwd "$TAKO_USER" 2>/dev/null | awk -F: '{print $6}' || true)"
-  fi
-  if [ -z "$_home" ]; then
-    _home="$(awk -F: -v u="$TAKO_USER" '$1==u {print $6}' /etc/passwd 2>/dev/null || true)"
-  fi
-  if [ -z "$_home" ]; then
-    _home="/home/$TAKO_USER"
-  fi
-  printf '%s' "$_home"
-}
-
 detect_libc() {
   if need_cmd ldd; then
     ldd_out="$(ldd --version 2>&1 || true)"

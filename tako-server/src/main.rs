@@ -255,6 +255,10 @@ pub struct Args {
     #[arg(long, global = true)]
     pub data_dir: Option<String>,
 
+    /// Print the configured server name, or update it and exit.
+    #[arg(long, hide = true, num_args = 0..=1, value_name = "NAME")]
+    pub server_name: Option<Option<String>>,
+
     /// Run the separately supervised native network agent.
     #[arg(long, conflicts_with = "network_bootstrap")]
     pub network_agent: bool,
@@ -326,7 +330,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(mode) = std::env::args().nth(1)
         && matches!(
             mode.as_str(),
-            "runtime" | "runtime-network" | "runtime-record" | "runtime-ctl"
+            "runtime" | "runtime-relay" | "runtime-network" | "runtime-record" | "runtime-ctl"
         )
     {
         let args = std::env::args().skip(2).collect::<Vec<_>>();
@@ -342,6 +346,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         executor
             .block_on(async {
                 match mode.as_str() {
+                    "runtime-relay" => tako_compose::native_relay::run(&args)
+                        .await
+                        .map_err(|e| e.to_string()),
                     "runtime-network" => tako_oci::network::serve_owner(&tako_oci::run_dir()).await,
                     "runtime" => tako_oci::serve().await,
                     _ => tako_oci::control::run(&args).await,
@@ -358,6 +365,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     install_rustls_crypto_provider();
 
     let args = Args::parse();
+    if let Some(name) = &args.server_name {
+        let data_dir = Path::new(args.data_dir.as_deref().unwrap_or("/opt/tako"));
+        println!("{}", boot::server_name(data_dir, name.as_deref())?);
+        return Ok(());
+    }
     if let Some(command) = &args.command {
         return admin_cli::run(
             command,

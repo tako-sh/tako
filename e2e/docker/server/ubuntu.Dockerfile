@@ -64,9 +64,10 @@ EXPOSE 22
 CMD ["/usr/local/bin/tako-e2e-entrypoint.sh"]
 
 # The standalone sudo and kernel-helper checks need the installed user and units
-# before building Rust. Only those jobs select this stage.
+# before building the proxy. Only those jobs select this stage.
 FROM clean AS installed
-RUN --mount=type=bind,source=scripts,target=/source/scripts \
+RUN --mount=type=bind,from=tako_bin,target=/binaries \
+    --mount=type=bind,source=scripts,target=/source/scripts \
     --mount=type=tmpfs,target=/tmp \
     --mount=type=secret,id=proxy_ca,mode=0444 \
   set -eu; \
@@ -77,7 +78,7 @@ RUN --mount=type=bind,source=scripts,target=/source/scripts \
   fi; \
   printf '#!/bin/sh\nexit 0\n' > /tmp/tako-server; \
   chmod +x /tmp/tako-server; \
-  tar -cf /tmp/release.tar -C /tmp tako-server -C /source scripts/tako-network-helper.py; \
+  tar -cf /tmp/release.tar -C /tmp tako-server -C /binaries tako-network-helper; \
   zstd -q /tmp/release.tar -o /tmp/tako-server.tar.zst; \
   sha256sum /tmp/tako-server.tar.zst | cut -d' ' -f1 > /tmp/tako-server.tar.zst.sha256; \
   TAKO_SERVER_URL=file:///tmp/tako-server.tar.zst TAKO_RESTART_SERVICE=0 TAKO_SERVER_NAME=e2e \

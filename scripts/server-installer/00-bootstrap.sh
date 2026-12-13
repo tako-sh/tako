@@ -20,8 +20,6 @@ set -eu
 #   TAKO_HTTP_PORT          public HTTP port for tako-server (default: 80)
 #   TAKO_HTTPS_PORT         public HTTPS port for tako-server (default: 443)
 #   TAKO_VPN_PROVIDER       native only (alias: TAKO_VPN; default: native)
-#   TAKO_NETWORK_HELPER_SOURCE / TAKO_NETWORK_HELPER_SHA256
-#                           optional local native helper and required digest
 #   TAKO_MANAGEMENT_HOST    assigned native network IP to bind remote management on (optional)
 #                           if unset, installer reads applied native network state
 #   TAKO_SSH_PUBKEY         public key line to authorize for TAKO_USER (optional)
@@ -72,7 +70,6 @@ TAKO_PUBLIC_PORT_ARGS=""
 TAKO_SERVER_CAPABILITIES="cap_net_bind_service,cap_setuid,cap_setgid,cap_kill"
 TAKO_SERVER_INSTALL_REFRESH_HELPER="/usr/local/bin/tako-server-install-refresh"
 TAKO_SERVER_SERVICE_HELPER="/usr/local/bin/tako-server-service"
-TAKO_MANAGEMENT_AUTH_KEYS="$TAKO_HOME/management-authorized-keys"
 
 need_cmd() { command -v "$1" >/dev/null 2>&1; }
 

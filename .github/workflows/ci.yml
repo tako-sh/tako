@@ -38,11 +38,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Build the privileged network helper
+        run: |
+          cargo build --locked -p tako-network-helper
+          mkdir -p .fixture-bin
+          cp target/debug/tako-network-helper .fixture-bin/
+
       - name: Verify fixture sudo account
         run: |
           # The Azure mirror next to GitHub's runners; archive.ubuntu.com
           # can be too slow for the fixture's packages within the timeout.
-          docker build --target installed --build-arg APT_MIRROR=http://azure.archive.ubuntu.com/ubuntu \
+          docker build --target installed --build-context tako_bin=.fixture-bin --build-arg APT_MIRROR=http://azure.archive.ubuntu.com/ubuntu \
             -f e2e/docker/server/${{ matrix.os }}.Dockerfile -t tako-host-fixture .
           if ! docker run --rm --privileged tako-host-fixture sh -ec '
             su -s /bin/sh tako -c "sudo -n -l"
@@ -166,7 +172,7 @@ jobs:
 
       - name: Test release scripts
         run: |
-          python3 scripts/build-server-installer.py --check
+          sh scripts/build-server-installer.sh --check
           python3 -m unittest discover -s scripts/tests -v
 
       - name: Run workspace tests
@@ -514,14 +520,16 @@ jobs:
           TAKO_POSTHOG_PROJECT_TOKEN: ${{ secrets.TAKO_POSTHOG_PROJECT_TOKEN }}
         run: |
           set -euo pipefail
-          cargo build -p tako-server --release
+          cargo build -p tako-server -p tako-network-helper --locked --release
           cargo build -p tako-cli --bin tako --bin tako-dev-server --bin tako-dev-proxy --release
 
       - name: Upload server binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: bin-tako-server-linux-x86_64-glibc
-          path: target/release/tako-server
+          path: |
+            target/release/tako-server
+            target/release/tako-network-helper
           if-no-files-found: error
 
       - name: Upload CLI binaries
@@ -563,14 +571,16 @@ jobs:
           TAKO_POSTHOG_PROJECT_TOKEN: ${{ secrets.TAKO_POSTHOG_PROJECT_TOKEN }}
         run: |
           set -euo pipefail
-          cargo build -p tako-server --release
+          cargo build -p tako-server -p tako-network-helper --locked --release
           cargo build -p tako-cli --bin tako --bin tako-dev-server --bin tako-dev-proxy --release
 
       - name: Upload server binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: bin-tako-server-linux-aarch64-glibc
-          path: target/release/tako-server
+          path: |
+            target/release/tako-server
+            target/release/tako-network-helper
           if-no-files-found: error
 
       - name: Upload CLI binaries
