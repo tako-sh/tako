@@ -34,10 +34,6 @@ class OciRuntimeTests(unittest.TestCase):
         self.assertIn('Environment=TAKO_RUNTIME_BINARY=/usr/local/bin/tako-server', runtime)
         self.assertIn('Environment=TAKO_RUNTIME_NSENTER=$runtime_nsenter', runtime)
         self.assertIn('ExecStartPost=/usr/local/libexec/tako/check-runtime', runtime)
-        enter = SOURCE.split("cat > /usr/local/libexec/tako/enter-runtime <<'SH_ENTER'\n", 1)[1]
-        enter = enter.split('\nSH_ENTER\n', 1)[0]
-        self.assertIn('runtime-enter --probe', enter)
-        self.assertIn('enter-runtime-legacy', enter)
         ready = unit('system', 'tako-runtime-ready')
         self.assertIn('Requires=user@$tako_uid.service', ready)
         self.assertIn('ExecStart=systemctl --user start tako-runtime.service', ready)
@@ -48,6 +44,64 @@ class OciRuntimeTests(unittest.TestCase):
             service = unit('system', server)
             self.assertIn('Requires=tako-runtime-ready.service', service)
             self.assertIn('KillMode=mixed', service)
+
+    def test_entry_and_job_dispatch_across_rollback(self):
+        # Exercise the installed script with the daemon still using the path
+        # it received at startup, even after replacing the server binary.
+        install = SOURCE[SOURCE.index('  if [ -f /usr/local/libexec/tako/enter-runtime ]'):
+                         SOURCE.index('  cat > /usr/local/libexec/tako/check-runtime')]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install = install.replace('/usr/local/libexec/tako', tmp).replace('/usr/local/bin', tmp)
+            install = install.replace('/usr/bin/nsenter', str(root / 'nsenter'))
+            entry = root / 'enter-runtime'
+            server = root / 'tako-server'
+            legacy = root / 'enter-runtime-legacy'
+
+            def executable(path, script):
+                path.write_text('#!/bin/sh\nset -eu\n' + script + '\n')
+                path.chmod(0o755)
+
+            def invoke(*args, probe=0, result=0):
+                run = subprocess.run([entry, *args], text=True, capture_output=True,
+                                     env={'PROBE': str(probe), 'RESULT': str(result)}, timeout=5)
+                self.assertEqual(run.returncode, result, run.stderr)
+                return run.stdout.splitlines()
+
+            executable(server, r"""
+if [ "${2:-}" = --probe ]; then exit "$PROBE"; fi
+if [ "$1" = runtime-enter ]; then echo "${TAKO_RUNTIME_LAUNCHER:-direct}"; fi
+printf '%s\n' "$@"
+exit "$RESULT"
+""")
+            executable(root / 'nsenter', r"""printf '%s\n' nsenter "$@" """)
+            subprocess.run(['sh', '-eu'], input=install, text=True, check=True, timeout=5)
+            self.assertEqual(invoke(), ['direct', 'runtime-enter'])
+
+            entry.write_text('#!/usr/bin/python3 -I\nprint("legacy")\n')
+            for _ in range(2):
+                subprocess.run(['sh', '-eu'], input=install, text=True, check=True, timeout=5)
+            self.assertTrue(legacy.is_file())
+            self.assertEqual(invoke(), [str(entry), 'runtime-enter'])
+            self.assertEqual(invoke(result=1), [str(entry), 'runtime-enter'])
+            self.assertEqual(invoke(probe=127, result=127), [])
+            command = ['/bin/sh', '-ec', 'exec "$@"', 'tako-job', 'a b', '$variable']
+            job = ['runtime-exec', '123', *command]
+            self.assertEqual(invoke(*job, result=2), job)
+
+            executable(server, 'exit 2')  # Old clap parser rejects the new mode.
+            self.assertEqual(invoke(), ['legacy'])
+            flags = ['--target=123', '--user', '--net', '--mount', '--preserve-credentials', '--']
+            self.assertEqual(invoke(*job), ['nsenter', *flags, *command])
+            (root / 'userns').mkdir()
+            executable(root / 'userns/nsenter', r"""printf '%s\n' confined "$@" """)
+            self.assertEqual(invoke(*job), ['confined', *flags, *command])
+
+            # A fresh host has no validated legacy entry. Never fall through
+            # to raw nsenter, even if the installed binary fails.
+            legacy.unlink()
+            self.assertEqual(invoke(result=2), [])
+            self.assertEqual(invoke(*job, result=2), [])
 
     def test_no_implicit_legacy_migration(self):
         start = SOURCE.index('# An old installation')

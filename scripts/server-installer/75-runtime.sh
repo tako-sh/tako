@@ -20,23 +20,42 @@ install_systemd_runtime_units() {
     cp /usr/local/libexec/tako/enter-runtime /usr/local/libexec/tako/enter-runtime-legacy
     chmod 0755 /usr/local/libexec/tako/enter-runtime-legacy
   fi
-  cat > /usr/local/libexec/tako/enter-runtime <<'SH_ENTER'
+  cat > /usr/local/libexec/tako/enter-runtime.new <<'SH_ENTER'
 #!/bin/sh
 set -eu
-# The server validates and enters the owner namespaces itself. Probe only for
-# the mode: a binary restored by rollback predates it and needs the legacy
-# nsenter entry. A validation failure from this binary must fail the unit, not
-# fall through to an unchecked entry.
-if /usr/local/bin/tako-server runtime-enter --probe >/dev/null 2>&1; then
-  exec /usr/local/bin/tako-server runtime-enter
+server=/usr/local/bin/tako-server
+legacy=/usr/local/libexec/tako/enter-runtime-legacy
+
+# The daemon survives a binary rollback. Select the launcher in the transient
+# unit, where the installed binary may already differ from the running daemon.
+# Only an older server's unknown-command exit (clap usage error) permits the
+# legacy path. Never retry a failed entry or a job that may have executed.
+if [ "$#" -gt 0 ]; then
+  [ "$1" = runtime-exec ] && [ "$#" -ge 3 ] || exit 2
 fi
-if [ -x /usr/local/libexec/tako/enter-runtime-legacy ]; then
-  exec /usr/local/libexec/tako/enter-runtime-legacy
+if [ -x "$legacy" ]; then
+  status=0
+  "$server" runtime-enter --probe >/dev/null 2>&1 || status=$?
+  case "$status" in
+    0) export TAKO_RUNTIME_LAUNCHER="$0" ;;
+    2)
+      if [ "$#" -eq 0 ]; then exec "$legacy"; fi
+      pid="$2"
+      shift 2
+      nsenter=/usr/bin/nsenter
+      if [ -x /usr/local/libexec/tako/userns/nsenter ]; then
+        nsenter=/usr/local/libexec/tako/userns/nsenter
+      fi
+      exec "$nsenter" --target="$pid" --user --net --mount --preserve-credentials -- "$@"
+      ;;
+    *) exit "$status" ;;
+  esac
 fi
-pid="$(cat "${XDG_RUNTIME_DIR}/tako-oci/owner.pid")"
-exec "${TAKO_RUNTIME_NSENTER:-nsenter}" --target "$pid" --user --net --mount --preserve-credentials \
-  -- /usr/local/bin/tako-server runtime
+if [ "$#" -eq 0 ]; then exec "$server" runtime-enter; fi
+exec "$server" "$@"
 SH_ENTER
+  chmod 0755 /usr/local/libexec/tako/enter-runtime.new
+  mv -f /usr/local/libexec/tako/enter-runtime.new /usr/local/libexec/tako/enter-runtime
   cat > /usr/local/libexec/tako/check-runtime <<'SH_CHECK'
 #!/bin/sh
 set -eu
@@ -46,7 +65,7 @@ for retry in $(seq 1 300); do
 done
 exec /usr/local/bin/tako-server runtime-ctl check
 SH_CHECK
-  chmod 0755 /usr/local/libexec/tako/enter-runtime /usr/local/libexec/tako/check-runtime
+  chmod 0755 /usr/local/libexec/tako/check-runtime
   cat > /etc/systemd/user/tako-runtime-anchor.service <<EOF
 [Unit]
 Description=Tako rootless user, mount and network namespaces
