@@ -8,7 +8,7 @@ use std::path::Path;
 
 /// npm package of the JavaScript SDK.
 const JS_PACKAGE: &str = "tako.sh";
-/// Module path of the Go HTTP SDK.
+/// Module path of the Go SDK.
 const GO_MODULE: &str = "tako.sh";
 /// Crate name of the Rust SDK.
 const RUST_CRATE: &str = "tako";
@@ -399,7 +399,7 @@ mod tests {
         write(
             temp.path(),
             "go.mod",
-            "module app\n\nrequire github.com/tako-sh/tako/sdk/go v0.4.1\n\nreplace tako.sh => ../tako\n",
+            "module app\n\nrequire example.com/other v1.2.3\n",
         );
         assert_eq!(detect_app_sdk("go", temp.path(), temp.path()), None);
     }

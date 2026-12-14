@@ -154,7 +154,7 @@ Call the hook once in a provider and share its result when several components ne
 
 Select the Go tab in the definition example above.
 
-The Go HTTP SDK is the root `tako.sh` module. Register spaces before calling
+The Go HTTP SDK is the `tako.sh` module. Register spaces before calling
 `tako.ListenAndServe`:
 
 `authorizeChatPresence` is your app's helper that verifies the credential and
@@ -163,7 +163,7 @@ access to the requested `chatId`. Cookie-only auth uses
 presence. The existing HTTP adapter serves authenticated registry and auth
 endpoints, and the React hook connects using the same public name and params.
 `PresenceMember` and `PresenceSnapshot` expose wire types for custom consumers.
-The separate `sdk/go` workflow-worker module does not need presence registration.
+The `tako.sh/workflow` package does not need presence registration.
 
 ## Rust Backends
 

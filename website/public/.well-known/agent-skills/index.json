@@ -13,7 +13,7 @@
       "type": "framework",
       "description": "tako.sh Go SDK: ListenAndServe for http.Handler, Listener for custom servers, typed secrets via tako generate, authenticated presence and live Stores with cached offline reads.",
       "url": "https://tako.sh/.well-known/agent-skills/tako-sdk-go/SKILL.md",
-      "sha256": "f21c27da9fd20bbbcf086d3d3a0336e067d7af689be1a009ec6d9b58d18396f1"
+      "sha256": "5a9599b6cdefbeff995737ccc2435064b664eea37bc6647c2b97354479a31286"
     },
     {
       "name": "tako-sdk-js",

@@ -1,3 +1,3 @@
-module github.com/tako-sh/tako/sdk/go
+module tako.sh
 
 go 1.22

@@ -1,7 +1,7 @@
 module go-e2e
 
-go 1.21
+go 1.22
 
 require tako.sh v0.0.0
 
-replace tako.sh => ../../../..
+replace tako.sh => ../../../../sdk/go

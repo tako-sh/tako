@@ -49,7 +49,7 @@ hooks {
                     }
                     ["go-vet"] = new Step {
                         glob = List("*.go")
-                        check = "go vet ./... && for dir in examples/go/*/; do (cd \"$dir\" && go vet ./...) || exit 1; done"
+                        check = "(cd sdk/go && go vet ./...) && for dir in examples/go/*/; do (cd \"$dir\" && go vet ./...) || exit 1; done"
                     }
                 }
             }

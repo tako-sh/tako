@@ -1551,13 +1551,12 @@ if [[ -f "$PROJECT_DIR/go.mod" ]]; then
   # Go fixtures use the SDK, which registers channels at runtime, so a
   # multi-member network needs an explicit replay placement.
   printf '\n[envs.production.channels]\ndb = "channel-replay"\n' >> "$PROJECT_DIR/tako.toml"
-  # Copy the Go SDK source (go.mod + *.go + internal/) so the fixture's replace directive resolves.
-  mkdir -p "$JS_WORKSPACE_DIR/internal"
-  cp "$WORKSPACE/go.mod" "$WORKSPACE/"*.go "$JS_WORKSPACE_DIR/"
-  cp -R "$WORKSPACE/internal/." "$JS_WORKSPACE_DIR/internal/"
+  # Copy the Go SDK module so the fixture's replace directive resolves.
+  mkdir -p "$JS_WORKSPACE_DIR/sdk/go"
+  cp -R "$WORKSPACE/sdk/go/." "$JS_WORKSPACE_DIR/sdk/go/"
   (cd "$JS_WORKSPACE_DIR" && git init -q)
   # Keep the module replacement portable inside the Linux build context.
-  sdk_relative=$(realpath --relative-to="$PROJECT_DIR" "$JS_WORKSPACE_DIR")
+  sdk_relative=$(realpath --relative-to="$PROJECT_DIR" "$JS_WORKSPACE_DIR/sdk/go")
   sed -i "s|=> .*|=> $sdk_relative|" "$PROJECT_DIR/go.mod"
   (cd "$PROJECT_DIR" && go mod tidy 2>&1 || true)
 else

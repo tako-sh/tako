@@ -231,7 +231,7 @@ Offline reads expose previously authorized data on that device until its cache p
 
 Select the Go tab in the definition example above.
 
-The root `tako.sh` Go module registers stores before `tako.ListenAndServe`:
+The `tako.sh` Go module registers stores before `tako.ListenAndServe`:
 
 `authorizeMessages` verifies the credential and requested chat; `listMessages` reads your database. The verifier receives the public name in `input.Channel`. The loader receives a request context, validated JSON params, and the trusted subject. Omit `Auth` for public reads. Omit `Offline` to disable persisted cached reads. `Invalidate` honors context cancellation and returns publication errors. For an unparameterized store, pass `nil` or an empty object; this affects only that exact scope.
 

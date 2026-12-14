@@ -23,7 +23,6 @@ unit-js:
     bun test --cwd sdk/javascript
 
 unit-go:
-    go test ./...
     cd sdk/go && go test ./...
 
 workspace:
@@ -53,7 +52,6 @@ sdk:
     bun test --cwd sdk/javascript
 
 sdk-go:
-    go test ./...
     cd sdk/go && go test ./...
     for dir in examples/go/*/; do echo "Building $dir..." && (cd "$dir" && go build -o /dev/null .); done
 

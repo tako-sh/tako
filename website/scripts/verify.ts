@@ -102,6 +102,13 @@ for (const file of htmlFiles) {
     iconFiles.set(expected.slice(1), asset);
   }
   assert.equal(meta("theme-color").toLowerCase(), "#1f1b2b", `${file}: brand theme color`);
+  if (!file.startsWith("docs/")) {
+    assert.equal(
+      meta("go-import"),
+      "tako.sh git https://github.com/tako-sh/tako sdk/go",
+      `${file}: Go module mapping`,
+    );
+  }
   if (!/(^|\/)404\.html$/.test(file)) {
     const canonical = head.links.filter((link) => link.rel === "canonical");
     assert.equal(canonical.length, 1, `${file}: one canonical URL`);

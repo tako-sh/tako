@@ -7,7 +7,7 @@ import (
 )
 
 // The bootstrap envelope tako-core owns in test-support/wire/ (see its README).
-const wireBootstrapFixture = "../test-support/wire/bootstrap.json"
+const wireBootstrapFixture = "../../../test-support/wire/bootstrap.json"
 
 func TestBootstrapFixtureParses(t *testing.T) {
 	data, err := os.ReadFile(wireBootstrapFixture)
