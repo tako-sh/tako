@@ -10,7 +10,7 @@ struct Fixture {
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
-    create_database(&path).unwrap();
+    create(&path).unwrap();
     Fixture { _dir: dir, path }
 }
 
@@ -39,12 +39,12 @@ fn run_args(conn: &mut Connection, sql: &str, args: &[Value]) -> Result<StmtResu
 #[test]
 fn creates_a_native_primary_and_refuses_to_overwrite() {
     let fixture = fixture();
-    let db = native_database(&fixture.path).unwrap();
+    let db = super::open(&fixture.path).unwrap();
     assert!(fixture.path.join("data/main.db").is_file());
     assert_eq!(block_on(db.latest_receipt()).unwrap(), None);
     drop(db);
-    assert!(block_on(Database::open_local(fixture.path.join("data"), [0; 32])).is_err());
-    assert!(create_database(&fixture.path).is_err());
+    assert!(block_on(Database::open(fixture.path.join("data"), [0; 32])).is_err());
+    assert!(create(&fixture.path).is_err());
 }
 
 #[test]
@@ -572,7 +572,7 @@ fn transactions_span_statements_and_roll_back() {
 }
 
 #[test]
-fn snapshots_are_consistent_verified_copies() {
+fn exports_are_consistent_verified_copies() {
     let fixture = fixture();
     let mut conn = open(&fixture);
     run(&mut conn, "CREATE TABLE t (x)").unwrap();
@@ -580,18 +580,18 @@ fn snapshots_are_consistent_verified_copies() {
     run(&mut conn, "BEGIN").unwrap();
     run(&mut conn, "INSERT INTO t VALUES (3)").unwrap();
     let dest = fixture.path.with_file_name("copy.db");
-    snapshot_database(&fixture.path, &dest, Duration::from_secs(1)).unwrap();
+    export(&fixture.path, &dest, Duration::from_secs(1)).unwrap();
     conn.rollback();
     let restored = fixture.path.with_file_name("restored");
-    create_database(&restored).unwrap();
-    let copy = native_database(&restored).unwrap();
+    create(&restored).unwrap();
+    let copy = super::open(&restored).unwrap();
     block_on(copy.import(&dest, None)).unwrap();
     let count: i64 = block_on(async {
         let mut rows = copy.query("SELECT count(*) FROM t", ()).await.unwrap();
         rows.next().await.unwrap().unwrap().get(0).unwrap()
     });
     assert_eq!(count, 2, "the open transaction is not part of the snapshot");
-    assert!(snapshot_database(&fixture.path, &dest, Duration::from_secs(1)).is_err());
+    assert!(export(&fixture.path, &dest, Duration::from_secs(1)).is_err());
 }
 
 #[test]
@@ -599,7 +599,7 @@ fn import_rejects_files_that_are_not_databases() {
     let fixture = fixture();
     let path = fixture.path.with_file_name("junk.db");
     std::fs::write(&path, b"invalid database").unwrap();
-    let db = native_database(&fixture.path).unwrap();
+    let db = super::open(&fixture.path).unwrap();
     assert!(block_on(db.import(&path, None)).is_err());
 }
 
@@ -612,14 +612,14 @@ fn replacing_preserves_the_previous_primary() {
         run(&mut conn, "INSERT INTO t VALUES ('old')").unwrap();
     }
     let replacement = fixture.path.with_file_name("new");
-    create_database(&replacement).unwrap();
+    create(&replacement).unwrap();
     {
         let conn = TestSql::open(&replacement).unwrap();
         conn.execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES ('new');")
             .unwrap();
     }
     let previous = fixture.path.with_file_name("previous");
-    replace_database(&fixture.path, &replacement, &previous).unwrap();
+    restore(&fixture.path, &replacement, &previous).unwrap();
     let read = |path: &std::path::Path| -> String {
         TestSql::open(path)
             .unwrap()
@@ -668,7 +668,7 @@ fn reset_empties_a_database_that_others_hold_open() {
     )
     .unwrap();
     run(&mut conn, "PRAGMA user_version = 7").unwrap();
-    super::reset_database_file(&fixture.path).unwrap();
+    super::reset(&fixture.path).unwrap();
     let error = run(&mut conn, "SELECT * FROM t").unwrap_err();
     assert!(error.message.contains("no such table"), "{}", error.message);
     run(&mut conn, "CREATE TABLE t (x)").unwrap();
@@ -864,7 +864,7 @@ fn a_failed_generation_is_reopened_only_after_all_sessions_drain() {
     first.failed.store(true, Ordering::Release);
     assert!(second.unavailable());
     drop(first);
-    assert!(native_database(&fixture.path).is_err());
+    assert!(super::open(&fixture.path).is_err());
     drop(second);
     assert!(!open(&fixture).unavailable());
 }

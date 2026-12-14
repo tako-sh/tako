@@ -513,11 +513,11 @@ impl DatabaseHost {
     }
 
     /// Creates the database directory at `path` (which must not exist).
-    pub fn create_file(path: &Path) -> Result<(), HostError> {
+    pub fn create(path: &Path) -> Result<(), HostError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        engine::create_database(path).map_err(HostError::Engine)
+        engine::create(path).map_err(HostError::Engine)
     }
 
     /// Serves an existing database. Takes a shared lock on
@@ -678,16 +678,16 @@ impl DatabaseHost {
         }
     }
 
-    /// Writes a verified, compacted copy of a database to `dest`. Concurrent
-    /// requests keep running; the copy is one consistent read transaction.
-    pub async fn snapshot(&self, id: &DatabaseId, dest: &Path) -> Result<(), HostError> {
+    /// Export one consistent, unencrypted Turso file to `dest` while
+    /// concurrent requests continue to run.
+    pub async fn export(&self, id: &DatabaseId, dest: &Path) -> Result<(), HostError> {
         let database = self.database(id)?;
         let (active, permit) = self.admit(&database).await?;
         let dest = dest.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let _active = active;
             let _permit = permit;
-            engine::snapshot_database(&database.path, &dest, database.engine.busy_timeout)
+            engine::export(&database.path, &dest, database.engine.busy_timeout)
         })
         .await
         .map_err(|e| HostError::Engine(e.to_string()))?
@@ -1263,7 +1263,7 @@ pub(crate) fn open_local_file(
             match lock.try_lock() {
                 Ok(()) => {
                     if !path.try_exists()? {
-                        engine::create_database(path).map_err(HostError::Engine)?;
+                        engine::create(path).map_err(HostError::Engine)?;
                     }
                     lock.unlock()?;
                     break;

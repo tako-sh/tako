@@ -85,7 +85,7 @@ impl Store {
         let clock = self.clock.clone();
         self.owner.run(move |kv, runtime| {
             runtime
-                .block_on(kv.get_item_at(&key, timestamp(clock())))
+                .block_on(kv.get_at(&key, timestamp(clock())))
                 .map_err(storage)
         })
     }
@@ -136,11 +136,11 @@ impl Store {
         Ok(receipt)
     }
 
-    pub fn restore_local(&self, staged: &Path) -> Result<()> {
+    pub fn restore(&self, staged: &Path) -> Result<()> {
         self.owner.restore(&self.path, staged, self.saved.clone())
     }
 
-    pub fn export_to(&self, path: &Path) -> Result<Stats> {
+    pub fn export(&self, path: &Path) -> Result<Stats> {
         let path = path.to_owned();
         let clock = self.clock.clone();
         self.owner.run(move |kv, runtime| {
@@ -171,7 +171,7 @@ impl Store {
         *self.saved.lock() = Some(0);
     }
 
-    pub fn replace_from(&self, path: &Path) -> Result<Stats> {
+    pub fn import(&self, path: &Path) -> Result<Stats> {
         // Keep this validated read transaction pinned through import.
         let input = export::Reader::open(path)?;
         input.check()?;
@@ -191,7 +191,7 @@ impl Store {
                     stats.bytes += weight(&key, json.len());
                     stats.expires += u64::from(expires != 0);
                     write
-                        .set_item_until(&key, json, (expires != 0).then(|| timestamp(expires)))
+                        .set_until(&key, json, (expires != 0).then(|| timestamp(expires)))
                         .await
                         .map_err(storage)?;
                 }
@@ -223,7 +223,7 @@ pub fn create_with_key(path: &Path, key: [u8; 32]) -> Result<()> {
     Ok(())
 }
 
-pub fn create_file(path: &Path) -> Result<()> {
+pub fn create(path: &Path) -> Result<()> {
     Owner::start(path, system_clock())?.close();
     Ok(())
 }

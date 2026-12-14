@@ -278,7 +278,7 @@ async fn writers_recreate_replaced_state_and_head_polls_report_the_new_epoch() {
             (vec![("a".into(), 1)], false)
         );
         // `tako db reset` leaves an empty database under the open handles.
-        tako_db::reset_database_file(&db.path).unwrap();
+        tako_db::reset(&db.path).unwrap();
         assert!(reader.latest_ids(&channels).is_err());
         assert!(reader.read_after("a", None, 10).is_err());
         let after = app.publish("a", &event("2"), None).unwrap().0;
@@ -310,7 +310,7 @@ async fn writers_recreate_replaced_state_and_head_polls_report_the_new_epoch() {
         assert_eq!(fresh.position, 0);
         assert_ne!(fresh.scope, new.scope);
         // Maintenance recovers an idle writer, and readers never create state.
-        tako_db::reset_database_file(&db.path).unwrap();
+        tako_db::reset(&db.path).unwrap();
         assert!(HostedChannelStore::open(&db.url, &db.token, "one", true).is_err());
         app.prune().unwrap();
         db.open("one", true);

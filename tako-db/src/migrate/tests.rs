@@ -10,7 +10,7 @@ fn migration(name: &str, sql: &str) -> Migration {
 
 fn database() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let path = crate::local_database_path(dir.path(), "db");
+    let path = crate::local_path(dir.path(), "db");
     (dir, path)
 }
 
@@ -45,7 +45,7 @@ fn names_need_an_order_number() {
 #[test]
 fn previews_create_no_database() {
     let dir = tempfile::tempdir().unwrap();
-    let path = crate::local_database_path(&dir.path().join("data"), "shop");
+    let path = crate::local_path(&dir.path().join("data"), "shop");
     let migrations = [
         migration("0002_items.sql", "SELECT 1;"),
         migration("0001_users.sql", "SELECT 1;"),

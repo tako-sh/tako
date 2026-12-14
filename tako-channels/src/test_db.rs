@@ -85,7 +85,7 @@ impl TestDb {
     }
 
     pub(crate) fn reset(&self) {
-        tako_db::reset_database_file(&self.path).unwrap();
+        tako_db::reset(&self.path).unwrap();
     }
 
     pub(crate) fn execute(&self, sql: &str) {

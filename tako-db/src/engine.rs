@@ -1,4 +1,4 @@
-//! Each primary is a native encrypted Limebase database. The host lends
+//! Each primary is an encrypted Limebase database. The host lends
 //! Hrana sessions to streams and bounds their output across all databases.
 
 use std::collections::HashMap;
@@ -54,11 +54,11 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     futures_executor::block_on(future)
 }
 
-pub fn local_database_path(directory: &Path, name: &str) -> PathBuf {
+pub fn local_path(directory: &Path, name: &str) -> PathBuf {
     directory.join(format!("{name}.limebase"))
 }
 
-pub fn create_database(path: &Path) -> Result<(), String> {
+pub fn create(path: &Path) -> Result<(), String> {
     let mut key = [0; 32];
     getrandom::fill(&mut key).map_err(|e| e.to_string())?;
     create_with_key(path, key)
@@ -76,7 +76,7 @@ pub fn create_with_key(path: &Path, key: [u8; 32]) -> Result<(), String> {
             .open(path.join(".key"))?;
         file.write_all(&key)?;
         file.sync_all()?;
-        block_on(Database::open_local(path.join("data"), key))?;
+        block_on(Database::open(path.join("data"), key))?;
         File::open(path)?.sync_all()?;
         Ok(())
     })();
@@ -97,7 +97,8 @@ struct Generation {
 type Primary = Mutex<Generation>;
 static DATABASES: LazyLock<Mutex<HashMap<PathBuf, Arc<Primary>>>> = LazyLock::new(Default::default);
 
-pub fn native_database(path: &Path) -> anyhow::Result<Arc<Database>> {
+/// Open an existing Tako database with its stored key, sharing the live writer.
+pub fn open(path: &Path) -> anyhow::Result<Arc<Database>> {
     open_primary(path, EngineConfig::default().busy_timeout).map(|(db, _)| db)
 }
 
@@ -138,7 +139,7 @@ fn open_primary(
     );
     let start = Instant::now();
     let db = loop {
-        match block_on(Database::open_local(&directory, key)) {
+        match block_on(Database::open(&directory, key)) {
             Ok(db) => break Arc::new(db),
             Err(limebase::Error::Io(e))
                 if e.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < timeout =>
@@ -153,15 +154,16 @@ fn open_primary(
     Ok((db, generation.failed.clone()))
 }
 
-pub fn reset_database_file(path: &Path) -> Result<(), String> {
-    let db = native_database(path).map_err(|e| e.to_string())?;
+/// Clear the database while retaining its key, identity and backup history.
+pub fn reset(path: &Path) -> Result<(), String> {
+    let db = open(path).map_err(|e| e.to_string())?;
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let key = fs::read(path.join(".key"))
         .map_err(|e| e.to_string())?
         .try_into()
         .map_err(|_| "invalid database key")?;
     block_on(async {
-        drop(Database::open_local(temp.path(), key).await?);
+        drop(Database::open(temp.path(), key).await?);
         db.import(temp.path(), Some(key)).await
     })
     .map(drop)
@@ -170,9 +172,9 @@ pub fn reset_database_file(path: &Path) -> Result<(), String> {
 
 /// Install a restored primary with all requests paused. Keep the displaced
 /// directory so a failed install can be undone without rewriting the data.
-pub fn replace_database(path: &Path, replacement: &Path, previous: &Path) -> Result<(), String> {
+pub fn restore(path: &Path, replacement: &Path, previous: &Path) -> Result<(), String> {
     fn swap(path: &Path, replacement: &Path, previous: &Path) -> anyhow::Result<()> {
-        drop(native_database(replacement)?);
+        drop(open(replacement)?);
         if previous.try_exists()? {
             fs::remove_dir_all(previous)?;
         }
@@ -189,7 +191,7 @@ pub fn replace_database(path: &Path, replacement: &Path, previous: &Path) -> Res
     swap(path, replacement, previous).map_err(|e| e.to_string())
 }
 
-pub fn snapshot_database(source: &Path, dest: &Path, busy: Duration) -> Result<(), String> {
+pub fn export(source: &Path, dest: &Path, busy: Duration) -> Result<(), String> {
     let (db, _) = open_primary(source, busy).map_err(|e| e.to_string())?;
     block_on(db.dump(dest)).map(drop).map_err(|e| e.to_string())
 }

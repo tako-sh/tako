@@ -1574,8 +1574,7 @@ impl ServerState {
         // The schema goes into the new file before it replaces the old one.
         let name = id.to_owned();
         let report = tokio::task::spawn_blocking(move || {
-            DatabaseHost::create_file(&create)
-                .map_err(|e| format!("create an empty database: {e}"))?;
+            DatabaseHost::create(&create).map_err(|e| format!("create an empty database: {e}"))?;
             match owner {
                 Some(owner) if !migrations.is_empty() => {
                     tako_db::migrate::migrate_file(&create, &owner, &migrations, false)

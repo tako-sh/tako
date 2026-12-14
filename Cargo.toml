@@ -37,7 +37,7 @@ thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.1"
-limebase = { git = "https://github.com/lilienblum/limebase", rev = "8f2a9d561eb794dbe85f43d00167afc36d16abab", default-features = false }
+limebase = { git = "https://github.com/lilienblum/limebase", rev = "12ed82392d0b07231c996b3a7903d1d5ac45a7de", default-features = false }
 # Match the version pinned by russh 0.66.
 ssh-key = { version = "=0.7.0-rc.13", features = ["ed25519", "getrandom"] }
 

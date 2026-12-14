@@ -78,12 +78,10 @@ fn batch(
                     let deleted = match edit {
                         Mutation::Put { key, value, ttl_ms } => {
                             let expires = ttl_ms.map(|ms| timestamp(now.saturating_add(ms)));
-                            tx.set_item_until(&key, value, expires)
-                                .await
-                                .map_err(storage)?;
+                            tx.set_until(&key, value, expires).await.map_err(storage)?;
                             false
                         }
-                        Mutation::Delete(key) => tx.remove_item(&key).await.map_err(storage)?,
+                        Mutation::Delete(key) => tx.remove(&key).await.map_err(storage)?,
                     };
                     outcomes.push(deleted);
                 }
@@ -503,7 +501,7 @@ mod tests {
         let live = Store::open(root.path(), system_clock()).unwrap();
         let pin = live.owner.pin_backup().unwrap();
         assert!(live.owner.pin_backup().is_err());
-        assert!(live.restore_local(root.path()).is_err());
+        assert!(live.restore(root.path()).is_err());
         live.put("k", b"1".to_vec(), None).unwrap();
         assert_eq!(live.get("k").unwrap().as_deref(), Some(&b"1"[..]));
         live.close();

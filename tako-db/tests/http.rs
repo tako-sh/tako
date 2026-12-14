@@ -23,7 +23,7 @@ struct Harness {
 fn harness(config: HostConfig) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
-    DatabaseHost::create_file(&path).unwrap();
+    DatabaseHost::create(&path).unwrap();
     let host = DatabaseHost::new(config);
     let id = DatabaseId::generate();
     host.register(id.clone(), path).unwrap();
@@ -1098,7 +1098,7 @@ async fn limebase_write_survives_reopen_and_snapshot_replacement() {
         result["results"][1]["response"]["result"]["affected_row_count"], 1,
         "{result}"
     );
-    h.host.snapshot(&h.id, &copy).await.unwrap();
+    h.host.export(&h.id, &copy).await.unwrap();
     h.host.close_all().await;
     h.host.register(h.id.clone(), live.clone()).unwrap();
     let query = execute("SELECT body FROM notes");
@@ -1110,13 +1110,13 @@ async fn limebase_write_survives_reopen_and_snapshot_replacement() {
     .await;
     assert_eq!(rows(&result["results"][0])[0][0]["value"], "first");
     h.host.close_all().await;
-    DatabaseHost::create_file(&staged).unwrap();
-    tako_db::native_database(&staged)
+    DatabaseHost::create(&staged).unwrap();
+    tako_db::open(&staged)
         .unwrap()
         .import(&copy, None)
         .await
         .unwrap();
-    tako_db::replace_database(&live, &staged, &previous).unwrap();
+    tako_db::restore(&live, &staged, &previous).unwrap();
     h.host.register(h.id.clone(), live).unwrap();
     let result = pipeline(&h, Value::Null, vec![query]).await;
     assert_eq!(rows(&result["results"][0])[0][0]["value"], "first");
@@ -1169,7 +1169,7 @@ async fn exporting_does_not_clear_pending_backup_changes() {
         h.host.has_changes(&h.id),
         "a fresh host does not know the history"
     );
-    h.host.snapshot(&h.id, &dir.path().join("a")).await.unwrap();
+    h.host.export(&h.id, &dir.path().join("a")).await.unwrap();
     assert!(h.host.has_changes(&h.id), "export leaves backups pending");
     h.host.clear_changed(&h.id);
     assert!(!h.host.has_changes(&h.id));

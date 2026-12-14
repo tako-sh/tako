@@ -72,8 +72,8 @@ impl TestServer {
     /// Creates a database and binds a new token to it in `scope`.
     pub fn database(&self, scope: &str) -> TestDatabase {
         let id = DatabaseId::generate();
-        let path = crate::local_database_path(self.dir.path(), id.as_str());
-        DatabaseHost::create_file(&path).expect("create test database");
+        let path = crate::local_path(self.dir.path(), id.as_str());
+        DatabaseHost::create(&path).expect("create test database");
         self.host
             .register(id.clone(), path.clone())
             .expect("register test database");
@@ -116,7 +116,7 @@ pub struct TestSql(Arc<limebase::Database>);
 
 impl TestSql {
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
-        crate::native_database(path.as_ref()).map(Self)
+        crate::open(path.as_ref()).map(Self)
     }
 
     /// Hold a write transaction to test contention with the hosted endpoint.

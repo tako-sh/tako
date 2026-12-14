@@ -54,7 +54,7 @@ pub(super) async fn copy_contents(
             state
                 .databases
                 .host
-                .snapshot(&id, dest)
+                .export(&id, dest)
                 .await
                 .map_err(|e| format!("copy database: {e}"))
         }

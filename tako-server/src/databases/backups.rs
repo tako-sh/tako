@@ -524,8 +524,8 @@ fn cached_archive(
     Ok(cached)
 }
 
-async fn native(path: PathBuf) -> Result<Arc<Database>, String> {
-    tokio::task::spawn_blocking(move || tako_db::native_database(&path))
+async fn open_database(path: PathBuf) -> Result<Arc<Database>, String> {
+    tokio::task::spawn_blocking(move || tako_db::open(&path))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("open native database: {e:#}"))
@@ -931,7 +931,7 @@ pub(super) async fn backup_locked(
         }
         let receipt = match &retry.source {
             Source::Sql(_) => {
-                let live = native(state.databases.database_path(&stored.name)).await?;
+                let live = open_database(state.databases.database_path(&stored.name)).await?;
                 live.backup(archive)
                     .await
                     .map_err(|e| format!("back up {}: {e:#}", stored.name))?
@@ -1169,7 +1169,7 @@ async fn restore_from(
         &work,
         with_deadline(TRANSFER_TIMEOUT, async {
             source
-                .restore_local(&replacement.join("data"))
+                .restore(&replacement.join("data"))
                 .await
                 .map_err(|e| format!("Cannot restore {}: {e:#}", stored.name))
         }),
@@ -1225,7 +1225,7 @@ async fn restore_from(
                 .pause(&id, "database is being restored")
                 .await
                 .map_err(|e| e.to_string())?;
-            let live = native(guard.path().to_owned()).await?;
+            let live = open_database(guard.path().to_owned()).await?;
             prepare_runtime_state(&live, &recovered).await?;
             Install::Sql(guard)
         }
@@ -1252,7 +1252,7 @@ async fn restore_from(
         let _work = work;
         match install {
             Install::Sql(guard) => {
-                tako_db::replace_database(guard.path(), &replacement, &previous)?;
+                tako_db::restore(guard.path(), &replacement, &previous)?;
                 guard.mark_changed();
             }
             Install::Kv(kv, id) => {
@@ -1261,8 +1261,7 @@ async fn restore_from(
                 // so cleanup can never discard the displaced store.
                 stage_previous(&replacement, &previous)
                     .map_err(|e| format!("stage restored KV store: {e}"))?;
-                kv.restore_local(&id, &previous)
-                    .map_err(|e| e.to_string())?;
+                kv.restore(&id, &previous).map_err(|e| e.to_string())?;
             }
         }
         Ok::<_, String>(())
@@ -1337,12 +1336,12 @@ pub(crate) async fn replace_locked(
             .map_err(|e| format!("read reset database key: {e}"))?
             .try_into()
             .map_err(|_| "invalid reset database key")?;
-        (native(replacement).await?, directory, key)
+        (open_database(replacement).await?, directory, key)
     } else {
         let parent = replacement.parent().ok_or("missing import directory")?;
         let directory = parent.join("imported");
         let key = super::decode_backup_key(&stored.secrets.backup_key_base64)?;
-        let db = Database::open_local(&directory, key)
+        let db = Database::open(&directory, key)
             .await
             .map_err(|e| format!("prepare import: {e}"))?;
         db.import(&replacement, None)
@@ -1356,7 +1355,7 @@ pub(crate) async fn replace_locked(
         .pause(&id, pause_reason)
         .await
         .map_err(|e| e.to_string())?;
-    let live = native(guard.path().to_owned()).await?;
+    let live = open_database(guard.path().to_owned()).await?;
     prepare_runtime_state(&live, &staged).await?;
     // Limebase opens the staged primary directly, so release its writer first.
     drop(staged);
@@ -1421,7 +1420,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let stored = fixture();
         let remote = Arc::new(object_store::memory::InMemory::new());
-        let old = Database::open_local(dir.path().join("old"), [7; 32])
+        let old = Database::open(dir.path().join("old"), [7; 32])
             .await
             .unwrap();
         old.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)", ())
@@ -1454,10 +1453,7 @@ mod tests {
             .reserve(remote.as_ref(), Some("server-b"))
             .await
             .unwrap();
-        let moved = origin
-            .restore_local(&dir.path().join("moved"))
-            .await
-            .unwrap();
+        let moved = origin.restore(&dir.path().join("moved")).await.unwrap();
         let mut snapshot = metadata(remote.as_ref(), &root, revision, bytes)
             .await
             .unwrap();
@@ -1489,10 +1485,7 @@ mod tests {
         let latest = moved.backup(&target).await.unwrap();
         assert_ne!(stale_receipt, latest);
         let fresh = archive(remote, &stored, &new_root).unwrap();
-        let restored = fresh
-            .restore_local(&dir.path().join("verify"))
-            .await
-            .unwrap();
+        let restored = fresh.restore(&dir.path().join("verify")).await.unwrap();
         assert_eq!(restored.latest_receipt().await.unwrap(), latest);
     }
 }

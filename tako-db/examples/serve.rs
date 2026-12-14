@@ -12,7 +12,7 @@ use tako_db::{Binding, DatabaseHost, DatabaseId, Home, HostConfig, generate_toke
 async fn main() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let path = dir.path().join("database");
-    DatabaseHost::create_file(&path).expect("create database");
+    DatabaseHost::create(&path).expect("create database");
 
     let mut config = HostConfig::default();
     if let Ok(seconds) = std::env::var("TAKO_DATABASE_STREAM_IDLE_SECONDS") {

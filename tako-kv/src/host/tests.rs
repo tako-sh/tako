@@ -273,20 +273,15 @@ async fn native_backup_and_restore_preserve_ownership_and_revision_tracking() {
     assert!(host.has_changes(&id));
 
     let staged = tempfile::tempdir_in(dir.path()).unwrap();
-    drop(
-        archive
-            .restore_local(&staged.path().join("data"))
-            .await
-            .unwrap(),
-    );
+    drop(archive.restore(&staged.path().join("data")).await.unwrap());
     let staged_key = staged.path().join("key");
     std::fs::write(&staged_key, [1; 32]).unwrap();
-    assert!(host.restore_local(&id, staged.path()).is_err());
+    assert!(host.restore(&id, staged.path()).is_err());
     assert_eq!(host.admin(&id, get("k")).unwrap(), serde_json::json!("2"));
     assert!(host.has_changes(&id));
 
     std::fs::write(staged_key, key).unwrap();
-    host.restore_local(&id, staged.path()).unwrap();
+    host.restore(&id, staged.path()).unwrap();
     assert!(!host.has_changes(&id));
     assert_eq!(other.admin(&id, get("k")).unwrap(), serde_json::json!("1"));
     let displaced = StoreId::parse("displaced").unwrap();

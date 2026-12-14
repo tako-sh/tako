@@ -2168,7 +2168,7 @@ fn reset_local(
         );
     }
     if path.exists() {
-        tako_db::reset_database_file(&path)?;
+        tako_db::reset(&path)?;
     }
     // Only this database: the others keep their state.
     let migrated = crate::local_databases::development_migrations(

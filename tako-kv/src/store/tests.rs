@@ -121,7 +121,7 @@ fn exports_round_trip_into_another_store_and_skip_expired_keys() {
                 let mut write = kv.begin_write().await.map_err(storage)?;
                 for i in 0..2_500 {
                     write
-                        .set_item(
+                        .set(
                             &format!("key:{i}"),
                             format!("{{\"n\":{i}}}").into_bytes(),
                             None,
@@ -136,13 +136,13 @@ fn exports_round_trip_into_another_store_and_skip_expired_keys() {
     f.put("short", "1", Some(1_000)).unwrap();
     f.put("long", "2", Some(100_000)).unwrap();
     let export = f.dir.path().join("export.redb");
-    let exported = f.store.export_to(&export).unwrap();
+    let exported = f.store.export(&export).unwrap();
     assert_eq!(exported.keys, 2_502);
 
     let other = fixture();
     other.put("old", "1", None).unwrap();
     other.advance(5_000);
-    let imported = other.store.replace_from(&export).unwrap();
+    let imported = other.store.import(&export).unwrap();
     // `short` expired before the import; `old` was replaced.
     assert_eq!(imported.keys, 2_501);
     assert_eq!(other.get("old"), None);
@@ -161,7 +161,7 @@ fn imports_reject_other_files_without_changes() {
     let not_export = f.dir.path().join("plain.txt");
     std::fs::write(&not_export, "hello").unwrap();
     assert!(matches!(
-        f.store.replace_from(&not_export),
+        f.store.import(&not_export),
         Err(StoreError::Invalid(_))
     ));
     assert_eq!(f.get("kept").as_deref(), Some("1"));
@@ -172,7 +172,7 @@ fn incomplete_export_does_not_replace_live_keys() {
     let f = fixture();
     f.put("kept", "1", None).unwrap();
     let path = f.dir.path().join("incomplete.redb");
-    f.store.export_to(&path).unwrap();
+    f.store.export(&path).unwrap();
     {
         let db = redb::Database::open(&path).unwrap();
         let tx = db.begin_write().unwrap();
@@ -182,10 +182,7 @@ fn incomplete_export_does_not_replace_live_keys() {
             .unwrap();
         tx.commit().unwrap();
     }
-    assert!(matches!(
-        f.store.replace_from(&path),
-        Err(StoreError::Invalid(_))
-    ));
+    assert!(matches!(f.store.import(&path), Err(StoreError::Invalid(_))));
     assert_eq!(f.get("kept").as_deref(), Some("1"));
 }
 
@@ -213,7 +210,7 @@ async fn only_confirmed_backups_clear_changes_and_imports_set_them() {
     f.put("kept", "1", None).unwrap();
     assert!(f.store.has_changes());
     let snapshot = f.dir.path().join("snapshot.redb");
-    f.store.export_to(&snapshot).unwrap();
+    f.store.export(&snapshot).unwrap();
     assert!(f.store.has_changes());
     f.store.backup(archive).await.unwrap();
     assert!(!f.store.has_changes());
@@ -221,7 +218,7 @@ async fn only_confirmed_backups_clear_changes_and_imports_set_them() {
 
     f.store.backup(test_archive(&f.path)).await.unwrap();
     assert!(!f.store.has_changes());
-    let imported = f.store.replace_from(&snapshot).unwrap();
+    let imported = f.store.import(&snapshot).unwrap();
     assert_eq!(imported.keys, 1);
     assert!(f.store.has_changes());
     assert_eq!(f.get("new"), None);

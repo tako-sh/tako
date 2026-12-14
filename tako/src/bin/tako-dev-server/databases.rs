@@ -31,7 +31,7 @@ static SERVER: OnceCell<Server> = OnceCell::const_new();
 
 /// Storage for a project's workflow or channel database.
 pub(crate) fn runtime_database_path(project_dir: &str, name: &str) -> PathBuf {
-    tako_db::local_database_path(&Path::new(project_dir).join(".tako/data/tako"), name)
+    tako_db::local_path(&Path::new(project_dir).join(".tako/data/tako"), name)
 }
 
 async fn server() -> Result<&'static Server, String> {
@@ -204,7 +204,7 @@ mod tests {
     #[tokio::test]
     async fn registrations_share_databases_and_keep_tokens() {
         let dir = tempfile::tempdir().unwrap();
-        let database = tako_db::local_database_path(dir.path(), "shop");
+        let database = tako_db::local_path(dir.path(), "shop");
         let bindings = HashMap::from([("db".to_string(), database.display().to_string())]);
 
         let first = connect("/a/tako.toml", &bindings).await.unwrap();
@@ -217,14 +217,12 @@ mod tests {
         let again = connect("/a/tako.toml", &bindings).await.unwrap();
         assert_eq!(again["db"].auth_token, first["db"].auth_token);
 
-        let invalid = tako_db::local_database_path(dir.path(), "invalid");
+        let invalid = tako_db::local_path(dir.path(), "invalid");
         std::fs::write(&invalid, b"not a directory").unwrap();
         let failed = HashMap::from([
             (
                 "new".to_owned(),
-                tako_db::local_database_path(dir.path(), "new")
-                    .display()
-                    .to_string(),
+                tako_db::local_path(dir.path(), "new").display().to_string(),
             ),
             ("invalid".to_owned(), invalid.display().to_string()),
         ]);

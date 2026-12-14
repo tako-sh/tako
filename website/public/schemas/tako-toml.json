@@ -182,7 +182,7 @@
       "description": "Settings for a Tako-hosted database, from `[db.<name>]`, or a KV\nstore, from `[kv.<name>]`. The database itself, its server and access,\nlive in the network's records; this table is needed only to override the\nenvironment's backup storage.",
       "properties": {
         "backup": {
-          "description": "Private S3-compatible storage resource that receives snapshots.\nDefaults to the deploying environment's `backup.storage`.",
+          "description": "Private S3-compatible storage resource that receives backups.\nDefaults to the deploying environment's `backup.storage`.",
           "type": "string"
         }
       },

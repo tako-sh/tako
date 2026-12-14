@@ -91,7 +91,7 @@ mod tests {
     use limebase::Database;
 
     async fn store(dir: &tempfile::TempDir, name: &str, setup: &[&str]) -> Result<Database> {
-        let db = Database::open_local(dir.path().join(name), [5; 32]).await?;
+        let db = Database::open(dir.path().join(name), [5; 32]).await?;
         let tx = db.begin().await?;
         for sql in schema_statements() {
             tx.execute(&sql, ()).await?;

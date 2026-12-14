@@ -138,7 +138,7 @@ async fn restore_recovers_the_latest_uploaded_state() {
     );
     assert_eq!(count(&state, ID).await, 1);
     let previous = state.databases.database_dir(ID).join("previous");
-    let db = tokio::task::spawn_blocking(move || tako_db::native_database(&previous))
+    let db = tokio::task::spawn_blocking(move || tako_db::open(&previous))
         .await
         .unwrap()
         .unwrap();
@@ -941,7 +941,7 @@ async fn a_restore_that_stopped_before_clearing_its_marker_backs_up() {
     // before it removed the marker.
     let path = state.databases.database_path(ID);
     let staged = path.with_extension("staged");
-    tako_db::DatabaseHost::create_file(&staged).unwrap();
+    tako_db::DatabaseHost::create(&staged).unwrap();
     std::fs::rename(&path, state.databases.database_dir(ID).join("previous")).unwrap();
     std::fs::rename(&staged, &path).unwrap();
     assert!(!crate::databases::backups::is_unrestored(&state, ID).unwrap());
@@ -1015,7 +1015,7 @@ async fn a_plain_db_round_trips_between_databases_with_different_keys() {
     state
         .databases
         .host
-        .snapshot(&db_id, &temp.path().join("copy.db"))
+        .export(&db_id, &temp.path().join("copy.db"))
         .await
         .unwrap();
     assert!(!state.databases.host.has_changes(&db_id));
@@ -1965,7 +1965,7 @@ async fn a_create_that_fails_to_open_leaves_nothing_behind() {
     // Something else already holds the name in the database host, so the
     // new database cannot be registered.
     let other = temp.path().join("other-database");
-    tako_db::DatabaseHost::create_file(&other).unwrap();
+    tako_db::DatabaseHost::create(&other).unwrap();
     let id = tako_db::DatabaseId::parse(ID).unwrap();
     state.databases.host.register(id.clone(), other).unwrap();
     let failed = error(

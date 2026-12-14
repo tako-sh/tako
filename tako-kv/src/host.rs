@@ -443,10 +443,10 @@ impl KvHost {
         let store = self
             .store(id)
             .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
-        Ok(store.export_to(path)?)
+        Ok(store.export(path)?)
     }
 
-    /// Publish a native backup and track the revision the archive confirmed.
+    /// Publish a Limebase backup and track the revision the archive confirmed.
     pub async fn backup(
         &self,
         id: &StoreId,
@@ -458,13 +458,13 @@ impl KvHost {
         Ok(store.backup(archive).await?)
     }
 
-    /// Exchange the live store with a closed native restore on the same filesystem.
+    /// Exchange the live store with a closed, restored database on the same filesystem.
     /// On success, the displaced store remains in `staged/data`. Blocks.
-    pub fn restore_local(&self, id: &StoreId, staged: &Path) -> Result<(), HostError> {
+    pub fn restore(&self, id: &StoreId, staged: &Path) -> Result<(), HostError> {
         let store = self
             .store(id)
             .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
-        Ok(store.restore_local(staged)?)
+        Ok(store.restore(staged)?)
     }
 
     /// Whether a store may differ from its last backup. False for a store
@@ -492,18 +492,18 @@ impl KvHost {
         let store = self
             .store(id)
             .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
-        Ok(store.replace_from(path)?)
+        Ok(store.import(path)?)
     }
 
-    /// Create a store with the same encryption key as its native backup archive.
+    /// Create a store with the same encryption key as its backup archive.
     pub fn create_with_key(path: &Path, key: [u8; 32]) -> Result<(), HostError> {
         Ok(crate::store::create_with_key(path, key)?)
     }
 
     /// Creates an empty Limebase store at `path`, closed again before this
     /// returns.
-    pub fn create_file(path: &Path) -> Result<(), HostError> {
-        Ok(crate::store::create_file(path)?)
+    pub fn create(path: &Path) -> Result<(), HostError> {
+        Ok(crate::store::create(path)?)
     }
 }
 

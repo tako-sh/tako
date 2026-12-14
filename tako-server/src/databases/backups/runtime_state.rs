@@ -151,8 +151,8 @@ mod tests {
     use super::*;
 
     async fn databases(dir: &tempfile::TempDir, setup: &[&str]) -> Result<(Database, Database)> {
-        let current = Database::open_local(dir.path().join("live"), [1; 32]).await?;
-        let staged = Database::open_local(dir.path().join("staged"), [2; 32]).await?;
+        let current = Database::open(dir.path().join("live"), [1; 32]).await?;
+        let staged = Database::open(dir.path().join("staged"), [2; 32]).await?;
         let tx = staged.begin().await?;
         for sql in setup {
             tx.execute(sql, ()).await?;

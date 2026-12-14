@@ -237,7 +237,7 @@ pub(crate) fn database_path(project_dir: &Path, database: &str) -> PathBuf {
 }
 
 fn environment_database_path(project_dir: &Path, database: &str, environment: &str) -> PathBuf {
-    tako_db::local_database_path(
+    tako_db::local_path(
         &data_root(project_dir, environment).join("databases"),
         database,
     )
