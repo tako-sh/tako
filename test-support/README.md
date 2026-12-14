@@ -36,7 +36,7 @@ liveness.
 
 ```sh
 cargo run -p tako-channels --example notification_bench
-cargo run -p tako-workflows --example sqlite_commit_bench
+cargo run -p tako-workflows --example limebase_commit_bench
 ```
 
 The Rust examples measure store operations against an in-process database host,

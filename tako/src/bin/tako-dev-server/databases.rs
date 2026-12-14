@@ -1,9 +1,9 @@
 //! Local databases for apps registered with the dev daemon.
 //!
-//! The daemon serves each project's SQLite files over the same protocol as
+//! The daemon serves each project's SQL databases over the same protocol as
 //! `tako-server`, on one loopback port shared by every registered app. Each
 //! registration (keyed by its config path) gets its own tokens, which stay
-//! stable across re-registration while a binding names the same file, so
+//! stable across re-registration while a binding names the same database, so
 //! running workflow workers keep working after a reload.
 
 use std::collections::{BTreeMap, HashMap};
@@ -21,9 +21,9 @@ struct Server {
 
 #[derive(Default)]
 struct Registrations {
-    /// Served files and their IDs.
-    files: HashMap<PathBuf, DatabaseId>,
-    /// Config path → binding → (file, token).
+    /// Served database directories and their IDs.
+    databases: HashMap<PathBuf, DatabaseId>,
+    /// Config path → binding → (path, token).
     scopes: HashMap<String, BTreeMap<String, (PathBuf, String)>>,
 }
 
@@ -60,7 +60,7 @@ async fn server() -> Result<&'static Server, String> {
         .await
 }
 
-/// Serves `bindings` (binding name → SQLite file) for the app registered at
+/// Serves `bindings` (binding name → database directory) for the app registered at
 /// `config_path`, replacing its previous bindings, and returns the
 /// connections its processes receive.
 pub(crate) async fn connect(
@@ -71,10 +71,10 @@ pub(crate) async fn connect(
         release(config_path).await;
         return Ok(HashMap::new());
     }
-    for (binding, file) in bindings {
-        if !Path::new(file).is_absolute() {
+    for (binding, directory) in bindings {
+        if !Path::new(directory).is_absolute() {
             return Err(format!(
-                "database binding {binding} must name an absolute path, got {file}"
+                "database binding {binding} must name an absolute path, got {directory}"
             ));
         }
     }
@@ -88,14 +88,14 @@ pub(crate) async fn connect(
 
     let mut scope = BTreeMap::new();
     let mut host_bindings = Vec::new();
-    for (binding, file) in bindings {
-        let path = PathBuf::from(file);
-        let id = match registrations.files.get(&path) {
+    for (binding, directory) in bindings {
+        let path = PathBuf::from(directory);
+        let id = match registrations.databases.get(&path) {
             Some(id) => id.clone(),
             None => {
                 let host = server.host.clone();
                 let register_path = path.clone();
-                // Creating and locking the file blocks.
+                // Opening the database blocks.
                 let opened =
                     tokio::task::spawn_blocking(move || host.register_local(register_path))
                         .await
@@ -110,7 +110,7 @@ pub(crate) async fn connect(
                         return Err(format!("open {}: {error}", path.display()));
                     }
                 };
-                registrations.files.insert(path.clone(), id.clone());
+                registrations.databases.insert(path.clone(), id.clone());
                 id
             }
         };
@@ -144,7 +144,7 @@ pub(crate) async fn connect(
 }
 
 /// Revokes the bindings of the app registered at `config_path` and closes
-/// files no other app uses.
+/// databases no other app uses.
 pub(crate) async fn release(config_path: &str) {
     let Some(server) = SERVER.get() else {
         return;
@@ -164,7 +164,7 @@ async fn close_unused(server: &Server, registrations: &mut Registrations) {
         .flat_map(|scope| scope.values().map(|(path, _)| path))
         .collect();
     let unused: Vec<(PathBuf, DatabaseId)> = registrations
-        .files
+        .databases
         .iter()
         .filter(|(path, _)| !used.contains(path))
         .map(|(path, id)| (path.clone(), id.clone()))
@@ -172,9 +172,9 @@ async fn close_unused(server: &Server, registrations: &mut Registrations) {
     for (path, id) in unused {
         match server.host.unregister(&id).await {
             Ok(()) => {
-                registrations.files.remove(&path);
+                registrations.databases.remove(&path);
             }
-            // Still registered: keep the mapping, so binding the file again
+            // Still registered: keep the mapping, so binding the database again
             // reuses it and a later release retries the close.
             Err(error) => {
                 tracing::warn!(path = %path.display(), "Failed to close local database: {error}");
@@ -189,7 +189,8 @@ mod tests {
 
     async fn query(connection: &DatabaseConnection, sql: &str) -> reqwest::Response {
         let body = serde_json::json!({"baton": null, "requests": [
-            {"type": "execute", "stmt": {"sql": sql}}
+            {"type": "execute", "stmt": {"sql": sql}},
+            {"type": "close"}
         ]});
         reqwest::Client::new()
             .post(format!("{}/v2/pipeline", connection.url))
@@ -201,12 +202,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registrations_share_files_and_keep_tokens() {
+    async fn registrations_share_databases_and_keep_tokens() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("shop.sqlite").display().to_string();
-        let bindings = HashMap::from([("db".to_string(), file.clone())]);
+        let database = tako_db::local_database_path(dir.path(), "shop");
+        let bindings = HashMap::from([("db".to_string(), database.display().to_string())]);
 
         let first = connect("/a/tako.toml", &bindings).await.unwrap();
+        assert!(database.is_dir());
         let other = connect("/b/tako.toml", &bindings).await.unwrap();
         assert_ne!(first["db"].auth_token, other["db"].auth_token);
         let response = query(&first["db"], "CREATE TABLE t (x)").await;
@@ -215,18 +217,27 @@ mod tests {
         let again = connect("/a/tako.toml", &bindings).await.unwrap();
         assert_eq!(again["db"].auth_token, first["db"].auth_token);
 
-        let invalid = dir.path().join("not-a-database");
-        std::fs::create_dir(&invalid).unwrap();
+        let invalid = tako_db::local_database_path(dir.path(), "invalid");
+        std::fs::write(&invalid, b"not a directory").unwrap();
         let failed = HashMap::from([
             (
                 "new".to_owned(),
-                dir.path().join("new.sqlite").display().to_string(),
+                tako_db::local_database_path(dir.path(), "new")
+                    .display()
+                    .to_string(),
             ),
             ("invalid".to_owned(), invalid.display().to_string()),
         ]);
         assert!(connect("/a/tako.toml", &failed).await.is_err());
         assert_eq!(
-            SERVER.get().unwrap().registrations.lock().await.files.len(),
+            SERVER
+                .get()
+                .unwrap()
+                .registrations
+                .lock()
+                .await
+                .databases
+                .len(),
             1
         );
         assert_eq!(query(&first["db"], "SELECT 1").await.status(), 200);
@@ -234,7 +245,10 @@ mod tests {
         release("/a/tako.toml").await;
         assert_eq!(query(&first["db"], "SELECT 1").await.status(), 401);
         let response = query(&other["db"], "SELECT count(*) FROM t").await;
-        assert!(response.status().is_success(), "the file stays open for /b");
+        assert!(
+            response.status().is_success(),
+            "the database stays open for /b"
+        );
 
         release("/b/tako.toml").await;
         assert!(
@@ -244,14 +258,14 @@ mod tests {
                 .registrations
                 .lock()
                 .await
-                .files
+                .databases
                 .is_empty()
         );
     }
 
     #[tokio::test]
     async fn relative_paths_are_rejected() {
-        let bindings = HashMap::from([("db".to_string(), "shop.sqlite".to_string())]);
+        let bindings = HashMap::from([("db".to_string(), "shop.limebase".to_string())]);
         assert!(connect("/c/tako.toml", &bindings).await.is_err());
     }
 }

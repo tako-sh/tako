@@ -1,102 +1,46 @@
-//! Continuous backups of hosted databases.
-//!
-//! While a database has backup storage, this server captures its committed
-//! changes every few seconds and uploads them, encrypted with the database's
-//! key, under `_tako/databases/<name>/<generation>/` (see `tako-backup`). Any
-//! transaction of the last seven days can be restored. Full images (bases)
-//! are captured when capture starts, once a day while the database changes,
-//! and by `tako db backup`; retention keeps some of them for four weeks.
-//! Deploys, migrations, and replacements name the transaction before them
-//! with a restore point.
+//! SQL and KV backups use the database's encrypted Limebase archive.
+//! The latest confirmed native checkpoint and log are authoritative. A single
+//! JSON object records the reason and time for display. The holder marker
+//! prevents an old server from continuing to back up a moved database.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(test)]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use limebase::Database;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path as ObjectPath};
 use serde::{Deserialize, Serialize};
-use tako_backup::{Capture, Point, Replica, Stored, Target};
-use tako_core::{DatabaseBackupStatus, DatabaseSnapshot, SnapshotReason, StorageBinding};
+use tako_core::{
+    DatabaseBackupStatus, DatabaseEngine, DatabaseSnapshot, SnapshotReason, StorageBinding,
+};
 use tako_db::DatabaseId;
+use tako_kv::StoreId;
 
 use super::now_unix_secs;
 use super::objects::{METADATA_TIMEOUT, backup_store, put_json_object, with_deadline};
-use super::work::{
-    SpaceReservation, WorkDir, fresh_work_dir, keeping_fresh, remove_stale_work_dirs,
-};
+use super::work::{fresh_work_dir, keeping_fresh, remove_stale_work_dirs};
 use crate::ServerState;
 use crate::state_store::StoredDatabase;
 
-const SCHEDULER_TICK: Duration = tako_backup::SYNC_INTERVAL;
-/// Housekeeping runs once every this many ticks, about once a minute.
+const SCHEDULER_TICK: Duration = Duration::from_secs(10);
 const HOUSEKEEPING_TICKS: u64 = 6;
-/// Databases backed up at once, so slow storage delays only its own.
 const CONCURRENCY: usize = 8;
-/// Without known changes, capture still looks at the database this often.
-const IDLE_SYNC: Duration = Duration::from_secs(60);
-/// Longest an upload of pending captures may take before it is retried,
-/// beyond the time its size needs (see `upload_timeout`).
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-/// How often retention runs for a database.
-const PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-/// How long stopping waits for the databases' final uploads.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(20);
-/// Objects deleted per request when a database's backups are deleted, the
-/// most an S3 `DeleteObjects` request takes.
 const DELETE_BATCH: usize = 1000;
+
 /// What `status` reports about a database's backups. The object store is
 /// the record; this is what this process last saw.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct BackupState {
+    archive: Option<Arc<CachedArchive>>,
     pub last_snapshot: Option<DatabaseSnapshot>,
     pub replicated_at_unix_secs: Option<u64>,
     pub last_attempt_unix_secs: Option<u64>,
     pub last_error: Option<String>,
-    /// For a KV store's snapshots: whether `last_snapshot` was read from
-    /// the object store.
-    pub loaded: bool,
-}
-
-/// One database's capture, guarded by its own lock: the periodic job,
-/// restore points, and replacements take turns.
-#[derive(Default)]
-pub(crate) struct Slot {
-    open: Option<Open>,
-    /// Points of a capture that closed before their segments were uploaded,
-    /// for the capture that opens next on the same spool.
-    waiting: Vec<Point>,
-    /// After a failure, remote work waits until then; capture continues.
-    retry_at: Option<Instant>,
-    backoff: Duration,
-    pruned_at: Option<Instant>,
-}
-
-struct Open {
-    capture: Capture,
-    generation: String,
-    backup: StorageBinding,
-    base_at: Instant,
-    synced_at: Instant,
-    changed_since_base: bool,
-    /// Points to publish once their segments are uploaded.
-    points: Vec<Point>,
-    /// Whether an upload since opening confirmed that no other history
-    /// lies above this capture's.
-    checked: bool,
-}
-
-/// Every database's slot.
-pub(crate) type Slots = parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Slot>>>>;
-
-fn slot(state: &ServerState, name: &str) -> Arc<tokio::sync::Mutex<Slot>> {
-    state
-        .databases
-        .slots
-        .lock()
-        .entry(name.to_owned())
-        .or_default()
-        .clone()
 }
 
 /// A database's prefix in its backup storage. The generation keeps a
@@ -113,165 +57,216 @@ fn holder_key(stored: &StoredDatabase) -> String {
     format!("{}/holder", prefix(stored))
 }
 
-fn spool_dir(state: &ServerState, name: &str) -> PathBuf {
-    state.databases.database_dir(name).join("replica")
-}
-
-#[derive(Serialize, Deserialize)]
-struct Holder {
-    server: String,
-    since_unix_secs: u64,
-}
-
-/// The holder a deleted database's prefix keeps: no server is named so, so a
-/// copy that a delete could not reach uploads nothing into the deleted
-/// history when it comes back.
+// A moved primary publishes to a fresh namespace. Even an upload that
+// started before the move can finish only in its original namespace.
 const DELETED_HOLDER: &str = "(deleted)";
-
-/// The holder a given-up claim leaves. It names no server and bars none,
-/// like a prefix without a holder. A claim is given up by replacing it
-/// conditionally: a delete could remove a newer claim made after the read.
 const UNCLAIMED_HOLDER: &str = "(none)";
 
-/// A holder object as read: the server it names, if any, and the object's
-/// version, for a write that must not replace a newer claim.
+#[derive(Clone, Serialize, Deserialize)]
+struct Owner {
+    server: String,
+    suffix: String,
+}
+
+impl Owner {
+    fn root(&self, stored: &StoredDatabase) -> String {
+        let root = prefix(stored);
+        if self.suffix.is_empty() {
+            root
+        } else {
+            format!("{root}/moves/{}", self.suffix)
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Holder {
+    #[serde(flatten)]
+    owner: Owner,
+    // A repeated claim by the same server gets a different epoch. This
+    // also prevents ABA when the store compares object contents by ETag.
+    epoch: String,
+    pending: bool,
+    previous: Option<Owner>,
+}
+
+impl Holder {
+    fn active(owner: Owner) -> Self {
+        Self {
+            owner,
+            epoch: nanoid::nanoid!(),
+            pending: false,
+            previous: None,
+        }
+    }
+
+    fn check_writer(&self, stored: &StoredDatabase, own: Option<&str>) -> Result<(), String> {
+        match self.owner.server.as_str() {
+            DELETED_HOLDER => Err(format!(
+                "database {} was deleted. This copy no longer uploads backups.",
+                stored.name
+            )),
+            server if server != UNCLAIMED_HOLDER && Some(server) != own => Err(format!(
+                "database {} was moved to another server ({server}). This copy no longer uploads backups.",
+                stored.name
+            )),
+            _ if self.pending => Err(format!("database {} is being moved", stored.name)),
+            _ => Ok(()),
+        }
+    }
+}
+
 struct Claim {
-    server: Option<String>,
-    version: object_store::UpdateVersion,
+    key: ObjectPath,
+    holder: Holder,
+    version: Option<object_store::UpdateVersion>,
 }
 
-async fn read_holder(
-    remote: &dyn ObjectStore,
-    stored: &StoredDatabase,
-) -> Result<Option<String>, String> {
-    let key = ObjectPath::parse(holder_key(stored)).map_err(|e| e.to_string())?;
-    Ok(read_claim(remote, &key)
-        .await?
-        .and_then(|claim| claim.server))
-}
-
-async fn read_claim(remote: &dyn ObjectStore, key: &ObjectPath) -> Result<Option<Claim>, String> {
-    with_deadline(METADATA_TIMEOUT, async {
-        let object = match remote.get(key).await {
-            Ok(object) => object,
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(error) => return Err(format!("read the database's holder: {error}")),
-        };
-        let version = object_store::UpdateVersion {
-            e_tag: object.meta.e_tag.clone(),
-            version: object.meta.version.clone(),
-        };
-        let bytes = object
-            .bytes()
-            .await
-            .map_err(|e| format!("read the database's holder: {e}"))?;
-        let server = serde_json::from_slice::<Holder>(&bytes)
-            .ok()
-            .map(|holder| holder.server)
-            .filter(|server| server != UNCLAIMED_HOLDER);
-        Ok(Some(Claim { server, version }))
-    })
-    .await
-}
-
-/// Records a holder naming `server`, or none, in place of `read`: the claim
-/// read before, or no holder at all. Unless the holder is still what was
-/// read, it writes nothing and returns false.
-async fn write_claim(
-    remote: &dyn ObjectStore,
-    key: &ObjectPath,
-    read: Option<Claim>,
-    server: Option<&str>,
-) -> Result<bool, String> {
-    let holder = Holder {
-        server: server.unwrap_or(UNCLAIMED_HOLDER).to_owned(),
-        since_unix_secs: now_unix_secs(),
-    };
-    let body = serde_json::to_vec(&holder).map_err(|e| e.to_string())?;
-    let options = object_store::PutOptions {
-        mode: read.map_or(object_store::PutMode::Create, |claim| {
-            object_store::PutMode::Update(claim.version)
-        }),
-        ..Default::default()
-    };
-    with_deadline(METADATA_TIMEOUT, async {
-        match remote.put_opts(key, body.into(), options).await {
-            Ok(_) => Ok(true),
-            Err(
-                object_store::Error::Precondition { .. }
-                | object_store::Error::AlreadyExists { .. },
-            ) => Ok(false),
-            Err(error) => Err(format!("record the database's holder: {error}")),
-        }
-    })
-    .await
-}
-
-/// Why this server may not upload a database's backups.
-enum Refused {
-    /// Another server holds the database: this copy stops backing up until
-    /// the holder changes.
-    Moved(String),
-    /// The database was deleted: this copy stops too.
-    Deleted(String),
-    /// The holder could not be read.
-    Unavailable(String),
-}
-
-impl Refused {
-    fn fenced(&self) -> bool {
-        !matches!(self, Self::Unavailable(_))
-    }
-}
-
-impl From<Refused> for String {
-    fn from(refused: Refused) -> Self {
-        match refused {
-            Refused::Moved(message) | Refused::Deleted(message) | Refused::Unavailable(message) => {
-                message
-            }
-        }
-    }
-}
-
-/// Fails when another server holds the database.
-async fn check_holder(
-    remote: &dyn ObjectStore,
-    stored: &StoredDatabase,
-    own: Option<&str>,
-) -> Result<(), Refused> {
-    let Some(own) = own else {
-        return Ok(());
-    };
-    match read_holder(remote, stored)
+impl Claim {
+    async fn read(remote: &dyn ObjectStore, stored: &StoredDatabase) -> Result<Self, String> {
+        let key = ObjectPath::parse(holder_key(stored)).map_err(|e| e.to_string())?;
+        with_deadline(METADATA_TIMEOUT, async {
+            let object = match remote.get(&key).await {
+                Ok(object) => object,
+                Err(object_store::Error::NotFound { .. }) => {
+                    return Ok(Self {
+                        key,
+                        holder: Holder {
+                            owner: Owner {
+                                server: UNCLAIMED_HOLDER.into(),
+                                suffix: String::new(),
+                            },
+                            epoch: String::new(),
+                            pending: false,
+                            previous: None,
+                        },
+                        version: None,
+                    });
+                }
+                Err(error) => return Err(format!("read the database's holder: {error}")),
+            };
+            let version = Some(object_store::UpdateVersion {
+                e_tag: object.meta.e_tag.clone(),
+                version: object.meta.version.clone(),
+            });
+            let bytes = object
+                .bytes()
+                .await
+                .map_err(|e| format!("read the database's holder: {e}"))?;
+            let holder = serde_json::from_slice::<Holder>(&bytes)
+                .map_err(|e| format!("invalid database holder: {e}"))?;
+            Ok(Self {
+                key,
+                holder,
+                version,
+            })
+        })
         .await
-        .map_err(Refused::Unavailable)?
-    {
-        Some(holder) if holder == DELETED_HOLDER => Err(Refused::Deleted(format!(
-            "database {} was deleted; this copy no longer uploads backups. Remove it with `tako db delete {} --server <this server>`",
-            stored.name, stored.name
-        ))),
-        Some(holder) if holder != own => Err(Refused::Moved(format!(
-            "database {} was moved to another server ({holder}); this copy no longer uploads backups. Remove it with `tako db delete {} --server <this server>`",
-            stored.name, stored.name
-        ))),
-        _ => Ok(()),
+    }
+
+    async fn verify(
+        &self,
+        remote: &dyn ObjectStore,
+        stored: &StoredDatabase,
+    ) -> Result<(), String> {
+        let current = Self::read(remote, stored).await?;
+        if current.holder.epoch != self.holder.epoch {
+            return Err(format!(
+                "The backup holder of {} changed during the operation.",
+                stored.name
+            ));
+        }
+        Ok(())
+    }
+
+    /// Change exactly the observed version, keeping its successor's version
+    /// so rollback cannot undo a later claim.
+    async fn switch(&mut self, remote: &dyn ObjectStore, next: Holder) -> Result<(), String> {
+        let body = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
+        let options = object_store::PutOptions {
+            mode: self
+                .version
+                .clone()
+                .map_or(object_store::PutMode::Create, object_store::PutMode::Update),
+            ..Default::default()
+        };
+        let result = with_deadline(METADATA_TIMEOUT, async {
+            remote
+                .put_opts(&self.key, body.into(), options)
+                .await
+                .map_err(|e| format!("change the database's backup holder: {e}"))
+        })
+        .await?;
+        self.version = Some(result.into());
+        self.holder = next;
+        Ok(())
+    }
+
+    /// Block new publishers before selecting a receipt. An interrupted move
+    /// can be retried using the same source or abandoned by removing its copy.
+    async fn reserve(&mut self, remote: &dyn ObjectStore, own: Option<&str>) -> Result<(), String> {
+        if self.holder.owner.server == DELETED_HOLDER {
+            return Err("The database backups have been deleted.".into());
+        }
+        let Some(server) = own else {
+            if self.holder.owner.server != UNCLAIMED_HOLDER {
+                return Err("The database backups are held by another server.".into());
+            }
+            return Ok(());
+        };
+        if self.holder.owner.server == server && !self.holder.pending {
+            return Ok(());
+        }
+        let previous = if self.holder.pending {
+            self.holder
+                .previous
+                .clone()
+                .ok_or("missing previous backup holder")?
+        } else {
+            self.holder.owner.clone()
+        };
+        let next = Holder {
+            owner: Owner {
+                server: server.to_owned(),
+                suffix: previous.suffix.clone(),
+            },
+            epoch: nanoid::nanoid!(),
+            pending: true,
+            previous: Some(previous),
+        };
+        self.switch(remote, next).await
+    }
+
+    async fn release(&mut self, remote: &dyn ObjectStore) -> Result<(), String> {
+        let previous = self
+            .holder
+            .previous
+            .clone()
+            .ok_or("missing previous backup holder")?;
+        self.switch(remote, Holder::active(previous)).await
     }
 }
 
-/// Marks a copy created by `CreateDatabase` until it is restored: a copy
-/// created for a move must not back up its empty file into the history it
-/// is about to restore from. A new database clears it on its first backup,
-/// when its prefix has no history yet.
+/// A move creates an empty primary before restore. Keep it from publishing
+/// to the archive it is about to restore. A new database with an unused
+/// prefix clears this marker before its first backup.
 fn unrestored_marker(state: &ServerState, name: &str) -> PathBuf {
     state.databases.database_dir(name).join("unrestored")
 }
 
-/// The marker records the empty file's inode: a restore, import or reset
-/// renames another file into place, so a marker that a crash left after
+fn primary_directory(state: &ServerState, name: &str) -> Result<PathBuf, String> {
+    Ok(match state.hosted_database(name)?.engine {
+        DatabaseEngine::Sql => state.databases.database_path(name),
+        // The KV owner keeps its lock files and exchanges only data/.
+        DatabaseEngine::Kv => state.databases.kv_path(name).join("data"),
+    })
+}
+
+/// The marker records the empty directory's inode: a restore
+/// renames another directory into place, so a marker that a crash left after
 /// such a swap no longer matches and is cleared (see [`is_unrestored`]).
 pub(crate) fn mark_unrestored(state: &ServerState, name: &str) -> Result<(), String> {
-    let marked = file_id(&state.databases.database_path(name))
+    let marked = file_id(&primary_directory(state, name)?)
         .and_then(|id| write_durably(&unrestored_marker(state, name), id.to_string().as_bytes()));
     marked.map_err(|e| format!("mark the new copy of {name}: {e}"))
 }
@@ -281,7 +276,7 @@ fn file_id(path: &Path) -> std::io::Result<u64> {
     Ok(std::fs::metadata(path)?.ino())
 }
 
-/// Whether this copy still holds the empty file `CreateDatabase` made.
+/// Whether this copy still holds the empty directory `CreateDatabase` made.
 pub(crate) fn is_unrestored(state: &ServerState, name: &str) -> Result<bool, String> {
     let marker = unrestored_marker(state, name);
     let recorded = match std::fs::read_to_string(&marker) {
@@ -289,10 +284,10 @@ pub(crate) fn is_unrestored(state: &ServerState, name: &str) -> Result<bool, Str
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(format!("read the restore marker of {name}: {error}")),
     };
-    let current = file_id(&state.databases.database_path(name)).ok();
+    let current = file_id(&primary_directory(state, name)?).ok();
     match (recorded.trim().parse::<u64>().ok(), current) {
         (Some(recorded), Some(current)) if recorded != current => {
-            // Another file was swapped in; the server stopped before it
+            // Another directory was swapped in; the server stopped before it
             // removed the marker.
             clear_unrestored(state, name)?;
             Ok(false)
@@ -314,21 +309,6 @@ fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.as_file().sync_all()?;
     file.persist(path).map_err(|error| error.error)?;
     std::fs::File::open(dir)?.sync_all()
-}
-
-/// Marks a copy that found another server holding its database, or the
-/// database deleted. It captures nothing until a check of the holder passes,
-/// also after a restart.
-fn fenced_marker(state: &ServerState, name: &str) -> PathBuf {
-    state.databases.database_dir(name).join("fenced")
-}
-
-fn remove_marker(path: &Path) -> Result<(), String> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("clear {}: {error}", path.display())),
-    }
 }
 
 fn clear_unrestored(state: &ServerState, name: &str) -> Result<(), String> {
@@ -354,34 +334,11 @@ pub(crate) async fn release_holder(
         return Ok(());
     };
     let remote = store(backup)?;
-    let key = ObjectPath::parse(holder_key(stored)).map_err(|e| e.to_string())?;
-    let Some(claim) = read_claim(remote.as_ref(), &key).await? else {
-        return Ok(());
-    };
-    if claim.server.as_deref() != Some(own.as_str()) {
+    let mut claim = Claim::read(remote.as_ref(), stored).await?;
+    if claim.holder.owner.server != own {
         return Ok(());
     }
-    // A newer claim from another server stands.
-    write_claim(remote.as_ref(), &key, Some(claim), None)
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("release the backups of {}: {e}", stored.name))
-}
-
-async fn claim_holder(
-    remote: &dyn ObjectStore,
-    stored: &StoredDatabase,
-    own: &str,
-) -> Result<(), String> {
-    put_json_object(
-        remote,
-        &holder_key(stored),
-        &Holder {
-            server: own.to_owned(),
-            since_unix_secs: now_unix_secs(),
-        },
-    )
-    .await
+    claim.release(remote.as_ref()).await
 }
 
 #[cfg(not(test))]
@@ -413,7 +370,7 @@ pub(crate) fn test_store(bucket: &str) -> Result<Arc<dyn ObjectStore>, String> {
         .or_insert_with(|| Arc::new(object_store::memory::InMemory::new()))
         .clone();
     if bucket == "stalled" {
-        return Ok(Arc::new(StalledStore(store)));
+        return Ok(Arc::new(StalledStore(store, None)));
     }
     Ok(store)
 }
@@ -436,7 +393,17 @@ pub(crate) fn set_down(bucket: &str, down: bool) {
 /// Serves reads from the store it wraps; writes wait forever.
 #[cfg(test)]
 #[derive(Debug)]
-struct StalledStore(Arc<object_store::memory::InMemory>);
+struct StalledStore(
+    Arc<object_store::memory::InMemory>,
+    Option<Arc<DelayedConfirmation>>,
+);
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct DelayedConfirmation {
+    reached: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
 
 #[cfg(test)]
 impl std::fmt::Display for StalledStore {
@@ -450,11 +417,18 @@ impl std::fmt::Display for StalledStore {
 impl ObjectStore for StalledStore {
     async fn put_opts(
         &self,
-        _location: &ObjectPath,
-        _payload: object_store::PutPayload,
-        _opts: object_store::PutOptions,
+        location: &ObjectPath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        std::future::pending().await
+        let Some(delay) = &self.1 else {
+            return std::future::pending().await;
+        };
+        if location.as_ref().contains("/through/") {
+            delay.reached.notify_one();
+            delay.resume.notified().await;
+        }
+        self.0.put_opts(location, payload, opts).await
     }
 
     async fn put_multipart_opts(
@@ -505,395 +479,112 @@ impl ObjectStore for StalledStore {
     }
 }
 
-/// The database's history in its backup storage, read with `key_override`
-/// when this server does not have the key (a replacement server).
-fn replica(
+fn archive(
+    remote: Arc<dyn ObjectStore>,
     stored: &StoredDatabase,
-    backup: &StorageBinding,
-    key_override: Option<&str>,
-) -> Result<(Replica, Arc<dyn ObjectStore>), String> {
-    let remote = store(backup)?;
-    let key = super::decode_backup_key(key_override.unwrap_or(&stored.secrets.backup_key_base64))?;
-    let key = tako_backup::encryption::Key::new(format!("database-{}", stored.generation), key)
-        .map_err(|e| e.to_string())?;
-    let replica = Replica::new(remote.clone(), &prefix(stored), key).map_err(|e| e.to_string())?;
-    Ok((replica, remote))
+    root: &str,
+) -> Result<Database, String> {
+    let path = ObjectPath::parse(format!("{root}/native")).map_err(|e| e.to_string())?;
+    let key = super::decode_backup_key(&stored.secrets.backup_key_base64)?;
+    Ok(Database::new(remote, path, key))
 }
 
-fn now_unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
+// Clones of a Limebase archive share the last authenticated confirmation
+// number. Reuse it across backup, status and restore requests.
+struct CachedArchive {
+    db: Database,
+    root: String,
+    epoch: String,
+    secrets: crate::state_store::DatabaseSecrets,
 }
 
-fn reason_name(reason: SnapshotReason) -> &'static str {
-    match reason {
-        SnapshotReason::Scheduled => "scheduled",
-        SnapshotReason::Manual => "manual",
-        SnapshotReason::Release => "release",
-        SnapshotReason::Restore => "restore",
-        SnapshotReason::Migration => "migration",
-    }
-}
-
-fn parse_reason(name: &str) -> SnapshotReason {
-    match name {
-        "manual" => SnapshotReason::Manual,
-        "release" => SnapshotReason::Release,
-        "restore" => SnapshotReason::Restore,
-        "migration" => SnapshotReason::Migration,
-        _ => SnapshotReason::Scheduled,
-    }
-}
-
-/// Runs `operation` on the capture on a blocking worker. A panic loses the
-/// capture; the next tick opens it again.
-async fn on_capture<R: Send + 'static>(
-    slot: &mut Slot,
-    operation: impl FnOnce(&mut Capture) -> tako_backup::anyhow::Result<R> + Send + 'static,
-) -> Result<R, String> {
-    let mut open = slot.open.take().ok_or("capture is not open")?;
-    let (open, result) = tokio::task::spawn_blocking(move || {
-        let result = operation(&mut open.capture);
-        (open, result)
-    })
-    .await
-    .map_err(|e| format!("capture stopped: {e}"))?;
-    slot.open = Some(open);
-    result.map_err(|e| format!("capture: {e:#}"))
-}
-
-/// Opens capture of a database for its current destination. Capture starts
-/// with a full image, which the next upload sends.
-///
-/// A spool that holds a position resumes on this machine alone, so capture
-/// continues while storage is unavailable; the first upload checks that this
-/// server still holds the database. A new spool needs the history's position
-/// to start above it.
-async fn ensure_open(
+fn cached_archive(
     state: &ServerState,
     stored: &StoredDatabase,
-    backup: &StorageBinding,
-    slot: &mut Slot,
-) -> Result<(), String> {
-    if let Some(open) = slot.open.as_mut() {
-        if open.generation == stored.generation
-            && tako_core::same_backup_destination(&open.backup, backup)
-        {
-            // The credentials can change without the destination changing.
-            open.backup = backup.clone();
-            return Ok(());
-        }
-        // Another destination, or a database created again: its history
-        // starts over there.
-        close(slot).await;
-        slot.waiting.clear();
-        wipe_spool(state, &stored.name)?;
+    remote: Arc<dyn ObjectStore>,
+    holder: &Holder,
+) -> Result<Arc<CachedArchive>, String> {
+    let root = holder.owner.root(stored);
+    let mut backups = state.databases.backups.lock();
+    let slot = &mut backups.entry(stored.name.clone()).or_default().archive;
+    if let Some(cached) = slot
+        && cached.root == root
+        && cached.epoch == holder.epoch
+        && cached.secrets == stored.secrets
+    {
+        return Ok(cached.clone());
     }
-    let spool = spool_dir(state, &stored.name);
-    if !spool_matches(&spool, stored, backup) {
-        slot.waiting.clear();
-        wipe_spool(state, &stored.name)?;
-    }
-    let unrestored = is_unrestored(state, &stored.name)?;
-    let fenced = fenced_marker(state, &stored.name);
-    let positioned = tako_backup::spool_has_segments(&spool).map_err(|e| e.to_string())?;
-    let floor = if positioned && !unrestored && !fenced.exists() {
-        0
-    } else {
-        let (replica, remote) = replica(stored, backup, None)?;
-        check_holder(
-            remote.as_ref(),
-            stored,
-            state.databases.server_id().as_deref(),
-        )
-        .await?;
-        remove_marker(&fenced)?;
-        let newest = with_deadline(METADATA_TIMEOUT, async {
-            replica
-                .segments()
-                .await
-                .map_err(|e| format!("read the backup history: {e:#}"))
-        })
-        .await?
-        .iter()
-        .map(Stored::txid)
-        .max();
-        if unrestored {
-            if newest.is_some() {
-                return Err(format!(
-                    "this copy of {} was created on top of existing backups and is not backed up until it is restored from them (`tako db restore {}`)",
-                    stored.name, stored.name
-                ));
-            }
-            clear_unrestored(state, &stored.name)?;
-        }
-        // Above every history there: a new spool's, and a fenced copy's
-        // whose holder let it go again (an abandoned move may have left the
-        // other copy's history above it).
-        newest.map_or(0, |newest| newest.saturating_add(tako_backup::OWNER_JUMP))
-    };
-    remember_spool(&spool, stored, backup)?;
-    let path = state.databases.database_path(&stored.name);
-    let (capture, base, captured_at_ms) = tokio::task::spawn_blocking(
-        move || -> tako_backup::anyhow::Result<(Capture, u64, i64)> {
-            let mut capture = Capture::open(&path, &spool, floor)?;
-            let (base, captured_at) = full_image(&mut capture)?;
-            Ok((capture, base, captured_at))
-        },
-    )
-    .await
-    .map_err(|e| format!("capture stopped: {e}"))?
-    .map_err(|e| format!("start capture: {e:#}"))?;
-    let now = Instant::now();
-    slot.open = Some(Open {
-        capture,
-        generation: stored.generation.clone(),
-        backup: backup.clone(),
-        base_at: now,
-        synced_at: now,
-        changed_since_base: false,
-        // Names the full image, with its capture time: storage may take it
-        // much later.
-        points: std::mem::take(&mut slot.waiting)
-            .into_iter()
-            .chain([Point {
-                created_at_ms: captured_at_ms,
-                txid: base,
-                reason: reason_name(SnapshotReason::Scheduled).into(),
-            }])
-            .collect(),
-        checked: false,
+    let cached = Arc::new(CachedArchive {
+        db: archive(remote, stored, &root)?,
+        root,
+        epoch: holder.epoch.clone(),
+        secrets: stored.secrets.clone(),
     });
-    Ok(())
+    *slot = Some(cached.clone());
+    Ok(cached)
 }
 
-/// Captures a full image and returns its transaction with the time its
-/// header records, which is when its read began: a restore point for it
-/// must not claim an earlier time than its contents.
-fn full_image(capture: &mut Capture) -> tako_backup::anyhow::Result<(u64, i64)> {
-    let txid = capture.snapshot()?;
-    Ok((txid, capture.captured_at(txid)?))
+async fn native(path: PathBuf) -> Result<Arc<Database>, String> {
+    tokio::task::spawn_blocking(move || tako_db::native_database(&path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("open native database: {e:#}"))
 }
 
-/// The destination a spool's captures belong to, recorded next to them, so a
-/// spool is never uploaded somewhere else.
-#[derive(Serialize, Deserialize, PartialEq)]
-struct SpoolOwner {
-    generation: String,
-    destination: tako_core::BackupDestination,
+async fn confirmed(archive: &Database) -> Result<Option<(u64, u64)>, String> {
+    with_deadline(METADATA_TIMEOUT, read_confirmation(archive)).await
 }
 
-fn spool_matches(spool: &Path, stored: &StoredDatabase, backup: &StorageBinding) -> bool {
-    let Ok(bytes) = std::fs::read(spool.join("owner.json")) else {
-        return !spool.exists();
-    };
-    serde_json::from_slice::<SpoolOwner>(&bytes).is_ok_and(|owner| {
-        owner
-            == SpoolOwner {
-                generation: stored.generation.clone(),
-                destination: tako_core::BackupDestination::of(backup),
+// On a cold start Limebase may need to page through the whole archive.
+// Give that scan the transfer budget before pausing the live database.
+// Rechecks while paused still use the shorter metadata deadline.
+async fn scan_archive(archive: &Database) -> Result<Option<(u64, u64)>, String> {
+    with_deadline(TRANSFER_TIMEOUT, read_confirmation(archive)).await
+}
+
+async fn read_confirmation(archive: &Database) -> Result<Option<(u64, u64)>, String> {
+    archive
+        .backup_info()
+        .await
+        .map_err(|e| format!("read confirmed backup: {e:#}"))
+}
+
+fn metadata_key(root: &str) -> String {
+    format!("{root}/latest.json")
+}
+
+// A process can stop after confirmation but before publishing the display
+// metadata. Never use stale metadata to select a backup for restore.
+async fn metadata(
+    remote: &dyn ObjectStore,
+    root: &str,
+    revision: u64,
+    bytes: u64,
+) -> Result<DatabaseSnapshot, String> {
+    let path = ObjectPath::parse(metadata_key(root)).map_err(|e| e.to_string())?;
+    let displayed = with_deadline(METADATA_TIMEOUT, async {
+        match remote.get(&path).await {
+            Ok(object) => {
+                let body = object.bytes().await.map_err(|e| e.to_string())?;
+                Ok(serde_json::from_slice::<DatabaseSnapshot>(&body).ok())
             }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(format!("read backup metadata: {error}")),
+        }
     })
-}
-
-fn remember_spool(
-    spool: &Path,
-    stored: &StoredDatabase,
-    backup: &StorageBinding,
-) -> Result<(), String> {
-    super::create_private_dir(spool)?;
-    let owner = SpoolOwner {
-        generation: stored.generation.clone(),
-        destination: tako_core::BackupDestination::of(backup),
-    };
-    let bytes = serde_json::to_vec(&owner).map_err(|e| e.to_string())?;
-    write_durably(&spool.join("owner.json"), &bytes)
-        .map_err(|e| format!("record the spool's destination: {e}"))
-}
-
-fn wipe_spool(state: &ServerState, name: &str) -> Result<(), String> {
-    match std::fs::remove_dir_all(spool_dir(state, name)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("clear the capture spool of {name}: {error}")),
-    }
-}
-
-/// Captures what is left and stops capture. Segments stay in the spool for
-/// the next upload.
-async fn close(slot: &mut Slot) -> Option<u64> {
-    let open = slot.open.take()?;
-    let closed = tokio::task::spawn_blocking(move || open.capture.close()).await;
-    match closed {
-        Ok(Ok(txid)) => Some(txid),
-        Ok(Err(error)) => {
-            tracing::warn!(error = %format!("{error:#}"), "Final database capture failed");
-            None
-        }
-        Err(error) => {
-            tracing::warn!(%error, "Final database capture stopped");
-            None
-        }
-    }
-}
-
-/// Captures recent changes on this machine.
-async fn sync(
-    state: &ServerState,
-    stored: &StoredDatabase,
-    slot: &mut Slot,
-    force: bool,
-) -> Result<u64, String> {
-    let id = DatabaseId::parse(&stored.name)?;
-    let open = slot.open.as_ref().ok_or("capture is not open")?;
-    // Cleared first, so a write during the capture marks it again.
-    let changed = state.databases.host.has_changes(&id);
-    if changed {
-        state.databases.host.clear_changed(&id);
-    }
-    if !force && !changed && open.synced_at.elapsed() < IDLE_SYNC {
-        return Ok(open.capture.position());
-    }
-    let result = on_capture(slot, Capture::sync).await;
-    match &result {
-        Ok(_) => {
-            if let Some(open) = slot.open.as_mut() {
-                open.synced_at = Instant::now();
-                open.changed_since_base |= changed;
-            }
-        }
-        Err(_) if changed => state.databases.host.mark_changed(&id),
-        Err(_) => {}
-    }
-    result
-}
-
-/// Uploads captured segments, then the points that name them. Checks first
-/// that this server still holds the database.
-async fn upload(
-    state: &ServerState,
-    stored: &StoredDatabase,
-    slot: &mut Slot,
-) -> Result<(), String> {
-    let spool = spool_dir(state, &stored.name);
-    let pending = tako_backup::Replica::pending(&spool).map_err(|e| e.to_string())?;
-    let open = slot.open.as_mut().ok_or("capture is not open")?;
-    if pending.is_empty() && open.points.is_empty() {
-        return Ok(());
-    }
-    let (replica, remote) = replica(stored, &open.backup, None)?;
-    let own = state.databases.server_id();
-    let checked = check_holder(remote.as_ref(), stored, own.as_deref()).await;
-    if let Err(refused) = checked {
-        return Err(refuse(state, stored, slot, refused));
-    }
-    let uploading = with_deadline(upload_timeout(&spool, &pending), async {
-        replica
-            .upload(&spool)
-            .await
-            .map(|_| ())
-            .map_err(|e| format!("upload backups: {e:#}"))
-    })
-    .await;
-    // A move or a delete can land while the upload runs, also one that
-    // fails part way. What reached a deleted history is taken back. After a
-    // move the captures stay: they are this copy's history before the move,
-    // which the new holder may be restoring from.
-    let sent = tako_backup::Replica::receipted(&spool, &pending);
-    // A segment whose acknowledgement was lost to the deadline has no
-    // receipt but may be stored all the same.
-    if !sent.is_empty() || uploading.is_err() {
-        let rechecked = check_holder(remote.as_ref(), stored, own.as_deref()).await;
-        match rechecked {
-            Err(refused @ Refused::Deleted(_)) => {
-                let removed = replica.remove(&pending).await;
-                if let Err(cleanup) = removed {
-                    tracing::warn!(database = %stored.name, error = %format!("{cleanup:#}"), "Could not remove backups uploaded after the database was deleted");
-                }
-                return Err(refuse(state, stored, slot, refused));
-            }
-            Err(refused @ Refused::Moved(_)) => return Err(refuse(state, stored, slot, refused)),
-            Err(Refused::Unavailable(_)) | Ok(()) => {}
-        }
-    }
-    uploading?;
-    // The points name segments uploaded now or before.
-    let points = std::mem::take(&mut slot.open.as_mut().expect("still open").points);
-    for (index, point) in points.iter().enumerate() {
-        let published = with_deadline(METADATA_TIMEOUT, async {
-            replica
-                .put_point(point)
-                .await
-                .map_err(|e| format!("record a restore point: {e:#}"))
-        })
-        .await;
-        if let Err(error) = published {
-            // Kept for the next upload.
-            if let Some(open) = slot.open.as_mut() {
-                open.points.extend(points[index..].iter().cloned());
-            }
-            return Err(error);
-        }
-    }
-    // A capture that resumed from its spool continues below any history
-    // another copy uploaded meanwhile, which a latest restore would then
-    // prefer. It starts again above it, with a full image.
-    let open = slot.open.as_ref().expect("still open");
-    if !open.checked {
-        let position = open.capture.position();
-        let newest = with_deadline(METADATA_TIMEOUT, async {
-            replica
-                .segments()
-                .await
-                .map_err(|e| format!("read the backup history: {e:#}"))
-        })
-        .await?
-        .iter()
-        .map(Stored::txid)
-        .max();
-        if newest.is_some_and(|newest| newest > position) {
-            tracing::warn!(database = %stored.name, "Another copy's backups are newer; capture starts again above them");
-            close(slot).await;
-            wipe_spool(state, &stored.name)?;
-            return Ok(());
-        }
-        slot.open.as_mut().expect("still open").checked = true;
-    }
-    Ok(())
-}
-
-/// How long an upload of `pending` may take: [`UPLOAD_TIMEOUT`], plus time
-/// for its bytes at 4 MiB/s, so a large full image is not cut off.
-fn upload_timeout(spool: &Path, pending: &[tako_backup::Segment]) -> Duration {
-    let store = tako_backup::Spool::new(spool);
-    let bytes: u64 = pending
-        .iter()
-        .filter_map(|segment| std::fs::metadata(store.path(segment)).ok())
-        .map(|metadata| metadata.len())
-        .sum();
-    UPLOAD_TIMEOUT + Duration::from_secs(bytes / (4 << 20))
-}
-
-/// Stops capture of a fenced copy, which would otherwise keep filling its
-/// spool with captures it can never upload. It stops without a final
-/// capture, and stays stopped across restarts until the holder lets it go.
-fn refuse(
-    state: &ServerState,
-    stored: &StoredDatabase,
-    slot: &mut Slot,
-    refused: Refused,
-) -> String {
-    if refused.fenced() {
-        if let Err(error) = write_durably(&fenced_marker(state, &stored.name), b"") {
-            tracing::warn!(database = %stored.name, %error, "Could not record that this copy no longer backs up");
-        }
-        // Dropping capture captures nothing more.
-        slot.open = None;
-    }
-    refused.into()
+    .await?;
+    let id = revision.to_string();
+    let mut snapshot = displayed
+        .filter(|s| s.id == id)
+        .unwrap_or(DatabaseSnapshot {
+            id,
+            created_at_unix_secs: 0,
+            reason: SnapshotReason::Scheduled,
+            full: true,
+            stored_bytes: bytes,
+        });
+    snapshot.stored_bytes = bytes;
+    Ok(snapshot)
 }
 
 /// Starts the periodic backup of every database, and housekeeping.
@@ -947,7 +638,7 @@ pub(crate) async fn housekeeping(state: &Arc<ServerState>) {
     }
 }
 
-/// Starts a backup job for every SQLite database, without waiting for them.
+/// Start independent jobs for all databases with backup storage.
 pub(crate) fn schedule(state: &Arc<ServerState>, jobs: &mut BackupJobs) {
     jobs.reap();
     if state.is_draining() {
@@ -960,9 +651,8 @@ pub(crate) fn schedule(state: &Arc<ServerState>, jobs: &mut BackupJobs) {
             return;
         }
     };
-    // KV stores keep snapshot backups (see `super::snapshots`).
     for stored in databases {
-        if stored.engine == tako_core::DatabaseEngine::Sqlite {
+        if stored.secrets.backup.is_some() {
             jobs.start(state, stored.name);
         }
     }
@@ -1033,106 +723,80 @@ impl Drop for Pending {
     }
 }
 
-/// One periodic backup step for a database: capture, upload, a daily full
-/// image, and retention.
+/// Serialize backup, replacement and configuration for each database.
 pub(crate) async fn back_up(state: &ServerState, name: &str) {
-    let Ok(id) = DatabaseId::parse(name) else {
+    let lock = state.databases.lock(name);
+    let Ok(_guard) = lock.try_lock() else {
         return;
     };
-    if !state.databases.host.is_registered(&id) {
-        return;
+    scheduled(state, name).await;
+}
+
+pub(super) async fn has_changes(state: &ServerState, stored: &StoredDatabase) -> bool {
+    match stored.engine {
+        DatabaseEngine::Sql => {
+            DatabaseId::parse(&stored.name).is_ok_and(|id| state.databases.host.has_changes(&id))
+        }
+        DatabaseEngine::Kv => {
+            let Ok(id) = StoreId::parse(&stored.name) else {
+                return false;
+            };
+            // The KV owner can be waiting for a process handoff.
+            let kv = state.databases.kv.clone();
+            tokio::task::spawn_blocking(move || kv.has_changes(&id))
+                .await
+                .unwrap_or(true)
+        }
     }
-    let slot = slot(state, name);
-    // A restore point or a replacement has it; this tick has nothing to add.
-    let Ok(mut slot) = slot.try_lock() else {
-        return;
-    };
-    // Read under the slot's lock (see `current`).
+}
+
+async fn scheduled(state: &ServerState, name: &str) {
     let Ok(stored) = state.hosted_database(name) else {
         return;
     };
-    let Some(backup) = stored.secrets.backup.clone() else {
-        if slot.open.is_some() {
-            close(&mut slot).await;
-        }
-        return;
-    };
-    if slot.retry_at.is_some_and(|at| Instant::now() < at) {
-        // Storage failed recently; keep capturing on this machine.
-        if slot.open.is_some()
-            && let Err(error) = sync(state, &stored, &mut slot, false).await
-        {
-            tracing::warn!(database = %name, %error, "Database capture failed");
-        }
+    if stored.secrets.backup.is_none() || !state.databases.is_registered(name, stored.engine) {
         return;
     }
-    let result = step(state, &stored, &backup, &mut slot).await;
-    match &result {
-        Ok(()) => {
-            slot.retry_at = None;
-            slot.backoff = Duration::ZERO;
-        }
-        Err(error) => {
-            slot.backoff =
-                (slot.backoff * 2).clamp(SCHEDULER_TICK, tako_backup::MAX_RETRY_INTERVAL);
-            slot.retry_at = Some(Instant::now() + slot.backoff);
-            tracing::warn!(database = %name, %error, "Database backup failed");
-        }
-    }
-    record(state, name, result.err());
-    if slot.open.is_some()
-        && slot
-            .pruned_at
-            .is_none_or(|at| at.elapsed() >= PRUNE_INTERVAL)
+    // Always check once after startup or a destination change. A process
+    // crash may have left local commits newer than the last confirmation.
+    if !has_changes(state, &stored).await
+        && state
+            .databases
+            .backups
+            .lock()
+            .get(name)
+            .is_some_and(|previous| {
+                previous.last_snapshot.is_some() && previous.last_error.is_none()
+            })
     {
-        slot.pruned_at = Some(Instant::now());
-        if let Err(error) = prune(&stored, &backup).await {
-            tracing::warn!(database = %name, %error, "Pruning database backups failed");
-        }
+        return;
+    }
+    if let Err(error) = backup_locked(state, &stored, SnapshotReason::Scheduled).await {
+        tracing::warn!(database = %name, %error, "Database backup failed");
     }
 }
 
-async fn step(
-    state: &ServerState,
-    stored: &StoredDatabase,
-    backup: &StorageBinding,
-    slot: &mut Slot,
-) -> Result<(), String> {
-    let opened = slot.open.is_none();
-    ensure_open(state, stored, backup, slot).await?;
-    if opened {
-        let txid = slot.open.as_ref().map(|open| open.capture.position());
-        if let Some(txid) = txid {
-            note_base(state, stored, txid, SnapshotReason::Scheduled);
+/// After aborting scheduled work, give outstanding local changes one
+/// final chance to reach storage. All databases share the deadline.
+pub(crate) async fn stop_all(state: &ServerState) {
+    use futures_util::StreamExt;
+    let databases = match state.state_store.list_databases() {
+        Ok(databases) => databases,
+        Err(error) => {
+            tracing::warn!(%error, "Cannot list databases for final backup");
+            return;
         }
-    }
-    sync(state, stored, slot, false).await?;
-    let open = slot.open.as_mut().expect("opened above");
-    if open.changed_since_base && open.base_at.elapsed() >= tako_backup::SNAPSHOT_INTERVAL {
-        let (txid, captured_at_ms) = on_capture(slot, full_image).await?;
-        let open = slot.open.as_mut().expect("still open");
-        open.base_at = Instant::now();
-        open.changed_since_base = false;
-        open.points.push(Point {
-            created_at_ms: captured_at_ms,
-            txid,
-            reason: reason_name(SnapshotReason::Scheduled).into(),
+    };
+    let jobs = futures_util::stream::iter(databases)
+        .filter(|stored| std::future::ready(stored.secrets.backup.is_some()))
+        .for_each_concurrent(CONCURRENCY, |stored| async move {
+            let lock = state.databases.lock(&stored.name);
+            let _guard = lock.lock().await;
+            scheduled(state, &stored.name).await;
         });
-        note_base(state, stored, txid, SnapshotReason::Scheduled);
+    if tokio::time::timeout(STOP_TIMEOUT, jobs).await.is_err() {
+        tracing::warn!("Final database backups timed out. They resume on the next start");
     }
-    upload(state, stored, slot).await
-}
-
-fn note_base(state: &ServerState, stored: &StoredDatabase, txid: u64, reason: SnapshotReason) {
-    let mut backups = state.databases.backups.lock();
-    let current = backups.entry(stored.name.clone()).or_default();
-    current.last_snapshot = Some(DatabaseSnapshot {
-        id: txid.to_string(),
-        created_at_unix_secs: now_unix_secs(),
-        reason,
-        full: true,
-        stored_bytes: 0,
-    });
 }
 
 /// Records the outcome of a backup attempt for `status`.
@@ -1178,10 +842,8 @@ fn require_backup(stored: &StoredDatabase) -> Result<StorageBinding, String> {
         .ok_or_else(|| format!("Backups are not configured for database {}.", stored.name))
 }
 
-/// The database's configuration as it is now, read while holding its slot's
-/// lock. A change of backups takes that lock before it takes effect (see
-/// `forget`), so work under the lock never uploads to a destination the
-/// database no longer has.
+/// Read configuration under the database lock, since a caller may have
+/// obtained its copy before deletion or reconfiguration.
 fn current(state: &ServerState, stored: &StoredDatabase) -> Result<StoredDatabase, String> {
     let current = state.hosted_database(&stored.name)?;
     if current.generation != stored.generation {
@@ -1193,100 +855,123 @@ fn current(state: &ServerState, stored: &StoredDatabase) -> Result<StoredDatabas
     Ok(current)
 }
 
-/// Captures and uploads everything so far, then names the transaction it
-/// reached, as before a release command or migrations.
 pub(crate) async fn mark(
     state: &ServerState,
     stored: &StoredDatabase,
     reason: SnapshotReason,
 ) -> Result<DatabaseSnapshot, String> {
-    let slot = slot(state, &stored.name);
-    let mut slot = slot.lock().await;
-    let stored = &current(state, stored)?;
-    let backup = require_backup(stored)?;
-    let result = async {
-        ensure_open(state, stored, &backup, &mut slot).await?;
-        let txid = sync(state, stored, &mut slot, true).await?;
-        let created_at_ms = now_unix_ms();
-        slot.open
-            .as_mut()
-            .expect("opened above")
-            .points
-            .push(Point {
-                created_at_ms,
-                txid,
-                reason: reason_name(reason).into(),
-            });
-        upload(state, stored, &mut slot).await?;
-        Ok(DatabaseSnapshot {
-            id: txid.to_string(),
-            created_at_unix_secs: u64::try_from(created_at_ms / 1000).unwrap_or_default(),
-            reason,
-            full: false,
-            stored_bytes: 0,
-        })
-    }
-    .await;
-    record(state, &stored.name, result.as_ref().err().cloned());
-    result
+    let lock = state.databases.lock(&stored.name);
+    let _guard = lock.lock().await;
+    let current = current(state, stored)?;
+    backup_locked(state, &current, reason).await
 }
 
-/// Captures a full image now and uploads it, as `tako db backup` does.
-/// It restores on its own and is kept like the daily ones.
-pub(crate) async fn full_snapshot(
+enum Source {
+    Sql(DatabaseId),
+    Kv(StoreId),
+}
+
+// An aborted job must leave its database due for retry, including when KV
+// has recorded the uploaded revision but the metadata write is still pending.
+struct Unconfirmed<'a> {
+    state: &'a ServerState,
+    source: Source,
+    pending: bool,
+}
+
+impl Drop for Unconfirmed<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            match &self.source {
+                Source::Sql(id) => self.state.databases.host.mark_changed(id),
+                Source::Kv(id) => self.state.databases.kv.mark_changed(id),
+            }
+        }
+    }
+}
+
+/// The caller holds the database lock. The KV owner tracks its exact
+/// saved revision. Clear SQL's change flag before sampling the head so
+/// writes during upload stay pending for the next tick.
+pub(super) async fn backup_locked(
     state: &ServerState,
     stored: &StoredDatabase,
     reason: SnapshotReason,
 ) -> Result<DatabaseSnapshot, String> {
-    let slot = slot(state, &stored.name);
-    let mut slot = slot.lock().await;
-    let stored = &current(state, stored)?;
     let backup = require_backup(stored)?;
-    let result = async {
-        let opened = slot.open.is_none();
-        ensure_open(state, stored, &backup, &mut slot).await?;
-        // Opening captured a full image just now.
-        let (txid, created_at_ms) = if opened {
-            let open = slot.open.as_ref().expect("opened above");
-            let txid = open.capture.position();
-            let at = open
-                .points
-                .iter()
-                .find(|point| point.txid == txid)
-                .map_or_else(now_unix_ms, |point| point.created_at_ms);
-            (txid, at)
-        } else {
-            sync(state, stored, &mut slot, true).await?;
-            let taken = on_capture(&mut slot, full_image).await?;
-            let open = slot.open.as_mut().expect("still open");
-            open.base_at = Instant::now();
-            open.changed_since_base = false;
-            taken
+    let source = match stored.engine {
+        DatabaseEngine::Sql => {
+            let id = DatabaseId::parse(&stored.name)?;
+            state.databases.host.clear_changed(&id);
+            Source::Sql(id)
+        }
+        DatabaseEngine::Kv => Source::Kv(StoreId::parse(&stored.name)?),
+    };
+    let mut retry = Unconfirmed {
+        state,
+        source,
+        pending: true,
+    };
+    let result = with_deadline(TRANSFER_TIMEOUT, async {
+        let remote = store(&backup)?;
+        let claim = Claim::read(remote.as_ref(), stored).await?;
+        claim
+            .holder
+            .check_writer(stored, state.databases.server_id().as_deref())?;
+        let cached = cached_archive(state, stored, remote.clone(), &claim.holder)?;
+        let archive = &cached.db;
+        if is_unrestored(state, &stored.name)? {
+            if scan_archive(archive).await?.is_some() {
+                return Err(format!(
+                    "this copy of {} cannot publish backups until it is restored",
+                    stored.name
+                ));
+            }
+            clear_unrestored(state, &stored.name)?;
+        }
+        let receipt = match &retry.source {
+            Source::Sql(_) => {
+                let live = native(state.databases.database_path(&stored.name)).await?;
+                live.backup(archive)
+                    .await
+                    .map_err(|e| format!("back up {}: {e:#}", stored.name))?
+            }
+            Source::Kv(id) => state
+                .databases
+                .kv
+                .backup(id, archive.clone())
+                .await
+                .map_err(|e| format!("back up {}: {e}", stored.name))?,
         };
-        let open = slot.open.as_mut().expect("still open");
-        // The image opening captured is this one.
-        open.points.retain(|point| point.txid != txid);
-        open.points.push(Point {
-            created_at_ms,
-            txid,
-            reason: reason_name(reason).into(),
-        });
-        upload(state, stored, &mut slot).await?;
-        let (replica, _) = replica(stored, &backup, None)?;
-        let stored_bytes = with_deadline(METADATA_TIMEOUT, async {
-            replica.segments().await.map_err(|e| format!("{e:#}"))
-        })
-        .await?
-        .iter()
-        .find(|segment| segment.is_base() && segment.txid() == txid)
-        .map_or(0, |segment| segment.size);
+        let (revision, bytes) = confirmed(archive)
+            .await?
+            .ok_or("backup was not confirmed")?;
+        if revision != receipt.map_or(0, |receipt| receipt.revision) {
+            return Err("another writer changed the confirmed backup".into());
+        }
+        claim.verify(remote.as_ref(), stored).await?;
+        // A restart or a read-only export can schedule the same revision.
+        // Keep the time and reason from its original confirmation.
+        if reason == SnapshotReason::Scheduled {
+            let existing = metadata(remote.as_ref(), &cached.root, revision, bytes).await?;
+            if existing.created_at_unix_secs != 0 {
+                return Ok(existing);
+            }
+        }
         let snapshot = DatabaseSnapshot {
-            id: txid.to_string(),
-            created_at_unix_secs: u64::try_from(created_at_ms / 1000).unwrap_or_default(),
+            id: revision.to_string(),
+            created_at_unix_secs: now_unix_secs(),
             reason,
             full: true,
-            stored_bytes,
+            stored_bytes: bytes,
         };
+        put_json_object(remote.as_ref(), &metadata_key(&cached.root), &snapshot).await?;
+        claim.verify(remote.as_ref(), stored).await?;
+        Ok(snapshot)
+    })
+    .await;
+    if let Ok(snapshot) = &result {
+        retry.pending = false;
         state
             .databases
             .backups
@@ -1294,219 +979,32 @@ pub(crate) async fn full_snapshot(
             .entry(stored.name.clone())
             .or_default()
             .last_snapshot = Some(snapshot.clone());
-        Ok(snapshot)
     }
-    .await;
     record(state, &stored.name, result.as_ref().err().cloned());
     result
 }
 
-/// Stops capture of a database, as before it is deleted or its backups
-/// move elsewhere, and clears its spool when `wipe`.
-pub(crate) async fn forget(state: &ServerState, name: &str, wipe: bool) -> Result<(), String> {
-    let slot = slot(state, name);
-    let mut slot = slot.lock().await;
-    close(&mut slot).await;
-    *slot = Slot::default();
-    state.databases.backups.lock().remove(name);
-    if wipe {
-        wipe_spool(state, name)?;
-    }
-    Ok(())
-}
-
-/// Captures and uploads what each database still has, then stops capture,
-/// before this process hands over or exits. The databases share one
-/// deadline, [`STOP_TIMEOUT`], and up to [`CONCURRENCY`] stop at once.
-pub(crate) async fn stop_all(state: &ServerState) {
-    use futures_util::StreamExt;
-    let slots: Vec<(String, Arc<tokio::sync::Mutex<Slot>>)> = state
-        .databases
-        .slots
-        .lock()
-        .iter()
-        .map(|(name, slot)| (name.clone(), slot.clone()))
-        .collect();
-    let deadline = tokio::time::Instant::now() + STOP_TIMEOUT;
-    let stop = |(name, slot): (String, Arc<tokio::sync::Mutex<Slot>>)| async move {
-        let stopped = tokio::time::timeout_at(deadline, async {
-            let mut slot = slot.lock().await;
-            if slot.open.is_none() {
-                return;
-            }
-            let Ok(stored) = state.hosted_database(&name) else {
-                close(&mut slot).await;
-                return;
-            };
-            if let Err(error) = sync(state, &stored, &mut slot, true).await {
-                tracing::warn!(database = %name, %error, "Final database capture failed");
-            }
-            if let Err(error) = upload(state, &stored, &mut slot).await {
-                tracing::warn!(database = %name, %error, "Final database backup upload failed; it resumes on the next start");
-            }
-            close(&mut slot).await;
-        })
-        .await;
-        if stopped.is_err() {
-            tracing::warn!(database = %name, "Final database backup did not finish in time; it resumes on the next start");
-        }
-    };
-    futures_util::stream::iter(slots)
-        .for_each_concurrent(CONCURRENCY, stop)
-        .await;
-}
-
-/// Every full image and named transaction of a database.
 pub(crate) async fn list_command(
     state: &ServerState,
     id: &str,
 ) -> Result<serde_json::Value, String> {
     let stored = state.hosted_database(id)?;
-    let backup = require_backup(&stored)?;
-    let (replica, _) = replica(&stored, &backup, None)?;
-    let (segments, points) = with_deadline(METADATA_TIMEOUT, async {
-        let segments = replica
-            .segments()
-            .await
-            .map_err(|e| format!("list backups: {e:#}"))?;
-        let points = replica
-            .points()
-            .await
-            .map_err(|e| format!("list backups: {e:#}"))?;
-        Ok((segments, points))
-    })
-    .await?;
-    let mut snapshots = snapshots(&segments, &points);
-    snapshots.sort_by(|a, b| {
-        (b.created_at_unix_secs, b.id.parse::<u64>().unwrap_or(0))
-            .cmp(&(a.created_at_unix_secs, a.id.parse::<u64>().unwrap_or(0)))
-    });
+    let remote = store(&require_backup(&stored)?)?;
+    let claim = Claim::read(remote.as_ref(), &stored).await?;
+    let cached = cached_archive(state, &stored, remote.clone(), &claim.holder)?;
+    let snapshots = match scan_archive(&cached.db).await? {
+        Some((revision, bytes)) if claim.holder.owner.server != DELETED_HOLDER => {
+            vec![metadata(remote.as_ref(), &cached.root, revision, bytes).await?]
+        }
+        _ => Vec::new(),
+    };
+    claim.verify(remote.as_ref(), &stored).await?;
     Ok(serde_json::json!({
         "database": stored.name,
         "snapshots": snapshots,
     }))
 }
 
-/// Full images and named transactions, one entry per transaction and
-/// reason, in no particular order.
-fn snapshots(segments: &[Stored], points: &[Point]) -> Vec<DatabaseSnapshot> {
-    let bases: BTreeMap<u64, &Stored> = segments
-        .iter()
-        .filter(|stored| stored.is_base())
-        .map(|stored| (stored.txid(), stored))
-        .collect();
-    let scheduled = reason_name(SnapshotReason::Scheduled);
-    // A transaction named for a reason is listed for it, not also as the
-    // full image capture took there.
-    let named_for: HashSet<u64> = points
-        .iter()
-        .filter(|point| point.reason != scheduled)
-        .map(|point| point.txid)
-        .collect();
-    let mut seen = HashSet::new();
-    let mut snapshots = Vec::new();
-    for point in points {
-        if !seen.insert((point.txid, point.reason.clone()))
-            || (point.reason == scheduled && named_for.contains(&point.txid))
-        {
-            continue;
-        }
-        let base = bases.get(&point.txid);
-        snapshots.push(DatabaseSnapshot {
-            id: point.txid.to_string(),
-            created_at_unix_secs: u64::try_from(point.created_at_ms / 1000).unwrap_or_default(),
-            reason: parse_reason(&point.reason),
-            full: base.is_some(),
-            stored_bytes: base.map_or(0, |base| base.size),
-        });
-    }
-    let named: HashSet<u64> = points.iter().map(|point| point.txid).collect();
-    for (txid, base) in bases {
-        if named.contains(&txid) {
-            continue;
-        }
-        // Captured when capture started.
-        snapshots.push(DatabaseSnapshot {
-            id: txid.to_string(),
-            created_at_unix_secs: u64::try_from(base.captured_at_ms / 1000).unwrap_or_default(),
-            reason: SnapshotReason::Scheduled,
-            full: true,
-            stored_bytes: base.size,
-        });
-    }
-    snapshots
-}
-
-/// Applies retention to a database's backups: seven days of history, plus
-/// the full images [`retained`] keeps.
-async fn prune(stored: &StoredDatabase, backup: &StorageBinding) -> Result<(), String> {
-    let (replica, _) = replica(stored, backup, None)?;
-    let pruned = with_deadline(UPLOAD_TIMEOUT, async {
-        let segments = replica.segments().await.map_err(|e| format!("{e:#}"))?;
-        let points = replica.points().await.map_err(|e| format!("{e:#}"))?;
-        let full = full_images_newest_first(&segments, &points);
-        let keep: BTreeSet<u64> = retained(&full, now_unix_secs())
-            .iter()
-            .filter_map(|id| id.parse().ok())
-            .collect();
-        replica
-            .prune(&segments, &points, now_unix_ms(), &keep)
-            .await
-            .map_err(|e| format!("{e:#}"))
-    })
-    .await?;
-    if pruned.segments + pruned.points > 0 {
-        tracing::info!(database = %stored.name, segments = pruned.segments, points = pruned.points, "Pruned database backups");
-    }
-    Ok(())
-}
-
-/// The full images, newest first: by capture time, then, within a second,
-/// by transaction.
-fn full_images_newest_first(segments: &[Stored], points: &[Point]) -> Vec<DatabaseSnapshot> {
-    let mut full: Vec<_> = snapshots(segments, points)
-        .into_iter()
-        .filter(|snapshot| snapshot.full)
-        .collect();
-    full.sort_by_key(|snapshot| {
-        std::cmp::Reverse((
-            snapshot.created_at_unix_secs,
-            snapshot.id.parse::<u64>().unwrap_or(0),
-        ))
-    });
-    full
-}
-
-/// Which full images retention keeps beyond the seven days of history: the
-/// newest, every one of the last 24 hours, and the newest of each of the
-/// last 7 days and 4 weeks. `snapshots` is newest first.
-pub(crate) fn retained(snapshots: &[DatabaseSnapshot], now: u64) -> BTreeSet<String> {
-    let mut keep = BTreeSet::new();
-    if let Some(newest) = snapshots.first() {
-        keep.insert(newest.id.clone());
-    }
-    for snapshot in snapshots {
-        if now.saturating_sub(snapshot.created_at_unix_secs) < 86_400 {
-            keep.insert(snapshot.id.clone());
-        }
-    }
-    for (window, count) in [(86_400u64, 7u64), (604_800, 4)] {
-        let mut buckets = BTreeSet::new();
-        for snapshot in snapshots {
-            let age = now.saturating_sub(snapshot.created_at_unix_secs);
-            if age >= window * count {
-                continue;
-            }
-            if buckets.insert(snapshot.created_at_unix_secs / window) {
-                keep.insert(snapshot.id.clone());
-            }
-        }
-    }
-    keep
-}
-
-/// Deletes every backup object of a database and returns how many were
-/// removed. A holder naming no server stays behind as the deletion's fence.
 pub(crate) async fn delete_all(stored: &StoredDatabase) -> Result<usize, String> {
     let Some(backup) = &stored.secrets.backup else {
         return Ok(0);
@@ -1514,12 +1012,19 @@ pub(crate) async fn delete_all(stored: &StoredDatabase) -> Result<usize, String>
     let remote = store(backup)?;
     // First, and kept: a copy on a server the delete could not reach stops
     // uploading, also when it comes back after the delete.
-    claim_holder(remote.as_ref(), stored, DELETED_HOLDER)
-        .await
-        .map_err(|e| format!("mark the backups deleted: {e}"))?;
+    put_json_object(
+        remote.as_ref(),
+        &holder_key(stored),
+        &Holder::active(Owner {
+            server: DELETED_HOLDER.into(),
+            suffix: String::new(),
+        }),
+    )
+    .await
+    .map_err(|e| format!("mark the backups deleted: {e}"))?;
     let holder = holder_key(stored);
     let root = ObjectPath::parse(prefix(stored)).map_err(|e| e.to_string())?;
-    let keys: Vec<ObjectPath> = with_deadline(METADATA_TIMEOUT, async {
+    let keys: Vec<ObjectPath> = with_deadline(TRANSFER_TIMEOUT, async {
         use futures_util::TryStreamExt;
         remote
             .list(Some(&root))
@@ -1532,14 +1037,8 @@ pub(crate) async fn delete_all(stored: &StoredDatabase) -> Result<usize, String>
     .into_iter()
     .filter(|key| key.as_ref() != holder)
     .collect();
-    // Markers first, so a partial deletion lists no point without data.
-    let (points, data): (Vec<_>, Vec<_>) = keys
-        .into_iter()
-        .partition(|key| key.as_ref().contains("/points/"));
     let mut deleted = 0;
-    // In batches, which S3 deletes in one request each.
-    let keys = [points, data];
-    for batch in keys.iter().flat_map(|keys| keys.chunks(DELETE_BATCH)) {
+    for batch in keys.chunks(DELETE_BATCH) {
         with_deadline(METADATA_TIMEOUT, async {
             use futures_util::StreamExt;
             // The store takes a stream that owns its paths.
@@ -1561,8 +1060,8 @@ pub(crate) async fn delete_all(stored: &StoredDatabase) -> Result<usize, String>
     Ok(deleted)
 }
 
-/// Replaces a database with its latest uploaded state and backs up the
-/// contents it replaces.
+/// Claim the archive before choosing the latest confirmed backup. Release
+/// the claim on failure only if no one has replaced it in the meantime.
 pub(crate) async fn restore(
     state: &ServerState,
     id: &str,
@@ -1578,157 +1077,233 @@ pub(crate) async fn restore(
     // have finished while this waited for it.
     let stored = state.hosted_database(id)?;
     let backup = require_backup(&stored)?;
-    let (replica, remote) = replica(&stored, &backup, key_override.as_deref())?;
-    // This server holds the database from now on, so a copy that a move
-    // leaves behind stops uploading. Claiming before listing means anything
-    // that copy still uploads is below this server's history (see
-    // `tako_backup::OWNER_JUMP`). A failed restore gives the claim back.
-    let own = state.databases.server_id();
-    let previous = match &own {
-        Some(own) => {
-            let key = ObjectPath::parse(holder_key(&stored)).map_err(|e| e.to_string())?;
-            let claim = read_claim(remote.as_ref(), &key).await?;
-            let previous = claim.as_ref().and_then(|claim| claim.server.clone());
-            if previous.as_deref() != Some(own.as_str()) {
-                // Conditional on the holder just read: of two restores that
-                // start together on different servers, one claims and the
-                // other stops here.
-                let claimed = write_claim(remote.as_ref(), &key, claim, Some(own))
-                    .await
-                    .map_err(|e| {
-                        format!("record this server as the holder of {}: {e}", stored.name)
-                    })?;
-                if !claimed {
-                    return Err(format!(
-                        "Another server claimed {} as this restore started; nothing was changed. Run the restore again once the other one has finished.",
-                        stored.name
-                    ));
-                }
-            }
-            Some(previous)
-        }
-        None => None,
-    };
-    let moved = matches!((&previous, &own), (Some(previous), Some(own)) if previous.as_deref() != Some(own.as_str()));
-    let holder = own.as_deref().map(|own| (remote.as_ref(), own));
-    let restored = restore_from(state, &stored, &replica, moved, holder).await;
-    if let (Err(error), Some(previous)) = (&restored, previous)
-        && previous != own
+    let remote = store(&backup)?;
+    let mut claim = Claim::read(remote.as_ref(), &stored).await?;
+    claim
+        .reserve(remote.as_ref(), state.databases.server_id().as_deref())
+        .await?;
+    let moving = claim.holder.pending;
+    let restored = restore_from(
+        state,
+        &stored,
+        remote.clone(),
+        &mut claim,
+        key_override.as_deref(),
+    )
+    .await;
+    if let Err(error) = &restored
+        && moving
+        && let Err(revert) = claim.release(remote.as_ref()).await
     {
-        // Another server may have restored the database meanwhile; its
-        // claim stands. Only a claim this server reads as its own is given
-        // back, and only while it is unchanged since that read.
-        let key = ObjectPath::parse(holder_key(&stored)).map_err(|e| e.to_string())?;
-        let claim = match read_claim(remote.as_ref(), &key).await {
-            Ok(Some(claim)) if claim.server.as_deref() == own.as_deref() => claim,
-            Ok(_) => return restored,
-            Err(read) => {
-                return Err(format!(
-                    "{error} (and this server may still be recorded as the holder of {}: {read}; run the restore again or `tako db delete {} --server <this server>`)",
-                    stored.name, stored.name
-                ));
-            }
-        };
-        let given_back = write_claim(remote.as_ref(), &key, Some(claim), previous.as_deref()).await;
-        if let Err(revert) = given_back {
-            return Err(format!(
-                "{error} (and the database's previous holder could not be recorded again: {revert})"
-            ));
-        }
+        return Err(format!(
+            "{error} (could not restore the previous holder: {revert})"
+        ));
     }
     restored
 }
 
-/// Downloads, verifies, and swaps in the latest backup.
+// Start the new archive with the exact recovered receipt, before preparing
+// local runtime state. The old server can still finish a delayed confirmation
+// in the old archive, but can never advance this one.
+async fn seed_move(
+    remote: Arc<dyn ObjectStore>,
+    stored: &StoredDatabase,
+    pending: &Holder,
+    recovered: &Database,
+    snapshot: &mut DatabaseSnapshot,
+) -> Result<Holder, String> {
+    let mut next = pending.clone();
+    next.pending = false;
+    next.epoch = nanoid::nanoid!();
+    next.owner.suffix = nanoid::nanoid!();
+    let root = next.owner.root(stored);
+    let target = archive(remote.clone(), stored, &root)?;
+    let expected = recovered
+        .latest_receipt()
+        .await
+        .map_err(|e| e.to_string())?;
+    let uploaded = recovered
+        .backup(&target)
+        .await
+        .map_err(|e| format!("seed moved backup of {}: {e:#}", stored.name))?;
+    let (revision, bytes) = confirmed(&target)
+        .await?
+        .ok_or("moved backup was not confirmed")?;
+    if uploaded != expected || revision != expected.map_or(0, |receipt| receipt.revision) {
+        return Err("The moved backup differs from the restored database.".into());
+    }
+    snapshot.stored_bytes = bytes;
+    put_json_object(remote.as_ref(), &metadata_key(&root), snapshot).await?;
+    Ok(next)
+}
+
 async fn restore_from(
     state: &ServerState,
     stored: &StoredDatabase,
-    replica: &Replica,
-    moved: bool,
-    holder: Option<(&dyn ObjectStore, &str)>,
+    remote: Arc<dyn ObjectStore>,
+    claim: &mut Claim,
+    key_override: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    let segments = with_deadline(METADATA_TIMEOUT, async {
-        replica
-            .segments()
-            .await
-            .map_err(|e| format!("list backups: {e:#}"))
-    })
-    .await?;
-    let txid = Replica::resolve(&segments, Target::Latest)
-        .map_err(|error| format!("Cannot restore {}: {error:#}.", stored.name))?;
-    let plan = Replica::plan(&segments, txid).map_err(|e| format!("{e:#}"))?;
-    let captured_at_ms = plan.last().map_or(0, |last| last.captured_at_ms);
-    // The downloads and their decrypted forms first; then the restored file,
-    // which compressed pages can make far larger, once its size is known.
-    // The segments stay on disk for the restore, where the free space
-    // already counts them.
-    let downloaded: u64 = plan.iter().map(|stored| stored.size).sum();
-    let work = fresh_work_dir(state, &stored.name, "restore")?;
-    let downloads = reserve_restore(state, stored, &work, downloaded.saturating_mul(2))?;
-    let segments_dir = work.path.join("segments");
-    let restored = work.path.join("restored.sqlite");
-    // A large restore can outlast the age at which interrupted work is
-    // cleaned up.
-    let _restored_space = keeping_fresh(&work, async {
-        let restored_bytes = replica
-            .download(&plan, &segments_dir)
-            .await
-            .map_err(|e| format!("Cannot restore {}: {e:#}.", stored.name))?;
-        drop(downloads);
-        let space = reserve_restore(state, stored, &work, restored_bytes)?;
-        Replica::apply(&segments_dir, txid, &restored)
-            .await
-            .map_err(|e| format!("Cannot restore {}: {e:#}.", stored.name))?;
-        let verify = restored.clone();
-        tokio::task::spawn_blocking(move || tako_db::verify_database(&verify))
-            .await
-            .map_err(|e| e.to_string())??;
-        Ok::<_, String>(space)
-    })
-    .await?;
-    // A restore on another server that claimed the database after this one
-    // started keeps it: this one replaces nothing.
-    if let Some((remote, own)) = holder
-        && read_holder(remote, stored).await?.as_deref() != Some(own)
+    let key = super::decode_backup_key(&stored.secrets.backup_key_base64)?;
+    if let Some(value) = key_override
+        && super::decode_backup_key(value)? != key
     {
+        return Err("The restore key differs from the database's encryption key.".into());
+    }
+    let cached = cached_archive(state, stored, remote.clone(), &claim.holder)?;
+    let source = &cached.db;
+    let (revision, bytes) = scan_archive(source)
+        .await?
+        .ok_or_else(|| format!("No confirmed backup of {}.", stored.name))?;
+    let mut snapshot = metadata(remote.as_ref(), &cached.root, revision, bytes).await?;
+    let available =
+        crate::operations::available_bytes(&state.databases.database_dir(&stored.name))?;
+    let _space = state
+        .databases
+        .snapshot_space
+        .reserve(bytes, available, "the restore")?;
+    let work = fresh_work_dir(state, &stored.name, "restore")?;
+    let replacement = work.path.join("restored");
+    super::create_private_dir(&replacement)?;
+    let recovered = keeping_fresh(
+        &work,
+        with_deadline(TRANSFER_TIMEOUT, async {
+            source
+                .restore_local(&replacement.join("data"))
+                .await
+                .map_err(|e| format!("Cannot restore {}: {e:#}", stored.name))
+        }),
+    )
+    .await?;
+    if recovered
+        .latest_receipt()
+        .await
+        .map_err(|e| e.to_string())?
+        .map_or(0, |receipt| receipt.revision)
+        != revision
+    {
+        return Err("The confirmed backup changed during restore. Retry the restore.".into());
+    }
+    let next = if claim.holder.pending {
+        Some(
+            keeping_fresh(
+                &work,
+                with_deadline(
+                    TRANSFER_TIMEOUT,
+                    seed_move(
+                        remote.clone(),
+                        stored,
+                        &claim.holder,
+                        &recovered,
+                        &mut snapshot,
+                    ),
+                ),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    // NamedTempFile creates a private file (0600) and write_durably
+    // syncs the file and directory before installation.
+    let key_name = match stored.engine {
+        DatabaseEngine::Sql => ".key",
+        DatabaseEngine::Kv => "key",
+    };
+    write_durably(&replacement.join(key_name), &key)
+        .map_err(|e| format!("write the restored database key: {e}"))?;
+    enum Install {
+        Sql(tako_db::PauseGuard),
+        Kv(tako_kv::KvHost, StoreId),
+    }
+    let install = match stored.engine {
+        DatabaseEngine::Sql => {
+            let id = DatabaseId::parse(&stored.name)?;
+            let guard = state
+                .databases
+                .host
+                .pause(&id, "database is being restored")
+                .await
+                .map_err(|e| e.to_string())?;
+            let live = native(guard.path().to_owned()).await?;
+            prepare_runtime_state(&live, &recovered).await?;
+            Install::Sql(guard)
+        }
+        DatabaseEngine::Kv => {
+            Install::Kv(state.databases.kv.clone(), StoreId::parse(&stored.name)?)
+        }
+    };
+    drop(recovered);
+    if confirmed(source).await? != Some((revision, bytes)) {
         return Err(format!(
-            "Another server claimed {} during this restore; nothing was replaced.",
+            "The holder or backup of {} changed during this restore. Nothing was replaced.",
             stored.name
         ));
     }
-    let warnings =
-        replace_inner(state, stored, restored, "database is being restored", moved).await?;
-    tracing::info!(database = %stored.name, transaction = txid, "Restored database");
+    if let Some(next) = next {
+        claim.switch(remote.as_ref(), next).await?;
+    } else {
+        claim.verify(remote.as_ref(), stored).await?;
+    }
+    // Keep the pause and work directory alive even if the requester
+    // disconnects during the filesystem operation.
+    let previous = state.databases.database_dir(&stored.name).join("previous");
+    tokio::task::spawn_blocking(move || {
+        let _work = work;
+        match install {
+            Install::Sql(guard) => {
+                tako_db::replace_database(guard.path(), &replacement, &previous)?;
+                guard.mark_changed();
+            }
+            Install::Kv(kv, id) => {
+                // The owner exchanges data/ with the staged directory. Put
+                // that directory in its final location before the exchange
+                // so cleanup can never discard the displaced store.
+                stage_previous(&replacement, &previous)
+                    .map_err(|e| format!("stage restored KV store: {e}"))?;
+                kv.restore_local(&id, &previous)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let mut warnings = Vec::new();
+    if let Err(error) = clear_unrestored(state, &stored.name) {
+        warnings.push(error);
+    }
+    let captured_at_ms = snapshot.created_at_unix_secs.saturating_mul(1000);
+    state.databases.backups.lock().insert(
+        stored.name.clone(),
+        BackupState {
+            last_snapshot: Some(snapshot),
+            ..Default::default()
+        },
+    );
     Ok(serde_json::json!({
         "database": stored.name,
         "name": stored.name,
         "restored": {
-            "transaction": txid,
+            "transaction": revision,
             "captured_at_unix_ms": captured_at_ms,
         },
         "warnings": warnings,
     }))
 }
 
-fn reserve_restore(
-    state: &ServerState,
-    stored: &StoredDatabase,
-    work: &WorkDir,
-    needed: u64,
-) -> Result<SpaceReservation, String> {
-    let available = crate::operations::available_bytes(&work.path)?;
-    state
-        .databases
-        .snapshot_space
-        .reserve(needed, available, "the restore")
-        .map_err(|error| format!("Cannot restore {}: {error}.", stored.name))
+fn stage_previous(replacement: &Path, previous: &Path) -> std::io::Result<()> {
+    if previous.try_exists()? {
+        std::fs::remove_dir_all(previous)?;
+    }
+    std::fs::rename(replacement, previous)?;
+    if let Some(parent) = previous.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
-/// Replaces a database's file with a verified `replacement` while its
-/// requests are paused. When backups are configured, the contents being
-/// replaced are captured and uploaded first and named with a restore point.
-/// Returns warnings about that backup; the replaced file is also kept as
-/// `previous.sqlite`.
 pub(crate) async fn replace(
     state: &ServerState,
     stored: &StoredDatabase,
@@ -1750,263 +1325,174 @@ pub(crate) async fn replace_locked(
     if stored.engine == tako_core::DatabaseEngine::Kv {
         return super::snapshots::replace_locked(state, stored, replacement).await;
     }
-    replace_inner(state, stored, replacement, pause_reason, false).await
-}
 
-/// With `moved`, this server just took the database over: its own earlier
-/// contents and spool are not part of the history it continues.
-async fn replace_inner(
-    state: &ServerState,
-    stored: &StoredDatabase,
-    replacement: PathBuf,
-    pause_reason: &str,
-    moved: bool,
-) -> Result<Vec<String>, String> {
+    let stored = current(state, stored)?;
     let id = DatabaseId::parse(&stored.name)?;
-    // The caller read `stored` before it took the lock; a delete and create
-    // of the same name meanwhile leaves a different database under it.
-    let current = state.hosted_database(&stored.name)?;
-    if current.generation != stored.generation {
-        return Err(format!(
-            "Database {} was replaced by a new database of the same name meanwhile; nothing was changed.",
-            stored.name
-        ));
-    }
+    // A reset already has an encrypted primary with the requested migrations.
+    // Validate an uploaded .db in isolation before pausing the live database.
+    let (staged, directory, key) = if replacement.is_dir() {
+        let directory = replacement.join("data");
+        let key = tokio::fs::read(replacement.join(".key"))
+            .await
+            .map_err(|e| format!("read reset database key: {e}"))?
+            .try_into()
+            .map_err(|_| "invalid reset database key")?;
+        (native(replacement).await?, directory, key)
+    } else {
+        let parent = replacement.parent().ok_or("missing import directory")?;
+        let directory = parent.join("imported");
+        let key = super::decode_backup_key(&stored.secrets.backup_key_base64)?;
+        let db = Database::open_local(&directory, key)
+            .await
+            .map_err(|e| format!("prepare import: {e}"))?;
+        db.import(&replacement, None)
+            .await
+            .map_err(|e| format!("The uploaded file is not a usable Turso database: {e}"))?;
+        (Arc::new(db), directory, key)
+    };
     let guard = state
         .databases
         .host
         .pause(&id, pause_reason)
         .await
         .map_err(|e| e.to_string())?;
+    let live = native(guard.path().to_owned()).await?;
+    prepare_runtime_state(&live, &staged).await?;
+    // Limebase opens the staged primary directly, so release its writer first.
+    drop(staged);
     let mut warnings = Vec::new();
-    let backup = current.secrets.backup.clone();
-    let slot = slot(state, &stored.name);
-    let mut slot = slot.lock().await;
-    if let Some(backup) = &backup
-        && !moved
+    if stored.secrets.backup.is_some()
+        && let Err(error) = backup_locked(state, &stored, SnapshotReason::Restore).await
     {
-        // Requests are paused, so this captures exactly what is replaced.
-        let backed_up = async {
-            ensure_open(state, &current, backup, &mut slot).await?;
-            let txid = sync(state, &current, &mut slot, true).await?;
-            slot.open
-                .as_mut()
-                .expect("opened above")
-                .points
-                .push(Point {
-                    created_at_ms: now_unix_ms(),
-                    txid,
-                    reason: reason_name(SnapshotReason::Restore).into(),
-                });
-            upload(state, &current, &mut slot).await
-        }
-        .await;
-        if let Err(error) = backed_up {
-            warnings.push(format!(
-                "could not back up the replaced contents (kept as previous.sqlite on the server): {error}"
-            ));
-        }
+        warnings.push(format!("could not back up the replaced contents: {error}"));
     }
-    // Points not yet published, such as the one naming what is replaced when
-    // storage is down, go to the capture that resumes on this spool.
-    if let Some(open) = slot.open.as_mut() {
-        let waiting = std::mem::take(&mut open.points);
-        slot.waiting.extend(waiting);
-    }
-    // Capture holds the file open; the swap checkpoints it alone.
-    close(&mut slot).await;
-    let path = guard.path().to_path_buf();
-    let previous = state
-        .databases
-        .database_dir(&stored.name)
-        .join("previous.sqlite");
-    let swapped = tokio::task::spawn_blocking(move || {
-        prepare_runtime_state(&path, &replacement)
-            .map_err(|e| format!("prepare restored channel replay and workflow runs: {e}"))?;
-        tako_db::replace_database(&path, &replacement, &previous)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    // Keep the primary's durable archive identity and commit sequence.
+    live.import(&directory, Some(key))
+        .await
+        .map_err(|e| format!("replace database: {e}"))?;
     guard.mark_changed();
-    drop(guard);
-    swapped?;
-    // The copy now holds restored (or deliberately replaced) contents.
-    if let Err(error) = clear_unrestored(state, &stored.name) {
-        warnings.push(error);
-    }
-    if moved {
-        slot.open = None;
-        slot.waiting.clear();
-        if let Err(error) = wipe_spool(state, &stored.name) {
-            warnings.push(error);
-        }
-    }
-    // Capture starts again with a full image of the new contents.
-    if let Some(backup) = &backup {
-        let resumed = async {
-            ensure_open(state, &current, backup, &mut slot).await?;
-            let txid = slot.open.as_ref().expect("opened above").capture.position();
-            note_base(state, &current, txid, SnapshotReason::Scheduled);
-            upload(state, &current, &mut slot).await
-        }
-        .await;
-        if let Err(error) = resumed {
-            warnings.push(format!(
-                "backups of the new contents will resume on their own: {error}"
-            ));
-        }
-    }
     Ok(warnings)
 }
 
-/// Cursors issued before a restore cannot refer to the restored timeline.
-/// Change the staged copy only, before its main file is renamed into place.
-/// Readies Tako's own tables in a database about to replace the live one.
-///
-/// Channel replay gets new epochs, so clients holding cursors into the old
-/// contents resync. Running workflow runs lose their leases: workers that
-/// claimed them before the replacement cannot save steps or finish them,
-/// and the runs are claimed again from their last step saved in the new
-/// contents.
-fn prepare_runtime_state(current: &Path, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    use rusqlite::{Connection, OpenFlags, config::DbConfig};
-
-    // Workflow runtimes keep their store open across the swap and create its
-    // tables only when they open it, so a copy without them must get them.
-    // They register schedules only when they start, so the copy keeps the
-    // live database's schedules and revision counter.
-    let live = Connection::open_with_flags(current, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let workflow_store = live.query_row(
-        "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema
-           WHERE type = 'table' AND name = 'tako_workflow_meta')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )?;
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
-    db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
-    if workflow_store {
-        db.execute_batch(&tako_workflows::enqueue::schema_sql())?;
-        tako_workflows::enqueue::keep_live_schedules(&live, &db)?;
-    }
-    drop(live);
-    let has_columns = |table: &str, columns: &[&str]| -> rusqlite::Result<bool> {
-        let placeholders = vec!["?"; columns.len()].join(", ");
-        let mut params: Vec<&dyn rusqlite::ToSql> = vec![&table, &table];
-        params.extend(columns.iter().map(|column| column as &dyn rusqlite::ToSql));
-        db.query_row(
-            &format!(
-                "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema
-                   WHERE type = 'table' AND name = ?1 COLLATE NOCASE AND rootpage > 0)
-                 AND (SELECT count(*) FROM pragma_table_info(?2)
-                      WHERE name COLLATE NOCASE IN ({placeholders})) = {}",
-                columns.len()
-            ),
-            params.as_slice(),
-            |row| row.get(0),
-        )
-    };
-    let replay = has_columns("tako_replay_apps", &["app", "epoch"])?;
-    if replay {
-        db.execute(
-            "UPDATE main.tako_replay_apps SET epoch = lower(hex(randomblob(16)))",
-            [],
-        )?;
-    }
-    let workflows = has_columns(
-        "tako_workflow_runs",
-        &[
-            "status",
-            "worker_id",
-            "lease_until",
-            "attempts",
-            "max_attempts",
-        ],
-    )?;
-    if workflows {
-        // No worker from before may write a running run again. One with
-        // attempts left waits for a new claim; one without keeps an expired
-        // lease and no owner, so the next reclaim ends it as dead and wakes
-        // its waiters, as it does for a lost worker.
-        db.execute(
-            "UPDATE main.tako_workflow_runs
-             SET status = CASE WHEN attempts >= max_attempts THEN 'running' ELSE 'pending' END,
-                 lease_until = CASE WHEN attempts >= max_attempts THEN 0 ELSE NULL END,
-                 worker_id = NULL
-             WHERE status = 'running'",
-            [],
-        )?;
-    }
-    if replay || workflows || workflow_store {
-        // The swap moves only the main file; make the changes durable in it.
-        let busy: i32 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
-        if busy != 0 {
-            return Err("could not checkpoint the replacement database".into());
-        }
-    }
-    Ok(())
-}
+mod runtime_state;
+use runtime_state::prepare_runtime_state;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
 
-    async fn holder_named(remote: &dyn ObjectStore, key: &ObjectPath) -> Option<String> {
-        read_claim(remote, key).await.unwrap().unwrap().server
-    }
-
-    #[test]
-    fn full_images_of_one_second_are_ordered_by_transaction() {
-        let base = |txid: u64, at_ms: i64| Stored {
-            segment: tako_backup::Segment::new(9, 1, txid).unwrap(),
-            size: 1,
-            captured_at_ms: at_ms,
-            uploaded_at_ms: at_ms,
-        };
-        let segments = [base(5, 10_100), base(9, 10_900), base(12, 3_000)];
-        let order: Vec<String> = full_images_newest_first(&segments, &[])
-            .into_iter()
-            .map(|snapshot| snapshot.id)
-            .collect();
-        assert_eq!(order, ["9", "5", "12"]);
+    fn fixture() -> StoredDatabase {
+        StoredDatabase {
+            name: "main".into(),
+            engine: DatabaseEngine::Sql,
+            generation: "0123456789abcdef0123456789abcdef".into(),
+            created_at_unix_secs: 0,
+            secrets: crate::state_store::DatabaseSecrets {
+                backup: None,
+                backup_key_base64: base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+            },
+        }
     }
 
     #[tokio::test]
     async fn a_claim_is_given_back_only_while_it_is_unchanged() {
         let remote = object_store::memory::InMemory::new();
-        let key = ObjectPath::from("_tako/databases/main/1/holder");
-        let claim = |server: &str| {
-            serde_json::to_vec(&Holder {
-                server: server.into(),
-                since_unix_secs: 0,
-            })
-            .unwrap()
-        };
-        remote.put(&key, claim("server-a").into()).await.unwrap();
+        let stored = fixture();
+        let mut first = Claim::read(&remote, &stored).await.unwrap();
+        let mut stale = Claim::read(&remote, &stored).await.unwrap();
+        first.reserve(&remote, Some("server-a")).await.unwrap();
+        assert!(stale.reserve(&remote, Some("server-b")).await.is_err());
 
-        // Another server claims after this one read its own claim.
-        let read = read_claim(&remote, &key).await.unwrap().unwrap();
-        remote.put(&key, claim("server-b").into()).await.unwrap();
-        assert!(!write_claim(&remote, &key, Some(read), None).await.unwrap());
-        assert_eq!(
-            holder_named(&remote, &key).await.as_deref(),
-            Some("server-b")
-        );
+        // A retry by the same server changes the epoch. The original
+        // restore can neither publish a result nor roll the retry back.
+        let mut resumed = Claim::read(&remote, &stored).await.unwrap();
+        resumed.reserve(&remote, Some("server-a")).await.unwrap();
+        assert!(first.verify(&remote, &stored).await.is_err());
+        assert!(first.release(&remote).await.is_err());
+        resumed.verify(&remote, &stored).await.unwrap();
+        resumed.release(&remote).await.unwrap();
+        let current = Claim::read(&remote, &stored).await.unwrap();
+        assert_eq!(current.holder.owner.server, UNCLAIMED_HOLDER);
+    }
 
-        // A claim made where no holder was read loses to one made meanwhile.
-        assert!(
-            !write_claim(&remote, &key, None, Some("server-c"))
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            holder_named(&remote, &key).await.as_deref(),
-            Some("server-b")
-        );
+    #[tokio::test]
+    async fn delayed_confirmation_cannot_advance_a_moved_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let stored = fixture();
+        let remote = Arc::new(object_store::memory::InMemory::new());
+        let old = Database::open_local(dir.path().join("old"), [7; 32])
+            .await
+            .unwrap();
+        old.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)", ())
+            .await
+            .unwrap();
+        let root = prefix(&stored);
+        let origin = archive(remote.clone(), &stored, &root).unwrap();
+        let initial = old.backup(&origin).await.unwrap();
+        let (revision, bytes) = confirmed(&origin).await.unwrap().unwrap();
+        old.execute("INSERT INTO items VALUES (1)", ())
+            .await
+            .unwrap();
 
-        // Unchanged, the claim is given up, and the holder names no server.
-        let read = read_claim(&remote, &key).await.unwrap().unwrap();
-        assert!(write_claim(&remote, &key, Some(read), None).await.unwrap());
-        assert_eq!(holder_named(&remote, &key).await, None);
+        // Let the old primary upload its data. Stop only the final PUT
+        // that makes the second revision visible.
+        let delay = Arc::new(DelayedConfirmation::default());
+        let stale = archive(
+            Arc::new(StalledStore(remote.clone(), Some(delay.clone()))),
+            &stored,
+            &root,
+        )
+        .unwrap();
+        let writer = tokio::spawn(async move { old.backup(&stale).await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(10), delay.reached.notified())
+            .await
+            .unwrap();
+
+        let mut claim = Claim::read(remote.as_ref(), &stored).await.unwrap();
+        claim
+            .reserve(remote.as_ref(), Some("server-b"))
+            .await
+            .unwrap();
+        let moved = origin
+            .restore_local(&dir.path().join("moved"))
+            .await
+            .unwrap();
+        let mut snapshot = metadata(remote.as_ref(), &root, revision, bytes)
+            .await
+            .unwrap();
+        let next = seed_move(
+            remote.clone(),
+            &stored,
+            &claim.holder,
+            &moved,
+            &mut snapshot,
+        )
+        .await
+        .unwrap();
+        claim.switch(remote.as_ref(), next).await.unwrap();
+
+        delay.resume.notify_one();
+        let stale_receipt = writer.await.unwrap();
+        assert_ne!(initial, stale_receipt);
+        let active = Claim::read(remote.as_ref(), &stored).await.unwrap();
+        let new_root = active.holder.owner.root(&stored);
+        let target = archive(remote.clone(), &stored, &new_root).unwrap();
+        assert_eq!(confirmed(&target).await.unwrap().unwrap().0, revision);
+
+        // The new primary can publish a different commit at the same
+        // revision and recover that exact commit using a fresh handle.
+        moved
+            .execute("INSERT INTO items VALUES (2)", ())
+            .await
+            .unwrap();
+        let latest = moved.backup(&target).await.unwrap();
+        assert_ne!(stale_receipt, latest);
+        let fresh = archive(remote, &stored, &new_root).unwrap();
+        let restored = fresh
+            .restore_local(&dir.path().join("verify"))
+            .await
+            .unwrap();
+        assert_eq!(restored.latest_receipt().await.unwrap(), latest);
     }
 }

@@ -3,7 +3,7 @@ title: KV stores
 description: "Create Tako-hosted key-value stores of JSON values with optional expiry, bind them to apps, back them up, and share challenges, sessions, and flags across every server of a network."
 ---
 
-A Tako KV store is a key-value store that `tako-server` hosts on one server of a [native network](/networks/). Apps `get`, `put`, and `delete` JSON values by key, each with an optional TTL, through the Tako SDK in JavaScript, Go, and Rust. Apps on every server of the network use the same store, which makes it the place for state that any server may need next: login and WebAuthn challenges, one-time tokens, sessions, and feature flags. Writes are on disk before they are acknowledged, stores are backed up like [hosted databases](/databases/), and the same code runs under `tako dev`.
+A Tako KV store is a key-value store that `tako-server` hosts on one server of a [native network](/networks/). Apps `get`, `put`, and `delete` JSON values by key, each with an optional TTL, through the Tako SDK in JavaScript, Go, and Rust. Apps on every server of the network use the same store, which makes it the place for state that any server may need next: login and WebAuthn challenges, one-time tokens, sessions, and feature flags. Writes are on disk before they are acknowledged, stores support encrypted Limebase backups, and the same code runs under `tako dev`.
 
 | Need                                                           | Use                                   |
 | -------------------------------------------------------------- | ------------------------------------- |
@@ -18,7 +18,8 @@ A Tako KV store is a key-value store that `tako-server` hosts on one server of a
 A KV store belongs to the network, like a database. Names start with a lowercase letter and contain lowercase letters, digits, `-`, and `_` (at most 63 characters), and are unique across the network's databases and KV stores. Creating one requires full access:
 
 ```bash
-tako kv create sessions --server edge-a
+tako kv create auth-sessions --server edge-a
+tako kv create rate-limits --server edge-a
 ```
 
 `--server` can be omitted when the network has a single server. Bind the store in each environment that uses it; the key is the binding name the app reads, and the value is the store's name. An environment can bind several stores, and several apps and environments can bind the same store:
@@ -28,7 +29,7 @@ tako kv create sessions --server edge-a
 kv = { sessions = "auth-sessions", limits = "rate-limits" }
 ```
 
-Then deploy with `tako deploy --env production`. A deploy resolves each bound name in the network's records and fails when the network has no KV store with that name, or when the name belongs to a SQLite database. Deploys never create KV stores. An environment's `kv` and `databases` bindings share one set of names, so a name is bound once per environment. Environments can bind different stores under the same name, such as `sessions = "auth-sessions-staging"` in staging. When an environment lacks a binding name that another environment has, `tako deploy` warns, since `tako.kv.<binding>` is then `undefined` there.
+Then deploy with `tako deploy --env production`. A deploy resolves each bound name in the network's records and fails when the network has no KV store with that name, or when the name belongs to a SQL database. Deploys never create KV stores. An environment's `kv` and `databases` bindings share one set of names, so a name is bound once per environment. Environments can bind different stores under the same name, such as `sessions = "auth-sessions-staging"` in staging. When an environment lacks a binding name that another environment has, `tako deploy` warns, since `tako.kv.<binding>` is then `undefined` there.
 
 `tako kv` commands find the network like `tako db` does: `--network` when given, else the network configured in the project's environments, else this machine's only network.
 
@@ -137,7 +138,7 @@ The SDKs check keys, values, and TTLs before sending, so most invalid requests f
 
 ## Expiry
 
-A TTL makes a key expire that long after the `put`. An expired key is never returned. Expired keys drop out of live counts immediately. Limebase reclaims expired rows during writes. Expiry times are absolute, so they survive restarts, backups, and restores; moving a server's clock moves them. A restore or import skips keys that expired since their snapshot or export.
+A TTL makes a key expire that long after the `put`. An expired key is never returned. Expired keys drop out of live counts immediately. Limebase reclaims expired rows during writes. Expiry times are absolute, so they survive restarts, backups, and restores; moving a server's clock moves them. Keys that have expired stay unavailable after a restore or import.
 
 ## Durability and limits
 
@@ -150,9 +151,7 @@ A TTL makes a key expire that long after the `put`. An expired key is never retu
 
 ## Backups
 
-KV stores are backed up with snapshots, not continuously like [hosted databases](/databases/#back-up-and-restore), so a restore takes a snapshot rather than a time: each snapshot is a compact export of the store's live keys, compressed with zstd, encrypted with the store's backup key, and uploaded to private S3-compatible storage. Snapshots are taken hourly while the store changes, before deploy release commands, before restores and imports, and on demand. Retention keeps every snapshot of the last 24 hours, and the newest of each of the last 7 days and 4 weeks.
-
-Backups go to the deploying environment's `backup.storage`, or to a storage named for the store:
+Limebase backs up the encrypted store to private S3-compatible storage. Set the destination in the deploying environment's `backup.storage` or override it for one store.
 
 ```toml
 [envs.production]
@@ -163,31 +162,31 @@ backup = { storage = "backups" }
 backup = "kv-backups" # overrides [envs.production].backup.storage for this store
 ```
 
-A full client's deploy configures the store's backups. Without a backup storage the store takes no snapshots and is lost with its server; `tako deploy` warns about it.
+A full client's deploy configures the store's backups. The server checks for changes every 10 seconds. Without backup storage, losing the server loses the store.
+
+Use the store name (`auth-sessions`) to update the backup now and check the latest confirmed backup.
 
 ```bash
-tako kv backup sessions
-tako kv backups sessions --json
-tako kv restore sessions --latest
-tako kv restore sessions --snapshot <id>
-tako kv export sessions sessions.redb
-tako kv import sessions sessions.redb
+tako kv backup auth-sessions
+tako kv backups auth-sessions --json
 ```
 
-- `restore` replaces every key with a snapshot's in one transaction. Requests queue while the store is being replaced, and writes since the snapshot are lost. `--latest` restores the newest snapshot that was not taken before a restore or import, so repeating it does not undo itself.
-- `export` downloads every live key, with its expiry, as one file. `import` replaces every key with an export's, all at once; it refuses a file that is not a Tako KV export, and changes nothing then.
-- Before a restore or import replaces the keys, the server exports the exact contents it replaces to `previous.redb` in the store's directory, and uploads them as a "before restore" snapshot when backups are configured and the store changed since its last snapshot.
-- When a store's server is lost, `tako kv restore <name> --latest --server <new-server>` recovers it from its snapshots onto another server, keeping its name, as [for databases](/databases/#recover-on-another-server). Deploy every app that binds it afterwards. A copy the move left on a reachable old server is removed with `tako kv delete <name> --server <old-server>`.
+`tako kv restore auth-sessions` replaces the entire store with the latest confirmed backup. Writes after that backup are lost. You cannot select an earlier revision or time.
 
-The export file is a [redb](https://www.redb.org/) database with a versioned layout; treat it as opaque and move it only between Tako KV stores.
+If the server is lost, run `tako kv restore auth-sessions --server <new-server>` to [recover the store on another server](/databases/#recover-on-another-server). Redeploy every app that binds the store. Remove the old copy with `tako kv delete auth-sessions --server <old-server>` once its server is reachable.
 
-## Move an existing store to Limebase
+### Import and export
 
-Before upgrading a server with redb stores, stop application writes and run `tako kv export <name> <file>` for each store. Keep the export and move the old `databases/<name>/store.redb` aside while Tako is stopped. Start the upgraded server and run `tako kv import <name> <file>` before resuming traffic. Tako accepts the same portable export format and preserves absolute expiration times.
+```bash
+tako kv export auth-sessions sessions.redb
+tako kv import auth-sessions sessions.redb
+```
+
+`export` saves live keys and their absolute expiration times in a portable [redb](https://www.redb.org/) file. Protect this unencrypted file. `import` accepts only a Tako KV export and replaces every key in the store. Export the current keys first if you need to keep a separate copy.
 
 ## Develop locally
 
-`tako dev` and `tako run` serve bound stores from local files through their internal sockets, so code does not change between development and production:
+`tako dev` and `tako run` serve bound stores from local Limebase directories through their internal sockets, so code does not change between development and production:
 
 ```text
 .tako/data/kv/<store-name>/
@@ -199,10 +198,10 @@ Tako creates the directory on first use. Development uses `[envs.development].kv
 
 ```bash
 tako kv list --json
-tako kv status sessions --json
-tako kv get sessions challenge:42
-tako kv put sessions flags:beta '{"enabled":true}' --ttl 7d
-tako kv delete-key sessions challenge:42
+tako kv status auth-sessions --json
+tako kv get auth-sessions challenge:42
+tako kv put auth-sessions flags:beta '{"enabled":true}' --ttl 7d
+tako kv delete-key auth-sessions challenge:42
 ```
 
 `list` shows the network's KV stores, their servers, and whether this project binds them (`in_project`). `status` reports a store's size, its backups, and the app environments using it on its server (`bindings`) or from other servers (`remote_grants`). Without a name it reports every store the project binds.
@@ -218,17 +217,17 @@ Each request to a store on another server adds a private-network round trip, so 
 ## Delete a store
 
 ```bash
-tako kv delete sessions
+tako kv delete auth-sessions
 ```
 
-`delete` (alias `rm`) removes the store, every key in it, and its snapshots from its server, its record in the network state, and the store's bindings and `[kv.<name>]` table from `tako.toml`. It asks for confirmation; `--yes` skips it. Apps on the store's server that still bind it block the delete; grants to app environments on other servers are revoked. Remove the code that uses the binding and deploy first: a deploy that still binds a deleted store fails. When the store's server is no longer a member of the network, `delete` removes only its record and bindings, so the name can be created again; restore it onto another server instead when it has snapshots.
+`delete` (alias `rm`) removes the store and all its keys, its backup, its record in the network state, and the store's bindings and `[kv.<name>]` table from `tako.toml`. It asks for confirmation; `--yes` skips it. Apps on the store's server that still bind it block the delete; grants to app environments on other servers are revoked. Remove the code that uses the binding and deploy first: a deploy that still binds a deleted store fails. When the store's server is no longer a member of the network, `delete` removes only its record and bindings, so the name can be created again; restore it onto another server instead when it has a confirmed backup.
 
 ## Limits and security
 
 - Each binding has its own random token, sent with every request through the app's internal socket. A token works only on the server that issued it, only for the app environment it was issued to, and only for the store its binding names. Tokens stay stable across deploys while a binding names the same store on the same server.
 - During a rolling deploy, the old and new release's bindings are both active, so old instances keep working until they drain. A release command receives temporary bindings that are revoked when it finishes.
 - Apps that bind the same store share its keys. Prefix keys with the app or feature (`auth:challenge:42`) when several apps share a store.
-- Managing KV stores (`create`, `status`, `get`, `put`, `delete-key`, `backup`, `restore`, `export`, `import`, `delete`) requires full access. Every member that may deploy can read where stores live (`list` and deploys). A deploy client cannot change an environment's bindings.
+- Managing KV stores (`create`, `status`, `get`, `put`, `delete-key`, `backup`, `backups`, `restore`, `export`, `import`, `delete`) requires full access. Every member that may deploy can read where stores live (`list` and deploys). A deploy client cannot change an environment's bindings.
 
 ## Verify
 

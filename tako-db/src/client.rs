@@ -4,7 +4,7 @@
 //! It reaches the host through the server's local authenticated endpoint, so
 //! even the database's own server goes through admission, restore barriers
 //! and, for a database on another server, forwarding. Each call is one
-//! pipeline request holding one transaction: SQLite's single writer is never
+//! pipeline request holding one transaction: the native writer is never
 //! held across network round trips.
 
 use std::io::Read;
@@ -50,8 +50,8 @@ pub enum ClientError {
     /// The database refused the binding token.
     #[error("{0}")]
     Unauthorized(String),
-    /// A statement failed. `code` is SQLite's error name; the message is left
-    /// out because it can contain application data.
+    /// A statement failed. `code` is the Hrana error code. The message is
+    /// omitted because it can contain application data.
     #[error("database statement failed ({code})")]
     Statement { code: String },
     /// The request or response was malformed.

@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, mpsc};
+use std::sync::{Arc, LazyLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,8 +22,8 @@ static RUNTIME: LazyLock<io::Result<Runtime>> = LazyLock::new(|| {
         .build()
 });
 
-// Return false when the handle must be reopened before serving the next job.
-type Call = Box<dyn FnOnce(Result<&Kv>, &Runtime) -> bool + Send>;
+// Return None when the handle must be reopened before serving the next job.
+type Call = Box<dyn FnOnce(Result<Lease>, &Runtime) -> Option<Lease> + Send>;
 
 pub(super) enum Mutation {
     Put {
@@ -67,8 +67,9 @@ fn batch(
         }
     }
     let clock = clock.clone();
-    Box::new(move |kv, runtime| {
-        let result = kv.and_then(|kv| {
+    Box::new(move |lease, runtime| {
+        let result = lease.as_ref().map_err(Clone::clone).and_then(|lease| {
+            let kv = &lease.kv;
             runtime.block_on(async {
                 let now = clock();
                 let mut tx = kv.begin_write_at(timestamp(now)).await.map_err(storage)?;
@@ -95,13 +96,13 @@ fn batch(
                 for (reply, deleted) in replies.into_iter().zip(outcomes) {
                     let _ = reply.send(Ok(deleted));
                 }
-                true
+                lease.ok()
             }
             Err(e) => {
                 for reply in replies {
                     let _ = reply.send(Err(e.clone()));
                 }
-                false
+                None
             }
         }
     })
@@ -120,10 +121,11 @@ pub(super) struct Owner {
     thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
-struct Lease {
+#[derive(Clone)]
+pub(super) struct Lease {
     // The database must close before the file lock is released.
-    kv: Kv,
-    _lock: File,
+    pub(super) kv: Kv,
+    lock: Arc<File>,
 }
 
 // A registered host can outlive the store directory during a server handoff.
@@ -185,13 +187,17 @@ pub fn remove_hosted_directory(directory: &Path, store: &Path) -> io::Result<()>
     fs::remove_dir_all(directory)
 }
 
-fn encryption_key(root: &Path) -> Result<[u8; 32]> {
+fn encryption_key(root: &Path, requested: Option<[u8; 32]>) -> Result<[u8; 32]> {
     let path = root.join("key");
     match fs::read(&path) {
         Ok(bytes) => {
-            return bytes
+            let key: [u8; 32] = bytes
                 .try_into()
-                .map_err(|_| storage("invalid KV encryption key"));
+                .map_err(|_| storage("invalid KV encryption key"))?;
+            if requested.is_some_and(|expected| key != expected) {
+                return Err(storage("KV encryption key mismatch"));
+            }
+            return Ok(key);
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(storage(e)),
@@ -199,8 +205,14 @@ fn encryption_key(root: &Path) -> Result<[u8; 32]> {
     if root.join("data").try_exists().map_err(storage)? {
         return Err(storage("KV encryption key missing from existing store"));
     }
-    let mut key = [0; 32];
-    getrandom::fill(&mut key).map_err(storage)?;
+    let key = match requested {
+        Some(key) => key,
+        None => {
+            let mut key = [0; 32];
+            getrandom::fill(&mut key).map_err(storage)?;
+            key
+        }
+    };
     let mut temp = tempfile::NamedTempFile::new_in(root).map_err(storage)?;
     temp.write_all(&key).map_err(storage)?;
     temp.as_file().sync_all().map_err(storage)?;
@@ -212,26 +224,100 @@ fn encryption_key(root: &Path) -> Result<[u8; 32]> {
 }
 
 impl Lease {
-    fn open(root: &Path, turn: &Turn, runtime: &Runtime) -> Result<Self> {
+    // Only a native backup clones the lease. Both handles must close before
+    // another process can open or remove the primary.
+    fn pinned(&self) -> bool {
+        Arc::strong_count(&self.lock) > 1
+    }
+
+    fn open(
+        root: &Path,
+        turn: &Turn,
+        runtime: &Runtime,
+        requested: Option<[u8; 32]>,
+    ) -> Result<Self> {
         turn.file.lock().map_err(storage)?;
         let result = (|| {
             turn.check()?;
             let lock = lock_file(root.join("owner")).map_err(storage)?;
             lock.lock().map_err(storage)?;
             turn.check()?;
-            let key = encryption_key(root)?;
+            let key = encryption_key(root, requested)?;
             let kv = runtime
                 .block_on(Kv::open(root.join("data"), key))
                 .map_err(storage)?;
-            Ok(Self { kv, _lock: lock })
+            Ok(Self {
+                kv,
+                lock: Arc::new(lock),
+            })
         })();
         turn.file.unlock().map_err(storage)?;
         result
+    }
+
+    fn restore(self, root: &Path, staged: &Path, runtime: &Runtime) -> Result<(Self, u64)> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+        let live = root.join("data");
+        let restored = staged.join("data");
+        let key = encryption_key(root, None)?;
+        if fs::read(staged.join("key")).map_err(storage)? != key {
+            return Err(storage("restored KV encryption key mismatch"));
+        }
+        if !restored.symlink_metadata().map_err(storage)?.is_dir()
+            || !restored.join("main.db").is_file()
+        {
+            return Err(storage("missing restored KV database"));
+        }
+        // Validate the staged primary and its KV schema before touching live
+        // data. Keep the owner lock and turn file stable across the exchange.
+        let validated = runtime
+            .block_on(Kv::open(&restored, key))
+            .map_err(storage)?;
+        let revision = runtime.block_on(super::revision(&validated))?;
+        drop(validated);
+        drop(self.kv);
+        let exchange = || renameat_with(CWD, &live, CWD, &restored, RenameFlags::EXCHANGE);
+        let sync = || {
+            File::open(root)?.sync_all()?;
+            File::open(staged)?.sync_all()
+        };
+        exchange().map_err(storage)?;
+        let opened = sync()
+            .map_err(storage)
+            .and_then(|()| runtime.block_on(Kv::open(&live, key)).map_err(storage));
+        match opened {
+            Ok(kv) => Ok((
+                Self {
+                    kv,
+                    lock: self.lock,
+                },
+                revision,
+            )),
+            Err(error) => {
+                exchange().map_err(|rollback| {
+                    storage(format!(
+                        "{error}; cannot swap the prior KV database back from {}: {rollback}",
+                        restored.display()
+                    ))
+                })?;
+                sync().map_err(storage)?;
+                Err(error)
+            }
+        }
     }
 }
 
 impl Owner {
     pub(super) fn start(root: &Path, clock: Clock) -> Result<Self> {
+        Self::start_with_key(root, clock, None)
+    }
+
+    pub(super) fn start_with_key(
+        root: &Path,
+        clock: Clock,
+        requested: Option<[u8; 32]>,
+    ) -> Result<Self> {
         let previous = root.with_extension("redb");
         if !root.try_exists().map_err(storage)? && previous.try_exists().map_err(storage)? {
             return Err(storage(format!(
@@ -254,7 +340,7 @@ impl Owner {
             .spawn(move || {
                 // Registration validates each store, but a server restart should
                 // not retain an engine and its page cache for every idle binding.
-                let check = Lease::open(&root, &turn, runtime).map(drop);
+                let check = Lease::open(&root, &turn, runtime, requested).map(drop);
                 let ok = check.is_ok();
                 if ready.send(check).is_err() || !ok {
                     return;
@@ -272,8 +358,9 @@ impl Owner {
                             Err(mpsc::RecvTimeoutError::Timeout) => {
                                 // Yield promptly to another process. Otherwise keep the engine
                                 // warm for a short idle period before returning its memory.
-                                if last_use.elapsed() >= Duration::from_secs(10)
-                                    || contested(&turn.file).unwrap_or(true)
+                                if !lease.as_ref().is_some_and(Lease::pinned)
+                                    && (last_use.elapsed() >= Duration::from_secs(10)
+                                        || contested(&turn.file).unwrap_or(true))
                                 {
                                     lease = None;
                                 }
@@ -285,7 +372,7 @@ impl Owner {
                         job
                     };
                     let job = batch(job, &receiver, &mut pending, &clock);
-                    if lease.is_some() {
+                    if lease.as_ref().is_some_and(|lease| !lease.pinned()) {
                         match contested(&turn.file) {
                             Ok(true) => lease = None,
                             Ok(false) => {}
@@ -296,7 +383,7 @@ impl Owner {
                         }
                     }
                     if lease.is_none() {
-                        match Lease::open(&root, &turn, runtime) {
+                        match Lease::open(&root, &turn, runtime, None) {
                             Ok(opened) => lease = Some(opened),
                             Err(e) => {
                                 job(Err(e), runtime);
@@ -306,12 +393,8 @@ impl Owner {
                     }
                     // A failed durable flush leaves Limebase's handle unavailable
                     // until it is reopened. Never retry the uncertain write.
-                    let kv = turn
-                        .check()
-                        .map(|()| &lease.as_ref().expect("opened lease").kv);
-                    if !job(kv, runtime) {
-                        lease = None;
-                    }
+                    let current = lease.take().expect("opened lease");
+                    lease = job(turn.check().map(|()| current), runtime);
                     last_use = Instant::now();
                 }
             })
@@ -328,14 +411,57 @@ impl Owner {
         &self,
         operation: impl FnOnce(&Kv, &Runtime) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.run_with_lease(move |lease, runtime| {
+            let output = operation(&lease.kv, runtime)?;
+            Ok((lease, output))
+        })
+    }
+
+    pub(super) fn pin_backup(&self) -> Result<Lease> {
+        self.run_with_lease(|lease, _| {
+            if lease.pinned() {
+                return Ok((lease, Err(storage("KV backup already running"))));
+            }
+            Ok((lease.clone(), Ok(lease)))
+        })?
+    }
+
+    pub(super) fn restore(
+        &self,
+        root: &Path,
+        staged: &Path,
+        saved: Arc<Mutex<Option<u64>>>,
+    ) -> Result<()> {
+        let root = root.to_owned();
+        let staged = staged.to_owned();
+        self.run_with_lease(move |lease, runtime| {
+            if lease.pinned() {
+                return Ok((lease, Err(storage("KV backup already running"))));
+            }
+            let (lease, revision) = lease.restore(&root, &staged, runtime)?;
+            *saved.lock() = Some(revision);
+            Ok((lease, Ok(())))
+        })?
+    }
+
+    fn run_with_lease<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(Lease, &Runtime) -> Result<(Lease, T)> + Send + 'static,
+    ) -> Result<T> {
         let sender = self.sender.lock().clone().ok_or(StoreError::Closed)?;
         let (reply, receive) = mpsc::sync_channel(1);
         sender
-            .send(Job::Call(Box::new(move |kv, runtime| {
-                let result = kv.and_then(|kv| operation(kv, runtime));
-                let keep_lease = result.is_ok();
-                let _ = reply.send(result);
-                keep_lease
+            .send(Job::Call(Box::new(move |lease, runtime| {
+                match lease.and_then(|lease| operation(lease, runtime)) {
+                    Ok((lease, output)) => {
+                        let _ = reply.send(Ok(output));
+                        Some(lease)
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        None
+                    }
+                }
             })))
             .map_err(|_| StoreError::Closed)?;
         drop(sender);
@@ -370,6 +496,22 @@ impl Drop for Owner {
 mod tests {
     use super::*;
     use crate::store::{Store, system_clock};
+
+    #[test]
+    fn a_pinned_backup_allows_writes_and_keeps_the_primary_locked() {
+        let root = tempfile::tempdir().unwrap();
+        let live = Store::open(root.path(), system_clock()).unwrap();
+        let pin = live.owner.pin_backup().unwrap();
+        assert!(live.owner.pin_backup().is_err());
+        assert!(live.restore_local(root.path()).is_err());
+        live.put("k", b"1".to_vec(), None).unwrap();
+        assert_eq!(live.get("k").unwrap().as_deref(), Some(&b"1"[..]));
+        live.close();
+        let lock = lock_file(root.path().join("owner")).unwrap();
+        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        drop(pin);
+        lock.try_lock().unwrap();
+    }
 
     #[test]
     fn operation_failure_releases_the_engine_before_the_next_call() {

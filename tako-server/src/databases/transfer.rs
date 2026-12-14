@@ -1,5 +1,5 @@
-//! Importing a SQLite file (or a KV export) into a database, and exporting
-//! a consistent copy, in chunks over the management protocol.
+//! Transfer plain Turso databases and redb KV exports in chunks over
+//! the management protocol.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use sha2::{Digest, Sha256};
-use tako_core::{DATABASE_TRANSFER_CHUNK_BYTES, DatabaseExport};
+use tako_core::{DATABASE_TRANSFER_CHUNK_BYTES, DatabaseEngine, DatabaseExport};
 
 use super::backups;
 use super::snapshots;
@@ -124,8 +124,7 @@ pub(crate) async fn begin_import(
     let stored = state.hosted_database(id)?;
     let work = fresh_work_dir(state, id, "import")?;
     let available = crate::operations::available_bytes(&work.path)?;
-    // Held while the upload lasts, so imports started together cannot each
-    // count the same free space.
+    // Keep room for both the uploaded file and its staged contents.
     let space = state
         .databases
         .snapshot_space
@@ -240,28 +239,21 @@ pub(crate) async fn finish_import(
         .map_err(|e| format!("flush import: {e}"))?;
     let path = import.path.clone();
     let engine = state.hosted_database(id)?.engine;
-    let verify = path.clone();
-    tokio::task::spawn_blocking(move || snapshots::verify_copy(engine, &verify))
+    // Limebase validates SQL files while importing into an isolated primary.
+    if engine == DatabaseEngine::Kv {
+        let verify = path.clone();
+        tokio::task::spawn_blocking(move || {
+            tako_kv::export::Reader::open(&verify).and_then(|reader| reader.check())
+        })
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| match engine {
-            tako_core::DatabaseEngine::Sqlite => {
-                format!("The uploaded file is not a usable SQLite database: {e}")
-            }
-            tako_core::DatabaseEngine::Kv => {
-                format!("The uploaded file is not a usable KV store export: {e}")
-            }
-        })?;
+        .map_err(|e| format!("The uploaded file is not a usable KV store export: {e}"))?;
+    }
 
     let lock = state.databases.lock(id);
     let _guard = lock.lock().await;
     let stored = state.hosted_database(id)?;
-    if stored.engine != engine {
-        return Err(format!(
-            "Database {id} was replaced by a new database of the same name during the import; nothing was imported."
-        ));
-    }
-    if stored.generation != import.generation {
+    if stored.engine != engine || stored.generation != import.generation {
         return Err(format!(
             "Database {id} was replaced by a new database of the same name during the import; nothing was imported."
         ));
@@ -303,7 +295,7 @@ pub(crate) async fn begin_export(
     let path = work
         .path
         .join(format!("export.{}", snapshots::extension(&stored)));
-    snapshots::copy_contents(state, &stored, &path, false).await?;
+    snapshots::copy_contents(state, &stored, &path).await?;
     let hash_path = path.clone();
     let (sha256, size) = tokio::task::spawn_blocking(move || sha256_file(&hash_path))
         .await

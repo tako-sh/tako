@@ -1,4 +1,4 @@
-//! Database records in the network state, for SQLite databases and KV
+//! Database records in the network state, for SQL databases and KV
 //! stores alike.
 //!
 //! A database's name identifies it within the network. Each database has two
@@ -39,8 +39,8 @@ pub(crate) struct DatabaseRecord {
     /// Tells this database apart from earlier ones with the same name.
     pub generation: String,
     pub created_at_unix_secs: u64,
-    /// SQLite or a KV store. Both share the network's names.
-    #[serde(default, skip_serializing_if = "tako_core::DatabaseEngine::is_sqlite")]
+    /// SQL database or a KV store. Both share the network's names.
+    #[serde(default, skip_serializing_if = "tako_core::DatabaseEngine::is_sql")]
     pub engine: tako_core::DatabaseEngine,
     /// Set only when deploy creates an implicit replay database for this app/env.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,7 +239,7 @@ mod tests {
             server: "a".repeat(64),
             generation: "0123456789abcdef0123456789abcdef".into(),
             created_at_unix_secs: 1,
-            engine: tako_core::DatabaseEngine::Sqlite,
+            engine: tako_core::DatabaseEngine::Sql,
             channel_owner: None,
             workflows_owner: Some("shop/production".into()),
         };
@@ -248,7 +248,7 @@ mod tests {
             serde_json::from_str::<DatabaseRecord>(&json).unwrap(),
             record
         );
-        assert!(!json.contains("engine"), "SQLite records keep their shape");
+        assert!(!json.contains("engine"), "SQL records keep their shape");
         let kv = DatabaseRecord {
             engine: tako_core::DatabaseEngine::Kv,
             ..record.clone()

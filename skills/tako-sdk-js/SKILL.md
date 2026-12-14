@@ -223,7 +223,7 @@ object URLs.
 
 ## Databases
 
-Tako-hosted SQLite databases are bound by name in `tako.toml` and reached over the libSQL HTTP protocol. Create one with the CLI (administrator permission), bind it in `tako.toml`, then use the binding with `@libsql/client` or `@tursodatabase/serverless`:
+Tako-hosted Limebase (Turso) databases are bound by name in `tako.toml` and reached over the libSQL HTTP protocol. Create one with the CLI (administrator permission), bind it in `tako.toml`, then use the binding with `@libsql/client` or `@tursodatabase/serverless`:
 
 ```bash
 tako db create main --server <server>
@@ -248,12 +248,13 @@ await db.batch([{ sql: "INSERT INTO events (kind) VALUES (?)", args: ["signup"] 
 
 - `tako.db.<binding>` is `undefined` when the environment does not bind that name. Bindings come from `[envs.<env>].db = { <binding> = "<database>" }` in `tako.toml`. A database's name identifies it in the network, which records its server; `tako db list` shows them. Apps on every server of the network can bind it. Its backups go to the environment's `backup.storage`, or to `[db.<database>].backup`.
 - Logging or serializing a connection redacts `authToken`. Never return it to the browser; database access is server-only.
-- `tako dev` and `tako run` serve bindings from `.tako/data/databases/<database>.sqlite`, created on first use. `tako run --env <other>` gets no databases: hosted databases are reachable only from deployed apps.
+- `tako dev` and `tako run` serve bindings from `.tako/data/databases/<database>.limebase`, created on first use. `tako run --env <other>` gets no databases: hosted databases are reachable only from deployed apps.
 - Migrations: put numbered SQL files in `migrations/` (`migrations/<binding>/` when the project binds several names), such as `0001_initial.sql`; `tako db migration new <name>` creates one named by the UTC time. Tako applies pending ones on deploy (before the release command and rollout), in `tako dev`, and in `tako run`, each once in its own transaction. Never edit an applied file; add a new one. Keep them compatible with the running release. A tool's own migrator can instead run as the `release` command (it receives temporary bindings); the SDK’s loopback URL works only inside the container.
-- `tako db reset <name> --local` empties the local database and re-applies migrations; without `--local` it resets the hosted one after backing it up (a database the production environment binds also needs `--force`). `tako db migration list` shows what is pending.
+- `tako db reset <name> --local` empties the local database and reapplies migrations. Without `--local` it resets the hosted one, even if a backup fails. A database bound in production also needs `--force`. `tako db migration list` shows what is pending.
+- `tako db export` writes an unencrypted Turso database file (`.db`). Protect the file as sensitive data. `tako db import` accepts an unencrypted Turso file and replaces the destination database after server validation.
 - Drizzle: `drizzle(createClient(tako.db.main))` from `drizzle-orm/libsql`. Prisma: `@prisma/adapter-libsql` with the same `url` and `authToken`.
 - Use a write transaction (`db.transaction("write")`) for read-modify-write logic. Idle transactions roll back after 10 seconds; statements stop after 30 seconds.
-- `ATTACH`, `VACUUM INTO`, `load_extension`, and `PRAGMA` writes other than connection settings, `user_version`, `application_id`, and `auto_vacuum` are refused. Tako manages WAL and `synchronous`; `foreign_keys` is on.
+- Limebase rejects `ATTACH`, `VACUUM`, extension loading, and creation of temporary or virtual tables. Clients can set `foreign_keys`, `user_version`, and `auto_vacuum`. Tako enables foreign keys by default.
 - Use the current SDK for SQL bindings in production. The SDK forwards a process-local libSQL HTTP URL to the deployment’s private socket. In Compose, set `x-tako.sdk: true` on each service that needs the group’s bindings.
 - In Docker Compose, a service gets secrets, channels, workflows and `tako.dataDir` only with `x-tako: { sdk: true }`; without it those calls throw an error that names the setting. Run a Compose workflow worker as its own service with `bun node_modules/tako.sh/dist/entrypoints/bun-worker.mjs` (or the Node worker).
 
@@ -286,7 +287,7 @@ await sessions.delete(`challenge:${userId}`);
 - `tako.kv.<binding>` is `undefined` when the environment does not bind that name. Bindings come from `[envs.<env>].kv = { <binding> = "<store>" }`; several apps and environments can bind one store and share its keys, so prefix keys with the app or feature. An environment's `db` and `kv` share one set of binding names, and store names share the network's namespace with databases; `tako kv list` shows the stores and their servers. A deploy fails when a bound name is not a KV store in the network.
 - `get<T>(key)` resolves to the value or `undefined` for a missing or expired key; a stored `null` comes back as `null`. `put(key, value, { ttl })` replaces the value and its TTL; `delete(key)` succeeds for a missing key. Keys are 1 byte to 1 KiB; values are at most 256 KiB of JSON. There are no atomic counters, compare-and-set, scans, or transactions: concurrent read-modify-write of one key can lose an update. Use a hosted database for that.
 - Rejections are `TakoError` with `code: "TAKO_RPC_ERROR"` and `reason` `invalid_request` or `unavailable` (binding changed, store's server unreachable or restarting). A store has no size limit beyond its server's disk, and nothing is evicted. Requests go through the internal socket with the binding's token; logging or serializing a binding never shows the token, and KV calls are server-only.
-- Every write is on disk before it is acknowledged. With `[envs.<env>].backup.storage` or `[kv.<store>].backup`, the server snapshots a changing store hourly, before release commands, before restores and imports, and on demand (`tako kv backup`), like hosted databases. `tako kv restore <store> --latest`, `export`, and `import` replace or copy every key at once; `restore --latest --server <server>` recovers a lost server's store.
+- Every write is on disk before it is acknowledged. With `[envs.<env>].backup.storage` or `[kv.<store>].backup`, Limebase backs up the encrypted store. `tako kv backup <store>` updates the backup and `tako kv backups <store>` shows the latest confirmed backup. `tako kv restore <store>` recovers only that backup, discarding later writes. Pass `--server <server>` to recover on a replacement server. KV imports and exports use portable redb files.
 - `tako dev` and `tako run` serve bindings from `.tako/data/kv/<store>/` through their internal sockets. Development uses `[envs.development].kv`, else every `kv` binding of any environment. `tako run --env <other>` gets no KV stores.
 - On another server than the store's, the app's own server forwards each request over the private network, adding a round trip; place a store where most of its traffic runs.
 - SDK-enabled containers reach KV over the deployment’s private internal socket. In Compose, set `x-tako.sdk: true` on each service that needs the group’s bindings. `tako.cache` stays the per-server, evicting JSON cache for recomputable values.
@@ -383,7 +384,7 @@ interface TakoStatus {
 
 Use `defineChannel("live-progress", { ephemeral: true })` for memory-only events. Omitted or false preserves durable delivery. Ephemeral channels support local dev, single-server production, and native server networks, using broker memory rather than the replay database. Native peers forward live events without per-event database access; disconnected peers miss events, acceptance is local best-effort fanout, and ordering is per originating broker rather than global. They deliver only to connected subscribers, use a bounded 64-message buffer, skip evicted events for slow clients, and never replay on reconnect. Messages have `id: ""` and SSE omits replay IDs. Combining `ephemeral: true` with `replayWindowMs` throws. Verify two connected clients receive an event and a disconnected client does not replay it after reconnect.
 
-Pub-sub routes with SSE and WebSocket transport, durable by default with a bounded replay window. Channels are broadcast streams, not work queues: all authorized subscribers to the same channel read the same messages, and each subscriber keeps its own cursor. Production stores replay by deployed app id (`{name}/{env}`); `tako dev` keeps it in the project's `.tako/data/tako/channels.sqlite`, served through the same SQLite server protocol as production.
+Pub-sub routes with SSE and WebSocket transport, durable by default with a bounded replay window. Channels are broadcast streams, not work queues: all authorized subscribers to the same channel read the same messages, and each subscriber keeps its own cursor. Production stores replay by deployed app id (`{name}/{env}`); `tako dev` keeps it in the project's `.tako/data/tako/channels.limebase`, served over the same libSQL HTTP protocol as production.
 
 ### Defining channels (file-based)
 
@@ -528,7 +529,7 @@ The terminal close (`tako.close`, code 4200) is final and never a business
 message; `tako.reset`, 4410, a 1000 `connection expired` close, and an SSE
 response that ends without `tako.close` stay reconnectable.
 
-In production, durable replay lives in the environment's Tako-hosted SQLite
+In production, durable replay lives in the environment's Tako-hosted Limebase
 database (one home server, reached by the others over the private network).
 `[envs.<env>.channels].db = "<name>"` binds one created with
 `tako db create <name>`; without it, a deploy to a network with exactly one
@@ -808,7 +809,7 @@ export default defineWorkflow<{ userId: string; to: string }>("send-email", {
 });
 ```
 
-Runs, steps, and schedules live in a hosted database that every server of the environment shares: a run enqueued on one server can run on another, and each schedule fires once per due time. `[envs.<env>.workflows].db = "<name>"` binds one explicitly; it may be the same database as `[envs.<env>.channels].db`, but do not also bind it as app SQL. Without it, a deploy to a network with exactly one trusted server creates `workflows-<slug>-<hash>`. On a network with several servers, run `tako db create <name> --server <server>` and set `[envs.<env>.workflows].db`; otherwise deploy refuses with that hint. `tako dev` keeps runs in the project's `.tako/data/tako/workflows.sqlite`, served through the same SQLite server protocol as production.
+Runs, steps, and schedules live in a hosted database that every server of the environment shares: a run enqueued on one server can run on another, and each schedule fires once per due time. `[envs.<env>.workflows].db = "<name>"` binds one explicitly; it may be the same database as `[envs.<env>.channels].db`, but do not also bind it as app SQL. Without it, a deploy to a network with exactly one trusted server creates `workflows-<slug>-<hash>`. On a network with several servers, run `tako db create <name> --server <server>` and set `[envs.<env>.workflows].db`; otherwise deploy refuses with that hint. `tako dev` keeps runs in the project's `.tako/data/tako/workflows.limebase`, served over the same libSQL HTTP protocol as production.
 
 ### Enqueuing
 
@@ -952,6 +953,6 @@ console.log(JSON.stringify(tako.secrets)); // "[REDACTED]"
 const dbUrl = tako.secrets.DATABASE_URL;
 ```
 
-### SQLite files in the data directory
+### Files in the data directories
 
-`tako.dataDir` / `TAKO_DATA_DIR` is private app data. `tako.sharedDataDir` / `TAKO_SHARED_DATA_DIR` is local shared data for apps on one server (or projects using the same local `TAKO_HOME`). Both are plain file directories that Tako does not back up, and `backup = { databases = [...] }` is rejected. Use a hosted database through `tako.db` instead. To move an existing file, create a database, then `tako db import <name> <file>` during a write freeze.
+`tako.dataDir` / `TAKO_DATA_DIR` is private app data. `tako.sharedDataDir` / `TAKO_SHARED_DATA_DIR` is local shared data for apps on one server (or projects using the same local `TAKO_HOME`). Tako does not back up files in either directory. Use a hosted database through `tako.db` for application SQL.

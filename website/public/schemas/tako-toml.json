@@ -557,7 +557,7 @@
       "additionalProperties": {
         "$ref": "#/$defs/DatabaseResourceConfig"
       },
-      "description": "Per-database settings for Tako-hosted SQLite databases, which environments bind in `[envs.<env>].db`. Create databases with `tako db create`.",
+      "description": "Per-database settings for Tako-hosted SQL databases, which environments bind in `[envs.<env>].db`. Create databases with `tako db create`.",
       "propertyNames": {
         "pattern": "^[a-z][a-z0-9_-]{0,62}$"
       },

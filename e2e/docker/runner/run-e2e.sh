@@ -694,10 +694,10 @@ create_fixture_databases() {
 run_database_checks() {
   local server_host=$1
   local route_host=$2
-  local status_json="$TMP_ROOT/sqlite-status-${server_host}.json"
-  local query_json="$TMP_ROOT/sqlite-query-${server_host}.json"
-  local export_file="$TMP_ROOT/messages-${server_host}.sqlite"
-  local log="$TMP_ROOT/sqlite-${server_host}.log"
+  local status_json="$TMP_ROOT/sql-status-${server_host}.json"
+  local query_json="$TMP_ROOT/sql-query-${server_host}.json"
+  local export_file="$TMP_ROOT/messages-${server_host}.db"
+  local log="$TMP_ROOT/sql-${server_host}.log"
   local -a tako=(env HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml")
 
   echo "Running hosted database checks after deploying to $server_host"
@@ -714,34 +714,32 @@ run_database_checks() {
     jq -e '.databases[0].status.remote_grants | index("cw-e2e/production") != null' "$status_json" >/dev/null
   fi
 
-  if ! "${tako[@]}" --json db query messages "SELECT count(*) AS n FROM messages" \
-    >"$query_json" 2>"$log"; then
-    cat "$log" "$query_json" >&2 || true
-    exit 1
-  fi
-  local rows
-  rows=$(jq -r '.rows[0][0]' "$query_json")
-  if (( rows < 1 )); then
-    echo "The Store write did not reach the messages database ($rows rows)" >&2
-    exit 1
-  fi
+  local select_rows="SELECT id, chat_id, message FROM messages ORDER BY id"
+  "${tako[@]}" --json db query messages "$select_rows" >"$query_json" 2>"$log"
+  jq -e '.truncated == false and (.rows | length > 0)' "$query_json" >/dev/null
 
-  if ! "${tako[@]}" db export messages "$export_file" >"$log" 2>&1; then
-    cat "$log" >&2 || true
-    exit 1
-  fi
-  local exported
-  exported=$(bun -e 'const { Database } = require("bun:sqlite"); const db = new Database(process.argv[1], { readonly: true }); console.log(db.query("SELECT count(*) AS n FROM messages").get().n)' "$export_file")
-  if [[ "$exported" != "$rows" ]]; then
-    echo "Exported database has $exported rows, expected $rows" >&2
-    exit 1
-  fi
+  "${tako[@]}" db export messages "$export_file" >"$log" 2>&1
+  # The exported Turso database is unencrypted.
+  [[ -s "$export_file" && "$(stat -c %a "$export_file")" == 600 ]]
 
-  # Replacing the database with its own export pauses and resumes app access.
-  if ! "${tako[@]}" db import messages "$export_file" --yes >"$log" 2>&1; then
-    cat "$log" >&2 || true
+  # A SQL script is not a database file. The server must reject it and
+  # leave the original rows intact.
+  local invalid="$TMP_ROOT/invalid-${server_host}.db"
+  printf '%s\n' "INSERT INTO messages (chat_id, message) VALUES ('transfer', 'script');" >"$invalid"
+  if "${tako[@]}" db import messages "$invalid" --yes >"$log" 2>&1; then
+    echo "Database import accepted a SQL script" >&2
     exit 1
   fi
+  "${tako[@]}" --json db query messages "$select_rows" 2>"$log" |
+    jq -e --slurpfile before "$query_json" '.truncated == false and .rows == $before[0].rows' >/dev/null
+
+  # Prove the import replaces live data by writing a row after the export.
+  "${tako[@]}" --json db query messages \
+    "INSERT INTO messages (chat_id, message) VALUES ('transfer', 'after export')" 2>"$log" |
+    jq -e '.affected_row_count == 1' >/dev/null
+  "${tako[@]}" db import messages "$export_file" --yes >"$log" 2>&1
+  "${tako[@]}" --json db query messages "$select_rows" 2>"$log" |
+    jq -e --slurpfile before "$query_json" '.truncated == false and .rows == $before[0].rows' >/dev/null
   run_store_checks "$server_host" "$route_host"
 }
 

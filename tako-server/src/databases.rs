@@ -1,7 +1,7 @@
 //! Databases hosted by this server, and the database bindings of its apps.
 //!
-//! Each database is a file under `<data_dir>/databases/<id>/`, owned by the
-//! server process: a SQLite database served over the libSQL HTTP protocol on
+//! Each database has an encrypted Limebase directory under `<data_dir>/databases/<id>/`, owned by the
+//! server process: a SQL database served over the libSQL HTTP protocol on
 //! a private socket, or a Limebase KV store served through the internal socket,
 //! both with the app's binding token. Apps on other servers of the network
 //! reach it through their own server, which forwards requests to this
@@ -28,9 +28,8 @@ use crate::instances::AppConfig;
 use crate::state_store::{AppDatabase, DatabaseSecrets, StoredDatabase};
 
 pub(crate) mod backups;
-mod encryption;
 mod objects;
-pub(crate) mod snapshots;
+mod snapshots;
 mod transfer;
 pub(crate) mod work;
 
@@ -55,8 +54,6 @@ pub(crate) struct Databases {
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     app_sockets: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     pub(crate) backups: Mutex<HashMap<String, backups::BackupState>>,
-    /// Each database's continuous capture.
-    pub(crate) slots: backups::Slots,
     /// Disk space held for restores, resets, and transfers in progress.
     pub(crate) snapshot_space: work::SnapshotSpace,
     /// The binding sets last applied to each scope, so a periodic refresh
@@ -140,7 +137,6 @@ impl Databases {
             tasks: Mutex::new(Vec::new()),
             app_sockets: Mutex::new(HashMap::new()),
             backups: Mutex::new(HashMap::new()),
-            slots: Default::default(),
             snapshot_space: work::SnapshotSpace::default(),
             applied: Mutex::new(HashMap::new()),
             transfers: Mutex::new(transfer::Transfers::default()),
@@ -197,7 +193,7 @@ impl Databases {
     }
 
     pub(crate) fn database_path(&self, id: &str) -> PathBuf {
-        self.database_dir(id).join("database.sqlite")
+        self.database_dir(id).join("database")
     }
 
     pub(crate) fn kv_path(&self, id: &str) -> PathBuf {
@@ -207,7 +203,7 @@ impl Databases {
     /// Opens a stored database's file and serves it. Blocks.
     fn register(&self, name: &str, engine: DatabaseEngine) -> Result<(), String> {
         match engine {
-            DatabaseEngine::Sqlite => {
+            DatabaseEngine::Sql => {
                 let id = DatabaseId::parse(name)?;
                 self.host
                     .register(id, self.database_path(name))
@@ -224,7 +220,7 @@ impl Databases {
 
     fn is_registered(&self, name: &str, engine: DatabaseEngine) -> bool {
         match engine {
-            DatabaseEngine::Sqlite => {
+            DatabaseEngine::Sql => {
                 DatabaseId::parse(name).is_ok_and(|id| self.host.is_registered(&id))
             }
             DatabaseEngine::Kv => {
@@ -290,7 +286,7 @@ impl Databases {
     fn home(&self, binding: &DatabaseBinding) -> Home {
         let server_id = self.server_id();
         let peer_port = match binding.engine {
-            DatabaseEngine::Sqlite => self.peer_port,
+            DatabaseEngine::Sql => self.peer_port,
             DatabaseEngine::Kv => self.kv_peer_port,
         };
         match server_id {
@@ -361,7 +357,7 @@ impl Databases {
                 }
                 let home = self.home(&binding.binding);
                 match binding.binding.engine {
-                    DatabaseEngine::Sqlite => {
+                    DatabaseEngine::Sql => {
                         let Ok(database) = DatabaseId::parse(&binding.binding.name) else {
                             continue;
                         };
@@ -470,9 +466,9 @@ impl Databases {
                 if name == CHANNEL_REPLAY_BINDING && !sdk {
                     return Err("Hosted channel replay requires an SDK-enabled release.".into());
                 }
-                if binding.engine != DatabaseEngine::Sqlite {
+                if binding.engine != DatabaseEngine::Sql {
                     return Err(format!(
-                        "{needs} needs a SQLite database; {} is a KV store.",
+                        "{needs} needs a SQL database; {} is a KV store.",
                         binding.name
                     ));
                 }
@@ -585,14 +581,14 @@ pub(crate) fn app_port() -> u16 {
     *PORT.get_or_init(|| env_port("TAKO_DATABASE_PORT", tako_core::DATABASE_APP_PORT))
 }
 
-/// The connections app processes receive for their SQLite bindings.
+/// The connections app processes receive for their SQL bindings.
 pub(crate) fn connections(
     bindings: &HashMap<String, AppDatabase>,
 ) -> HashMap<String, DatabaseConnection> {
     bindings
         .iter()
         .filter(|(name, binding)| {
-            !tako_core::is_runtime_binding(name) && binding.binding.engine == DatabaseEngine::Sqlite
+            !tako_core::is_runtime_binding(name) && binding.binding.engine == DatabaseEngine::Sql
         })
         .map(|(name, binding)| (name.clone(), connection(binding)))
         .collect()
@@ -796,8 +792,6 @@ impl ServerState {
         self.spawn_database_peer_listener();
         let scheduler = backups::spawn_scheduler(self.clone());
         databases.tasks.lock().push(scheduler.abort_handle());
-        let kv_snapshots = snapshots::spawn_scheduler(self.clone());
-        databases.tasks.lock().push(kv_snapshots.abort_handle());
         Ok(())
     }
 
@@ -913,20 +907,20 @@ impl ServerState {
 
     pub(crate) async fn handle_database_command(&self, command: tako_core::Command) -> Response {
         use tako_core::Command;
-        // SQL and migrations are SQLite's; backups and file transfers work
+        // Only SQL databases support queries and migrations; backups and file transfers work
         // on both engines.
-        let sqlite_only = match &command {
+        let sql_only = match &command {
             Command::QueryDatabase { name, .. }
             | Command::MigrateDatabase { name, .. }
             | Command::ResetDatabase { name, .. } => Some(name.as_str()),
             _ => None,
         };
-        if let Some(name) = sqlite_only
+        if let Some(name) = sql_only
             && let Ok(Some(stored)) = self.state_store.get_database(name)
             && stored.engine == DatabaseEngine::Kv
         {
             return Response::error(format!(
-                "{name} is a KV store; this works only on SQLite databases."
+                "{name} is a KV store; this works only on SQL databases."
             ));
         }
         let result = match command {
@@ -961,29 +955,12 @@ impl ServerState {
                 self.snapshot_database_command(&name, reason, app.as_deref())
                     .await
             }
-            Command::ListDatabaseSnapshots { name } => match self.engine_of(&name) {
-                Some(DatabaseEngine::Kv) => snapshots::list_command(self, &name).await,
-                _ => backups::list_command(self, &name).await,
-            },
+            Command::ListDatabaseSnapshots { name } => backups::list_command(self, &name).await,
             Command::RestoreDatabase {
                 name,
-                target,
+                target: DatabaseRestoreTarget::Latest,
                 backup_key_base64,
-            } => match (self.engine_of(&name), target) {
-                (Some(DatabaseEngine::Kv), target) => {
-                    let snapshot = match &target {
-                        DatabaseRestoreTarget::Latest => None,
-                        DatabaseRestoreTarget::Snapshot(id) => Some(id.as_str()),
-                    };
-                    snapshots::restore(self, &name, snapshot, backup_key_base64).await
-                }
-                (_, DatabaseRestoreTarget::Latest) => {
-                    backups::restore(self, &name, backup_key_base64).await
-                }
-                (_, DatabaseRestoreTarget::Snapshot(_)) => Err(format!(
-                    "Recover the latest backup with `tako db restore {name}`."
-                )),
-            },
+            } => backups::restore(self, &name, backup_key_base64).await,
             Command::QueryDatabase { name, sql } => self.query_database(&name, sql).await,
             // KV errors keep their codes (a full store, an invalid request).
             Command::QueryKv { name, request } => return self.query_kv(&name, request).await,
@@ -1033,15 +1010,6 @@ impl ServerState {
         }
     }
 
-    /// The engine of a hosted database, when there is one by that name.
-    fn engine_of(&self, id: &str) -> Option<DatabaseEngine> {
-        self.state_store
-            .get_database(id)
-            .ok()
-            .flatten()
-            .map(|stored| stored.engine)
-    }
-
     pub(crate) fn hosted_database(&self, id: &str) -> Result<StoredDatabase, String> {
         tako_core::validate_database_name(id)?;
         self.state_store
@@ -1060,7 +1028,7 @@ impl ServerState {
     ) -> Result<serde_json::Value, String> {
         tako_core::validate_database_name(&id)?;
         tako_core::validate_database_generation(&generation)?;
-        decode_backup_key(&backup_key_base64)?;
+        let key = decode_backup_key(&backup_key_base64)?;
         if let Some(backup) = &backup {
             validate_backup_storage(backup)?;
         }
@@ -1088,20 +1056,20 @@ impl ServerState {
             let _ = std::fs::remove_dir_all(self.databases.database_dir(&id));
         };
         let create_path = match engine {
-            DatabaseEngine::Sqlite => self.databases.database_path(&id),
+            DatabaseEngine::Sql => self.databases.database_path(&id),
             DatabaseEngine::Kv => self.databases.kv_path(&id),
         };
         let created = tokio::task::spawn_blocking(move || match engine {
-            DatabaseEngine::Sqlite => {
-                DatabaseHost::create_file(&create_path).map_err(|e| e.to_string())
+            DatabaseEngine::Sql => {
+                tako_db::create_with_key(&create_path, key).map_err(|e| e.to_string())
             }
             DatabaseEngine::Kv => {
-                tako_kv::KvHost::create_file(&create_path).map_err(|e| e.to_string())
+                tako_kv::KvHost::create_with_key(&create_path, key).map_err(|e| e.to_string())
             }
         })
         .await
         .map_err(|e| e.to_string())
-        .and_then(|created| created.map_err(|e| format!("create database file: {e}")));
+        .and_then(|created| created.map_err(|e| format!("create database: {e}")));
         if let Err(error) = created {
             undo(false);
             return Err(error);
@@ -1123,9 +1091,7 @@ impl ServerState {
         // A copy created for a move backs up only once it is restored; a new
         // database clears this on its first backup. Marked before the
         // database is registered, so no scheduler tick finds it unmarked.
-        if engine == DatabaseEngine::Sqlite
-            && let Err(error) = backups::mark_unrestored(self, &id)
-        {
+        if let Err(error) = backups::mark_unrestored(self, &id) {
             undo(true);
             return Err(error);
         }
@@ -1141,7 +1107,7 @@ impl ServerState {
             return Err(format!("open database: {error}"));
         }
         match engine {
-            DatabaseEngine::Sqlite => {
+            DatabaseEngine::Sql => {
                 // Nothing to capture until something is written.
                 if let Ok(database) = DatabaseId::parse(&id) {
                     self.databases.host.clear_changed(&database);
@@ -1194,7 +1160,7 @@ impl ServerState {
         // Unregistering can time out on a request in flight; the database is
         // then still hosted, so its grants stay until this succeeds.
         match stored.engine {
-            DatabaseEngine::Sqlite => {
+            DatabaseEngine::Sql => {
                 let database = DatabaseId::parse(id)?;
                 if self.databases.host.is_registered(&database) {
                     self.databases
@@ -1244,15 +1210,13 @@ impl ServerState {
         // An open import file would otherwise keep its disk space, and take
         // more chunks, after its directory is removed.
         transfer::cancel(self, id);
-        // Capture holds the file and its spool, which go with the directory.
-        backups::forget(self, id, false).await?;
         // The files go before the record, so a delete that fails here can be
         // run again: it still finds the database, and its snapshots.
         let dir = self.databases.database_dir(id);
         let kv_path = self.databases.kv_path(id);
         tokio::task::spawn_blocking(move || match stored.engine {
             DatabaseEngine::Kv => tako_kv::remove_hosted_directory(&dir, &kv_path),
-            DatabaseEngine::Sqlite => std::fs::remove_dir_all(dir),
+            DatabaseEngine::Sql => std::fs::remove_dir_all(dir),
         })
             .await
             .map_err(|e| e.to_string())?
@@ -1277,10 +1241,7 @@ impl ServerState {
             // A copy left by an unfinished move may still hold the
             // snapshots, which would keep the database's own copy from
             // taking any.
-            let released = match stored.engine {
-                DatabaseEngine::Sqlite => backups::release_holder(self, &stored).await,
-                DatabaseEngine::Kv => snapshots::release_holder(self, &stored).await,
-            };
+            let released = backups::release_holder(self, &stored).await;
             if let Err(error) = released {
                 warnings.push(error);
             }
@@ -1289,10 +1250,7 @@ impl ServerState {
         // Deleting the snapshots deletes them for every copy of this
         // generation, also one that a move left holding them, and fences the
         // prefix so none publishes again; removing only a copy keeps them.
-        let deleted = match stored.engine {
-            DatabaseEngine::Sqlite => backups::delete_all(&stored).await,
-            DatabaseEngine::Kv => snapshots::delete_all(&stored).await,
-        };
+        let deleted = backups::delete_all(&stored).await;
         match deleted {
             Ok(0) => {}
             Ok(count) => {
@@ -1356,7 +1314,7 @@ impl ServerState {
             .map(|(scope, _)| scope)
             .collect();
         let size_bytes = match stored.engine {
-            DatabaseEngine::Sqlite => DatabaseId::parse(&stored.name)
+            DatabaseEngine::Sql => DatabaseId::parse(&stored.name)
                 .ok()
                 .and_then(|id| self.databases.host.size_bytes(&id)),
             DatabaseEngine::Kv => tako_kv::StoreId::parse(&stored.name)
@@ -1372,10 +1330,7 @@ impl ServerState {
             size_bytes,
             bindings: bindings.into_iter().collect(),
             remote_grants,
-            backup: match stored.engine {
-                DatabaseEngine::Sqlite => backups::status(self, stored),
-                DatabaseEngine::Kv => snapshots::status(self, stored),
-            },
+            backup: backups::status(self, stored),
         })
     }
 
@@ -1405,22 +1360,9 @@ impl ServerState {
             .set_database_secrets(id, &secrets)
             .map_err(|e| format!("store backup configuration: {e}"))?;
         if moved {
-            match stored.engine {
-                DatabaseEngine::Sqlite => {
-                    // The history starts over at the new destination, with
-                    // a full image on the next tick; the previous one keeps
-                    // what it has.
-                    backups::forget(self, id, true).await?;
-                }
-                DatabaseEngine::Kv => {
-                    // The cached status describes the previous destination,
-                    // and the new one needs a snapshot even if the store is
-                    // idle.
-                    self.databases.backups.lock().remove(id);
-                    if secrets.backup.is_some() {
-                        snapshots::mark_changed(self, &stored);
-                    }
-                }
+            self.databases.backups.lock().remove(id);
+            if secrets.backup.is_some() {
+                snapshots::mark_changed(self, &stored);
             }
         }
         let updated = self.hosted_database(id)?;
@@ -1501,7 +1443,7 @@ impl ServerState {
     ) -> Result<serde_json::Value, String> {
         use tako_core::SnapshotReason;
         let stored = self.hosted_database(id)?;
-        // App deployers may record restore points only for databases their
+        // App deployers may request backups only for databases their
         // app already uses; administrators send no app.
         if let Some(app) = app {
             if !self.app_uses_database(app, id) {
@@ -1511,8 +1453,7 @@ impl ServerState {
             // images need administration.
             if reason != SnapshotReason::Release {
                 return Err(
-                    "App deployers may record only the restore point before a release command."
-                        .into(),
+                    "App deployers may request a backup only before a release command.".into(),
                 );
             }
         }
@@ -1520,23 +1461,13 @@ impl ServerState {
         if reason == SnapshotReason::Release && stored.secrets.backup.is_none() {
             return Ok(serde_json::json!({"skipped": "backups are not configured"}));
         }
-        if stored.engine == DatabaseEngine::Kv {
-            // A KV store's backups are snapshots; before a release, an
-            // unchanged store needs no new one.
-            let only_if_changed = reason == SnapshotReason::Release;
-            return match snapshots::take(self, &stored, reason, only_if_changed).await? {
-                Some(snapshot) => Ok(serde_json::json!({ "snapshot": snapshot })),
-                None => Ok(serde_json::json!({"skipped": "no changes since the last snapshot"})),
-            };
+        if stored.engine == DatabaseEngine::Kv
+            && reason == SnapshotReason::Release
+            && !backups::has_changes(self, &stored).await
+        {
+            return Ok(serde_json::json!({"skipped": "no changes since the last snapshot"}));
         }
-        let snapshot = match reason {
-            SnapshotReason::Manual | SnapshotReason::Scheduled => {
-                backups::full_snapshot(self, &stored, reason).await?
-            }
-            SnapshotReason::Release | SnapshotReason::Migration | SnapshotReason::Restore => {
-                backups::mark(self, &stored, reason).await?
-            }
-        };
+        let snapshot = backups::mark(self, &stored, reason).await?;
         Ok(serde_json::json!({ "snapshot": snapshot }))
     }
 
@@ -1631,7 +1562,7 @@ impl ServerState {
             .reserve(estimate, available, "the reset")
             .map_err(|error| format!("Cannot reset {id}: {error}."))?;
         let work = work::fresh_work_dir(self, id, "reset")?;
-        let empty = work.path.join("empty.sqlite");
+        let empty = work.path.join("empty");
         let create = empty.clone();
         let migrations: Vec<tako_db::Migration> = migrations
             .into_iter()
@@ -1699,7 +1630,7 @@ impl ServerState {
             Err(message) => return Response::error(message),
         };
         if stored.engine != DatabaseEngine::Kv {
-            return Response::error(format!("{id} is a SQLite database; use `tako db query`."));
+            return Response::error(format!("{id} is a SQL database; use `tako db query`."));
         }
         let store = match tako_kv::StoreId::parse(id) {
             Ok(store) => store,
@@ -1795,7 +1726,7 @@ mod tests {
             name: "shop".into(),
             server: server.into(),
             peer_key: key.map(str::to_owned),
-            engine: tako_core::DatabaseEngine::Sqlite,
+            engine: tako_core::DatabaseEngine::Sql,
         }
     }
 

@@ -10,6 +10,7 @@ use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use serde_json::{Value, json};
 use tako_db::http::{Access, DATABASE_HEADER, KEY_HEADER, SCOPE_HEADER, handle};
+use tako_db::testing::TestSql;
 use tako_db::{Binding, DatabaseHost, DatabaseId, Home, HostConfig, generate_token, hash_token};
 
 struct Harness {
@@ -21,7 +22,7 @@ struct Harness {
 
 fn harness(config: HostConfig) -> Harness {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db.sqlite");
+    let path = dir.path().join("db");
     DatabaseHost::create_file(&path).unwrap();
     let host = DatabaseHost::new(config);
     let id = DatabaseId::generate();
@@ -695,13 +696,11 @@ async fn requests_waiting_for_a_slot_do_not_start_once_closing_begins() {
         .await
         .expect("closing finishes")
         .unwrap();
-    let connection = rusqlite::Connection::open(h._dir.path().join("db.sqlite")).unwrap();
+    let connection = TestSql::open(h._dir.path().join("db")).unwrap();
     let tables: i64 = connection
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE name = 'late'",
-            [],
-            |row| row.get(0),
-        )
+        .query_row("SELECT count(*) FROM sqlite_schema WHERE name = 'late'", ())
+        .unwrap()
+        .get(0)
         .unwrap();
     assert_eq!(tables, 0, "the waiting request never ran");
 }
@@ -712,7 +711,7 @@ async fn a_database_busy_past_the_timeout_keeps_its_lock_until_its_requests_end(
         pause_timeout: Duration::from_millis(200),
         ..HostConfig::default()
     });
-    let lock = h._dir.path().join("db.sqlite.lock");
+    let lock = h._dir.path().join("db.lock");
     let exclusive = || {
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -908,8 +907,8 @@ async fn a_batch_stops_once_its_step_results_reach_the_response_limit() {
     let rows = pipeline(&h, Value::Null, vec![execute("SELECT count(*) FROM t")]).await;
     assert_eq!(
         rows["results"][0]["response"]["result"]["rows"][0][0]["value"],
-        (stopped + 1).to_string(),
-        "the steps after it did not run"
+        stopped.to_string(),
+        "the oversized RETURNING step rolled back and the remaining steps did not run"
     );
 }
 
@@ -1080,17 +1079,99 @@ async fn oversized_requests_are_refused() {
 }
 
 #[tokio::test]
-async fn snapshots_track_changes() {
+async fn limebase_write_survives_reopen_and_snapshot_replacement() {
+    let h = harness(HostConfig::default());
+    let live = h._dir.path().join("db");
+    let copy = h._dir.path().join("snapshot");
+    let staged = h._dir.path().join("staged");
+    let previous = h._dir.path().join("previous");
+    let result = pipeline(
+        &h,
+        Value::Null,
+        vec![
+            execute("CREATE TABLE notes(body TEXT)"),
+            execute("INSERT INTO notes VALUES ('first')"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        result["results"][1]["response"]["result"]["affected_row_count"], 1,
+        "{result}"
+    );
+    h.host.snapshot(&h.id, &copy).await.unwrap();
+    h.host.close_all().await;
+    h.host.register(h.id.clone(), live.clone()).unwrap();
+    let query = execute("SELECT body FROM notes");
+    let result = pipeline(
+        &h,
+        Value::Null,
+        vec![query.clone(), execute("UPDATE notes SET body='second'")],
+    )
+    .await;
+    assert_eq!(rows(&result["results"][0])[0][0]["value"], "first");
+    h.host.close_all().await;
+    DatabaseHost::create_file(&staged).unwrap();
+    tako_db::native_database(&staged)
+        .unwrap()
+        .import(&copy, None)
+        .await
+        .unwrap();
+    tako_db::replace_database(&live, &staged, &previous).unwrap();
+    h.host.register(h.id.clone(), live).unwrap();
+    let result = pipeline(&h, Value::Null, vec![query]).await;
+    assert_eq!(rows(&result["results"][0])[0][0]["value"], "first");
+    let old = TestSql::open(previous).unwrap();
+    assert_eq!(
+        old.query_row("SELECT body FROM notes", ())
+            .unwrap()
+            .get::<String>(0)
+            .unwrap(),
+        "second"
+    );
+}
+
+#[tokio::test]
+async fn truncating_admin_returning_rows_preserves_the_write() {
+    let h = harness(HostConfig::default());
+    pipeline(
+        &h,
+        Value::Null,
+        vec![
+            execute("CREATE TABLE items (i INTEGER)"),
+            execute("INSERT INTO items VALUES (41), (42)"),
+        ],
+    )
+    .await;
+    let result = h
+        .host
+        .admin_query(&h.id, "UPDATE items SET i = i + 1 RETURNING i".into(), 1)
+        .await
+        .unwrap();
+    assert!(result.truncated);
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.affected_row_count, 2);
+    let data = pipeline(
+        &h,
+        Value::Null,
+        vec![execute("SELECT i FROM items ORDER BY i")],
+    )
+    .await;
+    let values = rows(&data["results"][0]);
+    assert_eq!(values[0][0]["value"], "42");
+    assert_eq!(values[1][0]["value"], "43");
+}
+
+#[tokio::test]
+async fn exporting_does_not_clear_pending_backup_changes() {
     let h = harness(HostConfig::default());
     let dir = tempfile::tempdir().unwrap();
     assert!(
         h.host.has_changes(&h.id),
         "a fresh host does not know the history"
     );
-    h.host
-        .snapshot(&h.id, &dir.path().join("a.sqlite"))
-        .await
-        .unwrap();
+    h.host.snapshot(&h.id, &dir.path().join("a")).await.unwrap();
+    assert!(h.host.has_changes(&h.id), "export leaves backups pending");
+    h.host.clear_changed(&h.id);
     assert!(!h.host.has_changes(&h.id));
     pipeline(&h, Value::Null, vec![execute("SELECT 1")]).await;
     assert!(!h.host.has_changes(&h.id), "reads do not count as changes");
@@ -1160,19 +1241,55 @@ async fn idle_connections_are_bounded_and_closed() {
     server.abort();
 }
 
+// A 15 MB blob produces 20 MB of base64, more than the sockets can hold.
+const STALLED_RESULT: &str = "SELECT zeroblob(15000000)";
+
+fn stall_harness() -> Harness {
+    harness(HostConfig {
+        max_buffered_bytes: 20_000_000 + 128 * 1024,
+        max_request_bytes: 4 * 1024,
+        write_stall_timeout: Duration::from_secs(3),
+        ..HostConfig::default()
+    })
+}
+
+async fn assert_stalled_result_holds_then_releases_buffer(h: &Harness) {
+    // The remaining 128 KiB cannot hold this result. Keep the probe
+    // small so building it does not take the whole stall interval.
+    let probe = json!({"baton": null, "requests": [execute("SELECT zeroblob(250000)")]});
+    let stall = h.host.config().write_stall_timeout;
+    let started = std::time::Instant::now();
+    loop {
+        let (status, _) = post(h, "/v3/pipeline", probe.clone()).await;
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            break;
+        }
+        assert!(
+            started.elapsed() < stall,
+            "the unwritten result must hold its reservation"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Once writing stalls, the server drops the connection and its result.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let (status, _) = post(h, "/v3/pipeline", probe.clone()).await;
+            if status == StatusCode::OK {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the stalled result releases its reservation");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_stops_reading_releases_its_response() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let stall = Duration::from_secs(3);
-    let h = harness(HostConfig {
-        max_buffered_bytes: 32 * 1024 * 1024,
-        max_request_bytes: 4 * 1024,
-        write_stall_timeout: stall,
-        ..HostConfig::default()
-    });
+    let h = stall_harness();
     let (address, server) = serve_apps(&h.host).await;
-    // A 20 MB result, more than the sockets between client and server hold.
-    let large = json!({"baton": null, "requests": [execute("SELECT hex(zeroblob(10000000))")]});
+    let large = json!({"baton": null, "requests": [execute(STALLED_RESULT)]});
     let mut stalled = tokio::net::TcpStream::connect(address).await.unwrap();
     stalled
         .write_all(&raw_request(&h.token, &large))
@@ -1181,34 +1298,15 @@ async fn a_client_that_stops_reading_releases_its_response() {
     // Its response has started: it holds its bytes from here on. (A
     // request racing it could otherwise take them first.)
     let mut head = [0u8; 12];
-    tokio::time::timeout(Duration::from_secs(10), stalled.read_exact(&mut head))
-        .await
-        .expect("the response starts")
-        .unwrap();
+    tokio::time::timeout(
+        h.host.config().engine.statement_timeout,
+        stalled.read_exact(&mut head),
+    )
+    .await
+    .expect("the response starts")
+    .unwrap();
     assert_eq!(&head, b"HTTP/1.1 200");
-    // While the rest waits to be read, another does not fit.
-    let started = std::time::Instant::now();
-    let mut busy = false;
-    while started.elapsed() < stall {
-        let (status, _) = post(&h, "/v3/pipeline", large.clone()).await;
-        if status == StatusCode::SERVICE_UNAVAILABLE {
-            busy = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(busy, "the unread response holds the buffer");
-    // Its connection is closed once writing stalls, and the bytes return.
-    let mut served = false;
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let (status, _) = post(&h, "/v3/pipeline", large.clone()).await;
-        if status == StatusCode::OK {
-            served = true;
-            break;
-        }
-    }
-    assert!(served, "the stalled response is dropped");
+    assert_stalled_result_holds_then_releases_buffer(&h).await;
     drop(stalled);
     server.abort();
 }
@@ -1216,17 +1314,10 @@ async fn a_client_that_stops_reading_releases_its_response() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cursor_rows_stay_reserved_until_they_are_written() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let stall = Duration::from_secs(3);
-    let h = harness(HostConfig {
-        max_buffered_bytes: 32 * 1024 * 1024,
-        max_request_bytes: 4 * 1024,
-        write_stall_timeout: stall,
-        ..HostConfig::default()
-    });
+    let h = stall_harness();
     let (address, server) = serve_apps(&h.host).await;
-    // A cursor whose one row is 20 MB, more than the sockets hold.
     let cursor = json!({"baton": null, "batch": {"steps": [
-        {"stmt": {"sql": "SELECT hex(zeroblob(10000000))"}},
+        {"stmt": {"sql": STALLED_RESULT}},
     ]}});
     let mut stalled = tokio::net::TcpStream::connect(address).await.unwrap();
     stalled
@@ -1234,42 +1325,25 @@ async fn cursor_rows_stay_reserved_until_they_are_written() {
         .await
         .unwrap();
     let mut head = [0u8; 12];
-    tokio::time::timeout(Duration::from_secs(10), stalled.read_exact(&mut head))
-        .await
-        .expect("the cursor starts")
-        .unwrap();
+    tokio::time::timeout(
+        h.host.config().engine.statement_timeout,
+        stalled.read_exact(&mut head),
+    )
+    .await
+    .expect("the cursor starts")
+    .unwrap();
     assert_eq!(&head, b"HTTP/1.1 200");
     // Reading part of the row shows it has left the cursor's queue for the
     // connection, which has not written the rest.
     let mut part = vec![0u8; 256 * 1024];
-    tokio::time::timeout(Duration::from_secs(20), stalled.read_exact(&mut part))
-        .await
-        .expect("the row starts")
-        .unwrap();
-    // It still counts, so a large pipeline result does not fit.
-    let large = json!({"baton": null, "requests": [execute("SELECT hex(zeroblob(10000000))")]});
-    let started = std::time::Instant::now();
-    let mut busy = false;
-    while started.elapsed() < stall {
-        let (status, _) = post(&h, "/v3/pipeline", large.clone()).await;
-        if status == StatusCode::SERVICE_UNAVAILABLE {
-            busy = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(busy, "the unwritten row holds the buffer");
-    // Once writing stalls long enough, the connection and its row go.
-    let mut served = false;
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let (status, _) = post(&h, "/v3/pipeline", large.clone()).await;
-        if status == StatusCode::OK {
-            served = true;
-            break;
-        }
-    }
-    assert!(served, "the stalled cursor's row is released");
+    tokio::time::timeout(
+        h.host.config().engine.statement_timeout,
+        stalled.read_exact(&mut part),
+    )
+    .await
+    .expect("the row starts")
+    .unwrap();
+    assert_stalled_result_holds_then_releases_buffer(&h).await;
     drop(stalled);
     server.abort();
 }

@@ -4,7 +4,7 @@
 // All durable-run state is owned by tako-server. The SDK is a thin RPC
 // client over a shared unix socket (path in TAKO_INTERNAL_SOCKET); every
 // command carries the app name (TAKO_APP_NAME) so one socket handles
-// every deployed app. The SDK has no SQLite dependency.
+// every deployed app. The server owns the workflow queue in Limebase.
 package workflow
 
 import (

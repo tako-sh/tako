@@ -371,7 +371,7 @@ pub(crate) fn run_cursor(
                             (
                                 CursorEntry::StepBegin {
                                     step: step_index,
-                                    cols: columns.to_cols(),
+                                    cols: columns.into_cols(),
                                 },
                                 Some(reserved),
                             )
@@ -395,7 +395,7 @@ pub(crate) fn run_cursor(
                             };
                             (
                                 CursorEntry::Row {
-                                    row: row.to_values(),
+                                    row: row.into_values(),
                                 },
                                 Some(reserved),
                             )
@@ -555,8 +555,7 @@ fn execute(
     let (sql, args) = resolve_statement(stored_sql, stmt)?;
     let conn = connection(conn, database)?;
     let result = conn.execute(sql, &args, stmt.want_rows.unwrap_or(true), budget);
-    // A statement can write before it fails, e.g. `INSERT ... RETURNING`
-    // whose rows exceed the response budget.
+    // An uncertain commit also needs a backup check after recovery.
     if conn.take_wrote() {
         database.mark_changed();
         *wrote = true;

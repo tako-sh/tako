@@ -21,7 +21,7 @@ In a TypeScript app, the same shape usually turns into a stack:
 
 | Need             | Sidekiq-style queue stack                                                                       | Tako workflow                                            |
 | ---------------- | ----------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| Queue storage    | Redis-compatible service                                                                        | A Tako-hosted SQLite database                            |
+| Queue storage    | Redis-compatible service                                                                        | A Tako-hosted Limebase database                            |
 | Job definition   | Ruby class with `perform`                                                                       | `workflows/*.ts` with `defineWorkflow`                   |
 | Enqueue          | `perform_async`, `perform_in`, `perform_at`                                                     | Typed `.enqueue(payload, opts?)`                         |
 | Retries          | [Job retry policy](https://github.com/sidekiq/sidekiq/wiki/Error-Handling), Retry set, Dead set | Run-level and step-level retries, terminal `dead` status |
@@ -52,7 +52,7 @@ tako: "Tako workflows" {
   direction: down
   app2: "HTTP app"
   server: "tako-server"
-  db: "data/tako/workflows.sqlite"
+  db: "Limebase workflow database"
   worker2: "workflow worker"
 
   app2 -> server: "unix socket"

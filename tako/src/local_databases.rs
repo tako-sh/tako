@@ -1,10 +1,9 @@
 //! Local databases and KV stores for `tako dev` and `tako run`.
 //!
-//! Each database a project binds gets a SQLite file under
-//! `.tako/data/databases/<name>.sqlite`, and each KV store an encrypted Limebase directory under
-//! `.tako/data/kv/<name>`, served over the same protocols as on servers
-//! (KV through the internal socket, like the cache), so app code is identical
-//! in development and production.
+//! SQL databases and KV stores use encrypted Limebase directories at
+//! `.tako/data/databases/<name>.limebase` and `.tako/data/kv/<name>`.
+//! The local server uses the same protocols as production, with SQL over
+//! HTTP and KV over the internal socket.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -19,7 +18,7 @@ use crate::config::TakoToml;
 /// `[envs.development].db` when set, and otherwise every binding of
 /// every environment, so a project works locally without extra config.
 pub(crate) fn development_bindings(config: &TakoToml) -> BTreeMap<String, String> {
-    development_bindings_of(config, DatabaseEngine::Sqlite)
+    development_bindings_of(config, DatabaseEngine::Sql)
 }
 
 /// Binding name → KV store name for `tako dev` and `tako run`, chosen like
@@ -56,7 +55,7 @@ pub(crate) fn environment_bindings(
     config: &TakoToml,
     environment: &str,
 ) -> BTreeMap<String, String> {
-    environment_bindings_of(config, environment, DatabaseEngine::Sqlite)
+    environment_bindings_of(config, environment, DatabaseEngine::Sql)
 }
 
 fn environment_bindings_of(
@@ -94,8 +93,8 @@ pub(crate) fn data_root(project_dir: &Path, environment: &str) -> PathBuf {
     }
 }
 
-/// Binding name → absolute path of its local file, for the dev daemon.
-pub(crate) fn dev_files(
+/// Binding name → absolute path of its local SQL directory, for the dev daemon.
+pub(crate) fn dev_database_paths(
     project_dir: &Path,
     config: &TakoToml,
     environment: &str,
@@ -157,7 +156,7 @@ pub(crate) struct DevMigrations {
     pub warnings: Vec<String>,
 }
 
-/// Applies each development binding's pending migrations to its local file.
+/// Applies each development binding's pending migrations to its local database.
 pub(crate) fn migrate_development(
     project_dir: &Path,
     config: &TakoToml,
@@ -505,7 +504,7 @@ db = { main = "shop-staging", events = "events" }
     }
 
     #[tokio::test]
-    async fn custom_environment_migrates_isolated_files_without_fallback_bindings() {
+    async fn custom_environment_migrates_isolated_databases_without_fallback_bindings() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().canonicalize().unwrap();
         let cfg = config(
@@ -527,18 +526,18 @@ route = "empty.test"
         )
         .unwrap();
         migrate_environment(&project, &cfg, "development").unwrap();
-        let dev_file = &dev_files(&project, &cfg, "development")["main"];
+        let dev_path = &dev_database_paths(&project, &cfg, "development")["main"];
         let host = DatabaseHost::new(HostConfig::default());
-        let dev = host.register_local(PathBuf::from(dev_file)).unwrap();
+        let dev = host.register_local(PathBuf::from(dev_path)).unwrap();
         host.admin_query(&dev, "INSERT INTO items VALUES ('keep')".into(), 1)
             .await
             .unwrap();
         migrate_environment(&project, &cfg, "test-e2e").unwrap();
-        let test_files = dev_files(&project, &cfg, "test-e2e");
-        assert_eq!(test_files.len(), 1);
-        assert_ne!(&test_files["main"], dev_file);
+        let test_paths = dev_database_paths(&project, &cfg, "test-e2e");
+        assert_eq!(test_paths.len(), 1);
+        assert_ne!(&test_paths["main"], dev_path);
         let test = host
-            .register_local(PathBuf::from(&test_files["main"]))
+            .register_local(PathBuf::from(&test_paths["main"]))
             .unwrap();
         assert_eq!(
             host.admin_query(&test, "SELECT count(*) FROM items".into(), 1)
@@ -554,7 +553,7 @@ route = "empty.test"
                 .rows,
             vec![vec![tako_db::Value::Text("keep".into())]]
         );
-        assert!(dev_files(&project, &cfg, "empty").is_empty());
+        assert!(dev_database_paths(&project, &cfg, "empty").is_empty());
     }
 
     #[test]
@@ -581,15 +580,21 @@ route = "empty.test"
     }
 
     #[test]
-    fn local_databases_serve_their_files() {
+    fn local_databases_serve_limebase_directories() {
         let dir = tempfile::tempdir().unwrap();
         let bindings = BTreeMap::from([("main".to_string(), "shop".to_string())]);
         let local = LocalDatabases::start(dir.path(), &bindings, &BTreeMap::new()).unwrap();
         let connection = &local.connections()["main"];
         assert!(connection.url.starts_with("http://127.0.0.1:"));
-        assert!(database_path(dir.path(), "shop").exists());
+        let database = database_path(dir.path(), "shop");
+        assert_eq!(
+            database,
+            dir.path().join(".tako/data/databases/shop.limebase")
+        );
+        assert!(database.is_dir());
         let body = serde_json::json!({"baton": null, "requests": [
-            {"type": "execute", "stmt": {"sql": "SELECT 41 + 1"}}
+            {"type": "execute", "stmt": {"sql": "SELECT 41 + 1"}},
+            {"type": "close"}
         ]});
         let value: serde_json::Value = tokio::runtime::Builder::new_current_thread()
             .enable_all()

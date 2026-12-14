@@ -116,7 +116,7 @@ pub fn validate_tako_toml(config: &TakoToml) -> ValidationResult {
 }
 
 /// Databases that deployed environments bind without a backup storage, so
-/// their deploys configure no snapshots.
+/// their deploys configure no backups.
 fn databases_without_backups(config: &TakoToml) -> Vec<String> {
     let mut envs: Vec<_> = config
         .envs
@@ -132,7 +132,7 @@ fn databases_without_backups(config: &TakoToml) -> Vec<String> {
         for database in databases {
             if crate::commands::storage::database_backup_setting(config, env, database).is_none() {
                 warnings.push(format!(
-                    "Database '{database}' gets no snapshots in '{env}': set [envs.{env}].backup.storage, or `backup = \"<storage>\"` in [db.{database}], to a private S3 storage."
+                    "Database '{database}' gets no backups in '{env}'. Set [envs.{env}].backup.storage, or `backup = \"<storage>\"` in [db.{database}], to a private S3 storage."
                 ));
             }
         }
@@ -142,7 +142,7 @@ fn databases_without_backups(config: &TakoToml) -> Vec<String> {
         for store in stores {
             if crate::commands::storage::database_backup_setting(config, env, store).is_none() {
                 warnings.push(format!(
-                    "KV store '{store}' gets no snapshots in '{env}': set [envs.{env}].backup.storage, or `backup = \"<storage>\"` in [kv.{store}], to a private S3 storage."
+                    "KV store '{store}' gets no backups in '{env}'. Set [envs.{env}].backup.storage, or `backup = \"<storage>\"` in [kv.{store}], to a private S3 storage."
                 ));
             }
         }
@@ -349,14 +349,20 @@ mod tests {
             validate_tako_toml(config)
                 .warnings
                 .into_iter()
-                .filter(|w| w.contains("gets no snapshots"))
+                .filter(|w| w.contains("gets no backups"))
                 .collect()
         };
         let mut config = TakoToml::default();
         config
             .envs
             .insert("production".into(), env_with_databases(&[("main", "shop")]));
-        // Development databases are local files with no snapshots.
+        config
+            .envs
+            .get_mut("production")
+            .unwrap()
+            .kv
+            .insert("session".into(), "sessions".into());
+        // Development databases use local storage without remote backups.
         config.envs.insert(
             "development".into(),
             env_with_databases(&[("main", "shop")]),
@@ -364,7 +370,8 @@ mod tests {
         assert_eq!(
             backup_warnings(&config),
             [
-                "Database 'shop' gets no snapshots in 'production': set [envs.production].backup.storage, or `backup = \"<storage>\"` in [db.shop], to a private S3 storage."
+                "Database 'shop' gets no backups in 'production'. Set [envs.production].backup.storage, or `backup = \"<storage>\"` in [db.shop], to a private S3 storage.",
+                "KV store 'sessions' gets no backups in 'production'. Set [envs.production].backup.storage, or `backup = \"<storage>\"` in [kv.sessions], to a private S3 storage."
             ]
         );
         config.envs.get_mut("production").unwrap().backup = Some(crate::config::BackupConfig {

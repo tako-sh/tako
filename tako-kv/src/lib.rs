@@ -18,6 +18,4 @@ pub use host::{
     hash_token,
 };
 pub use peer::serve_peers;
-pub use store::{
-    Clock, KEY_OVERHEAD, Replaced, Stats, StoreError, remove_hosted_directory, system_clock,
-};
+pub use store::{Clock, KEY_OVERHEAD, Stats, StoreError, remove_hosted_directory, system_clock};

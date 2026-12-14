@@ -8,7 +8,7 @@ dev = ["vite", "dev"]
 
 [vite.bun]
 # Invoke Vite's script directly via `bun --bun` so the SSR module graph
-# runs under Bun's ESM loader (needed for `bun:*` imports like `bun:sqlite`).
+# runs under Bun's ESM loader (needed for `bun:*` imports like `bun:test`).
 # `bunx --bun` / `bun x` go through a shim that drops fds > 2, breaking the
 # fd-4 readiness handshake, so we target the resolved bin script instead.
 dev = ["bun", "--bun", "./node_modules/.bin/vite", "dev"]

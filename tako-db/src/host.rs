@@ -117,9 +117,6 @@ pub struct HostConfig {
     /// its connection is closed: a client that stops reading must not hold
     /// the response, and the memory reserved for it, forever.
     pub write_stall_timeout: Duration,
-    /// SQLite's memory across this process, past which page caches stop
-    /// growing; see [`crate::engine::set_soft_heap_limit`].
-    pub sqlite_soft_heap_limit_bytes: usize,
 }
 
 impl Default for HostConfig {
@@ -144,7 +141,6 @@ impl Default for HostConfig {
             max_connections: 1024,
             idle_connection_timeout: Duration::from_secs(30),
             write_stall_timeout: Duration::from_secs(30),
-            sqlite_soft_heap_limit_bytes: 256 * 1024 * 1024,
             pause_timeout: Duration::from_secs(30),
         }
     }
@@ -234,14 +230,24 @@ struct DatabaseState {
 
 impl Database {
     pub(crate) fn acquire(&self) -> Result<engine::Connection, Error> {
-        if let Some(conn) = self.pool.lock().pop() {
-            return Ok(conn);
+        {
+            let mut pool = self.pool.lock();
+            if let Some(conn) = pool.pop() {
+                if !conn.unavailable() {
+                    return Ok(conn);
+                }
+                pool.clear();
+            }
         }
         engine::Connection::open(&self.path, &self.engine)
     }
 
     /// Returns a connection for reuse when it carries no stream state.
     pub(crate) fn release(&self, mut conn: engine::Connection) {
+        if conn.unavailable() {
+            self.pool.lock().clear();
+            return;
+        }
         conn.rollback();
         if conn.is_dirty() || !conn.is_autocommit() {
             return;
@@ -483,7 +489,6 @@ pub enum HostError {
 
 impl DatabaseHost {
     pub fn new(config: HostConfig) -> Self {
-        crate::engine::set_soft_heap_limit(config.sqlite_soft_heap_limit_bytes);
         let stored_sql = Arc::new(StoredSqlBudget::new(config.max_stored_sql_bytes));
         let buffered = Arc::new(Semaphore::new(config.max_buffered_bytes));
         Self {
@@ -507,7 +512,7 @@ impl DatabaseHost {
         &self.inner.config
     }
 
-    /// Creates the database file at `path` (which must not exist).
+    /// Creates the database directory at `path` (which must not exist).
     pub fn create_file(path: &Path) -> Result<(), HostError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -515,7 +520,7 @@ impl DatabaseHost {
         engine::create_database(path).map_err(HostError::Engine)
     }
 
-    /// Serves an existing database file. Takes a shared lock on
+    /// Serves an existing database. Takes a shared lock on
     /// `<path>.lock` so a swap in another process waits for this one.
     pub fn register(&self, id: DatabaseId, path: PathBuf) -> Result<(), HostError> {
         let mut databases = self.inner.databases.write();
@@ -524,7 +529,10 @@ impl DatabaseHost {
         }
         let lock = open_lock(&path)?;
         lock.lock_shared()?;
-        databases.insert(id.clone(), self.open_registration(id, path, lock));
+        databases.insert(
+            id.clone(),
+            self.open_registration(id, path, lock, self.inner.config.pool_size),
+        );
         Ok(())
     }
 
@@ -542,17 +550,28 @@ impl DatabaseHost {
                 Err(HostError::AlreadyRegistered(id))
             };
         }
-        databases.insert(id.clone(), self.open_registration(id.clone(), path, lock));
+        // Dev, run and migrations can take turns opening the same native
+        // directory. Idle local sessions must not hold its writer lock.
+        databases.insert(
+            id.clone(),
+            self.open_registration(id.clone(), path, lock, 0),
+        );
         Ok(id)
     }
 
-    fn open_registration(&self, id: DatabaseId, path: PathBuf, lock: File) -> Arc<Database> {
+    fn open_registration(
+        &self,
+        id: DatabaseId,
+        path: PathBuf,
+        lock: File,
+        pool_size: usize,
+    ) -> Arc<Database> {
         let config = &self.inner.config;
         Arc::new(Database {
             id,
             path,
             engine: config.engine.clone(),
-            pool_size: config.pool_size,
+            pool_size,
             state: Mutex::new(DatabaseState {
                 paused: None,
                 closed: false,
@@ -663,18 +682,16 @@ impl DatabaseHost {
     /// requests keep running; the copy is one consistent read transaction.
     pub async fn snapshot(&self, id: &DatabaseId, dest: &Path) -> Result<(), HostError> {
         let database = self.database(id)?;
-        let was_changed = database.changed.swap(false, Ordering::Relaxed);
-        let path = database.path.clone();
+        let (active, permit) = self.admit(&database).await?;
         let dest = dest.to_path_buf();
-        let busy = self.inner.config.engine.busy_timeout;
-        let result =
-            tokio::task::spawn_blocking(move || engine::snapshot_database(&path, &dest, busy))
-                .await
-                .map_err(|e| HostError::Engine(e.to_string()))?;
-        if result.is_err() && was_changed {
-            database.mark_changed();
-        }
-        result.map_err(HostError::Engine)
+        tokio::task::spawn_blocking(move || {
+            let _active = active;
+            let _permit = permit;
+            engine::snapshot_database(&database.path, &dest, database.engine.busy_timeout)
+        })
+        .await
+        .map_err(|e| HostError::Engine(e.to_string()))?
+        .map_err(HostError::Engine)
     }
 
     /// Stops new requests on a database, waits for in-flight ones, rolls back
@@ -861,7 +878,7 @@ impl DatabaseHost {
                 match event {
                     engine::Event::Begin(cols) => {
                         columns = cols
-                            .to_cols()
+                            .into_cols()
                             .into_iter()
                             .map(|c| c.name.unwrap_or_default())
                             .collect();
@@ -879,7 +896,7 @@ impl DatabaseHost {
                                     "the result is larger than 8 MiB; select fewer rows or columns, or use `tako db export`",
                                 ));
                             }
-                            rows.push(row.to_values());
+                            rows.push(row.into_values());
                         }
                     }
                 }
@@ -944,13 +961,16 @@ impl DatabaseHost {
         .map_err(|e| HostError::Engine(e.to_string()))?
     }
 
-    /// Size of a database's files (database and write-ahead log) in bytes.
+    /// Size of a database's files (checkpoint and native logs) in bytes.
     pub fn size_bytes(&self, id: &DatabaseId) -> Option<u64> {
         let path = self.path(id)?;
-        let mut wal = path.clone().into_os_string();
-        wal.push("-wal");
-        let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        Some(size(&path) + size(Path::new(&wal)))
+        Some(
+            ["main.db", "main.db-wal", "main.db-log"]
+                .iter()
+                .filter_map(|name| std::fs::metadata(path.join("data").join(name)).ok())
+                .map(|meta| meta.len())
+                .sum(),
+        )
     }
 
     pub fn open_streams(&self) -> usize {
@@ -1262,9 +1282,9 @@ pub(crate) fn open_local_file(
         }
     }
     lock.lock_shared()?;
-    if !path.metadata()?.is_file() {
+    if !path.metadata()?.is_dir() {
         return Err(HostError::Engine(format!(
-            "{} must be a database file",
+            "{} must be a database directory",
             path.display()
         )));
     }

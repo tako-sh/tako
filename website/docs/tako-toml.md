@@ -208,13 +208,13 @@ db = { main = "main" }
 backup = "private_backups"
 ```
 
-`[envs.<env>].db` maps app-facing binding names, read as `tako.db.<binding>`, to database names in the environment's network. On a one-server network a full client's deploy creates missing databases there. On a larger network, first run `tako db create <name> --server <server>` with full access; the database can live outside this app's target servers. Development uses local files in `.tako/data/databases/<database-name>.sqlite`. Without `[envs.development].db`, development binds the app SQL aliases from the other environments.
+`[envs.<env>].db` maps app-facing binding names, read as `tako.db.<binding>`, to database names in the environment's network. On a one-server network a full client's deploy creates missing databases there. On a larger network, first run `tako db create <name> --server <server>` with full access; the database can live outside this app's target servers. Development uses encrypted Limebase directories at `.tako/data/databases/<database-name>.limebase`. Without `[envs.development].db`, development binds the app SQL aliases from the other environments.
 
 `[db.<name>]` is optional and has one field:
 
 | Field    | Purpose                                                                                                                                                                                                                                                                                           |
 | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `backup` | Private S3 storage resource that receives the database's encrypted continuous backups, instead of the deploying environment's `backup.storage`. It must use provider `s3` and no `public_base_url`. Without either, the database is not backed up; removing them and deploying stops its backups. |
+| `backup` | Private S3 storage resource that receives the database's encrypted Limebase backups, instead of the deploying environment's `backup.storage`. It must use provider `s3` and no `public_base_url`. Without either, the database is not backed up; removing them and deploying stops its backups. |
 
 `id`, `server`, and `access` are rejected: run `tako db list` to see where databases live. Binding and database names start with a lowercase letter and contain lowercase letters, digits, `-`, and `_`, at most 63 characters. SQL migrations live in `migrations/` (see [Migrations](/databases/#migrations)). Production SQL bindings require the SDK. In Compose, enable it with `x-tako.sdk: true` on each service that needs access. See [Databases](/databases/).
 
@@ -225,7 +225,7 @@ backup = "private_backups"
 db = "chat-prod-replay"
 ```
 
-The table is optional. When present, `db` is the name of a hosted SQLite database used by the channel runtime, not an app SQL alias. On a network with one trusted server, a full client's channel-capable deploy provisions a generated database for the app and environment and records its name here. On a larger network, create the database on the server you choose and name it here. Multiple environments can explicitly name one database without sharing rooms. `tako dev` keeps replay in the project's `.tako/data/tako/channels.sqlite`. See [Deploy Replay Storage](/channels/#deploy-replay-storage) before changing a running environment's database.
+The table is optional. When present, `db` is the name of a hosted Limebase database used by the channel runtime, not an app SQL alias. On a network with one trusted server, a full client's channel-capable deploy provisions a generated database for the app and environment and records its name here. On a larger network, create the database on the server you choose and name it here. Multiple environments can explicitly name one database without sharing rooms. `tako dev` keeps replay in the project's `.tako/data/tako/channels.limebase`. See [Deploy Replay Storage](/channels/#deploy-replay-storage) before changing a running environment's database.
 
 ## Workflow Storage
 
@@ -234,7 +234,7 @@ The table is optional. When present, `db` is the name of a hosted SQLite databas
 db = "shop-workflows"
 ```
 
-The table is optional. When present, `db` is the name of the hosted SQLite database that holds the environment's workflow runs; it is not an app SQL alias and app code never receives its token. On a network with one trusted server, a full client's deploy of a release that runs workflows provisions a generated database for the app and environment and records its name here. On a larger network, create the database with `tako db create <name> --server <server>` and name it here. Channels and workflows may name the same database. `tako dev` keeps runs in the project's `.tako/data/tako/workflows.sqlite`. See [Workflows](/workflows/#storage-and-multiple-servers).
+The table is optional. When present, `db` is the name of the hosted Limebase database that holds the environment's workflow runs; it is not an app SQL alias and app code never receives its token. On a network with one trusted server, a full client's deploy of a release that runs workflows provisions a generated database for the app and environment and records its name here. On a larger network, create the database with `tako db create <name> --server <server>` and name it here. Channels and workflows may name the same database. `tako dev` keeps runs in the project's `.tako/data/tako/workflows.limebase`. See [Workflows](/workflows/#storage-and-multiple-servers).
 
 ## KV Stores
 
@@ -246,7 +246,7 @@ kv = { auth = "sessions", limits = "rate-limits" }
 [envs.staging]
 kv = { auth = "sessions_staging" }
 
-# Optional: snapshot this store to another storage than backup.storage.
+# Override backup.storage for this store.
 [kv.sessions]
 backup = "private_backups"
 ```
@@ -255,7 +255,7 @@ backup = "private_backups"
 
 Development uses `[envs.development].kv` when it is set; otherwise it binds every `kv` name used by any environment, taking the store from the first environment in name order. `tako dev` and `tako run` serve those stores from `.tako/data/kv/<store-name>/`.
 
-`[kv.<name>]` is optional and has one field, `backup`: the private S3 storage resource that receives the store's encrypted snapshots, instead of the deploying environment's `backup.storage`, with the same rules as `[db.<name>].backup`. A name cannot have both a `[db.<name>]` and a `[kv.<name>]` table. `tako kv delete` removes a deleted store's bindings and `[kv.<name>]` table and preserves the rest of the file. Production KV bindings require the SDK. In Compose, enable it with `x-tako.sdk: true` on each service that needs access. See [KV stores](/kv/).
+`[kv.<name>]` is optional and has one field, `backup`: the private S3 storage resource that receives the store's encrypted Limebase backups, instead of the deploying environment's `backup.storage`, with the same rules as `[db.<name>].backup`. A name cannot have both a `[db.<name>]` and a `[kv.<name>]` table. `tako kv delete` removes a deleted store's bindings and `[kv.<name>]` table and preserves the rest of the file. Production KV bindings require the SDK. In Compose, enable it with `x-tako.sdk: true` on each service that needs access. See [KV stores](/kv/).
 
 ## Backups
 
@@ -270,7 +270,7 @@ endpoint = "https://example.r2.cloudflarestorage.com"
 region = "auto"
 ```
 
-`backup` names the default backup storage of the hosted databases and KV stores the environment binds, unless `[db.<name>].backup` or `[kv.<name>].backup` names another. Files in the app's data directories are not backed up. The former `databases` and `shared_databases` lists are rejected with instructions to move each file to a hosted database. See [Backups](/backups/) for restore commands and retention.
+`backup` names the default backup storage of the hosted databases and KV stores the environment binds, unless `[db.<name>].backup` or `[kv.<name>].backup` names another. Files in the app's data directories are not backed up. See [Backups](/backups/) for SQL and KV recovery commands.
 
 Backup storage must be private S3-compatible storage. `public_base_url` and local storage are rejected for backups. Backup resources are not exposed to `tako.storages` unless they are also listed in `[envs.<env>].storages`.
 

@@ -1,4 +1,4 @@
-//! `tako db`: Tako-hosted SQLite databases.
+//! `tako db`: Tako-hosted SQL databases.
 //!
 //! A database belongs to the network, not to an environment: commands find
 //! the network from the project's environments, and environments bind
@@ -50,7 +50,7 @@ pub enum DbCommands {
     #[command(visible_alias = "ls")]
     List,
 
-    /// Show a database's size, users, and backups
+    /// Show a database's size, users, and backup status
     Status {
         /// Database name (every database the project uses when omitted)
         name: Option<String>,
@@ -68,13 +68,13 @@ pub enum DbCommands {
     #[command(subcommand)]
     Migration(MigrationCommands),
 
-    /// Capture a full snapshot now
+    /// Update the latest backup now
     Backup {
         /// Database name
         name: String,
     },
 
-    /// List a database's backups
+    /// Show the latest uploaded backup
     Backups {
         /// Database name
         name: String,
@@ -92,22 +92,22 @@ pub enum DbCommands {
         yes: bool,
     },
 
-    /// Replace a database with a local SQLite file
+    /// Replace a database from an unencrypted Turso database file
     Import {
         /// Database name
         name: String,
-        /// SQLite database file
+        /// Turso database file, such as a .db file from `tako db export`
         file: PathBuf,
         /// Skip confirmation prompt
         #[arg(short = 'y', long = "yes")]
         yes: bool,
     },
 
-    /// Download a consistent copy of a database
+    /// Export an unencrypted Turso database file
     Export {
         /// Database name
         name: String,
-        /// Output file
+        /// Output path, such as shop.db. Keep this file private.
         file: PathBuf,
     },
 
@@ -115,7 +115,7 @@ pub enum DbCommands {
     Reset {
         /// Database name
         name: String,
-        /// Reset the local development file instead
+        /// Reset the local development database instead
         #[arg(long)]
         local: bool,
         /// Reset a database the production environment binds
@@ -126,7 +126,7 @@ pub enum DbCommands {
         yes: bool,
     },
 
-    /// Delete a database and its backups
+    /// Delete a database and its latest backup
     #[command(visible_alias = "rm")]
     Delete {
         /// Database name
@@ -156,7 +156,7 @@ pub enum MigrationCommands {
     List {
         /// Database name (every database the project binds when omitted)
         database: Option<String>,
-        /// Read the local development files instead
+        /// Read the local development databases instead
         #[arg(long)]
         local: bool,
     },
@@ -164,7 +164,7 @@ pub enum MigrationCommands {
     Apply {
         /// Database name (every database the project binds when omitted)
         database: Option<String>,
-        /// Apply to the local development files instead
+        /// Apply to the local development databases instead
         #[arg(long)]
         local: bool,
     },
@@ -222,7 +222,7 @@ pub(crate) fn env_bindings(
     engine: DatabaseEngine,
 ) -> &std::collections::HashMap<String, String> {
     match engine {
-        DatabaseEngine::Sqlite => &env.databases,
+        DatabaseEngine::Sql => &env.databases,
         DatabaseEngine::Kv => &env.kv,
     }
 }
@@ -230,7 +230,7 @@ pub(crate) fn env_bindings(
 /// The CLI command that manages databases of `engine`.
 pub(crate) fn command_name(engine: DatabaseEngine) -> &'static str {
     match engine {
-        DatabaseEngine::Sqlite => "db",
+        DatabaseEngine::Sql => "db",
         DatabaseEngine::Kv => "kv",
     }
 }
@@ -307,7 +307,7 @@ fn join_envs(envs: &BTreeSet<&str>) -> String {
 }
 
 /// Project uses of each database of `engine` in this network: its bindings,
-/// and for SQLite also channel replay and workflow runs, which have no SQL
+/// and for SQL databases also channel replay and workflow runs, which have no SQL
 /// alias.
 fn database_users<'a>(
     config: &'a TakoToml,
@@ -329,7 +329,7 @@ fn database_users<'a>(
                 .environments
                 .insert(env);
         }
-        if engine != DatabaseEngine::Sqlite {
+        if engine != DatabaseEngine::Sql {
             continue;
         }
         if let Some(name) =
@@ -432,9 +432,9 @@ impl Context {
         )?)
     }
 
-    /// A SQLite database of the network and its home server.
+    /// A SQL database of the network and its home server.
     fn database(&self, name: &str) -> Result<(DatabaseRecord, Home), Box<dyn std::error::Error>> {
-        self.resource(name, DatabaseEngine::Sqlite)
+        self.resource(name, DatabaseEngine::Sql)
     }
 
     /// A database of `engine` and its home server.
@@ -494,7 +494,7 @@ impl Context {
     }
 
     /// The backup storages of the environments that use the database, by
-    /// environment. Deploys of each send snapshots to its storage.
+    /// environment. Deploys configure the corresponding backup destination.
     fn backup_storages(
         &self,
         record: &DatabaseRecord,
@@ -534,14 +534,14 @@ impl Context {
         Ok(storages)
     }
 
-    /// The storage that holds the database's snapshots; see
-    /// [`choose_snapshot_storage`].
-    fn snapshot_storage(
+    /// The storage that holds the database's backups. See
+    /// [`choose_backup_storage`].
+    fn backup_storage(
         &self,
         record: &DatabaseRecord,
         source: Option<tako_core::BackupDestination>,
     ) -> Result<tako_core::StorageBinding, Box<dyn std::error::Error>> {
-        Ok(choose_snapshot_storage(
+        Ok(choose_backup_storage(
             &record.name,
             self.backup_storages(record)?,
             source,
@@ -603,11 +603,11 @@ fn move_start(
     }
 }
 
-/// The storage that holds a database's snapshots, among the backup storages
+/// The storage that holds a database's backups, among the backup storages
 /// of the environments that bind it: the one at the location its server
 /// uses when that server answers (`source`), else the one they all agree
 /// on. Locations compare every field that addresses the bucket.
-fn choose_snapshot_storage(
+fn choose_backup_storage(
     name: &str,
     storages: Vec<(String, tako_core::StorageBinding)>,
     source: Option<tako_core::BackupDestination>,
@@ -623,7 +623,7 @@ fn choose_snapshot_storage(
             .map(|(_, storage)| storage)
             .ok_or_else(|| {
                 format!(
-                    "The snapshots of {name} are in bucket {} at {} (region {}, {} addressing), which no environment that binds it uses as its backup storage.",
+                    "The backups of {name} are in bucket {} at {} (region {}, {} addressing), which no environment that binds it uses as its backup storage.",
                     source.bucket.as_deref().unwrap_or_default(),
                     source.endpoint.as_deref().unwrap_or_default(),
                     source.region.as_deref().unwrap_or("default"),
@@ -641,7 +641,7 @@ fn choose_snapshot_storage(
     if locations.len() > 1 {
         let envs: Vec<_> = storages.iter().map(|(env, _)| env.as_str()).collect();
         return Err(format!(
-            "The environments that bind {name} ({}) back it up to different storages, and its server does not answer to say which holds its snapshots. Set `backup = \"<storage>\"` in its [db.{name}] or [kv.{name}] table to the one that does.",
+            "The environments that bind {name} ({}) back it up to different storages, and its server does not answer to say which holds its backups. Set `backup = \"<storage>\"` in its [db.{name}] or [kv.{name}] table to the one that does.",
             envs.join(", ")
         ));
     }
@@ -689,15 +689,15 @@ async fn run_async(
     match args.command {
         DbCommands::Create { name, server } => {
             let ctx = Context::load(config_path, network).await?;
-            create(&ctx, &name, server.as_deref(), DatabaseEngine::Sqlite).await
+            create(&ctx, &name, server.as_deref(), DatabaseEngine::Sql).await
         }
         DbCommands::List => {
             let ctx = Context::load(config_path, network).await?;
-            list(&ctx, DatabaseEngine::Sqlite)
+            list(&ctx, DatabaseEngine::Sql)
         }
         DbCommands::Status { name } => {
             let ctx = Context::load(config_path, network).await?;
-            status(&ctx, name.as_deref(), DatabaseEngine::Sqlite).await
+            status(&ctx, name.as_deref(), DatabaseEngine::Sql).await
         }
         DbCommands::Query { name, sql } => {
             let ctx = Context::load(config_path, network).await?;
@@ -726,23 +726,15 @@ async fn run_async(
         },
         DbCommands::Backup { name } => {
             let ctx = Context::load(config_path, network).await?;
-            backup_now(&ctx, &name, DatabaseEngine::Sqlite).await
+            backup_now(&ctx, &name, DatabaseEngine::Sql).await
         }
         DbCommands::Backups { name } => {
             let ctx = Context::load(config_path, network).await?;
-            backups(&ctx, &name, DatabaseEngine::Sqlite).await
+            backups(&ctx, &name, DatabaseEngine::Sql).await
         }
         DbCommands::Restore { name, server, yes } => {
             let ctx = Context::load(config_path, network).await?;
-            restore(
-                &ctx,
-                &name,
-                None,
-                server.as_deref(),
-                yes,
-                DatabaseEngine::Sqlite,
-            )
-            .await
+            restore(&ctx, &name, server.as_deref(), yes, DatabaseEngine::Sql).await
         }
         DbCommands::Import { name, file, yes } => {
             let ctx = Context::load(config_path, network).await?;
@@ -750,7 +742,7 @@ async fn run_async(
             let (_, home) = ctx.database(&name)?;
             confirm(
                 &format!("Replace {name} with {}?", file.display()),
-                "Apps' requests to the database pause while it is replaced. When backups are configured, the current contents are backed up first.",
+                "App requests pause during replacement. Import proceeds even if the backup fails. Export the current data first if you need to keep it.",
                 yes,
             )?;
             if output::is_dry_run() {
@@ -759,7 +751,7 @@ async fn run_async(
                     serde_json::json!({"database": name, "file": file}),
                 );
             }
-            transfer::import(&home, &name, &file, DatabaseEngine::Sqlite).await
+            transfer::import(&home, &name, &file, DatabaseEngine::Sql).await
         }
         DbCommands::Export { name, file } => {
             let ctx = Context::load(config_path, network).await?;
@@ -771,7 +763,7 @@ async fn run_async(
                     serde_json::json!({"database": name, "file": file}),
                 );
             }
-            transfer::export(&home, &name, &file, DatabaseEngine::Sqlite).await
+            transfer::export(&home, &name, &file, DatabaseEngine::Sql).await
         }
         DbCommands::Reset {
             name,
@@ -789,9 +781,9 @@ async fn run_async(
             let ctx = Context::load(config_path, network).await?;
             match server {
                 Some(server) => {
-                    delete_old_copy(&ctx, &name, &server, yes, DatabaseEngine::Sqlite).await
+                    delete_old_copy(&ctx, &name, &server, yes, DatabaseEngine::Sql).await
                 }
-                None => delete(&ctx, &name, yes, DatabaseEngine::Sqlite).await,
+                None => delete(&ctx, &name, yes, DatabaseEngine::Sql).await,
             }
         }
     }
@@ -840,14 +832,14 @@ pub(crate) async fn create(
         .find(|record| record.name == name)
     {
         let key = match existing.engine {
-            DatabaseEngine::Sqlite => "db",
+            DatabaseEngine::Sql => "db",
             DatabaseEngine::Kv => "kv",
         };
         return Err(format!(
             "The network already has a {} named '{name}'. To use it, add `{key} = {{ {name} = \"{name}\" }}` under [envs.<env>] in tako.toml{}.",
             existing.engine.noun(),
             match existing.engine {
-                DatabaseEngine::Sqlite => format!(
+                DatabaseEngine::Sql => format!(
                     "; for channel replay, set `db = \"{name}\"` under [envs.<env>.channels]"
                 ),
                 DatabaseEngine::Kv => String::new(),
@@ -887,7 +879,7 @@ pub(crate) async fn create(
         }));
     }
     output::hint(&match engine {
-        DatabaseEngine::Sqlite => format!(
+        DatabaseEngine::Sql => format!(
             "To use it for app data, add `db = {{ {name} = \"{name}\" }}` under [envs.<env>] in tako.toml (the key is the binding name the app reads as `tako.db.<binding>`). For channel replay, set `db = \"{name}\"` under [envs.<env>.channels] instead. Then deploy."
         ),
         DatabaseEngine::Kv => format!(
@@ -966,7 +958,7 @@ pub(crate) async fn create_database(
         )
         .into());
     }
-    // The snapshot key is needed to recover the database elsewhere, so a
+    // The backup key is needed to recover the database elsewhere, so a
     // failure to record it undoes the creation.
     if let Err(error) = tokio::task::block_in_place(|| {
         crate::network::databases::publish(network, &record, Some(&backup_key))
@@ -1058,7 +1050,7 @@ pub(crate) fn list(
     }
     if records.is_empty() {
         output::info(&match engine {
-            DatabaseEngine::Sqlite => {
+            DatabaseEngine::Sql => {
                 "No databases yet. Create one with `tako db create <name>`.".to_string()
             }
             DatabaseEngine::Kv => {
@@ -1068,7 +1060,7 @@ pub(crate) fn list(
         return Ok(());
     }
     output::section(match engine {
-        DatabaseEngine::Sqlite => "Databases",
+        DatabaseEngine::Sql => "Databases",
         DatabaseEngine::Kv => "KV stores",
     });
     for record in &records {
@@ -1172,7 +1164,7 @@ pub(crate) async fn status(
         match &info.backup {
             None => output::info("Backups not configured"),
             Some(backup) => {
-                output::info(&backup_status_line(engine, backup));
+                output::info(&backup_status_line(backup));
                 if let Some(error) = &backup.last_error {
                     output::warning(&format!("Last backup failed: {error}"));
                 }
@@ -1182,34 +1174,13 @@ pub(crate) async fn status(
     Ok(())
 }
 
-/// How `status` describes backups: continuous for SQLite databases,
-/// snapshots for KV stores.
-fn backup_status_line(engine: DatabaseEngine, backup: &tako_core::DatabaseBackupStatus) -> String {
-    let snapshot = backup
+fn backup_status_line(backup: &tako_core::DatabaseBackupStatus) -> String {
+    let last = backup
         .last_snapshot
         .as_ref()
-        .map(|s| format_time(s.created_at_unix_secs));
-    match engine {
-        DatabaseEngine::Sqlite => {
-            let replicated = backup
-                .replicated_at_unix_secs
-                .map(|at| format!("backed up through {}", format_time(at)))
-                .unwrap_or_else(|| "not backed up yet".into());
-            let full = snapshot
-                .map(|at| format!(" · full snapshot {at}"))
-                .unwrap_or_default();
-            format!(
-                "Continuous backups to {} · {replicated}{full}",
-                backup.bucket
-            )
-        }
-        DatabaseEngine::Kv => {
-            let last = snapshot
-                .map(|at| format!("last snapshot {at}"))
-                .unwrap_or_else(|| "no snapshots yet".into());
-            format!("Snapshots to {} · {last}", backup.bucket)
-        }
-    }
+        .map(|s| format!("latest backup {}", format_time(s.created_at_unix_secs)))
+        .unwrap_or_else(|| "not backed up yet".into());
+    format!("Backups to {} · {last}", backup.bucket)
 }
 
 pub(crate) async fn backup_now(
@@ -1219,16 +1190,14 @@ pub(crate) async fn backup_now(
 ) -> Result<(), Box<dyn std::error::Error>> {
     ctx.require_admin()?;
     let (_, home) = ctx.resource(name, engine)?;
+    let label = format!("Back up {name}");
     if output::is_dry_run() {
-        return dry_run(
-            &format!("Full snapshot of {name}"),
-            serde_json::json!({"database": name}),
-        );
+        return dry_run(&label, serde_json::json!({"database": name}));
     }
-    let _t = output::timed(&format!("Full snapshot of {name}"));
+    let _t = output::timed(&label);
     let value: serde_json::Value = output::with_spinner_async(
-        &format!("Capturing a full snapshot of {name}"),
-        &format!("Uploaded a full snapshot of {name}"),
+        &format!("Backing up {name}"),
+        &format!("Updated the latest backup of {name}"),
         async {
             send(
                 &home,
@@ -1250,14 +1219,7 @@ pub(crate) async fn backup_now(
     }
     if let Ok(snapshot) = serde_json::from_value::<DatabaseSnapshot>(value["snapshot"].clone()) {
         let size = output::format_size(snapshot.stored_bytes);
-        let detail = match engine {
-            DatabaseEngine::Sqlite => format!("Backup {} · {size}", snapshot.id),
-            DatabaseEngine::Kv => format!(
-                "Snapshot {} · {size} · restore it with `tako kv restore {name} --snapshot {}`",
-                snapshot.id, snapshot.id
-            ),
-        };
-        output::hint(&detail);
+        output::hint(&format!("Revision {} · {size}", snapshot.id));
     }
     Ok(())
 }
@@ -1285,41 +1247,34 @@ pub(crate) async fn backups(
             "snapshots": snapshots,
         }));
     }
-    if snapshots.is_empty() {
+    let Some(snapshot) = snapshots.first() else {
         output::info(&format!("{name} has no backups yet."));
         return Ok(());
-    }
-    let title = match engine {
-        DatabaseEngine::Sqlite => "Backups",
-        DatabaseEngine::Kv => "Restore points",
     };
-    output::section(&format!("{title} of {name}"));
-    for snapshot in &snapshots {
-        let reason = match snapshot.reason {
-            SnapshotReason::Scheduled => "full snapshot",
-            SnapshotReason::Manual => "manual full snapshot",
-            SnapshotReason::Release => "before release",
-            SnapshotReason::Restore => "before restore",
-            SnapshotReason::Migration => "before migrations",
-        };
-        let size = if snapshot.full && snapshot.stored_bytes > 0 {
-            format!(" · {}", output::format_size(snapshot.stored_bytes))
-        } else {
-            String::new()
-        };
-        output::bullet(&format!(
-            "{} · {} · {reason}{size}",
-            snapshot.id,
-            format_time(snapshot.created_at_unix_secs),
-        ));
-    }
+    output::section(&format!("Latest backup of {name}"));
+    let reason = match snapshot.reason {
+        SnapshotReason::Scheduled => "scheduled backup",
+        SnapshotReason::Manual => "manual backup",
+        SnapshotReason::Release => "before release",
+        SnapshotReason::Restore => "before replacement",
+        SnapshotReason::Migration => "before migrations",
+    };
+    let size = if snapshot.full && snapshot.stored_bytes > 0 {
+        format!(" · {}", output::format_size(snapshot.stored_bytes))
+    } else {
+        String::new()
+    };
+    output::bullet(&format!(
+        "Revision {} · {} · {reason}{size}",
+        snapshot.id,
+        format_time(snapshot.created_at_unix_secs),
+    ));
     Ok(())
 }
 
 pub(crate) async fn restore(
     ctx: &Context,
     name: &str,
-    snapshot: Option<String>,
     server: Option<&str>,
     yes: bool,
     engine: DatabaseEngine,
@@ -1335,14 +1290,6 @@ pub(crate) async fn restore(
     let home_name = home
         .as_ref()
         .map_or("its removed server", |home| home.name.as_str());
-    let restore_point = snapshot.map_or(
-        DatabaseRestoreTarget::Latest,
-        DatabaseRestoreTarget::Snapshot,
-    );
-    let which = match &restore_point {
-        DatabaseRestoreTarget::Snapshot(snapshot) => format!("restore point {snapshot}"),
-        DatabaseRestoreTarget::Latest => "its newest backed-up state".to_owned(),
-    };
     if moving {
         output::warning(&format!(
             "{name} moves to {}. Deploy every app that binds it afterwards.",
@@ -1350,15 +1297,8 @@ pub(crate) async fn restore(
         ));
     }
     confirm(
-        &format!("Restore {name} from {which} on {}?", target.name),
-        match engine {
-            DatabaseEngine::Sqlite => {
-                "Recovery replaces any existing copy on the destination with the latest uploaded backup."
-            }
-            DatabaseEngine::Kv => {
-                "App requests wait while the restore replaces every key. Writes since the snapshot are lost. The server saves the current contents first."
-            }
-        },
+        &format!("Restore {name} from its latest backup on {}?", target.name),
+        "Recovery replaces the destination with the latest uploaded backup. Writes since that backup are lost.",
         yes,
     )?;
     if output::is_dry_run() {
@@ -1391,7 +1331,7 @@ pub(crate) async fn restore(
             )
             .ok()
         });
-        let backup = ctx.snapshot_storage(&record, source)?;
+        let backup = ctx.backup_storage(&record, source)?;
         // A move that stopped part way left its copy on the target; it is
         // finished rather than started again.
         let hosted: serde_json::Value =
@@ -1447,7 +1387,7 @@ pub(crate) async fn restore(
                 &target,
                 Command::RestoreDatabase {
                     name: name.to_owned(),
-                    target: restore_point,
+                    target: DatabaseRestoreTarget::Latest,
                     backup_key_base64: Some(backup_key.clone()),
                 },
             )
@@ -1509,7 +1449,7 @@ pub(crate) async fn restore(
             return finish_restore(&value, engine);
         };
         // The old copy, when its server is still up, would keep backing up
-        // into the same place and pruning the new copy's history.
+        // to the same destination and overwriting the new copy's backup.
         let stopped = send::<DatabaseInfo>(
             &home,
             Command::ConfigureDatabaseBackup {
@@ -1557,24 +1497,23 @@ fn finish_restore(
     value: &serde_json::Value,
     engine: DatabaseEngine,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    for warning in value["warnings"].as_array().into_iter().flatten() {
-        if let Some(warning) = warning.as_str() {
-            output::warning(warning);
-        }
-    }
+    print_warnings(value);
     if output::is_json() {
         return output::json_result(
             serde_json::json!({"ok": true, "command": command_name(engine), "result": value}),
         );
     }
-    if let (Some(name), Some(transaction), Some(at)) = (
+    if let (Some(name), Some(revision)) = (
         value["name"].as_str(),
         value["restored"]["transaction"].as_u64(),
-        value["restored"]["captured_at_unix_ms"].as_i64(),
     ) {
+        let captured = value["restored"]["captured_at_unix_ms"]
+            .as_u64()
+            .filter(|at| *at > 0)
+            .map(|at| format!(" from {}", format_time(at / 1000)))
+            .unwrap_or_default();
         output::hint(&format!(
-            "{name} now has its state of {} (transaction {transaction}).",
-            format_time(at.max(0) as u64 / 1000)
+            "Restored {name} to revision {revision}{captured}."
         ));
     }
     Ok(())
@@ -1602,7 +1541,7 @@ pub(crate) async fn delete(
         }
     }
     let (record, home) = ctx.resource(name, engine)?;
-    if engine == DatabaseEngine::Sqlite {
+    if engine == DatabaseEngine::Sql {
         check_service_delete(
             &ctx.config,
             &ctx.network,
@@ -1621,7 +1560,7 @@ pub(crate) async fn delete(
         .find(|database| database["name"] == name);
     match hosted {
         Some(_) => output::warning(&format!(
-            "Deleting {name} removes its file from {}.",
+            "Deleting {name} removes its data from {}.",
             home.name
         )),
         None => output::warning(&format!(
@@ -1646,14 +1585,14 @@ pub(crate) async fn delete(
         ));
     }
     match engine {
-        DatabaseEngine::Sqlite => confirm(
-            &format!("Delete database {name} and its snapshots?"),
-            "The database and every snapshot of it are deleted permanently. Apps must not bind it anymore.",
+        DatabaseEngine::Sql => confirm(
+            &format!("Delete database {name} and its latest backup?"),
+            "The database and its backup are deleted permanently. Apps must not bind it anymore.",
             yes,
         )?,
         DatabaseEngine::Kv => confirm(
-            &format!("Delete KV store {name}?"),
-            "The store and every key in it are deleted permanently. Apps must not bind it anymore.",
+            &format!("Delete KV store {name} and its latest backup?"),
+            "The store, every key in it, and its backup are deleted permanently. Apps must not bind it anymore.",
             yes,
         )?,
     }
@@ -1688,7 +1627,7 @@ pub(crate) async fn delete(
     let alias = ctx.alias()?;
     tokio::task::block_in_place(|| crate::network::databases::remove(&alias, &record))?;
     match engine {
-        DatabaseEngine::Sqlite => {
+        DatabaseEngine::Sql => {
             TakoToml::remove_database_from_file(&ctx.config_path, name, &ctx.network)?
         }
         DatabaseEngine::Kv => TakoToml::remove_kv_from_file(&ctx.config_path, name, &ctx.network)?,
@@ -1708,7 +1647,7 @@ fn forget_lost_store(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let name = &record.name;
     output::warning(&format!(
-        "KV store {name} lived on a server that is no longer in this network. If it had backups, restore it onto another server with `tako kv restore {name} --latest --server <server>` instead; otherwise its data is gone."
+        "KV store {name} lived on a server that is no longer in this network. If it has a backup, recover it with `tako kv restore {name} --server <server>`."
     ));
     confirm(
         &format!("Forget KV store {name}?"),
@@ -1745,7 +1684,7 @@ fn check_service_delete(
         std::slice::from_ref(record),
         needs_replay,
         needs_workflows,
-        DatabaseEngine::Sqlite,
+        DatabaseEngine::Sql,
     );
     let Some(db) = users.get(&record.name) else {
         return Ok(());
@@ -1766,7 +1705,7 @@ fn check_service_delete(
 
 /// Removes copies of the database (same generation) from the network's
 /// servers other than `home`, such as one an unfinished move left behind.
-/// Their snapshots are the database's, so they are kept here; a server that
+/// Their backups belong to the database and are kept. A server that
 /// cannot be reached is named in a warning.
 async fn remove_leftover_copies(
     ctx: &Context,
@@ -1821,7 +1760,7 @@ async fn remove_leftover_copies(
 }
 
 /// Deletes the copy of a database that `restore --server` left on its old
-/// server. The database, its network record, and its snapshots stay.
+/// server. The database, its network record, and its backups stay.
 pub(crate) async fn delete_old_copy(
     ctx: &Context,
     name: &str,
@@ -1856,7 +1795,7 @@ pub(crate) async fn delete_old_copy(
         confirm(
             &format!("Delete the old copy of {name} on {}?", old.name),
             &format!(
-                "Writes made to it since {name} moved to {} are lost. The database and its snapshots stay.",
+                "Writes made to it since {name} moved to {} are lost. The database and its backups stay.",
                 home.name
             ),
             yes,
@@ -1865,7 +1804,7 @@ pub(crate) async fn delete_old_copy(
         confirm(
             &format!("Delete the database named {name} on {}?", old.name),
             &format!(
-                "It is not the network's {name} (on {}) but an earlier database of the same name; it and its snapshots are deleted.",
+                "This deletes an earlier database and its backups. The network's {name} stays on {}.",
                 home.name
             ),
             yes,
@@ -1882,7 +1821,7 @@ pub(crate) async fn delete_old_copy(
         Command::DeleteDatabase {
             generation: Some(generation),
             name: name.to_owned(),
-            // The network's database shares the old copy's snapshots; an
+            // The network's database shares the old copy's backups. An
             // earlier database's are its own.
             keep_snapshots: same,
         },
@@ -1899,9 +1838,27 @@ pub(crate) async fn delete_old_copy(
 fn print_warnings(value: &serde_json::Value) {
     for warning in value["warnings"].as_array().into_iter().flatten() {
         if let Some(warning) = warning.as_str() {
-            output::warning(warning);
+            if output::is_pretty() {
+                output::warning(warning);
+            } else {
+                tracing::warn!("{warning}");
+            }
         }
     }
+}
+
+/// Import and reset can succeed even when the preceding backup failed.
+fn replacement_result(
+    mut result: serde_json::Value,
+    response: &serde_json::Value,
+) -> serde_json::Value {
+    if let Some(warnings) = response["warnings"]
+        .as_array()
+        .filter(|warnings| !warnings.is_empty())
+    {
+        result["warnings"] = serde_json::Value::Array(warnings.clone());
+    }
+    result
 }
 
 /// Sends a binding's migrations to its database's server. `app` names the
@@ -1941,7 +1898,7 @@ async fn migrate(
     database: Option<&str>,
     dry_run: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut bound = project_bindings(&ctx.config, DatabaseEngine::Sqlite);
+    let mut bound = project_bindings(&ctx.config, DatabaseEngine::Sql);
     if let Some(database) = database {
         let bindings = bound.remove(database).ok_or_else(|| {
             format!("No environment of this project binds database '{database}'.")
@@ -1959,7 +1916,7 @@ async fn migrate(
         let app = if full {
             None
         } else {
-            let deployable = binding_envs(&ctx.config, &database, DatabaseEngine::Sqlite)
+            let deployable = binding_envs(&ctx.config, &database, DatabaseEngine::Sql)
                 .into_iter()
                 .map(|env| tako_core::deployment_app_id(&owner, env))
                 .find(|app| {
@@ -2201,7 +2158,7 @@ fn reset_local(
     let path = crate::local_databases::database_path(&project_dir, name);
     confirm(
         &format!("Reset the local database {name}?"),
-        "Every table in it is dropped; then the development migrations run again.",
+        "Reset drops every table and reapplies the development migrations.",
         yes,
     )?;
     if output::is_dry_run() {
@@ -2250,7 +2207,7 @@ async fn reset(
             std::slice::from_ref(&record),
             ctx.needs_replay,
             ctx.needs_workflows,
-            DatabaseEngine::Sqlite,
+            DatabaseEngine::Sql,
         )
         .get(name)
         .is_some_and(|db| db.environments.contains("production"))
@@ -2262,7 +2219,7 @@ async fn reset(
     }
     confirm(
         &format!("Reset {name} on {}?", home.name),
-        "Every table in it is deleted; then this project's migrations run again. A snapshot of the current contents is taken first when backups are configured.",
+        "Reset deletes every table and reapplies this project's migrations, even if the backup fails. Export the current data first if you need to keep it.",
         yes,
     )?;
     if output::is_dry_run() {
@@ -2274,7 +2231,7 @@ async fn reset(
     // The project's migrations for this database are applied to the empty
     // one before it replaces the current contents.
     let owner = migration_owner(ctx)?;
-    let bindings = project_bindings(&ctx.config, DatabaseEngine::Sqlite)
+    let bindings = project_bindings(&ctx.config, DatabaseEngine::Sql)
         .remove(name)
         .unwrap_or_default();
     let selected = crate::database_migrations::by_database(
@@ -2312,9 +2269,10 @@ async fn reset(
         .filter_map(|name| name.as_str().map(str::to_owned))
         .collect();
     if output::is_json() {
-        return output::json_result(serde_json::json!({
+        let result = serde_json::json!({
             "ok": true, "command": "db", "reset": name, "applied": applied,
-        }));
+        });
+        return output::json_result(replacement_result(result, &reset));
     }
     if !applied.is_empty() {
         output::info(&format!("Applied {}", applied.join(", ")));
@@ -2330,6 +2288,10 @@ pub(crate) fn unix_now() -> u64 {
 }
 
 fn format_time(unix: u64) -> String {
+    // The archive can confirm a revision before its metadata is published.
+    if unix == 0 {
+        return "time unknown".to_owned();
+    }
     static LOCAL_OFFSET: std::sync::OnceLock<time::UtcOffset> = std::sync::OnceLock::new();
     let offset = *LOCAL_OFFSET
         .get_or_init(|| time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC));
@@ -2354,7 +2316,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_describes_each_engines_backups() {
+    fn replacement_reports_backup_failures_in_json() {
+        let result = serde_json::json!({"ok": true, "reset": "shop"});
+        let response = serde_json::json!({"warnings": ["backup unavailable"]});
+        let reported = replacement_result(result.clone(), &response);
+        assert_eq!(reported["warnings"], response["warnings"]);
+        assert_eq!(reported["ok"], true);
+        assert_eq!(
+            replacement_result(result.clone(), &serde_json::json!({"warnings": []})),
+            result
+        );
+    }
+
+    #[test]
+    fn status_reports_the_latest_backup() {
+        assert_eq!(format_time(0), "time unknown");
         let mut backup = tako_core::DatabaseBackupStatus {
             bucket: "backups".into(),
             endpoint: String::new(),
@@ -2365,12 +2341,8 @@ mod tests {
             last_error: None,
         };
         assert_eq!(
-            backup_status_line(DatabaseEngine::Kv, &backup),
-            "Snapshots to backups · no snapshots yet"
-        );
-        assert!(
-            backup_status_line(DatabaseEngine::Sqlite, &backup)
-                .starts_with("Continuous backups to backups · not backed up yet")
+            backup_status_line(&backup),
+            "Backups to backups · not backed up yet"
         );
         backup.last_snapshot = Some(DatabaseSnapshot {
             id: "7".into(),
@@ -2379,12 +2351,13 @@ mod tests {
             full: true,
             stored_bytes: 1,
         });
-        let kv = backup_status_line(DatabaseEngine::Kv, &backup);
-        assert!(
-            kv.starts_with("Snapshots to backups · last snapshot "),
-            "{kv}"
+        assert_eq!(
+            backup_status_line(&backup),
+            format!(
+                "Backups to backups · latest backup {}",
+                format_time(1_800_000_000)
+            )
         );
-        assert!(!kv.contains("Continuous"), "{kv}");
     }
 
     #[test]
@@ -2435,7 +2408,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshots_are_read_from_the_storage_the_server_uses() {
+    fn backups_are_read_from_the_storage_the_server_uses() {
         let storages = || {
             vec![
                 ("production".to_owned(), storage("prod-backups")),
@@ -2443,20 +2416,19 @@ mod tests {
             ]
         };
         let source = |bucket: &str| Some(tako_core::BackupDestination::of(&storage(bucket)));
-        let chosen =
-            choose_snapshot_storage("shop", storages(), source("staging-backups")).unwrap();
+        let chosen = choose_backup_storage("shop", storages(), source("staging-backups")).unwrap();
         assert_eq!(chosen.bucket.as_deref(), Some("staging-backups"));
-        let error = choose_snapshot_storage("shop", storages(), source("elsewhere")).unwrap_err();
+        let error = choose_backup_storage("shop", storages(), source("elsewhere")).unwrap_err();
         assert!(error.contains("no environment that binds it"), "{error}");
         // Without the server, the environments must agree.
-        let error = choose_snapshot_storage("shop", storages(), None).unwrap_err();
+        let error = choose_backup_storage("shop", storages(), None).unwrap_err();
         assert!(error.contains("production, staging"), "{error}");
         let agreed = vec![
             ("production".to_owned(), storage("shared")),
             ("staging".to_owned(), storage("shared")),
         ];
-        assert!(choose_snapshot_storage("shop", agreed, None).is_ok());
-        assert!(choose_snapshot_storage("shop", Vec::new(), None).is_err());
+        assert!(choose_backup_storage("shop", agreed, None).is_ok());
+        assert!(choose_backup_storage("shop", Vec::new(), None).is_err());
         // The same bucket and endpoint in another region, or addressed
         // another way, is another location.
         let mut regional = storage("shared");
@@ -2468,14 +2440,14 @@ mod tests {
             ("staging".to_owned(), regional.clone()),
             ("preview".to_owned(), path_style),
         ];
-        let chosen = choose_snapshot_storage(
+        let chosen = choose_backup_storage(
             "shop",
             differing.clone(),
             Some(tako_core::BackupDestination::of(&regional)),
         )
         .unwrap();
         assert_eq!(chosen.region.as_deref(), Some("eu-west-1"));
-        assert!(choose_snapshot_storage("shop", differing, None).is_err());
+        assert!(choose_backup_storage("shop", differing, None).is_err());
     }
 
     #[test]
@@ -2550,14 +2522,14 @@ mod tests {
             "name = \"shop\"\n[envs.development]\ndb = { main = \"local\" }\n[envs.production]\nroute = \"a.example.com\"\ndb = { main = \"shop\", events = \"shop\" }\n[envs.staging]\nroute = \"b.example.com\"\ndb = { main = \"shop_staging\" }\n",
         )
         .unwrap();
-        let bound = project_bindings(&config, DatabaseEngine::Sqlite);
+        let bound = project_bindings(&config, DatabaseEngine::Sql);
         assert_eq!(
             bound["shop"],
             BTreeSet::from(["events".to_owned(), "main".to_owned()])
         );
         assert!(bound.contains_key("shop_staging") && !bound.contains_key("local"));
         assert_eq!(
-            binding_envs(&config, "shop", DatabaseEngine::Sqlite),
+            binding_envs(&config, "shop", DatabaseEngine::Sql),
             ["production"]
         );
     }
@@ -2570,12 +2542,12 @@ mod tests {
         .unwrap();
         let stores = project_bindings(&config, DatabaseEngine::Kv);
         assert_eq!(stores.keys().collect::<Vec<_>>(), ["sessions"]);
-        assert!(!project_bindings(&config, DatabaseEngine::Sqlite).contains_key("sessions"));
+        assert!(!project_bindings(&config, DatabaseEngine::Sql).contains_key("sessions"));
         assert_eq!(
             binding_envs(&config, "sessions", DatabaseEngine::Kv),
             ["production", "staging"]
         );
-        assert!(binding_envs(&config, "sessions", DatabaseEngine::Sqlite).is_empty());
+        assert!(binding_envs(&config, "sessions", DatabaseEngine::Sql).is_empty());
         assert_eq!(command_name(DatabaseEngine::Kv), "kv");
     }
 
@@ -2606,7 +2578,7 @@ channels.db = "local"
             server: "edge".into(),
             generation: "g".into(),
             created_at_unix_secs: 0,
-            engine: DatabaseEngine::Sqlite,
+            engine: DatabaseEngine::Sql,
             channel_owner: owner.map(str::to_owned),
             workflows_owner: None,
         };
@@ -2615,20 +2587,13 @@ channels.db = "local"
             record("generated", Some("shop/staging")),
             record("retired", Some("shop/production")),
         ];
-        let users = database_users(
-            &config,
-            network,
-            &records,
-            true,
-            false,
-            DatabaseEngine::Sqlite,
-        );
+        let users = database_users(&config, network, &records, true, false, DatabaseEngine::Sql);
         assert_eq!(users.len(), 2);
         for (db, env) in [("events", "production"), ("generated", "staging")] {
             assert_eq!(users[db].environments, BTreeSet::from([env]));
             assert_eq!(users[db].channel_replay, BTreeSet::from([env]));
         }
-        assert!(project_bindings(&config, DatabaseEngine::Sqlite).is_empty());
+        assert!(project_bindings(&config, DatabaseEngine::Sql).is_empty());
         assert!(
             check_service_delete(&config, network, &records[0], true, false)
                 .unwrap_err()
@@ -2655,7 +2620,7 @@ channels.db = "local"
             std::slice::from_ref(&runs),
             false,
             true,
-            DatabaseEngine::Sqlite,
+            DatabaseEngine::Sql,
         );
         assert_eq!(users["runs"].workflows, BTreeSet::from(["staging"]));
         assert!(

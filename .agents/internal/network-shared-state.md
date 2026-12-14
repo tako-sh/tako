@@ -164,7 +164,7 @@ complete. Commit and push each coherent milestone to the same branch.
   automatic compaction remains outside this version.
 - The real HTTPS integration test runs separate CLI processes for enrollment,
   permission checks, independent secret edits, lost responses, pending deletions,
-  new worktrees, and revocation. A SQLite-backed Corrosion transport test exercises
+  new worktrees, and revocation. A Corrosion transport test exercises
   pagination, idempotent writes, conflicting payloads, and corrupt records.
 
 ## Verification findings
@@ -180,7 +180,7 @@ complete. Commit and push each coherent milestone to the same branch.
   concurrent publication can change secrets or remove credentials after preflight.
   Scoped clients continue to inherit server-provisioned administrative bindings.
 - A real two-agent Corrosion test caught the required default on non-null payload
-  columns, which ordinary SQLite accepts without a default. The corrected schemas
+  columns. The corrected schemas
   load and preserve independent records and conflicting operation variants.
 - Local verification passes network, CLI, native management, website, and live
   Corrosion checks. Full deployment verification reached native enrollment but

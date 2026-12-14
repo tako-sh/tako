@@ -1,4 +1,5 @@
 use super::*;
+use crate::testing::TestSql;
 
 fn migration(name: &str, sql: &str) -> Migration {
     Migration {
@@ -9,20 +10,20 @@ fn migration(name: &str, sql: &str) -> Migration {
 
 fn database() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db.sqlite");
+    let path = crate::local_database_path(dir.path(), "db");
     (dir, path)
 }
 
 fn tables(path: &Path) -> Vec<String> {
-    let conn = rusqlite::Connection::open(path).unwrap();
-    let mut statement = conn
-        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
-        .unwrap();
-    statement
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
+    let conn = TestSql::open(path).unwrap();
+    conn.query(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' ORDER BY name",
+        (),
+    )
+    .unwrap()
+    .into_iter()
+    .map(|row| row.get(0).unwrap())
+    .collect()
 }
 
 #[test]
@@ -42,9 +43,9 @@ fn names_need_an_order_number() {
 }
 
 #[test]
-fn previews_create_no_file() {
+fn previews_create_no_database() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("data").join("shop.sqlite");
+    let path = crate::local_database_path(&dir.path().join("data"), "shop");
     let migrations = [
         migration("0002_items.sql", "SELECT 1;"),
         migration("0001_users.sql", "SELECT 1;"),
@@ -75,9 +76,11 @@ fn applies_pending_migrations_in_order_once() {
     assert_eq!(report.applied, ["0001_users.sql", "0002_items.sql"]);
     let again = migrate_file(&path, "shop", &migrations, false).unwrap();
     assert!(again.applied.is_empty(), "each migration runs once");
-    let conn = rusqlite::Connection::open(&path).unwrap();
+    let conn = TestSql::open(&path).unwrap();
     let users: i64 = conn
-        .query_row("SELECT count(*) FROM users", [], |row| row.get(0))
+        .query_row("SELECT count(*) FROM users", ())
+        .unwrap()
+        .get(0)
         .unwrap();
     assert_eq!(users, 1);
 }
@@ -239,6 +242,9 @@ fn migrations_may_not_control_their_transaction() {
         "CREATE TABLE a (x); END;",
         "CREATE TABLE a (x); ROLLBACK;",
         "BEGIN; CREATE TABLE a (x);",
+        "CREATE TABLE a (x); SAVEPOINT s;",
+        "CREATE TABLE a (x); RELEASE s;",
+        "CREATE TABLE a (x); ROLLBACK TO s;",
     ] {
         let (_dir, path) = database();
         let error =
@@ -251,19 +257,6 @@ fn migrations_may_not_control_their_transaction() {
         let tables = tables(&path);
         assert!(!tables.contains(&"a".to_owned()), "{sql}: {tables:?}");
     }
-    // Savepoints nest inside the migration's transaction.
-    let (_dir, path) = database();
-    let report = migrate_file(
-        &path,
-        "shop",
-        &[migration(
-            "0001_savepoint.sql",
-            "SAVEPOINT s; CREATE TABLE a (x); RELEASE s;",
-        )],
-        false,
-    )
-    .unwrap();
-    assert_eq!(report.applied, ["0001_savepoint.sql"]);
 }
 
 #[test]
@@ -275,7 +268,7 @@ fn migrations_can_rebuild_referenced_tables_but_not_break_references() {
          CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id));
          INSERT INTO users VALUES (1); INSERT INTO posts VALUES (1, 1);",
     );
-    // The 12-step rebuild from https://sqlite.org/lang_altertable.html.
+    // Rebuild the parent table while preserving references from its children.
     let rebuild = migration(
         "0002_rebuild_users.sql",
         "CREATE TABLE users_new (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '');
@@ -290,9 +283,11 @@ fn migrations_can_rebuild_referenced_tables_but_not_break_references() {
     let error = migrate_file(&path, "shop", &[initial, rebuild, broken], false).unwrap_err();
     assert!(error.contains("break foreign keys"), "{error}");
     assert!(error.contains("`posts`"), "{error}");
-    let conn = rusqlite::Connection::open(&path).unwrap();
+    let conn = TestSql::open(&path).unwrap();
     let users: i64 = conn
-        .query_row("SELECT count(*) FROM users", [], |row| row.get(0))
+        .query_row("SELECT count(*) FROM users", ())
+        .unwrap()
+        .get(0)
         .unwrap();
     assert_eq!(users, 1, "the breaking migration rolled back");
 }

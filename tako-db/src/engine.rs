@@ -1,65 +1,27 @@
-//! The SQLite engine behind Tako databases.
-//!
-//! Everything that depends on `rusqlite` lives in this module. The protocol
-//! layer only sees [`Connection`] and protocol values, so the engine can be
-//! replaced without touching streams, batons, or HTTP handling.
+//! Each primary is a native encrypted Limebase database. The host lends
+//! Hrana sessions to streams and bounds their output across all databases.
 
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
-use fallible_iterator::FallibleIterator as _;
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::limits::Limit;
-use rusqlite::types::{ToSql, ToSqlOutput, ValueRef};
-use rusqlite::{OpenFlags, ffi};
+use limebase::Database;
+use limebase::sql::{Engine, QueryLimits, ResultRows, Session, proto as hrana};
+use parking_lot::Mutex;
+use turso_parser::{ast::Stmt, parser::Parser};
 
 use crate::proto::{Col, DescribeParam, DescribeResult, Error, NamedArg, StmtResult, Value};
 use crate::response_budget::{Budget, col_size, escaped_len};
 
-/// How often (in virtual machine instructions) the statement deadline is checked.
-const PROGRESS_INTERVAL: i32 = 1_000;
-/// Prepared statements kept per connection; ORMs repeat a small set of queries.
-const STATEMENT_CACHE: usize = 32;
-/// Longer statements are prepared without the cache, so its texts take at
-/// most 128 KiB per connection, well under SQLite's own page cache; open
-/// connections are bounded by the host's stream and pool limits.
-const MAX_CACHED_SQL_BYTES: usize = 4 * 1024;
-
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
-    /// How long a statement waits for another connection's write lock.
     pub busy_timeout: Duration,
-    /// The longest a single statement may run, including reading its rows.
     pub statement_timeout: Duration,
-    /// `PRAGMA synchronous` for client connections (`FULL` or `NORMAL`).
-    pub synchronous: Synchronous,
-    /// The largest string, blob, or row a statement may produce. Larger
-    /// values fail with `SQLITE_TOOBIG` instead of being copied.
     pub max_value_bytes: usize,
-    /// Page cache each connection may keep (`PRAGMA cache_size`). Every
-    /// stream holds a connection, so this bounds what thousands of them
-    /// retain; apps cannot raise it.
-    pub cache_bytes: usize,
-}
-
-/// Caps the memory SQLite uses across every connection in this process:
-/// past `bytes`, page caches reuse their pages instead of growing. It is
-/// process-wide, so the last host created sets it.
-pub fn set_soft_heap_limit(bytes: usize) {
-    let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
-    // SAFETY: sqlite3_soft_heap_limit64 takes a plain integer and is safe
-    // to call at any time from any thread.
-    unsafe {
-        ffi::sqlite3_soft_heap_limit64(bytes);
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Synchronous {
-    Normal,
-    Full,
 }
 
 impl Default for EngineConfig {
@@ -67,386 +29,226 @@ impl Default for EngineConfig {
         Self {
             busy_timeout: Duration::from_secs(5),
             statement_timeout: Duration::from_secs(30),
-            synchronous: Synchronous::Full,
-            // No larger value fits in a response.
             max_value_bytes: 64 * 1024 * 1024,
-            cache_bytes: 1024 * 1024,
         }
     }
 }
 
-/// Positional or named statement arguments.
 pub enum Args<'a> {
     Positional(&'a [Value]),
     Named(&'a [NamedArg]),
 }
 
-/// Returns the storage path for a named local database within `directory`.
+// Native commits run on a runtime that outlives individual host requests.
+// The synchronous host already dispatches SQL work to blocking threads.
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
+    static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("tako-sql")
+            .enable_all()
+            .build()
+            .expect("start Limebase runtime")
+    });
+    let _guard = RUNTIME.enter();
+    futures_executor::block_on(future)
+}
+
 pub fn local_database_path(directory: &Path, name: &str) -> PathBuf {
-    directory.join(format!("{name}.sqlite"))
+    directory.join(format!("{name}.limebase"))
 }
 
-/// Empties a database in place: drops every table, view, and trigger and
-/// resets `user_version`. Connections other processes hold stay valid and
-/// see the new, empty schema.
-pub fn reset_database_file(path: &Path) -> Result<(), String> {
-    let mut conn = rusqlite::Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_EXRESCODE,
-    )
-    .map_err(|e| e.to_string())?;
-    conn.busy_timeout(Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
-    conn.execute_batch("PRAGMA foreign_keys = OFF")
-        .map_err(|e| e.to_string())?;
-    let objects = |conn: &rusqlite::Connection,
-                   filter: &str|
-     -> Result<Vec<(String, String)>, String> {
-        let mut statement = conn
-            .prepare(&format!(
-                "SELECT type, name FROM sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND {filter}"
-            ))
-            .map_err(|e| e.to_string())?;
-        statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|e| e.to_string())?
-            .collect::<Result<_, _>>()
-            .map_err(|e| e.to_string())
-    };
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    // Virtual tables first: dropping one drops its shadow tables.
-    for filter in [
-        "type IN ('view', 'trigger')",
-        "type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'",
-        "type = 'table'",
-    ] {
-        for (kind, name) in objects(&tx, filter)? {
-            let kind = kind.to_uppercase();
-            let quoted = name.replace('"', "\"\"");
-            tx.execute_batch(&format!("DROP {kind} IF EXISTS \"{quoted}\""))
-                .map_err(|e| format!("drop {name}: {e}"))?;
-        }
-    }
-    let sequence: bool = tx
-        .query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name = 'sqlite_sequence'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map(|count| count > 0)
-        .map_err(|e| e.to_string())?;
-    if sequence {
-        tx.execute_batch("DELETE FROM sqlite_sequence")
-            .map_err(|e| e.to_string())?;
-    }
-    tx.execute_batch("PRAGMA user_version = 0")
-        .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
-    // Returns the freed pages; other readers may delay it, which is harmless.
-    let _ = conn.execute_batch("VACUUM");
-    Ok(())
-}
-
-/// Creates an empty database in WAL mode. Fails if the file already exists.
 pub fn create_database(path: &Path) -> Result<(), String> {
-    if path.exists() {
-        return Err(format!("{} already exists", path.display()));
-    }
-    let conn = rusqlite::Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_EXRESCODE,
-    )
-    .map_err(|e| e.to_string())?;
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-        .map_err(|e| e.to_string())?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        return Err(format!("database refused WAL mode ({mode})"));
-    }
-    conn.execute_batch("PRAGMA user_version = 0")
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).map_err(|e| e.to_string())?;
+    create_with_key(path, key)
 }
 
-/// Checks that a file is a SQLite database that passes `PRAGMA integrity_check`,
-/// and switches it to WAL mode so it can be served.
-pub fn verify_database(path: &Path) -> Result<(), String> {
-    let conn = rusqlite::Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_EXRESCODE,
-    )
-    .map_err(|e| e.to_string())?;
-    let _ = conn.set_db_config(
-        rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA,
-        false,
-    );
-    let result: String = conn
-        .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
-        .map_err(|e| format!("not a readable SQLite database: {e}"))?;
-    if result != "ok" {
-        return Err(format!("integrity check failed: {result}"));
-    }
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-        .map_err(|e| e.to_string())?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        return Err(format!("database refused WAL mode ({mode})"));
+pub fn create_with_key(path: &Path, key: [u8; 32]) -> Result<(), String> {
+    fs::create_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let result = (|| -> anyhow::Result<()> {
+        let mut options = File::options();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options
+            .write(true)
+            .create_new(true)
+            .open(path.join(".key"))?;
+        file.write_all(&key)?;
+        file.sync_all()?;
+        block_on(Database::open_local(path.join("data"), key))?;
+        File::open(path)?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_dir_all(path);
+        return Err(e.to_string());
     }
     Ok(())
 }
 
-/// Replaces the database at `path` with the verified file `replacement`.
-///
-/// The caller must hold the database paused, with every connection in every
-/// process closed. The current file is kept as `previous` (a hard link) until
-/// the next replacement. The write-ahead log is checkpointed first, so a crash
-/// at any step leaves either the old or the new database complete.
-pub fn replace_database(path: &Path, replacement: &Path, previous: &Path) -> Result<(), String> {
-    if path.exists() {
-        let conn = rusqlite::Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_EXRESCODE,
-        )
-        .map_err(|e| e.to_string())?;
-        let (busy, _, _): (i64, i64, i64) = conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .map_err(|e| format!("checkpoint before replacing: {e}"))?;
-        if busy != 0 {
-            return Err("the database is still in use; cannot replace it".into());
-        }
-        drop(conn);
-        let _ = std::fs::remove_file(previous);
-        std::fs::hard_link(path, previous)
-            .map_err(|e| format!("keep the previous database: {e}"))?;
-    }
-    std::fs::rename(replacement, path).map_err(|e| format!("replace the database: {e}"))?;
-    for suffix in ["-wal", "-shm"] {
-        let mut sidecar = path.as_os_str().to_owned();
-        sidecar.push(suffix);
-        match std::fs::remove_file(&sidecar) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("remove stale {suffix} file: {error}")),
-        }
-    }
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = std::fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-    Ok(())
-}
-
-/// Writes a compact, transactionally consistent copy of `source` to `dest`
-/// with `VACUUM INTO`, then verifies the copy. `dest` must not exist.
-pub fn snapshot_database(source: &Path, dest: &Path, busy_timeout: Duration) -> Result<(), String> {
-    if dest.exists() {
-        return Err(format!("{} already exists", dest.display()));
-    }
-    let conn = rusqlite::Connection::open_with_flags(
-        source,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_EXRESCODE,
-    )
-    .map_err(|e| e.to_string())?;
-    conn.busy_timeout(busy_timeout).map_err(|e| e.to_string())?;
-    let _ = conn.set_db_config(
-        rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA,
-        false,
-    );
-    let dest_text = dest
-        .to_str()
-        .ok_or_else(|| "snapshot path is not UTF-8".to_string())?;
-    conn.execute("VACUUM main INTO ?1", [dest_text])
-        .map_err(|e| e.to_string())?;
-    drop(conn);
-    let copy = rusqlite::Connection::open_with_flags(
-        dest,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_EXRESCODE,
-    )
-    .map_err(|e| e.to_string())?;
-    let result: String = copy
-        .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
-        .map_err(|e| e.to_string())?;
-    if result != "ok" {
-        return Err(format!("snapshot integrity check failed: {result}"));
-    }
-    Ok(())
-}
-
-/// A client connection: one SQLite connection hardened for untrusted SQL.
-pub struct Connection {
-    conn: rusqlite::Connection,
-    epoch: Instant,
-    /// Deadline in nanoseconds since `epoch`; zero means none.
-    deadline: Arc<AtomicU64>,
-    /// Set when a statement changed session state that outlives a stream.
-    dirty: Arc<AtomicBool>,
-    /// Whether statements may begin or end transactions; see
-    /// [`Connection::sequence_in_transaction`].
-    transactions: Arc<TransactionControl>,
-    /// Set when a statement changed the database: rows (including through
-    /// triggers) or the schema and settings. Reads, no-op writes and empty
-    /// transactions leave it clear, so a database that is only polled stays
-    /// idle for backups. Cleared by `take_wrote`.
-    wrote: bool,
-    /// Whether a statement of the open transaction changed the database. Its
-    /// `COMMIT` sets `wrote` again, so a snapshot taken between a write and
-    /// the commit cannot lose the write.
-    transaction_wrote: bool,
-    statement_timeout: Duration,
-    /// Whether a statement inserted a row with a given rowid; see
-    /// [`RowidWatch`].
-    rowids: Arc<RowidWatch>,
-}
-
-/// Watches inserts for one rowid. An insert whose rowid equals the previous
-/// `last_insert_rowid` leaves that value unchanged, and so does one into a
-/// `WITHOUT ROWID` table, which reports no rowid at all; SQLite's update
-/// hook runs only for the first, so it tells them apart.
-/// Triggers can insert too, so only an insert into the statement's own
-/// target counts; whether one happened is all that is kept, however many
-/// rows the statement writes.
+// Limebase holds an exclusive directory lock. Share the primary across all
+// streams, migrations and backups, without keeping paused databases alive.
 #[derive(Default)]
-struct RowidWatch {
-    rowid: AtomicI64,
-    target: parking_lot::Mutex<Option<String>>,
-    hit: AtomicBool,
+struct Generation {
+    database: Weak<Database>,
+    failed: Arc<AtomicBool>,
+}
+type Primary = Mutex<Generation>;
+static DATABASES: LazyLock<Mutex<HashMap<PathBuf, Arc<Primary>>>> = LazyLock::new(Default::default);
+
+pub fn native_database(path: &Path) -> anyhow::Result<Arc<Database>> {
+    open_primary(path, EngineConfig::default().busy_timeout).map(|(db, _)| db)
+}
+
+fn open_primary(
+    path: &Path,
+    timeout: Duration,
+) -> anyhow::Result<(Arc<Database>, Arc<AtomicBool>)> {
+    let path = path.canonicalize()?;
+    let slot = {
+        let mut handles = DATABASES.lock();
+        if let Some(slot) = handles.get(&path) {
+            slot.clone()
+        } else {
+            handles.retain(|_, slot| {
+                Arc::strong_count(slot) > 1
+                    || slot
+                        .try_lock()
+                        .is_none_or(|g| g.database.strong_count() > 0)
+            });
+            handles.entry(path.clone()).or_default().clone()
+        }
+    };
+    let mut generation = slot.lock();
+    if let Some(db) = generation.database.upgrade() {
+        anyhow::ensure!(
+            !generation.failed.load(Ordering::Acquire),
+            "database is draining after an uncertain commit"
+        );
+        return Ok((db, generation.failed.clone()));
+    }
+    let key = fs::read(path.join(".key"))?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid database key"))?;
+    let directory = path.join("data");
+    anyhow::ensure!(
+        directory.join("main.db").is_file(),
+        "missing Limebase database"
+    );
+    let start = Instant::now();
+    let db = loop {
+        match block_on(Database::open_local(&directory, key)) {
+            Ok(db) => break Arc::new(db),
+            Err(limebase::Error::Io(e))
+                if e.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < timeout =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    generation.database = Arc::downgrade(&db);
+    generation.failed = Arc::default();
+    Ok((db, generation.failed.clone()))
+}
+
+pub fn reset_database_file(path: &Path) -> Result<(), String> {
+    let db = native_database(path).map_err(|e| e.to_string())?;
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let key = fs::read(path.join(".key"))
+        .map_err(|e| e.to_string())?
+        .try_into()
+        .map_err(|_| "invalid database key")?;
+    block_on(async {
+        drop(Database::open_local(temp.path(), key).await?);
+        db.import(temp.path(), Some(key)).await
+    })
+    .map(drop)
+    .map_err(|e| e.to_string())
+}
+
+/// Install a restored primary with all requests paused. Keep the displaced
+/// directory so a failed install can be undone without rewriting the data.
+pub fn replace_database(path: &Path, replacement: &Path, previous: &Path) -> Result<(), String> {
+    fn swap(path: &Path, replacement: &Path, previous: &Path) -> anyhow::Result<()> {
+        drop(native_database(replacement)?);
+        if previous.try_exists()? {
+            fs::remove_dir_all(previous)?;
+        }
+        // Place both generations under one parent, then switch them with
+        // one filesystem operation. The live path always names a primary.
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        fs::rename(replacement, previous)?;
+        renameat_with(CWD, path, CWD, previous, RenameFlags::EXCHANGE)?;
+        if let Some(parent) = path.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    }
+    swap(path, replacement, previous).map_err(|e| e.to_string())
+}
+
+pub fn snapshot_database(source: &Path, dest: &Path, busy: Duration) -> Result<(), String> {
+    let (db, _) = open_primary(source, busy).map_err(|e| e.to_string())?;
+    block_on(db.dump(dest)).map(drop).map_err(|e| e.to_string())
+}
+
+pub struct Connection {
+    session: Session,
+    engine: Engine,
+    // Drop after the engine and session so the registry has a live owner
+    // while either can access the underlying primary.
+    _primary: Arc<Database>,
+    failed: Arc<AtomicBool>,
+    busy_timeout: Duration,
+    dirty: bool,
+    wrote: bool,
 }
 
 impl Connection {
     pub fn open(path: &Path, config: &EngineConfig) -> Result<Self, Error> {
-        let mut conn = rusqlite::Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_EXRESCODE,
-        )
-        .map_err(map_error)?;
-        use rusqlite::config::DbConfig;
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
-            .map_err(map_error)?;
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
-            .map_err(map_error)?;
-        // VACUUM attaches one temporary database; nothing else may be attached.
-        conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 1)
-            .map_err(map_error)?;
-        conn.set_limit(
-            Limit::SQLITE_LIMIT_LENGTH,
-            i32::try_from(config.max_value_bytes).unwrap_or(i32::MAX),
-        )
-        .map_err(map_error)?;
-        conn.busy_timeout(config.busy_timeout).map_err(map_error)?;
-        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
-        let synchronous = match config.synchronous {
-            Synchronous::Normal => "NORMAL",
-            Synchronous::Full => "FULL",
-        };
-        // A negative cache_size is in KiB.
-        let cache_kib = (config.cache_bytes / 1024).max(1);
-        conn.execute_batch(&format!(
-            "PRAGMA synchronous = {synchronous}; PRAGMA foreign_keys = ON; PRAGMA cache_size = -{cache_kib};"
-        ))
-        .map_err(map_error)?;
-
-        let dirty = Arc::new(AtomicBool::new(false));
-        let transactions = Arc::new(TransactionControl::default());
-        let authorizer_dirty = dirty.clone();
-        let authorizer_transactions = transactions.clone();
-        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
-            if matches!(ctx.action, AuthAction::Transaction { .. })
-                && authorizer_transactions.forbidden.load(Ordering::Relaxed)
-            {
-                authorizer_transactions
-                    .refused
-                    .store(true, Ordering::Relaxed);
-                return Authorization::Deny;
-            }
-            authorize(&ctx.action, &authorizer_dirty)
-        }))
-        .map_err(map_error)?;
-
-        let epoch = Instant::now();
-        let deadline = Arc::new(AtomicU64::new(0));
-        let progress_deadline = deadline.clone();
-        conn.progress_handler(
-            PROGRESS_INTERVAL,
-            Some(move || {
-                let deadline = progress_deadline.load(Ordering::Relaxed);
-                deadline != 0 && epoch.elapsed().as_nanos() as u64 > deadline
-            }),
-        )
-        .map_err(map_error)?;
-
-        let rowids = Arc::new(RowidWatch::default());
-        let hook_rowids = rowids.clone();
-        conn.update_hook(Some(
-            move |action: rusqlite::hooks::Action, _: &str, table: &str, rowid: i64| {
-                if action == rusqlite::hooks::Action::SQLITE_INSERT
-                    && !hook_rowids.hit.load(Ordering::Relaxed)
-                    && rowid == hook_rowids.rowid.load(Ordering::Relaxed)
-                    && hook_rowids
-                        .target
-                        .lock()
-                        .as_deref()
-                        .is_some_and(|target| target.eq_ignore_ascii_case(table))
-                {
-                    hook_rowids.hit.store(true, Ordering::Relaxed);
-                }
-            },
-        ))
-        .map_err(map_error)?;
-
-        Ok(Self {
-            conn,
-            epoch,
-            deadline,
-            dirty,
-            transactions,
-            wrote: false,
-            transaction_wrote: false,
+        let (primary, failed) = open_primary(path, config.busy_timeout).map_err(map_error)?;
+        let limits = QueryLimits {
             statement_timeout: config.statement_timeout,
-            rowids,
+            max_value_bytes: config.max_value_bytes,
+            max_row_bytes: config.max_value_bytes,
+            max_result_bytes: config.max_value_bytes,
+        };
+        let engine = Engine::new((*primary).clone().with_query_limits(limits));
+        let mut session = Session::default();
+        block_on(session.execute(&engine, hrana::Stmt::new("PRAGMA foreign_keys=ON", false)))
+            .map_err(map_error)?;
+        Ok(Self {
+            session,
+            engine,
+            _primary: primary,
+            failed,
+            busy_timeout: config.busy_timeout,
+            dirty: false,
+            wrote: false,
         })
     }
-
     pub fn is_autocommit(&self) -> bool {
-        self.conn.is_autocommit()
+        self.session.autocommit()
     }
-
-    /// Whether this connection carries session state (from a PRAGMA) that a
-    /// later stream must not inherit.
+    pub fn unavailable(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
     pub fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Relaxed)
+        self.dirty
     }
-
-    /// Whether a statement since the last call may have changed the database,
-    /// including one that then failed or was stopped early.
     pub fn take_wrote(&mut self) -> bool {
         std::mem::take(&mut self.wrote)
     }
-
-    /// Rolls back any open transaction.
     pub fn rollback(&mut self) {
-        if !self.conn.is_autocommit() {
-            let _ = self.conn.execute_batch("ROLLBACK");
+        if !self.is_autocommit() {
+            let _ = block_on(
+                self.session
+                    .execute(&self.engine, hrana::Stmt::new("ROLLBACK", false)),
+            );
         }
     }
-
     pub fn execute(
         &mut self,
         sql: &str,
@@ -458,7 +260,6 @@ impl Connection {
         let mut rows = Vec::new();
         let mut cols = Vec::new();
         let outcome = self.run(sql, args, want_rows, |event| match event {
-            // Charged before the names are copied, as rows are.
             Event::Begin(columns) => {
                 if !budget.charge(columns.encoded_size()) {
                     return Err(Error::new(
@@ -466,19 +267,18 @@ impl Connection {
                         "the statement's columns exceed the response size limit",
                     ));
                 }
-                cols = columns.to_cols();
+                cols = columns.into_cols();
                 Ok(())
             }
             Event::Row(row) => {
                 if want_rows {
-                    // Charged before the values are copied out of SQLite.
                     if !budget.charge(row.encoded_size()) {
                         return Err(Error::new(
                             "RESPONSE_TOO_LARGE",
                             "result exceeds the response size limit; use the cursor endpoint or LIMIT",
                         ));
                     }
-                    rows.push(row.to_values());
+                    rows.push(row.into_values());
                 }
                 Ok(())
             }
@@ -500,85 +300,71 @@ impl Connection {
         &mut self,
         sql: &str,
         args: &Args<'_>,
-        sink: impl FnMut(Event<'_>) -> Result<(), Error>,
+        sink: impl FnMut(Event) -> Result<(), Error>,
     ) -> Result<(u64, Option<i64>), Error> {
         let outcome = self.run(sql, args, true, sink)?;
         Ok((outcome.affected, outcome.last_insert_rowid))
     }
 
-    /// Runs [`Connection::sequence`] inside the caller's open transaction,
-    /// refusing `BEGIN`, `COMMIT`, `END`, and `ROLLBACK` when they are
-    /// prepared, before they can end it. Returns `Ok(false)` when a statement
-    /// was refused; the statements before it ran and remain uncommitted.
     pub(crate) fn sequence_in_transaction(&mut self, sql: &str) -> Result<bool, Error> {
-        self.transactions.forbidden.store(true, Ordering::Relaxed);
-        self.transactions.refused.store(false, Ordering::Relaxed);
-        let result = self.sequence(sql);
-        self.transactions.forbidden.store(false, Ordering::Relaxed);
-        let refused = self.transactions.refused.swap(false, Ordering::Relaxed);
-        match result {
-            Err(_) if refused => Ok(false),
-            Err(error) => Err(error),
-            Ok(()) => Ok(true),
-        }
+        self.script(sql, true)
     }
 
-    /// Executes semicolon-separated statements, discarding rows, and stops at
-    /// the first failure. The statements share one time limit, so a long
-    /// script cannot hold the connection for the limit once per statement.
     pub fn sequence(&mut self, sql: &str) -> Result<(), Error> {
-        let mut wrote = false;
-        let mut batch = rusqlite::Batch::new(&self.conn, sql);
-        self.arm_deadline();
-        loop {
-            let next = batch.next();
-            let result = match next {
-                Ok(Some(mut stmt)) => {
-                    wrote |= !stmt.readonly();
-                    let in_transaction = !self.conn.is_autocommit();
-                    let mut rows = stmt.raw_query();
-                    let result = loop {
-                        match rows.next() {
-                            Ok(Some(_)) => continue,
-                            Ok(None) => break Ok(true),
-                            Err(error) => break Err(error),
-                        }
-                    };
-                    drop(rows);
-                    wrote |= in_transaction && self.conn.is_autocommit();
-                    result
-                }
-                Ok(None) => Ok(false),
-                Err(error) => Err(error),
-            };
-            self.wrote |= wrote;
-            match result {
-                Ok(true) => continue,
-                Ok(false) => {
-                    self.disarm_deadline();
-                    return Ok(());
-                }
-                Err(error) => {
-                    self.disarm_deadline();
-                    return Err(self.map_run_error(error));
-                }
-            }
-        }
+        self.script(sql, false).map(|_| ())
     }
 
-    /// Describes a statement, charging its columns and parameters to
-    /// `budget` before they are copied.
+    fn script(&mut self, sql: &str, in_migration: bool) -> Result<bool, Error> {
+        let mut parser = Parser::new(sql.as_bytes());
+        let mut start = 0;
+        let began = Instant::now();
+        while let Some(cmd) = parser.next_cmd().map_err(parse_error)? {
+            if in_migration
+                && matches!(
+                    cmd.stmt(),
+                    Stmt::Begin { .. }
+                        | Stmt::Commit { .. }
+                        | Stmt::Rollback { .. }
+                        | Stmt::Savepoint { .. }
+                        | Stmt::Release { .. }
+                )
+            {
+                return Ok(false);
+            }
+            self.check_time(began)?;
+            let end = parser.offset();
+            self.run(&sql[start..end], &Args::Positional(&[]), false, |_| Ok(()))?;
+            start = end;
+        }
+        Ok(true)
+    }
+
+    fn check_time(&self, start: Instant) -> Result<(), Error> {
+        let limit = self.engine.query_limits().statement_timeout;
+        if !limit.is_zero() && start.elapsed() >= limit {
+            return Err(Error::new(
+                "SQLITE_INTERRUPT",
+                "SQL statement deadline exceeded",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn describe(&mut self, sql: &str, budget: &mut Budget) -> Result<DescribeResult, Error> {
-        check_not_empty(sql)?;
-        let (mut cached, mut fresh) = (None, None);
-        // Preparing a large statement can take long too.
-        self.arm_deadline();
-        let prepared = prepare(&self.conn, sql, &mut cached, &mut fresh);
-        self.disarm_deadline();
-        let stmt = prepared.map_err(|error| self.map_timeout(error))?;
-        let size = columns_size(stmt)
-            + (1..=stmt.parameter_count())
-                .map(|index| 16 + stmt.parameter_name(index).map_or(4, escaped_len) + 2)
+        let start = Instant::now();
+        check_statement(sql)?;
+        self.check_time(start)?;
+        let result =
+            block_on(self.session.describe(&self.engine, sql.into())).map_err(map_error)?;
+        let size: usize = result
+            .cols
+            .iter()
+            .map(|col| col_size(Some(&col.name), col.decltype.as_deref()))
+            .sum::<usize>()
+            + result
+                .params
+                .iter()
+                .map(|p| 18 + p.name.as_deref().map_or(4, escaped_len))
                 .sum::<usize>();
         if !budget.charge(size) {
             return Err(Error::new(
@@ -586,19 +372,24 @@ impl Connection {
                 "the statement's description exceeds the response size limit",
             ));
         }
-        let params = (1..=stmt.parameter_count())
-            .map(|index| DescribeParam {
-                name: stmt
-                    .parameter_name(index)
-                    .filter(|name| !name.starts_with('?'))
-                    .map(str::to_owned),
-            })
-            .collect();
         Ok(DescribeResult {
-            params,
-            cols: columns(stmt),
-            is_explain: stmt.is_explain() != 0,
-            is_readonly: stmt.readonly(),
+            cols: result
+                .cols
+                .into_iter()
+                .map(|col| Col {
+                    name: Some(col.name),
+                    decltype: col.decltype,
+                })
+                .collect(),
+            params: result
+                .params
+                .into_iter()
+                .map(|p| DescribeParam {
+                    name: p.name.filter(|s| !s.starts_with('?')),
+                })
+                .collect(),
+            is_explain: result.is_explain,
+            is_readonly: result.is_readonly,
         })
     }
 
@@ -606,200 +397,173 @@ impl Connection {
         &mut self,
         sql: &str,
         args: &Args<'_>,
-        copy_rows: bool,
-        mut sink: impl FnMut(Event<'_>) -> Result<(), Error>,
+        want_rows: bool,
+        sink: impl FnMut(Event) -> Result<(), Error>,
     ) -> Result<Outcome, Error> {
-        check_not_empty(sql)?;
-        let before_changes = self.conn.total_changes();
-        let before_rowid = self.conn.last_insert_rowid();
-        self.rowids.rowid.store(before_rowid, Ordering::Relaxed);
-        *self.rowids.target.lock() = starts_with_insert(sql)
-            .then(|| insert_target(sql))
-            .flatten()
-            .map(str::to_owned);
-        self.rowids.hit.store(false, Ordering::Relaxed);
-        let in_transaction = !self.conn.is_autocommit();
-        let (mut cached, mut fresh) = (None, None);
-        // The time limit covers preparing the statement, which can take long
-        // for a large one, as well as running it.
-        self.arm_deadline();
-        let stmt = match prepare(&self.conn, sql, &mut cached, &mut fresh) {
-            Ok(stmt) => stmt,
-            Err(error) => {
-                self.disarm_deadline();
-                return Err(self.map_timeout(error));
-            }
-        };
-        if let Err(error) = bind(stmt, args) {
-            self.disarm_deadline();
-            return Err(error);
-        }
-        let readonly = stmt.readonly();
-        let inserts = !readonly && starts_with_insert(sql);
-        if let Err(error) = sink(Event::Begin(PendingColumns(stmt))) {
-            self.disarm_deadline();
-            return Err(error);
-        }
-        let width = stmt.column_count();
-
-        let mut count = 0u64;
-        let mut failure = None;
-        {
-            let mut rows = stmt.raw_query();
-            loop {
-                match rows.next() {
-                    Ok(Some(row)) => {
-                        count += 1;
-                        // Rows nobody reads are counted, not copied.
-                        if !copy_rows {
-                            continue;
-                        }
-                        // References into SQLite's row: the sink checks the
-                        // size before anything is copied.
-                        let mut values = Vec::with_capacity(width);
-                        for index in 0..width {
-                            match row.get_ref(index) {
-                                Ok(value) => values.push(value),
-                                Err(error) => {
-                                    failure = Some(map_error(error));
-                                    break;
-                                }
-                            }
-                        }
-                        if failure.is_some() {
-                            break;
-                        }
-                        if let Err(error) = sink(Event::Row(PendingRow(values))) {
-                            if error.code != STOP {
-                                failure = Some(error);
-                            }
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        failure = Some(self.map_timeout(error));
-                        break;
-                    }
+        let started = Instant::now();
+        let command = check_statement(sql)?;
+        self.dirty |= matches!(command.stmt(), Stmt::Pragma {name, body:Some(_)} if name.name.as_str().eq_ignore_ascii_case("foreign_keys"));
+        let writing_rows = matches!(
+            command.stmt(),
+            Stmt::Update(_) | Stmt::Insert { .. } | Stmt::Delete { .. }
+        );
+        self.check_time(started)?;
+        let bind = || {
+            let mut stmt = hrana::Stmt::new(sql, want_rows);
+            match args {
+                Args::Positional(values) => stmt.args = values.iter().map(to_hrana).collect(),
+                Args::Named(values) => {
+                    stmt.named_args = values
+                        .iter()
+                        .map(|arg| hrana::NamedArg {
+                            name: arg.name.clone(),
+                            value: to_hrana(&arg.value),
+                        })
+                        .collect()
                 }
             }
-        }
-        self.disarm_deadline();
-        // Reset the statement (returning a cached one to the cache) before
-        // reading the transaction state.
-        drop((cached, fresh));
-        // Counted after stepping, whether or not the statement then failed:
-        // RETURNING applies every change before its first row.
-        let modified = self.conn.total_changes() > before_changes
-            || (!readonly && !statement_verb(sql).is_some_and(changes_only_rows));
-        self.note_write(in_transaction, modified);
-        if let Some(error) = failure {
+            stmt
+        };
+        let mut output = Output {
+            sink,
+            writing_rows,
+            truncated: false,
+            began: false,
+            rows: 0,
+            error: None,
+        };
+        // Wait only before the first result and outside a transaction. Never
+        // replay a client's transaction, a partial cursor or an uncertain commit.
+        let autocommit = self.is_autocommit();
+        let mut delay = Duration::from_millis(1);
+        let result = loop {
+            let result = block_on(self.session.execute_to(&self.engine, bind(), &mut output))
+                .map_err(map_error);
+            let committed = self.session.take_committed_receipt().is_some();
+            self.wrote |= committed;
+            // An ambiguous flush leaves every session on this native primary
+            // unusable. Drain this generation and check the disk on reopen.
+            if matches!(&result, Err(e) if e.code == "COMMIT_OUTCOME_UNKNOWN") {
+                self.failed.store(true, Ordering::Release);
+                self.wrote = true;
+                break result;
+            }
+            if !autocommit
+                || committed
+                || output.began
+                || !self.is_autocommit()
+                || !matches!(&result, Err(e) if e.code=="SQLITE_BUSY")
+                || started.elapsed() >= self.busy_timeout
+            {
+                break result;
+            }
+            std::thread::sleep(delay.min(self.busy_timeout.saturating_sub(started.elapsed())));
+            delay = (delay * 2).min(Duration::from_millis(25));
+            self.check_time(started)?;
+        };
+        if let Some(error) = output.error {
+            if error.code == STOP {
+                return Ok(Outcome {
+                    rows: output.rows,
+                    affected: 0,
+                    last_insert_rowid: None,
+                });
+            }
             return Err(error);
         }
-
-        let changed = self.conn.total_changes() > before_changes;
-        let affected = if changed { self.conn.changes() } else { 0 };
-        let after_rowid = self.conn.last_insert_rowid();
-        // An unchanged rowid counts only when this statement inserted a row
-        // with it into its own target, not when it inserted into a WITHOUT
-        // ROWID table (whose trigger may insert elsewhere).
-        let reinserted = inserts && changed && self.rowids.hit.load(Ordering::Relaxed);
-        let last_insert_rowid = (after_rowid != before_rowid || reinserted).then_some(after_rowid);
+        let result = result?;
+        if !output.began {
+            (output.sink)(Event::Begin(PendingColumns(result.cols)))?;
+        }
         Ok(Outcome {
-            rows: count,
-            affected,
-            last_insert_rowid,
+            rows: output.rows,
+            affected: result.affected_row_count,
+            last_insert_rowid: result.last_insert_rowid,
         })
     }
+}
 
-    /// Records whether a statement changed the database. A transaction's
-    /// changes count again when it ends: COMMIT is read-only to SQLite, yet
-    /// it is what makes them durable. A rolled back one is counted too, which
-    /// costs at most one needless backup.
-    fn note_write(&mut self, in_transaction: bool, modified: bool) {
-        self.wrote |= modified;
-        if self.conn.is_autocommit() {
-            let ended = std::mem::take(&mut self.transaction_wrote);
-            self.wrote |= in_transaction && ended;
-        } else {
-            self.transaction_wrote |= modified;
+fn parse_error(e: impl std::fmt::Display) -> Error {
+    Error::new("SQL_PARSE_ERROR", e.to_string())
+}
+
+fn check_statement(sql: &str) -> Result<turso_parser::ast::Cmd, Error> {
+    let mut parser = Parser::new(sql.as_bytes());
+    let cmd = parser
+        .next_cmd()
+        .map_err(parse_error)?
+        .ok_or_else(|| parse_error("empty SQL statement"))?;
+    if parser.next_cmd().map_err(parse_error)?.is_some() {
+        return Err(Error::new(
+            "SQL_MANY_STATEMENTS",
+            "expected a single SQL statement",
+        ));
+    }
+    match cmd.stmt() {
+        Stmt::Attach { .. } | Stmt::Detach { .. } | Stmt::Vacuum { .. } => {
+            Err(Error::new("SQLITE_AUTH", "statement not allowed"))
         }
+        _ => Ok(cmd),
     }
+}
 
-    fn arm_deadline(&self) {
-        self.deadline.store(
-            (self.epoch.elapsed() + self.statement_timeout).as_nanos() as u64,
-            Ordering::Relaxed,
-        );
-    }
+struct Output<F> {
+    sink: F,
+    writing_rows: bool,
+    truncated: bool,
+    began: bool,
+    rows: u64,
+    error: Option<Error>,
+}
 
-    fn disarm_deadline(&self) {
-        self.deadline.store(0, Ordering::Relaxed);
-    }
-
-    fn map_run_error(&self, error: rusqlite::Error) -> Error {
-        self.map_timeout(error)
-    }
-
-    fn map_timeout(&self, error: rusqlite::Error) -> Error {
-        if let rusqlite::Error::SqliteFailure(failure, _) = &error
-            && failure.code == ffi::ErrorCode::OperationInterrupted
-        {
-            return Error {
-                message: format!(
-                    "statement exceeded the {}s time limit",
-                    self.statement_timeout.as_secs()
-                ),
-                code: "SQLITE_INTERRUPT".into(),
-                extended_code: None,
-            };
+impl<F: FnMut(Event) -> Result<(), Error>> Output<F> {
+    fn emit(&mut self, event: Event) -> anyhow::Result<()> {
+        if self.truncated {
+            return Ok(());
         }
-        map_error(error)
+        if let Err(err) = (self.sink)(event) {
+            // STOP is successful truncation by an administrator. Let Limebase
+            // finish RETURNING, since an error here would roll back the write.
+            if self.writing_rows && err.code == STOP {
+                self.truncated = true;
+                return Ok(());
+            }
+            self.error = Some(err);
+            anyhow::bail!("result consumer stopped");
+        }
+        Ok(())
     }
 }
-
-/// What a running statement produces: its columns first, then each row.
-pub enum Event<'a> {
-    Begin(PendingColumns<'a>),
-    Row(PendingRow<'a>),
-}
-
-/// A statement's columns as SQLite holds them. Like a row's, their size is
-/// known before their names are copied.
-pub struct PendingColumns<'a>(&'a rusqlite::Statement<'a>);
-
-impl PendingColumns<'_> {
-    /// The columns' JSON size, used for the response budget.
-    pub fn encoded_size(&self) -> usize {
-        columns_size(self.0)
+impl<F: FnMut(Event) -> Result<(), Error>> ResultRows for Output<F> {
+    fn streams_rows(&self) -> bool {
+        true
     }
-
-    pub fn to_cols(&self) -> Vec<Col> {
-        columns(self.0)
+    fn begin(&mut self, cols: &[hrana::Col]) -> anyhow::Result<()> {
+        self.began = true;
+        self.emit(Event::Begin(PendingColumns(cols.to_vec())))
     }
-}
-
-fn columns_size(stmt: &rusqlite::Statement<'_>) -> usize {
-    stmt.columns()
-        .map(|column| col_size(Some(column.name()), column.decl_type()))
-        .sum()
-}
-
-/// A row as SQLite holds it. Its size is known before its values are
-/// copied, so a sink can refuse it, or reserve memory for it, first.
-pub struct PendingRow<'a>(Vec<ValueRef<'a>>);
-
-impl PendingRow<'_> {
-    /// The row's JSON size, used for the response budget: an upper bound,
-    /// including the row's brackets and the comma after it.
-    pub fn encoded_size(&self) -> usize {
-        ROW_FRAMING + self.0.iter().copied().map(value_size).sum::<usize>()
-    }
-
-    pub fn to_values(&self) -> Vec<Value> {
-        self.0.iter().copied().map(from_sql).collect()
+    fn row(
+        &mut self,
+        row: hrana::Row,
+        _: usize,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send {
+        self.rows += 1;
+        let values = row
+            .values
+            .into_iter()
+            .map(|v| match v {
+                hrana::Value::Null => Ok(Value::Null),
+                hrana::Value::Integer { value } => Ok(Value::Integer(value)),
+                hrana::Value::Float { value } => Ok(Value::Float(value)),
+                hrana::Value::Text { value } => Ok(Value::Text(value.to_string())),
+                hrana::Value::Blob { value } => Ok(Value::Blob(value.to_vec())),
+                hrana::Value::None => Err(anyhow::anyhow!("missing value")),
+            })
+            .collect::<anyhow::Result<_>>();
+        std::future::ready(values.and_then(|v| self.emit(Event::Row(PendingRow(v)))))
     }
 }
+pub(crate) const STOP: &str = "TAKO_STOP";
 
 struct Outcome {
     rows: u64,
@@ -807,600 +571,83 @@ struct Outcome {
     last_insert_rowid: Option<i64>,
 }
 
-fn columns(stmt: &rusqlite::Statement<'_>) -> Vec<Col> {
-    stmt.columns()
-        .map(|column| Col {
-            name: Some(column.name().to_owned()),
-            decltype: column.decl_type().map(str::to_owned),
-        })
-        .collect()
+pub enum Event {
+    Begin(PendingColumns),
+    Row(PendingRow),
 }
 
-fn check_not_empty(sql: &str) -> Result<(), Error> {
-    if sql
-        .trim_matches(|c: char| c.is_whitespace() || c == ';')
-        .is_empty()
-    {
-        return Err(Error::new(
-            "SQL_PARSE_ERROR",
-            "SQL string does not contain any statement",
-        ));
-    }
-    Ok(())
-}
+pub struct PendingColumns(Vec<hrana::Col>);
 
-/// Whether `sql` is an `INSERT` or `REPLACE`, also after a `WITH` clause.
-/// Statements whose effect on the database `total_changes` fully counts:
-/// row changes, and transaction control, which changes nothing by itself.
-/// Any other statement SQLite does not call read-only (DDL, a writing
-/// `PRAGMA`, `VACUUM`) counts as a change.
-fn changes_only_rows(verb: &str) -> bool {
-    [
-        "insert",
-        "replace",
-        "update",
-        "delete",
-        "begin",
-        "commit",
-        "end",
-        "rollback",
-        "savepoint",
-        "release",
-    ]
-    .iter()
-    .any(|candidate| verb.eq_ignore_ascii_case(candidate))
-}
-
-fn starts_with_insert(sql: &str) -> bool {
-    statement_verb(sql).is_some_and(|verb| {
-        verb.eq_ignore_ascii_case("insert") || verb.eq_ignore_ascii_case("replace")
-    })
-}
-
-/// The keyword a statement starts with, skipping a leading `WITH` clause:
-/// `WITH [RECURSIVE] name [(columns)] AS [[NOT] MATERIALIZED] (select), …`.
-/// `None` when the text does not have that shape.
-fn statement_verb(sql: &str) -> Option<&str> {
-    statement_head(sql).map(|(verb, _)| verb)
-}
-
-/// The table an `INSERT` or `REPLACE` writes to, without its schema.
-fn insert_target(sql: &str) -> Option<&str> {
-    let (verb, mut tokens) = statement_head(sql)?;
-    if !(verb.eq_ignore_ascii_case("insert") || verb.eq_ignore_ascii_case("replace")) {
-        return None;
+impl PendingColumns {
+    pub fn encoded_size(&self) -> usize {
+        self.0
+            .iter()
+            .map(|col| col_size(col.name.as_deref(), col.decltype.as_deref()))
+            .sum()
     }
-    let name = |token| match token {
-        SqlToken::Word(name) | SqlToken::Quoted(name) => Some(name),
-        _ => None,
-    };
-    let mut token = tokens.next()?;
-    // INSERT OR <conflict> INTO
-    if matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("or")) {
-        tokens.next()?;
-        token = tokens.next()?;
-    }
-    if !matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("into")) {
-        return None;
-    }
-    let first = name(tokens.next()?)?;
-    let mut rest = SqlTokens { rest: tokens.rest };
-    if rest.next() == Some(SqlToken::Dot) {
-        return name(rest.next()?);
-    }
-    Some(first)
-}
-
-/// The statement's keyword and the tokens after it; see [`statement_verb`].
-fn statement_head(sql: &str) -> Option<(&str, SqlTokens<'_>)> {
-    let mut tokens = SqlTokens { rest: sql };
-    let first = tokens.next()?;
-    let SqlToken::Word(first) = first else {
-        return None;
-    };
-    if !first.eq_ignore_ascii_case("with") {
-        return Some((first, tokens));
-    }
-    let mut token = tokens.next()?;
-    if matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("recursive")) {
-        token = tokens.next()?;
-    }
-    loop {
-        // The table name, then its optional column list.
-        if !matches!(token, SqlToken::Word(_) | SqlToken::Quoted(_)) {
-            return None;
-        }
-        token = tokens.next()?;
-        if token == SqlToken::Open {
-            tokens.skip_group()?;
-            token = tokens.next()?;
-        }
-        if !matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("as")) {
-            return None;
-        }
-        token = tokens.next()?;
-        if matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("not")) {
-            token = tokens.next()?;
-        }
-        if matches!(token, SqlToken::Word(word) if word.eq_ignore_ascii_case("materialized")) {
-            token = tokens.next()?;
-        }
-        if token != SqlToken::Open {
-            return None;
-        }
-        tokens.skip_group()?;
-        token = tokens.next()?;
-        match token {
-            SqlToken::Comma => token = tokens.next()?,
-            SqlToken::Word(verb) => return Some((verb, tokens)),
-            _ => return None,
-        }
+    pub fn into_cols(self) -> Vec<Col> {
+        self.0
+            .into_iter()
+            .map(|col| Col {
+                name: col.name,
+                decltype: col.decltype,
+            })
+            .collect()
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SqlToken<'a> {
-    Word(&'a str),
-    /// A quoted identifier, without its quotes.
-    Quoted(&'a str),
-    Open,
-    Close,
-    Comma,
-    Dot,
-    Other,
-}
+pub struct PendingRow(Vec<Value>);
 
-/// Splits SQL into the tokens [`statement_verb`] needs, skipping
-/// whitespace, comments, and the insides of strings and quoted names.
-struct SqlTokens<'a> {
-    rest: &'a str,
-}
-
-impl<'a> SqlTokens<'a> {
-    /// Skips to just past the `)` that closes an open `(`.
-    fn skip_group(&mut self) -> Option<()> {
-        let mut depth = 1usize;
-        while depth > 0 {
-            match self.next()? {
-                SqlToken::Open => depth += 1,
-                SqlToken::Close => depth -= 1,
-                _ => {}
-            }
-        }
-        Some(())
+impl PendingRow {
+    pub fn encoded_size(&self) -> usize {
+        8 + self.0.iter().map(value_size).sum::<usize>()
     }
-
-    /// Advances past a quoted run that ends at `close`, where a doubled
-    /// `close` stands for itself, and returns what was between the quotes.
-    fn skip_quoted(&mut self, close: char) -> &'a str {
-        let text = self.rest;
-        let mut chars = text.char_indices().skip(1).peekable();
-        while let Some((index, c)) = chars.next() {
-            if c == close {
-                if close != ']' && chars.peek().is_some_and(|&(_, next)| next == close) {
-                    chars.next();
-                    continue;
-                }
-                self.rest = &text[index + c.len_utf8()..];
-                return &text[1..index];
-            }
-        }
-        self.rest = "";
-        text.get(1..).unwrap_or_default()
+    pub fn into_values(self) -> Vec<Value> {
+        self.0
     }
 }
 
-impl<'a> Iterator for SqlTokens<'a> {
-    type Item = SqlToken<'a>;
-
-    fn next(&mut self) -> Option<SqlToken<'a>> {
-        self.rest = skip_comments(self.rest);
-        let c = self.rest.chars().next()?;
-        let token = match c {
-            '(' => SqlToken::Open,
-            ')' => SqlToken::Close,
-            ',' => SqlToken::Comma,
-            '.' => SqlToken::Dot,
-            '\'' => {
-                self.skip_quoted('\'');
-                return Some(SqlToken::Other);
-            }
-            '"' | '`' | '[' => {
-                let name = self.skip_quoted(match c {
-                    '[' => ']',
-                    other => other,
-                });
-                return Some(SqlToken::Quoted(name));
-            }
-            c if c.is_ascii_alphabetic() || c == '_' => {
-                let end = self
-                    .rest
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-                    .unwrap_or(self.rest.len());
-                let (word, rest) = self.rest.split_at(end);
-                self.rest = rest;
-                return Some(SqlToken::Word(word));
-            }
-            _ => SqlToken::Other,
-        };
-        self.rest = &self.rest[c.len_utf8()..];
-        Some(token)
-    }
-}
-
-/// `sql` after leading whitespace and comments.
-fn skip_comments(sql: &str) -> &str {
-    let mut rest = sql.trim_start();
-    loop {
-        if let Some(line) = rest.strip_prefix("--") {
-            rest = line
-                .split_once('\n')
-                .map_or("", |(_, after)| after)
-                .trim_start();
-        } else if let Some(block) = rest.strip_prefix("/*") {
-            rest = block
-                .split_once("*/")
-                .map_or("", |(_, after)| after)
-                .trim_start();
-        } else {
-            return rest;
-        }
-    }
-}
-
-/// Prepares `sql`, through the connection's statement cache when it is
-/// short enough. The statement lives in whichever slot was used.
-fn prepare<'c, 's>(
-    conn: &'c rusqlite::Connection,
-    sql: &str,
-    cached: &'s mut Option<rusqlite::CachedStatement<'c>>,
-    fresh: &'s mut Option<rusqlite::Statement<'c>>,
-) -> Result<&'s mut rusqlite::Statement<'c>, rusqlite::Error> {
-    if sql.len() <= MAX_CACHED_SQL_BYTES {
-        let stmt = cached.insert(conn.prepare_cached(sql)?);
-        Ok(&mut **stmt)
-    } else {
-        Ok(fresh.insert(conn.prepare(sql)?))
-    }
-}
-
-fn bind(stmt: &mut rusqlite::Statement<'_>, args: &Args<'_>) -> Result<(), Error> {
-    let expected = stmt.parameter_count();
-    match args {
-        Args::Positional(values) => {
-            if values.len() != expected {
-                return Err(Error::new(
-                    "ARGS_INVALID",
-                    format!(
-                        "statement expects {expected} argument(s) but {} were provided",
-                        values.len()
-                    ),
-                ));
-            }
-            for (index, value) in values.iter().enumerate() {
-                stmt.raw_bind_parameter(index + 1, value)
-                    .map_err(map_error)?;
-            }
-        }
-        Args::Named(values) => {
-            if values.len() != expected {
-                return Err(Error::new(
-                    "ARGS_INVALID",
-                    format!(
-                        "statement expects {expected} argument(s) but {} were provided",
-                        values.len()
-                    ),
-                ));
-            }
-            for index in 1..=expected {
-                if stmt
-                    .parameter_name(index)
-                    .is_none_or(|name| name.starts_with('?'))
-                {
-                    return Err(Error::new(
-                        "ARGS_INVALID",
-                        "named arguments cannot bind positional `?` parameters",
-                    ));
-                }
-            }
-            // With as many arguments as parameters, each parameter bound
-            // once means every parameter is bound.
-            let mut bound = vec![false; expected + 1];
-            for NamedArg { name, value } in values.iter() {
-                // A prefixed name binds exactly that parameter; a bare one
-                // binds whichever of `:name`, `@name` and `$name` exists.
-                let index = if name.starts_with([':', '@', '$']) {
-                    stmt.parameter_index(name).map_err(map_error)?
-                } else {
-                    let mut found = None;
-                    for prefix in [':', '@', '$'] {
-                        found = stmt
-                            .parameter_index(&format!("{prefix}{name}"))
-                            .map_err(map_error)?;
-                        if found.is_some() {
-                            break;
-                        }
-                    }
-                    found
-                };
-                let Some(index) = index else {
-                    return Err(Error::new(
-                        "ARGS_INVALID",
-                        format!("statement has no parameter named `{name}`"),
-                    ));
-                };
-                if std::mem::replace(&mut bound[index], true) {
-                    return Err(Error::new(
-                        "ARGS_INVALID",
-                        format!(
-                            "argument `{name}` names a parameter that another argument already binds"
-                        ),
-                    ));
-                }
-                stmt.raw_bind_parameter(index, value).map_err(map_error)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-impl ToSql for Value {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(match self {
-            Value::Null => ToSqlOutput::Borrowed(ValueRef::Null),
-            Value::Integer(value) => ToSqlOutput::Borrowed(ValueRef::Integer(*value)),
-            Value::Float(value) => ToSqlOutput::Borrowed(ValueRef::Real(*value)),
-            Value::Text(value) => ToSqlOutput::Borrowed(ValueRef::Text(value.as_bytes())),
-            Value::Blob(value) => ToSqlOutput::Borrowed(ValueRef::Blob(value)),
-        })
-    }
-}
-
-fn from_sql(value: ValueRef<'_>) -> Value {
+fn to_hrana(value: &Value) -> hrana::Value {
     match value {
-        ValueRef::Null => Value::Null,
-        ValueRef::Integer(value) => Value::Integer(value),
-        ValueRef::Real(value) => Value::Float(value),
-        ValueRef::Text(bytes) => Value::Text(String::from_utf8_lossy(bytes).into_owned()),
-        ValueRef::Blob(bytes) => Value::Blob(bytes.to_vec()),
+        Value::Null => hrana::Value::Null,
+        Value::Integer(value) => hrana::Value::Integer { value: *value },
+        Value::Float(value) => hrana::Value::Float { value: *value },
+        Value::Text(value) => hrana::Value::Text {
+            value: value.as_str().into(),
+        },
+        Value::Blob(value) => hrana::Value::Blob {
+            value: value.clone().into(),
+        },
     }
 }
 
-/// A row's brackets and the comma after it.
-const ROW_FRAMING: usize = 8;
-/// A value's object around its content (`{"type":"blob","base64":""}` is
-/// the longest) and the comma after it.
-const VALUE_FRAMING: usize = 32;
-
-/// JSON size of a value, used for the response budget: an upper bound, exact
-/// for the content of text and blobs. Fixed-size values take at most 24
-/// bytes, such as `"-9223372036854775808"` or `-2.2250738585072014e-308`.
-fn value_size(value: ValueRef<'_>) -> usize {
-    VALUE_FRAMING
-        + match value {
-            ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) => 24,
-            ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
-                Ok(text) => escaped_len(text),
-                // Without copying: a byte becomes at most a six-byte escape or
-                // a three-byte replacement character.
-                Err(_) => bytes.len() * 6,
-            },
-            ValueRef::Blob(blob) => blob.len().div_ceil(3) * 4,
-        }
-}
-
-/// PRAGMAs that only read schema or run checks, with or without an argument.
-const INTROSPECTION_PRAGMAS: &[&str] = &[
-    "collation_list",
-    "compile_options",
-    "database_list",
-    "foreign_key_check",
-    "foreign_key_list",
-    "freelist_count",
-    "function_list",
-    "incremental_vacuum",
-    "index_info",
-    "index_list",
-    "index_xinfo",
-    "integrity_check",
-    "module_list",
-    "optimize",
-    "page_count",
-    "pragma_list",
-    "quick_check",
-    "table_info",
-    "table_list",
-    "table_xinfo",
-];
-
-/// PRAGMAs that change state of the current connection only. Setting one marks
-/// the connection so it is not reused by another stream.
-const SESSION_PRAGMAS: &[&str] = &[
-    // Read by later ANALYZE runs on the same connection.
-    "analysis_limit",
-    "automatic_index",
-    "case_sensitive_like",
-    "cell_size_check",
-    "count_changes",
-    "defer_foreign_keys",
-    "foreign_keys",
-    "full_column_names",
-    "ignore_check_constraints",
-    "legacy_alter_table",
-    "max_page_count",
-    "query_only",
-    "recursive_triggers",
-    "reverse_unordered_selects",
-    "secure_delete",
-    "short_column_names",
-];
-
-/// Whether the authorizer refuses transaction statements, and whether it
-/// refused one.
-#[derive(Default)]
-struct TransactionControl {
-    forbidden: AtomicBool,
-    refused: AtomicBool,
-}
-
-/// Error code a streaming sink returns to stop reading rows without failing.
-pub(crate) const STOP: &str = "TAKO_STOP";
-
-/// PRAGMAs that write a persistent database setting the app owns.
-const PERSISTENT_PRAGMAS: &[&str] = &["application_id", "auto_vacuum", "user_version"];
-
-fn authorize(action: &AuthAction<'_>, dirty: &AtomicBool) -> Authorization {
-    match action {
-        // VACUUM attaches an empty-named temporary database. Any other
-        // attachment, including `VACUUM INTO '<path>'`, could reach server files.
-        AuthAction::Attach { filename } => {
-            if filename.is_empty() {
-                dirty.store(true, Ordering::Relaxed);
-                Authorization::Allow
-            } else {
-                Authorization::Deny
-            }
-        }
-        // A filename computed at run time, such as a parameter, is unknown
-        // when the statement is prepared. Actions newer than this code knows
-        // are refused too.
-        AuthAction::Unknown { .. } => Authorization::Deny,
-        // Temporary objects live on the connection, so it must not be reused
-        // by another stream.
-        AuthAction::CreateTempIndex { .. }
-        | AuthAction::CreateTempTable { .. }
-        | AuthAction::CreateTempTrigger { .. }
-        | AuthAction::CreateTempView { .. } => {
-            dirty.store(true, Ordering::Relaxed);
-            Authorization::Allow
-        }
-        AuthAction::Function { function_name } => {
-            if function_name.eq_ignore_ascii_case("load_extension")
-                || function_name.eq_ignore_ascii_case("fts3_tokenizer")
-            {
-                Authorization::Deny
-            } else {
-                Authorization::Allow
-            }
-        }
-        AuthAction::Pragma {
-            pragma_name,
-            pragma_value,
-        } => {
-            let name = pragma_name.to_ascii_lowercase();
-            if INTROSPECTION_PRAGMAS.contains(&name.as_str()) || pragma_value.is_none() {
-                Authorization::Allow
-            } else if SESSION_PRAGMAS.contains(&name.as_str()) {
-                dirty.store(true, Ordering::Relaxed);
-                Authorization::Allow
-            } else if PERSISTENT_PRAGMAS.contains(&name.as_str()) {
-                Authorization::Allow
-            } else {
-                Authorization::Deny
-            }
-        }
-        _ => Authorization::Allow,
+// Upper bound including the Hrana type tag, delimiters and comma.
+fn value_size(value: &Value) -> usize {
+    32 + match value {
+        Value::Null | Value::Integer(_) | Value::Float(_) => 24,
+        Value::Text(text) => escaped_len(text),
+        Value::Blob(blob) => blob.len().div_ceil(3) * 4,
     }
 }
 
-/// Maps an engine error to a protocol error with SQLite result code names.
-pub fn map_error(error: rusqlite::Error) -> Error {
-    match error {
-        rusqlite::Error::SqliteFailure(failure, message) => {
-            let primary = failure.extended_code & 0xff;
-            Error {
-                message: message.unwrap_or_else(|| failure.to_string()),
-                code: primary_code_name(primary).to_owned(),
-                extended_code: extended_code_name(failure.extended_code).map(str::to_owned),
-            }
-        }
-        // Prepare errors with a source offset: syntax errors, but also
-        // authorization denials and others with their own result code.
-        rusqlite::Error::SqlInputError { error, msg, .. } => {
-            let primary = error.extended_code & 0xff;
-            if primary == ffi::SQLITE_ERROR {
-                Error::new("SQL_PARSE_ERROR", msg)
-            } else {
-                Error {
-                    message: msg,
-                    code: primary_code_name(primary).to_owned(),
-                    extended_code: extended_code_name(error.extended_code).map(str::to_owned),
-                }
-            }
-        }
-        rusqlite::Error::MultipleStatement => Error::new(
-            "SQL_MANY_STATEMENTS",
-            "SQL string contains more than one statement",
-        ),
-        rusqlite::Error::InvalidParameterCount(given, expected) => Error::new(
-            "ARGS_INVALID",
-            format!("statement expects {expected} argument(s) but {given} were provided"),
-        ),
-        rusqlite::Error::InvalidParameterName(name) => Error::new(
-            "ARGS_INVALID",
-            format!("statement has no parameter named `{name}`"),
-        ),
-        rusqlite::Error::NulError(_) => {
-            Error::new("SQL_INPUT_ERROR", "SQL text contains a NUL byte")
-        }
-        rusqlite::Error::Utf8Error(_, _) => Error::new("SQL_INPUT_ERROR", "invalid UTF-8"),
-        other => Error::new("SQLITE_ERROR", other.to_string()),
+fn map_error(err: anyhow::Error) -> Error {
+    let hrana::Error { message, code } = limebase::sql::hrana::sql_error(err);
+    let mut error = Error::new(
+        match code.as_str() {
+            "SQL_ERROR" if message.contains("argument") => "ARGS_INVALID",
+            "SQL_ERROR" if message.contains("unsupported by the Limebase") => "SQLITE_AUTH",
+            "SQL_ERROR" => "SQLITE_ERROR",
+            other => other,
+        },
+        message,
+    );
+    if code == "SQLITE_CONSTRAINT" {
+        error.extended_code = ["UNIQUE", "NOT NULL", "FOREIGN KEY", "PRIMARY KEY", "CHECK"]
+            .into_iter()
+            .find(|kind| error.message.contains(kind))
+            .map(|kind| format!("SQLITE_CONSTRAINT_{}", kind.replace(' ', "")));
     }
-}
-
-fn primary_code_name(code: i32) -> &'static str {
-    match code {
-        ffi::SQLITE_ERROR => "SQLITE_ERROR",
-        ffi::SQLITE_INTERNAL => "SQLITE_INTERNAL",
-        ffi::SQLITE_PERM => "SQLITE_PERM",
-        ffi::SQLITE_ABORT => "SQLITE_ABORT",
-        ffi::SQLITE_BUSY => "SQLITE_BUSY",
-        ffi::SQLITE_LOCKED => "SQLITE_LOCKED",
-        ffi::SQLITE_NOMEM => "SQLITE_NOMEM",
-        ffi::SQLITE_READONLY => "SQLITE_READONLY",
-        ffi::SQLITE_INTERRUPT => "SQLITE_INTERRUPT",
-        ffi::SQLITE_IOERR => "SQLITE_IOERR",
-        ffi::SQLITE_CORRUPT => "SQLITE_CORRUPT",
-        ffi::SQLITE_NOTFOUND => "SQLITE_NOTFOUND",
-        ffi::SQLITE_FULL => "SQLITE_FULL",
-        ffi::SQLITE_CANTOPEN => "SQLITE_CANTOPEN",
-        ffi::SQLITE_PROTOCOL => "SQLITE_PROTOCOL",
-        ffi::SQLITE_SCHEMA => "SQLITE_SCHEMA",
-        ffi::SQLITE_TOOBIG => "SQLITE_TOOBIG",
-        ffi::SQLITE_CONSTRAINT => "SQLITE_CONSTRAINT",
-        ffi::SQLITE_MISMATCH => "SQLITE_MISMATCH",
-        ffi::SQLITE_MISUSE => "SQLITE_MISUSE",
-        ffi::SQLITE_NOLFS => "SQLITE_NOLFS",
-        ffi::SQLITE_AUTH => "SQLITE_AUTH",
-        ffi::SQLITE_RANGE => "SQLITE_RANGE",
-        ffi::SQLITE_NOTADB => "SQLITE_NOTADB",
-        _ => "SQLITE_UNKNOWN",
-    }
-}
-
-fn extended_code_name(code: i32) -> Option<&'static str> {
-    Some(match code {
-        ffi::SQLITE_CONSTRAINT_CHECK => "SQLITE_CONSTRAINT_CHECK",
-        ffi::SQLITE_CONSTRAINT_COMMITHOOK => "SQLITE_CONSTRAINT_COMMITHOOK",
-        ffi::SQLITE_CONSTRAINT_DATATYPE => "SQLITE_CONSTRAINT_DATATYPE",
-        ffi::SQLITE_CONSTRAINT_FOREIGNKEY => "SQLITE_CONSTRAINT_FOREIGNKEY",
-        ffi::SQLITE_CONSTRAINT_FUNCTION => "SQLITE_CONSTRAINT_FUNCTION",
-        ffi::SQLITE_CONSTRAINT_NOTNULL => "SQLITE_CONSTRAINT_NOTNULL",
-        ffi::SQLITE_CONSTRAINT_PINNED => "SQLITE_CONSTRAINT_PINNED",
-        ffi::SQLITE_CONSTRAINT_PRIMARYKEY => "SQLITE_CONSTRAINT_PRIMARYKEY",
-        ffi::SQLITE_CONSTRAINT_ROWID => "SQLITE_CONSTRAINT_ROWID",
-        ffi::SQLITE_CONSTRAINT_TRIGGER => "SQLITE_CONSTRAINT_TRIGGER",
-        ffi::SQLITE_CONSTRAINT_UNIQUE => "SQLITE_CONSTRAINT_UNIQUE",
-        ffi::SQLITE_CONSTRAINT_VTAB => "SQLITE_CONSTRAINT_VTAB",
-        ffi::SQLITE_BUSY_SNAPSHOT => "SQLITE_BUSY_SNAPSHOT",
-        ffi::SQLITE_BUSY_RECOVERY => "SQLITE_BUSY_RECOVERY",
-        ffi::SQLITE_BUSY_TIMEOUT => "SQLITE_BUSY_TIMEOUT",
-        ffi::SQLITE_LOCKED_SHAREDCACHE => "SQLITE_LOCKED_SHAREDCACHE",
-        ffi::SQLITE_READONLY_DBMOVED => "SQLITE_READONLY_DBMOVED",
-        ffi::SQLITE_ABORT_ROLLBACK => "SQLITE_ABORT_ROLLBACK",
-        ffi::SQLITE_AUTH_USER => "SQLITE_AUTH_USER",
-        _ => return None,
-    })
+    error
 }
 
 #[cfg(test)]

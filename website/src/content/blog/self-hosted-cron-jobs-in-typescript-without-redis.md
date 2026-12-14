@@ -20,7 +20,7 @@ A production cron job is not just a clock. The clock is the trigger; the durable
 | Job need         | Redis-backed queue stack                        | Tako workflow                                    |
 | ---------------- | ----------------------------------------------- | ------------------------------------------------ |
 | Schedule         | External scheduler or delayed-set polling       | `schedule` on `defineWorkflow`                   |
-| Durable state    | Redis persistence or another database           | A Tako-hosted SQLite database                    |
+| Durable state    | Redis persistence or another database           | A Tako-hosted Limebase database                    |
 | Dedupe           | Job id / uniqueness key in queue library        | `id`, plus internal cron keys                    |
 | Retries          | Worker library retry policy                     | Run-level and step-level retries                 |
 | Worker lifecycle | Separate worker process to deploy and supervise | Tako-supervised worker, scale-to-zero by default |
@@ -33,7 +33,7 @@ direction: right
 clock: "cron clock" {style.fill: "#FFF9F4"; style.stroke: "#2F2A44"; style.font-size: 16}
 schedules: "schedules table" {style.fill: "#9BC4B6"; style.font-size: 16}
 ticker: "tako-server ticker" {style.fill: "#E88783"; style.font-size: 16}
-runs: "data/tako/workflows.sqlite" {style.fill: "#FFF9F4"; style.stroke: "#2F2A44"; style.font-size: 16}
+runs: "Limebase workflow database" {style.fill: "#FFF9F4"; style.stroke: "#2F2A44"; style.font-size: 16}
 supervisor: "worker supervisor" {style.fill: "#9BC4B6"; style.font-size: 16}
 worker: "TypeScript workflow" {style.fill: "#E88783"; style.font-size: 16}
 
@@ -45,7 +45,7 @@ supervisor -> worker: "spawn when work is runnable"
 worker -> runs: "claim / save steps / complete"
 ```
 
-That separation matters. The SDK never opens SQLite, so your app code does not carry queue file locking rules around. The server is the one place that knows how to enqueue, claim, heartbeat, persist steps, retry, and recover a run that was stuck in `running` after a worker died.
+That separation matters. The SDK never opens the workflow database, so your app code does not carry queue file locking rules around. The server is the one place that knows how to enqueue, claim, heartbeat, persist steps, retry, and recover a run that was stuck in `running` after a worker died.
 
 ## Write The Scheduled Workflow
 

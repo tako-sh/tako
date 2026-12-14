@@ -23,7 +23,7 @@ fn binding(force_path_style: bool) -> StorageBinding {
 async fn local_create_is_atomic_and_another_handle_reads_the_published_value() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(tako_storage::local(dir.path()).unwrap());
-    let key = Path::from("app/segment.ltx");
+    let key = Path::from("app/segment.bin");
     let options = PutOptions {
         mode: PutMode::Create,
         ..Default::default()

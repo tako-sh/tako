@@ -712,7 +712,7 @@ services:
     drop(server);
     let restarted = state(dir.path(), false);
     restarted.restore_from_state_store().await.unwrap();
-    // SQLite loads routes in lexical order, independently of service order.
+    // The state store loads routes in lexical order, independently of service order.
     rotate_dependency_secret(
         &restarted,
         &runtime,

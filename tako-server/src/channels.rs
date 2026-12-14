@@ -134,7 +134,7 @@ pub(crate) mod test_replay {
     use super::ChannelTarget;
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    use tako_db::testing::TestServer;
+    use tako_db::testing::{TestServer, TestSql};
 
     fn urls() -> &'static Mutex<HashMap<String, String>> {
         static URLS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -182,9 +182,9 @@ pub(crate) mod test_replay {
             }
         }
 
-        /// Direct access to the database file, as an operator's tools have.
-        pub(crate) fn sql(&self) -> rusqlite::Connection {
-            rusqlite::Connection::open(&self.path).unwrap()
+        /// Access to the same Limebase primary the test server uses.
+        pub(crate) fn sql(&self) -> TestSql {
+            TestSql::open(&self.path).unwrap()
         }
     }
 

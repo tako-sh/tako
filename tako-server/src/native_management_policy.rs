@@ -697,7 +697,7 @@ mod tests {
             name: name.into(),
             server: "edge".into(),
             peer_key: None,
-            engine: tako_core::DatabaseEngine::Sqlite,
+            engine: tako_core::DatabaseEngine::Sql,
         };
         f.databases.insert("main".into(), binding("shop"));
         f.databases
@@ -737,7 +737,7 @@ mod tests {
                 name: "shop".into(),
                 server: "edge".into(),
                 peer_key: None,
-                engine: tako_core::DatabaseEngine::Sqlite,
+                engine: tako_core::DatabaseEngine::Sql,
             },
         );
         let databases = |command: &Command| match command {
@@ -770,7 +770,7 @@ mod tests {
                 name: "shop".into(),
                 server: "edge".into(),
                 peer_key: Some("issued-by-edge".into()),
-                engine: tako_core::DatabaseEngine::Sqlite,
+                engine: tako_core::DatabaseEngine::Sql,
             },
         );
         // Deployers without administration never see peer keys.

@@ -146,6 +146,7 @@ async fn kv_stores_are_created_queried_and_deleted() {
             .join("data/main.db")
             .is_file()
     );
+    assert!(state.databases.kv_path("sessions").join("key").is_file());
     assert!(!state.databases.database_path("sessions").exists());
 
     put(&state, "sessions", "challenge:1", r#""abc""#, Some(60_000)).await;
@@ -190,7 +191,7 @@ async fn kv_stores_are_created_queried_and_deleted() {
     assert!(info["size_bytes"].as_u64().unwrap() > 0);
     assert!(info["backup"].is_null());
 
-    // SQL and migrations are SQLite's.
+    // Only SQL databases support queries and migrations.
     assert!(
         error(
             &state,
@@ -202,13 +203,13 @@ async fn kv_stores_are_created_queried_and_deleted() {
         .await
         .contains("is a KV store")
     );
-    create(&state, "main", DatabaseEngine::Sqlite).await;
+    create(&state, "main", DatabaseEngine::Sql).await;
     assert!(
         query(&state, "main", KvRequest::Get { key: "k".into() })
             .await
             .error_message()
             .unwrap()
-            .contains("SQLite database")
+            .contains("SQL database")
     );
     // Names are unique across engines.
     let duplicate = error(
@@ -296,7 +297,7 @@ async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
     let again = ok(&state, release(tako_core::SnapshotReason::Release)).await;
     assert!(again["skipped"].is_string(), "{again}");
 
-    let store = crate::databases::snapshots::test_store("kv-snapshots").unwrap();
+    let store = crate::databases::backups::test_store("kv-snapshots").unwrap();
     let objects: Vec<_> = {
         use futures_util::TryStreamExt;
         store.list(None).try_collect().await.unwrap()
@@ -304,8 +305,12 @@ async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
     assert!(
         objects
             .iter()
-            .any(|meta| meta.location.as_ref().ends_with(".redb.zst.enc")),
-        "snapshots are encrypted KV exports"
+            .any(|meta| meta.location.as_ref().ends_with("/latest.json"))
+    );
+    assert!(
+        objects
+            .iter()
+            .any(|meta| meta.location.as_ref().contains("/native/"))
     );
 
     put(&state, "sessions", "kept", r#""second""#, None).await;
@@ -314,7 +319,7 @@ async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
         &state,
         Command::RestoreDatabase {
             name: "sessions".into(),
-            target: DatabaseRestoreTarget::Snapshot(first.clone()),
+            target: DatabaseRestoreTarget::Latest,
             backup_key_base64: None,
         },
     )
@@ -322,7 +327,12 @@ async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
     assert_eq!(restored["warnings"], json!([]), "{restored}");
     assert_eq!(get(&state, "sessions", "kept").await, json!(r#""first""#));
     assert_eq!(get(&state, "sessions", "added").await, Value::Null);
-    // The replaced contents were snapshotted, and kept on the server.
+    assert_eq!(
+        restored["restored"]["transaction"],
+        first.parse::<u64>().unwrap()
+    );
+    // The previous contents stay on this server. The confirmed backup
+    // remains the latest, even if the operator needs to restore it again.
     let listed = ok(
         &state,
         Command::ListDatabaseSnapshots {
@@ -330,25 +340,13 @@ async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
         },
     )
     .await;
-    let reasons: Vec<&str> = listed["snapshots"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| s["reason"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        reasons.iter().filter(|r| **r == "restore").count(),
-        1,
-        "{listed}"
-    );
-    assert!(
-        state
-            .databases
-            .database_dir("sessions")
-            .join("previous.redb")
-            .exists()
-    );
-    // `--latest` skips the copy taken before the restore.
+    let snapshots = listed["snapshots"].as_array().unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0]["id"], first);
+    assert_eq!(snapshots[0]["reason"], "release");
+    let previous = state.databases.database_dir("sessions").join("previous");
+    assert!(previous.join("key").is_file());
+    assert!(previous.join("data/main.db").is_file());
     ok(
         &state,
         Command::RestoreDatabase {
@@ -463,12 +461,8 @@ async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
         use futures_util::TryStreamExt;
         store.list(None).try_collect().await.unwrap()
     };
-    assert!(
-        !left
-            .iter()
-            .any(|meta| meta.location.as_ref().ends_with(".redb.zst.enc")),
-        "{left:?}"
-    );
+    // Only the ownership fence remains.
+    assert_eq!(left.len(), 1);
 }
 
 #[tokio::test]
@@ -476,7 +470,7 @@ async fn bindings_split_by_engine_and_serve_apps_through_their_tokens() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
     create(&state, "sessions", DatabaseEngine::Kv).await;
-    create(&state, "main", DatabaseEngine::Sqlite).await;
+    create(&state, "main", DatabaseEngine::Sql).await;
     let config = AppConfig::default();
     let bindings = state
         .databases
@@ -484,7 +478,7 @@ async fn bindings_split_by_engine_and_serve_apps_through_their_tokens() {
             &HashMap::new(),
             HashMap::from([
                 ("auth".to_owned(), binding("sessions", DatabaseEngine::Kv)),
-                ("main".to_owned(), binding("main", DatabaseEngine::Sqlite)),
+                ("main".to_owned(), binding("main", DatabaseEngine::Sql)),
             ]),
             &config,
         )
@@ -503,9 +497,9 @@ async fn bindings_split_by_engine_and_serve_apps_through_their_tokens() {
         "{wrong}"
     );
 
-    let sqlite = state.databases.connections(&bindings);
+    let sql = state.databases.connections(&bindings);
     let stores = crate::databases::kv_connections(&bindings);
-    assert_eq!(sqlite.keys().collect::<Vec<_>>(), vec!["main"]);
+    assert_eq!(sql.keys().collect::<Vec<_>>(), vec!["main"]);
     assert_eq!(stores.keys().collect::<Vec<_>>(), vec!["auth"]);
     let token = bindings["auth"].token.clone();
     assert_eq!(stores["auth"].token, token);
@@ -533,7 +527,7 @@ async fn bindings_split_by_engine_and_serve_apps_through_their_tokens() {
         json!(r#""v""#)
     );
     // The token is the environment's: another app cannot use it, and the
-    // SQLite binding's token is not a KV credential.
+    // SQL binding's token is not a KV credential.
     assert!(
         call(
             &state,
@@ -544,12 +538,12 @@ async fn bindings_split_by_engine_and_serve_apps_through_their_tokens() {
         .await
         .is_err()
     );
-    let sqlite_token = bindings["main"].token.clone();
+    let sql_token = bindings["main"].token.clone();
     assert!(
         call(
             &state,
             "web/production",
-            &sqlite_token,
+            &sql_token,
             KvRequest::Get { key: "k".into() }
         )
         .await
@@ -578,7 +572,7 @@ async fn grants_reach_the_kv_peer_listener() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
     create(&state, "sessions", DatabaseEngine::Kv).await;
-    create(&state, "main", DatabaseEngine::Sqlite).await;
+    create(&state, "main", DatabaseEngine::Sql).await;
     let granted = ok(
         &state,
         Command::GrantDatabases {
@@ -606,7 +600,7 @@ async fn grants_reach_the_kv_peer_listener() {
         refused.contains("refused this app") && refused.contains(r#""code":"unavailable""#),
         "{refused}"
     );
-    // The grant also names the SQLite database, which no KV store serves.
+    // The grant also names the SQL database, which no KV store serves.
     let unserved = forward(address, request("main", &key)).await;
     assert!(
         unserved.contains("not serving the KV store")
@@ -649,7 +643,7 @@ async fn kv_stores_reopen_with_their_data_after_a_restart() {
 
 #[tokio::test]
 async fn kv_snapshot_scheduler_stays_responsive_during_an_ownership_handoff() {
-    use crate::databases::snapshots::{SnapshotJobs, schedule};
+    use crate::databases::backups::{BackupJobs, schedule};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -677,7 +671,7 @@ async fn kv_snapshot_scheduler_stays_responsive_during_an_ownership_handoff() {
         drop(turn);
         responsive
     });
-    let mut jobs = SnapshotJobs::new(1);
+    let mut jobs = BackupJobs::new(1);
     schedule(&state, &mut jobs);
     tokio::task::yield_now().await;
     let _ = release.send(());
@@ -842,7 +836,7 @@ async fn standby_borrows_primary_sdk_sockets_until_it_opens_the_stores() {
 
     let temp = TempDir::new().unwrap();
     let primary = state(&temp);
-    create(&primary, "shop", DatabaseEngine::Sqlite).await;
+    create(&primary, "shop", DatabaseEngine::Sql).await;
     create(&primary, "sessions", DatabaseEngine::Kv).await;
     let app = "web/production";
     let release = crate::release::app_release_root(temp.path(), app, "v1");
@@ -872,7 +866,7 @@ async fn standby_borrows_primary_sdk_sockets_until_it_opens_the_stores() {
         .prepare_bindings(
             &HashMap::new(),
             HashMap::from([
-                ("main".into(), binding("shop", DatabaseEngine::Sqlite)),
+                ("main".into(), binding("shop", DatabaseEngine::Sql)),
                 ("auth".into(), binding("sessions", DatabaseEngine::Kv)),
             ]),
             &config,

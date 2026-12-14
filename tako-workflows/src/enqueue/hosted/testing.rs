@@ -4,7 +4,6 @@
 //! from a plain `#[test]`, or inside `tokio::task::block_in_place` on a
 //! multi-threaded test runtime.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use tako_db::testing::TestServer;
@@ -15,9 +14,6 @@ use crate::enqueue::{RunsDb, WorkflowStoreConfig};
 pub(crate) struct HostedFixture {
     server: TestServer,
     token: String,
-    /// The database file, for tests that inspect it directly.
-    #[allow(dead_code)]
-    pub(crate) path: PathBuf,
 }
 
 impl HostedFixture {
@@ -27,7 +23,6 @@ impl HostedFixture {
         Self {
             server,
             token: database.token,
-            path: database.path,
         }
     }
 

@@ -570,9 +570,9 @@ async fn unknown_remote_app_never_creates_database_state() {
     assert_eq!(broker.apps.len(), 1);
     let apps: i64 = replay
         .sql()
-        .query_row("SELECT COUNT(*) FROM tako_replay_apps", [], |row| {
-            row.get(0)
-        })
+        .query_row("SELECT COUNT(*) FROM tako_replay_apps", ())
+        .unwrap()
+        .get(0)
         .unwrap();
     assert_eq!(apps, 1);
 }

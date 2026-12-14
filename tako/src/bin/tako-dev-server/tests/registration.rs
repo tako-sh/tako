@@ -860,7 +860,7 @@ async fn unregister_app_kills_running_process() {
 }
 
 #[test]
-fn variant_persisted_in_sqlite() {
+fn variant_persists_in_the_registration_store() {
     let (state, _tmp) = test_state();
     let s = state.lock().unwrap();
     let db = s.db.as_ref().unwrap();

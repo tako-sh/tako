@@ -4,7 +4,7 @@
  * Called from each runtime's worker entrypoint (`bun-worker.ts`,
  * `node-worker.ts`). Reads env vars set by tako-server,
  * attaches the RPC client, discovers `<appRoot>/workflows/`, and starts the worker
- * loop. The SDK never opens SQLite — tako-server owns the queue DB and
+ * loop. tako-server owns the workflow queue in Limebase and
  * serves all state via the per-app enqueue socket.
  *
  * Env vars (set by tako-server when it spawns the worker):

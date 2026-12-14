@@ -164,10 +164,10 @@ pub(in crate::commands::deploy) fn plan(
                        usage: Option<(Service, bool)>|
      -> Result<PlannedBinding, String> {
         let home = if let Some(record) = records.iter().find(|r| r.name == name) {
-            if record.engine != tako_core::DatabaseEngine::Sqlite {
+            if record.engine != tako_core::DatabaseEngine::Sql {
                 return Err(match usage {
                     Some((service, _)) => format!(
-                        "'{name}' is a KV store, so it cannot hold {}. Select a SQLite database with [envs.{env}.{}].db.",
+                        "'{name}' is a KV store, so it cannot hold {}. Select a SQL database with [envs.{env}.{}].db.",
                         service.noun(),
                         service.table()
                     ),
@@ -239,7 +239,7 @@ pub(in crate::commands::deploy) fn plan(
         Ok(PlannedBinding::new(
             name,
             home,
-            tako_core::DatabaseEngine::Sqlite,
+            tako_core::DatabaseEngine::Sql,
         ))
     };
 
@@ -289,7 +289,7 @@ pub(in crate::commands::deploy) fn plan(
         })?;
         if record.engine != tako_core::DatabaseEngine::Kv {
             return Err(format!(
-                "'{name}', bound as '{binding}' under kv in {env}, is a SQLite database. Bind it under db instead."
+                "'{name}', bound as '{binding}' under kv in {env}, is a SQL database. Bind it under db instead."
             ));
         }
         let home = resolve_home(servers, network, &record.server, env)
@@ -371,7 +371,7 @@ mod tests {
             server: "a".repeat(64),
             generation: "c".repeat(32),
             created_at_unix_secs: 1,
-            engine: tako_core::DatabaseEngine::Sqlite,
+            engine: tako_core::DatabaseEngine::Sql,
             channel_owner: owner.map(str::to_owned),
             workflows_owner: None,
         }
@@ -564,7 +564,7 @@ mod tests {
             place("kv={auth='main'}", &[record("main", None)])
                 .err()
                 .unwrap()
-                .contains("is a SQLite database")
+                .contains("is a SQL database")
         );
         assert!(
             place("db={main='sessions'}", &[kv("sessions")])
@@ -572,7 +572,7 @@ mod tests {
                 .unwrap()
                 .contains("is a KV store")
         );
-        // Channel replay needs a SQLite database.
+        // Channel replay needs a SQL database.
         assert!(
             place("channels.db='sessions'", &[kv("sessions")])
                 .err()

@@ -199,8 +199,9 @@ mod tests {
                 .query_row(
                     "SELECT window_ms FROM tako_replay_streams WHERE channel = ?1",
                     [a.stream.key()],
-                    |row| row.get::<_, i64>(0)
                 )
+                .unwrap()
+                .get::<i64>(0)
                 .unwrap(),
             1000
         );

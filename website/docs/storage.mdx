@@ -12,8 +12,8 @@ The signed-URL helpers below are currently JavaScript/TypeScript APIs. Go and Ru
 | Need                                     | Use                                      | Boundary                                                                |
 | ---------------------------------------- | ---------------------------------------- | ----------------------------------------------------------------------- |
 | Files uploaded or downloaded by clients  | A local or S3-compatible storage binding | Local storage requires a single production server and is not backed up. |
-| Relational app data                      | A [hosted database](/databases/)         | Bound by name; backed up continuously to private S3 storage.            |
-| Short-lived values every server must see | A [KV store](/kv/)                       | JSON values with optional expiry; snapshots go to private S3 storage.   |
+| Relational app data                      | A [hosted database](/databases/)         | Bound by name with optional backups to private S3 storage.              |
+| Short-lived values every server must see | A [KV store](/kv/)                       | JSON values with optional expiry and backups to private S3 storage.     |
 | App-owned local files                    | `tako.dataDir` / `TAKO_DATA_DIR`         | Per server and not backed up; container releases receive it as a mount. |
 | Disposable computed JSON                 | [Cache](/cache/)                         | Cache entries live on one server and are never backed up.               |
 
@@ -21,7 +21,7 @@ A storage binding does not provision a database. Use a [hosted database](/databa
 
 ## App-owned local files
 
-Resolve a file inside the persistent app data directory. Fail when the directory is unavailable instead of silently writing into the release directory. The directory holds plain files: Tako does not capture or back up databases placed in it, so prefer a [hosted database](/databases/) for SQLite.
+Resolve a file inside the persistent app data directory. Fail when the directory is unavailable instead of silently writing into the release directory. The directory holds plain files: Tako does not capture or back up databases placed in it, so prefer a [hosted database](/databases/) for SQL data.
 
 <CodeGroup>
 
