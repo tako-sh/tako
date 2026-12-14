@@ -22,8 +22,8 @@ The SDK tests load the same files and check that their real request builders
 send exactly these commands and that their reply parsers accept these replies:
 
 - JavaScript: `sdk/javascript/tests/wire-fixtures.test.ts`
-- Go: `wire_fixtures_test.go` and `internal/wire_fixtures_test.go` (root
-  module), `sdk/go/wire_fixtures_test.go`
+- Go: `sdk/go/wire_fixtures_test.go`, `sdk/go/internal/wire_fixtures_test.go`,
+  and `sdk/go/workflow/wire_fixtures_test.go`
 - Rust: `sdk/rust/src/wire_fixtures.rs`
 
 Comparisons use parsed JSON, so formatting does not matter. Values are fixed

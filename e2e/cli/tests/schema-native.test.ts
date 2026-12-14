@@ -56,7 +56,7 @@ test.skipIf(!go || !cargo)(
       );
       await writeFile(
         join(goApp, "go.mod"),
-        `module example.test/client\n\ngo 1.21\nrequire tako.sh v0.0.0\nreplace tako.sh => ${repo}\n`,
+        `module example.test/client\n\ngo 1.22\nrequire tako.sh v0.0.0\nreplace tako.sh => ${join(repo, "sdk/go")}\n`,
       );
       await writeFile(
         join(goApp, "dto.go"),

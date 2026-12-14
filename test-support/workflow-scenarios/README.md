@@ -8,7 +8,7 @@ the same expectations, so the two cannot drift apart on the socket contract
 | SDK        | Runner                                             | Runs in                         |
 | ---------- | -------------------------------------------------- | ------------------------------- |
 | JavaScript | `sdk/javascript/tests/workflows/scenarios.test.ts` | `bun test --cwd sdk/javascript` |
-| Go         | `sdk/go/scenario_test.go`                          | `cd sdk/go && go test ./...`    |
+| Go         | `sdk/go/workflow/scenario_test.go`                 | `cd sdk/go && go test ./...`    |
 
 The Rust SDK has no workflow worker, so it has no runner.
 
@@ -98,4 +98,4 @@ Both runners register these, with the same behavior. Payloads are ignored.
 | `hourly`       | Scheduled `0 * * * *` with the server's default budget; does nothing.                                      |
 
 The JavaScript definitions are in `sdk/javascript/tests/workflows/scenario-workflows.ts`
-and the Go ones in `sdk/go/scenario_workflows_test.go`.
+and the Go ones in `sdk/go/workflow/scenario_workflows_test.go`.

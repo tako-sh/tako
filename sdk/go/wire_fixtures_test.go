@@ -1,7 +1,7 @@
 package tako
 
-// Pins the workflow client's internal-socket requests and reply parsing to
-// the wire fixtures tako-core owns in test-support/wire/ (see its README).
+// Pins the network and store requests and reply parsing to the wire fixtures
+// tako-core owns in test-support/wire/ (see its README).
 
 import (
 	"bufio"
@@ -17,19 +17,11 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"tako.sh/internal"
 )
 
-// The SDK module cannot embed files outside its directory; read the checked-in
-// fixtures by path instead.
 const wireFixtureDir = "../../test-support/wire"
-
-const (
-	wireApp     = "demo"
-	wireRunID   = "run-1"
-	wireClaim   = "claim-7"
-	wireAtMs    = int64(1_767_225_600_000) // 2026-01-01T00:00:00Z
-	wireLeaseMs = uint64(30_000)
-)
 
 func wireFixture(t *testing.T, path string) json.RawMessage {
 	t.Helper()
@@ -43,9 +35,9 @@ func wireFixture(t *testing.T, path string) json.RawMessage {
 	return data
 }
 
-func decodeJSON(t *testing.T, data []byte) any {
+func decodeWire(t *testing.T, data []byte) map[string]any {
 	t.Helper()
-	var value any
+	var value map[string]any
 	if err := json.Unmarshal(data, &value); err != nil {
 		t.Fatalf("decode %s: %v", data, err)
 	}
@@ -53,10 +45,10 @@ func decodeJSON(t *testing.T, data []byte) any {
 }
 
 // wireSocket records each command and answers with queued reply fixtures
-// (replies/ok.json when none is queued).
+// (replies/ok.json when none is queued). It sets the runtime env the network
+// and store clients read.
 type wireSocket struct {
 	t        *testing.T
-	path     string
 	mu       sync.Mutex
 	received [][]byte
 	replies  []json.RawMessage
@@ -69,12 +61,15 @@ func startWireSocket(t *testing.T) *wireSocket {
 		t.Fatalf("tempdir: %v", err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	s := &wireSocket{t: t, path: filepath.Join(dir, "internal.sock")}
-	listener, err := net.Listen("unix", s.path)
+	path := filepath.Join(dir, "internal.sock")
+	listener, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
+	t.Setenv("TAKO_INTERNAL_SOCKET", path)
+	t.Setenv("TAKO_APP_NAME", "demo")
+	s := &wireSocket{t: t}
 	ok := wireFixture(t, "replies/ok.json")
 	go func() {
 		for {
@@ -109,7 +104,7 @@ func (s *wireSocket) reply(path string) {
 }
 
 // take returns the one command sent since the last call.
-func (s *wireSocket) take() []byte {
+func (s *wireSocket) take() map[string]any {
 	s.t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -118,189 +113,140 @@ func (s *wireSocket) take() []byte {
 	}
 	line := s.received[0]
 	s.received = nil
-	return line
+	return decodeWire(s.t, line)
 }
 
-func ptr[T any](value T) *T { return &value }
-
-func TestWorkflowCommandsMatchWireFixtures(t *testing.T) {
-	t.Setenv("TAKO_BUILD", "v7")
-	socket := startWireSocket(t)
-	client := NewClient(socket.path, wireApp)
-	ctx := context.Background()
-	at := func(offset int64) *time.Time { return ptr(time.UnixMilli(wireAtMs + offset)) }
-	payload := map[string]any{"to": "a@example.com"}
-
-	cases := []struct {
-		fixture string
-		reply   string
-		send    func() error
-	}{
-		{"enqueue_run-null_payload", "replies/enqueue_run.json", func() error {
-			_, err := client.Enqueue(ctx, "send-email", nil, EnqueueOpts{})
-			return err
-		}},
-		{"enqueue_run", "replies/enqueue_run.json", func() error {
-			_, err := client.Enqueue(ctx, "send-email", payload, EnqueueOpts{
-				RunAt: at(0), MaxAttempts: ptr(uint32(5)), ID: ptr("order-42"),
-			})
-			return err
-		}},
-		{"enqueue_run-defaults", "replies/enqueue_run.json", func() error {
-			_, err := client.Enqueue(ctx, "send-email", payload, EnqueueOpts{})
-			return err
-		}},
-		{"get_run_result", "replies/ok-null.json", func() error {
-			_, err := client.Result(ctx, "send-email", "order-42")
-			return err
-		}},
-		{"register_schedules", "", func() error {
-			return client.RegisterSchedules(ctx, []ScheduleSpec{
-				{Name: "nightly-report", Cron: "0 3 * * *", MaxAttempts: 5},
-				{Name: "cleanup", Cron: "*/15 * * * *"},
-			})
-		}},
-		{"register_schedules-empty", "", func() error {
-			return client.RegisterSchedules(ctx, []ScheduleSpec{})
-		}},
-		// A worker that collects no schedules holds a nil slice.
-		{"register_schedules-empty", "", func() error {
-			return client.RegisterSchedules(ctx, nil)
-		}},
-		{"claim_run", "replies/ok-null.json", func() error {
-			_, err := client.Claim(ctx, "worker-1", []string{"send-email", "nightly-report"}, wireLeaseMs)
-			return err
-		}},
-		{"heartbeat_run", "", func() error { return client.Heartbeat(ctx, wireRunID, wireClaim, wireLeaseMs) }},
-		{"save_step", "replies/save_step.json", func() error {
-			stored, err := client.SaveStep(ctx, wireRunID, wireClaim, "fetch-user", map[string]any{"id": "u1"})
-			if err != nil {
-				return err
-			}
-			if !reflect.DeepEqual(decodeJSON(t, stored), map[string]any{"id": "u1"}) {
-				return errors.New("unexpected stored step result")
-			}
-			return nil
-		}},
-		{"complete_run", "", func() error {
-			return client.Complete(ctx, wireRunID, wireClaim, map[string]any{"sent": true})
-		}},
-		{"cancel_run", "", func() error { return client.Cancel(ctx, wireRunID, wireClaim, ptr("customer asked")) }},
-		{"cancel_run-no_reason", "", func() error { return client.Cancel(ctx, wireRunID, wireClaim, nil) }},
-		{"fail_run-retry", "", func() error {
-			return client.Fail(ctx, wireRunID, wireClaim, "smtp timeout", at(60_000), false)
-		}},
-		{"fail_run-finalize", "", func() error {
-			return client.Fail(ctx, wireRunID, wireClaim, "smtp timeout", nil, true)
-		}},
-		{"defer_run", "", func() error { return client.Defer(ctx, wireRunID, wireClaim, at(3_600_000)) }},
-		{"defer_run-indefinite", "", func() error { return client.Defer(ctx, wireRunID, wireClaim, nil) }},
-		{"wait_for_event", "", func() error {
-			return client.WaitForEvent(ctx, wireRunID, wireClaim, "approval", "order-approved", at(86_400_000))
-		}},
-		{"wait_for_event-no_timeout", "", func() error {
-			return client.WaitForEvent(ctx, wireRunID, wireClaim, "approval", "order-approved", nil)
-		}},
-		{"signal", "replies/signal.json", func() error {
-			_, err := client.Signal(ctx, "order-approved", map[string]any{"orderId": "42"})
-			return err
-		}},
-		{"signal-run", "replies/signal-run.json", func() error {
-			_, err := client.SignalRun(ctx, wireRunID, "order-approved", map[string]any{"orderId": "42"})
-			return err
-		}},
-	}
-	for _, tc := range cases {
-		if tc.reply != "" {
-			socket.reply(tc.reply)
-		}
-		if err := tc.send(); err != nil {
-			t.Fatalf("%s: %v", tc.fixture, err)
-		}
-		got := decodeJSON(t, socket.take())
-		want := decodeJSON(t, wireFixture(t, "commands/"+tc.fixture+".json"))
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("%s:\n  sent:    %v\n  fixture: %v", tc.fixture, got, want)
-		}
+func (s *wireSocket) expect(fixture string, got map[string]any) {
+	s.t.Helper()
+	want := decodeWire(s.t, wireFixture(s.t, "commands/"+fixture+".json"))
+	if !reflect.DeepEqual(got, want) {
+		s.t.Errorf("%s:\n  sent:    %v\n  fixture: %v", fixture, got, want)
 	}
 }
 
-func TestWorkflowRepliesParseFromWireFixtures(t *testing.T) {
+func TestNetworkCommandsMatchWireFixtures(t *testing.T) {
 	socket := startWireSocket(t)
-	client := NewClient(socket.path, wireApp)
 	ctx := context.Background()
 
-	socket.reply("replies/claim_run.json")
-	run, err := client.Claim(ctx, "worker-1", []string{"send-email"}, wireLeaseMs)
-	if err != nil {
+	if _, err := Call(ctx, "users.lookup", map[string]any{"id": "u1"}); err != nil {
 		t.Fatal(err)
 	}
-	wantRun := &Run{
-		WorkerID:    wireClaim,
-		ID:          wireRunID,
-		Name:        "send-email",
-		Status:      "running",
-		Attempts:    2,
-		MaxAttempts: 5,
-		RunAtMs:     wireAtMs,
-		StepState:   map[string]any{"fetch-user": map[string]any{"id": "u1"}},
-	}
-	gotPayload := decodeJSON(t, run.Payload)
-	run.Payload = nil
-	if !reflect.DeepEqual(run, wantRun) || !reflect.DeepEqual(gotPayload, map[string]any{"to": "a@example.com"}) {
-		t.Fatalf("claim_run parsed as %+v with payload %v", run, gotPayload)
-	}
-
-	socket.reply("replies/ok-null.json")
-	if run, err := client.Claim(ctx, "worker-1", []string{"send-email"}, wireLeaseMs); err != nil || run != nil {
-		t.Fatalf("a null claim must mean nothing is due: %+v, %v", run, err)
-	}
-
-	socket.reply("replies/enqueue_run.json")
-	enqueued, err := client.Enqueue(ctx, "send-email", nil, EnqueueOpts{})
-	if err != nil || *enqueued != (EnqueueResult{ID: "order-42", Deduplicated: true}) {
-		t.Fatalf("enqueue_run parsed as %+v, %v", enqueued, err)
-	}
+	socket.expect("network_call-call", socket.take())
 
 	socket.reply("replies/run_result-succeeded.json")
-	result, err := client.Result(ctx, "send-email", wireRunID)
-	if err != nil || result.Status != "succeeded" || result.Error != "" ||
-		!reflect.DeepEqual(decodeJSON(t, result.Result), map[string]any{"sent": true}) {
-		t.Fatalf("run_result-succeeded parsed as %+v, %v", result, err)
+	result, err := Result(ctx, "mail.send-email", "run-1")
+	if err != nil || !reflect.DeepEqual(decodeWire(t, result), map[string]any{"sent": true}) {
+		t.Fatalf("run_result-succeeded parsed as %s, %v", result, err)
 	}
+	socket.expect("network_call-result", socket.take())
+
+	runAt := int64(1_767_225_600_000)
+	maxAttempts := uint32(5)
+	id := "order-42"
+	socket.reply("replies/enqueue_run.json")
+	enqueued, err := Enqueue(ctx, "mail.send-email", map[string]any{"to": "a@example.com"}, NetworkEnqueueOptions{
+		RunAtMs: &runAt, MaxAttempts: &maxAttempts, ID: &id,
+	})
+	if err != nil || *enqueued != (NetworkEnqueueResult{ID: "order-42", Deduplicated: true}) {
+		t.Fatalf("enqueue_run parsed as %+v, %v", enqueued, err)
+	}
+	socket.expect("network_call-enqueue", socket.take())
+
+	if _, err := Publish(ctx, "chat.messages", map[string]any{"room": "lobby"}, "message", map[string]any{"text": "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	socket.expect("network_call-publish", socket.take())
+}
+
+func TestNetworkResultRepliesFromWireFixtures(t *testing.T) {
+	socket := startWireSocket(t)
+	ctx := context.Background()
+
 	socket.reply("replies/run_result-dead.json")
-	result, err = client.Result(ctx, "send-email", wireRunID)
-	if err != nil || result.Status != "dead" || result.Error != "smtp timeout" || string(result.Result) != "null" {
-		t.Fatalf("run_result-dead parsed as %+v, %v", result, err)
+	_, err := Result(ctx, "mail.send-email", "run-1")
+	var failed *WorkflowResultError
+	if !errors.As(err, &failed) || failed.Status != "dead" || failed.Message != "smtp timeout" {
+		t.Fatalf("run_result-dead parsed as %#v", err)
 	}
+	socket.take()
+
 	socket.reply("replies/ok-null.json")
-	if result, err := client.Result(ctx, "send-email", wireRunID); err != nil || result != nil {
-		t.Fatalf("a null result must mean no retained run: %+v, %v", result, err)
+	_, err = Result(ctx, "mail.send-email", "run-1")
+	if !errors.As(err, &failed) || failed.Status != "missing" {
+		t.Fatalf("a null result must mean no retained run: %#v", err)
+	}
+	socket.take()
+}
+
+func TestStoreInvalidationMatchesWireFixture(t *testing.T) {
+	Channels.Clear()
+	defer Channels.Clear()
+	socket := startWireSocket(t)
+	store := RegisterStore("messages", StoreDefinition{
+		ParamsSchema: json.RawMessage(`{"type":"object"}`),
+		Load:         func(context.Context, StoreLoadInput) (any, error) { return nil, nil },
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := store.Invalidate(ctx, map[string]any{"chatId": "chat-a"}); err != nil {
+		t.Fatal(err)
+	}
+	got := socket.take()
+
+	socket.expect("channel_publish-store_invalidate", got)
+	t.Setenv("TAKO_BUILD", "v7")
+	if err := store.Invalidate(ctx, map[string]any{"chatId": "chat-a"}); err != nil {
+		t.Fatal(err)
+	}
+	socket.expect("channel_publish-store_invalidate-build", socket.take())
+}
+
+func TestKVCommandsMatchWireFixtures(t *testing.T) {
+	previous := bootstrap
+	t.Cleanup(func() { bootstrap = previous })
+	bootstrap = &internal.Bootstrap{KV: map[string]internal.KVConnection{"sessions": {Token: "kv-token-example"}}}
+	socket := startWireSocket(t)
+	ctx := context.Background()
+	sessions, ok := GetKV("sessions")
+	if !ok {
+		t.Fatal("GetKV(sessions) must find the binding")
 	}
 
-	socket.reply("replies/signal.json")
-	if woken, err := client.Signal(ctx, "order-approved", nil); err != nil || woken != 2 {
-		t.Fatalf("signal parsed as %d, %v", woken, err)
+	if err := sessions.Put(ctx, "session:1", map[string]string{"user": "u1"}, WithTTL(24*time.Hour)); err != nil {
+		t.Fatal(err)
 	}
-	socket.reply("replies/signal-run.json")
-	if status, err := client.SignalRun(ctx, wireRunID, "order-approved", nil); err != nil || status != SignalBuffered {
-		t.Fatalf("signal-run parsed as %q, %v", status, err)
+	socket.expect("kv-put", socket.take())
+	if err := sessions.Put(ctx, "settings", 1); err != nil {
+		t.Fatal(err)
 	}
-	socket.reply("replies/ok-null.json")
-	if status, err := client.SignalRun(ctx, wireRunID, "order-approved", nil); err == nil {
-		t.Fatalf("a reply without a status must fail, got %q", status)
-	}
-	for _, reply := range []string{"wait_for_event.json", "wait_for_event-delivered.json"} {
-		socket.reply("replies/" + reply)
-		if err := client.WaitForEvent(ctx, wireRunID, wireClaim, "approval", "order-approved", nil); err != nil {
-			t.Fatalf("%s: %v", reply, err)
-		}
-	}
+	socket.expect("kv-put-no-ttl", socket.take())
 
-	socket.reply("replies/ok.json")
-	if err := client.Heartbeat(ctx, wireRunID, wireClaim, wireLeaseMs); err != nil {
-		t.Fatalf("ok reply: %v", err)
+	// JSON null is a value; a null reply means the key is not set.
+	socket.reply("replies/cache-hit-null.json")
+	value := map[string]string{"kept": "yes"}
+	found, err := sessions.Get(ctx, "session:1", &value)
+	if err != nil || !found || value != nil {
+		t.Fatalf("a stored null parsed as %v, %v, %v", value, found, err)
 	}
+	socket.expect("kv-get", socket.take())
+	socket.reply("replies/ok-null.json")
+	value = map[string]string{"kept": "yes"}
+	found, err = sessions.Get(ctx, "session:1", &value)
+	if err != nil || found || value["kept"] != "yes" {
+		t.Fatalf("a missing key parsed as %v, %v, %v", value, found, err)
+	}
+	socket.expect("kv-get", socket.take())
+
+	if err := sessions.Delete(ctx, "session:1"); err != nil {
+		t.Fatal(err)
+	}
+	socket.expect("kv-delete", socket.take())
+
+	socket.reply("replies/error-unavailable.json")
+	if err := sessions.Put(ctx, "session:1", 1); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a rejection must keep its code: %v", err)
+	}
+	socket.take()
 }
 
 func TestErrorRepliesFromWireFixturesMapToSentinels(t *testing.T) {
@@ -335,34 +281,36 @@ func TestErrorRepliesFromWireFixturesMapToSentinels(t *testing.T) {
 		t.Fatalf("error fixtures %v do not match the sentinels this test knows", names)
 	}
 
+	Channels.Clear()
+	defer Channels.Clear()
 	socket := startWireSocket(t)
-	client := NewClient(socket.path, wireApp)
+	store := RegisterStore("messages", StoreDefinition{
+		Load: func(context.Context, StoreLoadInput) (any, error) { return nil, nil },
+	})
 	for _, name := range names {
 		sentinel, known := sentinels[name]
 		if !known {
 			t.Fatalf("no sentinel for %s", name)
 		}
-		var reply struct {
-			Message string `json:"message"`
-			Code    string `json:"code"`
-		}
-		if err := json.Unmarshal(wireFixture(t, "replies/"+name), &reply); err != nil {
-			t.Fatal(err)
-		}
-		socket.reply("replies/" + name)
-		err := client.Heartbeat(context.Background(), wireRunID, wireClaim, wireLeaseMs)
-		var serverErr *ServerError
-		if !errors.As(err, &serverErr) || serverErr.Message != reply.Message || serverErr.Code != reply.Code {
-			t.Fatalf("%s: %#v", name, err)
-		}
-		for _, other := range all {
-			if errors.Is(err, other) != (other == sentinel) {
-				t.Fatalf("%s: errors.Is(%v) = %v", name, other, errors.Is(err, other))
+		code, _ := decodeWire(t, wireFixture(t, "replies/"+name))["code"].(string)
+		// Network calls and store invalidations drop the server's diagnostic,
+		// which may describe another app's internals; the code is kept.
+		for _, send := range []func() error{
+			func() error { _, err := Call(context.Background(), "users.lookup", nil); return err },
+			func() error { return store.Invalidate(context.Background(), nil) },
+		} {
+			socket.reply("replies/" + name)
+			err := send()
+			var serverErr *ServerError
+			if !errors.As(err, &serverErr) || serverErr.Code != code {
+				t.Fatalf("%s: %#v", name, err)
 			}
+			for _, other := range all {
+				if errors.Is(err, other) != (other == sentinel) {
+					t.Fatalf("%s: errors.Is(%v) = %v", name, other, errors.Is(err, other))
+				}
+			}
+			socket.take()
 		}
-		if isStaleOwner(err) != (sentinel == ErrRunNotOwned) {
-			t.Fatalf("%s: stale owner = %v", name, isStaleOwner(err))
-		}
-		socket.take()
 	}
 }

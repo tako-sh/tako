@@ -88,7 +88,7 @@ Secrets come from one place: the fd 3 bootstrap envelope Tako hands to your proc
 
 ## Channels
 
-The root `tako.sh` Go module registers [channel definitions](/docs/channels/) and serves their authorization callbacks. This example uses the default receive-only SSE transport:
+The `tako.sh` Go module registers [channel definitions](/docs/channels/) and serves their authorization callbacks. This example uses the default receive-only SSE transport:
 
 ```go
 import (

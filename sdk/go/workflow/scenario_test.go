@@ -1,4 +1,4 @@
-package tako
+package workflow
 
 // Plays every shared workflow scenario in test-support/workflow-scenarios
 // against the real Go worker. The JavaScript SDK plays the same files; the
@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	scenarioDir = "../../test-support/workflow-scenarios"
+	scenarioDir = "../../../test-support/workflow-scenarios"
 	scenarioApp = "scenario-app"
 	// Far longer than any scenario, so a heartbeat is never due.
 	scenarioHeartbeatMs = 3_600_000

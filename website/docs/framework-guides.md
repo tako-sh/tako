@@ -29,13 +29,13 @@ See [Presets](/presets/) for defaults. A framework being built with Vite does no
 
 ## Language and SDK support
 
-| Capability                                                | JavaScript / TypeScript                                                         | Go                                               | Rust                            |
-| --------------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------ | ------------------------------- |
-| HTTP runtime and app secrets                              | `tako.sh`                                                                       | Root `tako.sh` module                            | `tako` crate                    |
-| Presence and Store backends                               | Definitions discovered under `app_root`                                         | Explicit registrations                           | Explicit registries             |
-| Workflow handlers and workers                             | `defineWorkflow`                                                                | Separate `github.com/tako-sh/tako/sdk/go` module | No workflow SDK API currently   |
-| Storage URL helpers, image URL helpers, server JSON cache | JavaScript SDK helpers                                                          | No equivalent helpers currently                  | No equivalent helpers currently |
-| Browser realtime and React hooks                          | Shared `tako.sh/client` and `tako.sh/react` clients, including Go/Rust backends | Same browser clients                             | Same browser clients            |
+| Capability                                                | JavaScript / TypeScript                                                         | Go                              | Rust                            |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------------- | ------------------------------- |
+| HTTP runtime and app secrets                              | `tako.sh`                                                                       | `tako.sh` module                | `tako` crate                    |
+| Presence and Store backends                               | Definitions discovered under `app_root`                                         | Explicit registrations          | Explicit registries             |
+| Workflow handlers and workers                             | `defineWorkflow`                                                                | `tako.sh/workflow` package      | No workflow SDK API currently   |
+| Storage URL helpers, image URL helpers, server JSON cache | JavaScript SDK helpers                                                          | No equivalent helpers currently | No equivalent helpers currently |
+| Browser realtime and React hooks                          | Shared `tako.sh/client` and `tako.sh/react` clients, including Go/Rust backends | Same browser clients            | Same browser clients            |
 
 Code groups on multi-language pages show supported equivalents. Command-line configuration is shared, while SDK function names and feature availability differ. The individual [SDK skills](https://tako.sh/skills.md) provide language-specific details.
 

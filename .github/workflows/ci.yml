@@ -257,21 +257,17 @@ jobs:
 
       - name: Format check
         run: |
-          test -z "$(gofmt -l . examples/go/)" || {
-            echo "Go files not formatted. Run: gofmt -w . examples/go/"
-            gofmt -l . examples/go/
+          test -z "$(gofmt -l sdk/go examples/go/)" || {
+            echo "Go files not formatted. Run: gofmt -w sdk/go examples/go/"
+            gofmt -l sdk/go examples/go/
             exit 1
           }
 
       - name: Vet
-        run: |
-          go vet ./...
-          (cd sdk/go && go vet ./...)
+        run: cd sdk/go && go vet ./...
 
       - name: Test
-        run: |
-          go test ./...
-          (cd sdk/go && go test ./...)
+        run: cd sdk/go && go test ./...
 
       - name: Build examples
         run: |
