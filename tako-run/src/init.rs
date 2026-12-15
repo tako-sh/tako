@@ -15,10 +15,26 @@ fn syscall(result: libc::c_long) -> Result<()> {
 }
 
 fn confine(last_cap: u32, plan: &Plan, filter: &'static [u8]) -> Result<()> {
-    thread::set_thread_groups(&[])?;
+    let options = plan.service.as_deref();
+    if !options.is_some_and(|s| s.keep_groups) {
+        thread::set_thread_groups(options.map_or(&[], |s| s.groups.as_slice()))?;
+    }
+    if let Some((soft, hard)) = options.and_then(|s| s.nofile) {
+        process::setrlimit(
+            process::Resource::Nofile,
+            process::Rlimit {
+                current: Some(soft),
+                maximum: Some(hard),
+            },
+        )?;
+    }
+    let caps = options.map_or(CapabilitySet::empty(), |s| s.caps);
     thread::clear_ambient_capability_set()?;
     for cap in 0..=last_cap {
-        thread::remove_capability_from_bounding_set(CapabilitySet::from_bits_retain(1 << cap))?;
+        let bit = CapabilitySet::from_bits_retain(1 << cap);
+        if !caps.contains(bit) {
+            thread::remove_capability_from_bounding_set(bit)?;
+        }
     }
     thread::set_thread_gid(thread::Gid::from_raw(plan.gid))?;
     thread::set_thread_uid(thread::Uid::from_raw(plan.uid))?;
@@ -26,8 +42,8 @@ fn confine(last_cap: u32, plan: &Plan, filter: &'static [u8]) -> Result<()> {
     thread::set_capabilities(
         None,
         CapabilitySets {
-            permitted: empty,
-            effective: empty,
+            permitted: caps,
+            effective: caps,
             inheritable: empty,
         },
     )?;
@@ -53,6 +69,7 @@ pub struct Setup {
     pub output: File,
     pub errors: File,
     pub net: File,
+    pub owner: Option<std::os::fd::OwnedFd>,
 }
 
 pub enum Context<'a> {
@@ -71,6 +88,16 @@ pub fn exec(
     // SAFETY: restore the normal pipe behavior Rust changed at startup.
     if unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) } == libc::SIG_ERR {
         return Err(Errno::from_io_error(&std::io::Error::last_os_error()).unwrap());
+    }
+    if let Some(score) = plan.service.as_ref().and_then(|s| s.oom.as_deref()) {
+        let file = rustix::fs::open(
+            c"/proc/self/oom_score_adj",
+            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        if rustix::io::write(file, score.as_bytes())? != score.len() {
+            return Err(Errno::IO);
+        }
     }
     match setup {
         Context::Init(setup) => {
@@ -104,7 +131,11 @@ pub fn exec(
     }
     process::umask(rustix::fs::Mode::from_bits_retain(plan.umask));
     confine(last_cap, plan, filter)?;
-    if let Context::Exec(_, owner) = setup {
+    let owner = match setup {
+        Context::Exec(_, owner) => Some(owner),
+        Context::Init(setup) => setup.owner.as_ref(),
+    };
+    if let Some(owner) = owner {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
         // A cancelled health check must not outlive its exec helper. Arm
         // after changing credentials, then close the death-before-arm race.
@@ -134,14 +165,29 @@ pub fn exec(
         ))?;
     }
     process::chdir(plan.cwd.as_c_str())?;
-    // SAFETY: the plan owns all argument and environment strings and both
-    // pointer arrays are null terminated. No launcher environment is copied.
-    unsafe {
-        libc::execve(
-            plan.args.pointers[0],
-            plan.args.pointers.as_ptr(),
-            plan.env.pointers.as_ptr(),
-        );
+    let execute = |path| {
+        // SAFETY: the plan owns all immutable strings, and the exec arrays
+        // are null terminated. No launcher environment is copied.
+        unsafe {
+            libc::execve(
+                path,
+                plan.args.pointers.as_ptr(),
+                plan.env.pointers.as_ptr(),
+            );
+        }
+        Errno::from_io_error(&std::io::Error::last_os_error()).unwrap()
+    };
+    if let Some(service) = &plan.service {
+        let mut denied = false;
+        for program in &service.programs {
+            match execute(program.as_ptr()) {
+                Errno::NOENT | Errno::NOTDIR => (),
+                Errno::ACCESS => denied = true,
+                other => return Err(other),
+            }
+        }
+        Err(if denied { Errno::ACCESS } else { Errno::NOENT })
+    } else {
+        Err(execute(plan.args.pointers[0]))
     }
-    Err(Errno::from_io_error(&std::io::Error::last_os_error()).unwrap())
 }

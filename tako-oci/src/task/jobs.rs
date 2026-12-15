@@ -94,7 +94,7 @@ fn literal(path: &Path) -> Result<&str> {
         .ok_or(Error::other("invalid systemd launch path"))
 }
 
-pub(super) async fn launch(bundle: &Path, id: &str, logs: bool) -> Result<String> {
+pub(super) async fn launch(bundle: &Path, id: &str, logs: bool, native: bool) -> Result<String> {
     let mut nonce = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut nonce)?;
     let attempt = format!("{id}-{}", hex::encode(nonce));
@@ -147,11 +147,18 @@ pub(super) async fn launch(bundle: &Path, id: &str, logs: bool) -> Result<String
         .arg("--property=StandardError=null")
         .arg(format!(
             "--property=ExecStopPost={exe} runtime-record {attempt}"
-        ))
+        ));
+    if native && let Some(root) = env::var_os("TAKO_DATA_DIR") {
+        command.arg(format!(
+            "--setenv=TAKO_DATA_DIR={}",
+            literal(Path::new(&root))?
+        ));
+    }
+    command
         .arg(launcher)
         .arg("runtime-exec")
         .arg(owner.to_string());
-    if logs {
+    if logs && !native {
         // The shell only redirects descriptors and execs crun. Both FIFO
         // ends stay open across a daemon restart, including for short jobs.
         command.args([
@@ -162,25 +169,27 @@ pub(super) async fn launch(bundle: &Path, id: &str, logs: bool) -> Result<String
             work,
         ]);
     }
-    let status = timeout(
-        DEADLINE,
+    if native {
         command
-            .args([
-                "crun",
-                "--root",
-                &format!("{work}/states"),
-                "--systemd-cgroup",
-                "run",
-                "--pid-file",
-                &format!("{work}/pid"),
-                "-b",
-                work,
-                id,
-            ])
-            .kill_on_drop(true)
-            .status(),
-    )
-    .await??;
+            .arg(super::runtime::binary()?)
+            .arg("task-job")
+            .arg(work)
+            .arg(if logs { "logs" } else { "quiet" });
+    } else {
+        command.args([
+            "crun",
+            "--root",
+            &format!("{work}/states"),
+            "--systemd-cgroup",
+            "run",
+            "--pid-file",
+            &format!("{work}/pid"),
+            "-b",
+            work,
+            id,
+        ]);
+    }
+    let status = timeout(DEADLINE, command.kill_on_drop(true).status()).await??;
     if !status.success() {
         return Err(Error::other(UNKNOWN));
     }

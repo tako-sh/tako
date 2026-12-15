@@ -21,9 +21,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import launch
 
-BINARY = HERE / "target/release/tako-launch"
+RUNTIME = HERE.parents[2] / "tako-run"
+BINARY = RUNTIME / "target/release/tako-run"
 CGROUP = Path("/sys/fs/cgroup")
-MASKS = (HERE / "masked.txt").read_text().splitlines()
+MASKS = (RUNTIME / "masked.txt").read_text().splitlines()
 now = time.monotonic_ns
 
 

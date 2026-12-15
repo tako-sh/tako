@@ -45,7 +45,7 @@ pub struct Strings {
 }
 
 impl Strings {
-    fn new(values: Vec<String>) -> io::Result<Self> {
+    pub fn new(values: Vec<String>) -> io::Result<Self> {
         let values = values
             .into_iter()
             .map(CString::new)
@@ -67,12 +67,14 @@ pub struct Plan {
     pub uid: u32,
     pub gid: u32,
     pub umask: u32,
-    pub limits: [(&'static str, String); 3],
+
+    pub limits: Vec<(&'static str, String)>,
+    pub service: Option<Box<crate::service::Settings>>,
     pub readonly: bool,
     pub mounts: Vec<Mount>,
 }
 
-fn private_input(name: &str, limit: u64) -> io::Result<Vec<u8>> {
+pub fn private_input(name: &str, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let file = File::options()
         .read(true)
@@ -142,7 +144,8 @@ impl Plan {
             uid: input.uid,
             gid: input.gid,
             umask: input.umask,
-            limits: [
+            service: None,
+            limits: vec![
                 ("memory.max", input.memory.to_string()),
                 ("cpu.max", format!("{} 100000", input.cpu_quota)),
                 ("pids.max", input.pids.to_string()),

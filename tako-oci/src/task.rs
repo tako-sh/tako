@@ -1,9 +1,11 @@
-//! Rootless crun task lifecycle. One private bundle, immutable container ID,
+//! Rootless container task lifecycle. One private bundle, immutable container ID,
 //! and serial mutation gate per task. Dropping an observer never stops a task.
 mod exec;
 mod jobs;
 mod logs;
 mod process;
+mod runtime;
+pub(crate) use runtime::use_tako_run;
 
 use process::Process;
 use rustix::process::Signal;
@@ -298,7 +300,9 @@ impl Inner {
     }
 
     async fn delete_stopped(&self) -> Result<()> {
-        if self.exists()?
+        if self.exists()? && runtime::native(&self.bundle)? {
+            runtime::delete(&self.bundle, &self.id).await?;
+        } else if self.exists()?
             && !timeout(DEADLINE, self.runtime().args(["delete", &self.id]).status())
                 .await??
                 .success()
@@ -327,11 +331,17 @@ impl Inner {
             .mode(0o700)
             .create(self.bundle.join("states"))?;
         let started_at = now();
+        let native = runtime::native(&self.bundle)?;
         if self.job {
-            let attempt = jobs::launch(&self.bundle, &self.id, logs).await?;
+            let attempt = jobs::launch(&self.bundle, &self.id, logs, native).await?;
             return self.observe_job(attempt, started_at).await;
         }
         process::become_subreaper()?;
+        if native {
+            let pid = runtime::launch(&self.id, logs).await?;
+            let process = Process::open(pid, &self.id)?;
+            return self.observe(process, None, started_at, true);
+        }
         let status = timeout(
             DEADLINE,
             self.runtime()
@@ -397,6 +407,12 @@ impl Inner {
                 self.complete(-1).await
             } else {
                 Ok(status)
+            };
+        }
+        if runtime::native(&self.bundle)? {
+            return match runtime::state(&self.bundle, &self.id).await? {
+                Some(pid) => self.observe(Process::open(pid, &self.id)?, None, started_at, false),
+                None => self.complete(status.exit_code.unwrap_or(-1)).await,
             };
         }
         let raw = timeout(DEADLINE, self.runtime().args(["state", &self.id]).output()).await??;

@@ -28,7 +28,7 @@ pub fn publish(pid: i32) -> io::Result<()> {
     fs::rename(".init", "init")
 }
 
-pub fn identify(group: &Path) -> io::Result<(i32, OwnedFd)> {
+pub fn identify(group: &Path, net: &Path) -> io::Result<(i32, OwnedFd)> {
     let record = fs::read_to_string("init")?;
     let (pid, tick) = record
         .trim()
@@ -50,7 +50,7 @@ pub fn identify(group: &Path) -> io::Result<(i32, OwnedFd)> {
     let expected = pid.to_string();
     if !init
         || start_tick(pid)? != tick
-        || fs::metadata(format!("/proc/{pid}/ns/net"))?.ino() != fs::metadata("net")?.ino()
+        || fs::metadata(format!("/proc/{pid}/ns/net"))?.ino() != fs::metadata(net)?.ino()
         || !fs::read_to_string(group.join("cgroup.procs"))?
             .lines()
             .any(|p| p == expected)
@@ -68,8 +68,8 @@ pub fn identify(group: &Path) -> io::Result<(i32, OwnedFd)> {
     Ok((pid, task))
 }
 
-pub fn join(group: &Path, pid: i32) -> io::Result<OwnedFd> {
-    let (expected, task) = identify(group)?;
+pub fn join(group: &Path, pid: i32, net: &Path) -> io::Result<OwnedFd> {
+    let (expected, task) = identify(group, net)?;
     if expected != pid {
         return Err(io::Error::other("unexpected task PID"));
     }

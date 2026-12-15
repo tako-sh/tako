@@ -132,3 +132,123 @@ fn docker_save_zstd_verifies_config_and_uses_the_original_diff_id() -> io::Resul
     );
     Ok(())
 }
+
+// Keep fixture construction inside the image module. Only this test can
+// manufacture an Image without going through admission and verification.
+#[tokio::test]
+#[ignore = "requires a fresh, delegated rootless test anchor and the static Tako probe"]
+async fn tako_run_lifecycle() {
+    use crate::{data_dir, network::NetworkState, run_dir, spec, task::Task};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::time::Duration;
+    assert!(crate::task::use_tako_run().unwrap());
+    let probe = std::env::var_os("TAKO_TEST_PROBE").unwrap();
+    let id = "a".repeat(64);
+    let bundle = run_dir().join("tasks").join(&id);
+    let net_dir = run_dir().join("networks").join(&id);
+    let lower = data_dir().join("fixture");
+    assert!(
+        !run_dir().exists() && !data_dir().exists(),
+        "use an empty test home"
+    );
+    for path in [
+        &bundle,
+        &net_dir,
+        &lower,
+        &crate::volume_root(),
+        &data_dir().join("writable"),
+        &data_dir().join("logs"),
+    ] {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(path)
+            .unwrap();
+    }
+    fs::write(run_dir().join("owner.pid"), std::process::id().to_string()).unwrap();
+    let namespace = net_dir.join("netns");
+    File::create_new(&namespace).unwrap();
+    let mut child = std::process::Command::new("/bin/true");
+    crate::namespaces::attach_new_net(&mut child, &namespace).unwrap();
+    assert!(child.status().unwrap().success());
+    let network = NetworkState {
+        namespace,
+        ports: vec![],
+        resolv_conf: "nameserver 127.0.0.1".into(),
+        hosts: "127.0.0.1 localhost".into(),
+        ip: std::net::Ipv4Addr::LOCALHOST,
+    };
+    fs::copy(probe, lower.join("probe")).unwrap();
+    let image = Image {
+        id: "fixture".into(),
+        rootfs: lower.clone(),
+        config: json!({"Cmd":["probe","managed"],"Env":["PATH=/"]}),
+        manifest: json!({}),
+        source_digest: String::new(),
+        allocated_bytes: 0,
+        _lease: Arc::new(File::open(lower).unwrap()),
+    };
+    let flags = [
+        "--name=fixture",
+        "--hostname=managed",
+        "--label=sh.tako.compose.project=app",
+        "--mount=type=volume,source=app_cache,target=/cache",
+        "--tmpfs=/run:rw,noexec,mode=755,size=1m",
+        "--secret=resource0,type=mount,target=/run/tako-bootstrap.json,mode=0400",
+        "--memory=128m",
+        "--memory-swap=128m",
+        "--memory-reservation=1m",
+        "--cpus=1",
+        "--pids-limit=32",
+        "--ulimit=nofile=1024:1024",
+        "--read-only",
+        "--",
+        "fixture",
+    ]
+    .map(str::to_string);
+    let spec = spec::parse(
+        &flags,
+        &[("__TAKO_OCI_SECRET_resource0".into(), "token".into())],
+    )
+    .unwrap();
+    spec::prepare(&spec, &id, &bundle, &image, &network).unwrap();
+    let task = Task::new(bundle.clone(), id.clone(), false, None).unwrap();
+    let data = crate::volume_root().join("app_cache/_data");
+    for iteration in 1..=2 {
+        let pid = task.start().await.unwrap().pid;
+        assert_eq!(task.start().await.unwrap().pid, pid);
+        let health = task
+            .exec_input(
+                &["probe".into(), "managed-health".into()],
+                b"input".to_vec(),
+            )
+            .await
+            .unwrap();
+        assert!(health.status.success(), "{:?}", health);
+        assert_eq!(health.stdout, b"ok\n");
+        assert!(
+            task.probe(
+                &["probe".into(), "managed".into()],
+                Duration::from_millis(100)
+            )
+            .await
+            .is_err()
+        );
+        assert!(task.inspect().running);
+        fs::write(data.join("stop"), "").unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), task.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, 42);
+        fs::remove_file(data.join("stop")).unwrap();
+        assert_eq!(
+            fs::read_to_string(data.join("visits")).unwrap().len(),
+            iteration
+        );
+    }
+    task.remove().await.unwrap();
+    spec::cleanup(&bundle).unwrap();
+    rustix::mount::unmount(&network.namespace, rustix::mount::UnmountFlags::empty()).unwrap();
+    assert!(!bundle.join("states").join(id).exists());
+}

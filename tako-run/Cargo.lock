@@ -152,7 +152,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "tako-launch"
+name = "tako-run"
 version = "0.0.0"
 dependencies = [
  "libc",

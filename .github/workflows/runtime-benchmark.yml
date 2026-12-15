@@ -5,7 +5,8 @@ on:
   pull_request:
     paths:
       - benchmarks/runtime/**
-      - tako-oci/src/spec/seccomp.rs
+      - tako-run/**
+      - tako-oci/src/**
       - .github/workflows/runtime-benchmark.yml
       - tako-server/src/proxy/server/runtime_benchmark.rs
 
@@ -17,6 +18,52 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  service:
+    name: tako-run with the installed supervisor
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      TAKO_TELEMETRY: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build the service and runtime
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get install -y --no-install-recommends nasm libseccomp-dev
+          cargo build --locked --release --manifest-path tako-run/Cargo.toml
+          cargo build --locked -p tako-server --bin tako-server
+      - name: Exercise the opt-in runtime on a fresh deployment
+        run: |
+          set -euo pipefail
+          export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"
+          export TAKO_DATA_DIR="$TAKO_TEST_RUNTIME_DATA"
+          mkdir -m 700 "$TAKO_DATA_DIR"
+          sudo install -m 0755 tako-run/target/release/tako-run /usr/local/bin/
+          sudo install -Dm644 tako-run/systemd/anchor.conf /etc/systemd/user/tako-runtime-anchor.service.d/tako-run.conf
+          sudo install -Dm644 tako-run/systemd/runtime.conf /etc/systemd/user/tako-runtime.service.d/tako-run.conf
+          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/debug/tako-server" "$TAKO_DATA_DIR"
+          export PATH="/usr/local/libexec/tako/userns:$PATH"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          trap 'tako-server runtime-ctl reset; systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service' EXIT
+          tako-server runtime-ctl check
+          systemctl --user show tako-runtime.service -p Environment --value | grep -qw 'TAKO_OCI_RUNTIME=tako-run'
+          cargo test -p tako-compose --locked --test detached --test runtime -- --ignored --test-threads=1
+          pgrep -u "$USER" -x tako-run
+          cargo test -p tako-compose --locked --lib -- --ignored --test-threads=1
+          cargo test -p tako-server --locked --bin tako-server compose_runtime::tests -- --ignored --test-threads=1
+          cargo test -p tako-server --locked --bin tako-server tests::compose_scaling -- --ignored --test-threads=1
+          cargo test -p tako-server --locked --bin tako-server tests::compose_sdk -- --ignored --test-threads=1
+          cargo test -p tako-cli --locked --bin tako-dev-server tests::compose -- --ignored --test-threads=1
+      - name: Show runtime errors
+        if: failure()
+        run: journalctl --user -u tako-runtime -u tako-runtime-anchor -u tako-runtime-network --no-pager -n 100
+
   launch:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -54,15 +101,16 @@ jobs:
           cargo test --release --locked
           cargo build --release --locked
       - name: Check the experimental Rust launcher and recorded samples
-        working-directory: benchmarks/runtime/launcher
+        working-directory: tako-run
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y libseccomp-dev python3-z3
           cargo fmt --check
-          rustfmt --edition 2024 --check probe.rs
+          rustfmt --edition 2024 --check ../benchmarks/runtime/launcher/probe.rs
           cargo test --release --locked
           cargo build --release --locked --message-format=json | /usr/bin/python3 -B filter_equivalence.py
+          cd ../benchmarks/runtime/launcher
           python3 -B -m unittest test_compare
           python3 -B ../report.py ../results/launcher-*.jsonl.gz
       - name: Check the rootless environment

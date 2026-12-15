@@ -1,9 +1,12 @@
-//! Detached launches of the benchmark's prepared scratch services. This
-//! executable is single threaded. Never clone from a Tokio worker.
+//! Tako's rootless container runtime. Linux only, always single threaded.
+//! Never clone from the supervisor's Tokio workers.
 mod init;
 mod lifecycle;
+mod managed;
 mod mounts;
 mod plan;
+mod service;
+mod volumes;
 use plan::Plan;
 
 use linux_raw_sys::general::{CLONE_INTO_CGROUP, clone_args};
@@ -55,8 +58,8 @@ fn valid_name(name: &str) -> bool {
         .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn delegated_parent() -> io::Result<PathBuf> {
-    let current = fs::read_to_string("/proc/self/cgroup")?;
+fn delegated_parent(pid: &str) -> io::Result<PathBuf> {
+    let current = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
     let parent = current
         .trim_end()
         .strip_prefix("0::/")
@@ -76,10 +79,15 @@ struct Anchor {
     work: File,
     parent: PathBuf,
     last_cap: u32,
+    spawned: std::cell::Cell<i32>,
 }
 
 impl Anchor {
     fn open(filter: &'static [u8]) -> io::Result<Self> {
+        Self::with_parent(filter, delegated_parent("self")?)
+    }
+
+    fn with_parent(filter: &'static [u8], parent: PathBuf) -> io::Result<Self> {
         let width = size_of::<libc::sock_filter>();
         assert!(filter.len().is_multiple_of(width) && (1..=4096).contains(&(filter.len() / width)));
         check_anchor()?;
@@ -93,7 +101,8 @@ impl Anchor {
         Ok(Self {
             filter,
             work: File::open(".")?,
-            parent: delegated_parent()?,
+            parent,
+            spawned: std::cell::Cell::new(0),
             last_cap,
         })
     }
@@ -102,6 +111,11 @@ impl Anchor {
         if !valid_name(name) {
             return Err(io::Error::other("invalid task name"));
         }
+        self.chdir(name)?;
+        Ok(self.parent.join(name))
+    }
+
+    fn chdir(&self, name: &str) -> io::Result<()> {
         let dir = rustix::fs::openat(
             &self.work,
             name,
@@ -113,13 +127,13 @@ impl Anchor {
         let dir = File::from(dir);
         let meta = dir.metadata()?;
         if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o077 != 0 {
-            return Err(io::Error::other("expected a private scratch bundle"));
+            return Err(io::Error::other("expected a private task bundle"));
         }
         process::fchdir(dir)?;
         if Path::new("config.json").try_exists()? {
             return Err(io::Error::other("OCI configs are unsupported"));
         }
-        Ok(self.parent.join(name))
+        Ok(())
     }
 
     fn launch(&self, name: &str, detached: bool) -> io::Result<i32> {
@@ -137,6 +151,7 @@ impl Anchor {
             input: File::open("/dev/null")?,
             output: pipe("stdout.pipe")?,
             errors: pipe("stderr.pipe")?,
+            owner: None,
         };
         if detached {
             if Path::new("job.claim").try_exists()? {
@@ -163,7 +178,7 @@ impl Anchor {
         let group = self.enter(name)?;
         let plan = Plan::read(true)?;
         let leaf = File::open(&group)?;
-        let init = lifecycle::join(&group, pid)?;
+        let init = lifecycle::join(&group, pid, Path::new("net"))?;
         let owner = process::pidfd_open(process::getpid(), process::PidfdFlags::empty())?;
         let (_, pidfd) = self.start(&leaf, &plan, init::Context::Exec(&init, &owner), false)?;
         std::process::exit(lifecycle::wait(&pidfd)?)
@@ -216,6 +231,7 @@ impl Anchor {
             // SAFETY: no parent destructors or stdio flushes in the child.
             unsafe { libc::_exit(127) }
         }
+        self.spawned.set(pid as i32);
         // SAFETY: successful CLONE_PIDFD transferred a fresh descriptor to us.
         let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
         drop(sender);
@@ -223,9 +239,10 @@ impl Anchor {
         // check liveness before publishing the PID to the subreaper.
         let mut errno = [0; 4];
         receiver.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
-        match receiver.read(&mut errno) {
+        let result = match receiver.read(&mut errno) {
             Ok(0) => {
                 if detached
+                    && plan.service.is_none()
                     && event::poll(
                         &mut [PollFd::new(&pidfd, PollFlags::IN)],
                         Some(&event::Timespec::default()),
@@ -233,12 +250,16 @@ impl Anchor {
                 {
                     return Err(io::Error::other("init exited before handoff"));
                 }
-                Ok((pid as i32, pidfd))
+                Ok(pid as i32)
             }
             Ok(4) => Err(io::Error::from_raw_os_error(i32::from_ne_bytes(errno))),
             Ok(_) => Err(io::Error::other("short init error")),
             Err(error) => Err(error),
+        };
+        if result.is_err() {
+            let _ = process::pidfd_send_signal(&pidfd, process::Signal::KILL);
         }
+        result.map(|pid| (pid, pidfd))
     }
 }
 
@@ -271,6 +292,7 @@ fn configure(group: &Path, plan: &Plan) -> io::Result<File> {
 
 fn main() -> io::Result<()> {
     match env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [cmd, ..] if cmd == "serve-tasks" || cmd.starts_with("task-") => managed::dispatch(),
         [cmd] if cmd == "profile" => {
             println!(
                 "{}",
@@ -284,7 +306,7 @@ fn main() -> io::Result<()> {
         }
         [cmd, name] if cmd == "state" => {
             let group = Anchor::open(COMPACT)?.enter(name)?;
-            let (pid, _handle) = lifecycle::identify(&group)?;
+            let (pid, _handle) = lifecycle::identify(&group, Path::new("net"))?;
             writeln!(io::stdout().lock(), "{pid}")
         }
         [cmd, name, pid] if cmd == "exec" => {
@@ -311,7 +333,7 @@ fn main() -> io::Result<()> {
             Ok(())
         }
         _ => Err(io::Error::other(
-            "usage: tako-launch run TASK|job TASK|exec TASK PID|serve|serve-original|state TASK|profile",
+            "usage: tako-run run TASK|job TASK|exec TASK PID|serve|serve-original|state TASK|profile",
         )),
     }
 }

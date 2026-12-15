@@ -1,0 +1,173 @@
+//! The service account opts in for new bundles only. The private input
+//! filename pins the backend for subsequent starts, adoption and cleanup.
+//! Never replay a possibly successful launch with another runtime.
+use super::{DEADLINE, process::Process};
+use std::{
+    env,
+    io::{Error, Result},
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdout, Command},
+    sync::Mutex,
+    time::timeout,
+};
+
+pub(crate) fn use_tako_run() -> std::result::Result<bool, String> {
+    match env::var("TAKO_OCI_RUNTIME").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("crun") => Ok(false),
+        Ok("tako-run") => Ok(true),
+        _ => Err("Expected TAKO_OCI_RUNTIME=crun or tako-run".into()),
+    }
+}
+
+pub(super) fn native(bundle: &Path) -> Result<bool> {
+    match (
+        bundle.join("run.json").try_exists()?,
+        bundle.join("config.json").try_exists()?,
+    ) {
+        (true, false) => Ok(true),
+        (false, true) => Ok(false),
+        _ => Err(Error::other("missing or ambiguous runtime bundle")),
+    }
+}
+
+pub(super) fn binary() -> Result<PathBuf> {
+    let server = match env::var_os("TAKO_RUNTIME_BINARY") {
+        Some(value) => PathBuf::from(value),
+        None => env::current_exe()?,
+    };
+    if !server.is_absolute() || server.file_name().is_none() {
+        return Err(Error::other("invalid runtime installation path"));
+    }
+    Ok(server.with_file_name("tako-run"))
+}
+
+pub(super) fn command() -> Result<Command> {
+    let mut cmd = Command::new(binary()?);
+    cmd.current_dir(crate::run_dir().join("tasks"))
+        .env_remove("NOTIFY_SOCKET")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    Ok(cmd)
+}
+
+struct Broker {
+    child: Child,
+    output: BufReader<ChildStdout>,
+}
+
+impl Broker {
+    fn spawn() -> Result<Self> {
+        let mut child = command()?
+            .arg("serve-tasks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let output = BufReader::new(child.stdout.take().unwrap());
+        Ok(Self { child, output })
+    }
+
+    async fn launch(&mut self, id: &str, logs: bool) -> Result<String> {
+        let mode = if logs { '+' } else { '-' };
+        self.child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(format!("{mode}{id}\n").as_bytes())
+            .await?;
+        let mut line = String::new();
+        if self.output.read_line(&mut line).await? == 0 || !line.ends_with('\n') {
+            return Err(Error::other("lost tako-run handoff"));
+        }
+        line.pop();
+        Ok(line)
+    }
+}
+
+// Each broker is single-threaded, with private inherited pipes and no
+// application-visible listener. Serialize each request with its response.
+// Taking it out of the slot ensures cancellation discards the entire
+// connection, including late or partial responses, before the next request.
+static BROKER: Mutex<Option<Broker>> = Mutex::const_new(None);
+
+pub(super) async fn launch(id: &str, logs: bool) -> Result<u32> {
+    timeout(DEADLINE, async {
+        let mut slot = BROKER.lock().await;
+        let mut broker = match slot.take() {
+            Some(mut old) => {
+                if old.child.try_wait()?.is_none() {
+                    old
+                } else {
+                    Broker::spawn()?
+                }
+            }
+            None => Broker::spawn()?,
+        };
+        let reply = broker.launch(id, logs).await?;
+        if let Some(value) = reply.strip_prefix("failed ") {
+            let pid = value.parse::<u32>().map_err(Error::other)?;
+            *slot = Some(broker);
+            drop(slot);
+            // CLONE_PARENT makes setup failures our children too.
+            if pid > 1 {
+                let task = Process::open(pid, id)?;
+                task.wait(true).await?;
+            }
+            return Err(Error::other("tako-run failed to start task"));
+        }
+        let pid = reply.parse::<u32>().map_err(Error::other)?;
+        *slot = Some(broker);
+        Ok(pid)
+    })
+    .await?
+}
+
+pub(super) async fn state(bundle: &Path, id: &str) -> Result<Option<u32>> {
+    let mut command = command()?;
+    let raw = timeout(DEADLINE, command.arg("task-state").arg(id).output()).await??;
+    if !raw.status.success() || bundle != crate::run_dir().join("tasks").join(id) {
+        return Err(Error::other("cannot verify tako-run task identity"));
+    }
+    match raw.stdout.as_slice() {
+        b"stopped\n" => Ok(None),
+        value => Ok(Some(
+            std::str::from_utf8(value)
+                .map_err(Error::other)?
+                .trim()
+                .parse()
+                .map_err(Error::other)?,
+        )),
+    }
+}
+
+pub(super) async fn delete(bundle: &Path, id: &str) -> Result<()> {
+    if bundle != crate::run_dir().join("tasks").join(id)
+        || !timeout(DEADLINE, command()?.arg("task-delete").arg(id).status())
+            .await??
+            .success()
+    {
+        return Err(Error::other("tako-run refused to delete task"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn backend_is_pinned_and_ambiguous_state_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path();
+        assert!(native(bundle).is_err());
+        std::fs::write(bundle.join("config.json"), "{}").unwrap();
+        assert!(!native(bundle).unwrap());
+        std::fs::write(bundle.join("run.json"), "{}").unwrap();
+        assert!(native(bundle).is_err());
+        std::fs::remove_file(bundle.join("config.json")).unwrap();
+        assert!(native(bundle).unwrap());
+    }
+}

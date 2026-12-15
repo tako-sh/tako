@@ -20,7 +20,7 @@ const LOCKED: M = M::NOSUID.union(M::NODEV).union(M::NOEXEC);
 
 // No recursive host binds. Lock detached trees before they become
 // visible, preserving any stronger restrictions already on the source.
-fn restrict(tree: &OwnedFd, flags: u32) -> Result<()> {
+pub(crate) fn restrict(tree: &OwnedFd, flags: u32) -> Result<()> {
     let attr = mount_attr {
         attr_set: flags.into(),
         attr_clr: 0,
@@ -141,7 +141,9 @@ pub fn prepare(plan: &Plan) -> Result<()> {
     if plan.readonly {
         flags |= MOUNT_ATTR_RDONLY;
     }
-    restrict(&root, flags)?;
+    if plan.service.is_none() {
+        restrict(&root, flags)?;
+    }
     mount::move_mount(
         &root,
         c"",
@@ -150,6 +152,13 @@ pub fn prepare(plan: &Plan) -> Result<()> {
         Move::MOVE_MOUNT_F_EMPTY_PATH | Move::MOVE_MOUNT_T_EMPTY_PATH,
     )?;
     fchdir(&root)?;
+    if let Some(service) = &plan.service {
+        for dir in ["/dev", "/proc", "/sys"] {
+            crate::volumes::target(&root, dir, false)?;
+        }
+        crate::volumes::install(&root, &service.mounts)?;
+        restrict(&root, flags)?;
+    }
     // No other writer in the generation. Resolve every image destination
     // beneath the pinned root, without following image-controlled links.
     let dev = target(c"dev", false)?;
@@ -179,9 +188,23 @@ pub fn prepare(plan: &Plan) -> Result<()> {
         c".",
         c"tmpfs",
         M::NOSUID | M::NOEXEC,
-        c"mode=755,size=1048576",
+        if plan.service.is_some() {
+            c"mode=755,size=65536k"
+        } else {
+            c"mode=755,size=1048576"
+        },
     )?;
     fchdir(root)?;
+    if plan.service.is_some() {
+        mount::mount(c"sysfs", c"sys", c"sysfs", LOCKED | M::RDONLY, None)?;
+        mount::mount(
+            c"cgroup2",
+            c"sys/fs/cgroup",
+            c"cgroup2",
+            LOCKED | M::RDONLY,
+            None,
+        )?;
+    }
     pivot_root(c".", c".")?;
     mount::unmount(c".", UnmountFlags::DETACH)?;
     chdir(c"/")?;
@@ -192,6 +215,48 @@ pub fn prepare(plan: &Plan) -> Result<()> {
             Mode::empty(),
         )?;
         attach(tree?, path)?;
+    }
+    if let Some(service) = &plan.service {
+        for name in ["pts", "shm", "mqueue"] {
+            fs::mkdirat(CWD, format!("/dev/{name}"), Mode::from_bits_retain(0o755))?;
+        }
+        mount::mount(
+            c"devpts",
+            c"/dev/pts",
+            c"devpts",
+            M::NOSUID | M::NOEXEC,
+            c"newinstance,ptmxmode=0666,mode=0620,gid=5",
+        )?;
+        mount::mount(
+            c"tmpfs",
+            c"/dev/shm",
+            c"tmpfs",
+            LOCKED,
+            service.shm.as_c_str(),
+        )?;
+        mount::mount(c"mqueue", c"/dev/mqueue", c"mqueue", LOCKED, None)?;
+        for (name, link) in [
+            ("ptmx", "pts/ptmx"),
+            ("fd", "/proc/self/fd"),
+            ("stdin", "/proc/self/fd/0"),
+            ("stdout", "/proc/self/fd/1"),
+            ("stderr", "/proc/self/fd/2"),
+        ] {
+            fs::symlinkat(link, CWD, format!("/dev/{name}"))?;
+        }
+        for path in ["/sys/firmware", "/sys/devices/virtual/powercap"] {
+            match fs::stat(path) {
+                Ok(_) => mount::mount(
+                    c"tmpfs",
+                    path,
+                    c"tmpfs",
+                    LOCKED | M::RDONLY,
+                    c"size=4096,mode=000",
+                )?,
+                Err(Errno::NOENT) => (),
+                Err(e) => return Err(e),
+            }
+        }
     }
     mask_proc()
 }

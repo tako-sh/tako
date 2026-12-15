@@ -65,7 +65,56 @@ fn replica() {
     }
 }
 
+fn managed(health: bool) {
+    assert!(Path::new("/sys/fs/cgroup/cgroup.procs").exists());
+    assert_eq!(
+        fs::read_to_string("/sys/fs/cgroup/memory.max")
+            .unwrap()
+            .trim(),
+        "134217728"
+    );
+    assert_eq!(
+        fs::read_to_string("/sys/fs/cgroup/pids.max")
+            .unwrap()
+            .trim(),
+        "32"
+    );
+    assert_eq!(fs::read_to_string("/etc/hostname").unwrap(), "managed");
+    assert_eq!(
+        fs::read_to_string("/run/tako-bootstrap.json").unwrap(),
+        "token"
+    );
+    assert!(fs::write("/run/tako-bootstrap.json", "bad").is_err());
+    assert!(fs::write("/no", "x").is_err());
+    assert!(Path::new("/dev/ptmx").exists());
+    if health {
+        let mut input = String::new();
+        io::stdin().read_to_string(&mut input).unwrap();
+        assert_eq!(input, "input");
+        println!("ok");
+        return;
+    }
+    if std::process::id() == 1 {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/cache/visits")
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+    }
+    while !Path::new("/cache/stop").exists() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::process::exit(42)
+}
+
 fn main() {
+    match env::args().nth(1).as_deref() {
+        Some("managed") => return managed(false),
+        Some("managed-health") => return managed(true),
+        _ => (),
+    }
     if env::args().nth(1).as_deref() == Some("replica") {
         return replica();
     }

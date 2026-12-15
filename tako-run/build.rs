@@ -2,7 +2,7 @@
 // build input, never a filter or syscall list supplied by the workload.
 #[path = "build/filter.rs"]
 mod filter;
-#[path = "../../../tako-oci/src/spec/seccomp.rs"]
+#[path = "../tako-oci/src/spec/seccomp.rs"]
 mod seccomp;
 
 use libseccomp::{ScmpAction, ScmpArgCompare, ScmpCompareOp, ScmpFilterContext, ScmpSyscall};
@@ -10,7 +10,7 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     assert_eq!(env::var("HOST"), env::var("TARGET"), "native builds only");
-    println!("cargo:rerun-if-changed=../../../tako-oci/src/spec/seccomp.rs");
+    println!("cargo:rerun-if-changed=../tako-oci/src/spec/seccomp.rs");
     println!("cargo:rerun-if-changed=build/filter.rs");
     let mut plain = std::collections::BTreeSet::new();
     let mut restricted = std::collections::BTreeSet::new();
