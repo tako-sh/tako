@@ -94,15 +94,36 @@ fn arrange(layout: &Path, digest: &str) -> io::Result<()> {
     fs::rename(layout.join("manifest.json"), objects.join(hex))
 }
 
-fn check_budget(layout: &Path) -> io::Result<()> {
-    let files = match fs::read_dir(layout) {
-        Ok(files) => files,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+// Skopeo creates the directory and renames temporary blobs while the
+// periodic scan is in progress. A directory entry can therefore disappear
+// between readdir and stat. Only the live scan can tolerate that race.
+// Once the writer exits, require a complete scan before admitting any blob.
+#[derive(Clone, Copy)]
+enum Scan {
+    Downloading,
+    Complete,
+}
+
+impl Scan {
+    fn inspect<T>(self, result: io::Result<T>) -> io::Result<Option<T>> {
+        match result {
+            Err(e) if matches!(self, Self::Downloading) && e.kind() == io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            other => other.map(Some),
+        }
+    }
+}
+
+fn check_budget(layout: &Path, scan: Scan) -> io::Result<()> {
+    let Some(files) = scan.inspect(fs::read_dir(layout))? else {
+        return Ok(());
     };
     let mut budget = (512u64 << 20) + 2 * super::admission::METADATA;
     for (index, file) in files.enumerate() {
-        let meta = file?.metadata()?;
+        let Some(meta) = scan.inspect(file?.metadata())? else {
+            continue;
+        };
         super::check(
             index < 1056 && meta.is_file() && meta.len() <= budget,
             "registry image exceeds storage budget",
@@ -233,7 +254,7 @@ pub(super) async fn copy(
         loop {
             tokio::select! {
                 status=child.wait()=>break status,
-                _=tokio::time::sleep(Duration::from_millis(500))=>check_budget(layout)?,
+                _=tokio::time::sleep(Duration::from_millis(500))=>check_budget(layout, Scan::Downloading)?,
             }
         }
     };
@@ -256,7 +277,7 @@ pub(super) async fn copy(
     if !value.starts_with("sha256:") || parse_id(value).is_err() {
         return Err("invalid copied manifest digest".into());
     }
-    check_budget(layout)
+    check_budget(layout, Scan::Complete)
         .and_then(|()| arrange(layout, value))
         .map_err(|e| e.to_string())?;
     Ok(value.into())
@@ -265,6 +286,27 @@ pub(super) async fn copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_live_budget_scans_tolerate_a_renamed_blob() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let layout = root.path().join("registry");
+        check_budget(&layout, Scan::Downloading)?;
+        assert!(check_budget(&layout, Scan::Complete).is_err());
+        fs::create_dir(&layout)?;
+        let temp = layout.join("temporary");
+        fs::write(&temp, "layer")?;
+        let entry = fs::read_dir(&layout)?.next().unwrap()?;
+        fs::rename(temp, layout.join("digest"))?;
+        assert!(Scan::Downloading.inspect(entry.metadata())?.is_none());
+        assert!(Scan::Complete.inspect(entry.metadata()).is_err());
+        check_budget(&layout, Scan::Complete)?;
+        fs::create_dir(layout.join("invalid"))?;
+        for scan in [Scan::Downloading, Scan::Complete] {
+            assert!(check_budget(&layout, scan).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn registry_diagnostics_omit_remote_text_and_credentials() {
         assert_eq!(
@@ -316,7 +358,7 @@ mod tests {
         }))?;
         fs::write(layout.join("manifest.json"), &manifest)?;
         let digest = format!("sha256:{}", sha(&manifest));
-        check_budget(&layout)?;
+        check_budget(&layout, Scan::Complete)?;
         assert!(arrange(&layout, &format!("sha256:{}", sha(&layer))).is_err());
         arrange(&layout, &digest)?;
         let admitted = admission::stage(
