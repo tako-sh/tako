@@ -69,16 +69,18 @@ fn build_upgrade_owner_is_shell_safe() {
 #[tokio::test]
 async fn lost_upgrade_reply_releases_only_the_attempted_owner_without_replaying_entry() {
     let mut calls = Vec::new();
-    let result = enter_upgrade_mode("attempt", async |command| match command {
-        Command::EnterUpgrading { owner } => {
-            calls.push(("enter", owner));
-            Err(crate::ssh::SshError::Timeout("lost reply".into()))
-        }
-        Command::ExitUpgrading { owner } => {
-            calls.push(("exit", owner));
-            Ok(Response::ok(serde_json::Value::Null))
-        }
-        _ => panic!("unexpected command"),
+    let result = enter_upgrade_mode("attempt", |command| {
+        std::future::ready(match command {
+            Command::EnterUpgrading { owner } => {
+                calls.push(("enter", owner));
+                Err(crate::ssh::SshError::Timeout("lost reply".into()))
+            }
+            Command::ExitUpgrading { owner } => {
+                calls.push(("exit", owner));
+                Ok(Response::ok(serde_json::Value::Null))
+            }
+            _ => panic!("unexpected command"),
+        })
     })
     .await;
     assert!(result.unwrap_err().contains("lost reply"));
@@ -90,9 +92,9 @@ async fn lost_upgrade_reply_releases_only_the_attempted_owner_without_replaying_
 
 #[tokio::test]
 async fn rejected_upgrade_does_not_attempt_to_release_another_owner() {
-    let result = enter_upgrade_mode("attempt", async |command| {
+    let result = enter_upgrade_mode("attempt", |command| {
         assert!(matches!(command, Command::EnterUpgrading { .. }));
-        Ok(Response::error("already upgrading"))
+        std::future::ready(Ok(Response::error("already upgrading")))
     })
     .await;
     assert_eq!(result.unwrap_err(), "already upgrading");

@@ -40,9 +40,9 @@ fn build_upgrade_owner(server_name: &str) -> Result<String, String> {
     Ok(format!("upgrade-{name}-{}", hex::encode(nonce)))
 }
 
-async fn enter_upgrade_mode(
+async fn enter_upgrade_mode<F: Future<Output = SshResult<Response>> + Send>(
     owner: &str,
-    mut send: impl AsyncFnMut(Command) -> SshResult<Response>,
+    mut send: impl FnMut(Command) -> F,
 ) -> Result<(), String> {
     match send(Command::EnterUpgrading {
         owner: owner.into(),
@@ -60,9 +60,9 @@ async fn enter_upgrade_mode(
     }
 }
 
-async fn exit_upgrade_mode(
+async fn exit_upgrade_mode<F: Future<Output = SshResult<Response>> + Send>(
     owner: &str,
-    mut send: impl AsyncFnMut(Command) -> SshResult<Response>,
+    mut send: impl FnMut(Command) -> F,
 ) -> Result<(), String> {
     match send(Command::ExitUpgrading {
         owner: owner.into(),
@@ -75,9 +75,9 @@ async fn exit_upgrade_mode(
     }
 }
 
-async fn release_after_failure(
+async fn release_after_failure<F: Future<Output = SshResult<Response>> + Send>(
     owner: &str,
-    mut send: impl AsyncFnMut(Command) -> SshResult<Response>,
+    mut send: impl FnMut(Command) -> F,
 ) {
     for attempt in 1..=5 {
         match exit_upgrade_mode(owner, &mut send).await {
