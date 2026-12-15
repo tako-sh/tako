@@ -32,6 +32,8 @@ type mockServer struct {
 	errors   map[string]string
 	// A canned reply for the next call of a command.
 	replies map[string]map[string]any
+	// Called after a claim has committed, before sending its reply.
+	afterClaim func()
 }
 
 func startMockServer(t *testing.T) *mockServer {
@@ -168,6 +170,9 @@ func (s *mockServer) dispatch(cmd map[string]any) map[string]any {
 				t.Status = "running"
 				t.Attempts++
 				t.WorkerID = fmt.Sprintf("%s:%s:%d", cmd["worker_id"], t.ID, t.Attempts)
+				if s.afterClaim != nil {
+					s.afterClaim()
+				}
 				return map[string]any{
 					"status": "ok",
 					"data": map[string]any{
@@ -814,6 +819,57 @@ func TestHandlerPanicRespectsBudgetAndOtherRuns(t *testing.T) {
 	runUntil(t, func() bool { return s.status(bad) == "dead" && s.status(good) == "succeeded" })
 	if s.find(bad).Attempts != 2 || s.errors[bad] != "workflow handler panicked" {
 		t.Fatalf("panic outcome: %d attempts, %q", s.find(bad).Attempts, s.errors[bad])
+	}
+}
+
+func TestShutdownDrainsCommittedClaim(t *testing.T) {
+	s := workerEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.mu.Lock()
+	s.afterClaim = cancel
+	s.mu.Unlock()
+	RegisterWorkflow("last", func(*WorkflowContext, json.RawMessage) error { return nil })
+	id := s.seed("last", 1)
+	if err := RunWorker(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.status(id); got != "succeeded" {
+		t.Fatalf("shutdown left the last attempt %s", got)
+	}
+	if got := fmt.Sprint(s.commandsAfterClaim()); got != "[complete_run]" {
+		t.Fatalf("commands after shutdown: %s", got)
+	}
+}
+
+func TestStepPanicRespectsRetryPolicy(t *testing.T) {
+	for _, noRetry := range []bool{true, false} {
+		t.Run(fmt.Sprintf("NoRetry=%v", noRetry), func(t *testing.T) {
+			s := workerEnv(t)
+			var calls atomic.Int32
+			RegisterWorkflow("job", func(ctx *WorkflowContext, _ json.RawMessage) error {
+				opts := StepRunOpts{NoRetry: noRetry, Retries: 1}
+				opts.Backoff.Base = time.Millisecond
+				return ctx.Step.Run("step", nil, func() (any, error) {
+					if calls.Add(1) == 1 {
+						panic("private step data")
+					}
+					return "ok", nil
+				}, opts)
+			}, WithBackoff(time.Millisecond, time.Millisecond))
+			id := s.seed("job", 2)
+			runUntil(t, func() bool { return s.status(id) == "dead" || s.status(id) == "succeeded" })
+			if got := s.find(id).Attempts; got != 1 {
+				t.Fatalf("expected one run attempt, got %d", got)
+			}
+			if noRetry {
+				if calls.Load() != 1 || s.status(id) != "dead" || s.errors[id] != "workflow step panicked" {
+					t.Fatalf("NoRetry: calls=%d status=%s error=%q", calls.Load(), s.status(id), s.errors[id])
+				}
+			} else if calls.Load() != 2 || s.status(id) != "succeeded" {
+				t.Fatalf("step retry: calls=%d status=%s", calls.Load(), s.status(id))
+			}
+		})
 	}
 }
 

@@ -208,7 +208,7 @@ func (s *StepAPI) run(name string, out any, fn func() (any, error), opts ...Step
 		if s.ownershipLost() {
 			return errOwnershipLost
 		}
-		value, err := fn()
+		value, err := invokeStep(fn)
 		if err == nil {
 			saved, perr := s.saveStep(name, value)
 			if perr != nil {
@@ -549,7 +549,9 @@ func (w *worker) run() error {
 			return nil
 		}
 
-		task, err := w.client.Claim(w.ctx, w.workerID, names, w.leaseMs)
+		// The server can spend the last attempt before the reply arrives.
+		// Drain this claim like an active run, bounded by Client.call's timeout.
+		task, err := w.client.Claim(w.runCtx, w.workerID, names, w.leaseMs)
 		if err != nil {
 			<-slots
 			if w.ctx.Err() != nil {
@@ -626,8 +628,17 @@ func stopped(runID string) {
 	fmt.Fprintf(os.Stderr, "tako-worker: run %s stopped: this worker no longer owns it\n", runID)
 }
 
-// Recover only the application callback. Panic values can contain secrets.
-// A recovered panic follows the same claim and retry rules as a returned error.
+// Recover at each application boundary so panics obey the same retry rules
+// as returned errors. Never persist panic values, which may contain secrets.
+func invokeStep(fn func() (any, error)) (value any, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("workflow step panicked")
+		}
+	}()
+	return fn()
+}
+
 func invokeHandler(handler Handler, ctx *WorkflowContext, payload json.RawMessage) (err error) {
 	defer func() {
 		if recover() != nil {
