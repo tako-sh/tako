@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - benchmarks/runtime/**
+      - tako-oci/src/spec/seccomp.rs
       - .github/workflows/runtime-benchmark.yml
       - tako-server/src/proxy/server/runtime_benchmark.rs
 
@@ -52,6 +53,16 @@ jobs:
           cargo fmt --check
           cargo test --release --locked
           cargo build --release --locked
+      - name: Check the experimental Rust launcher and recorded samples
+        working-directory: benchmarks/runtime/launcher
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libseccomp-dev
+          cargo fmt --check
+          rustfmt --edition 2024 --check probe.rs
+          cargo test --release --locked
+          cargo build --release --locked
+          python3 -B ../report.py ../results/launcher-*.jsonl.gz
       - name: Check the rootless environment
         run: |
           set -euo pipefail

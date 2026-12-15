@@ -1,0 +1,100 @@
+//! Static, single-threaded guest used by check.py. Build with rustc.
+use std::env;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+unsafe extern "C" {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+    fn unshare(flags: i32) -> i32;
+}
+
+fn check() {
+    assert_eq!(env::var("TASK").unwrap(), "first");
+    assert!(env::var_os("SENTINEL").is_none());
+    assert_eq!(fs::read_to_string("/proc/self/cgroup").unwrap(), "0::/\n");
+    assert_eq!(
+        fs::read_to_string("/proc/sys/kernel/hostname")
+            .unwrap()
+            .trim(),
+        "worker"
+    );
+    assert_eq!(
+        fs::read_to_string("/run/tako-bootstrap.json").unwrap(),
+        "token"
+    );
+    assert!(fs::write("/run/tako-bootstrap.json", "overwrite").is_err());
+    assert!(fs::write("/run/tako/other", "create").is_err());
+    assert!(fs::write("/unexpected", "write").is_err());
+    assert!(fs::write("/proc/sys/kernel/hostname", "test").is_err());
+    assert!(!Path::new("/sys").exists());
+    assert!(!Path::new("/launch.json").exists());
+    // read_dir itself uses one transient descriptor.
+    assert_eq!(fs::read_dir("/proc/self/fd").unwrap().count(), 4);
+    // SAFETY: scalar arguments only. Both operations are denied by Tako's
+    // policy. Even unshare(0) must be denied and AF_ALG must not be reachable.
+    unsafe {
+        assert_eq!(unshare(0), -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(1));
+        assert_eq!(socket(38, 5, 0), -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(1));
+    }
+}
+
+fn replica() {
+    // The private upper layer goes away between attempts, the volume stays.
+    assert!(!Path::new("/temporary").exists());
+    fs::write("/temporary", "local").unwrap();
+    let id = env::var("REPLICA").unwrap();
+    match fs::read_to_string("/data/id") {
+        Ok(existing) => assert_eq!(existing, id),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::write("/data/id", id).unwrap(),
+        Err(error) => panic!("reading data volume: {error}"),
+    }
+    // A single-task pids.max must already be active at the first instruction.
+    let error = std::process::Command::new("/probe")
+        .arg("child")
+        .spawn()
+        .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(11)); // EAGAIN
+    println!("ready");
+    while !Path::new("/run/bench/stop").exists() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn main() {
+    if env::args().nth(1).as_deref() == Some("replica") {
+        return replica();
+    }
+    check();
+    match env::args().nth(1).as_deref() {
+        Some("worker") => {
+            assert_eq!(std::process::id(), 1);
+            let mut stream = UnixStream::connect("/run/tako/sdk.sock").unwrap();
+            stream.write_all(b"ready").unwrap();
+            drop(stream);
+            fs::write("marker", "worker").unwrap();
+            println!("started");
+            while !Path::new("stop").exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::process::exit(42);
+        }
+        Some("block") => {
+            println!("blocking");
+            std::thread::sleep(Duration::from_secs(10));
+        }
+        Some("health") => {
+            assert_ne!(std::process::id(), 1);
+            let mut input = String::new();
+            io::stdin().read_to_string(&mut input).unwrap();
+            assert_eq!(input, "ping");
+            assert_eq!(fs::read_to_string("marker").unwrap(), "worker");
+            println!("healthy");
+        }
+        _ => panic!("unexpected arguments"),
+    }
+}

@@ -13,6 +13,11 @@ the same file as a native process. Do not use an image downloaded from a
 registry or a directory supplied by someone else. The private state directory
 and the two loopback test ports must be exclusive to this experiment.
 
+For the separate [Tako Rust launcher experiment](launcher/README.md), use
+its delegated scope, workload checks and interleaved crun comparator. Its
+results include task preparation and a Go SDK application with authenticated
+readiness. The production service continues to invoke crun.
+
 ## Launch and memory
 
 Run from the repository root. Capture the CPU model, host limits and tool

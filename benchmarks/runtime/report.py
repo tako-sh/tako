@@ -2,6 +2,7 @@
 """Print nearest-rank latency percentiles for a single launch or lifecycle JSONL file."""
 import argparse
 import collections
+import gzip
 import json
 import math
 from pathlib import Path
@@ -14,12 +15,41 @@ def percentile(values, p):
 def summarize(path):
     groups = collections.defaultdict(list)
     manifests = set()
-    for line in path.read_text().splitlines():
-        row = json.loads(line)
-        if "manifest" in row:
-            manifests.add(row["manifest"])
-        if "first_http_ms" in row:
-            groups[row.get("engine", "supervisor")].append(row)
+    expected = None
+    completed = False
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rb") as stream:
+        for line in stream:
+            row = json.loads(line)
+            if completed:
+                raise ValueError("unexpected rows after launch teardown")
+            if "idle_launcher_pss_kib" in row:
+                completed = True
+            if "engines" in row and "samples" in row:
+                if expected is not None:
+                    raise ValueError("multiple launch series")
+                expected = row
+            if "manifest" in row:
+                manifests.add(row["manifest"])
+            if "first_http_ms" in row:
+                groups[row.get("engine", "supervisor")].append(row)
+    if expected is not None:
+        if not completed:
+            raise ValueError("missing launch teardown")
+        fields = ("prepare_ms", "launch_ms", "app_ready_ms", "first_http_ms",
+                  "wake_ready_ms", "wake_http_ms", "stop_ms")
+        for rows in groups.values():
+            for row in rows:
+                if not all(math.isfinite(row[k]) and row[k] > 0 for k in fields):
+                    raise ValueError("invalid launch measurement")
+                if (max(row["launch_ms"], row["app_ready_ms"]) > row["first_http_ms"]
+                        or not math.isclose(row["prepare_ms"] + row["app_ready_ms"], row["wake_ready_ms"])
+                        or not math.isclose(row["prepare_ms"] + row["first_http_ms"], row["wake_http_ms"])):
+                    raise ValueError("inconsistent launch timeline")
+        samples = list(range(expected["samples"]))
+        if (set(groups) != set(expected["engines"]) or
+                any(sorted(row["sample"] for row in rows) != samples for rows in groups.values())):
+            raise ValueError("incomplete or repeated launch series")
     if not groups or len(manifests) != 1:
         raise ValueError("expected samples for exactly one image")
     print(f"\n{path} ({next(iter(manifests))})")

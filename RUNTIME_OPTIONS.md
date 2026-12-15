@@ -10,7 +10,10 @@ Compose projects. A single detached invocation avoids the former engine's
 create, start and observer processes. Foreground jobs retain a separate exit
 recorder. See [production operation](RUNTIME.md) for the resulting design.
 
-The following comparison records the alternatives considered before cutover.
+The later [Rust launcher study](benchmarks/runtime/launcher/README.md)
+compares a single-purpose launcher with crun and records the remaining
+workflow and isolation requirements. The following comparison records
+the alternatives considered before cutover.
 
 ## Options
 

@@ -94,6 +94,33 @@ unverified end to end.
 
 The [reproduction guide](benchmarks/runtime/README.md) describes the harness. [Raw measurements](benchmarks/runtime/results/) include failures and limitations where relevant. See the separate [runtime comparison](RUNTIME_OPTIONS.md), [storage analysis](RUNTIME_STORAGE.md) and [networking analysis](RUNTIME_NETWORKING.md).
 
+### Rust launcher and scale to zero
+
+The [dedicated launcher study](benchmarks/runtime/launcher/README.md) at
+d854a51f measured new rootless tasks on a shared x86-64 Linux 6.18.64 host.
+A single resident Rust launcher beat crun 1.31 by over 3× at median prepared
+PID handoff. From task preparation through a successful response the median
+speedups were 2.22× for Rust, 1.83× for Go and 1.53× for the **Go SDK app**
+including authenticated HTTP readiness. These are warm-image cgroupfs
+measurements without the production bridge, systemd scopes or proxy. The
+experiment has no production selection path.
+
+Each latency cell is **p50 / p95 / p99 in milliseconds**, nearest rank,
+1,000 starts per path and workload. The study includes raw samples, repeat
+runs and separate controls for process reuse and seccomp compilation.
+
+| Fixture | Clock | crun | Rust resident | p50 speedup |
+| --- | --- | ---: | ---: | ---: |
+| Rust | Launch | 6.466 / 11.317 / 14.700 | 1.833 / 4.909 / 8.530 | 3.53× |
+| Rust | Wake to ready | 9.099 / 14.939 / 20.110 | 3.724 / 7.181 / 11.212 | 2.44× |
+| Rust | Wake to HTTP | 9.618 / 16.067 / 21.662 | 4.328 / 8.061 / 12.245 | 2.22× |
+| Go | Launch | 6.723 / 10.994 / 15.125 | 2.031 / 5.108 / 7.923 | 3.31× |
+| Go | Wake to ready | 11.889 / 17.842 / 25.075 | 6.215 / 10.880 / 18.604 | 1.91× |
+| Go | Wake to HTTP | 12.601 / 19.024 / 27.379 | 6.867 / 12.258 / 20.632 | 1.83× |
+| Go SDK | Launch | 6.411 / 12.788 / 20.674 | 1.809 / 5.364 / 7.931 | 3.54× |
+| Go SDK | Wake to ready | 14.960 / 25.454 / 55.711 | 9.496 / 16.300 / 22.736 | 1.58× |
+| Go SDK | Wake to HTTP | 15.510 / 26.786 / 68.336 | 10.119 / 16.970 / 23.131 | 1.53× |
+
 ### Warm filesystem, new process on each request
 
 [Ubuntu runner, job 150665927143](https://github.com/tako-sh/tako/actions/runs/48984878154/job/150665927143) at a8d03dab. Linux 7.0.0-1020-azure x86-64, four virtual CPUs on a Xeon Platinum 8370C, 16,365,612 KiB RAM. Go 1.26.11, Rust 1.100.1, crun 1.31, Youki 0.8.0 and Podman 5.7.0. Both Podman creation paths explicitly selected the same pinned crun as the direct test. The distro default was crun 1.21. Each row has 32 starts per workload, nearest-rank percentiles in milliseconds. With 32 samples p99 is the maximum. The runner ran engines in blocks. Repeat on dedicated hardware before doing capacity planning.
