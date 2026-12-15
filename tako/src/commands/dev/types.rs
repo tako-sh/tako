@@ -164,15 +164,85 @@ pub enum DevEvent {
     ExitWithMessage(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TunnelCloseReason {
-    User,
-    Timeout,
-    Shutdown,
-    ConnectionClosed,
-    ConnectionError,
-    LimitExceeded,
-    Replaced,
+pub use crate::dev_server_client::TunnelCloseReason;
+
+impl DevEvent {
+    pub(super) fn from_server(
+        event: crate::dev_server_client::DevServerEvent,
+        config: &str,
+        own_id: Option<u32>,
+    ) -> Option<Self> {
+        use crate::dev_server_client::DevServerEvent as Server;
+        Some(match event {
+            Server::AppStatusChanged {
+                config_path,
+                status,
+                ..
+            } if config_path == config => match status.as_str() {
+                "stopped" => Self::ExitWithMessage("stopped by another client".into()),
+                "idle" => Self::AppStopped,
+                _ => return None,
+            },
+            Server::ClientConnected {
+                config_path,
+                client_id,
+                ..
+            } if config_path == config => Self::ClientConnected {
+                is_self: Some(client_id) == own_id,
+                client_id,
+            },
+            Server::ClientDisconnected {
+                config_path,
+                client_id,
+                ..
+            } if config_path == config => Self::ClientDisconnected { client_id },
+            Server::AppLaunching { config_path, .. } if config_path == config => Self::AppLaunching,
+            Server::AppStarted { config_path, .. } if config_path == config => Self::AppStarted,
+            Server::AppReady { config_path, .. } if config_path == config => Self::AppReady,
+            Server::AppPid {
+                config_path, pid, ..
+            } if config_path == config => Self::AppPid(pid),
+            Server::AppProcessExited {
+                config_path,
+                message,
+                ..
+            } if config_path == config => Self::AppProcessExited(message),
+            Server::AppError {
+                config_path,
+                message,
+                ..
+            } if config_path == config => Self::AppError(message),
+            Server::LanModeChanged {
+                enabled,
+                lan_ip,
+                ca_url,
+            } => Self::LanModeChanged {
+                enabled,
+                lan_ip,
+                ca_url,
+            },
+            Server::TunnelModeChanged {
+                config_path,
+                enabled,
+                url,
+                expires_at,
+                close_reason,
+                ..
+            } if config_path == config => Self::TunnelModeChanged {
+                enabled,
+                url,
+                expires_at,
+                close_reason,
+            },
+            Server::TunnelConnectionChanged {
+                config_path,
+                connected,
+                url,
+                ..
+            } if config_path == config => Self::TunnelConnectionChanged { connected, url },
+            _ => return None,
+        })
+    }
 }
 
 impl TunnelCloseReason {
@@ -199,20 +269,6 @@ impl TunnelCloseReason {
             | TunnelCloseReason::Timeout
             | TunnelCloseReason::Shutdown
             | TunnelCloseReason::ConnectionClosed => LogLevel::Info,
-        }
-    }
-}
-
-impl From<crate::dev_server_client::TunnelCloseReason> for TunnelCloseReason {
-    fn from(reason: crate::dev_server_client::TunnelCloseReason) -> Self {
-        match reason {
-            crate::dev_server_client::TunnelCloseReason::User => Self::User,
-            crate::dev_server_client::TunnelCloseReason::Timeout => Self::Timeout,
-            crate::dev_server_client::TunnelCloseReason::Shutdown => Self::Shutdown,
-            crate::dev_server_client::TunnelCloseReason::ConnectionClosed => Self::ConnectionClosed,
-            crate::dev_server_client::TunnelCloseReason::ConnectionError => Self::ConnectionError,
-            crate::dev_server_client::TunnelCloseReason::LimitExceeded => Self::LimitExceeded,
-            crate::dev_server_client::TunnelCloseReason::Replaced => Self::Replaced,
         }
     }
 }
@@ -308,7 +364,45 @@ pub(super) fn trim_child_log_message(message: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LogLevel, TunnelCloseReason};
+    use super::{DevEvent, LogLevel, TunnelCloseReason};
+    use crate::dev_server_client::DevServerEvent;
+
+    #[test]
+    fn server_events_are_scoped_and_only_an_attached_client_identifies_itself() {
+        let event = DevServerEvent::ClientConnected {
+            config_path: "app".into(),
+            app_name: "example".into(),
+            client_id: 42,
+        };
+        assert!(DevEvent::from_server(event.clone(), "other", Some(42)).is_none());
+        for (id, expected) in [(None, false), (Some(42), true), (Some(7), false)] {
+            assert!(matches!(
+                DevEvent::from_server(event.clone(), "app", id),
+                Some(DevEvent::ClientConnected { is_self, client_id: 42 }) if is_self == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn idle_is_nonterminal_and_stopped_exits() {
+        let translate = |status: &str| {
+            DevEvent::from_server(
+                DevServerEvent::AppStatusChanged {
+                    config_path: "app".into(),
+                    app_name: "example".into(),
+                    status: status.into(),
+                },
+                "app",
+                None,
+            )
+        };
+        assert!(matches!(translate("idle"), Some(DevEvent::AppStopped)));
+        assert!(matches!(
+            translate("stopped"),
+            Some(DevEvent::ExitWithMessage(_))
+        ));
+        assert!(translate("running").is_none());
+    }
 
     #[test]
     fn tunnel_close_reason_has_user_facing_log_copy() {

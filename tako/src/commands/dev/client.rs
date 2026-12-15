@@ -96,16 +96,11 @@ pub(super) async fn run_connected_dev_client(
         let config_key = session.config_key.clone();
         let sid = my_client_id;
         tokio::spawn(async move {
-            let mut got_stop = false;
-
-            let connected = async {
-                let ev_rx = crate::dev_server_client::subscribe_events(&config_key)
-                    .await
-                    .ok()?;
-                Some(ev_rx)
-            };
-
-            if let Some(mut ev_rx) = connected.await {
+            let mut exit = DevEvent::ExitWithMessage("disconnected from dev server".into());
+            let subscription = crate::dev_server_client::subscribe_events(&config_key)
+                .await
+                .ok();
+            if let Some(mut ev_rx) = subscription {
                 let _client_conn = crate::dev_server_client::connect_client(&config_key, sid)
                     .await
                     .ok();
@@ -118,137 +113,17 @@ pub(super) async fn run_connected_dev_client(
                             None => break,
                         },
                     };
-                    use crate::dev_server_client::DevServerEvent;
-                    match ev {
-                        DevServerEvent::AppStatusChanged {
-                            ref config_path,
-                            ref status,
-                            ..
-                        } if config_path == &config_key && status == "stopped" => {
-                            got_stop = true;
+                    if let Some(event) = DevEvent::from_server(ev, &config_key, Some(sid)) {
+                        if matches!(event, DevEvent::ExitWithMessage(_)) {
+                            exit = event;
                             break;
                         }
-                        DevServerEvent::AppStatusChanged {
-                            ref config_path,
-                            ref status,
-                            ..
-                        } if config_path == &config_key && status == "idle" => {
-                            let _ = event_tx.send(DevEvent::AppStopped).await;
-                        }
-                        DevServerEvent::ClientConnected {
-                            ref config_path,
-                            client_id,
-                            ..
-                        } if config_path == &config_key => {
-                            let _ = event_tx
-                                .send(DevEvent::ClientConnected {
-                                    is_self: client_id == sid,
-                                    client_id,
-                                })
-                                .await;
-                        }
-                        DevServerEvent::ClientDisconnected {
-                            ref config_path,
-                            client_id,
-                            ..
-                        } if config_path == &config_key => {
-                            let _ = event_tx
-                                .send(DevEvent::ClientDisconnected { client_id })
-                                .await;
-                        }
-                        DevServerEvent::AppLaunching {
-                            ref config_path, ..
-                        } if config_path == &config_key => {
-                            let _ = event_tx.send(DevEvent::AppLaunching).await;
-                        }
-                        DevServerEvent::AppStarted {
-                            ref config_path, ..
-                        } if config_path == &config_key => {
-                            let _ = event_tx.send(DevEvent::AppStarted).await;
-                        }
-                        DevServerEvent::AppReady {
-                            ref config_path, ..
-                        } if config_path == &config_key => {
-                            let _ = event_tx.send(DevEvent::AppReady).await;
-                        }
-                        DevServerEvent::AppPid {
-                            ref config_path,
-                            pid,
-                            ..
-                        } if config_path == &config_key => {
-                            let _ = event_tx.send(DevEvent::AppPid(pid)).await;
-                        }
-                        DevServerEvent::AppProcessExited {
-                            ref config_path,
-                            ref message,
-                            ..
-                        } if config_path == &config_key => {
-                            let _ = event_tx
-                                .send(DevEvent::AppProcessExited(message.clone()))
-                                .await;
-                        }
-                        DevServerEvent::AppError {
-                            ref config_path,
-                            ref message,
-                            ..
-                        } if config_path == &config_key => {
-                            let _ = event_tx.send(DevEvent::AppError(message.clone())).await;
-                        }
-                        DevServerEvent::LanModeChanged {
-                            enabled,
-                            ref lan_ip,
-                            ref ca_url,
-                        } => {
-                            let _ = event_tx
-                                .send(DevEvent::LanModeChanged {
-                                    enabled,
-                                    lan_ip: lan_ip.clone(),
-                                    ca_url: ca_url.clone(),
-                                })
-                                .await;
-                        }
-                        DevServerEvent::TunnelModeChanged {
-                            ref config_path,
-                            enabled,
-                            ref url,
-                            expires_at,
-                            close_reason,
-                            ..
-                        } if config_path == &config_key => {
-                            let _ = event_tx
-                                .send(DevEvent::TunnelModeChanged {
-                                    enabled,
-                                    url: url.clone(),
-                                    expires_at,
-                                    close_reason: close_reason.map(TunnelCloseReason::from),
-                                })
-                                .await;
-                        }
-                        DevServerEvent::TunnelConnectionChanged {
-                            ref config_path,
-                            connected,
-                            ref url,
-                            ..
-                        } if config_path == &config_key => {
-                            let _ = event_tx
-                                .send(DevEvent::TunnelConnectionChanged {
-                                    connected,
-                                    url: url.clone(),
-                                })
-                                .await;
-                        }
-                        _ => {}
+                        let _ = event_tx.send(event).await;
                     }
                 }
             }
-
             let _ = stop_tx.send(true);
-            let msg = if got_stop {
-                "stopped by another client".to_string()
-            } else {
-                "disconnected from dev server".to_string()
-            };
-            let _ = event_tx.send(DevEvent::ExitWithMessage(msg)).await;
+            let _ = event_tx.send(exit).await;
         });
     }
 
