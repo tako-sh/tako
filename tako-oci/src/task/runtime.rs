@@ -9,7 +9,7 @@ use std::{
     process::Stdio,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdout, Command},
     sync::Mutex,
     time::timeout,
@@ -55,6 +55,51 @@ pub(super) fn command() -> Result<Command> {
     Ok(cmd)
 }
 
+// Even after rolling back to crun the supervisor must be able to
+// recover and remove bundles pinned to the previous runtime.
+fn pinned(tasks: &Path) -> Result<bool> {
+    for entry in std::fs::read_dir(tasks)? {
+        let task = entry?;
+        if task.file_name().to_str().is_some_and(super::valid_id)
+            && task.file_type()?.is_dir()
+            && task.path().join("run.json").try_exists()?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn check(configured: bool) -> Result<()> {
+    if !configured && !pinned(&crate::run_dir().join("tasks"))? {
+        return Ok(());
+    }
+    let output = timeout(
+        std::time::Duration::from_secs(5),
+        command()?.arg("task-check").output(),
+    )
+    .await??;
+    if !output.status.success() {
+        return Err(Error::other(format!(
+            "helper exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    if serde_json::from_slice::<serde_json::Value>(&output.stdout)?
+        != crate::spec::seccomp_profile()
+    {
+        return Err(Error::other("helper and service seccomp policies differ"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn preflight() -> std::result::Result<(), String> {
+    check(use_tako_run()?)
+        .await
+        .map_err(|error| format!("tako-run preflight failed: {error}"))
+}
+
 struct Broker {
     child: Child,
     output: BufReader<ChildStdout>,
@@ -80,7 +125,7 @@ impl Broker {
             .write_all(format!("{mode}{id}\n").as_bytes())
             .await?;
         let mut line = String::new();
-        if self.output.read_line(&mut line).await? == 0 || !line.ends_with('\n') {
+        if (&mut self.output).take(64).read_line(&mut line).await? == 0 || !line.ends_with('\n') {
             return Err(Error::other("lost tako-run handoff"));
         }
         line.pop();
@@ -120,6 +165,9 @@ pub(super) async fn launch(id: &str, logs: bool) -> Result<u32> {
             return Err(Error::other("tako-run failed to start task"));
         }
         let pid = reply.parse::<u32>().map_err(Error::other)?;
+        if !(2..=i32::MAX as u32).contains(&pid) {
+            return Err(Error::other("invalid tako-run PID"));
+        }
         *slot = Some(broker);
         Ok(pid)
     })
@@ -158,6 +206,19 @@ pub(super) async fn delete(bundle: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rollback_requires_helper_only_for_native_tasks() {
+        let root = tempfile::tempdir().unwrap();
+        let tasks = root.path();
+        let bundle = tasks.join("a".repeat(64));
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::write(tasks.join("b".repeat(64)), b"").unwrap();
+        std::fs::write(bundle.join("config.json"), b"{}").unwrap();
+        assert!(!pinned(tasks).unwrap());
+        std::fs::write(bundle.join("run.json"), b"{}").unwrap();
+        assert!(pinned(tasks).unwrap());
+    }
+
     #[test]
     fn backend_is_pinned_and_ambiguous_state_fails_closed() {
         let tmp = tempfile::tempdir().unwrap();

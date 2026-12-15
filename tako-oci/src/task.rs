@@ -5,7 +5,7 @@ mod jobs;
 mod logs;
 mod process;
 mod runtime;
-pub(crate) use runtime::use_tako_run;
+pub(crate) use runtime::{preflight, use_tako_run};
 
 use process::Process;
 use rustix::process::Signal;
@@ -338,6 +338,16 @@ impl Inner {
         }
         process::become_subreaper()?;
         if native {
+            // A restarted task must never inherit a previous success when
+            // the next handoff is interrupted. Invalidate that receipt first.
+            if self.status().exit_code.is_some() {
+                let pending = Status {
+                    started_at,
+                    ..Status::default()
+                };
+                self.save(&pending)?;
+                self.state.lock().unwrap().status = pending;
+            }
             // Persist the pending attempt before a launch message can reach
             // the broker. Recovery must consult the locked bundle even when
             // a supervisor dies before the broker publishes the PID.

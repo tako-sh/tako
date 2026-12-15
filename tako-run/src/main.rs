@@ -135,6 +135,8 @@ impl Anchor {
         detached: bool,
     ) -> io::Result<(i32, OwnedFd)> {
         let (mut receiver, mut sender) = UnixStream::pair()?;
+        let managed_init = plan.service.is_some() && matches!(setup, init::Context::Init(_));
+        receiver.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
         let mut pidfd = -1i32;
         let mut flags = libc::CLONE_PIDFD;
         if matches!(setup, init::Context::Init(_)) {
@@ -162,6 +164,15 @@ impl Anchor {
         }
         if pid == 0 {
             drop(receiver);
+            // The child cannot start application code before its recovery
+            // record exists. EOF also covers a broker crash just after clone.
+            if managed_init {
+                let mut grant = [0];
+                if sender.read_exact(&mut grant).is_err() || grant != [1] {
+                    // SAFETY: no parent destructors or stdio flushes in the child.
+                    unsafe { libc::_exit(127) }
+                }
+            }
             let error = init::exec(
                 self.last_cap,
                 plan,
@@ -178,10 +189,16 @@ impl Anchor {
         // SAFETY: successful CLONE_PIDFD transferred a fresh descriptor to us.
         let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
         drop(sender);
-        // The child's stream closes at exec. A signal can also close it, so
-        // check liveness before publishing the PID to the subreaper.
+        if managed_init
+            && let Err(error) =
+                lifecycle::publish(pid as i32).and_then(|()| receiver.write_all(&[1]))
+        {
+            let _ = process::pidfd_send_signal(&pidfd, process::Signal::KILL);
+            return Err(error);
+        }
+        // The child's stream closes at exec. Managed jobs may already have
+        // exited by then. Their observer collects the exact exit status.
         let mut errno = [0; 4];
-        receiver.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
         let result = match receiver.read(&mut errno) {
             Ok(0) => {
                 if detached

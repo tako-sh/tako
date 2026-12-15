@@ -532,6 +532,7 @@ pub async fn serve() -> Result<()> {
     ] {
         private(&path)?
     }
+    crate::task::preflight().await?;
     let runtime = Arc::new(Runtime {
         network: NetworkManager::new(root.clone())?,
         inventory: Mutex::default(),

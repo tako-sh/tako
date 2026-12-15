@@ -71,7 +71,19 @@ fn enter(anchor: &Anchor, id: &str) -> Result<(File, PathBuf)> {
     // Synchronize with a previous supervisor's interrupted handoff. Never
     // delete while an old launcher can still create a child in the leaf.
     let guard = File::open(".")?;
-    guard.try_lock().map_err(Error::other)?;
+    // A previous broker or its pre-exec child may still own the lock
+    // during a supervisor restart. Give that handoff time to settle
+    // instead of quarantining a healthy task on transient contention.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match guard.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => return Err(Error::other(error)),
+        }
+    }
     if !Path::new("run.json").is_file() {
         return Err(Error::other("missing task plan"));
     }
@@ -96,7 +108,11 @@ fn launch(anchor: &Anchor, id: &str, detached: bool, logs: bool) -> Result<i32> 
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(network(id))?;
-    if net.metadata()?.ino() == fs::metadata("/proc/self/ns/net")?.ino() {
+    let inode = net.metadata()?.ino();
+    if rustix::fs::fstatfs(&net)?.f_type != libc::NSFS_MAGIC
+        || inode == fs::metadata("/proc/self/ns/net")?.ino()
+        || fs::read_to_string(network(id).with_file_name("ready"))? != inode.to_string()
+    {
         return Err(Error::other("expected a private network"));
     }
     let output = |path| {
@@ -123,20 +139,23 @@ fn launch(anchor: &Anchor, id: &str, detached: bool, logs: bool) -> Result<i32> 
     fs::create_dir(&group)?;
     let leaf = configure(&group, &plan)?;
     let (pid, fd) = anchor.start(&leaf, &plan, init::Context::Init(&setup), detached)?;
-    let receipt = lifecycle::publish(pid).and_then(|_| {
-        let mut file = File::create_new(".pid")?;
-        writeln!(file, "{pid}")?;
-        fs::rename(".pid", "pid")
-    });
-    if let Err(e) = receipt {
+    if detached {
+        // The generation record is authoritative. Only the independent
+        // job recorder needs a second receipt containing just the PID.
+        return Ok(pid);
+    }
+    if let Err(error) = job_receipt(pid) {
         let _ = process::pidfd_send_signal(&fd, process::Signal::KILL);
-        return Err(e);
+        return Err(error);
     }
     drop(guard);
-    if !detached {
-        std::process::exit(lifecycle::wait(&fd)?)
-    }
-    Ok(pid)
+    std::process::exit(lifecycle::wait(&fd)?)
+}
+
+fn job_receipt(pid: i32) -> Result<()> {
+    let mut file = File::create_new(".pid")?;
+    writeln!(file, "{pid}")?;
+    fs::rename(".pid", "pid")
 }
 
 fn serve(anchor: &Anchor) -> Result<()> {
@@ -182,15 +201,23 @@ fn exec(anchor: &Anchor, id: &str, pid: &str, dir: &str) -> Result<()> {
     let plan = service::read(id, Some(dir))?;
     let init = lifecycle::join(&group, pid.parse().map_err(Error::other)?, &network(id))?;
     let owner = process::pidfd_open(process::getpid(), process::PidfdFlags::empty())?;
-    let (child, fd) = anchor.start(
-        &File::open(group)?,
-        &plan,
-        init::Context::Exec(&init, &owner),
-        false,
-    )?;
-    writeln!(File::create_new(Path::new(dir).join("pid"))?, "{child}")?;
-    drop(_guard);
-    std::process::exit(lifecycle::wait(&fd)?)
+    // The bundle lock serializes exec with recovery. Keep the whole
+    // command tree under the task limits, separately killable from PID 1.
+    let subtree = group.join("exec");
+    cleanup_exec(&subtree)?;
+    fs::create_dir(&subtree)?;
+    let result = (|| {
+        let (child, fd) = anchor.start(
+            &File::open(&subtree)?,
+            &plan,
+            init::Context::Exec(&init, &owner),
+            false,
+        )?;
+        writeln!(File::create_new(Path::new(dir).join("pid"))?, "{child}")?;
+        lifecycle::wait(&fd)
+    })();
+    cleanup_exec(&subtree)?;
+    std::process::exit(result?)
 }
 
 fn populated(group: &Path) -> Result<bool> {
@@ -203,14 +230,22 @@ fn populated(group: &Path) -> Result<bool> {
     }
 }
 
-fn delete(id: &str) -> Result<()> {
-    let (_guard, group) = enter(&anchor()?, id)?;
-    if populated(&group)? {
-        return Err(Error::other("refusing to remove an occupied task"));
+// Only invoked with the exclusive bundle lock. An existing subtree at
+// adoption or before exec belongs to an interrupted helper.
+fn cleanup_exec(subtree: &Path) -> Result<()> {
+    if !subtree.try_exists()? {
+        return Ok(());
     }
+    if populated(subtree)? {
+        fs::write(subtree.join("cgroup.kill"), "1")?;
+    }
+    remove_empty(subtree)
+}
+
+fn remove_empty(group: &Path) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        match fs::remove_dir(&group) {
+        match fs::remove_dir(group) {
             Ok(()) => break,
             Err(e) if e.kind() == io::ErrorKind::NotFound => break,
             Err(e) if e.raw_os_error() == Some(libc::EBUSY) && Instant::now() < deadline => {
@@ -219,6 +254,16 @@ fn delete(id: &str) -> Result<()> {
             Err(e) => return Err(e),
         }
     }
+    Ok(())
+}
+
+fn delete(id: &str) -> Result<()> {
+    let (_guard, group) = enter(&anchor()?, id)?;
+    cleanup_exec(&group.join("exec"))?;
+    if populated(&group)? {
+        return Err(Error::other("refusing to remove an occupied task"));
+    }
+    remove_empty(&group)?;
     for file in ["init", ".init", "pid", ".pid"] {
         if let Err(e) = fs::remove_file(file)
             && e.kind() != io::ErrorKind::NotFound
@@ -231,9 +276,21 @@ fn delete(id: &str) -> Result<()> {
 
 pub fn dispatch() -> Result<()> {
     match env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [cmd] if cmd == "task-check" => {
+            let anchor = anchor()?;
+            if !anchor.parent.join("cgroup.kill").try_exists()? {
+                return Err(Error::other("cgroup v2 subtree kill is unavailable"));
+            }
+            println!(
+                "{}",
+                include_str!(concat!(env!("OUT_DIR"), "/seccomp.json"))
+            );
+            Ok(())
+        }
         [cmd] if cmd == "serve-tasks" => serve(&anchor()?),
         [cmd, id] if cmd == "task-state" => {
             let (_guard, group) = enter(&anchor()?, id)?;
+            cleanup_exec(&group.join("exec"))?;
             if populated(&group)? {
                 let (pid, _fd) = lifecycle::identify(&group, &network(id))?;
                 println!("{pid}");

@@ -139,7 +139,7 @@ fn docker_save_zstd_verifies_config_and_uses_the_original_diff_id() -> io::Resul
 #[ignore = "requires a fresh, delegated rootless test anchor and the static Tako probe"]
 async fn tako_run_lifecycle() {
     use crate::{data_dir, network::NetworkState, run_dir, spec, task::Task};
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     use std::time::Duration;
     assert!(crate::task::use_tako_run().unwrap());
     let probe = std::env::var_os("TAKO_TEST_PROBE").unwrap();
@@ -168,9 +168,27 @@ async fn tako_run_lifecycle() {
     fs::write(run_dir().join("owner.pid"), std::process::id().to_string()).unwrap();
     let namespace = net_dir.join("netns");
     File::create_new(&namespace).unwrap();
-    let mut child = std::process::Command::new("/bin/true");
+    let owner = fs::read_link("/proc/self/ns/net").unwrap();
+    let mut child = std::process::Command::new("readlink");
+    child.arg("/proc/self/ns/net");
     crate::namespaces::attach_new_net(&mut child, &namespace).unwrap();
-    assert!(child.status().unwrap().success());
+    let output = child.output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        owner.to_str().unwrap()
+    );
+    assert_eq!(fs::read_link("/proc/self/ns/net").unwrap(), owner);
+    assert_ne!(
+        fs::metadata(&namespace).unwrap().ino(),
+        fs::metadata("/proc/self/ns/net").unwrap().ino()
+    );
+    fs::write(
+        net_dir.join("ready"),
+        fs::metadata(&namespace).unwrap().ino().to_string(),
+    )
+    .unwrap();
+    crate::task::preflight().await.unwrap();
     let network = NetworkState {
         namespace,
         ports: vec![],
@@ -214,9 +232,32 @@ async fn tako_run_lifecycle() {
     spec::prepare(&spec, &id, &bundle, &image, &network).unwrap();
     let task = Task::new(bundle.clone(), id.clone(), false, None).unwrap();
     let data = crate::volume_root().join("app_cache/_data");
+    // Reject a stale namespace receipt, then fail publication after clone.
+    // Neither failed attempt may enter application code or block a retry.
+    let ready = net_dir.join("ready");
+    let inode = fs::read(&ready).unwrap();
+    fs::write(&ready, "0").unwrap();
+    assert!(task.start().await.is_err());
+    fs::write(&ready, inode).unwrap();
+    task.remove().await.unwrap();
+    fs::write(bundle.join(".init"), "interrupted").unwrap();
+    assert!(task.start().await.is_err());
+    task.remove().await.unwrap();
+    assert!(!data.join("visits").exists());
+    let guard = File::open(&bundle).unwrap();
+    guard.try_lock().unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(guard);
+    });
     for iteration in 1..=2 {
         let pid = task.start().await.unwrap().pid;
         assert_eq!(task.start().await.unwrap().pid, pid);
+        let limit = task
+            .exec(&["probe".into(), "managed-limit".into()])
+            .await
+            .unwrap();
+        assert!(limit.status.success(), "{limit:?}");
         let health = task
             .exec_input(
                 &["probe".into(), "managed-health".into()],
@@ -228,11 +269,23 @@ async fn tako_run_lifecycle() {
         assert_eq!(health.stdout, b"ok\n");
         assert!(
             task.probe(
-                &["probe".into(), "managed".into()],
-                Duration::from_millis(100)
+                &["probe".into(), "managed-tree".into()],
+                Duration::from_millis(300)
             )
             .await
             .is_err()
+        );
+        assert_eq!(fs::read_to_string(data.join("child")).unwrap(), "started");
+        fs::remove_file(data.join("child")).unwrap();
+        let membership = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        let group =
+            Path::new("/sys/fs/cgroup").join(membership.trim().strip_prefix("0::/").unwrap());
+        assert!(!group.join("exec").exists());
+        assert_eq!(
+            fs::read_to_string(group.join("cgroup.procs"))
+                .unwrap()
+                .trim(),
+            pid.to_string()
         );
         assert!(task.inspect().running);
         fs::write(data.join("stop"), "").unwrap();
@@ -248,6 +301,54 @@ async fn tako_run_lifecycle() {
         );
     }
     task.remove().await.unwrap();
+
+    release.join().unwrap();
+    // A short-lived PID 1 can exit before the launcher replies. Exercise
+    // the production broker, status collection and deletion on every cycle.
+    if let Ok(count) = std::env::var("TAKO_TEST_CYCLES") {
+        let count = count.parse::<usize>().unwrap();
+        assert!(count > 0);
+        fs::write(data.join("stop"), "").unwrap();
+        let descriptors = || fs::read_dir("/proc/self/fd").unwrap().count();
+        let initial = descriptors();
+        let start = std::time::Instant::now();
+        let mut elapsed = Vec::with_capacity(count);
+        for n in 1..=count {
+            let before = std::time::Instant::now();
+            task.start().await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), task.wait())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                42
+            );
+            task.remove().await.unwrap();
+            elapsed.push(before.elapsed().as_micros());
+            if n % 10000 == 0 || n == count {
+                assert_eq!(
+                    fs::metadata(data.join("visits")).unwrap().len(),
+                    n as u64 + 2
+                );
+                assert!(!bundle.join("states").join(&id).exists());
+                assert!(!bundle.join("init").exists());
+                assert!(descriptors() <= initial);
+                eprintln!(
+                    "{n} cycles in {:?}, {} descriptors",
+                    start.elapsed(),
+                    descriptors()
+                );
+            }
+        }
+        elapsed.sort_unstable();
+        for q in [500, 950, 990, 999] {
+            eprintln!(
+                "p{} = {} us per cycle",
+                q as f64 / 10.,
+                elapsed[(count * q).div_ceil(1000) - 1]
+            );
+        }
+    }
     spec::cleanup(&bundle).unwrap();
     rustix::mount::unmount(&network.namespace, rustix::mount::UnmountFlags::empty()).unwrap();
     assert!(!bundle.join("states").join(id).exists());

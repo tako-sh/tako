@@ -18,6 +18,10 @@ mod tests;
 
 pub use parse::parse;
 
+pub(crate) fn seccomp_profile() -> Value {
+    seccomp::profile()
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Spec {
     pub name: String,

@@ -134,8 +134,12 @@ fn netavark(root: &Path, action: &str, lease: &Lease) -> Result<(), String> {
         .namespace
         .parent()
         .ok_or("Invalid task namespace")?;
+    let mut process = Command::new("timeout");
+    if action == "setup" {
+        namespaces::attach_new_net(&mut process, &lease.state.namespace).map_err(err)?;
+    }
     let output = command(
-        Command::new("timeout")
+        process
             .args(["-k", "5", "30"])
             .arg(helper("netavark")?)
             .args(["--rootless=true", "--firewall-driver=nftables", "--config"])
@@ -270,15 +274,10 @@ impl Manager {
             fs::rename(dir.join("lease.tmp"), dir.join("lease.json")).map_err(err)?;
             let ns = &lease.state.namespace;
             File::create_new(ns).map_err(err)?;
-            // Only the child unshares. The private bind mount lives in the
-            // owner's mount namespace and outlives runtime restarts.
-            let mut create = Command::new("/usr/bin/true");
-            namespaces::attach_new_net(&mut create, ns).map_err(err)?;
-            command(&mut create)?;
+            netavark(&self.root, "setup", &lease)?;
             if !mounted(ns) {
                 return Err("Task namespace did not persist".into());
             }
-            netavark(&self.root, "setup", &lease)?;
             let listeners = ports::forward(routes).map_err(err)?;
             fs::write(
                 dir.join("ready.tmp"),

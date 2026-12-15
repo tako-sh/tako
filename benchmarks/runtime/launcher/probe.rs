@@ -111,6 +111,36 @@ fn managed(health: bool) {
 
 fn main() {
     match env::args().nth(1).as_deref() {
+        Some("managed-limit") => {
+            // PID 1 and this exec leave 30 of 32 slots. All children
+            // inherit the parent task budget, even in the exec subtree.
+            let mut children = Vec::new();
+            for _ in 0..32 {
+                match std::process::Command::new("/probe").arg("managed").spawn() {
+                    Ok(child) => children.push(child),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            assert_eq!(children.len(), 30);
+            for mut child in children {
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+            return;
+        }
+        Some("managed-tree") => {
+            let mut child = std::process::Command::new("/probe")
+                .arg("managed-child")
+                .spawn()
+                .unwrap();
+            child.wait().unwrap();
+            panic!("child should still be running");
+        }
+        Some("managed-child") => {
+            fs::write("/cache/child", "started").unwrap();
+            return managed(false);
+        }
         Some("managed") => return managed(false),
         Some("managed-health") => return managed(true),
         _ => (),
