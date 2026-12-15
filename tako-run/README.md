@@ -22,15 +22,22 @@ wake latency with tako-run.
    handoff at a time. There is no listener or application preload. It checks
    the namespace owner and the private bundle, takes a lock and creates
    a leaf below the delegated anchor. `clone3` enters the limited leaf
-   directly. `CLONE_PARENT` lets the service reap detached tasks.
+   directly. `CLONE_PARENT` lets the service reap detached tasks. The
+   launcher records the PID and kernel start tick before releasing the child.
+   If publication fails or the launcher dies first, the child exits without
+   running application code.
 3. The child installs a private root, joins the pinned network, applies
    credentials and confinement, closes inherited descriptors and executes
-   the application. A close-on-exec channel reports setup errors. An init
-   record binds the PID to its kernel start tick. A pidfd tracks its lifetime.
+   the application. The launcher checks the namespace filesystem and
+   matches the pinned network inode to the lease receipt. A close-on-exec
+   channel reports setup errors. A pidfd tracks the process lifetime.
 4. On service restart the helper checks the start tick, PID namespace init,
    network namespace and leaf membership before adoption. Exec joins the
    verified instance, uses the same process policy and receives only the
-   requested argument override. An occupied leaf with missing identity
+   requested argument override. A nested cgroup charges exec descendants
+   to the task and lets the helper terminate the whole command tree on
+   exit or cancellation. Recovery also clears an interrupted exec subtree
+   under the bundle lock. An occupied leaf with missing identity
    evidence blocks reuse and deletion. Never replay an uncertain launch.
 5. One-shot jobs keep Tako's single-use claim and systemd exit recorder.
    Their foreground helper waits for the real exit code. A lost result
@@ -61,9 +68,10 @@ Use a Linux host meeting [Tako's requirements](../RUNTIME.md), with systemd
 254 or later for `DelegateSubgroup`, unified cgroup v2, CPU, memory and PID
 controller delegation, rootless OverlayFS, clone3 into cgroups, pidfds,
 openat2, close_range and mount_setattr. CPU pinning also requires cpuset
-delegation through the user manager. Keep crun installed. Use a native Rust
-toolchain, libseccomp development files and Python with Z3. Verify the build
-on each target architecture. The benchmark evidence covers x86-64.
+delegation through the user manager. Exec cleanup requires cgroup v2
+`cgroup.kill`. Keep crun installed. Use a native Rust toolchain, libseccomp
+development files and Python with Z3. Verify the build on each target
+architecture.
 
 From the repository root, build and verify the release binary in Bash.
 
@@ -93,17 +101,42 @@ tako-server runtime-ctl check
 systemctl --user show tako-runtime-anchor.service -p Delegate -p ControlGroup
 ```
 
-The check establishes control-plane connectivity. Validate a canary with
-authenticated readiness, exec and a restart before admitting traffic.
-Inspect the user journal for setup failures. A missing binary, controller,
-namespace or unsupported plan fails the operation. No automatic fallback
-takes place.
+Before listening, the service checks the runtime selection. If tako-run is
+selected or any private Rust bundle remains, it starts the sibling helper,
+checks the anchor, controller delegation and subtree kill support, and
+compares the helper's compiled policy input with the server policy.
+A successful check does not launch an image. Before admitting traffic,
+verify authenticated readiness, exec and restart using a canary app.
+A missing binary, controller, namespace or unsupported plan fails the
+operation. No automatic fallback takes place.
 
 To revert new bundles, remove the runtime service drop-in or set its value
 to `crun`. Reload the user manager and restart only `tako-runtime.service`.
 Existing bundles retain their original backend. Keep the matching helper,
 anchor delegation and server until every `run.json` bundle has been retired.
 Drain again before removing delegation or downgrading to an older server.
+
+## Canary and rollback
+
+Use a dedicated host with a matching server and helper. The selection applies
+to **all new tasks on that host**, including one-shot hooks. Record both
+binary hashes and keep the same release available for rollback. Compare
+against a crun host with the same kernel, image, limits and traffic mix.
+
+- Check first HTTP response latency after scale-to-zero, SDK readiness and
+  HTTP failures. Include the busiest expected burst and check that one
+  replica starts. Exercise workers, health probes, exec, persistent volumes,
+  Compose scaling, a successful hook and a failed hook.
+- Restart only the runtime service. Confirm existing processes retain their
+  start ticks, published ports and credentials. Confirm hooks ran once.
+  Drain traffic and verify that stopped tasks release their scopes, network
+  leases, log pipes and writable layers.
+- Stop increasing traffic on any unexplained exit, isolation failure,
+  duplicate hook, quarantine, growing resource usage or tail latency outside
+  the service budget. Move traffic off the canary, then revert the selection.
+  Check `journalctl --user -u tako-runtime.service`. Preserve the private
+  state for diagnosis. Bundles contain secrets. Never replay an unknown
+  hook or manually delete an occupied scope.
 
 ## Verification
 
@@ -112,6 +145,24 @@ the installed Compose and server suites with the opt-in backend. Normal CI
 exercises the default. The [installed SDK test](../tako-oci/tests/installed.rs)
 uses the service socket, a freshly published port, an authenticated readiness
 response and a verified page body. It checks a supervisor restart during
-warmup. The [controlled study](../benchmarks/runtime/launcher/README.md)
+warmup. It also switches backends with tasks alive, kills the supervisor,
+checks adoption and launches 10 and 100 independent SDK tasks. The
+[proxy test](../tako-server/src/proxy/server/runtime_benchmark.rs) routes
+loopback HTTP through Pingora and the normal cold-start manager, spawner,
+authenticated SDK health probe and TCP upstream. It uses a test event
+bridge and excludes TLS, remote image pulls and deployment time.
+
+On a disposable Linux host with user systemd delegation, subordinate IDs,
+unprivileged user namespaces, jq and the build dependencies, run
+`benchmarks/runtime/launcher/soak.sh 10000` from the repository root.
+The argument counts complete start, exit, wait and delete cycles on one
+prepared bundle. Each cycle re-creates the limited cgroup, namespaces and
+mounts and checks the exact exit code. The test checks the volume write
+count, descriptor count and state cleanup every 10,000 cycles and at the
+end. The initial fault tests cover stale network receipts, a failed PID
+record, exhaustion of the task PID budget and timed-out exec descendants.
+The service and proxy tests measure fresh network provisioning separately.
+
+The [controlled study](../benchmarks/runtime/launcher/README.md)
 separates launch cost from image, networking and application work. Only that
 harness uses the `fixtures` feature. Leave it disabled when installing.

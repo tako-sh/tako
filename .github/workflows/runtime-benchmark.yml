@@ -20,17 +20,23 @@ concurrency:
 
 jobs:
   service:
-    name: tako-run / ${{ matrix.suite }}
+    name: tako-run / ${{ matrix.arch }} / ${{ matrix.suite }}
     strategy:
       fail-fast: false
       matrix:
+        arch: [amd64, arm64]
+        profile: [debug, release]
         include:
-          - suite: service integration
-            profile: debug
-          - suite: installed SDK latency
-            profile: release
-    runs-on: ubuntu-26.04
-    timeout-minutes: 60
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+          - profile: debug
+            suite: service integration
+          - profile: release
+            suite: installed SDK and proxy
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -43,8 +49,12 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=5 update -qq
-          sudo apt-get install -y --no-install-recommends nasm libseccomp-dev
-          cargo build --locked --release --manifest-path tako-run/Cargo.toml
+          sudo apt-get install -y --no-install-recommends nasm libseccomp-dev python3-z3
+          (
+            cd tako-run
+            cargo test --release --locked --all-features
+            cargo build --release --locked --message-format=json | /usr/bin/python3 -B filter_equivalence.py
+          )
           if [[ '${{ matrix.profile }}' == release ]]; then
             cargo build --locked --release -p tako-server --bin tako-server
           else
@@ -77,7 +87,11 @@ jobs:
           crun --version
           go version
           sha256sum /usr/local/bin/{tako-server,tako-run} "$(command -v crun)"
+          ulimit -Sn 16384
           benchmarks/runtime/launcher/installed.sh
+      - name: Exercise startup failure, process limits, cancellation and fast exits
+        if: matrix.profile == 'debug'
+        run: benchmarks/runtime/launcher/soak.sh 1000
       - name: Exercise workers, jobs, services and exec
         if: matrix.profile == 'debug'
         run: |
@@ -100,8 +114,8 @@ jobs:
         if: always() && matrix.profile == 'release'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: installed-sdk
-          path: ${{ runner.temp }}/installed-sdk/service.jsonl
+          name: installed-sdk-${{ matrix.arch }}
+          path: ${{ runner.temp }}/installed-sdk/*.jsonl
           if-no-files-found: warn
       - name: Show runtime errors
         if: failure()

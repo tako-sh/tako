@@ -12,6 +12,8 @@ rounds=5
 bench=benchmarks/runtime/launcher
 "$bench/build-sdk.sh" "$out"
 cargo test --locked -p tako-oci --test installed --no-run
+cargo test --locked --release -p tako-server --bin tako-server --no-run
+( set -C; : > "$out/proxy.jsonl" )
 config="$XDG_RUNTIME_DIR/systemd/user/tako-runtime.service.d"
 mkdir -p "$config"
 override="$config/zz-tako-run-test.conf"
@@ -36,9 +38,13 @@ for ((round = 0; round < rounds; round++)); do
     systemctl --user daemon-reload
     systemctl --user restart tako-runtime.service
     cargo test -p tako-oci --locked --test installed -- --ignored --exact installed_sdk
+    cargo test -p tako-server --locked --release --bin tako-server -- --ignored --exact \
+      proxy::server::runtime_benchmark::installed_proxy
   done
 done
+cargo test -p tako-oci --locked --test installed -- --ignored --exact installed_recovery --nocapture
 restore
 trap - EXIT
 echo '{"service_teardown":true}' >> "$data"
 python3 -B benchmarks/runtime/report.py "$data"
+python3 -B benchmarks/runtime/report.py --proxy "$out/proxy.jsonl"

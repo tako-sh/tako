@@ -12,6 +12,36 @@ def percentile(values, p):
     return sorted(values)[math.ceil(len(values) * p / 100) - 1]
 
 
+def print_stats(engine, key, values):
+    # A shorter run cannot resolve p99.9 separately from its maximum.
+    tail = round(percentile(values, 99.9), 3) if len(values) >= 1000 else ""
+    print(engine, key, len(values), *(round(percentile(values, p), 3)
+                                    for p in (50, 95, 99)), tail, sep=",")
+
+
+def proxy(path):
+    groups = collections.defaultdict(dict)
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rb") as stream:
+        for line in stream:
+            row = json.loads(line)
+            engine, size = row["engine"], row["concurrency"]
+            values = row["proxy_ms"]
+            samples = groups[engine, size]
+            if (row["sample"] in samples or len(values) != size or
+                    not all(math.isfinite(v) and v > 0 for v in values)):
+                raise ValueError("invalid or repeated proxy sample")
+            samples[row["sample"]] = values
+    expected = {(e, n) for e in ("crun", "tako-run") for n in (1, 10, 100, 1000)}
+    if set(groups) != expected:
+        raise ValueError("incomplete proxy series")
+    print("engine,metric,samples,p50_ms,p95_ms,p99_ms,p99.9_ms")
+    for (engine, size), samples in sorted(groups.items()):
+        if (size == 1 and sorted(samples) != list(range(1000))) or (size > 1 and len(samples) != 1):
+            raise ValueError("missing proxy samples")
+        print_stats(engine, f"proxy_{size}", [v for values in samples.values() for v in values])
+
+
 def summarize(path):
     groups = collections.defaultdict(list)
     manifests = set()
@@ -57,13 +87,12 @@ def summarize(path):
     if not groups or len(manifests) != 1:
         raise ValueError("expected samples for exactly one image")
     print(f"\n{path} ({next(iter(manifests))})")
-    print("engine,metric,samples,p50_ms,p95_ms,p99_ms")
+    print("engine,metric,samples,p50_ms,p95_ms,p99_ms,p99.9_ms")
     for engine, rows in groups.items():
         fields = sorted({key for row in rows for key in row if key.endswith("_ms")})
         for key in fields:
             values = [r[key] for r in rows if key in r]
-            print(engine, key, len(values), *(round(percentile(values, p), 3)
-                                               for p in (50, 95, 99)), sep=",")
+            print_stats(engine, key, values)
     if "native" in groups:
         for engine, rows in groups.items():
             if engine == "native":
@@ -73,11 +102,13 @@ def summarize(path):
                          percentile([row[field] for row in groups["native"]], p)
                          for p in (50, 95, 99)]
                 print(engine, "difference_of_quantiles_" + field, len(rows),
-                      *(round(d, 3) for d in delta), sep=",")
+                      *(round(d, 3) for d in delta), "", sep=",")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", nargs="+", type=Path)
-    for filename in parser.parse_args().results:
-        summarize(filename)
+    parser.add_argument("--proxy", action="store_true")
+    args = parser.parse_args()
+    for filename in args.results:
+        (proxy if args.proxy else summarize)(filename)

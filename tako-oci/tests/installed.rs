@@ -88,15 +88,22 @@ fn start_ticks(pid: u64) -> u64 {
         .unwrap()
 }
 
-async fn sample(image: &str, engine: &str, adopt: bool) -> Value {
+struct Fixture {
+    token: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+fn fixture(image: &str, name: &str) -> Fixture {
     let mut entropy = [0; 32];
     File::open("/dev/urandom")
         .unwrap()
         .read_exact(&mut entropy)
         .unwrap();
     let token = hex::encode(entropy);
+    let flag = format!("--name={name}");
     let args = [
-        "--name=bench-sdk",
+        flag.as_str(),
         "--label=sh.tako.managed=true",
         "--label=sh.tako.kind=http",
         "--network=tako-app-bench",
@@ -126,6 +133,15 @@ async fn sample(image: &str, engine: &str, adopt: bool) -> Value {
         ),
     ]
     .map(|(k, v)| (k.to_owned(), v));
+    Fixture {
+        token,
+        args: args.into(),
+        env: env.into(),
+    }
+}
+
+async fn sample(image: &str, engine: &str, adopt: bool) -> Value {
+    let Fixture { token, args, env } = fixture(image, "bench-sdk");
     let wake = Instant::now();
     let id = client::create(&args, &env, false).await.unwrap();
     let created = Instant::now();
@@ -230,5 +246,179 @@ async fn installed_sdk() {
         let mut row = sample(&image, &engine, false).await;
         row["sample"] = i.into();
         writeln!(file, "{row}").unwrap();
+    }
+}
+
+struct Canary {
+    id: String,
+    port: u16,
+    token: String,
+    pid: u64,
+    ticks: u64,
+}
+
+impl Canary {
+    async fn launch(image: &str, name: &str, engine: &str) -> Self {
+        let Fixture { token, args, env } = fixture(image, name);
+        let id = client::create(&args, &env, false).await.unwrap();
+        let bundle = run_dir().join("tasks").join(&id);
+        assert_eq!(bundle.join("run.json").exists(), engine == "tako-run");
+        assert_eq!(bundle.join("config.json").exists(), engine == "crun");
+        client::start(&id).await.unwrap();
+        let info = client::inspect(&id).await.unwrap();
+        let port = u16::try_from(info["ports"][0]["host"].as_u64().unwrap()).unwrap();
+        let pid = info["pid"].as_u64().unwrap();
+        let item = Self {
+            id,
+            port,
+            token,
+            pid,
+            ticks: start_ticks(pid),
+        };
+        item.verify().await;
+        item
+    }
+
+    async fn verify(&self) {
+        let info = client::inspect(&self.id).await.unwrap();
+        assert_eq!(info["pid"], self.pid);
+        assert_eq!(info["ports"][0]["host"], self.port);
+        assert_eq!(start_ticks(self.pid), self.ticks);
+        healthy(self.port, &self.token);
+        assert!(
+            request(self.port, Some("wrong"))
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .contains(" 401 ")
+        );
+    }
+
+    async fn retire(self) {
+        client::stop(&self.id, 5).await.unwrap();
+        client::remove(&self.id).await.unwrap();
+        for store in ["tasks", "networks"] {
+            assert!(!run_dir().join(store).join(&self.id).exists());
+        }
+    }
+}
+
+fn systemctl(args: &[&str]) -> String {
+    let output = Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "systemctl {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn select(engine: &str) {
+    let path = run_dir()
+        .parent()
+        .unwrap()
+        .join("systemd/user/tako-runtime.service.d/zz-tako-run-test.conf");
+    // Only change the temporary override owned by installed.sh.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .unwrap();
+    writeln!(file, "[Service]\nEnvironment=TAKO_OCI_RUNTIME={engine}").unwrap();
+    drop(file);
+    systemctl(&["daemon-reload"]);
+    systemctl(&["restart", "tako-runtime.service"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "disposable installed services only, intentionally kills the runtime supervisor"]
+async fn installed_recovery() {
+    assert_eq!(env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let dir = env::var("TAKO_MEASURE_DIR").unwrap();
+    let dir = Path::new(&dir);
+    let image = fs::read_to_string(dir.join("sdk-config-id")).unwrap();
+    let image = client::import_archive(&dir.join("sdk-tako.tar"), image.trim())
+        .await
+        .unwrap();
+    select("tako-run");
+    let native = Canary::launch(&image, "bench-native", "tako-run").await;
+    select("crun");
+    native.verify().await;
+    let original = Canary::launch(&image, "bench-original", "crun").await;
+    let supervisor = || systemctl(&["show", "tako-runtime.service", "-p", "MainPID", "--value"]);
+    let previous = supervisor();
+    assert_ne!(previous, "0");
+    systemctl(&[
+        "kill",
+        "--kill-whom=main",
+        "--signal=KILL",
+        "tako-runtime.service",
+    ]);
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let current = supervisor();
+            if current != "0" && current != previous && client::check_runtime().await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for item in [&native, &original] {
+        item.verify().await;
+    }
+    select("tako-run");
+    for item in [original, native] {
+        item.verify().await;
+        item.retire().await;
+    }
+    let anchor = systemctl(&[
+        "show",
+        "tako-runtime-anchor.service",
+        "-p",
+        "ControlGroup",
+        "--value",
+    ]);
+    assert!(anchor.ends_with("/tako-runtime-anchor.service"));
+    let parent = format!("/sys/fs/cgroup{anchor}");
+    for count in [10, 100] {
+        let mut launches = tokio::task::JoinSet::new();
+        let started = Instant::now();
+        for index in 0..count {
+            let image = image.clone();
+            launches.spawn(async move {
+                Canary::launch(&image, &format!("bench-{index}"), "tako-run").await
+            });
+        }
+        let mut tasks = Vec::with_capacity(count);
+        let mut pids = std::collections::HashSet::new();
+        while let Some(result) = launches.join_next().await {
+            let task = result.unwrap();
+            assert!(pids.insert(task.pid));
+            tasks.push(task);
+        }
+        eprintln!(
+            "{count} isolated SDK tasks ready in {:?}",
+            started.elapsed()
+        );
+        for item in tasks {
+            item.retire().await;
+        }
+        assert!(
+            client::list(&["sh.tako.kind=http".into()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for entry in fs::read_dir(&parent).unwrap() {
+            let entry = entry.unwrap();
+            assert!(!entry.file_type().unwrap().is_dir() || entry.file_name() == "driver");
+        }
     }
 }
