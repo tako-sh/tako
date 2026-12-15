@@ -298,6 +298,26 @@ fn header_error_response(error: HeaderParseError) -> Response<ResponseBody> {
     )
 }
 
+pub(crate) async fn management_guard<'a>(
+    state: &'a ServerState,
+    command: &Command,
+) -> Result<Option<tokio::sync::MutexGuard<'a, ()>>, tako_core::Response> {
+    if crate::operations::command_is_read_only(command) {
+        return Ok(None);
+    }
+    // An accepted task outlives its socket. Never queue an upgrade behind a
+    // long release hook that could outlast the caller's deadline. Owner-checked
+    // exits still serialize with mutations, even if the caller disconnects.
+    if matches!(command, Command::EnterUpgrading { .. }) {
+        return state.management_lock.try_lock().map(Some).map_err(|_| {
+            tako_core::Response::error(
+                "Server is busy with a management operation. Retry the upgrade later.",
+            )
+        });
+    }
+    Ok(Some(state.management_lock.lock().await))
+}
+
 pub(crate) async fn handle_rpc_command(
     state: Arc<ServerState>,
     command: Command,
@@ -306,10 +326,9 @@ pub(crate) async fn handle_rpc_command(
         if let Command::DrainServer { timeout_seconds } = &command {
             return state.drain_server_before_management(*timeout_seconds).await;
         }
-        let _guard = if crate::operations::command_is_read_only(&command) {
-            None
-        } else {
-            Some(state.management_lock.lock().await)
+        let _guard = match management_guard(&state, &command).await {
+            Ok(guard) => guard,
+            Err(response) => return response,
         };
         state.handle_command(command).await
     })
@@ -445,6 +464,33 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn busy_upgrade_cannot_enter_after_the_caller_times_out() {
+        let state = test_state();
+        let release_hook = state.management_lock.lock().await;
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_rpc_command(
+                state.clone(),
+                Command::EnterUpgrading {
+                    owner: "abandoned".into(),
+                },
+            ),
+        )
+        .await
+        .expect("upgrade must not queue behind a release hook");
+        assert!(
+            matches!(response, tako_core::Response::Error { message, .. } if message.contains("busy"))
+        );
+        drop(release_hook);
+        let _guard = state.management_lock.lock().await;
+        assert_eq!(state.state_store.upgrade_lock_owner().unwrap(), None);
+        assert_eq!(
+            state.runtime_info().await.mode,
+            tako_core::UpgradeMode::Normal
+        );
     }
 
     #[tokio::test]

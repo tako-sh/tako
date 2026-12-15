@@ -47,15 +47,20 @@ impl SshClient {
         Ok(output.stdout.trim().to_string())
     }
 
-    async fn tako_command_allow_incompatible(
+    /// Keep server rejections distinct from transport errors. On a lost
+    /// reply a mutation may already have committed.
+    pub(crate) async fn maintenance_rpc(
         &self,
-        json_command: &str,
+        command: Command,
         allow_incompatible: bool,
-    ) -> SshResult<String> {
+    ) -> SshResult<Response> {
         if !allow_incompatible {
             self.ensure_tako_hello().await?;
         }
-        self.tako_command_raw(json_command).await
+        let json =
+            serde_json::to_string(&command).map_err(|e| SshError::CommandFailed(e.to_string()))?;
+        let reply = self.tako_command_raw(&json).await?;
+        serde_json::from_str(&reply).map_err(|e| SshError::CommandFailed(e.to_string()))
     }
 
     async fn tako_command_raw(&self, json_command: &str) -> SshResult<String> {
@@ -149,69 +154,19 @@ fi"#
         &self,
         allow_incompatible: bool,
     ) -> SshResult<ServerRuntimeInfo> {
-        let cmd = Command::ServerInfo;
-        let json =
-            serde_json::to_string(&cmd).map_err(|e| SshError::CommandFailed(e.to_string()))?;
-        let response_str = self
-            .tako_command_allow_incompatible(&json, allow_incompatible)
-            .await?;
-        parse_ok_data_response(response_str)
-    }
-
-    pub async fn tako_enter_upgrading_allow_incompatible(
-        &self,
-        owner: &str,
-        allow_incompatible: bool,
-    ) -> SshResult<()> {
-        let cmd = Command::EnterUpgrading {
-            owner: owner.to_string(),
-        };
-        let json =
-            serde_json::to_string(&cmd).map_err(|e| SshError::CommandFailed(e.to_string()))?;
-        let response_str = self
-            .tako_command_allow_incompatible(&json, allow_incompatible)
-            .await?;
-        parse_ok_unit_response(response_str)
-    }
-
-    pub async fn tako_exit_upgrading_allow_incompatible(
-        &self,
-        owner: &str,
-        allow_incompatible: bool,
-    ) -> SshResult<()> {
-        let cmd = Command::ExitUpgrading {
-            owner: owner.to_string(),
-        };
-        let json =
-            serde_json::to_string(&cmd).map_err(|e| SshError::CommandFailed(e.to_string()))?;
-        let response_str = self
-            .tako_command_allow_incompatible(&json, allow_incompatible)
-            .await?;
-        parse_ok_unit_response(response_str)
+        match self
+            .maintenance_rpc(Command::ServerInfo, allow_incompatible)
+            .await?
+        {
+            Response::Ok { data } => {
+                serde_json::from_value(data).map_err(|e| SshError::CommandFailed(e.to_string()))
+            }
+            Response::Error { message, .. } => Err(SshError::CommandFailed(message)),
+        }
     }
 
     pub fn clear_tako_hello_cache(&mut self) {
         self.tako_hello_checked
             .store(false, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-fn parse_ok_unit_response(response_str: String) -> SshResult<()> {
-    let response: Response =
-        serde_json::from_str(&response_str).map_err(|e| SshError::CommandFailed(e.to_string()))?;
-    match response {
-        Response::Ok { .. } => Ok(()),
-        Response::Error { message, .. } => Err(SshError::CommandFailed(message)),
-    }
-}
-
-fn parse_ok_data_response<T: serde::de::DeserializeOwned>(response_str: String) -> SshResult<T> {
-    let response: Response =
-        serde_json::from_str(&response_str).map_err(|e| SshError::CommandFailed(e.to_string()))?;
-    match response {
-        Response::Ok { data } => {
-            serde_json::from_value(data).map_err(|e| SshError::CommandFailed(e.to_string()))
-        }
-        Response::Error { message, .. } => Err(SshError::CommandFailed(message)),
     }
 }

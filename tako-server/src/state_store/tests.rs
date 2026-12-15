@@ -220,7 +220,9 @@ fn upgrade_lock_release_requires_owner() {
     assert!(store.try_acquire_upgrade_lock("controller-a").unwrap());
 
     assert!(!store.release_upgrade_lock("controller-b").unwrap());
+    assert_eq!(store.server_mode().unwrap(), UpgradeMode::Upgrading);
     assert!(store.release_upgrade_lock("controller-a").unwrap());
+    assert_eq!(store.server_mode().unwrap(), UpgradeMode::Normal);
     assert!(store.try_acquire_upgrade_lock("controller-b").unwrap());
 }
 
