@@ -28,7 +28,8 @@ use hosted::HostedRunsDb;
 #[cfg(test)]
 pub(crate) use hosted::testing::HostedFixture;
 
-pub use replacement::{keep_live_schedules, schema_sql};
+pub use hosted::schema_statements;
+pub use replacement::keep_live_schedules;
 
 /// Finished history and run IDs remain reserved for at least six calendar months.
 pub const DEFAULT_RETENTION_MS: i64 = 184 * 24 * 60 * 60 * 1000;
@@ -86,7 +87,7 @@ pub(crate) fn clamp_lease_ms(lease_ms: u64) -> i64 {
 
 #[derive(thiserror::Error, Debug)]
 pub enum RunsDbError {
-    /// Carries SQLite's error name, never the statement's message, which
+    /// Carries the database error code, never the statement's message, which
     /// can contain app data.
     #[error("workflow store error: {0}")]
     Hosted(#[from] tako_db::client::ClientError),

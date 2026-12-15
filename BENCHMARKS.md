@@ -45,21 +45,10 @@ are not used in this full-suite dataset.
 
 ## Hosted database protocol
 
-A local spot check from the hosted database work, not part of the suite above:
-a release build of the database host on one machine, loopback HTTP, a
-1,000-row table, 2,000 measured requests after 200 warm-up requests, each
-timed from the client. In process is `bun:sqlite` on a WAL file with
-`synchronous = FULL`, the host's setting.
-
-| Operation                   | `@libsql/client` p50 / p99 | `@tursodatabase/serverless` p50 / p99 | In process p50 |
-| --------------------------- | -------------------------: | ------------------------------------: | -------------: |
-| Point select by primary key |            112 µs / 282 µs |                     119 µs / 1,016 µs |           1 µs |
-| Select 100 rows             |               246 µs (p50) |                                     — |          11 µs |
-| Insert one row              |               352 µs (p50) |                                     — |         132 µs |
-
-In this measurement the protocol added roughly 100–250 µs per request on
-loopback. Apps that issue many small queries per request can use batches or
-transactions. Run the hosted protocol measurements on the current engine with:
+Measure loopback HTTP latency against the Limebase host using
+`@libsql/client` and `@tursodatabase/serverless`. Each operation runs
+200 warm-up requests followed by 2,000 timed requests. The client
+reports p50 and p99 in microseconds.
 
 ```bash
 cargo build --release -p tako-db --example serve

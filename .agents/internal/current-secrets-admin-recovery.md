@@ -1,19 +1,19 @@
 # Current secrets and administrator recovery
 
-Follow-up to the network shared state change. Keep Corrosion on servers and
-client synchronization over pinned HTTPS. Keep app configuration in Git.
+Each server keeps shared network records in its local redb journal. Servers
+pull updates from peers using signed requests over pinned HTTPS. Clients sync
+with servers. App configuration stays in Git.
 
 ## Secret storage
 
 - Keep the deterministic winning record for each secret address, including a
   versioned tombstone for deletion. Merge independently edited addresses.
 - Keep wrapped recipient keys with that record. Concurrent grants merge without
-  changing the value's revision. Obsolete values and their wraps are removed
-  from Corrosion, server observations, and client caches.
-- Corrosion can deliver concurrent candidates separately. Replace observed
-  candidates transactionally, keeping the winning payload before deleting any
-  superseded candidate. Never delete an unseen concurrent write. Corrosion's
-  internal replication metadata is distinct from application value history.
+  changing the value's revision. Remove obsolete values and their wraps from
+  shared records, server observations, and client caches.
+- Peer snapshots can arrive in any order. Validate each snapshot and merge it
+  with the current shared records in a redb write transaction. A stale peer
+  must never resurrect a deleted secret.
 - Retain only bounded publication receipts and an outbox for unfinished writes.
   Expiring mutation capabilities prevent an old retry from becoming a new
   write after its receipt is collected. Expired attempts preserve local drafts

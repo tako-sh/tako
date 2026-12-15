@@ -254,8 +254,6 @@ async fn info_reports_connected_control_clients() {
     assert_eq!(clients, 0);
 }
 
-/// Helper: create a test State with a temp SQLite DB and return (state, _tmpdir).
-
 #[tokio::test]
 async fn restart_app_responds_with_app_restarting() {
     let (state, _tmp) = test_state();

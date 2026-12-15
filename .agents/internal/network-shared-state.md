@@ -9,9 +9,9 @@ the refactor in one pull request with incremental, tested commits.
 
 ## Ownership and command contract
 
-- Corrosion remains the server replication transport. Clients talk only to
-  servers over pinned, signed HTTPS. Clients do not run Corrosion or communicate
-  with other clients.
+- Each server stores its registry and shared records in the network agent's
+  redb journal. Servers pull updates from peers with signed requests over
+  pinned HTTPS. Clients sync only with servers.
 - Membership is the only server inventory. Remove `ServersToml`, its parser and
   persistence, and legacy inventory fallback. Retain an in-memory resolved
   inventory for command target selection. Local SSH paths and installer access
@@ -49,11 +49,12 @@ distinct from OS reconciliation and readiness.
 
 ## Published secret records
 
-Store secrets outside membership tables so their size, validation and retention
-cannot compromise revocation processing. Address each value by permanent network
-ID, app/environment, category and name. Categories distinguish application
-secrets from administrator-only provider credentials, storage credentials and
-backup keys.
+The `network_replica` table in redb holds separate `registry` and `shared`
+values. Keep secrets in `shared` so their size, validation and retention
+cannot compromise revocation processing. Address each value by permanent
+network ID, app/environment, category and name. Categories distinguish
+application secrets from administrator-only provider credentials, storage
+credentials and backup keys.
 
 Each accepted mutation has a stable operation ID, authenticated author, server
 issuer and deterministic logical revision. A later observed revision wins;
@@ -119,8 +120,8 @@ publication is verified.
 
 ## Limits challenged during planning
 
-- Reading one server cannot prove that it has received every concurrent update.
-  Corrosion gives convergence, not a globally latest or linearizable read.
+- A server can lag behind its peers. Reading its local state cannot prove
+  that it has received every concurrent update.
 - Per-secret last-write-wins is intentional; unrelated names merge, same-name
   concurrent edits may lose. Deployment configuration is a complete validated
   snapshot from the checkout, not a per-field merge of agents' drafts.
@@ -164,8 +165,8 @@ complete. Commit and push each coherent milestone to the same branch.
   automatic compaction remains outside this version.
 - The real HTTPS integration test runs separate CLI processes for enrollment,
   permission checks, independent secret edits, lost responses, pending deletions,
-  new worktrees, and revocation. A SQLite-backed Corrosion transport test exercises
-  pagination, idempotent writes, conflicting payloads, and corrupt records.
+  new worktrees, and revocation. Tests in `tako-network/src/registry_store.rs`
+  cover peer catch-up, stale snapshots and conflicting shared records.
 
 ## Verification findings
 
@@ -179,15 +180,12 @@ complete. Commit and push each coherent milestone to the same branch.
 - Deployment revalidates its fixed release snapshot after the final sync, because
   concurrent publication can change secrets or remove credentials after preflight.
   Scoped clients continue to inherit server-provisioned administrative bindings.
-- A real two-agent Corrosion test caught the required default on non-null payload
-  columns, which ordinary SQLite accepts without a default. The corrected schemas
-  load and preserve independent records and conflicting operation variants.
-- Local verification passes network, CLI, native management, website, and live
-  Corrosion checks. Full deployment verification reached native enrollment but
+- The network agent commits registry updates before merging shared records.
+  A conflict in shared state cannot undo an accepted revocation.
+- Full deployment verification reached native enrollment but
   the managed host kernel rejects WireGuard interface creation. Linux CI remains
   the deployment verification gate; do not claim that local E2E completed.
-- CI builds the authentic native membership fixture for CLI tests and runs the
-  two-agent test against the checksum-pinned Corrosion release. Minimal deployment
+- CI builds the native membership fixture for CLI tests. Minimal deployment
   images retain their signed-package HTTP bootstrap until CA certificates exist;
   managed-proxy builds use HTTPS with the supplied trust bundle.
 - Administrator recovery must account for cascading delegation revocation:
@@ -211,8 +209,5 @@ complete. Commit and push each coherent milestone to the same branch.
 - Migration validates the tracked file's original keys even when an existing
   worktree draft uses different keys. Missing legacy keys leave both files
   untouched; successful migration preserves the draft and an exact recovery copy.
-- Adding another server changes gossip trust and restarts Corrosion. The agent
-  waits for a validated registry read after that restart, retrying only transport
-  failures before restoring readiness. Tests cover delayed availability, invalid
-  state, shutdown and deadlines; live Corrosion retains replicated records after
-  a real process restart.
+- On restart the network agent reopens its redb journal. An initialized
+  agent missing either the registry or the shared records requires recovery.

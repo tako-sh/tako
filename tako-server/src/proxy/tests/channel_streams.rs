@@ -319,9 +319,9 @@ async fn undeclared_params_are_rejected_before_they_start_a_stream() {
             .sql()
             .query_row(
                 "SELECT COUNT(*) FROM tako_replay_streams WHERE channel LIKE 'tako.stream:%'",
-                [],
-                |row| row.get::<_, i64>(0),
+                (),
             )
+            .map(|row| row.get::<i64>(0).unwrap())
             .unwrap_or(0)
     };
     assert_eq!(streams(), 0, "no stream bookkeeping for rejected params");

@@ -48,7 +48,7 @@ direction: right
 client: Client {style.fill: "#9BC4B6"; style.font-size: 16}
 proxy: Tako Proxy {style.fill: "#E88783"; style.font-size: 16}
 app: Your App {style.fill: "#FFF9F4"; style.stroke: "#2F2A44"; style.font-size: 16}
-store: SQLite replay {style.fill: "#E88783"; style.font-size: 16}
+store: Limebase replay {style.fill: "#E88783"; style.font-size: 16}
 
 client -> proxy: "GET /_tako/channels/ws\nsubscribe: chat, roomId=lobby"
 proxy -> app: "POST /channels/authorize"

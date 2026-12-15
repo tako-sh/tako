@@ -1,11 +1,11 @@
 /**
  * Hosted databases through `tako run`: the CLI serves `.tako/data/databases/`
- * files over the same protocol as tako-server, and both supported JS drivers
+ * directories over the same protocol as tako-server, and both supported JS drivers
  * work against it.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync, statSync } from "node:fs";
+import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -74,11 +74,12 @@ async function runClients(command: string[] = ["bun", CLIENTS]): Promise<Record<
 }
 
 describe("tako run with a database binding", () => {
-  test("serves a local file to @libsql/client and @tursodatabase/serverless", async () => {
+  test("serves a local database to @libsql/client and @tursodatabase/serverless", async () => {
     const report = await runClients();
 
     expect(report["url"]).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-    expect(existsSync(join(project, ".tako", "data", "databases", "app-db.sqlite"))).toBe(true);
+    const database = join(project, ".tako", "data", "databases", "app-db.limebase");
+    expect(statSync(database).isDirectory()).toBe(true);
     expect(report["previousRows"]).toBe(0);
 
     expect(report["insert"]).toEqual({ rowsAffected: 1, hasRowid: true });
@@ -148,7 +149,7 @@ describe("tako run with a database binding", () => {
     expect(code).toBe(0);
     expect(JSON.parse(out.trim())).toEqual({});
     expect(err).toContain("reachable only from deployed apps");
-    expect(existsSync(join(project, ".tako", "data", "databases", "prod-db.sqlite"))).toBe(false);
+    expect(existsSync(join(project, ".tako", "data", "databases", "prod-db.limebase"))).toBe(false);
   });
 
   test("Drizzle migrations and queries run over @libsql/client", async () => {
@@ -179,24 +180,44 @@ describe("tako run with a database binding", () => {
   );
 });
 
-test("hosted SQL requires a statement and restore recovers the latest backup", () => {
+test("hosted SQL requires a statement", () => {
   const cli = (...args: string[]) => Bun.spawnSync([TAKO_BIN, "db", ...args], { cwd: project });
   const help = cli("query", "--help");
   expect(help.exitCode).toBe(0);
   expect(help.stdout.toString()).toContain("<NAME> <SQL>");
   expect(cli("query", "app-db").stderr.toString()).toContain("<SQL>");
   expect(cli("shell", "app-db").stderr.toString()).toContain("unrecognized subcommand");
-  expect(cli("restore", "app-db", "--at", "15m").stderr.toString()).toContain(
-    "unexpected argument '--at'",
-  );
-  const restore = cli("restore", "--help");
-  expect(restore.exitCode).toBe(0);
-  expect(restore.stdout.toString()).toContain("tako db restore [OPTIONS] <NAME>");
-  expect(restore.stdout.toString()).toContain("--server");
-  expect(cli("restore", "app-db", "--snapshot", "17").stderr.toString()).toContain(
-    "unexpected argument '--snapshot'",
-  );
 });
+
+test("hosted SQL transfers use unencrypted Turso database files", () => {
+  for (const command of ["import", "export"]) {
+    const help = Bun.spawnSync([TAKO_BIN, "db", command, "--help"], { cwd: project });
+    expect(help.exitCode).toBe(0);
+    const text = help.stdout.toString();
+    expect(text).toContain("unencrypted Turso");
+    expect(text).toContain(".db");
+    if (command === "export") expect(text).toContain("private");
+  }
+});
+
+for (const command of ["db", "kv"]) {
+  test(`tako ${command} restore uses only the latest backup`, () => {
+    const cli = (...args: string[]) => Bun.spawnSync([TAKO_BIN, command, ...args], { cwd: project });
+    const backups = cli("backups", "--help");
+    expect(backups.exitCode).toBe(0);
+    expect(backups.stdout.toString()).toContain("Show the latest uploaded backup");
+    const restore = cli("restore", "--help");
+    expect(restore.exitCode).toBe(0);
+    expect(restore.stdout.toString()).toContain(`tako ${command} restore [OPTIONS] <NAME>`);
+    expect(restore.stdout.toString()).toContain("--server");
+    expect(restore.stdout.toString()).toContain("latest backup");
+    for (const flag of ["--at", "--snapshot", "--latest"]) {
+      const rejected = cli("restore", "app-db", flag);
+      expect(rejected.exitCode).not.toBe(0);
+      expect(rejected.stderr.toString()).toContain(`unexpected argument '${flag}'`);
+    }
+  });
+}
 
 describe("migrations", () => {
   let dir: string;
@@ -220,16 +241,26 @@ describe("migrations", () => {
     ]);
     return { code, out, err };
   };
-  const rows = () => {
-    const { Database } = require("bun:sqlite");
-    const db = new Database(join(dir, ".tako", "data", "databases", "app-db.sqlite"));
+  const rows = async ({ migrate = false, insertScratch = false } = {}) => {
+    // Hide migrations during inspection so `tako run` can't apply them on
+    // behalf of the list, apply or reset command we're checking.
+    const migrations = join(dir, "migrations");
+    const hidden = join(dir, "migrations-hidden");
+    if (!migrate) await rename(migrations, hidden);
     try {
-      return db
-        .query("SELECT name FROM items ORDER BY name")
-        .all()
-        .map((r: { name: string }) => r.name);
+      const script = `
+        import { createClient } from ${JSON.stringify(import.meta.resolve("@libsql/client/http"))};
+        const db = createClient(JSON.parse(process.env.TAKO_BOOTSTRAP_DATA).databases.main);
+        if (${insertScratch}) await db.execute("INSERT INTO items VALUES ('scratch')");
+        const result = await db.execute("SELECT name FROM items ORDER BY name");
+        db.close();
+        console.log(JSON.stringify(result.rows.map(row => row.name)));
+      `;
+      const { code, out, err } = await tako("run", "--", "bun", "-e", script);
+      if (code !== 0) throw new Error(`tako run exited ${code}\n${out}\n${err}`);
+      return JSON.parse(out.trim()) as string[];
     } finally {
-      db.close();
+      if (!migrate) await rename(hidden, migrations);
     }
   };
 
@@ -257,10 +288,8 @@ describe("migrations", () => {
   });
 
   test("tako run applies pending migrations once", async () => {
-    expect((await tako("run", "--", "true")).code).toBe(0);
-    expect(rows()).toEqual(["seed"]);
-    expect((await tako("run", "--", "true")).code).toBe(0);
-    expect(rows()).toEqual(["seed"]);
+    expect(await rows({ migrate: true })).toEqual(["seed"]);
+    expect(await rows({ migrate: true })).toEqual(["seed"]);
 
     await Bun.write(
       join(dir, "migrations", "0002_more.sql"),
@@ -269,20 +298,18 @@ describe("migrations", () => {
     const pending = await tako("db", "migration", "list", "--local");
     expect(pending.code).toBe(0);
     expect(pending.err).toContain("0002_more.sql");
+    expect(await rows()).toEqual(["seed"]);
     const migrated = await tako("db", "migration", "apply", "--local");
     expect(migrated.code).toBe(0);
     expect(migrated.err).toContain("0002_more.sql");
-    expect(rows()).toEqual(["more", "seed"]);
+    expect(await rows()).toEqual(["more", "seed"]);
   });
 
   test("reset empties the local database and migrates it again", async () => {
-    const { Database } = require("bun:sqlite");
-    const db = new Database(join(dir, ".tako", "data", "databases", "app-db.sqlite"));
-    db.run("INSERT INTO items VALUES ('scratch')");
-    db.close();
+    expect(await rows({ insertScratch: true })).toEqual(["more", "scratch", "seed"]);
     const reset = await tako("db", "reset", "app-db", "--local", "--yes");
     expect(reset.code).toBe(0);
-    expect(rows()).toEqual(["more", "seed"]);
+    expect(await rows()).toEqual(["more", "seed"]);
   });
 
   test("an applied migration that changed stops the run", async () => {

@@ -664,7 +664,7 @@ async fn cursor(
         let host_share =
             |bytes: usize| u32::try_from(bytes.clamp(1, max_buffered)).unwrap_or(u32::MAX);
         // A row's share of the host's budget is reserved before the row is
-        // copied out of SQLite.
+        // encoded for the client.
         let mut reserve = |bytes: usize| acquire(&host_bytes, host_share(bytes));
         let send = |line: Bytes, reserved: Option<tokio::sync::OwnedSemaphorePermit>| -> bool {
             let queued = line.len().clamp(1, CURSOR_QUEUE_BYTES) as u32;
@@ -811,7 +811,8 @@ fn settle(
     mut stream: Stream,
     closed: bool,
 ) -> Result<Option<String>, String> {
-    if closed || !stream.has_state() {
+    if closed || !stream.has_state() || stream.conn.as_ref().is_some_and(|conn| conn.unavailable())
+    {
         if existing {
             remove_entry(host, key);
         }

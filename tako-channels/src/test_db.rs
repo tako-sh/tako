@@ -7,7 +7,7 @@
 use crate::{ChannelStore, ChannelStoreConfig};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tako_db::testing::TestServer;
+use tako_db::testing::{TestServer, TestSql};
 
 /// The app a test's stores belong to unless it names another.
 pub(crate) const APP: &str = "app";
@@ -79,9 +79,13 @@ impl TestDb {
         .unwrap()
     }
 
-    /// Direct access to the database file, as an operator's tools have.
-    pub(crate) fn sql(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(&self.path).unwrap()
+    /// Access to the same Limebase primary the test server uses.
+    pub(crate) fn sql(&self) -> TestSql {
+        TestSql::open(&self.path).unwrap()
+    }
+
+    pub(crate) fn reset(&self) {
+        tako_db::reset(&self.path).unwrap();
     }
 
     pub(crate) fn execute(&self, sql: &str) {
@@ -89,7 +93,7 @@ impl TestDb {
     }
 
     pub(crate) fn query_i64(&self, sql: &str) -> i64 {
-        self.sql().query_row(sql, [], |row| row.get(0)).unwrap()
+        self.sql().query_row(sql, ()).unwrap().get(0).unwrap()
     }
 
     /// Moves every stored message time and stream activity `ms` into the

@@ -77,8 +77,8 @@ pub(super) fn spawn_config_reload_loop(
                         continue;
                     }
                 };
-            // The daemon keeps serving the same file; the app sees the new
-            // schema without a restart.
+            // The daemon keeps serving the same database. The app sees the
+            // new schema without a restart.
             if change == watcher::WatchChange::Migrations {
                 apply_dev_migrations(&ctx, &cfg).await;
                 continue;
@@ -229,7 +229,8 @@ async fn register_updated_app(
             return;
         }
     };
-    let databases = crate::local_databases::dev_files(&ctx.project_dir, cfg, &ctx.environment);
+    let databases =
+        crate::local_databases::dev_database_paths(&ctx.project_dir, cfg, &ctx.environment);
     let kv = crate::local_databases::dev_kv_files(&ctx.project_dir, cfg, &ctx.environment);
     if !apply_dev_migrations(ctx, cfg).await {
         return;

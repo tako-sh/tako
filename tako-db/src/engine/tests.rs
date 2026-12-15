@@ -1,5 +1,6 @@
 use super::*;
 use crate::proto::NamedArg;
+use crate::testing::TestSql;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -8,8 +9,8 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db.sqlite");
-    create_database(&path).unwrap();
+    let path = dir.path().join("db");
+    create(&path).unwrap();
     Fixture { _dir: dir, path }
 }
 
@@ -36,14 +37,14 @@ fn run_args(conn: &mut Connection, sql: &str, args: &[Value]) -> Result<StmtResu
 }
 
 #[test]
-fn created_databases_use_wal_and_refuse_to_overwrite() {
+fn creates_a_native_primary_and_refuses_to_overwrite() {
     let fixture = fixture();
-    let conn = rusqlite::Connection::open(&fixture.path).unwrap();
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(mode, "wal");
-    assert!(create_database(&fixture.path).is_err());
+    let db = super::open(&fixture.path).unwrap();
+    assert!(fixture.path.join("data/main.db").is_file());
+    assert_eq!(block_on(db.receipt_at(1)).unwrap(), None);
+    drop(db);
+    assert!(block_on(Database::open(fixture.path.join("data"), [0; 32])).is_err());
+    assert!(create(&fixture.path).is_err());
 }
 
 #[test]
@@ -130,7 +131,7 @@ fn want_rows_false_executes_without_returning_rows() {
         )
         .unwrap();
     assert!(result.rows.is_empty());
-    assert_eq!(result.rows_read, 1);
+    assert_eq!(result.rows_read, 0);
     assert!(!conn.take_wrote());
 }
 
@@ -159,7 +160,7 @@ fn binds_bare_names_to_any_prefix_and_prefixed_names_exactly() {
     // Two arguments for `:x` would leave `:y` unbound (NULL).
     let error = execute("SELECT :x, :y", &[arg(":x", 1), arg("x", 2)]).unwrap_err();
     assert_eq!(error.code, "ARGS_INVALID");
-    assert!(error.message.contains("already binds"), "{}", error.message);
+    assert!(error.message.contains("argument"), "{}", error.message);
 }
 
 #[test]
@@ -195,7 +196,7 @@ fn rejects_argument_mismatches() {
 }
 
 #[test]
-fn maps_sqlite_errors_to_protocol_codes() {
+fn maps_engine_errors_to_protocol_codes() {
     let fixture = fixture();
     let mut conn = open(&fixture);
     run(&mut conn, "CREATE TABLE t (email TEXT UNIQUE NOT NULL)").unwrap();
@@ -248,7 +249,7 @@ fn enforces_foreign_keys_by_default() {
 fn refuses_to_reach_files_outside_the_database() {
     let fixture = fixture();
     let mut conn = open(&fixture);
-    let outside = fixture.path.with_file_name("stolen.sqlite");
+    let outside = fixture.path.with_file_name("stolen.db");
     let into = run(&mut conn, &format!("VACUUM INTO '{}'", outside.display())).unwrap_err();
     assert_eq!(into.code, "SQLITE_AUTH", "{into:?}");
     assert!(!outside.exists());
@@ -259,14 +260,15 @@ fn refuses_to_reach_files_outside_the_database() {
     .unwrap_err();
     assert_eq!(attach.code, "SQLITE_AUTH");
     assert!(!outside.exists());
-    // SQLite reports denied functions as a plain error.
+    // The engine reports denied functions as a plain error.
     let extension = run(&mut conn, "SELECT load_extension('x')").unwrap_err();
     assert!(
-        extension.message.contains("not authorized"),
+        extension.message.contains("disabled")
+            || extension.message.contains("not authorized")
+            || extension.message.contains("no such function"),
         "{extension:?}"
     );
-    // A plain VACUUM attaches only an anonymous temporary database.
-    run(&mut conn, "VACUUM").unwrap();
+    assert_eq!(run(&mut conn, "VACUUM").unwrap_err().code, "SQLITE_AUTH");
 }
 
 #[test]
@@ -276,7 +278,7 @@ fn allows_introspection_and_session_pragmas_but_not_server_settings() {
     run(&mut conn, "CREATE TABLE t (x)").unwrap();
     run(&mut conn, "PRAGMA table_info(t)").unwrap();
     run(&mut conn, "SELECT * FROM pragma_table_info('t')").unwrap();
-    run(&mut conn, "PRAGMA journal_mode").unwrap();
+    assert!(run(&mut conn, "PRAGMA journal_mode").is_err());
     run(&mut conn, "PRAGMA user_version = 3").unwrap();
     assert!(!conn.is_dirty());
     for denied in [
@@ -297,13 +299,6 @@ fn allows_introspection_and_session_pragmas_but_not_server_settings() {
     }
     run(&mut conn, "PRAGMA foreign_keys = OFF").unwrap();
     assert!(conn.is_dirty(), "session pragmas mark the connection");
-    // analysis_limit outlives the statement too: later ANALYZE runs on the
-    // same connection read it.
-    let mut fresh = open(&fixture);
-    run(&mut fresh, "PRAGMA analysis_limit").unwrap();
-    assert!(!fresh.is_dirty(), "reading it changes nothing");
-    run(&mut fresh, "PRAGMA analysis_limit = 100").unwrap();
-    assert!(fresh.is_dirty());
 }
 
 #[test]
@@ -322,7 +317,7 @@ fn commit_counts_as_a_write() {
     };
     wrote(&mut conn, "CREATE TABLE t (x)");
     assert!(!wrote(&mut conn, "BEGIN"));
-    assert!(wrote(&mut conn, "INSERT INTO t VALUES (1)"));
+    assert!(!wrote(&mut conn, "INSERT INTO t VALUES (1)"));
     // A snapshot between the insert and the commit must not lose it.
     assert!(
         wrote(&mut conn, "COMMIT"),
@@ -332,7 +327,7 @@ fn commit_counts_as_a_write() {
 }
 
 #[test]
-fn reads_and_writes_that_change_nothing_leave_the_database_idle() {
+fn backup_tracking_follows_native_receipts() {
     let fixture = fixture();
     let mut conn = open(&fixture);
     let wrote = |conn: &mut Connection, sql: &str| {
@@ -351,16 +346,16 @@ fn reads_and_writes_that_change_nothing_leave_the_database_idle() {
     for sql in ["BEGIN", "SELECT * FROM t", "COMMIT"] {
         assert!(!wrote(&mut conn, sql), "{sql}");
     }
-    // A write transaction whose statements match nothing.
+    // Even a write transaction that matches nothing publishes a receipt.
     for sql in [
         "BEGIN IMMEDIATE",
         "UPDATE t SET x = 2 WHERE x = 5",
         "DELETE FROM t WHERE x = 5",
         "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
-        "COMMIT",
     ] {
         assert!(!wrote(&mut conn, sql), "{sql}");
     }
+    assert!(wrote(&mut conn, "COMMIT"));
     // Schema and settings changes count even though no row changes.
     assert!(wrote(&mut conn, "CREATE INDEX t_x ON t (x)"));
     assert!(wrote(&mut conn, "PRAGMA user_version = 7"));
@@ -389,7 +384,7 @@ fn streaming_sinks_can_stop_early() {
 }
 
 #[test]
-fn temporary_objects_and_attachments_mark_the_connection() {
+fn client_sql_cannot_create_temp_objects_or_attach_databases() {
     let fixture = fixture();
     for sql in [
         "CREATE TEMP TABLE scratch (x)",
@@ -398,8 +393,7 @@ fn temporary_objects_and_attachments_mark_the_connection() {
     ] {
         let mut conn = open(&fixture);
         assert!(!conn.is_dirty());
-        run(&mut conn, sql).unwrap();
-        assert!(conn.is_dirty(), "{sql} leaves state on the connection");
+        assert_eq!(run(&mut conn, sql).unwrap_err().code, "SQLITE_AUTH");
     }
 }
 
@@ -424,16 +418,48 @@ fn statements_stop_at_the_time_limit() {
 }
 
 #[test]
-fn preparing_a_statement_counts_toward_the_time_limit() {
+fn sequences_and_migrations_give_the_last_statement_only_the_remaining_time() {
     let fixture = fixture();
     let config = EngineConfig {
-        statement_timeout: Duration::ZERO,
+        statement_timeout: Duration::from_secs(10),
         ..EngineConfig::default()
     };
     let mut conn = Connection::open(&fixture.path, &config).unwrap();
-    // A subquery with two thousand columns of the same name: SQLite renames
-    // each one while it prepares the statement, checking the time limit
-    // as it goes.
+    for migration in [false, true] {
+        if migration {
+            conn.sequence("BEGIN IMMEDIATE").unwrap();
+        }
+        // Account for time spent earlier in the script without sleeping or
+        // relying on the speed of a particular query on the test machine.
+        let now = Instant::now();
+        let began = now - Duration::from_millis(9800);
+        let error = conn
+            .script(
+                "SELECT 1; WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n) SELECT count(*) FROM n",
+                migration,
+                began,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "SQLITE_INTERRUPT");
+        assert!(now.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            conn.engine.query_limits().statement_timeout,
+            config.statement_timeout
+        );
+        conn.rollback();
+        conn.sequence("SELECT 1").unwrap();
+    }
+}
+
+#[test]
+fn preparing_a_statement_counts_toward_the_time_limit() {
+    let fixture = fixture();
+    let config = EngineConfig {
+        statement_timeout: Duration::from_nanos(1),
+        ..EngineConfig::default()
+    };
+    let mut conn = Connection::open(&fixture.path, &config).unwrap();
+    // A very short deadline includes parsing the SQL.
     let sql = format!(
         "SELECT * FROM (SELECT {})",
         std::iter::repeat_n("1 AS a", 2000)
@@ -448,8 +474,6 @@ fn preparing_a_statement_counts_toward_the_time_limit() {
         "SQLITE_INTERRUPT"
     );
     assert_eq!(run(&mut conn, &sql).unwrap_err().code, "SQLITE_INTERRUPT");
-    // A statement that prepares and runs quickly still succeeds.
-    assert_eq!(run(&mut conn, "SELECT 1").unwrap().rows.len(), 1);
 }
 
 #[test]
@@ -518,14 +542,11 @@ fn columns_are_charged_before_they_are_copied() {
 }
 
 #[test]
-fn a_write_that_fails_afterwards_still_counts() {
+fn returning_over_budget_is_rolled_back_by_limebase() {
     let fixture = fixture();
     let mut conn = open(&fixture);
     run(&mut conn, "CREATE TABLE t (x)").unwrap();
     conn.take_wrote();
-    // RETURNING applies every change before the first row; the budget,
-    // room for the columns but not a row, then fails the statement, but the
-    // rows are committed.
     let error = conn
         .execute(
             "INSERT INTO t SELECT value FROM json_each('[1,2,3,4]') RETURNING x",
@@ -535,9 +556,9 @@ fn a_write_that_fails_afterwards_still_counts() {
         )
         .unwrap_err();
     assert_eq!(error.code, "RESPONSE_TOO_LARGE");
-    assert!(conn.take_wrote());
+    assert!(!conn.take_wrote());
     let count = run(&mut conn, "SELECT count(*) FROM t").unwrap();
-    assert_eq!(count.rows, vec![vec![Value::Integer(4)]]);
+    assert_eq!(count.rows, vec![vec![Value::Integer(0)]]);
 }
 
 #[test]
@@ -585,58 +606,60 @@ fn transactions_span_statements_and_roll_back() {
 }
 
 #[test]
-fn snapshots_are_consistent_verified_copies() {
+fn exports_are_consistent_verified_copies() {
     let fixture = fixture();
     let mut conn = open(&fixture);
     run(&mut conn, "CREATE TABLE t (x)").unwrap();
     run(&mut conn, "INSERT INTO t VALUES (1), (2)").unwrap();
     run(&mut conn, "BEGIN").unwrap();
     run(&mut conn, "INSERT INTO t VALUES (3)").unwrap();
-    let dest = fixture.path.with_file_name("copy.sqlite");
-    snapshot_database(&fixture.path, &dest, Duration::from_secs(1)).unwrap();
+    let dest = fixture.path.with_file_name("copy.db");
+    export(&fixture.path, &dest, Duration::from_secs(1)).unwrap();
     conn.rollback();
-    let copy = rusqlite::Connection::open(&dest).unwrap();
-    let count: i64 = copy
-        .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
-        .unwrap();
+    let restored = fixture.path.with_file_name("restored");
+    create(&restored).unwrap();
+    let copy = super::open(&restored).unwrap();
+    block_on(copy.import(&dest, None)).unwrap();
+    let count: i64 = block_on(async {
+        let mut rows = copy.query("SELECT count(*) FROM t", ()).await.unwrap();
+        rows.next().await.unwrap().unwrap().get(0).unwrap()
+    });
     assert_eq!(count, 2, "the open transaction is not part of the snapshot");
-    assert!(snapshot_database(&fixture.path, &dest, Duration::from_secs(1)).is_err());
-    verify_database(&dest).unwrap();
+    assert!(export(&fixture.path, &dest, Duration::from_secs(1)).is_err());
 }
 
 #[test]
-fn verify_rejects_files_that_are_not_databases() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("junk.sqlite");
-    std::fs::write(
-        &path,
-        b"definitely not sqlite, just a long enough header to look at",
-    )
-    .unwrap();
-    assert!(verify_database(&path).is_err());
+fn import_rejects_files_that_are_not_databases() {
+    let fixture = fixture();
+    let path = fixture.path.with_file_name("junk.db");
+    std::fs::write(&path, b"invalid database").unwrap();
+    let db = super::open(&fixture.path).unwrap();
+    assert!(block_on(db.import(&path, None)).is_err());
 }
 
 #[test]
-fn replacing_keeps_the_previous_file_and_drops_stale_sidecars() {
+fn replacing_preserves_the_previous_primary() {
     let fixture = fixture();
     {
         let mut conn = open(&fixture);
         run(&mut conn, "CREATE TABLE t (x)").unwrap();
         run(&mut conn, "INSERT INTO t VALUES ('old')").unwrap();
     }
-    let replacement = fixture.path.with_file_name("new.sqlite");
-    create_database(&replacement).unwrap();
+    let replacement = fixture.path.with_file_name("new");
+    create(&replacement).unwrap();
     {
-        let conn = rusqlite::Connection::open(&replacement).unwrap();
+        let conn = TestSql::open(&replacement).unwrap();
         conn.execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES ('new');")
             .unwrap();
     }
-    let previous = fixture.path.with_file_name("previous.sqlite");
-    replace_database(&fixture.path, &replacement, &previous).unwrap();
+    let previous = fixture.path.with_file_name("previous");
+    restore(&fixture.path, &replacement, &previous).unwrap();
     let read = |path: &std::path::Path| -> String {
-        rusqlite::Connection::open(path)
+        TestSql::open(path)
             .unwrap()
-            .query_row("SELECT x FROM t", [], |row| row.get(0))
+            .query_row("SELECT x FROM t", ())
+            .unwrap()
+            .get(0)
             .unwrap()
     };
     assert_eq!(read(&fixture.path), "new");
@@ -657,14 +680,65 @@ fn response_budget_counts_text_as_json_encodes_it() {
         assert_eq!(super::escaped_len(text), encoded.len() - 2, "{text:?}");
     }
     let controls = "\u{1}".repeat(1000);
-    let row = PendingRow(vec![ValueRef::Text(controls.as_bytes())]);
+    let row = PendingRow(vec![to_hrana(&Value::Text(controls))]);
     assert!(row.encoded_size() >= 6000);
-    // Text that is not UTF-8 is sized without being copied, at most as large
-    // as its replacement characters or escapes.
-    let invalid = [0xffu8; 100];
-    let row = PendingRow(vec![ValueRef::Text(&invalid)]);
-    let copied = serde_json::to_string(&String::from_utf8_lossy(&invalid)).unwrap();
-    assert!(row.encoded_size() >= copied.len());
+}
+
+#[test]
+fn result_sink_can_reserve_columns_before_copying_names_and_types() {
+    let cols = [hrana::Col {
+        name: Some("a".repeat(4096)),
+        decltype: Some("TEXT".into()),
+    }];
+    let mut output = Output {
+        sink: |event: Event<'_>| {
+            let Event::Begin(pending) = event else {
+                panic!("expected columns");
+            };
+            assert!(std::ptr::eq(pending.0, cols.as_slice()));
+            let size = pending.encoded_size();
+            let copied = pending.into_cols();
+            assert_eq!(copied[0].name, cols[0].name);
+            assert_eq!(copied[0].decltype, cols[0].decltype);
+            assert!(size >= serde_json::to_vec(&copied).unwrap().len());
+            Ok(())
+        },
+        writing_rows: false,
+        truncated: false,
+        began: false,
+        rows: 0,
+        error: None,
+    };
+    output.begin(&cols).unwrap();
+}
+
+#[test]
+fn result_sink_can_reserve_a_row_before_copying_text_and_blobs() {
+    let values = [Value::Text("a".repeat(4096)), Value::Blob(vec![1; 4096])];
+    let row = hrana::Row {
+        values: values.iter().map(to_hrana).collect(),
+    };
+    let original = row.values.as_ptr();
+    let mut output = Output {
+        sink: |event: Event<'_>| {
+            let Event::Row(pending) = event else {
+                panic!("expected a row");
+            };
+            let size = pending.encoded_size();
+            assert_eq!(pending.0.as_ptr(), original);
+            let row = pending.into_values()?;
+            assert_eq!(row, values);
+            let entry = crate::proto::CursorEntry::Row { row };
+            assert!(size > serde_json::to_vec(&entry).unwrap().len());
+            Ok(())
+        },
+        writing_rows: false,
+        truncated: false,
+        began: false,
+        rows: 0,
+        error: None,
+    };
+    block_on(output.row(row, 0)).unwrap();
 }
 
 #[test]
@@ -679,37 +753,39 @@ fn reset_empties_a_database_that_others_hold_open() {
     )
     .unwrap();
     run(&mut conn, "CREATE VIEW v AS SELECT x FROM t").unwrap();
-    run(&mut conn, "CREATE VIRTUAL TABLE docs USING fts5(body)").unwrap();
+    run(
+        &mut conn,
+        "CREATE TRIGGER after_t AFTER INSERT ON t BEGIN SELECT 1; END",
+    )
+    .unwrap();
     run(&mut conn, "PRAGMA user_version = 7").unwrap();
-    super::reset_database_file(&fixture.path).unwrap();
+    super::reset(&fixture.path).unwrap();
     let error = run(&mut conn, "SELECT * FROM t").unwrap_err();
     assert!(error.message.contains("no such table"), "{}", error.message);
     run(&mut conn, "CREATE TABLE t (x)").unwrap();
-    let raw = rusqlite::Connection::open(&fixture.path).unwrap();
+    let raw = TestSql::open(&fixture.path).unwrap();
     let left: i64 = raw
         .query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name <> 't'",
-            [],
-            |row| row.get(0),
+            "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name NOT GLOB '__turso_internal_*' AND name <> 't'",
+            (),
         )
+        .unwrap()
+        .get(0)
         .unwrap();
     assert_eq!(left, 0);
     let version: i64 = raw
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .query_row("PRAGMA user_version", ())
+        .unwrap()
+        .get(0)
         .unwrap();
     assert_eq!(version, 0);
-    let mode: String = rusqlite::Connection::open(&fixture.path)
-        .unwrap()
-        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(mode, "wal");
 }
 
 #[test]
 fn computed_attach_targets_are_refused() {
     let fixture = fixture();
     let mut conn = open(&fixture);
-    let other = fixture.path.with_file_name("other.sqlite");
+    let other = fixture.path.with_file_name("other.db");
     let error = run_args(
         &mut conn,
         "ATTACH DATABASE ? AS other",
@@ -717,11 +793,15 @@ fn computed_attach_targets_are_refused() {
     )
     .unwrap_err();
     assert_eq!(error.code, "SQLITE_AUTH", "{}", error.message);
-    let error = run(&mut conn, "ATTACH DATABASE 'x' || '.sqlite' AS other").unwrap_err();
+    let error = run(&mut conn, "ATTACH DATABASE 'x' || '.db' AS other").unwrap_err();
     assert_eq!(error.code, "SQLITE_AUTH", "{}", error.message);
     assert!(!other.exists());
-    // Plain VACUUM attaches an empty-named database and stays allowed.
-    run(&mut conn, "VACUUM").unwrap();
+    assert_eq!(
+        run(&mut conn, "EXPLAIN ATTACH 'x' AS other")
+            .unwrap_err()
+            .code,
+        "SQLITE_AUTH"
+    );
 }
 
 #[test]
@@ -789,84 +869,12 @@ fn with_updates_and_deletes_report_no_insert_rowid() {
     )
     .unwrap();
     assert_eq!(result.last_insert_rowid, Some(9));
-    // An insert into a WITHOUT ROWID table reports none, rather than the
-    // previous insert's.
-    run(
+    let error = run(
         &mut conn,
         "CREATE TABLE tags (name TEXT PRIMARY KEY) WITHOUT ROWID",
     )
-    .unwrap();
-    for sql in [
-        "INSERT INTO tags VALUES ('a')",
-        "WITH c AS (SELECT 'b' AS name) INSERT INTO tags SELECT name FROM c",
-    ] {
-        let result = run(&mut conn, sql).unwrap();
-        assert_eq!(result.affected_row_count, 1, "{sql}");
-        assert_eq!(result.last_insert_rowid, None, "{sql}");
-    }
-    // Nor does one whose trigger inserts a row with the previous rowid
-    // elsewhere.
-    run(&mut conn, "CREATE TABLE log (id INTEGER PRIMARY KEY)").unwrap();
-    run(
-        &mut conn,
-        "CREATE TRIGGER tagged AFTER INSERT ON tags BEGIN INSERT INTO log VALUES (9); END",
-    )
-    .unwrap();
-    let result = run(&mut conn, "INSERT INTO tags VALUES ('c')").unwrap();
-    assert_eq!(result.last_insert_rowid, None);
-}
-
-#[test]
-fn insert_targets_name_the_written_table() {
-    for (sql, target) in [
-        ("INSERT INTO t VALUES (1)", Some("t")),
-        (
-            "insert or replace into main.items (a) values (1)",
-            Some("items"),
-        ),
-        ("REPLACE INTO \"odd name\" VALUES (1)", Some("odd name")),
-        (
-            "WITH c AS (SELECT 1) INSERT INTO [tags] SELECT * FROM c",
-            Some("tags"),
-        ),
-        ("UPDATE t SET a = 1", None),
-        ("INSERT t VALUES (1)", None),
-    ] {
-        assert_eq!(insert_target(sql), target, "{sql}");
-    }
-}
-
-#[test]
-fn statement_verbs_skip_with_clauses() {
-    for (sql, verb) in [
-        ("INSERT INTO t VALUES (1)", Some("INSERT")),
-        (
-            "  /* c */ -- c\n replace into t values (1)",
-            Some("replace"),
-        ),
-        (
-            "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
-            Some("INSERT"),
-        ),
-        (
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 3) INSERT INTO t SELECT i FROM n",
-            Some("INSERT"),
-        ),
-        (
-            "with a as materialized (select ')' ), \"b\"\"c\" as not materialized (select (1)) insert into t select 1",
-            Some("insert"),
-        ),
-        (
-            "WITH replace AS (SELECT 1) SELECT * FROM replace",
-            Some("SELECT"),
-        ),
-        ("WITH x AS (SELECT 1) UPDATE t SET n = 1", Some("UPDATE")),
-        ("WITH [odd]] name] AS (SELECT 1) DELETE FROM t", None),
-        ("WITH x AS (SELECT 1", None),
-        ("SELECT 1", Some("SELECT")),
-    ] {
-        assert_eq!(statement_verb(sql), verb, "{sql}");
-    }
+    .unwrap_err();
+    assert!(error.message.contains("WITHOUT ROWID"));
 }
 
 #[test]
@@ -884,21 +892,11 @@ fn long_statements_run_without_the_statement_cache() {
 }
 
 #[test]
-fn connections_keep_a_small_page_cache() {
+fn clients_cannot_change_native_cache_limits() {
     let fixture = fixture();
     let mut conn = open(&fixture);
-    let result = run(&mut conn, "PRAGMA cache_size").unwrap();
-    assert_eq!(result.rows, vec![vec![Value::Integer(-1024)]]);
     // Apps cannot raise it.
     assert!(run(&mut conn, "PRAGMA cache_size = -1000000").is_err());
-}
-
-#[test]
-fn the_soft_heap_limit_is_set_for_the_process() {
-    set_soft_heap_limit(256 * 1024 * 1024);
-    // SAFETY: a negative argument only reads the current limit.
-    let current = unsafe { ffi::sqlite3_soft_heap_limit64(-1) };
-    assert_eq!(current, 256 * 1024 * 1024);
 }
 
 #[test]
@@ -906,24 +904,65 @@ fn value_sizes_cover_their_encoding() {
     let text = "\u{0}\"é\n".repeat(3);
     let blob = [0u8, 255, 7];
     let values = [
-        ValueRef::Null,
-        ValueRef::Integer(i64::MIN),
-        ValueRef::Integer(i64::MAX),
-        ValueRef::Real(-2.225_073_858_507_201_4e-308),
-        ValueRef::Real(f64::MAX),
-        ValueRef::Text(b""),
-        ValueRef::Text(text.as_bytes()),
-        ValueRef::Text(&[0xff, 0xfe]),
-        ValueRef::Blob(&[]),
-        ValueRef::Blob(&blob),
+        Value::Null,
+        Value::Integer(i64::MIN),
+        Value::Integer(i64::MAX),
+        Value::Float(-2.225_073_858_507_201_4e-308),
+        Value::Float(f64::MAX),
+        Value::Text(String::new()),
+        Value::Text(text),
+        Value::Blob(Vec::new()),
+        Value::Blob(blob.to_vec()),
     ];
     for value in values {
         // With the comma after it.
-        let encoded = serde_json::to_vec(&from_sql(value)).unwrap().len() + 1;
-        assert!(value_size(value) >= encoded, "{value:?}: {encoded}");
+        let encoded = serde_json::to_vec(&value).unwrap().len() + 1;
+        assert!(
+            value_size(&to_hrana(&value)) >= encoded,
+            "{value:?}: {encoded}"
+        );
     }
     // A row of empty values, with its brackets and comma.
-    let row = PendingRow(vec![ValueRef::Text(b""); 2000]);
-    let encoded = serde_json::to_vec(&row.to_values()).unwrap().len() + 1;
-    assert!(row.encoded_size() >= encoded, "{encoded}");
+    let row = PendingRow(vec![to_hrana(&Value::Text(String::new())); 2000]);
+    let size = row.encoded_size();
+    let encoded = serde_json::to_vec(&row.into_values().unwrap())
+        .unwrap()
+        .len()
+        + 1;
+    assert!(size >= encoded, "{encoded}");
+}
+
+#[test]
+fn trigger_only_changes_wake_backups() {
+    let fixture = fixture();
+    let mut conn = open(&fixture);
+    conn.sequence(
+        "CREATE TABLE t(x); CREATE TABLE audit(x);
+        CREATE TRIGGER record BEFORE INSERT ON t BEGIN
+            INSERT INTO audit VALUES(NEW.x);
+            SELECT RAISE(IGNORE);
+        END;",
+    )
+    .unwrap();
+    conn.take_wrote();
+    let result = run(&mut conn, "INSERT INTO t VALUES (42)").unwrap();
+    assert_eq!(result.affected_row_count, 0);
+    assert!(conn.take_wrote());
+    assert_eq!(
+        run(&mut conn, "SELECT x FROM audit").unwrap().rows,
+        vec![vec![Value::Integer(42)]]
+    );
+}
+
+#[test]
+fn a_failed_generation_is_reopened_only_after_all_sessions_drain() {
+    let fixture = fixture();
+    let first = open(&fixture);
+    let second = open(&fixture);
+    first.failed.store(true, Ordering::Release);
+    assert!(second.unavailable());
+    drop(first);
+    assert!(super::open(&fixture.path).is_err());
+    drop(second);
+    assert!(!open(&fixture).unavailable());
 }

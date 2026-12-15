@@ -1,8 +1,8 @@
-//! Workflow runs in a Tako-hosted SQLite database, shared by every server
+//! Workflow runs in a Tako-hosted Limebase database, shared by every server
 //! that runs the app.
 //!
 //! Each operation is one request holding one transaction ([`Client::batch`]
-//! or [`Client::read_batch`]). SQLite's single writer is never held across
+//! or [`Client::read_batch`]). The database writer is never held across
 //! network round trips, so no Rust runs between the statements of a
 //! transaction. Every decision is made in SQL instead: guarded writes,
 //! `INSERT ... SELECT ... WHERE`, upserts and `RETURNING`, and later
@@ -14,7 +14,7 @@
 //! `app`.
 
 mod schema;
-pub(in crate::enqueue) use schema::batch as schema_batch;
+pub use schema::statements as schema_statements;
 #[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]

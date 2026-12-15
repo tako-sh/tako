@@ -474,9 +474,7 @@ fn decrypt_s3_storage_binding(
     Ok(binding)
 }
 
-/// The decrypted storage binding a database's snapshots upload to, from the
-/// `backup` storage resource of its `[db.<name>]` entry.
-/// The storage resource that receives a database's snapshots, and the
+/// The storage resource that receives a database's backups, and the
 /// setting that names it: `[db.<name>].backup`, else the
 /// environment's `backup.storage`.
 pub(crate) fn database_backup_setting(

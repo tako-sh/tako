@@ -77,7 +77,7 @@ direction: right
 
 enq: "POST /orders\n(enqueue run)" {style.fill: "#9BC4B6"; style.font-size: 14}
 worker1: "Worker\nclaims, runs steps,\nhits waitFor" {style.fill: "#E88783"; style.font-size: 14}
-park: "Run parked\n(row in workflows.sqlite)" {style.fill: "#FFF9F4"; style.stroke: "#2F2A44"; style.font-size: 14}
+park: "Run parked\n(row in Limebase)" {style.fill: "#FFF9F4"; style.stroke: "#2F2A44"; style.font-size: 14}
 signal: "Admin clicks Approve\n→ signal()" {style.fill: "#9BC4B6"; style.font-size: 14}
 worker2: "Worker re-spawns,\nresumes after waitFor,\nships order" {style.fill: "#E88783"; style.font-size: 14}
 
@@ -87,6 +87,6 @@ park -> signal: "...3 days later..."
 signal -> worker2: "wake"
 ```
 
-While the run is parked, your VPS isn't holding anything open for it. The worker process is gone. tako-server can restart, the host can reboot, you can [redeploy](/blog/what-happens-when-you-run-tako-deploy/) — the row stays in SQLite, the event waiter stays indexed, and `signal` will still find it three days from now. The 7-day `timeout` is just a safety valve; if it fires first, `waitFor` returns `null` and the workflow takes the cleanup path via `ctx.bail`.
+While the run is parked, your VPS isn't holding anything open for it. The worker process is gone. tako-server can restart, the host can reboot, you can [redeploy](/blog/what-happens-when-you-run-tako-deploy/) — the row stays in Limebase, the event waiter stays indexed, and `signal` will still find it three days from now. The 7-day `timeout` is just a safety valve; if it fires first, `waitFor` returns `null` and the workflow takes the cleanup path via `ctx.bail`.
 
 The same primitive covers webhook callbacks, multi-step onboarding flows that wait on user input, payment-confirmation hops, and anything else where the next step is "the world tells us something happened." One file, one default export, no external queue, no cron polling. Drop it in `src/workflows/`, run [`tako dev`](/docs/development/), and the [embedded scale-to-zero worker](/blog/workflow-workers-scale-to-zero/) wires up the rest.

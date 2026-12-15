@@ -1,6 +1,6 @@
 //! `tako kv`: Tako-hosted KV stores of JSON values with optional expiry.
 //!
-//! A KV store is hosted like a SQLite database: on one server of the
+//! A KV store is hosted like a SQL database: on one server of the
 //! network, recorded in the network state under a name no database or store
 //! shares, and bound per environment, here in `[envs.<env>].kv`.
 
@@ -33,7 +33,7 @@ pub enum KvCommands {
     #[command(visible_alias = "ls")]
     List,
 
-    /// Show a store's size and the apps that use it
+    /// Show a store's size, users, and backup status
     Status {
         /// Store name (every store the project binds when omitted)
         name: Option<String>,
@@ -69,32 +69,22 @@ pub enum KvCommands {
         key: String,
     },
 
-    /// Take a snapshot now
+    /// Update the latest backup now
     Backup {
         /// Store name
         name: String,
     },
 
-    /// List a store's snapshots
+    /// Show the latest uploaded backup
     Backups {
         /// Store name
         name: String,
     },
 
-    /// Replace a store with one of its snapshots
+    /// Recover a store from its latest backup
     Restore {
         /// Store name
         name: String,
-        /// Restore the newest snapshot
-        #[arg(
-            long,
-            conflicts_with = "snapshot",
-            required_unless_present = "snapshot"
-        )]
-        latest: bool,
-        /// Snapshot ID from `tako kv backups`
-        #[arg(long)]
-        snapshot: Option<String>,
         /// Recover onto another server, which becomes the store's server
         #[arg(long)]
         server: Option<String>,
@@ -122,7 +112,7 @@ pub enum KvCommands {
         file: PathBuf,
     },
 
-    /// Delete a store, every key in it, and its snapshots
+    /// Delete a store, every key in it, and its latest backup
     #[command(visible_alias = "rm")]
     Delete {
         /// Store name
@@ -219,29 +209,15 @@ async fn run_async(
         }
         KvCommands::Backup { name } => db::backup_now(&ctx, &name, DatabaseEngine::Kv).await,
         KvCommands::Backups { name } => db::backups(&ctx, &name, DatabaseEngine::Kv).await,
-        KvCommands::Restore {
-            name,
-            latest: _,
-            snapshot,
-            server,
-            yes,
-        } => {
-            db::restore(
-                &ctx,
-                &name,
-                snapshot,
-                server.as_deref(),
-                yes,
-                DatabaseEngine::Kv,
-            )
-            .await
+        KvCommands::Restore { name, server, yes } => {
+            db::restore(&ctx, &name, server.as_deref(), yes, DatabaseEngine::Kv).await
         }
         KvCommands::Import { name, file, yes } => {
             ctx.require_admin()?;
             let (_, home) = ctx.resource(&name, DatabaseEngine::Kv)?;
             db::confirm(
                 &format!("Replace every key of {name} with {}?", file.display()),
-                "App requests wait while the import replaces every key. The server saves the current contents first.",
+                "Import replaces every key. Export the current data first if you need to keep it.",
                 yes,
             )?;
             if output::is_dry_run() {

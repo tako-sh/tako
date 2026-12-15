@@ -113,20 +113,36 @@ fn data_survives_reopening() {
 #[test]
 fn exports_round_trip_into_another_store_and_skip_expired_keys() {
     let f = fixture();
-    for i in 0..2_500 {
-        f.put(&format!("key:{i}"), &format!("{{\"n\":{i}}}"), None)
-            .unwrap();
-    }
+    // Seed a multi-page export without thousands of separate durable commits.
+    f.store
+        .owner
+        .run(|kv, runtime| {
+            runtime.block_on(async {
+                let mut write = kv.begin_write().await.map_err(storage)?;
+                for i in 0..2_500 {
+                    write
+                        .set(
+                            &format!("key:{i}"),
+                            format!("{{\"n\":{i}}}").into_bytes(),
+                            None,
+                        )
+                        .await
+                        .map_err(storage)?;
+                }
+                write.commit().await.map_err(storage)
+            })
+        })
+        .unwrap();
     f.put("short", "1", Some(1_000)).unwrap();
     f.put("long", "2", Some(100_000)).unwrap();
     let export = f.dir.path().join("export.redb");
-    let exported = f.store.export_to(&export).unwrap();
+    let exported = f.store.export(&export).unwrap();
     assert_eq!(exported.keys, 2_502);
 
     let other = fixture();
     other.put("old", "1", None).unwrap();
     other.advance(5_000);
-    let imported = other.store.replace_from(&export, None).unwrap().stats;
+    let imported = other.store.import(&export).unwrap();
     // `short` expired before the import; `old` was replaced.
     assert_eq!(imported.keys, 2_501);
     assert_eq!(other.get("old"), None);
@@ -145,7 +161,7 @@ fn imports_reject_other_files_without_changes() {
     let not_export = f.dir.path().join("plain.txt");
     std::fs::write(&not_export, "hello").unwrap();
     assert!(matches!(
-        f.store.replace_from(&not_export, None),
+        f.store.import(&not_export),
         Err(StoreError::Invalid(_))
     ));
     assert_eq!(f.get("kept").as_deref(), Some("1"));
@@ -156,7 +172,7 @@ fn incomplete_export_does_not_replace_live_keys() {
     let f = fixture();
     f.put("kept", "1", None).unwrap();
     let path = f.dir.path().join("incomplete.redb");
-    f.store.export_to(&path).unwrap();
+    f.store.export(&path).unwrap();
     {
         let db = redb::Database::open(&path).unwrap();
         let tx = db.begin_write().unwrap();
@@ -166,28 +182,25 @@ fn incomplete_export_does_not_replace_live_keys() {
             .unwrap();
         tx.commit().unwrap();
     }
-    assert!(matches!(
-        f.store.replace_from(&path, None),
-        Err(StoreError::Invalid(_))
-    ));
+    assert!(matches!(f.store.import(&path), Err(StoreError::Invalid(_))));
     assert_eq!(f.get("kept").as_deref(), Some("1"));
 }
 
 #[test]
-fn first_write_before_creation_finishes_still_needs_a_snapshot() {
+fn first_write_before_creation_finishes_still_needs_a_backup() {
     let f = fixture();
     f.put("first", "1", None).unwrap();
     f.store.mark_new();
     assert!(f.store.has_changes());
 }
 
-#[test]
-fn snapshots_track_changes_and_replaces_keep_what_they_replace() {
+#[tokio::test]
+async fn only_confirmed_backups_clear_changes_and_imports_set_them() {
     let f = fixture();
-    // A store counts as changed when it opens, so a restart snapshots it.
+    // A store counts as changed when it opens, so a restart backs it up.
     assert!(f.store.has_changes());
-    let snapshot = f.dir.path().join("snapshot.redb");
-    f.store.snapshot_to(&snapshot).unwrap();
+    let archive = test_archive(&f.path);
+    assert!(f.store.backup(archive.clone()).await.unwrap().is_none());
     assert!(!f.store.has_changes());
     // Reads and deletes of missing keys change nothing.
     f.get("k");
@@ -196,30 +209,18 @@ fn snapshots_track_changes_and_replaces_keep_what_they_replace() {
 
     f.put("kept", "1", None).unwrap();
     assert!(f.store.has_changes());
-    f.store.snapshot_to(&snapshot).unwrap();
+    let snapshot = f.dir.path().join("snapshot.redb");
+    f.store.export(&snapshot).unwrap();
+    assert!(f.store.has_changes());
+    f.store.backup(archive).await.unwrap();
+    assert!(!f.store.has_changes());
     f.put("new", "2", None).unwrap();
 
-    // Restoring the snapshot exports the exact contents it replaces.
-    let previous = f.dir.path().join("previous.redb");
-    let replaced = f.store.replace_from(&snapshot, Some(&previous)).unwrap();
-    assert!(
-        replaced.previous_changed,
-        "`new` was written after the snapshot"
-    );
+    f.store.backup(test_archive(&f.path)).await.unwrap();
+    assert!(!f.store.has_changes());
+    let imported = f.store.import(&snapshot).unwrap();
+    assert_eq!(imported.keys, 1);
     assert!(f.store.has_changes());
     assert_eq!(f.get("new"), None);
     assert_eq!(f.get("kept").as_deref(), Some("1"));
-    let other = fixture();
-    other
-        .store
-        .snapshot_to(&other.dir.path().join("s.redb"))
-        .unwrap();
-    // Unchanged since its snapshot, so its contents need no backup copy.
-    let replaced = other
-        .store
-        .replace_from(&previous, Some(&other.dir.path().join("p.redb")))
-        .unwrap();
-    assert!(!replaced.previous_changed);
-    assert_eq!(other.get("new").as_deref(), Some("2"));
-    assert_eq!(other.get("kept").as_deref(), Some("1"));
 }

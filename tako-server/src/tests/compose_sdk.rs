@@ -241,10 +241,11 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
         let created = server
             .handle_command(Command::CreateDatabase {
                 name: name.into(),
-                engine: tako_core::DatabaseEngine::Sqlite,
+                engine: tako_core::DatabaseEngine::Sql,
                 generation: format!("{key:032x}"),
                 backup_key_base64: base64::engine::general_purpose::STANDARD.encode([key; 32]),
                 backup: None,
+                recovery: false,
             })
             .await;
         assert!(matches!(created, Response::Ok { .. }), "{created:?}");
@@ -416,10 +417,10 @@ async fn sdk_bootstrap_carries_sql_and_kv_but_no_server_owned_tokens() {
         dir.path().display().to_string(),
     );
     for (name, engine) in [
-        ("main", DatabaseEngine::Sqlite),
+        ("main", DatabaseEngine::Sql),
         ("sessions", DatabaseEngine::Kv),
-        (tako_core::WORKFLOWS_BINDING, DatabaseEngine::Sqlite),
-        (tako_core::CHANNEL_REPLAY_BINDING, DatabaseEngine::Sqlite),
+        (tako_core::WORKFLOWS_BINDING, DatabaseEngine::Sql),
+        (tako_core::CHANNEL_REPLAY_BINDING, DatabaseEngine::Sql),
     ] {
         config.databases.insert(
             name.into(),

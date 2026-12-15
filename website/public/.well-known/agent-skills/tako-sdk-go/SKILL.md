@@ -121,7 +121,7 @@ Returns the KV store bound as `name` in `[envs.<env>].kv`, or `false` when the e
 
 ## Databases
 
-Tako-hosted SQLite databases are created with `tako db create <name>` (administrator permission) and served over the libSQL HTTP protocol next to the app. `Database` has `URL` and `AuthToken`; `DSN()` returns the URL with `authToken` as a query parameter for the `libsql` driver of `libsql-client-go`:
+Tako-hosted Limebase (Turso) databases are created with `tako db create <name>` (administrator permission) and served over the libSQL HTTP protocol next to the app. `Database` has `URL` and `AuthToken`; `DSN()` returns the URL with `authToken` as a query parameter for the `libsql` driver of `libsql-client-go`:
 
 ```go
 import (
@@ -139,7 +139,7 @@ if !ok {
 db, err := sql.Open("libsql", main.DSN())
 ```
 
-Formatting a `Database` with `%v` or `%#v`, or encoding it as JSON, redacts the token; do not log `DSN()`. `tako dev` and `tako run` serve bindings from `.tako/data/databases/<database>.sqlite`. Put SQL migrations in `migrations/` (`migrations/<binding>/` for several bindings); Tako applies pending ones on deploy, in `tako dev`, and in `tako run`. Run a custom migration tool as a release hook with temporary credentials. Tako tests `libsql-client-go` with `DSN()`; other Go drivers must speak Hrana over HTTP with JSON. Use the current SDK for SQL bindings in production. The SDK forwards a process-local libSQL HTTP URL to the deployment’s private socket. In Compose, set `x-tako.sdk: true` on each service that needs the group’s bindings.
+Formatting a `Database` with `%v` or `%#v`, or encoding it as JSON, redacts the token; do not log `DSN()`. `tako dev` and `tako run` serve bindings from `.tako/data/databases/<database>.limebase`. Put SQL migrations in `migrations/` (`migrations/<binding>/` for several bindings); Tako applies pending ones on deploy, in `tako dev`, and in `tako run`. Run a custom migration tool as a release hook with temporary credentials. Tako tests `libsql-client-go` with `DSN()`; other Go drivers must speak Hrana over HTTP with JSON. Use the current SDK for SQL bindings in production. The SDK forwards a process-local libSQL HTTP URL to the deployment’s private socket. In Compose, set `x-tako.sdk: true` on each service that needs the group’s bindings.
 
 ## KV stores
 
@@ -182,7 +182,7 @@ func consume(ctx context.Context, userID string) (Challenge, bool, error) {
 }
 ```
 
-`Get(ctx, key, &value)` JSON-decodes into `value` and reports whether the key was set; a missing or expired key leaves `value` unchanged. `Put` JSON-encodes the value and replaces its TTL; `Delete` succeeds for a missing key. Each call honors `ctx` and stops after 30 seconds. Keys are 1 byte to 1 KiB; values are at most 256 KiB of JSON. Rejections are `*tako.ServerError`; match them with `errors.Is(err, tako.ErrInvalidRequest)` or `tako.ErrUnavailable` (binding changed, store's server unreachable or restarting). A store has no size limit beyond its server's disk, and nothing is evicted. There are no atomic counters, compare-and-set, or transactions: concurrent read-modify-write of one key can lose an update. Formatting a `*KV` or encoding it as JSON shows only its binding name. An environment's `db` and `kv` share one set of binding names, and store names share the network's namespace with databases. Every write is on disk before it is acknowledged, and stores are backed up like databases (`[envs.<env>].backup.storage` or `[kv.<name>].backup`; `tako kv backup|backups|restore|export|import`). `tako dev` and `tako run` serve bindings from `.tako/data/kv/<store>/` through their internal sockets. SDK-enabled containers reach KV over the deployment’s private internal socket. In Compose, set `x-tako.sdk: true` on each service that needs the group’s bindings.
+`Get(ctx, key, &value)` JSON-decodes into `value` and reports whether the key was set; a missing or expired key leaves `value` unchanged. `Put` JSON-encodes the value and replaces its TTL; `Delete` succeeds for a missing key. Each call honors `ctx` and stops after 30 seconds. Keys are 1 byte to 1 KiB; values are at most 256 KiB of JSON. Rejections are `*tako.ServerError`; match them with `errors.Is(err, tako.ErrInvalidRequest)` or `tako.ErrUnavailable` (binding changed, store's server unreachable or restarting). A store has no size limit beyond its server's disk, and nothing is evicted. There are no atomic counters, compare-and-set, or transactions: concurrent read-modify-write of one key can lose an update. Formatting a `*KV` or encoding it as JSON shows only its binding name. An environment's `db` and `kv` share one set of binding names, and store names share the network's namespace with databases. Every write is on disk before it is acknowledged, and stores support encrypted Limebase backups (`[envs.<env>].backup.storage` or `[kv.<name>].backup`). `tako kv restore <store>` recovers only the latest confirmed backup. KV imports and exports use portable redb files. `tako dev` and `tako run` serve bindings from `.tako/data/kv/<store>/` through their internal sockets. SDK-enabled containers reach KV over the deployment’s private internal socket. In Compose, set `x-tako.sdk: true` on each service that needs the group’s bindings.
 
 ## Secrets
 
@@ -314,7 +314,7 @@ writers must explicitly invalidate; no SQL dependency tracking is performed.
 Invalidation failure does not undo or retry the committed database write. Use
 an application outbox for durable commit-and-notify. Params are limited to 16 KiB
 and read responses to 1 MiB. Invalidations use the environment's channel replay
-database (a Tako-hosted SQLite database), so they reach every server of the
+database (a Tako-hosted Limebase database), so they reach every server of the
 network. Because `go.mod` depends on `tako.sh`, a deploy without
 `[envs.<env>.channels].db` uses a generated `channels-<slug>-<hash>` database,
 created automatically on a network with exactly one trusted server; on a larger

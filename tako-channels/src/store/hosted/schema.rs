@@ -1,4 +1,4 @@
-use super::{NOW, Statement};
+use super::{Statement, replay_floor};
 use crate::CLOSE_MESSAGE_TYPE;
 
 const TABLES: &[&str] = &[
@@ -61,20 +61,7 @@ pub(super) fn init() -> Vec<Statement> {
         .iter()
         .map(|sql| Statement::new(*sql, vec![]))
         .collect();
-    // Each channel's replay window is its only retention. Creation times are
-    // nondecreasing within a stream, so the age index seeks the last expired
-    // row however many rows are expired or retained.
-    statements.push(Statement::new(format!(
-        "CREATE VIEW IF NOT EXISTS tako_replay_bounds AS
-         SELECT s.app, s.channel, s.head, s.marker,
-             MAX(s.floor, CASE WHEN s.inactivity_ms > 0 AND s.activity_ms < {NOW} - s.inactivity_ms
-                 THEN s.head ELSE COALESCE((
-                     SELECT id FROM tako_replay_messages m WHERE m.app = s.app AND m.channel = s.channel
-                         AND created_ms < {NOW} - NULLIF(s.window_ms, 0)
-                     ORDER BY created_ms DESC, id DESC LIMIT 1
-                 ), 0) END) AS floor
-         FROM tako_replay_streams s"
-    ), vec![]));
+    let floor = replay_floor();
     // An append also deletes its own stream's expired history, so storage
     // follows publish rate times window however fast an app publishes.
     // Maintenance catches up on streams that stop receiving appends.
@@ -86,9 +73,11 @@ pub(super) fn init() -> Vec<Statement> {
                 message_bytes = message_bytes + NEW.bytes,
                 marker = CASE WHEN NEW.type = '{CLOSE_MESSAGE_TYPE}' THEN NEW.id END
                 WHERE app = NEW.app AND channel = NEW.channel;
-            DELETE FROM tako_replay_messages WHERE app = NEW.app AND channel = NEW.channel
-                AND id < NEW.id AND id <= (SELECT floor FROM tako_replay_bounds
-                    WHERE app = NEW.app AND channel = NEW.channel);
+            DELETE FROM tako_replay_messages WHERE rowid IN (
+                SELECT rowid FROM tako_replay_messages WHERE app = NEW.app AND channel = NEW.channel
+                    AND id < NEW.id AND id <= (SELECT {floor} FROM tako_replay_streams s
+                        WHERE s.app = NEW.app AND s.channel = NEW.channel)
+                ORDER BY id);
          END"
     ), vec![]));
     statements

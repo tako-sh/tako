@@ -4,7 +4,7 @@
 //! It reaches the host through the server's local authenticated endpoint, so
 //! even the database's own server goes through admission, restore barriers
 //! and, for a database on another server, forwarding. Each call is one
-//! pipeline request holding one transaction: SQLite's single writer is never
+//! pipeline request holding one transaction: the native writer is never
 //! held across network round trips.
 
 use std::io::Read;
@@ -50,8 +50,8 @@ pub enum ClientError {
     /// The database refused the binding token.
     #[error("{0}")]
     Unauthorized(String),
-    /// A statement failed. `code` is SQLite's error name; the message is left
-    /// out because it can contain application data.
+    /// A statement failed. `code` is the Hrana error code. The message is
+    /// omitted because it can contain application data.
     #[error("database statement failed ({code})")]
     Statement { code: String },
     /// The request or response was malformed.
@@ -271,6 +271,34 @@ struct Failure {
 mod tests {
     use super::*;
     use crate::testing::TestServer;
+
+    #[test]
+    fn workflow_binding_recovers_when_the_previous_server_releases_the_writer() {
+        let mut config = crate::HostConfig::default();
+        config.engine.busy_timeout = std::time::Duration::ZERO;
+        let server = TestServer::start_with(config);
+        let database = server.database("shop/production#workflows");
+        let client = Client::new(&server.url, &database.token).unwrap();
+
+        // Open directly to hold the directory lock outside Tako's shared
+        // primary cache, just as another server process would.
+        let key = std::fs::read(database.path.join(".key")).unwrap();
+        let previous = crate::engine::block_on(limebase::Database::open(
+            database.path.join("data"),
+            key.try_into().unwrap(),
+        ))
+        .unwrap();
+        let statements = [Statement::new("SELECT 1", vec![])];
+        let error = client.batch(&statements).unwrap_err();
+        assert!(
+            matches!(&error, ClientError::Statement { code } if code == "SQLITE_BUSY"),
+            "{error:?}"
+        );
+        assert!(error.is_unavailable(), "{error:?}");
+
+        drop(previous);
+        assert_eq!(client.batch(&statements).unwrap()[0][0][0], 1);
+    }
 
     #[test]
     fn transaction_uses_real_host_rollback_and_revocable_binding() {

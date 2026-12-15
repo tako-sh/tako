@@ -233,45 +233,41 @@ fn channel_store_appends_and_reads_messages() {
 #[test]
 fn concurrent_publishers_share_changes_order_and_retention() {
     let db = TestDb::start();
-    let writers: Vec<_> = (0..2).map(|_| db.writer()).collect();
+    let writers = [(0, db.writer()), (1, db.writer())];
     let reader = db.reader();
     let mut changes = reader.changes("events");
     let initial = reader.replay_cursor("events", None).unwrap();
-    let handles: Vec<_> = writers
-        .into_iter()
-        .enumerate()
-        .map(|(writer, store)| {
-            std::thread::spawn(move || {
-                for index in 0..100 {
-                    store
-                        .append("events", &event(serde_json::json!([writer, index])))
-                        .unwrap();
-                }
+    let handles = writers.map(|(writer, store)| {
+        std::thread::spawn(move || {
+            for index in 0..100 {
                 store
-            })
+                    .append("events", &event(serde_json::json!([writer, index])))
+                    .unwrap();
+            }
+            store
         })
-        .collect();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    });
+    // Bound time without progress across the 200 durable commits.
+    let mut last_progress = std::time::Instant::now();
     let mut after = initial;
-    let mut received = Vec::new();
-    while received.len() < 200 {
+    let mut received = [0; 2];
+    while received != [100, 100] {
         assert!(
-            std::time::Instant::now() < deadline,
-            "concurrent publisher replay lost messages"
+            last_progress.elapsed() < std::time::Duration::from_secs(10),
+            "concurrent publisher replay stalled after {received:?}"
         );
         for message in reader.read_after("events", after, 25).unwrap() {
             let id = message.id.parse::<ReplayCursor>().unwrap();
             assert!(after.is_none_or(|previous| id.position > previous.position));
             after = Some(id);
-            received.push(message.data);
+            let (writer, index): (usize, usize) = serde_json::from_value(message.data).unwrap();
+            assert_eq!(index, received[writer]);
+            received[writer] += 1;
+            last_progress = std::time::Instant::now();
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let writer = handles
-        .into_iter()
-        .map(|handle| handle.join().unwrap())
-        .next()
-        .unwrap();
+    let [writer, _] = handles.map(|handle| handle.join().unwrap());
     wait_until("the reader was not notified", || {
         changes.has_changed().unwrap()
     });
@@ -325,9 +321,10 @@ fn channel_store_append_updates_channel_activity() {
         .sql()
         .query_row(
             "SELECT data_json FROM tako_replay_messages WHERE channel = 'chat:room-123'",
-            [],
-            |row| row.get(0),
+            (),
         )
+        .unwrap()
+        .get(0)
         .unwrap();
     assert!(db.query_i64(activity) >= before + 1_000);
     assert_eq!(persisted, r#"{"text":"hi"}"#);

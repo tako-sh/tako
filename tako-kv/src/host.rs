@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use tako_core::{ErrorCode, KvRequest, Response};
 
 use crate::peer::{PeerPool, PeerRequest};
-use crate::store::{Clock, Replaced, Stats, Store, StoreError, system_clock};
+use crate::store::{Clock, Stats, Store, StoreError, system_clock};
 
 /// A store's identifier: its name, unique within a network.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -443,25 +443,37 @@ impl KvHost {
         let store = self
             .store(id)
             .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
-        Ok(store.export_to(path)?)
+        Ok(store.export(path)?)
     }
 
-    /// Writes an export of a store for a backup, counting the store as
-    /// unchanged until its next write. Blocks.
-    pub fn snapshot(&self, id: &StoreId, path: &Path) -> Result<Stats, HostError> {
+    /// Publish a Limebase backup and track the revision the archive confirmed.
+    pub async fn backup(
+        &self,
+        id: &StoreId,
+        archive: limebase::Database,
+    ) -> Result<Option<limebase::Receipt>, HostError> {
         let store = self
             .store(id)
             .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
-        Ok(store.snapshot_to(path)?)
+        Ok(store.backup(archive).await?)
     }
 
-    /// Whether a store may differ from its last snapshot. False for a store
+    /// Exchange the live store with a closed, restored database on the same filesystem.
+    /// On success, the displaced store remains in `staged/data`. Blocks.
+    pub fn restore(&self, id: &StoreId, staged: &Path) -> Result<(), HostError> {
+        let store = self
+            .store(id)
+            .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
+        Ok(store.restore(staged)?)
+    }
+
+    /// Whether a store may differ from its last backup. False for a store
     /// this server does not host.
     pub fn has_changes(&self, id: &StoreId) -> bool {
         self.store(id).is_some_and(|store| store.has_changes())
     }
 
-    /// Records that a store differs from its last snapshot.
+    /// Records that a store differs from its last backup.
     pub fn mark_changed(&self, id: &StoreId) {
         if let Some(store) = self.store(id) {
             store.mark_changed();
@@ -475,24 +487,23 @@ impl KvHost {
         }
     }
 
-    /// Replaces a store's contents with the export at `path`, exporting the
-    /// contents it replaces to `previous` first when given. Blocks.
-    pub fn import(
-        &self,
-        id: &StoreId,
-        path: &Path,
-        previous: Option<&Path>,
-    ) -> Result<Replaced, HostError> {
+    /// Replace a store's contents in one transaction from a portable export. Blocks.
+    pub fn import(&self, id: &StoreId, path: &Path) -> Result<Stats, HostError> {
         let store = self
             .store(id)
             .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
-        Ok(store.replace_from(path, previous)?)
+        Ok(store.import(path)?)
+    }
+
+    /// Create a store with the same encryption key as its backup archive.
+    pub fn create_with_key(path: &Path, key: [u8; 32]) -> Result<(), HostError> {
+        Ok(crate::store::create_with_key(path, key)?)
     }
 
     /// Creates an empty Limebase store at `path`, closed again before this
     /// returns.
-    pub fn create_file(path: &Path) -> Result<(), HostError> {
-        Ok(crate::store::create_file(path)?)
+    pub fn create(path: &Path) -> Result<(), HostError> {
+        Ok(crate::store::create(path)?)
     }
 }
 

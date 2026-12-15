@@ -78,7 +78,7 @@ const { rows } = db(
    WHERE app = 'cw-e2e/production' AND channel = 'demo' AND type = 'message'
      AND json_extract(data_json, '$.message') LIKE '${prefix}-%' ORDER BY id`,
 );
-// The SQLite cursor's final component is its stored sequence. Match each
+// The SQL cursor's final component is its stored sequence. Match each
 // acknowledgement to exactly one row before reconnecting either reader.
 assert.deepEqual(
   rows,

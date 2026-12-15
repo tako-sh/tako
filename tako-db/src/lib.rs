@@ -1,6 +1,6 @@
 //! Tako-hosted SQL databases.
 //!
-//! tako-server owns each database file and serves it to apps over the SQL over
+//! tako-server owns each encrypted Limebase primary and serves it to apps over the SQL over
 //! HTTP protocol (Hrana over HTTP with JSON), so existing libSQL and Turso
 //! serverless clients work unchanged. Apps on the database's server send their
 //! binding token; apps on other servers reach it through their own server,
@@ -18,10 +18,7 @@ mod response_budget;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use engine::{
-    EngineConfig, Synchronous, local_database_path, replace_database, reset_database_file,
-    verify_database,
-};
+pub use engine::{EngineConfig, create_with_key, local_path, open, reset, restore};
 pub use host::{
     AdminQuery, Binding, DatabaseHost, DatabaseId, Home, HostConfig, HostError, PauseGuard,
     TokenHash, generate_token, hash_token,

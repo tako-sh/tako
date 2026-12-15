@@ -186,7 +186,7 @@ pub enum Commands {
     #[command(subcommand)]
     Storage(storage::StorageCommands),
 
-    /// Tako-hosted SQLite databases
+    /// Tako-hosted SQL databases
     Db(db::DbArgs),
 
     /// Tako-hosted KV stores of JSON values with optional expiry

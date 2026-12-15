@@ -77,7 +77,7 @@ Rust does not make arbitrary post-fork work safe in a multithreaded process.
 4. **Prove rootless parity.** Require isolated user, PID, mount, IPC, UTS and
    network namespaces, delegated cgroups v2 with effective limits, seccomp,
    restricted capabilities and no new privileges. Test actual mapped
-   ownership for shared SQLite, app data, named volumes and socket access.
+   ownership for shared data, app data, named volumes and socket access.
    [crun's group annotation](https://github.com/containers/crun/blob/1.31/crun.1.md#runocikeep_original_groups1)
    preserves _all_ inherited supplementary groups. Constrain the launcher
    to required groups and test negative access. Verify [Youki's group

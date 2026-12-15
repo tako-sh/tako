@@ -47,7 +47,7 @@ pub struct RegisterAppRequest<'a> {
     pub secrets: &'a std::collections::HashMap<String, String>,
     pub images: &'a tako_images::ImagesConfig,
     pub storages: &'a std::collections::HashMap<String, tako_core::StorageBinding>,
-    /// Binding name → absolute path of the local SQLite file the daemon serves.
+    /// Binding name → absolute path of the local SQL database directory the daemon serves.
     pub databases: &'a std::collections::BTreeMap<String, String>,
     /// Binding name → absolute path of the local KV store file the daemon serves.
     pub kv: &'a std::collections::BTreeMap<String, String>,

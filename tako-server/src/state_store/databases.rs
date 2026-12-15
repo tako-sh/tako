@@ -1,4 +1,4 @@
-//! Databases (SQLite databases and KV stores) hosted on this server, the
+//! Databases (SQL databases and KV stores) hosted on this server, the
 //! database bindings of apps on this server, and grants for apps on other
 //! servers.
 
@@ -59,14 +59,14 @@ pub(crate) struct DatabaseGrant {
 
 fn engine_name(engine: tako_core::DatabaseEngine) -> &'static str {
     match engine {
-        tako_core::DatabaseEngine::Sqlite => "sqlite",
+        tako_core::DatabaseEngine::Sql => "sql",
         tako_core::DatabaseEngine::Kv => "kv",
     }
 }
 
 fn parse_engine(name: &str) -> Result<tako_core::DatabaseEngine, StateStoreError> {
     match name {
-        "sqlite" => Ok(tako_core::DatabaseEngine::Sqlite),
+        "sql" => Ok(tako_core::DatabaseEngine::Sql),
         "kv" => Ok(tako_core::DatabaseEngine::Kv),
         other => Err(StateStoreError::InvalidData(format!(
             "unknown database engine {other}"
@@ -279,7 +279,7 @@ mod tests {
         let (_dir, store) = store();
         let database = StoredDatabase {
             name: "main".into(),
-            engine: tako_core::DatabaseEngine::Sqlite,
+            engine: tako_core::DatabaseEngine::Sql,
             generation: "0123456789abcdef0123456789abcdef".into(),
             created_at_unix_secs: 7,
             secrets: DatabaseSecrets {

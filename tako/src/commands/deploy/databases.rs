@@ -1,6 +1,6 @@
 //! Preparing an environment's databases before its release command and
 //! rollout: backup destinations and grants on the databases' servers (for
-//! administrators), a restore point before the release command, and the
+//! administrators), a backup before the release command, and the
 //! project's migrations. KV stores are backed up and granted like
 //! databases; they have no migrations.
 
@@ -29,7 +29,7 @@ pub(super) async fn provision(
         return Ok(());
     }
     // A move can leave the same generation on the old home. Verify the live
-    // directory as well as the database files before preparing a built release.
+    // directory as well as the hosted databases before preparing a built release.
     let current = tokio::task::block_in_place(|| crate::network::databases::list(network))?;
     let mut checked = BTreeSet::new();
     let mut hosted = HashMap::new();
@@ -102,7 +102,7 @@ pub(super) async fn provision(
                 home,
                 name,
                 owner,
-                tako_core::DatabaseEngine::Sqlite,
+                tako_core::DatabaseEngine::Sql,
             )
             .await?,
         );
@@ -208,7 +208,7 @@ struct Prepared {
 
 async fn run(prep: &Preparation<'_>) -> Result<Prepared, Box<dyn std::error::Error>> {
     // Distinct databases and KV stores bound by this environment. Both get
-    // backups, grants and release snapshots; only databases get migrations.
+    // backups and grants. Only SQL databases get migrations.
     let mut bound: BTreeMap<String, &PlannedBinding> = BTreeMap::new();
     for planned in prep.plan.sql.values().chain(prep.plan.kv.values()) {
         bound
@@ -236,6 +236,7 @@ async fn run(prep: &Preparation<'_>) -> Result<Prepared, Box<dyn std::error::Err
                 Command::ConfigureDatabaseBackup {
                     name: planned.database_name.clone(),
                     backup: storage,
+                    recovery_generation: None,
                 },
             )
             .await

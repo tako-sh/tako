@@ -79,7 +79,7 @@ pub struct TakoToml {
     #[serde(default)]
     pub storages: HashMap<String, StorageResourceConfig>,
 
-    /// [db.*] sections - per-database settings for the Tako-hosted SQLite
+    /// [db.*] sections - per-database settings for the Tako-hosted SQL
     /// databases this project binds in `[envs.<env>].db`.
     #[serde(default, rename = "db")]
     pub databases: HashMap<String, DatabaseResourceConfig>,
@@ -269,7 +269,7 @@ pub struct BackupConfig {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DatabaseResourceConfig {
-    /// Private S3-compatible storage resource that receives snapshots.
+    /// Private S3-compatible storage resource that receives backups.
     /// Defaults to the deploying environment's `backup.storage`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<String>,
