@@ -88,11 +88,13 @@ pub fn wait(pidfd: &OwnedFd) -> io::Result<i32> {
 
 // A foreground launch is single-use even after leaf cleanup. If the
 // recorder dies, a claim without a result means unknown, never safe to retry.
+#[cfg(feature = "fixtures")]
 pub fn claim_job() -> io::Result<()> {
     fs::File::create_new("job.claim")?.sync_all()?;
     fs::File::open(".")?.sync_all()
 }
 
+#[cfg(feature = "fixtures")]
 pub fn record_job(status: i32) -> io::Result<()> {
     use io::Write;
     let mut file = fs::File::create_new(".job.result")?;

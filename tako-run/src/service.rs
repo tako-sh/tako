@@ -303,6 +303,7 @@ pub fn read(id: &str, exec: Option<&str>) -> Result<Plan> {
         umask,
         limits: task.resources.limits()?,
         readonly: task.readonly,
+        #[cfg(feature = "fixtures")]
         mounts: vec![],
         service: Some(Box::new(settings)),
     })

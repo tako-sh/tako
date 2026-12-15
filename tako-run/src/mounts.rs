@@ -1,7 +1,7 @@
-use crate::plan::{Mount, Plan};
-use linux_raw_sys::general::{
-    MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, mount_attr,
-};
+#[cfg(feature = "fixtures")]
+use crate::plan::Mount;
+use crate::plan::Plan;
+use linux_raw_sys::general::{MOUNT_ATTR_NODEV, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, mount_attr};
 use rustix::{
     fs::{self, CWD, Mode, OFlags, ResolveFlags},
     io::{Errno, Result},
@@ -76,6 +76,7 @@ fn mask_proc() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "fixtures")]
 impl Mount {
     fn paths(self) -> (&'static CStr, &'static CStr) {
         match self {
@@ -104,7 +105,9 @@ fn target(path: &CStr, file: bool) -> Result<OwnedFd> {
 
 pub fn prepare(plan: &Plan) -> Result<()> {
     mount::mount_change(c"/", P::PRIVATE | P::REC)?;
+    #[cfg(feature = "fixtures")]
     let mut slots = [const { None }; 4];
+    #[cfg(feature = "fixtures")]
     for (slot, &kind) in slots.iter_mut().zip(&plan.mounts) {
         let tree = pin(kind.paths().0)?;
         let mode = fs::FileType::from_raw_mode(fs::fstat(&tree)?.st_mode);
@@ -163,10 +166,12 @@ pub fn prepare(plan: &Plan) -> Result<()> {
     // beneath the pinned root, without following image-controlled links.
     let dev = target(c"dev", false)?;
     let proc_dir = target(c"proc", false)?;
+    #[cfg(feature = "fixtures")]
     for (kind, tree) in slots.into_iter().flatten() {
         let path = kind.paths().1;
         let dest = target(path, kind == Mount::Secret)?;
-        let mut flags = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC;
+        let mut flags =
+            MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | linux_raw_sys::general::MOUNT_ATTR_NOEXEC;
         if matches!(kind, Mount::Sdk | Mount::Secret) {
             flags |= MOUNT_ATTR_RDONLY;
         }

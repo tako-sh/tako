@@ -338,6 +338,12 @@ impl Inner {
         }
         process::become_subreaper()?;
         if native {
+            // Persist the pending attempt before a launch message can reach
+            // the broker. Recovery must consult the locked bundle even when
+            // a supervisor dies before the broker publishes the PID.
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(self.bundle.join("states").join(&self.id))?;
             let pid = runtime::launch(&self.id, logs).await?;
             let process = Process::open(pid, &self.id)?;
             return self.observe(process, None, started_at, true);
@@ -360,7 +366,7 @@ impl Inner {
     }
 
     async fn observe_job(self: &Arc<Self>, attempt: String, started_at: i64) -> Result<Status> {
-        // A foreground crun may finish before the transient unit's start
+        // A foreground job may finish before the transient unit's start
         // response. Only its independent recorder can authorize success.
         let mut delay = Duration::from_millis(1);
         timeout(DEADLINE, async {

@@ -1,5 +1,6 @@
-//! Small, private launch contract. No hooks, host paths, arbitrary devices,
-//! capability additions, namespace flags or caller-supplied seccomp programs.
+//! Owned launch arguments and settings. The synthetic input format is
+//! available only in builds with the fixture driver.
+#[cfg(feature = "fixtures")]
 use serde::Deserialize;
 use std::{
     ffi::{CString, c_char},
@@ -9,6 +10,7 @@ use std::{
     ptr,
 };
 
+#[cfg(feature = "fixtures")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -29,6 +31,7 @@ struct Input {
 
 // Only controller-staged slots inside the generation directory may be
 // bound. Neither the caller nor the image supplies a host path.
+#[cfg(feature = "fixtures")]
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Mount {
@@ -71,6 +74,7 @@ pub struct Plan {
     pub limits: Vec<(&'static str, String)>,
     pub service: Option<Box<crate::service::Settings>>,
     pub readonly: bool,
+    #[cfg(feature = "fixtures")]
     pub mounts: Vec<Mount>,
 }
 
@@ -91,6 +95,7 @@ pub fn private_input(name: &str, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(feature = "fixtures")]
 impl Plan {
     pub fn read(exec: bool) -> io::Result<Self> {
         let mut input: Input = serde_json::from_slice(&private_input("launch.json", 2 << 20)?)
@@ -156,7 +161,7 @@ impl Plan {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fixtures"))]
 mod tests {
     use super::*;
     use serde_json::{Value, json};

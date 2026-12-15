@@ -6,6 +6,10 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+# Additional entry points for the trusted, synthetic launcher benchmarks.
+fixtures = []
+
 [dependencies]
 libc = "0.2"
 linux-raw-sys = "0.12"

@@ -128,7 +128,7 @@ pub(super) async fn launch(bundle: &Path, id: &str, logs: bool, native: bool) ->
         }
     }
     publish(bundle, CLAIM, attempt.as_bytes())?;
-    // Only crun remains during the job. No long-lived systemd-run --wait
+    // Only the foreground runtime remains during the job. No long-lived systemd-run --wait
     // client, recorder daemon, or helper in the application namespace.
     let mut command = Command::new("systemd-run");
     command

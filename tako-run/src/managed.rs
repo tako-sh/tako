@@ -83,6 +83,14 @@ fn launch(anchor: &Anchor, id: &str, detached: bool, logs: bool) -> Result<i32> 
     if Path::new("job.claim").try_exists()? == detached {
         return Err(Error::other("wrong foreground job claim"));
     }
+    let state = Path::new("states").join(id);
+    if detached {
+        if !state.is_dir() {
+            return Err(Error::other("missing pending start"));
+        }
+    } else {
+        fs::create_dir(state)?;
+    }
     let plan = service::read(id, None)?;
     let net = File::options()
         .read(true)
@@ -112,7 +120,6 @@ fn launch(anchor: &Anchor, id: &str, detached: bool, logs: bool) -> Result<i32> 
             )?)
         },
     };
-    fs::create_dir(Path::new("states").join(id))?;
     fs::create_dir(&group)?;
     let leaf = configure(&group, &plan)?;
     let (pid, fd) = anchor.start(&leaf, &plan, init::Context::Init(&setup), detached)?;
