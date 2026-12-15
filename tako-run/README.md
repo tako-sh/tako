@@ -159,7 +159,11 @@ checks adoption and launches 10 and 100 independent SDK tasks. The
 [proxy test](../tako-server/src/proxy/server/runtime_benchmark.rs) routes
 loopback HTTP through Pingora and the normal cold-start manager, spawner,
 authenticated SDK health probe and TCP upstream. It uses a test event
-bridge and excludes TLS, remote image pulls and deployment time.
+bridge and excludes TLS, remote image pulls and deployment time. It measures
+1,000 individual cold requests per engine plus ten independent bursts each
+at 10, 100 and 1,000 clients. Each burst starts one replica. The listener's
+pending queue matches the existing 1,024 active connection limit, subject
+to the kernel's `somaxconn` ceiling.
 
 On a disposable Linux host with user systemd delegation, subordinate IDs,
 unprivileged user namespaces, jq and the build dependencies, run

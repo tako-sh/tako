@@ -212,7 +212,8 @@ fn installed_proxy() {
             .unwrap();
         let labels = ["sh.tako.kind=http".to_string()];
         assert!(client::list(&labels).await.unwrap().is_empty());
-        let bursts = [10, 100, 1000].into_iter().filter(|_| offset == 0);
+        // One independent burst of each size in every ABBA block.
+        let bursts = [10, 100, 1000];
         for (index, concurrency) in std::iter::repeat_n(1, count + 2).chain(bursts).enumerate() {
             assert!(app.get_instances().is_empty());
             cold.reset("bench");

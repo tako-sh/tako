@@ -170,6 +170,7 @@ jobs:
           cd ../benchmarks/runtime/launcher
           python3 -B -m unittest test_compare
           python3 -B ../report.py ../results/launcher-*.jsonl.gz ../results/installed-sdk-*.jsonl.gz
+          python3 -B ../report.py --proxy --bursts 1 ../results/installed-proxy-7f499740-*.jsonl.gz
       - name: Check the rootless environment
         run: |
           set -euo pipefail

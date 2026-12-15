@@ -142,6 +142,47 @@ of those changes.
 Recompute the installed tables from the checkout root with
 `python3 -B benchmarks/runtime/report.py benchmarks/runtime/results/installed-sdk-*.jsonl.gz`.
 
+### Installed proxy and burst baseline
+
+At `7f499740`, the [AMD64](https://github.com/tako-sh/tako/actions/runs/49585570465/job/152688716232)
+and [ARM64](https://github.com/tako-sh/tako/actions/runs/49585570465/job/152688715847)
+Ubuntu 26.04 runners used the installed release service, crun 1.21 and the
+Go SDK fixture. Both passed the same procfs checks, mixed-runtime adoption
+after SIGKILL, rollback, and concurrent launches of 10 and 100 separate
+tasks. A single host per architecture limits comparisons between CPUs.
+
+Each entry gives **p50 / p95 / p99 / p99.9 in ms**, with 1,000 independent
+samples per engine and clock. The last quantile is the second slowest
+observation. Treat it as a diagnostic. Launch and SDK readiness start at the
+start RPC, after task preparation. The proxy clock starts at a new loopback
+HTTP request to Pingora with zero replicas and ends after reading the entire
+page. It includes service creation, networking, authenticated health and
+upstream routing. The proxy test uses the normal cold-start path with a
+test event bridge and a local image. It excludes TLS and deployment.
+
+| CPU | Clock | crun | tako-run | Median speedup |
+| --- | --- | ---: | ---: | ---: |
+| AMD64 | Launch | 11.803 / 14.531 / 15.545 / 16.636 | 1.959 / 2.134 / 2.317 / 2.627 | 6.03× |
+| AMD64 | SDK ready | 14.313 / 17.083 / 18.082 / 19.297 | 4.544 / 4.857 / 5.192 / 5.666 | 3.15× |
+| AMD64 | Proxy | 35.965 / 40.862 / 43.313 / 54.303 | 26.188 / 29.588 / 31.057 / 33.813 | 1.37× |
+| ARM64 | Launch | 17.790 / 23.880 / 26.188 / 28.066 | 2.864 / 3.075 / 3.532 / 3.856 | 6.21× |
+| ARM64 | SDK ready | 20.200 / 26.337 / 28.796 / 30.634 | 5.356 / 5.687 / 6.338 / 7.197 | 3.77× |
+| ARM64 | Proxy | 50.062 / 57.165 / 61.977 / 65.412 | 35.428 / 40.732 / 43.239 / 45.222 | 1.41× |
+
+One additional 1,000-request burst per engine shared one cold start. The
+tako-run p99 reached 1,343 ms on AMD64 and 1,538 ms on ARM64. The
+corresponding crun p99 values were 1,356 and 1,525 ms. The published
+listener could queue only 129 connections locally before TCP stalled.
+These samples predate increasing the backlog to the existing 1,024 active
+forwarding limit. The current benchmark repeats each burst ten times.
+
+Recompute the baseline from the verified workflow artifacts in this checkout.
+
+```bash
+python3 -B benchmarks/runtime/report.py benchmarks/runtime/results/installed-sdk-7f499740-*.jsonl.gz
+python3 -B benchmarks/runtime/report.py --proxy --bursts 1 benchmarks/runtime/results/installed-proxy-7f499740-*.jsonl.gz
+```
+
 ### Controlled Rust launcher study
 
 The [dedicated launcher study](benchmarks/runtime/launcher/README.md) based

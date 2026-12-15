@@ -19,7 +19,7 @@ def print_stats(engine, key, values):
                                     for p in (50, 95, 99)), tail, sep=",")
 
 
-def proxy(path):
+def proxy(path, bursts):
     groups = collections.defaultdict(dict)
     opener = gzip.open if path.suffix == ".gz" else open
     with opener(path, "rb") as stream:
@@ -37,7 +37,14 @@ def proxy(path):
         raise ValueError("incomplete proxy series")
     print("engine,metric,samples,p50_ms,p95_ms,p99_ms,p99.9_ms")
     for (engine, size), samples in sorted(groups.items()):
-        if (size == 1 and sorted(samples) != list(range(1000))) or (size > 1 and len(samples) != 1):
+        if size == 1:
+            expected_ids = range(1000)
+        else:
+            # Each block records its 100 individual starts, followed by
+            # one burst of each size in increasing order.
+            first = 100 + (10, 100, 1000).index(size)
+            expected_ids = range(first, first + bursts * 100, 100)
+        if sorted(samples) != list(expected_ids):
             raise ValueError("missing proxy samples")
         print_stats(engine, f"proxy_{size}", [v for values in samples.values() for v in values])
 
@@ -109,6 +116,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", nargs="+", type=Path)
     parser.add_argument("--proxy", action="store_true")
+    parser.add_argument("--bursts", type=int, default=10, help="expected bursts per size and engine")
     args = parser.parse_args()
     for filename in args.results:
-        (proxy if args.proxy else summarize)(filename)
+        if args.proxy:
+            proxy(filename, args.bursts)
+        else:
+            summarize(filename)
