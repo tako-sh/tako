@@ -13,12 +13,16 @@ IS_ENABLED = SOURCE[
 SERVICE_SETUP = SOURCE[
     SOURCE.rindex('\nif [ "$SERVICE_MANAGER" = "systemd" ]; then\n') :
     SOURCE.index('\necho "OK installed tako-server"')
-].replace('/bin/sh /usr/local/libexec/tako/service sync-runtime', ':')
+].replace('/usr/local/libexec/tako/service', '"$TAKO_HOME/service"')
 
 
 class ServerServiceTests(unittest.TestCase):
-    def run_setup(self, *, active=False, restart=True, enable_fails=False, manager="systemd", enrolled=True, handoff=False):
+    def run_setup(self, *, active=False, restart=True, enable_fails=False, manager="systemd",
+                  enrolled=True, handoff=False, runtime_fails=False):
         with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "service").write_text(
+                'test "$*" = sync-runtime && test "$TEST_RUNTIME_FAILS" = 0\n'
+            )
             if enrolled:
                 (Path(tmp) / "native-network.json").touch()
             log = Path(tmp) / "systemctl.log"
@@ -49,6 +53,7 @@ systemctl() {
                     "TAKO_RESTART_SERVICE": "1" if restart else "0",
                     "TEST_SERVICE_ACTIVE": "1" if active else "0",
                     "TEST_ENABLE_FAILS": "1" if enable_fails else "0",
+                    "TEST_RUNTIME_FAILS": "1" if runtime_fails else "0",
                     "TEST_SYSTEMCTL_LOG": str(log),
                 },
                 capture_output=True,
@@ -57,6 +62,12 @@ systemctl() {
             )
             calls = log.read_text().splitlines() if log.exists() else []
             return result, calls
+
+    def test_runtime_failure_prevents_proxy_handoff(self):
+        for restart in [True, False]:
+            result, calls = self.run_setup(active=True, restart=restart, runtime_fails=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(calls, ["daemon-reload"])
 
     def test_unpaired_host_starts_only_pairing_then_issues_token(self):
         result, calls = self.run_setup(enrolled=False, handoff=True)

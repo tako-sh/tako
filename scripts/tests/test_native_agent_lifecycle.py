@@ -7,7 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = (ROOT / 'scripts/install-tako-server.sh').read_text()
-MAINTENANCE = SOURCE.split('cat > "$helper_dir/service" <<\'EOF\'\n', 1)[1].split('\nEOF\n', 1)[0]
+MAINTENANCE = SOURCE.split('cat > "$helper_dir/service.new" <<\'EOF\'\n', 1)[1].split('\nEOF\n', 1)[0]
 DIRECTORY_SETUP = SOURCE[SOURCE.index('mkdir -p "$TAKO_HOME" "$socket_dir"'):
                          SOURCE.index('echo "OK prepared data and socket directories"')]
 
@@ -162,6 +162,47 @@ runuser() {
             self.assertEqual(binary.read_text(), 'old')
             for path in paths:
                 self.assertEqual((root / path).read_text(), 'old')
+
+    def test_rollback_recovers_a_controller_that_failed_to_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / 'usr/local/bin/tako-server'
+            binary.parent.mkdir(parents=True)
+            binary.write_text('new')
+            binary.with_suffix('.prev').write_text('old')
+            backup = root / 'usr/local/libexec/tako/upgrade.prev.tar'
+            backup.parent.mkdir(parents=True)
+            subprocess.run(['tar', '-cf', backup, '--files-from', '/dev/null'], check=True)
+            script = MAINTENANCE.replace('/usr/local/', tmp + '/usr/local/')
+            script = script.replace('tar -C / ', 'tar -C ' + tmp + ' ')
+            script = script.replace('[ -S "$runtime_dir/bus" ]', 'true')
+            fake = """
+systemctl() { :; }
+id() { echo 990; }
+runuser() {
+  case "$*" in
+    *is-active*) test -e active;;
+    *runtime-ctl*) test -e active && test "$(cat usr/local/bin/tako-server)" = old;;
+    *'restart tako-runtime.service')
+      rm -f active
+      test "$(cat usr/local/bin/tako-server)" = old || return 1
+      touch active;;
+  esac
+}
+"""
+            def run(action):
+                return subprocess.run(['sh', '-s', '--', action], cwd=root, input=fake + script,
+                                      capture_output=True, text=True, timeout=5)
+
+            active = root / 'active'
+            active.touch()
+            self.assertNotEqual(run('sync-runtime').returncode, 0)
+            self.assertFalse(active.exists())
+            rollback = run('rollback')
+            self.assertEqual(rollback.returncode, 0, rollback.stderr)
+            self.assertEqual(binary.read_text(), 'old')
+            self.assertTrue(active.exists())
+            self.assertFalse(backup.exists())
 
     def test_upgrade_refreshes_installed_companions_without_starting_inactive_services(self):
         for standby in (False, True):

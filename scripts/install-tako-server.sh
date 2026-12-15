@@ -608,7 +608,8 @@ EOF
 set -eu
 exec /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/sh /usr/local/libexec/tako/refresh "$@"
 EOF
-  cat > "$helper_dir/refresh" <<'EOF'
+  # The previous refresh script can still be executing this installer.
+  cat > "$helper_dir/refresh.new" <<'EOF'
 #!/bin/sh
 set -eu
 [ "$#" -eq 2 ] || { echo "error: refresh requires an archive name and SHA-256" >&2; exit 1; }
@@ -661,7 +662,7 @@ printf '%s\n' "$expected_sha" > "$archive.sha256"
 zstd -d "$archive" --stdout | tar -xOf - scripts/install-tako-server.sh > "$installer"
 
 
-rm -f /usr/local/libexec/tako/upgrade.prev.tar
+rm -f /usr/local/libexec/tako/upgrade.prev.tar /usr/local/libexec/tako/upgrade.prev.tar.runtime
 install -m 0755 /usr/local/bin/tako-server /usr/local/bin/tako-server.prev
 if ! TAKO_SERVER_URL="file://$archive" TAKO_ALLOW_INSECURE_DOWNLOAD_BASE=1 TAKO_RESTART_SERVICE=0 sh "$installer" </dev/null; then
   /usr/local/bin/tako-server-service rollback
@@ -675,7 +676,7 @@ EOF
 set -eu
 exec /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/sh /usr/local/libexec/tako/service "$@"
 EOF
-  cat > "$helper_dir/service" <<'EOF'
+  cat > "$helper_dir/service.new" <<'EOF'
 #!/bin/sh
 set -eu
 
@@ -716,17 +717,27 @@ fi
 sync_runtime() {
   uid="$(id -u tako)"
   runtime_dir="/run/user/$uid"
-  [ -S "$runtime_dir/bus" ] || return 0
+  if ! [ -S "$runtime_dir/bus" ]; then
+    [ ! -f "$backup.runtime" ] || { echo 'error: runtime user bus unavailable during rollback' >&2; return 1; }
+    return 0
+  fi
   as_tako() {
     runuser -u tako -- env XDG_RUNTIME_DIR="$runtime_dir" \
       DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" "$@" </dev/null
   }
   as_tako systemctl --user daemon-reload
-  if as_tako systemctl --user is-active --quiet tako-runtime.service &&
-     ! as_tako /usr/local/bin/tako-server runtime-ctl check >/dev/null 2>&1; then
-    as_tako systemctl --user restart tako-runtime.service
-    as_tako /usr/local/bin/tako-server runtime-ctl check
+  if as_tako systemctl --user is-active --quiet tako-runtime.service; then
+    if as_tako /usr/local/bin/tako-server runtime-ctl check >/dev/null 2>&1; then return 0; fi
+    # A failed restart can leave the unit inactive or start-limited. Remember
+    # that it was running so rollback can recover it without starting idle units.
+    if [ -f "$backup" ]; then touch "$backup.runtime"; fi
+  elif [ "$action" = rollback ] && [ -f "$backup.runtime" ]; then
+    as_tako systemctl --user reset-failed tako-runtime.service
+  else
+    return 0
   fi
+  as_tako systemctl --user restart tako-runtime.service
+  as_tako /usr/local/bin/tako-server runtime-ctl check
 }
 
 backup=/usr/local/libexec/tako/upgrade.prev.tar
@@ -753,14 +764,14 @@ case "$action" in
     if [ -f "$backup" ]; then
       tar -C / --unlink-first -xf "$backup"
       systemctl daemon-reload
-      systemctl try-restart tako-network-helper.service
       sync_runtime
-      rm -f "$backup"
+      systemctl try-restart tako-network-helper.service
+      rm -f "$backup" "$backup.runtime"
     fi
     exit 0
     ;;
   cleanup-upgrade)
-    rm -f /usr/local/bin/tako-server.prev "$backup"
+    rm -f /usr/local/bin/tako-server.prev "$backup" "$backup.runtime"
     exit 0
     ;;
   configure)
@@ -891,8 +902,10 @@ else
 fi
 EOF
   chmod 0755 "$TAKO_SERVER_SERVICE_HELPER"
-  chown root:root "$TAKO_SERVER_SERVICE_HELPER" "$TAKO_SERVER_INSTALL_REFRESH_HELPER" "$helper_dir/refresh" "$helper_dir/service"
-  chmod 0644 "$helper_dir/refresh" "$helper_dir/service"
+  chown root:root "$TAKO_SERVER_SERVICE_HELPER" "$TAKO_SERVER_INSTALL_REFRESH_HELPER" "$helper_dir/refresh.new" "$helper_dir/service.new"
+  chmod 0644 "$helper_dir/refresh.new" "$helper_dir/service.new"
+  mv -f "$helper_dir/service.new" "$helper_dir/service"
+  mv -f "$helper_dir/refresh.new" "$helper_dir/refresh"
 
   cat > /etc/sudoers.d/tako <<EOF
 # Managed by Tako install-server.
