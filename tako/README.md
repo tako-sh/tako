@@ -34,7 +34,8 @@ Primary subcommands:
 - `storage`
 - `release`
 - `workflow`
-- `sqlite`
+- `db`
+- `kv`
 - `upgrade`
 - `deploy`
 - `delete`

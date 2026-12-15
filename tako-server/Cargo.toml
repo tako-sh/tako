@@ -43,7 +43,9 @@ foreign-types = "0.3"
 aes-gcm = { version = "0.11", features = ["zeroize"] }
 getrandom = "0.4"
 redb = "5"
-rusqlite.workspace = true
+limebase = { workspace = true, features = ["cluster"] }
+turso_ast.workspace = true
+turso_parser.workspace = true
 tako-storage = { path = "../tako-storage" }
 object_store = { version = "=0.14.2", default-features = false, features = ["fs", "aws"] }
 futures-util = "0.3"
@@ -66,7 +68,6 @@ tar = "0.4"
 flate2.workspace = true
 zstd = "0.14"
 nanoid = "0.5"
-tako-backup = { path = "../tako-backup" }
 bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1.11", features = ["http1", "server", "client"] }

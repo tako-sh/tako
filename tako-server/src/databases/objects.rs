@@ -1,13 +1,12 @@
 //! Object storage transfers shared by hosted database backups.
 
-use std::{future::Future, path::Path, sync::Arc, time::Duration};
+use std::{future::Future, time::Duration};
 
-use futures_util::TryStreamExt;
+#[cfg(test)]
+use object_store::ObjectStoreExt;
 use object_store::{
-    Attribute, AttributeValue, Attributes, MultipartUpload, ObjectStore, ObjectStoreExt,
-    PutOptions, path::Path as ObjectPath,
+    Attribute, AttributeValue, Attributes, ObjectStore, PutOptions, path::Path as ObjectPath,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub(crate) const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
@@ -36,71 +35,6 @@ pub(crate) async fn with_deadline<T>(
         .map_err(|_| "backup object request timed out".to_string())?
 }
 
-pub(crate) async fn upload_file(
-    store: Arc<dyn ObjectStore>,
-    key: &str,
-    path: &Path,
-) -> Result<(), String> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| format!("open backup upload: {e}"))?;
-    let key = ObjectPath::parse(key).map_err(|e| e.to_string())?;
-    const PART_BYTES: u64 = 8 * 1024 * 1024;
-    let mut upload: Option<Box<dyn MultipartUpload>> = None;
-    let result = with_deadline(TRANSFER_TIMEOUT, async {
-        let mut part = Vec::new();
-        loop {
-            (&mut file)
-                .take(PART_BYTES)
-                .read_to_end(&mut part)
-                .await
-                .map_err(|e| format!("read backup upload: {e}"))?;
-            match &mut upload {
-                None if part.len() < PART_BYTES as usize => {
-                    store
-                        .put(&key, part.into())
-                        .await
-                        .map_err(|e| format!("upload backup object: {e}"))?;
-                    return Ok(());
-                }
-                None => {
-                    upload = Some(
-                        store
-                            .put_multipart(&key)
-                            .await
-                            .map_err(|e| format!("start backup upload: {e}"))?,
-                    );
-                }
-                Some(_) => {}
-            }
-            let pending = upload.as_mut().ok_or("backup upload missing")?;
-            if part.is_empty() {
-                pending
-                    .complete()
-                    .await
-                    .map_err(|e| format!("commit backup object: {e}"))?;
-                return Ok(());
-            }
-            pending
-                .put_part(part.into())
-                .await
-                .map_err(|e| format!("upload backup part: {e}"))?;
-            part = Vec::new();
-        }
-    })
-    .await;
-    if result.is_err()
-        && let Some(mut upload) = upload
-    {
-        // Retain ownership across the deadline, including a cancelled complete().
-        let _ = with_deadline(METADATA_TIMEOUT, async {
-            upload.abort().await.map_err(|e| e.to_string())
-        })
-        .await;
-    }
-    result
-}
-
 pub(crate) async fn put_json_object<T: serde::Serialize>(
     store: &dyn ObjectStore,
     key: &str,
@@ -125,62 +59,15 @@ pub(crate) async fn put_json_object<T: serde::Serialize>(
     .await
 }
 
-pub(crate) async fn download_object(
-    store: &dyn ObjectStore,
-    key: &str,
-    path: &Path,
-) -> Result<(), String> {
-    with_deadline(TRANSFER_TIMEOUT, async {
-        let key = ObjectPath::parse(key).map_err(|e| e.to_string())?;
-        let mut stream = store
-            .get(&key)
-            .await
-            .map_err(|e| format!("download backup object: {e}"))?
-            .into_stream();
-        let mut file = tokio::fs::File::create(path)
-            .await
-            .map_err(|e| format!("create backup download: {e}"))?;
-        while let Some(chunk) = stream
-            .try_next()
-            .await
-            .map_err(|e| format!("read backup object: {e}"))?
-        {
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| format!("write backup download: {e}"))?;
-        }
-        file.shutdown()
-            .await
-            .map_err(|e| format!("flush backup download: {e}"))
-    })
-    .await
-}
-
 #[cfg(test)]
 mod failure_tests;
-#[cfg(test)]
-mod timeout_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn library_backend_round_trips_a_multipart_sized_backup_and_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let store: Arc<dyn ObjectStore> =
-            Arc::new(tako_storage::local(&dir.path().join("objects")).unwrap());
-        let input = dir.path().join("archive");
-        let expected = vec![37_u8; 9 * 1024 * 1024 + 13];
-        tokio::fs::write(&input, &expected).await.unwrap();
-        upload_file(Arc::clone(&store), "app/archive.enc", &input)
-            .await
-            .unwrap();
-        let restored = dir.path().join("download");
-        download_object(store.as_ref(), "app/archive.enc", &restored)
-            .await
-            .unwrap();
-        assert_eq!(tokio::fs::read(restored).await.unwrap(), expected);
+    async fn backup_metadata_round_trips_as_json() {
         let value = serde_json::json!({"version": 1, "backups": []});
         let json_store = object_store::memory::InMemory::new();
         put_json_object(&json_store, "app/index.json", &value)

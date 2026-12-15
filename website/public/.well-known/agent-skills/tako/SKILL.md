@@ -269,28 +269,34 @@ validation.
   Only export keys when the user explicitly requests sharing or migration.
 - Storage bindings describe providers; credentials remain encrypted. Verify the
   target and authorization before deleting or restoring data.
-- Application SQLite belongs in a hosted database (`tako db create`, read as
-  `tako.db.<binding>`), not in the data directory, which is plain files
-  that Tako does not back up. Database commands need administrator permission;
+- Use a hosted Limebase (Turso) database for application SQL. Create it with
+  `tako db create` and access it through `tako.db.<binding>`. Limebase stores data
+  in encrypted directories. `tako db export` writes an unencrypted Turso
+  file (`.db`). Protect the file as sensitive data. `tako db import` replaces
+  the destination database with data from a Turso file after validation.
+  Tako does not back up files in the app data directory.
+  Database commands need administrator permission.
   `tako db restore`, `import`, and `reset` replace data, and `delete`
   removes the database with its backups, so confirm the database and the
-  environments that bind it first. With backup storage, databases are backed
-  up continuously. Use `tako db query <name> <sql>` to check records,
-  and `tako db backups` to inspect backup activity. Run `tako db restore <name>`
-  to recover the latest backup. If the primary is lost, pass `--server <server>`
-  to make another enrolled server the database home, then redeploy the apps
-  that bind it. Schema changes go in `migrations/` SQL files, applied on deploy.
+  environments that bind it first. With backup storage configured, use
+  `tako db backup <name>` to update the backup and `tako db backups <name>`
+  to inspect it. `tako db restore <name>` recovers only the latest confirmed
+  backup and discards later writes. If the primary is lost, pass
+  `--server <server>` to make another enrolled server the database home,
+  then redeploy the apps that bind it.
+  Schema changes go in `migrations/` SQL files, applied on deploy.
 - Values every server of the network must see (login and WebAuthn challenges,
   one-time tokens, sessions, flags) belong in a KV store (`tako kv create`,
   bound in `[envs.<env>].kv`, read as `tako.kv.<binding>` with `get`, `put`
   with an optional TTL, and `delete` of JSON values; Go `tako.GetKV`, Rust
   `tako::kv`): a store hosted on one server and reachable from all of them
   through each app's internal socket. `tako.cache` is per server and evicts,
-  so a value cached on one server is a miss on the next. KV stores are backed
-  up with snapshots, hourly while they change (`[envs.<env>].backup.storage`
-  or `[kv.<name>].backup`; `tako kv backup|backups|restore|export|import`;
-  a restore takes a snapshot, not a time), and have no atomic
-  counters or transactions, so keep canonical records in a database. A
+  so a value cached on one server is a miss on the next. KV stores use encrypted
+  Limebase backups (`[envs.<env>].backup.storage` or `[kv.<name>].backup`).
+  `tako kv backup <name>` updates the backup. `tako kv backups <name>`
+  shows the latest confirmed backup, the only one `tako kv restore <name>`
+  can recover. KV imports and exports use redb files. KV stores have no
+  atomic counters or transactions, so keep canonical records in a database. A
   binding name is used once per environment across `db` and `kv`, and
   store names share the network's namespace with databases. `tako kv get`,
   `put`, and `delete-key` read and change keys with full access; `tako kv
@@ -326,7 +332,7 @@ messages. Custom channels must reload authoritative application state when
 history expires. React's optional `onResync` can be async but does not delay
 reconnect. Stores reload through their authorized loader automatically after
 subscription readiness. In production, durable channel replay and Store
-invalidations use a Tako-hosted SQLite database (one home server; other servers
+invalidations use a Tako-hosted Limebase database (one home server; other servers
 reach it over the private network). `[envs.<env>.channels].db` names it;
 otherwise a channel-capable release (JS channel/presence/store definitions, a
 native app depending on a Tako SDK, `container_options.sdk`, or a Compose
@@ -345,8 +351,8 @@ Workflow runs, steps, and schedules also live in a hosted database:
 otherwise a deploy to a one-trusted-server network creates
 `workflows-<slug>-<hash>`, and on several servers deploy refuses until
 `tako db create <name>` has run and `db` is set. `tako dev` keeps both in the
-project's `.tako/data/tako/channels.sqlite` and `.tako/data/tako/workflows.sqlite`,
-served through the same SQLite server protocol as production. See
+project's `.tako/data/tako/channels.limebase` and `.tako/data/tako/workflows.limebase`,
+served over the same libSQL HTTP protocol as production. See
 https://tako.sh/docs/channels/#deploy-replay-storage and
 https://tako.sh/docs/workflows/#storage-and-multiple-servers. Test expired
 history and the resulting authoritative-state reload.

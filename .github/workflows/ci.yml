@@ -182,8 +182,6 @@ jobs:
           cargo test -p tako-network --locked --test '*'
           cargo test -p tako-compose --locked --test runtime --test detached
           cargo test -p tako-db --locked
-          cargo test -p tako-backup --locked --test recovery
-          cargo test --locked --manifest-path vendor/terse-litestream/Cargo.toml
 
       - name: Test rootless keyed WireGuard against the kernel
         run: |

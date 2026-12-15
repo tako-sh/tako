@@ -190,7 +190,7 @@ pub(super) fn generate() -> Value {
         },
         "db": {
             "type": "object",
-            "description": "Per-database settings for Tako-hosted SQLite databases, which environments bind in `[envs.<env>].db`. Create databases with `tako db create`.",
+            "description": "Per-database settings for Tako-hosted SQL databases, which environments bind in `[envs.<env>].db`. Create databases with `tako db create`.",
             "propertyNames": { "pattern": DATABASE_NAME_PATTERN },
             "additionalProperties": database,
         },

@@ -1,5 +1,5 @@
 //! Channel support for `tako dev`. Replay lives in each project's dev
-//! database, `.tako/data/tako/channels.sqlite`, which the daemon serves with
+//! database, `.tako/data/tako/channels.limebase`, which the daemon serves with
 //! its other local databases; presence stays in the daemon's memory.
 //!
 //! Subscribe and connect are authorized by the running app exactly as in
@@ -148,15 +148,15 @@ fn replay_scope(config_path: &str) -> String {
 
 /// The project's replay database, as the binding the dev host serves.
 fn replay_bindings(project_dir: &str) -> HashMap<String, String> {
-    let file = crate::databases::runtime_database_path(project_dir, "channels");
+    let path = crate::databases::runtime_database_path(project_dir, "channels");
     HashMap::from([(
         tako_core::CHANNEL_REPLAY_BINDING.to_string(),
-        file.display().to_string(),
+        path.display().to_string(),
     )])
 }
 
 /// Serve the project's dev replay database to the app registered at
-/// `config_path`, creating the file on first use.
+/// `config_path`, creating the database on first use.
 pub(crate) async fn provision(
     channels: &DevChannelStore,
     config_path: &str,
@@ -733,7 +733,7 @@ mod tests {
             replay_bindings("/p"),
             HashMap::from([(
                 "@channels".to_string(),
-                "/p/.tako/data/tako/channels.sqlite".to_string()
+                "/p/.tako/data/tako/channels.limebase".to_string()
             )])
         );
     }
@@ -781,7 +781,7 @@ mod tests {
         let server = tako_db::testing::TestServer::start();
         let database = server.database("/p/one.toml#channels");
         let dev_store = DevChannelStore::new();
-        // Two registrations of one project share its database file.
+        // Two registrations of one project share its database.
         for (scope, app) in [
             ("/p/one.toml#channels", "app/one"),
             ("/p/two.toml#channels", "app/two"),

@@ -1,7 +1,7 @@
 //! Workflow storage for `tako dev`.
 //!
 //! Each registered app keeps its runs in the project's
-//! `.tako/data/tako/workflows.sqlite`, served by the daemon's database host
+//! `.tako/data/tako/workflows.limebase`, served by the daemon's database host
 //! over the same protocol as on servers, so the workflow store behaves as it
 //! does in production.
 
@@ -42,8 +42,8 @@ fn scope(config_path: &str) -> String {
 }
 
 /// Serve the project's workflow database to the app registered at
-/// `config_path`, creating the file on first use. Its token stays stable
-/// while the file does, so running workers keep working across reloads.
+/// `config_path`, creating the database on first use. Its token stays stable
+/// while the database path stays the same, so running workers keep working across reloads.
 pub(crate) async fn provision(
     config_path: &str,
     project_dir: &str,
@@ -64,10 +64,10 @@ async fn serve(
     project_dir: &str,
     app_name: &str,
 ) -> Result<WorkflowStoreConfig, String> {
-    let file = crate::databases::runtime_database_path(project_dir, "workflows");
+    let path = crate::databases::runtime_database_path(project_dir, "workflows");
     let bindings = HashMap::from([(
         tako_core::WORKFLOWS_BINDING.to_string(),
-        file.display().to_string(),
+        path.display().to_string(),
     )]);
     let connection = crate::databases::connect(&scope(config_path), &bindings)
         .await?

@@ -340,8 +340,8 @@ earlier versions is not read.
    revoke (`tako/tests/cli_integration/`); `e2e/cli/tests/network.test.ts`.
 2. Name uniqueness, reactivation, replace (the old key is rejected on the next
    request), the self and last-full-client guards, invited listing, no cascade, and continuous
-   "set by" history. A two-agent Corrosion test with concurrent same-name
-   admissions on two servers that converges on one active generation.
+   "set by" history. In `tako-network/tests/registry.rs`, verify that concurrent
+   admissions of the same client name converge on the earliest admission.
 3. Deploy with a pinned digest across two servers; wait and timeout paths;
    mismatch after a concurrent publish; a lagging leader that has not yet seen
    the client's publication waits for it rather than pinning older winners;

@@ -47,12 +47,6 @@ pub struct Stats {
     pub expires: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Replaced {
-    pub stats: Stats,
-    pub previous_changed: bool,
-}
-
 pub(crate) fn weight(key: &str, json_len: usize) -> u64 {
     KEY_OVERHEAD + key.len() as u64 + json_len as u64
 }
@@ -64,7 +58,7 @@ pub struct Store {
     path: PathBuf,
     owner: Owner,
     clock: Clock,
-    // This process's last successful snapshot, compared with Limebase's durable
+    // This process's last successful backup, compared with Limebase's durable
     // revision so writes from another owner are also visible to the scheduler.
     saved: Arc<Mutex<Option<u64>>>,
 }
@@ -91,7 +85,7 @@ impl Store {
         let clock = self.clock.clone();
         self.owner.run(move |kv, runtime| {
             runtime
-                .block_on(kv.get_item_at(&key, timestamp(clock())))
+                .block_on(kv.get_at(&key, timestamp(clock())))
                 .map_err(storage)
         })
     }
@@ -126,31 +120,40 @@ impl Store {
         })
     }
 
-    fn copy_to(&self, path: &Path, track: bool) -> Result<Stats> {
+    pub async fn backup(
+        self: &Arc<Self>,
+        archive: limebase::Database,
+    ) -> Result<Option<limebase::Receipt>> {
+        // Acquire the lease in order with ordinary operations, then release
+        // the owner queue for reads and writes. Cancellation drops the lease
+        // and the transfer together without marking the store as backed up.
+        let store = self.clone();
+        let lease = tokio::task::spawn_blocking(move || store.owner.pin_backup())
+            .await
+            .map_err(storage)??;
+        let receipt = lease.kv.backup(&archive).await.map_err(storage)?;
+        *self.saved.lock() = Some(receipt.map_or(0, |r| r.revision));
+        Ok(receipt)
+    }
+
+    pub fn restore(&self, staged: &Path) -> Result<()> {
+        self.owner.restore(&self.path, staged, self.saved.clone())
+    }
+
+    pub fn export(&self, path: &Path) -> Result<Stats> {
         let path = path.to_owned();
         let clock = self.clock.clone();
-        let saved = self.saved.clone();
         self.owner.run(move |kv, runtime| {
             runtime.block_on(async {
                 let now = clock();
                 let read = kv.snapshot_at(timestamp(now)).await.map_err(storage)?;
-                let revision = read.revision();
                 let stats = export_snapshot(&read, &path, now).await?;
                 read.finish().await.map_err(storage)?;
-                if track {
-                    *saved.lock() = Some(revision);
-                }
                 Ok(stats)
             })
         })
     }
 
-    pub fn export_to(&self, path: &Path) -> Result<Stats> {
-        self.copy_to(path, false)
-    }
-    pub fn snapshot_to(&self, path: &Path) -> Result<Stats> {
-        self.copy_to(path, true)
-    }
     pub fn mark_changed(&self) {
         *self.saved.lock() = None;
     }
@@ -168,22 +171,14 @@ impl Store {
         *self.saved.lock() = Some(0);
     }
 
-    pub fn replace_from(&self, path: &Path, previous: Option<&Path>) -> Result<Replaced> {
+    pub fn import(&self, path: &Path) -> Result<Stats> {
         // Keep this validated read transaction pinned through import.
         let input = export::Reader::open(path)?;
         input.check()?;
-        let previous = previous.map(Path::to_owned);
         let clock = self.clock.clone();
-        let saved = self.saved.clone();
         self.owner.run(move |kv, runtime| {
             runtime.block_on(async {
                 let now = clock();
-                let read = kv.snapshot_at(timestamp(now)).await.map_err(storage)?;
-                let previous_changed = *saved.lock() != Some(read.revision());
-                if let Some(path) = previous {
-                    export_snapshot(&read, &path, now).await?;
-                }
-                read.finish().await.map_err(storage)?;
                 let mut write = kv.begin_write_at(timestamp(now)).await.map_err(storage)?;
                 write.clear().await.map_err(storage)?;
                 let mut stats = Stats::default();
@@ -196,15 +191,12 @@ impl Store {
                     stats.bytes += weight(&key, json.len());
                     stats.expires += u64::from(expires != 0);
                     write
-                        .set_item_until(&key, json, (expires != 0).then(|| timestamp(expires)))
+                        .set_until(&key, json, (expires != 0).then(|| timestamp(expires)))
                         .await
                         .map_err(storage)?;
                 }
                 write.commit().await.map_err(storage)?;
-                Ok(Replaced {
-                    stats,
-                    previous_changed,
-                })
+                Ok(stats)
             })
         })
     }
@@ -226,9 +218,21 @@ async fn export_snapshot(read: &KvSnapshot, path: &Path, now: u64) -> Result<Sta
     writer.finish(now)
 }
 
-pub fn create_file(path: &Path) -> Result<()> {
+pub fn create_with_key(path: &Path, key: [u8; 32]) -> Result<()> {
+    Owner::start_with_key(path, system_clock(), Some(key))?.close();
+    Ok(())
+}
+
+pub fn create(path: &Path) -> Result<()> {
     Owner::start(path, system_clock())?.close();
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn test_archive(root: &Path) -> limebase::Database {
+    let key = std::fs::read(root.join("key")).unwrap().try_into().unwrap();
+    let store = limebase::open_local_store(root.with_extension("archive")).unwrap();
+    limebase::Database::new_local(Arc::new(store), Default::default(), key)
 }
 
 #[cfg(test)]

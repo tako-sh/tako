@@ -5,10 +5,13 @@
 //! HTTP path production uses.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use limebase::{Row, params::IntoParams};
 use parking_lot::Mutex;
 
+use crate::engine::block_on;
 use crate::http::{Access, serve};
 use crate::{Binding, DatabaseHost, DatabaseId, Home, HostConfig, generate_token, hash_token};
 
@@ -69,8 +72,8 @@ impl TestServer {
     /// Creates a database and binds a new token to it in `scope`.
     pub fn database(&self, scope: &str) -> TestDatabase {
         let id = DatabaseId::generate();
-        let path = self.dir.path().join(format!("{id}.sqlite"));
-        DatabaseHost::create_file(&path).expect("create test database");
+        let path = crate::local_path(self.dir.path(), id.as_str());
+        DatabaseHost::create(&path).expect("create test database");
         self.host
             .register(id.clone(), path.clone())
             .expect("register test database");
@@ -104,5 +107,60 @@ impl Drop for TestServer {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
+    }
+}
+
+/// Direct access to a host's native Limebase primary for fixture setup and
+/// assertions. The handle pins the primary, so drop it before replacing the DB.
+pub struct TestSql(Arc<limebase::Database>);
+
+impl TestSql {
+    pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        crate::open(path.as_ref()).map(Self)
+    }
+
+    /// Hold a write transaction to test contention with the hosted endpoint.
+    pub fn begin(&self) -> anyhow::Result<limebase::Transaction> {
+        Ok(block_on(self.0.begin())?)
+    }
+
+    pub fn query_row(&self, sql: &str, args: impl IntoParams) -> anyhow::Result<Row> {
+        block_on(async {
+            let mut rows = self.0.query(sql, args).await?;
+            rows.next()
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("test query returned no rows"))
+        })
+    }
+
+    pub fn query(&self, sql: &str, args: impl IntoParams) -> anyhow::Result<Vec<Row>> {
+        block_on(async {
+            let mut rows = self.0.query(sql, args).await?;
+            let mut result = Vec::new();
+            while let Some(row) = rows.next().await? {
+                result.push(row);
+            }
+            Ok(result)
+        })
+    }
+
+    pub fn execute(&self, sql: &str, args: impl IntoParams) -> anyhow::Result<()> {
+        block_on(self.0.execute(sql, args))?;
+        Ok(())
+    }
+
+    pub fn execute_batch(&self, sql: &str) -> anyhow::Result<()> {
+        block_on(async {
+            let tx = self.0.begin().await?;
+            let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
+            let mut start = 0;
+            while parser.next_cmd()?.is_some() {
+                let end = parser.offset();
+                tx.execute(&sql[start..end], ()).await?;
+                start = end;
+            }
+            tx.commit().await?;
+            Ok(())
+        })
     }
 }

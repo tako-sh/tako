@@ -1,6 +1,6 @@
 ---
 title: Channels
-description: "Define SSE and WebSocket channels with typed messages, authorization, replay recovery, and hosted SQLite replay storage."
+description: "Define SSE and WebSocket channels with typed messages, authorization, replay recovery, and hosted Limebase replay storage."
 ---
 
 Tako Channels are broadcast streams for live app events over SSE or WebSocket. Channels are durable by default: Tako stores each message before fanout and retains a bounded replay window. Set `ephemeral: true` for memory-only live delivery on one server or across native network servers.
@@ -398,11 +398,11 @@ A client written without the JavaScript SDK can use dedicated SSE/WS endpoints: 
 
 ## Deploy Replay Storage
 
-Durable channels and Store invalidations use the environment's replay database, a [hosted SQLite database](/databases/). Application publish and subscribe code stays the same. `tako dev` keeps replay in the project's dev database, `.tako/data/tako/channels.sqlite`, and never connects to the production database.
+Durable channels and Store invalidations use the environment's replay database, a [hosted Limebase database](/databases/). Application publish and subscribe code stays the same. `tako dev` keeps replay in the project's dev database, `.tako/data/tako/channels.limebase`, and never connects to the production database.
 
 | Production configuration                                  | What deploy does                                                                                                                                                                                                                                                                             |
 | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `[envs.<env>.channels].db` names a hosted SQLite database | Uses that database for channels.                                                                                                                                                                                                                                                             |
+| `[envs.<env>.channels].db` names a hosted SQL database    | Uses that database for channels.                                                                                                                                                                                                                                                             |
 | Not configured; channel-capable release                   | Uses a generated database name owned by this app/environment. On a network with one trusted server, a full client's deploy creates the database and records its name in the environment's `channels.db` setting. An existing matching record keeps its recorded home when the network grows. |
 | Not configured; release without channels                  | Binds no replay database. Channel, Store, and Presence requests answer `503` with an error saying to deploy a release that uses channels, and server-side publishes fail with the same message.                                                                                              |
 
@@ -427,7 +427,7 @@ For generated Bun images, deploy checks `channels/`, `stores/` and `presence/` d
 
 Two apps or environments can explicitly select the same hosted database. **They share storage, not rooms:** identical channel names and params still have separate messages, cursors and subscribers. Prefer a dedicated replay database. Giving an app an ordinary SQL binding to that same database also gives it access to all its tables, including other apps' replay rows.
 
-Hosted replay keeps each channel's history for its `replayWindowMs`, with no size cap, so the replay database grows with how much an app publishes within that window. Hosted replay has one [database home](/databases/#apps-on-other-servers). Its loss or unavailability affects every app using it; no other server takes over automatically. While it doesn't answer, channel requests answer `503` and server-side publishes fail as unavailable, so clients and publishers can retry. [Database backups and restore](/databases/#back-up-and-restore) apply to the whole file, and require configured backup storage. A restore or import invalidates earlier hosted replay cursors. Native presence leases and ephemeral messages are not included.
+Hosted replay keeps each channel's history for its `replayWindowMs`, with no size cap, so the replay database grows with how much an app publishes within that window. Hosted replay has one [database home](/databases/#apps-on-other-servers). Its loss or unavailability affects every app using it; no other server takes over automatically. While it doesn't answer, channel requests answer `503` and server-side publishes fail as unavailable, so clients and publishers can retry. [Database backups and restore](/databases/#back-up-and-restore) apply to the whole database and require configured backup storage. A restore or import invalidates earlier hosted replay cursors. Native presence leases and ephemeral messages are not included.
 
 ## Keep Canonical History In Your App Database
 

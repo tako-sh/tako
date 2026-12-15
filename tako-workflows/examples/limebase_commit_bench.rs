@@ -1,7 +1,7 @@
 //! Enqueue/claim/checkpoint/complete latency through the workflow store,
 //! including the hosted database's commits and its local HTTP round trips,
 //! against an in-process database host.
-//! cargo run -p tako-workflows --example sqlite_commit_bench
+//! cargo run -p tako-workflows --example limebase_commit_bench
 
 use std::time::Instant;
 use tako_core::EnqueueOpts;

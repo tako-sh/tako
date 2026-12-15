@@ -44,11 +44,8 @@ async fn hosted_reset_resets_live_subscribers_whose_heads_move_back() {
     publish(3).await.unwrap();
     wait_for(&mut changes, 3).await;
     gap.borrow_and_update();
-    // `tako db reset` replaces the file under both open handles.
-    db.execute(
-        "DROP VIEW tako_replay_bounds; DROP TABLE tako_replay_messages;
-         DROP TABLE tako_replay_streams; DROP TABLE tako_replay_apps;",
-    );
+    // `tako db reset` replaces the database under both open handles.
+    db.reset();
     publish(1).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), gap.changed())
         .await

@@ -94,7 +94,7 @@ fn overlapping_hosts_observe_commits_deletes_and_restores() {
     next.admin(&id, KvRequest::Delete { key: key.into() })
         .unwrap();
     assert_eq!(old.admin(&id, get(key)).unwrap(), serde_json::Value::Null);
-    old.import(&id, &snapshot, None).unwrap();
+    old.import(&id, &snapshot).unwrap();
     assert_eq!(
         next.admin(&id, get(key)).unwrap(),
         serde_json::json!("null")
@@ -222,8 +222,8 @@ fn failed_registration_can_be_retried() {
     assert!(host.size_bytes(&id).unwrap() > 0);
 }
 
-#[test]
-fn second_process_commits_and_exits_while_first_host_is_open() {
+#[tokio::test]
+async fn second_process_commits_and_exits_while_first_host_is_open() {
     const CHILD_PATH: &str = "TAKO_TEST_KV_LIMEBASE_HANDOFF";
     let id = StoreId::parse("sessions").unwrap();
     if let Some(path) = std::env::var_os(CHILD_PATH) {
@@ -238,7 +238,8 @@ fn second_process_commits_and_exits_while_first_host_is_open() {
     let path = dir.path().join("sessions");
     host.register(id.clone(), path.clone()).unwrap();
     host.admin(&id, put("k", "1")).unwrap();
-    host.snapshot(&id, &dir.path().join("snapshot.redb"))
+    host.backup(&id, crate::store::test_archive(&path))
+        .await
         .unwrap();
     let result = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -251,4 +252,50 @@ fn second_process_commits_and_exits_while_first_host_is_open() {
     assert!(result.success());
     assert!(host.has_changes(&id));
     assert_eq!(host.admin(&id, get("k")).unwrap(), serde_json::json!("2"));
+}
+
+#[tokio::test]
+async fn native_backup_and_restore_preserve_ownership_and_revision_tracking() {
+    let (dir, host) = host();
+    let id = StoreId::parse("sessions").unwrap();
+    let root = dir.path().join("sessions");
+    let key = [0x57; 32];
+    KvHost::create_with_key(&root, key).unwrap();
+    assert!(KvHost::create_with_key(&root, [1; 32]).is_err());
+    host.register(id.clone(), root.clone()).unwrap();
+    let other = KvHost::new(HostConfig::default());
+    other.register(id.clone(), root.clone()).unwrap();
+    let archive = crate::store::test_archive(&root);
+    host.admin(&id, put("k", "1")).unwrap();
+    let first = host.backup(&id, archive.clone()).await.unwrap().unwrap();
+    assert!(!host.has_changes(&id));
+    other.admin(&id, put("k", "2")).unwrap();
+    assert!(host.has_changes(&id));
+
+    let staged = tempfile::tempdir_in(dir.path()).unwrap();
+    drop(archive.restore(&staged.path().join("data")).await.unwrap());
+    let staged_key = staged.path().join("key");
+    std::fs::write(&staged_key, [1; 32]).unwrap();
+    assert!(host.restore(&id, staged.path()).is_err());
+    assert_eq!(host.admin(&id, get("k")).unwrap(), serde_json::json!("2"));
+    assert!(host.has_changes(&id));
+
+    std::fs::write(staged_key, key).unwrap();
+    host.restore(&id, staged.path()).unwrap();
+    assert!(!host.has_changes(&id));
+    assert_eq!(other.admin(&id, get("k")).unwrap(), serde_json::json!("1"));
+    let displaced = StoreId::parse("displaced").unwrap();
+    host.register(displaced.clone(), staged.path().to_owned())
+        .unwrap();
+    assert_eq!(
+        host.admin(&displaced, get("k")).unwrap(),
+        serde_json::json!("2")
+    );
+
+    host.admin(&id, put("k", "3")).unwrap();
+    let next = host.backup(&id, archive).await.unwrap().unwrap();
+    assert_eq!(next.revision, first.revision + 1);
+    assert!(!host.has_changes(&id));
+    host.close_all();
+    other.close_all();
 }

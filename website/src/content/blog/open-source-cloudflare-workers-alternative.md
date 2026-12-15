@@ -60,7 +60,7 @@ A Worker is a sandboxed JS runtime that implements a curated subset of Node — 
 A [Tako app](/docs/how-tako-works/) is a normal OS process, so the runtime is the whole runtime. Concretely, that means you can:
 
 - **Shell out to native binaries.** `ffmpeg` for video transcoding, `imagemagick` for image processing, `pandoc` for document conversion, `git` for repo operations. `child_process.spawn` works the same way it does on your laptop.
-- **Use embedded SQLite.** `bun:sqlite` or `better-sqlite3` — local, file-backed, fast, no network hop. Pair it with [`TAKO_DATA_DIR`](/docs/tako-toml/) for persistence across deploys.
+- **Use [hosted SQL](/docs/databases/).** Bind a Limebase database in `tako.toml` and query it with a libSQL driver.
 - **Run heavy CPU work.** PDF generation, ML inference, image resizing, server-side rendering for long pages. No 30-second cap, no 128 MB ceiling.
 - **Hold persistent connections.** WebSocket pub/sub, SSE streams, long polling — all just open file descriptors on a long-lived process.
 - **Pick the runtime that fits.** Bun for speed and DX, Node for the ecosystem, Go for a single static binary. All first-class in [`tako.toml`](/docs/tako-toml/).
@@ -100,7 +100,7 @@ You get the edge story without renting the runtime. The full setup is in [Build 
 
 Workers is a runtime; the platform around it (KV, R2, D1, Durable Objects, Queues, Workflows) lives behind separate bindings and separate line items. The pieces are excellent individually — they also each come with their own pricing dimension and their own architectural assumption. Stateful WebSocket fan-out via Durable Objects, for example, is a real shift in how you write the app.
 
-Tako is heading toward the same primitives — [durable channels](/blog/durable-channels-built-in/), [workflows](/blog/durable-workflows-are-here/), queues, image optimization — built into the same `tako-server` binary that already routes your traffic. SQLite for storage, the local filesystem for blobs, in-process pub/sub for channels. One process per box, one [config](/docs/tako-toml/), one bill. Less power on day one than a fully-loaded Cloudflare account, but much less to learn before you ship.
+Tako is heading toward the same primitives — [durable channels](/blog/durable-channels-built-in/), [workflows](/blog/durable-workflows-are-here/), queues, image optimization — built into the same `tako-server` binary that already routes your traffic. Limebase for SQL storage, the local filesystem for blobs, in-process pub/sub for channels. One process per box, one [config](/docs/tako-toml/), one bill. Less power on day one than a fully-loaded Cloudflare account, but much less to learn before you ship.
 
 ## When each makes sense
 

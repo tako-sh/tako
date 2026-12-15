@@ -97,29 +97,21 @@ const TABLES: &[&str] = &[
     ) STRICT",
 ];
 
-/// [`init`] as one SQL batch, for a server writing the tables into a
-/// database file directly.
-pub(in crate::enqueue) fn batch() -> String {
-    let mut sql = TABLES.join(";\n");
-    sql.push_str(&format!(
-        ";\nINSERT INTO tako_workflow_meta (name, value)
+/// Statements shared by the hosted client and native restore transactions.
+pub fn statements() -> impl Iterator<Item = String> {
+    TABLES
+        .iter()
+        .map(|sql| (*sql).to_owned())
+        .chain(std::iter::once(format!(
+            "INSERT INTO tako_workflow_meta (name, value)
          VALUES ('schema_version', {VERSION}), ('schedule_revision', 0)
-         ON CONFLICT (name) DO NOTHING;"
-    ));
-    sql
+         ON CONFLICT (name) DO NOTHING"
+        )))
 }
 
 /// Idempotent: creates missing tables and records the schema version.
 pub(super) fn init() -> Vec<Statement> {
-    let mut statements: Vec<_> = TABLES
-        .iter()
-        .map(|sql| Statement::new(*sql, vec![]))
-        .collect();
-    statements.push(Statement::new(
-        "INSERT INTO tako_workflow_meta (name, value)
-         VALUES ('schema_version', ?1), ('schedule_revision', 0)
-         ON CONFLICT (name) DO NOTHING",
-        vec![VERSION.into()],
-    ));
-    statements
+    statements()
+        .map(|sql| Statement::new(sql, vec![]))
+        .collect()
 }

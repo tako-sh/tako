@@ -18,16 +18,35 @@ use serde_json::Value;
 use tako_db::client::{Client, Statement};
 
 const NOW: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
-// Appends delete their own stream's expired rows; maintenance only catches up
-// on streams that went quiet, so it can take larger steps.
-const MAINTENANCE_ROWS: i64 = 4096;
+// Appends delete their own stream's expired rows. Prune quiet streams in
+// small batches to limit how long maintenance holds the write lock.
+const MAINTENANCE_ROWS: i64 = 512;
 // Keep a page of legal 1 MiB events, including JSON-in-JSON escaping, under
 // the transport response limit. A short logical page must mean end-of-history.
 const WIRE_PAGE: u32 = 8;
-const BOUNDS: &str = "SELECT a.epoch, COALESCE(b.floor, 0) AS floor,
-        COALESCE(b.head, 0) AS head, b.marker
-    FROM tako_replay_apps a LEFT JOIN tako_replay_bounds b ON b.app = ?1 AND b.channel = ?2
-    WHERE a.app = ?1";
+
+// Inline this expression wherever the outer query selects a stream as s.
+// Turso scans every stream for each row if this is behind a view. Here it
+// seeks the stream by key and the last expired message by the age index.
+fn replay_floor() -> String {
+    format!(
+        "MAX(s.floor, CASE WHEN s.inactivity_ms > 0 AND s.activity_ms < {NOW} - s.inactivity_ms
+             THEN s.head ELSE COALESCE((
+                 SELECT x.id FROM tako_replay_messages x WHERE x.app = s.app AND x.channel = s.channel
+                     AND x.created_ms < {NOW} - NULLIF(s.window_ms, 0)
+                 ORDER BY x.created_ms DESC, x.id DESC LIMIT 1
+             ), 0) END)"
+    )
+}
+
+fn bounds() -> String {
+    format!(
+        "SELECT a.epoch, COALESCE({}, 0) AS floor, COALESCE(s.head, 0) AS head, s.marker
+         FROM tako_replay_apps a LEFT JOIN tako_replay_streams s ON s.app = a.app AND s.channel = ?2
+         WHERE a.app = ?1",
+        replay_floor()
+    )
+}
 
 pub(super) struct HostedChannelStore {
     client: Client,
@@ -139,7 +158,7 @@ impl HostedChannelStore {
     }
 
     /// A reset, or a restore or import from before this app used the database,
-    /// replaces the file under an open handle. Recreate the app's state only
+    /// replaces the database under an open handle. Recreate the app's state only
     /// once the database confirms it is missing, so an ambiguous transport
     /// failure never repeats a write that may have committed.
     fn recovering<T>(&self, op: impl Fn() -> Result<T, ChannelError>) -> Result<T, ChannelError> {
@@ -220,12 +239,12 @@ impl HostedChannelStore {
             i64::from(publishing).into(),
             i64::from(crate::stream::counts_toward_stream_limit(channel)).into(),
         ]);
+        let floor = replay_floor();
         Statement::new(format!(
             "INSERT INTO tako_replay_streams(app, channel, head, floor, activity_ms,
                     window_ms, inactivity_ms, lifetime_ms)
-             SELECT a.app, ?2, a.seq, COALESCE(b.floor, a.seq), {NOW}, ?3, ?4, ?5
+             SELECT a.app, ?2, a.seq, COALESCE({floor}, a.seq), {NOW}, ?3, ?4, ?5
              FROM tako_replay_apps a LEFT JOIN tako_replay_streams s ON s.app = a.app AND s.channel = ?2
-             LEFT JOIN tako_replay_bounds b ON b.app = s.app AND b.channel = s.channel
              WHERE a.app = ?1 AND (?7 = 0 OR s.marker IS NULL)
                  AND (?8 = 0 OR a.stream_count < {MAX_STREAMS} OR s.app IS NOT NULL)
              ON CONFLICT(app, channel) DO UPDATE SET
@@ -337,7 +356,7 @@ impl HostedChannelStore {
         requested: Option<ReplayCursor>,
     ) -> Result<Option<ReplayCursor>, ChannelError> {
         let (hex, floor, head, _): (String, i64, i64, Option<i64>) =
-            one(self.query(Statement::new(BOUNDS, self.key(channel)))?)?;
+            one(self.query(Statement::new(bounds(), self.key(channel)))?)?;
         cursor(epoch(&hex)?, channel, floor, head, requested).map(Some)
     }
 
@@ -348,8 +367,9 @@ impl HostedChannelStore {
         let (hex, id, data): (String, Option<i64>, Option<String>) =
             one(self.query(Statement::new(
                 format!(
-                    "WITH b AS ({BOUNDS}) SELECT epoch, m.id, m.data_json FROM b
-             LEFT JOIN tako_replay_messages m ON m.app = ?1 AND m.id = b.marker AND m.id > b.floor"
+                    "WITH b AS ({}) SELECT epoch, m.id, m.data_json FROM b
+                     LEFT JOIN tako_replay_messages m ON m.app = ?1 AND m.id = b.marker AND m.id > b.floor",
+                    bounds()
                 ),
                 self.key(channel),
             ))?)?;
@@ -372,11 +392,12 @@ impl HostedChannelStore {
         limit: u32,
     ) -> Result<Vec<ChannelMessage>, ChannelError> {
         let sql = format!(
-            "WITH b AS MATERIALIZED ({BOUNDS}), page AS MATERIALIZED (
+            "WITH b AS MATERIALIZED ({}), page AS MATERIALIZED (
                  SELECT id, type, data_json FROM tako_replay_messages WHERE app = ?1 AND channel = ?2
                      AND id > MAX(?3, (SELECT floor FROM b)) AND id <= ?4 ORDER BY id LIMIT ?5
              ) SELECT b.epoch, b.floor, b.head, page.id, page.type, page.data_json
-               FROM b LEFT JOIN page ON 1 ORDER BY page.id"
+               FROM b LEFT JOIN page ON 1 ORDER BY page.id",
+            bounds()
         );
         let mut messages = Vec::new();
         let mut end = i64::MAX;
@@ -468,12 +489,14 @@ impl HostedChannelStore {
         let mut range = self.prune_range.lock();
         let (after, through) = *range;
         let idle = format!(
-            "SELECT channel FROM tako_replay_streams WHERE app = ?1 AND message_count = 0
+            "SELECT rowid FROM tako_replay_streams WHERE app = ?1 AND message_count = 0
             AND activity_ms + lifetime_ms < {NOW} - {IDLE_STREAM_GRACE_MS}
             ORDER BY activity_ms + lifetime_ms LIMIT {MAINTENANCE_ROWS}"
         );
-        let expired =
-            "m.id <= (SELECT floor FROM tako_replay_bounds WHERE app = ?1 AND channel = m.channel)";
+        let expired = format!(
+            "m.id <= (SELECT {} FROM tako_replay_streams s WHERE s.app = ?1 AND s.channel = m.channel)",
+            replay_floor()
+        );
         let args = vec![self.app.as_str().into(), after.into(), through.into()];
         let (hex, seq, end, has_expired, has_idle): (String, i64, Option<i64>, i64, i64) =
             one(self.query(Statement::new(format!(
@@ -487,13 +510,19 @@ impl HostedChannelStore {
         if has_expired != 0 || has_idle != 0 {
             // Another broker may have pruned this range, touched an idle
             // stream, or restored the database. Recheck under the write lock.
+            // Select rowids in index order first. A direct range DELETE
+            // can scan the whole app's age index for every chunk on Turso.
             let mut writes = Vec::new();
             if has_expired != 0 {
                 writes.push(Statement::new(
                     format!(
-                    "DELETE FROM tako_replay_messages AS m WHERE app = ?1 AND id > ?2 AND id <= ?3
-                     AND (SELECT epoch FROM tako_replay_apps WHERE app = ?1) = ?4 AND {expired}"
-                ),
+                        "DELETE FROM tako_replay_messages WHERE rowid IN (
+                            SELECT m.rowid FROM tako_replay_messages m
+                            WHERE app = ?1 AND id > ?2 AND id <= ?3
+                                AND (SELECT epoch FROM tako_replay_apps WHERE app = ?1) = ?4
+                                AND {expired}
+                            ORDER BY id LIMIT {MAINTENANCE_ROWS})"
+                    ),
                     vec![
                         self.app.as_str().into(),
                         after.into(),
@@ -502,10 +531,13 @@ impl HostedChannelStore {
                     ],
                 ));
             }
-            writes.push(Statement::new(format!(
-                "DELETE FROM tako_replay_streams WHERE app = ?1
-                 AND (SELECT epoch FROM tako_replay_apps WHERE app = ?1) = ?2 AND channel IN ({idle})"
-            ), vec![self.app.as_str().into(), hex.into()]));
+            writes.push(Statement::new(
+                format!(
+                    "DELETE FROM tako_replay_streams WHERE rowid IN ({idle})
+                     AND (SELECT epoch FROM tako_replay_apps WHERE app = ?1) = ?2"
+                ),
+                vec![self.app.as_str().into(), hex.into()],
+            ));
             self.client.batch(&writes)?;
         }
         // Freeze a pass's high-water mark so new arrivals cannot indefinitely

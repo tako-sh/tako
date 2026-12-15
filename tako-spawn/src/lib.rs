@@ -11,10 +11,8 @@ use std::os::fd::{OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 
-/// App and SQLite capture processes must create shared sidecars group-writable.
-/// SQLite restores WAL/SHM modes after open, but a restrictive umask leaves a
-/// window where another app can open a new sidecar read-only. Per-app directory
-/// groups still isolate private data; only shared data uses the common group.
+/// Apps sharing a data directory need group write access from creation.
+/// Per-app directory groups isolate private data.
 pub const APP_DATA_UMASK: u32 = 0o007;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

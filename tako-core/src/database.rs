@@ -1,12 +1,10 @@
 //! Tako-hosted databases: the wire types shared by the CLI, the server, and
 //! app SDKs.
 //!
-//! A database is a file owned by the server that hosts it (its home server):
-//! a SQLite database, or a key-value store of JSON values with optional
-//! expiry. Its name identifies it: names are unique within a network, across
-//! both engines. Apps reach it through a binding: the server gives each bound
-//! app process a URL and token for the SQL over HTTP protocol, or a token the
-//! SDK sends through the internal socket for a key-value store.
+//! The home server owns a Limebase database for SQL or for JSON key-value
+//! storage with optional expiry. Names are unique across both engines in
+//! a network. Each bound app process receives a URL and token for SQL over
+//! HTTP, or a token the SDK sends through the internal socket for KV.
 
 use serde::{Deserialize, Serialize};
 
@@ -51,7 +49,7 @@ pub const DATABASE_PEER_PORT: u16 = 9847;
 /// Default private-network port where a KV store's server accepts
 /// requests forwarded for apps on other servers.
 pub const KV_PEER_PORT: u16 = 9848;
-/// Bytes of a database file moved per import or export request.
+/// Bytes of a Turso database file or KV export moved per transfer request.
 pub const DATABASE_TRANSFER_CHUNK_BYTES: u64 = 512 * 1024;
 /// Rows returned by `QueryDatabase` before the result is truncated.
 pub const DATABASE_QUERY_MAX_ROWS: usize = 1000;
@@ -91,34 +89,33 @@ pub fn validate_database_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// Selects the latest uploaded state or a specific backup.
+/// Restore the latest backup confirmed by Limebase.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DatabaseRestoreTarget {
     Latest,
-    Snapshot(String),
 }
 
 /// What a hosted database is.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum DatabaseEngine {
-    /// SQLite, served over the libSQL HTTP protocol.
+    /// Limebase SQL over the libSQL HTTP protocol.
     #[default]
-    Sqlite,
+    Sql,
     /// A key-value store, served through the internal socket.
     Kv,
 }
 
 impl DatabaseEngine {
-    pub fn is_sqlite(&self) -> bool {
-        *self == Self::Sqlite
+    pub fn is_sql(&self) -> bool {
+        *self == Self::Sql
     }
 
     /// How people call a database of this engine in messages.
     pub fn noun(self) -> &'static str {
         match self {
-            Self::Sqlite => "database",
+            Self::Sql => "database",
             Self::Kv => "KV store",
         }
     }
@@ -138,7 +135,7 @@ pub struct DatabaseBinding {
     /// environment. Other servers present it when they forward requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_key: Option<String>,
-    #[serde(default, skip_serializing_if = "DatabaseEngine::is_sqlite")]
+    #[serde(default, skip_serializing_if = "DatabaseEngine::is_sql")]
     pub engine: DatabaseEngine,
 }
 
@@ -206,17 +203,17 @@ impl std::fmt::Debug for DatabaseConnection {
     }
 }
 
-/// Why a restore point was recorded.
+/// What triggered a backup.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapshotReason {
-    /// A full image captured on its own: daily, or when capture started.
+    /// The scheduled backup job.
     Scheduled,
-    /// A full image `tako db backup` asked for.
+    /// An explicit backup request.
     Manual,
     /// Before a deploy's release command.
     Release,
-    /// Before a restore, import, or reset replaced the database.
+    /// Before an import or reset replaced the database.
     Restore,
     /// Before migrations were applied.
     Migration,
@@ -243,19 +240,17 @@ pub struct DatabaseMigrationReport {
     pub warnings: Vec<String>,
 }
 
-/// A restore point of a database: a full image, or a named transaction in
-/// its continuous backup.
+/// A confirmed Limebase revision.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatabaseSnapshot {
-    /// The transaction it restores, which `RestoreDatabase` accepts.
+    /// The Limebase revision number.
     pub id: String,
     pub created_at_unix_secs: u64,
     pub reason: SnapshotReason,
-    /// A full image, which restores on its own and is kept beyond the
-    /// seven days of continuous history.
+    /// Whether this backup is independently restorable.
     #[serde(default)]
     pub full: bool,
-    /// Size of the uploaded, encrypted full image.
+    /// Native restore size in bytes.
     #[serde(default)]
     pub stored_bytes: u64,
 }
@@ -269,7 +264,7 @@ pub struct DatabaseBackupStatus {
     /// storages to read the database's snapshots.
     #[serde(default)]
     pub destination: Option<BackupDestination>,
-    /// The newest full image this server captured.
+    /// The newest backup this server confirmed.
     #[serde(default)]
     pub last_snapshot: Option<DatabaseSnapshot>,
     /// When everything captured so far was last confirmed uploaded.
@@ -316,7 +311,7 @@ pub struct DatabaseQueryResult {
 /// and maps as arrays of `[key, value]` pairs.
 pub type KvQueryResult = serde_json::Value;
 
-/// The result of starting an export.
+/// The transfer ID, size, and checksum of a Turso database file or KV export.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatabaseExport {
     pub export_id: String,
@@ -365,12 +360,12 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_bindings_serialize_without_an_engine() {
+    fn sql_bindings_serialize_without_an_engine() {
         let binding = DatabaseBinding {
             name: "main".into(),
             server: "s".into(),
             peer_key: None,
-            engine: DatabaseEngine::Sqlite,
+            engine: DatabaseEngine::Sql,
         };
         let json = serde_json::to_value(&binding).unwrap();
         assert_eq!(json, serde_json::json!({"name": "main", "server": "s"}));

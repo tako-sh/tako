@@ -5,7 +5,8 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-limebase = { git = "https://github.com/lilienblum/limebase", tag = "v0.3.0", default-features = false }
+limebase = { workspace = true, features = ["cluster"] }
+rustix = { version = "1", features = ["fs"] }
 getrandom = "0.4"
 hex = "0.4"
 parking_lot = "0.13"

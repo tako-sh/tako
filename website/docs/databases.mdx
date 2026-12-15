@@ -1,11 +1,11 @@
 ---
 title: Databases
-description: "Create Tako-hosted SQLite databases on a network server, bind them to apps, migrate them, query them with libSQL drivers, and back them up continuously with restore points."
+description: "Create Tako-hosted Limebase databases on a network server, bind them to apps, migrate them, query them with libSQL drivers, and restore the latest confirmed backup."
 ---
 
-A Tako database is a SQLite database that `tako-server` hosts on one server of a [native network](/networks/). Apps do not open the file. They reach it over the libSQL HTTP protocol (Hrana over HTTP, JSON encoding) with a per-binding token, so existing libSQL drivers work unchanged, the same code runs under `tako dev`, and Tako can back up, restore, and move the file without coordinating with app processes. Apps on every server of the network can use it.
+Tako runs [Limebase](https://github.com/lilienblum/limebase) with the Turso SQL engine. Each database has one home server on a [native network](/networks/). Apps anywhere on the network connect with a libSQL driver over HTTP (Hrana, JSON encoding) using a token for each binding. The server stores the database in an encrypted Limebase directory and handles backups, restores, and moves.
 
-Use a hosted database for application data. `TAKO_DATA_DIR` and `TAKO_SHARED_DATA_DIR` remain plain file directories; Tako does not discover, capture, or back up SQLite files placed there.
+Use a hosted database for application data. `TAKO_DATA_DIR` and `TAKO_SHARED_DATA_DIR` remain plain file directories; Tako does not discover or back up databases placed there.
 
 | Need                                                | Use                                                     |
 | --------------------------------------------------- | ------------------------------------------------------- |
@@ -23,7 +23,7 @@ A database belongs to the network, not to an environment. Names are unique withi
 tako db create main --server edge-a
 ```
 
-`create` makes the database file on `edge-a` and records it in the network state. `--server` can be omitted when the network has a single server. Bind the database in each environment that uses it, by name, in `tako.toml`; the key is the binding name the app reads, and the value is the database name:
+`create` creates the database directory on `edge-a` and records it in the network state. `--server` can be omitted when the network has a single server. Bind the database in each environment that uses it, by name, in `tako.toml`; the key is the binding name the app reads, and the value is the database name:
 
 ```toml
 [envs.production]
@@ -134,29 +134,29 @@ migrations/
   20261116143000_add_orders.sql
 ```
 
-Any number works as a prefix, up to 18 digits; files run in numeric order, so dated files sort after `0001`-style ones. When the project binds more than one database name, give each binding its own folder, `migrations/<binding>/…`, and pass `--binding` to `migration new`; loose files in `migrations/` are then an error, as they are next to a binding's own folder. Two files with one number are rejected, and other file types in the folder are ignored. One binding's migrations are sent to the server in one request, so together they may take at most 960 KiB as JSON; load large data with `tako db import` instead, or replace files every database has applied with one smaller file that is safe to run again (such as `CREATE TABLE IF NOT EXISTS`), numbered after them.
+Any number works as a prefix, up to 18 digits; files run in numeric order, so dated files sort after `0001`-style ones. When the project binds more than one database name, give each binding its own folder, `migrations/<binding>/…`, and pass `--binding` to `migration new`; loose files in `migrations/` are then an error, as they are next to a binding's own folder. Two files with one number are rejected, and other file types in the folder are ignored. One binding's migrations are sent to the server in one request, so together they may take at most 960 KiB as JSON. Load large datasets with an app script. To reduce migration size, replace files every database has applied with one smaller file that is safe to run again (such as `CREATE TABLE IF NOT EXISTS`), numbered after them.
 
 Tako applies pending migrations:
 
-- on `tako deploy`, on the database's server, after the restore point before the release command and before the release command and rollout. A failing migration stops the deploy before any new instance starts. The previous release keeps serving while migrations run, so keep them compatible with it (add a column before code depends on it; drop it in a later deploy).
-- in `tako dev` (before the app starts, on each reload, and whenever a file in `migrations/` is added or saved, without restarting the app) and `tako run`, on the local file.
-- on `tako db migration apply [<database>]`. `migration list [<database>]` shows what is pending without applying it. Both act on every database the project binds by default; `--local` acts on the development files.
+- on `tako deploy`, on the database's server, before the release command and rollout. A failing migration stops the deploy before any new instance starts. The previous release keeps serving while migrations run, so keep them compatible with it (add a column before code depends on it; drop it in a later deploy).
+- in `tako dev` (before the app starts, on each reload, and whenever a file in `migrations/` is added or saved, without restarting the app) and `tako run`, on the local database.
+- on `tako db migration apply [<database>]`. `migration list [<database>]` shows what is pending without applying it. Both act on every database the project binds by default; `--local` acts on the development databases.
 
-Each file runs in one `BEGIN IMMEDIATE` transaction together with its record in the database's `_tako_migrations` table (`app`, `name`, `sha256`, `applied_at`), so a failing file leaves nothing behind and the files before it stay applied. A file that contains `BEGIN`, `COMMIT`, `END`, or `ROLLBACK` is refused before that statement runs, and nothing in it is committed; `SAVEPOINT` and `RELEASE` work inside the file's transaction. Foreign keys are not enforced while a file runs, so it can rebuild a table that others reference ([SQLite's 12 steps](https://sqlite.org/lang_altertable.html#otheralter)), but `PRAGMA foreign_key_check` must pass before it commits. Statements have the same 30-second limit and restrictions as app queries. When backups are configured and something is pending, the server first uploads everything captured so far and records a restore point (reason `migration`) that names the state before the migrations. The previous release keeps serving meanwhile, so restoring that point also undoes its writes after it.
+Each file runs in one `BEGIN IMMEDIATE` transaction together with its record in the database's `_tako_migrations` table (`app`, `name`, `sha256`, `applied_at`), so a failing file leaves nothing behind and the files before it stay applied. Tako rejects transaction control in a migration, including `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, and `RELEASE`. Foreign keys are not enforced while a file runs, so it can rebuild a table that others reference, but `PRAGMA foreign_key_check` must pass before it commits. Migrations follow the same SQL restrictions as app queries and have a [five-minute limit per file](#limits-and-security).
 
-An applied migration must not change: a file whose contents differ from what was applied stops the deploy (or `tako dev`); restore it and put the change in a new file. A file that was applied and then deleted produces a warning. To squash old migrations once every database has them, replace them with one file that is safe to run again, numbered after them: databases that have the old files run it without changes, and new ones get their schema from it. A new file numbered below the latest applied one runs, with a warning. There are no down migrations; write a new migration that undoes the change, or [restore the point before it](#back-up-and-restore).
+An applied migration must not change: a file whose contents differ from what was applied stops the deploy (or `tako dev`); restore it and put the change in a new file. A file that was applied and then deleted produces a warning. To squash old migrations once every database has them, replace them with one file that is safe to run again, numbered after them: databases that have the old files run it without changes, and new ones get their schema from it. A new file numbered below the latest applied one runs, with a warning. To undo a change, write a new migration.
 
 History is kept per app: apps that share a database each track their own migrations, so both can have a `0001_initial.sql`. Prefer letting one app own a shared database's schema. Within one app, a database bound under two binding names takes its migrations from one folder: two folders with different files for the same database are an error.
 
 ## Develop locally
 
-`tako dev` and `tako run` serve bound databases from local files with the same protocol and SDK surface, so code does not change between development and production:
+`tako dev` and `tako run` use the same embedded Limebase engine and HTTP protocol as production. Each development binding uses an encrypted Limebase directory.
 
 ```text
-.tako/data/databases/<database-name>.sqlite
+.tako/data/databases/<database-name>.limebase
 ```
 
-Files are created on first use, and migrations are applied to them. Development uses `[envs.development].db` when it is set. Otherwise it binds every name used by any environment, taking the database from the first environment in name order, so most projects need no development bindings. To choose them yourself:
+Tako creates the directory and applies migrations on first use. Development uses `[envs.development].db` when it is set. Otherwise it binds every name used by any environment, taking the database from the first environment in name order, so most projects need no development bindings. To choose them yourself:
 
 ```toml
 [envs.development]
@@ -180,9 +180,9 @@ tako db status main --json
 tako db query main "SELECT count(*) FROM users" --json
 ```
 
-`status` reports the size, the app environments using the database on its server (`bindings`), those granted from other servers (`remote_grants`), and backup state: destination, when everything captured was last confirmed uploaded (`replicated_at_unix_secs`), the newest full snapshot, the last attempt, and the last error. Without a name it reports the databases this project uses in the selected network, including channel replay.
+`status` reports the size, the app environments using the database on its server (`bindings`), those granted from other servers (`remote_grants`), and the backup destination, last confirmed backup, and any backup error. Without a name it reports the databases this project uses in the selected network, including channel replay.
 
-`query` runs one SQL statement with a full-access connection. With `--json` it prints `columns`, `rows`, `affected_row_count`, and `truncated`. Results stop at 1,000 rows and 8 MiB; use `export` for more. Each statement commits on its own. Run multi-statement changes from a migration or an app script. Queries have the same SQL restrictions as apps.
+`query` runs one SQL statement with a full-access connection. With `--json` it prints `columns`, `rows`, `affected_row_count`, and `truncated`. Results stop at 1,000 rows and 8 MiB. Paginate larger queries or use a cursor in an app script. Each statement commits on its own. Run multi-statement changes from a migration or an app script. Queries have the same SQL restrictions as apps.
 
 ## Back up and restore
 
@@ -209,45 +209,48 @@ tako storage credentials private_backups --env production
 tako deploy --env production
 ```
 
-A deploy by a full client sends the destination and credentials to the database's server. Removing the backup storage and deploying stops backups. Moving to another storage starts a new history there, beginning with a full snapshot; the history in the earlier storage stays there (retention and `delete` reach only the current one), so remove `_tako/databases/<name>/` from it yourself once you no longer need it. A new database is not backed up until such a deploy. Without a backup storage, a lost server loses the database. Environments that bind the same database should use the same storage, since each full client's deploy sets it.
+A full client's deploy sends the destination and credentials to the database's server. Use the same storage in every environment that binds the database. Removing the destination and deploying stops backups. Without backup storage, losing the server loses the database.
 
-### Continuous backups
+### Check the latest backup
 
-The server backs the database up continuously, with an embedded port of [Litestream](https://litestream.io): every 10 seconds it captures the transactions committed since the last capture from SQLite's write-ahead log and uploads them. An idle database makes no requests. Losing the server loses at most the writes of the last few seconds, plus anything storage did not accept while it was failing.
+Every 10 seconds the server checks for changes to back up through Limebase. Tako also requests a backup before a deploy runs its release command. Run `backup` to update it now and `backups` to check the latest confirmed backup.
 
-- **Full snapshots** restore on their own. The server captures one when backups start (after the server starts, a restore, import, or reset, or a new destination), once a day while the database changes, and on demand with `tako db backup <name>`.
-- **Restore points** name a transaction: the state before a deploy's release command, before pending migrations, and before a restore, import, or reset replaces the database. Every full snapshot is a restore point too.
-- **Retention** keeps the last 7 days of history in full. Older history is removed, except for the full snapshots it keeps longer: all of those from the last 24 hours, and the newest of each of the last 7 days and of each of the last 4 weeks. A restore point is removed with the history it names.
+```bash
+tako db backup main
+tako db backups main --json
+```
 
-Uploads are encrypted with AES-256-GCM using the database's own key, which also authenticates each object's name, so an object cannot be swapped for another. The key is generated at `create` and kept in the encrypted network state, readable only by full clients, and on the database's server. Pages are compressed with LZ4. Objects are written under `_tako/databases/<name>/<generation>/` (`ltx/` for history, `points/` for restore points), where the generation is a random ID chosen at `create`, so a database created again under an earlier one's name never sees its backups. Segments over 1 GiB, such as the full snapshot of a large database, are uploaded in 64 MiB parts. A segment holds at most 64 GiB once compressed, the most one AES-GCM message encrypts, so a database whose compressed full snapshot is larger is not backed up: its status shows the error.
-
-When storage fails, the server keeps capturing on its own disk and retries with backoff, at most 15 minutes apart, uploading everything once storage accepts it again; `tako db status` shows the last error. Stopping or upgrading the server uploads what is left first, for up to 20 seconds, and the rest when it starts again. A database that changes all the time makes about 8,600 uploads a day and one full snapshot a day.
-
-Capture keeps two small control tables in the database, `_litestream_seq` and `_litestream_lock`. Leave them alone, and expect schema tools to list them.
+Only the latest confirmed backup is available for recovery. To keep a separate copy before a schema change, import, or reset, [export the database](#import-and-export) and secure the file.
 
 ### Restore
 
 ```bash
-tako db backups main
 tako db restore main
 ```
 
-`restore` recovers the latest uploaded backup on the database's current server. Pass `--server <server>` to recover it on another server. `backups` lists backup activity newest first. With `--json`, each entry includes `id`, `created_at_unix_secs`, `reason`, `full`, and `stored_bytes`.
+`restore` replaces the database on its current server with the latest confirmed backup. The restored database loses writes made after that backup. You cannot select an earlier revision or time. To recover on another server, pass [`--server <server>`](#recover-on-another-server).
 
-The server downloads the latest full snapshot and any later transactions. It verifies the restored file, pauses database requests, and swaps it in. During the swap, new requests get HTTP 503. In-flight requests have 30 seconds to finish before the restore is cancelled. The server keeps the replaced file locally as `previous.sqlite` until the next replacement and resumes backing up the restored database.
-
-Hosted channel replay uses this same backup destination and restore process. With no backup storage there is no backup. Restoring, importing or resetting a shared file affects all the apps that use it: their replay cursors reset and connected subscribers resync. It does not restore live presence or ephemeral messages. After moving its home, redeploy the affected environments with full access and have clients resync.
+Restoring, importing, or resetting a shared database affects every app using it, including [workflow runs](/workflows/#storage-and-multiple-servers) and [channel replay](/channels/#deploy-replay-storage). Replay cursors reset and connected subscribers resync. Backups exclude live presence and ephemeral messages.
 
 ### Import and export
 
+`tako db export` saves a consistent copy as a single Turso database file. Use a `.db` filename. The command refuses to overwrite an existing file.
+
 ```bash
-tako db export main ./main.sqlite
-tako db import main ./main.sqlite
+tako db export main ./main.db
 ```
 
-`export` downloads a consistent copy without pausing apps and refuses to overwrite an existing file. `import` replaces the database with a local SQLite file after verifying it on the server; when backups are configured, the current contents are backed up first and named with a restore point (reason `restore`). Only the main file is uploaded: stop writers and checkpoint the file (`PRAGMA wal_checkpoint(TRUNCATE)`) before importing a database that uses WAL. Imports are limited to 64 GiB. An import or export in progress is held by the server process, so a restart or upgrade of the server ends it; run the command again.
+**The exported file is unencrypted.** Anyone with the file can read the data. Restrict access to the file and protect it during transfer.
 
-To move an app from a SQLite file in its data directory, create a hosted database, copy the file to your machine during a write freeze, import it, bind the database, and deploy the code that uses `tako.db`.
+`tako db import` takes an unencrypted Turso file. The server validates it before replacing the entire destination database. The `.limebase` directories used by `tako dev` are live databases, so you cannot pass them to `import`.
+
+```bash
+tako db import main ./main.db
+```
+
+Imports are limited to 64 GiB. If the server restarts or upgrades during a transfer, run the command again.
+
+Keep application triggers and foreign keys off Tako’s channel and workflow tables. Import and restore reject triggers on the runtime tables Tako updates during replacement. They also reject the staged copy if a foreign key check fails after those updates.
 
 ### Recover on another server
 
@@ -256,15 +259,15 @@ tako db restore main --server edge-b
 tako deploy --env production
 ```
 
-Use the hosted database's name and the name of an enrolled replacement server. Tako creates `main` on `edge-b` from the latest upload and updates the network record to make `edge-b` its home. Keep the same database binding in `tako.toml`. The administrator running the command needs access to the backup store and the database key. Redeploy every app that binds the database to give it the new server and credentials.
+Use the hosted database's name and the name of an enrolled replacement server. Tako creates `main` on `edge-b` from the latest confirmed backup and updates the network record to make `edge-b` its home. Keep the same database binding in `tako.toml`. The administrator running the command needs access to the backup store and the database key. Redeploy every app that binds the database to give it the new server and credentials.
 
-When the old server is still running, its copy stays, and Tako stops its backups so it cannot prune the new copy's history. An old server that was unreachable during the move stops uploading on its own once it is back: the restore recorded `edge-b` as the database's holder in the backup storage. Until it notices, anything it still uploads stays apart from the new copy's history, which starts far above it, so a restore never mixes the two; once it notices, it stops capturing, also across restarts. The copy a move creates on `edge-b` uploads nothing until its restore has finished, so its empty file never becomes the latest state. Once every app is deployed, remove the old copy:
+The backup storage records which server owns the backup. An old server that reconnects checks this record and stops uploading. Once every app has been redeployed, remove the old copy if its server is reachable.
 
 ```bash
 tako db delete main --server edge-a
 ```
 
-That deletes only the copy on `edge-a`; the database, its network record, and its backups stay. If `edge-a` holds an earlier database of the same name instead (one deleted from the network while `edge-a` was unreachable), the command says so before deleting it, together with that database's backups. If the recovery itself fails, Tako removes the new copy on `edge-b` without touching the backups. If the move stops after the restore (for example, the network record could not be published), run the same command again: it finds its copy on `edge-b`, restores it again, and finishes the move. If that second restore fails, the copy on `edge-b` stays as it was, so the command can be run again. To abandon the move instead, remove that copy with `tako db delete main --server edge-b`, which gives the backups back to the copy the network still names; `tako db delete main` also removes such leftover copies from every reachable server of the network.
+This deletes the copy on `edge-a` and keeps the network record and backups for `main` on `edge-b`.
 
 ## Reset a database
 
@@ -273,7 +276,9 @@ tako db reset main
 tako db reset main --local
 ```
 
-`reset` replaces the database with an empty one that already has the project's migrations applied: they run on the new file before it replaces the old one, so apps never see the database without its schema, and a failing migration leaves it unchanged. On a server it pauses requests like a restore and, when backups are configured, first backs up the contents it replaces. It asks for confirmation (`--yes` skips it) and refuses a database the `production` environment binds unless `--force` is passed. With `--local` it empties the development file, which `tako dev` may keep serving, and applies the development migrations.
+`reset` replaces the database with an empty one after applying the project's migrations to it. A failing migration leaves the database unchanged. It asks for confirmation (`--yes` skips it) and refuses a database the `production` environment binds unless you pass `--force`. With `--local` it resets the development database and applies the development migrations.
+
+With backup storage configured, the server attempts a backup before an import or reset. If the backup fails, Tako warns you and continues. The next successful backup overwrites the previous one.
 
 ## Delete a database
 
@@ -281,26 +286,26 @@ tako db reset main --local
 tako db delete main
 ```
 
-`delete` (alias `rm`) removes the file from its server, its backups from its current backup storage, its records in the network state, and the database's bindings and `[db.<name>]` settings from `tako.toml`. It asks for confirmation; `--yes` skips it. A small `holder` marker stays under the database's prefix, so that a copy on a server the delete could not reach uploads nothing when it comes back. When backup storage cannot be reached the database is still deleted, and a warning names the prefix to remove by hand. Remove the code that uses the binding and deploy first: a deploy that still binds a deleted database fails. Apps on the database's server that still bind it block the delete. Grants to app environments on other servers are revoked, since they can outlive the deployments that used them; `delete` names those environments before asking to confirm. Imports and exports of the database still in progress end with it.
+`delete` (alias `rm`) removes the database directory from its server, its backups from its current backup storage, its records in the network state, and the database's bindings and `[db.<name>]` settings from `tako.toml`. It asks for confirmation; `--yes` skips it. A `holder` marker remains in storage to stop any unreachable copy from resuming uploads. When backup storage cannot be reached the database is still deleted, and a warning names the prefix to remove by hand. Remove the code that uses the binding and deploy first: a deploy that still binds a deleted database fails. Apps on the database's server that still bind it block the delete. Grants to app environments on other servers are revoked, since they can outlive the deployments that used them; `delete` names those environments before asking to confirm. Imports and exports of the database still in progress end with it.
 
 ## Apps on other servers
 
 An app on another server than its database's connects to its own server as usual. That server forwards the request over the network's private WireGuard transport to the database's server on port 9847, which the network firewall opens only to other servers. A full client's deploy grants the app environment the database on its server, and revokes grants the new release no longer uses only after its rollout succeeds, so the previous release keeps working until then; the grant comes with a key that the deploy hands to the app's servers, and forwarded requests must carry it, so other processes on a granted server cannot act for the environment. Tokens never leave the app's server. A deploy client keeps the bindings and keys a full client provisioned.
 
-Each remote query adds a private-network round trip, so place a database on the server where most of its traffic runs. The database is unavailable to every server while its home server is down; forwarded requests then fail with `502`. Writes are serialized on one server: there is no replication or failover.
+Each remote query adds a private-network round trip, so place a database on the server where most of its traffic runs. The database is unavailable to every server while its home server is down; forwarded requests then fail with `502`. There is no automatic failover.
 
 ## Limits and security
 
 - Each binding has its own random token. A token works only on the server that issued it and only for the databases its app environment binds. Binding tokens stay stable across deploys while a binding names the same database on the same server.
 - During a rolling deploy, the old and new release's bindings are both active, so old instances keep working until they drain. A release command receives temporary bindings that are revoked when it finishes.
-- SQL cannot reach other files or load code: `ATTACH` (including `VACUUM INTO '<path>'` and attachments named at run time), `load_extension`, and `fts3_tokenizer` are refused. Plain `VACUUM` works.
-- Reading any `PRAGMA` is allowed. Connection settings such as `foreign_keys` and `defer_foreign_keys` can be changed, as can `user_version`, `application_id`, and `auto_vacuum`. Other writes, such as `journal_mode` or `synchronous`, are refused: Tako runs WAL with `synchronous = FULL`.
-- `foreign_keys` is on for every connection. A statement may take at most 30 seconds to prepare and run, and the statements of one `sequence` (such as `executeMultiple`) share that limit; a statement waits up to 5 seconds for the write lock. A migration file's statements may run for 5 minutes together and wait up to 30 seconds for the write lock. Interactive transactions idle for 10 seconds are rolled back.
+- Limebase rejects `ATTACH`, `VACUUM` (including `VACUUM INTO`), extension loading, and creation of temporary or virtual tables.
+- Limebase allows selected inspection queries such as `PRAGMA table_info(users)` and `PRAGMA foreign_key_check`. Clients can set `foreign_keys`, `user_version`, and `auto_vacuum`.
+- Each connection starts with `foreign_keys` enabled. A statement may take at most 30 seconds to prepare and run, and the statements of one `sequence` (such as `executeMultiple`) share that limit. A migration file's statements may run for 5 minutes together. Interactive transactions idle for 10 seconds are rolled back.
 - Requests are limited to 32 MiB and 65,536 statements and batch steps, and a request's body must arrive within 30 seconds (otherwise `408`); a request that waits 30 seconds for one of the database's 32 request slots, or for room in the server's 256 MiB of buffered requests and cursor output, gets `503`, as does a pipeline whose results find no room left in that buffer (results stay counted until the response is sent); a connection that sends no request for 30 seconds, or stops reading its response for 30 seconds, is closed, and all the container SQL sockets on a server share a limit of 1,024 connections; responses are limited to 64 MiB, counted as encoded JSON, including column names and error messages; a single string, blob, or row is limited to 64 MiB, also on the cursor endpoint. Use a cursor (`@tursodatabase/serverless` `iterate`) or pagination for larger results.
 - SDK-enabled HTTP containers, workflow workers and release hooks receive SQL bindings. In [Compose](/docker-compose/), only services with `x-tako.sdk: true` receive the group’s bindings.
 - Rebuild with the current JavaScript, Go or Rust SDK for container SQL support. It gives libSQL drivers a loopback URL inside the container and forwards HTTP through `/run/tako/db.sock`. Read the URL and token from the SDK on each process start. Tako checks both the deployment and the binding token on each request.
 - A deploy client cannot change an environment's database bindings; a full client must deploy the change.
-- Managing databases (`create`, `status`, `query`, `backup`, `backups`, `restore`, `import`, `export`, `reset`, `delete`) requires full access. Every member that may deploy can read where databases live (`list` and deploys), record the restore point before their own release, and apply their own app's migrations; backup keys are readable only by full clients.
+- Managing databases (`create`, `status`, `query`, `backup`, `backups`, `restore`, `import`, `export`, `reset`, `delete`) requires full access. Members with deploy access can resolve database names, request backups before release commands, and apply their own app's migrations. Only full clients can read backup keys.
 - `create` refuses a name the network already has, including a KV store's. When two clients create the same name at the same moment, one record wins; the other create undoes itself when it sees the winner, and otherwise leaves an unused copy on its server that `tako db delete <name> --server <server>` removes.
 
 ## Verify
@@ -308,5 +313,5 @@ Each remote query adds a private-network round trip, so place a database on the 
 1. Run `tako db status <name> --json` and confirm the server, `bindings` or `remote_grants`, and that `backup.replicated_at_unix_secs` is recent and `backup.last_error` is empty.
 2. Run `tako db migration list` and confirm nothing is pending after a deploy.
 3. Run `tako db query <name> "SELECT count(*) FROM <table>" --json` to check known rows.
-4. Run `tako db backups <name> --json` and check the timestamps and reasons of recent backups.
+4. Run `tako db backups <name> --json` and check the latest confirmed backup.
 5. Practice recovering a staging database on a replacement server with `tako db restore <name> --server <server>`. Redeploy the app and verify known records.

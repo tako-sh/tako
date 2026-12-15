@@ -1,5 +1,4 @@
-//! Importing a local SQLite file (or KV export) into a database, and
-//! exporting a copy.
+//! Transfer unencrypted Turso database files for SQL and Tako exports for KV.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -13,8 +12,6 @@ use tako_core::{Command, DATABASE_TRANSFER_CHUNK_BYTES, DatabaseEngine, Database
 use super::target::Home;
 use crate::management_http::ManagementClient;
 use crate::output;
-
-const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
 async fn send<T: DeserializeOwned>(
     client: &mut ManagementClient,
@@ -48,25 +45,14 @@ pub(crate) async fn import(
     file: &Path,
     engine: DatabaseEngine,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    match engine {
-        DatabaseEngine::Sqlite => {
-            let mut header = [0u8; 16];
-            std::fs::File::open(file)
-                .and_then(|mut f| f.read_exact(&mut header))
-                .map_err(|e| format!("Read {}: {e}", file.display()))?;
-            if &header != SQLITE_HEADER {
-                return Err(format!("{} is not a SQLite database file.", file.display()).into());
-            }
-        }
-        DatabaseEngine::Kv => {
-            // Checked here too, so a wrong file fails before the upload.
-            let path = file.to_path_buf();
-            tokio::task::spawn_blocking(move || {
-                tako_kv::export::Reader::open(&path).and_then(|reader| reader.check())
-            })
-            .await?
-            .map_err(|e| format!("{} is not a Tako KV export: {e}", file.display()))?;
-        }
+    // Limebase validates SQL files on the server during import.
+    if engine == DatabaseEngine::Kv {
+        let path = file.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            tako_kv::export::Reader::open(&path).and_then(|reader| reader.check())
+        })
+        .await?
+        .map_err(|e| format!("{} is not a Tako KV export: {e}", file.display()))?;
     }
     let path = file.to_path_buf();
     let (sha256, size) = tokio::task::spawn_blocking(move || sha256_file(&path)).await??;
@@ -123,15 +109,13 @@ pub(crate) async fn import(
         },
     )
     .await?;
-    for warning in response["warnings"].as_array().into_iter().flatten() {
-        if let Some(warning) = warning.as_str() {
-            output::warning(warning);
-        }
-    }
+    super::print_warnings(&response);
     if output::is_json() {
-        return output::json_result(
-            serde_json::json!({"ok": true, "command": super::command_name(engine), "imported": {"database": name, "size_bytes": size, "sha256": sha256}}),
-        );
+        let result = serde_json::json!({
+            "ok": true, "command": super::command_name(engine),
+            "imported": {"database": name, "size_bytes": size, "sha256": sha256}
+        });
+        return output::json_result(super::replacement_result(result, &response));
     }
     Ok(())
 }
@@ -145,8 +129,8 @@ pub(crate) async fn export(
     if file.exists() {
         return Err(format!("{} already exists.", file.display()).into());
     }
-    // A new, uniquely named file next to the destination, removed unless the
-    // export completes; nothing that already exists is touched.
+    // SQL exports are unencrypted. Publish the temporary file with its
+    // private permissions intact only after the checksum matches.
     let directory = match file.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -228,6 +212,14 @@ pub(crate) async fn export(
         },
     )
     .await?;
+    if engine.is_sql() {
+        let message = "Keep this file private. The exported Turso database is unencrypted.";
+        if output::is_pretty() {
+            output::warning(message);
+        } else {
+            tracing::warn!("{message}");
+        }
+    }
     if output::is_json() {
         return output::json_result(serde_json::json!({
             "ok": true, "command": super::command_name(engine),

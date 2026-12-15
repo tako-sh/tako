@@ -141,7 +141,7 @@ bootstrap, and readiness pipes. See
 
 ## Databases
 
-Tako-hosted SQLite databases are created with `tako db create <name>`
+Tako-hosted Limebase (Turso) databases are created with `tako db create <name>`
 (administrator permission), bound in `[envs.<env>].db`, and served over
 the libSQL HTTP protocol next to the app. `tako::db("main")` returns
 `Option<tako::Db>` with `url()` and `auth_token()`; `Debug` redacts the
@@ -154,7 +154,7 @@ let main = tako::db("main").expect("a database bound as main");
 
 Tako tests the JavaScript drivers; use a Rust client that speaks Hrana over
 HTTP with JSON. `tako dev` and `tako run` serve bindings from
-`.tako/data/databases/<database>.sqlite`. Put SQL migrations in `migrations/`
+`.tako/data/databases/<database>.limebase`. Put SQL migrations in `migrations/`
 (`migrations/<binding>/` for several bindings); Tako applies pending ones on
 deploy, in `tako dev`, and in `tako run`. Run a custom migration tool
 as a release hook with temporary credentials. Use the current SDK in production.
@@ -204,9 +204,10 @@ transactions: concurrent read-modify-write of one key can lose an update.
 
 An environment's `db` and `kv` share one set of binding names, and
 store names share the network's namespace with databases. Every write is on
-disk before it is acknowledged, and stores are backed up like databases
-(`[envs.<env>].backup.storage` or `[kv.<name>].backup`;
-`tako kv backup|backups|restore|export|import`). `tako dev` and `tako run`
+disk before it is acknowledged, and stores support encrypted Limebase backups
+(`[envs.<env>].backup.storage` or `[kv.<name>].backup`).
+`tako kv restore <store>` recovers only the latest confirmed backup. KV imports
+and exports use portable redb files. `tako dev` and `tako run`
 serve bindings from `.tako/data/kv/<store>/` through their internal
 sockets. SDK-enabled containers reach KV over the deployment’s private
 internal socket. In Compose, set `x-tako.sdk: true` on each service that needs
@@ -330,7 +331,7 @@ External writers must invalidate explicitly; Tako does not inspect database
 dependencies. Publication errors do not roll back or retry the database write;
 use an app outbox for durable commit-and-notify. Params are capped at 16 KiB and
 read responses at 1 MiB. Invalidations use the environment's channel replay
-database (a Tako-hosted SQLite database), so they reach every server of the
+database (a Tako-hosted Limebase database), so they reach every server of the
 network. Because `Cargo.toml` depends on the `tako` crate, a deploy without
 `[envs.<env>.channels].db` uses a generated `channels-<slug>-<hash>` database,
 created automatically on a network with exactly one trusted server; on a larger

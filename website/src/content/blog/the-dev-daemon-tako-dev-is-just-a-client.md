@@ -20,7 +20,7 @@ When you run `tako dev`, the CLI does almost nothing interesting. It checks that
 | Routing             | Host-header proxy          | —                               |
 | DNS for `*.test`    | Local resolver on `:53535` | —                               |
 | Log persistence     | Shared per-app stream      | —                               |
-| Registry            | SQLite at `dev-server.db`  | —                               |
+| Registry            | redb at `dev-server.redb`  | —                               |
 | Header + log render | —                          | Pretty-print stream to terminal |
 | Keystrokes          | —                          | Send `restart`/`stop` to daemon |
 
@@ -30,7 +30,7 @@ direction: right
 cli1: tako dev (terminal A) {style.fill: "#9BC4B6"}
 cli2: tako dev (terminal B) {style.fill: "#9BC4B6"}
 daemon: Dev Daemon {style.fill: "#E88783"}
-db: SQLite registry {style.fill: "#FFF9F4"; style.stroke: "#2F2A44"}
+db: redb registry {style.fill: "#FFF9F4"; style.stroke: "#2F2A44"}
 log: shared log stream {style.fill: "#FFF9F4"; style.stroke: "#2F2A44"}
 app: Your App {shape: hexagon}
 

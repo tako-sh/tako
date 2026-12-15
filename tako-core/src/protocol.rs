@@ -303,6 +303,8 @@ pub enum Command {
         /// Private S3 storage that receives snapshots.
         #[serde(default)]
         backup: Option<StorageBinding>,
+        /// A move creates an empty copy that must not publish until restored.
+        recovery: bool,
     },
 
     /// Delete a database hosted on this server. Refused while bound. Its
@@ -329,6 +331,10 @@ pub enum Command {
     ConfigureDatabaseBackup {
         name: String,
         backup: Option<StorageBinding>,
+        /// Only when resuming a move. Guard this generation against publishing
+        /// before applying the recovery destination.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery_generation: Option<String>,
     },
 
     /// Let an app environment running on other servers use databases hosted
@@ -344,8 +350,7 @@ pub enum Command {
         keep_existing: bool,
     },
 
-    /// Record a restore point now: a full image for `manual` and
-    /// `scheduled`, otherwise a named transaction of the continuous backup.
+    /// Confirm a Limebase backup.
     /// `app` names the app environment that asks (before its release
     /// command), which must use the database.
     SnapshotDatabase {
@@ -355,10 +360,10 @@ pub enum Command {
         app: Option<String>,
     },
 
-    /// List a database's restore points.
+    /// List the latest confirmed backup.
     ListDatabaseSnapshots { name: String },
 
-    /// Replace a database with the selected backup. The key is needed when
+    /// Restore the latest confirmed Limebase backup. The key is needed when
     /// a replacement server does not already have it.
     RestoreDatabase {
         name: String,
@@ -375,8 +380,8 @@ pub enum Command {
     /// socket's `Kv` does: the value's JSON text or null.
     QueryKv { name: String, request: KvRequest },
 
-    /// Apply an app's SQL migrations: each pending file in order, once,
-    /// after a snapshot when any are pending. Replies with a
+    /// Apply each pending SQL migration in order, once, after requesting
+    /// a backup when one is configured. Replies with a
     /// `DatabaseMigrationReport`. `app` names the app environment that asks
     /// (a deployer), which must use the database and own the migrations;
     /// administrators send none.
@@ -393,8 +398,8 @@ pub enum Command {
         app: Option<String>,
     },
 
-    /// Replace a database with an empty one, after a snapshot of its
-    /// contents when backups are configured. `migrations` (of `owner`) are
+    /// Replace a database with an empty one, attempting a backup first
+    /// when configured. `migrations` (of `owner`) are
     /// applied to the empty database before it replaces the old one, so
     /// apps never see it without its schema, and a failing migration
     /// leaves the old one in place.
@@ -406,7 +411,8 @@ pub enum Command {
         migrations: Vec<DatabaseMigration>,
     },
 
-    /// Start replacing a database with an uploaded SQLite file.
+    /// Start an upload of an unencrypted Turso database file for SQL or
+    /// a Tako KV export for a key-value store. The checksum covers all bytes.
     BeginDatabaseImport {
         name: String,
         size_bytes: u64,
@@ -422,9 +428,11 @@ pub enum Command {
     },
 
     /// Verify a completed upload and replace the database with it.
+    /// For SQL, Limebase validates the file during import on the server.
     FinishDatabaseImport { name: String, upload_id: String },
 
-    /// Write a consistent copy of a database for download.
+    /// Prepare a consistent export for download. For SQL, Limebase dumps
+    /// an unencrypted Turso database file. Keep this file private.
     BeginDatabaseExport { name: String },
 
     /// Read one chunk of an export.
@@ -1128,22 +1136,6 @@ impl Default for SslBinding {
             cloudflare_api_token: None,
         }
     }
-}
-
-/// A key that encrypts a hosted database's snapshot files.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackupKeyBinding {
-    pub id: String,
-    pub key_base64: String,
-}
-
-/// How a snapshot file was encrypted, as its manifest records it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BackupEncryptionInfo {
-    pub algorithm: String,
-    pub key_id: String,
-    pub nonce_base64: String,
-    pub tag_base64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

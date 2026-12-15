@@ -83,7 +83,7 @@ pub struct RegisterAppRequest {
     pub images: Box<tako_images::ImagesConfig>,
     #[serde(default)]
     pub storages: std::collections::HashMap<String, tako_core::StorageBinding>,
-    /// Database bindings: binding name → local SQLite file the daemon serves.
+    /// Database bindings: binding name → local SQL database directory the daemon serves.
     #[serde(default)]
     pub databases: std::collections::HashMap<String, String>,
     /// KV store bindings: binding name → local store file the daemon serves.

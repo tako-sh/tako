@@ -80,6 +80,9 @@ async fn plain_app_can_register_when_internal_socket_startup_fails() {
     h.await.unwrap().unwrap();
 }
 
+// Workflow tests share a process-wide store resolver and database keyed by
+// app name. Each test needs its own name so unregistering one cannot remove
+// another test's store while its runtime is restarting.
 #[tokio::test]
 async fn register_app_starts_workflow_engine_when_worker_command_provided() {
     // Project layout: workflows/ + a fake worker entrypoint + fake bun.
@@ -127,13 +130,14 @@ async fn register_app_starts_workflow_engine_when_worker_command_provided() {
     let mut lines = BufReader::new(r).lines();
 
     let config_path = proj.path().join("tako.toml").to_string_lossy().to_string();
+    let app_name = "wf-start";
     let req = serde_json::json!({
         "type": "RegisterApp",
-        "app_namespace": "wf-app", "environment": "development", "config_file": config_path,
+        "app_namespace": app_name, "environment": "development", "config_file": config_path,
         "config_path": config_path,
         "project_dir": proj.path().to_string_lossy(),
-        "app_name": "wf-app",
-        "hosts": ["wf-app.test"],
+        "app_name": app_name,
+        "hosts": [format!("{app_name}.test")],
         "command": ["node", "index.js"],
         "env": {},
         "worker_command": ["true"],
@@ -146,7 +150,7 @@ async fn register_app_starts_workflow_engine_when_worker_command_provided() {
     let reg: Response = serde_json::from_str(&reg_line).unwrap();
     assert!(matches!(reg, Response::AppRegistered { .. }));
 
-    assert!(workflows.has("wf-app"));
+    assert!(workflows.has(app_name));
     assert_eq!(
         state
             .lock()
@@ -207,13 +211,14 @@ async fn restart_app_reconfigures_workflow_runtime_when_worker_command_registere
     let mut lines = BufReader::new(r).lines();
 
     let config_path = proj.path().join("tako.toml").to_string_lossy().to_string();
+    let app_name = "wf-restart";
     let req = serde_json::json!({
         "type": "RegisterApp",
-        "app_namespace": "wf-app", "environment": "development", "config_file": config_path,
+        "app_namespace": app_name, "environment": "development", "config_file": config_path,
         "config_path": config_path,
         "project_dir": proj.path().to_string_lossy(),
-        "app_name": "wf-app",
-        "hosts": ["wf-app.test"],
+        "app_name": app_name,
+        "hosts": [format!("{app_name}.test")],
         "command": ["true"],
         "env": {},
         "worker_command": ["true"],
@@ -225,7 +230,7 @@ async fn restart_app_reconfigures_workflow_runtime_when_worker_command_registere
     let reg: Response = serde_json::from_str(&reg_line).unwrap();
     assert!(matches!(reg, Response::AppRegistered { .. }));
 
-    let first = workflows.supervisor_for("wf-app").unwrap();
+    let first = workflows.supervisor_for(app_name).unwrap();
 
     let req = serde_json::json!({
         "type": "RestartApp",
@@ -238,7 +243,7 @@ async fn restart_app_reconfigures_workflow_runtime_when_worker_command_registere
     let restart: Response = serde_json::from_str(&restart_line).unwrap();
     assert!(matches!(restart, Response::AppRestarting { .. }));
 
-    let second = workflows.supervisor_for("wf-app").unwrap();
+    let second = workflows.supervisor_for(app_name).unwrap();
     assert!(!Arc::ptr_eq(&first, &second));
 
     drop(w);
@@ -285,13 +290,14 @@ async fn register_app_without_worker_command_stops_existing_workflow_runtime() {
     let mut lines = BufReader::new(r).lines();
     let config_path = proj.path().join("tako.toml").to_string_lossy().to_string();
 
+    let app_name = "wf-remove-worker";
     let req = serde_json::json!({
         "type": "RegisterApp",
-        "app_namespace": "wf-app", "environment": "development", "config_file": config_path,
+        "app_namespace": app_name, "environment": "development", "config_file": config_path,
         "config_path": config_path,
         "project_dir": proj.path().to_string_lossy(),
-        "app_name": "wf-app",
-        "hosts": ["wf-app.test"],
+        "app_name": app_name,
+        "hosts": [format!("{app_name}.test")],
         "command": ["true"],
         "env": {},
         "worker_command": ["true"],
@@ -301,15 +307,15 @@ async fn register_app_without_worker_command_stops_existing_workflow_runtime() {
     let reg_line = lines.next_line().await.unwrap().unwrap();
     let reg: Response = serde_json::from_str(&reg_line).unwrap();
     assert!(matches!(reg, Response::AppRegistered { .. }));
-    assert!(workflows.has("wf-app"));
+    assert!(workflows.has(app_name));
 
     let req = serde_json::json!({
         "type": "RegisterApp",
-        "app_namespace": "wf-app", "environment": "development", "config_file": config_path,
+        "app_namespace": app_name, "environment": "development", "config_file": config_path,
         "config_path": config_path,
         "project_dir": proj.path().to_string_lossy(),
-        "app_name": "wf-app",
-        "hosts": ["wf-app.test"],
+        "app_name": app_name,
+        "hosts": [format!("{app_name}.test")],
         "command": ["true"],
         "env": {},
     });
@@ -318,7 +324,7 @@ async fn register_app_without_worker_command_stops_existing_workflow_runtime() {
     let reg_line = lines.next_line().await.unwrap().unwrap();
     let reg: Response = serde_json::from_str(&reg_line).unwrap();
     assert!(matches!(reg, Response::AppRegistered { .. }));
-    assert!(!workflows.has("wf-app"));
+    assert!(!workflows.has(app_name));
 
     drop(w);
     h.await.unwrap().unwrap();
@@ -430,13 +436,14 @@ async fn unregister_app_stops_workflow_runtime() {
     let mut lines = BufReader::new(r).lines();
     let config_path = proj.path().join("tako.toml").to_string_lossy().to_string();
 
+    let app_name = "wf-unregister";
     let req = serde_json::json!({
         "type": "RegisterApp",
-        "app_namespace": "wf-app", "environment": "development", "config_file": config_path,
+        "app_namespace": app_name, "environment": "development", "config_file": config_path,
         "config_path": config_path,
         "project_dir": proj.path().to_string_lossy(),
-        "app_name": "wf-app",
-        "hosts": ["wf-app.test"],
+        "app_name": app_name,
+        "hosts": [format!("{app_name}.test")],
         "command": ["true"],
         "env": {},
         "worker_command": ["true"],
@@ -446,7 +453,7 @@ async fn unregister_app_stops_workflow_runtime() {
     let reg_line = lines.next_line().await.unwrap().unwrap();
     let reg: Response = serde_json::from_str(&reg_line).unwrap();
     assert!(matches!(reg, Response::AppRegistered { .. }));
-    assert!(workflows.has("wf-app"));
+    assert!(workflows.has(app_name));
 
     let req = serde_json::json!({
         "type": "UnregisterApp",
@@ -457,7 +464,7 @@ async fn unregister_app_stops_workflow_runtime() {
     let unregister_line = lines.next_line().await.unwrap().unwrap();
     let unregister: Response = serde_json::from_str(&unregister_line).unwrap();
     assert!(matches!(unregister, Response::AppUnregistered { .. }));
-    assert!(!workflows.has("wf-app"));
+    assert!(!workflows.has(app_name));
 
     drop(w);
     h.await.unwrap().unwrap();
@@ -860,7 +867,7 @@ async fn unregister_app_kills_running_process() {
 }
 
 #[test]
-fn variant_persisted_in_sqlite() {
+fn variant_persists_in_the_registration_store() {
     let (state, _tmp) = test_state();
     let s = state.lock().unwrap();
     let db = s.db.as_ref().unwrap();

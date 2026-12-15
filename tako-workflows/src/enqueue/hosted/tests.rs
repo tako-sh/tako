@@ -356,7 +356,7 @@ fn a_worker_whose_run_was_reclaimed_can_no_longer_write_it() {
 }
 
 /// A failing statement rolls back its whole operation, and errors carry
-/// SQLite's error name, never SQL or app data. An unreachable database is
+/// the database error code, never SQL or app data. An unreachable database is
 /// retryable.
 #[test]
 fn failures_roll_back_whole_operations_without_leaking_app_data() {

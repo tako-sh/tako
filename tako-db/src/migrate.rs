@@ -8,7 +8,7 @@
 //! trace and the files before it stay applied.
 //!
 //! Foreign keys are not enforced while a file runs, so it can rebuild a
-//! table that others reference (https://sqlite.org/lang_altertable.html);
+//! table that others reference.
 //! `PRAGMA foreign_key_check` must pass before the file commits.
 
 use std::collections::BTreeMap;
@@ -239,7 +239,7 @@ pub(crate) fn run(
                 return Err(failure(
                     &report,
                     format!(
-                        "Migration `{}` controls its own transaction. Remove BEGIN, COMMIT, END, and ROLLBACK from it: each migration already runs in one.",
+                        "Migration `{}` controls its own transaction. Remove BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT, and RELEASE from it: each migration already runs in one.",
                         migration.name
                     ),
                 ));
@@ -340,10 +340,9 @@ fn foreign_key_violations(conn: &mut Connection) -> Result<Option<String>, crate
     }))
 }
 
-/// Applies migrations to a database file directly, creating the file when it
-/// does not exist. For local databases (`tako dev`, `tako run`); hosted
-/// databases go through [`crate::DatabaseHost::migrate`]. A dry run creates
-/// nothing: without a file, every migration is pending.
+/// Applies migrations to the local database for `tako dev` or `tako run`.
+/// A dry run reports all migrations as pending if the database is missing.
+/// Other runs create it as needed. Hosted databases use [`crate::DatabaseHost::migrate`].
 pub fn migrate_file(
     path: &Path,
     app: &str,

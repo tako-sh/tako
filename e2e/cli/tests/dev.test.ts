@@ -4,7 +4,7 @@
  */
 import { describe, test, expect } from "bun:test";
 import {
-  existsSync,
+  statSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -633,7 +633,8 @@ export default async function fetch(request: Request) {
       expect(read.status).toBe(200);
       const body = (await read.json()) as { data: { messages: { message: string }[] } };
       expect(body.data.messages.map((row) => row.message)).toContain(message);
-      expect(existsSync(join(pd, ".tako", "data", "databases", "messages.sqlite"))).toBe(true);
+      const database = join(pd, ".tako", "data", "databases", "messages.limebase");
+      expect(statSync(database).isDirectory()).toBe(true);
     } finally {
       try {
         process.kill(proc.pid, "SIGKILL");

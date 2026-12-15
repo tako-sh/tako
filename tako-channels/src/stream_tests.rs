@@ -572,11 +572,11 @@ fn refuses_new_streams_beyond_the_app_limit_without_breaking_existing_ones() {
 
 #[test]
 fn maintenance_work_per_tick_is_bounded() {
-    const STREAMS: i64 = 5_000;
-    const PER_TICK: i64 = 4_096;
+    const STREAMS: i64 = 768;
+    const PER_TICK: i64 = 512;
     let db = TestDb::start();
     let store = db.without_maintenance();
-    // Thousands of streams with one expired message each, inserted directly:
+    // More than one tick of streams with one expired message each, inserted directly:
     // the triggers keep heads and counters as appends would.
     db.execute(&format!(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {STREAMS})

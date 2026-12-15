@@ -635,7 +635,7 @@ mod tests {
     fn database_administration_requires_server_administrator_permission() {
         let id = "shop";
         for command in [
-            json!({"command":"create_database","name":id,"generation":"0123456789abcdef0123456789abcdef","backup_key_base64":"a2V5"}),
+            json!({"command":"create_database","name":id,"recovery":false,"generation":"0123456789abcdef0123456789abcdef","backup_key_base64":"a2V5"}),
             json!({"command":"delete_database","name":id}),
             json!({"command":"database_status"}),
             json!({"command":"configure_database_backup","name":id,"backup":null}),
@@ -697,7 +697,7 @@ mod tests {
             name: name.into(),
             server: "edge".into(),
             peer_key: None,
-            engine: tako_core::DatabaseEngine::Sqlite,
+            engine: tako_core::DatabaseEngine::Sql,
         };
         f.databases.insert("main".into(), binding("shop"));
         f.databases
@@ -737,7 +737,7 @@ mod tests {
                 name: "shop".into(),
                 server: "edge".into(),
                 peer_key: None,
-                engine: tako_core::DatabaseEngine::Sqlite,
+                engine: tako_core::DatabaseEngine::Sql,
             },
         );
         let databases = |command: &Command| match command {
@@ -770,7 +770,7 @@ mod tests {
                 name: "shop".into(),
                 server: "edge".into(),
                 peer_key: Some("issued-by-edge".into()),
-                engine: tako_core::DatabaseEngine::Sqlite,
+                engine: tako_core::DatabaseEngine::Sql,
             },
         );
         // Deployers without administration never see peer keys.

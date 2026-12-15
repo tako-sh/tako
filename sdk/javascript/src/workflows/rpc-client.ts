@@ -3,8 +3,8 @@
  *
  * Runs in the HTTP app process (for workflow `.enqueue()` and
  * `workflowsEngine.signal()`) and in the worker process (for claim, heartbeat,
- * saveStep, complete, cancel, fail, defer, waitForEvent). The SDK never
- * touches SQLite — tako-server owns the queue file; everything reaches it
+ * saveStep, complete, cancel, fail, defer, waitForEvent). tako-server owns
+ * the Limebase workflow queue. All requests reach it
  * via the shared internal unix socket at `TAKO_INTERNAL_SOCKET`.
  *
  * Every command carries the app name (from `TAKO_APP_NAME`), so one
