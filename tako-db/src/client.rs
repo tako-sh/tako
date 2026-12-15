@@ -290,6 +290,10 @@ mod tests {
         .unwrap();
         let statements = [Statement::new("SELECT 1", vec![])];
         let error = client.batch(&statements).unwrap_err();
+        assert!(
+            matches!(&error, ClientError::Statement { code } if code == "SQLITE_BUSY"),
+            "{error:?}"
+        );
         assert!(error.is_unavailable(), "{error:?}");
 
         drop(previous);

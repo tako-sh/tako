@@ -1,19 +1,18 @@
 use super::*;
 
 #[test]
-fn restore_database_requires_an_explicit_target() {
-    for target in [
-        serde_json::json!("latest"),
-        serde_json::json!({"snapshot":"17"}),
+fn restore_database_requires_the_latest_target() {
+    let wire = serde_json::json!({"command":"restore_database","name":"shop","target":"latest"});
+    let command: Command = serde_json::from_value(wire).unwrap();
+    assert_eq!(serde_json::to_value(command).unwrap()["target"], "latest");
+
+    for invalid in [
+        serde_json::json!({"command":"restore_database","name":"shop"}),
+        serde_json::json!({"command":"restore_database","name":"shop","target":{"snapshot":"17"}}),
+        serde_json::json!({"command":"restore_database","name":"shop","at_unix_ms":123456}),
     ] {
-        let wire = serde_json::json!({"command":"restore_database","name":"shop","target":target});
-        let command: Command = serde_json::from_value(wire.clone()).unwrap();
-        let serialized = serde_json::to_value(command).unwrap();
-        assert_eq!(serialized["target"], wire["target"]);
+        assert!(serde_json::from_value::<Command>(invalid).is_err());
     }
-    let obsolete =
-        serde_json::json!({"command":"restore_database","name":"shop","at_unix_ms":123456});
-    assert!(serde_json::from_value::<Command>(obsolete).is_err());
 }
 
 #[test]
