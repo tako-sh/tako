@@ -160,6 +160,11 @@ fn malformed_or_untrusted_options_are_rejected() {
         assert!(Spec::try_from(app).is_err());
     };
     reject(|s| s.limits.memory = Some("18446744073709551615g".into()));
+    reject(|s| s.limits.shm_size = Some("512oops".into()));
+    reject(|s| s.limits.oom_score_adj = Some("1001".into()));
+    reject(|s| s.log_bytes = Some(u64::MAX));
+    reject(|s| s.workdir = Some("relative".into()));
+    reject(|s| s.stop_signal = Some("SIGUNKNOWN".into()));
     reject(|s| s.limits.cpus = Some("NaN".into()));
     reject(|s| s.cap_drop.push("SETUUD".into()));
     reject(|s| {

@@ -273,8 +273,27 @@ impl TryFrom<service::Service> for Spec {
         }
         let limits = service.limits;
         let health = service.health;
-        if service.umask.is_some_and(|v| v > 0o777) || service.log_bytes == Some(0) {
+        // Check launch settings while Compose can still reject the whole plan
+        // before stopping any of its current services.
+        if service.umask.is_some_and(|v| v > 0o777)
+            || service
+                .log_bytes
+                .is_some_and(|n| n == 0 || n > i64::MAX as u64)
+        {
             return Err("Invalid umask or log size".into());
+        }
+        if let Some(signal) = &service.stop_signal {
+            crate::task::stop_signal(signal).map_err(|e| e.to_string())?;
+        }
+        if service
+            .workdir
+            .as_ref()
+            .is_some_and(|dir| !dir.is_empty() && !dir.starts_with('/'))
+        {
+            return Err("Invalid container working directory".into());
+        }
+        if let Some(size) = &limits.shm_size {
+            limits::bytes(size)?;
         }
         if let Some(command) = &health.command
             && (command.is_empty() || command.iter().any(|v| v.contains('\0')))
@@ -347,6 +366,7 @@ impl TryFrom<service::Service> for Spec {
             }
         }
         check_targets(&spec)?;
+        limits::oom_score(&spec)?;
         limits::resources(&spec)?;
         Ok(spec)
     }
