@@ -407,7 +407,8 @@ fn install_server_script_installs_and_verifies_runtime_dependencies() {
     assert!(script.contains("verify_tako_server_runtime_deps"));
     assert!(script.contains("missing_runtime_libraries /usr/local/bin/tako-server"));
     assert!(script.contains("install_oci_runtime"));
-    assert!(script.contains("crun slirp4netns skopeo bwrap newuidmap newgidmap"));
+    assert!(script.contains("crun slirp4netns bwrap newuidmap newgidmap"));
+    assert!(script.contains(r#"if [ "$TAKO_REGISTRY_PULLS" = 1 ] && ! skopeo_installed"#));
     assert!(script.contains("for helper in netavark aardvark-dns"));
     assert!(script.contains("verify_oci_subids"));
     assert!(script.contains("install_umoci"));
