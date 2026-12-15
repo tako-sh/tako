@@ -66,9 +66,27 @@ For example, Rust's prepared app-ready median gain fell from 3.24× to 2.80×.
 | Go repeat | Wake to ready | 7.838 / 15.460 / 24.805 | 4.170 / 8.792 / 18.692 | 1.88× |
 | Go repeat | Wake to HTTP | 8.249 / 16.400 / 26.281 | 4.554 / 9.585 / 20.581 | 1.81× |
 
+### Repeat with the updated SDK
+
+After merging master at `517bdc91`, I reran all four paths with the
+[updated SDK](../results/launcher-sdk-repeat.jsonl.gz) and the fixture
+feature of the integrated runtime. The same shared host also ran workspace
+tests during this series. Keep the comparison within this run. Each path
+completed another 1,000 starts after 16 warmups. Idle resident PSS was
+1,394 KiB. The launcher built with fixtures had SHA-256
+`df510ff9efeef4e1e2657270a9cad80ae93304e9dd044095eee10de50e59380b`.
+
+| Clock | crun | Rust resident | p50 speedup |
+| --- | ---: | ---: | ---: |
+| Launch | 7.079 / 16.119 / 25.519 | 2.300 / 6.849 / 11.767 | 3.08× |
+| App ready | 13.439 / 27.931 / 47.073 | 8.406 / 18.489 / 28.396 | 1.60× |
+| First HTTP | 14.402 / 30.505 / 50.877 | 9.350 / 19.673 / 29.788 | 1.54× |
+| Wake to ready | 15.478 / 31.081 / 50.887 | 9.926 / 20.436 / 33.415 | 1.56× |
+| Wake to HTTP | 16.404 / 32.560 / 53.524 | 10.920 / 21.589 / 34.114 | 1.50× |
+
 ### How much does each optimization buy?
 
-These are prepared launch times. Compare the fresh CLI and resident
+These are prepared launch times for the original five series. Compare the fresh CLI and resident
 launcher with the compact filter to isolate the effect of process reuse.
 Compare the two resident launchers for filter compaction. The CLI alone
 missed 3× in all five series. The idle compact launcher consumed

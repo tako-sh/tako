@@ -233,17 +233,22 @@ fn programs(command: &str, env: &[String]) -> Result<Vec<CString>> {
 }
 
 pub fn read(id: &str, exec: Option<&str>) -> Result<Plan> {
+    let mut task: Service = serde_json::from_slice(&private_input("run.json", 8 << 20)?)
+        .map_err(|_| Error::other("invalid service plan"))?;
+    if let Some(dir) = exec {
+        task.process.args =
+            serde_json::from_slice(&private_input(&format!("{dir}/process.json"), 512 << 10)?)
+                .map_err(|_| Error::other("invalid exec arguments"))?;
+    }
+    compile(task, id)
+}
+
+fn compile(task: Service, id: &str) -> Result<Plan> {
     static POLICY: OnceLock<serde_json::Value> = OnceLock::new();
     let expected = POLICY.get_or_init(|| {
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/seccomp.json"))).unwrap()
     });
-    let task: Service = serde_json::from_slice(&private_input("run.json", 8 << 20)?)
-        .map_err(|_| Error::other("invalid service plan"))?;
-    let mut p = task.process;
-    if let Some(dir) = exec {
-        p.args = serde_json::from_slice(&private_input(&format!("{dir}/process.json"), 512 << 10)?)
-            .map_err(|_| Error::other("invalid exec arguments"))?;
-    }
+    let p = task.process;
     let user = p.user;
     let umask = user.umask.unwrap_or(0o022);
     if task.version != 0
@@ -312,6 +317,92 @@ pub fn read(id: &str, exec: Option<&str>) -> Result<Plan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+
+    fn plan() -> Value {
+        let dir = std::env::current_dir().unwrap();
+        let mounts = ["resolv.conf", "hosts", "hostname"].map(|name| {
+            json!({
+                "type": "bind", "source": dir.join(name), "destination": format!("/etc/{name}"),
+                "options": ["bind", "nosuid", "nodev", "ro", "noexec"]
+            })
+        });
+        let seccomp: Value =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/seccomp.json"))).unwrap();
+        json!({
+            "version":0,"id":"sample","hostname":"worker","resources":{},
+            "keep_groups":false,"readonly":true,"shm":65536,"mounts":mounts,"seccomp":seccomp,
+            "process": {
+                "terminal":false,"noNewPrivileges":true,"cwd":"/","args":["worker"],
+                "env":["PATH=/bin:/app"],"user":{"uid":1000,"gid":1000,"additionalGids":[1001]},
+                "capabilities":{"bounding":[],"effective":[],"permitted":[],"inheritable":[],"ambient":[]}
+            }
+        })
+    }
+
+    #[test]
+    fn reject_modified_policy_or_task_identity() {
+        let valid = plan();
+        let decode = |value| compile(serde_json::from_value(value)?, "sample");
+        let settings = decode(valid.clone()).unwrap().service.unwrap();
+        assert_eq!(settings.programs[1].as_bytes(), b"/app/worker");
+        assert_eq!(settings.groups, [Gid::from_raw(1001)]);
+        for (key, replacement) in [
+            ("/version", json!(1)),
+            ("/id", json!("other")),
+            ("/keep_groups", json!(true)),
+            ("/process/terminal", json!(true)),
+            ("/process/noNewPrivileges", json!(false)),
+            ("/process/capabilities/ambient", json!(["CAP_CHOWN"])),
+            ("/seccomp/defaultAction", json!("SCMP_ACT_ALLOW")),
+            ("/process/args/0", json!("")),
+            ("/process/cwd", json!("relative")),
+            ("/mounts/0/source", json!("/etc/resolv.conf")),
+            (
+                "/mounts/1/options",
+                json!(["bind", "nosuid", "nodev", "rw"]),
+            ),
+        ] {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(key).unwrap() = replacement;
+            assert!(decode(bad).is_err(), "{key}");
+        }
+        for name in ["hooks", "namespaces", "devices"] {
+            let mut extension = valid.clone();
+            extension[name] = json!([]);
+            assert!(decode(extension).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn reject_unsafe_mount_destinations_and_options() {
+        let check = |destination: &str, option: &str| {
+            let mut value = plan();
+            value["mounts"].as_array_mut().unwrap().push(json!({
+                "type":"tmpfs","destination":destination,"source":"tmpfs",
+                "options":["nosuid","nodev",option]
+            }));
+            compile(serde_json::from_value(value)?, "sample")
+        };
+        assert!(check("/cache", "size=1024").is_ok());
+        for path in [
+            "/",
+            "/dev",
+            "/sys/x",
+            "/proc/self",
+            "/etc",
+            "/etc/hosts",
+            "/cache/../proc",
+            "cache",
+            "/cache//a",
+        ] {
+            assert!(check(path, "size=1024").is_err(), "{path}");
+        }
+        for option in ["suid", "dev", "size=1,exec", "ro,remount"] {
+            assert!(check("/cache", option).is_err(), "{option}");
+        }
+    }
+
     #[test]
     fn cgroup_v2_translation() {
         let input = serde_json::json!({"memory":{"limit":1000,"reservation":100,"swap":1200},
