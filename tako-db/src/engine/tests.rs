@@ -41,7 +41,7 @@ fn creates_a_native_primary_and_refuses_to_overwrite() {
     let fixture = fixture();
     let db = super::open(&fixture.path).unwrap();
     assert!(fixture.path.join("data/main.db").is_file());
-    assert_eq!(block_on(db.latest_receipt()).unwrap(), None);
+    assert_eq!(block_on(db.receipt_at(1)).unwrap(), None);
     drop(db);
     assert!(block_on(Database::open(fixture.path.join("data"), [0; 32])).is_err());
     assert!(create(&fixture.path).is_err());
