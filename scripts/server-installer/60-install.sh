@@ -175,6 +175,11 @@ if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; t
     done
     backup=usr/local/libexec/tako/upgrade.prev.tar
     tar -cf "$backup.new" "$@"
+    # try-restart alone cannot recover a unit left inactive by a failed restart.
+    : > "$backup.active"
+    for unit in tako-network-helper tako-network-agent tako-server-standby; do
+      if systemctl is-active --quiet "$unit.service"; then printf '%s\n' "$unit" >> "$backup.active"; fi
+    done
     mv -f "$backup.new" "$backup"
   )
 fi

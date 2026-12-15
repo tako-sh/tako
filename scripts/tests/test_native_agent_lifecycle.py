@@ -144,21 +144,50 @@ runuser() {
             binary.with_suffix('.prev').write_text('old')
             paths = ['usr/local/libexec/tako/tako-network-helper',
                      'usr/local/libexec/tako/enter-runtime', 'usr/local/libexec/tako/umoci',
+                     'etc/systemd/system/tako-network-agent.service',
+                     'etc/systemd/system/tako-server-standby.service',
                      'etc/systemd/user/tako-runtime.service', 'etc/systemd/system/tako-server.service']
             for path in paths:
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 (root / path).write_text('old')
             old = SOURCE[SOURCE.index('# The previous refresh helper'):SOURCE.index('install_umoci "$arch"')]
             old = old.replace('cd /', 'cd ' + tmp).replace('/usr/local/bin/', tmp + '/usr/local/bin/')
-            subprocess.run(['sh', '-eu'], input=old, text=True, check=True, env={'SERVICE_MANAGER': 'systemd'})
+            # A failed try-restart leaves the agent down. A second try-restart
+            # alone then succeeds without actually starting it.
+            fake = """
+id() { echo 990; }
+systemctl() {
+  unit="${3:-${2:-}}"
+  unit="${unit%.service}"
+  case "$1" in
+    is-active) test -e "$unit";;
+    try-restart|restart|start)
+      if [ "$1" = try-restart ] && [ ! -e "$unit" ]; then return 0; fi
+      rm -f "$unit"
+      test "$(cat usr/local/bin/tako-server)" = old || return 1
+      touch "$unit";;
+  esac
+}
+"""
+            agent = root / 'tako-network-agent'
+            agent.touch()
+            subprocess.run(['sh', '-eu'], cwd=root, input=fake + old, text=True, check=True,
+                           env={'SERVICE_MANAGER': 'systemd'})
             for path in paths:
                 (root / path).write_text('new')
             binary.write_text('new')
             script = MAINTENANCE.replace('/usr/local/', tmp + '/usr/local/').replace('tar -C / ', 'tar -C ' + tmp + ' ')
-            script = script.replace('/run/user/', tmp + '/run/user/')
-            fake = 'systemctl() { echo "$*"; }\nid() { echo 990; }\n'
-            subprocess.run(['sh', '-s', '--', 'rollback'], input=fake + script, text=True, check=True,
-                           capture_output=True)
+            script = script.replace('/run/user/', tmp + '/run/user/').replace('/etc/', tmp + '/etc/')
+            def run(action):
+                return subprocess.run(['sh', '-s', '--', action], cwd=root, input=fake + script,
+                                      capture_output=True, text=True, timeout=5)
+
+            self.assertNotEqual(run('upgrade-companions').returncode, 0)
+            self.assertFalse(agent.exists())
+            run('rollback').check_returncode()
+            run('upgrade-companions').check_returncode()
+            self.assertTrue(agent.exists())
+            self.assertFalse((root / 'tako-server-standby').exists())
             self.assertEqual(binary.read_text(), 'old')
             for path in paths:
                 self.assertEqual((root / path).read_text(), 'old')

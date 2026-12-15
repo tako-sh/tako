@@ -662,7 +662,7 @@ printf '%s\n' "$expected_sha" > "$archive.sha256"
 zstd -d "$archive" --stdout | tar -xOf - scripts/install-tako-server.sh > "$installer"
 
 
-rm -f /usr/local/libexec/tako/upgrade.prev.tar /usr/local/libexec/tako/upgrade.prev.tar.runtime
+rm -f /usr/local/libexec/tako/upgrade.prev.tar /usr/local/libexec/tako/upgrade.prev.tar.active
 install -m 0755 /usr/local/bin/tako-server /usr/local/bin/tako-server.prev
 if ! TAKO_SERVER_URL="file://$archive" TAKO_ALLOW_INSECURE_DOWNLOAD_BASE=1 TAKO_RESTART_SERVICE=0 sh "$installer" </dev/null; then
   /usr/local/bin/tako-server-service rollback
@@ -712,13 +712,18 @@ if [ -r /usr/local/libexec/tako/vpn-provider ]; then
   IFS= read -r saved_vpn < /usr/local/libexec/tako/vpn-provider
 fi
 
+backup=/usr/local/libexec/tako/upgrade.prev.tar
+was_active() {
+  [ -f "$backup.active" ] && grep -Fxq "$1" "$backup.active"
+}
+
 # Workload scopes, the namespace anchor and networking stay alive. Only
 # replace a running controller if it cannot serve this binary's requests.
 sync_runtime() {
   uid="$(id -u tako)"
   runtime_dir="/run/user/$uid"
   if ! [ -S "$runtime_dir/bus" ]; then
-    [ ! -f "$backup.runtime" ] || { echo 'error: runtime user bus unavailable during rollback' >&2; return 1; }
+    if was_active tako-runtime; then echo 'error: runtime user bus unavailable during rollback' >&2; return 1; fi
     return 0
   fi
   as_tako() {
@@ -730,8 +735,8 @@ sync_runtime() {
     if as_tako /usr/local/bin/tako-server runtime-ctl check >/dev/null 2>&1; then return 0; fi
     # A failed restart can leave the unit inactive or start-limited. Remember
     # that it was running so rollback can recover it without starting idle units.
-    if [ -f "$backup" ]; then touch "$backup.runtime"; fi
-  elif [ "$action" = rollback ] && [ -f "$backup.runtime" ]; then
+    if [ -f "$backup" ]; then echo tako-runtime >> "$backup.active"; fi
+  elif [ "$action" = rollback ] && was_active tako-runtime; then
     as_tako systemctl --user reset-failed tako-runtime.service
   else
     return 0
@@ -740,7 +745,6 @@ sync_runtime() {
   as_tako /usr/local/bin/tako-server runtime-ctl check
 }
 
-backup=/usr/local/libexec/tako/upgrade.prev.tar
 case "$action" in
   sync-runtime)
     sync_runtime
@@ -765,13 +769,20 @@ case "$action" in
       tar -C / --unlink-first -xf "$backup"
       systemctl daemon-reload
       sync_runtime
-      systemctl try-restart tako-network-helper.service
-      rm -f "$backup" "$backup.runtime"
+      for unit in tako-network-helper tako-network-agent tako-server-standby; do
+        if was_active "$unit" && ! systemctl is-active --quiet "$unit.service"; then
+          systemctl reset-failed "$unit.service"
+          systemctl start "$unit.service"
+        elif [ "$unit" = tako-network-helper ]; then
+          systemctl try-restart tako-network-helper.service
+        fi
+      done
+      rm -f "$backup" "$backup.active"
     fi
     exit 0
     ;;
   cleanup-upgrade)
-    rm -f /usr/local/bin/tako-server.prev "$backup" "$backup.runtime"
+    rm -f /usr/local/bin/tako-server.prev "$backup" "$backup.active"
     exit 0
     ;;
   configure)
@@ -1645,6 +1656,11 @@ if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; t
     done
     backup=usr/local/libexec/tako/upgrade.prev.tar
     tar -cf "$backup.new" "$@"
+    # try-restart alone cannot recover a unit left inactive by a failed restart.
+    : > "$backup.active"
+    for unit in tako-network-helper tako-network-agent tako-server-standby; do
+      if systemctl is-active --quiet "$unit.service"; then printf '%s\n' "$unit" >> "$backup.active"; fi
+    done
     mv -f "$backup.new" "$backup"
   )
 fi
