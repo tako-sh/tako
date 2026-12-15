@@ -16,6 +16,9 @@ use std::{
     os::fd::{AsRawFd, OwnedFd},
 };
 
+#[path = "../../tako-oci/src/spec/procfs.rs"]
+mod procfs;
+
 const LOCKED: M = M::NOSUID.union(M::NODEV).union(M::NOEXEC);
 
 // No recursive host binds. Lock detached trees before they become
@@ -54,6 +57,29 @@ fn pin(path: &CStr) -> Result<OwnedFd> {
 
 fn attach(tree: OwnedFd, path: &CStr) -> Result<()> {
     mount::move_mount(tree, c"", CWD, path, Move::MOVE_MOUNT_F_EMPTY_PATH)
+}
+
+// After pivot_root, these are kernel paths in the new PID namespace.
+// A blanket read-only procfs would also block writes to the process's
+// own comm and oom_score_adj.
+fn protect_proc() -> Result<()> {
+    for &path in procfs::READ_ONLY {
+        let path = std::ffi::CString::new(path).map_err(|_| Errno::INVAL)?;
+        let tree = match pin(&path) {
+            Ok(tree) => tree,
+            Err(Errno::NOENT) => continue,
+            Err(error) => return Err(error),
+        };
+        restrict(
+            &tree,
+            MOUNT_ATTR_RDONLY
+                | MOUNT_ATTR_NODEV
+                | MOUNT_ATTR_NOSUID
+                | linux_raw_sys::general::MOUNT_ATTR_NOEXEC,
+        )?;
+        attach(tree, &path)?;
+    }
+    Ok(())
 }
 
 fn mask_proc() -> Result<()> {
@@ -186,7 +212,12 @@ pub fn prepare(plan: &Plan) -> Result<()> {
     }
     // Rootless procfs needs the anchor's procfs still visible.
     fchdir(proc_dir)?;
-    mount::mount(c"proc", c".", c"proc", LOCKED | M::RDONLY, None)?;
+    let proc_flags = if plan.service.is_some() {
+        LOCKED
+    } else {
+        LOCKED | M::RDONLY
+    };
+    mount::mount(c"proc", c".", c"proc", proc_flags, None)?;
     fchdir(dev)?;
     mount::mount(
         c"tmpfs",
@@ -213,6 +244,9 @@ pub fn prepare(plan: &Plan) -> Result<()> {
     pivot_root(c".", c".")?;
     mount::unmount(c".", UnmountFlags::DETACH)?;
     chdir(c"/")?;
+    if plan.service.is_some() {
+        protect_proc()?;
+    }
     for (path, tree) in devices.into_iter().zip(trees) {
         fs::open(
             path,

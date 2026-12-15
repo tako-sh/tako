@@ -5,6 +5,8 @@ mod jobs;
 mod logs;
 mod process;
 mod runtime;
+#[cfg(test)]
+pub(crate) use runtime::interrupt_publication;
 pub(crate) use runtime::{preflight, use_tako_run};
 
 use process::Process;

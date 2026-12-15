@@ -53,10 +53,19 @@ subordinate-ID user namespace. Each task has private PID, mount, IPC, UTS,
 network and cgroup namespaces. Root inside the task maps to the unprivileged
 service UID. Keep that account dedicated to Tako.
 
+The helper validates the kernel's actual UID and GID maps, including
+non-contiguous subordinate ranges. Some versions of `unshare --map-auto`
+use only the first range in each file. Check `/proc/<anchor-pid>/uid_map`
+and `gid_map` when sizing ranges. The maps must cover the image owners,
+task UID, primary and supplementary GIDs, and GID 5 for devpts. An unmapped
+identity fails before clone. No range is rewritten or silently substituted.
+
 The runtime pins sources with file descriptors, rejects symlink traversal,
 restricts bind mounts and detaches the old root. It supplies six standard
-devices, devpts, mqueue, shared memory, restricted read-only procfs, sysfs
-and cgroupfs. It enforces the renderer's capability ceiling, supplementary
+devices, devpts, mqueue, shared memory, a private procfs, read-only sysfs
+and read-only cgroupfs. Both backends use the same [protected procfs
+paths](../tako-oci/src/spec/procfs.rs). Processes may still update their own
+`/proc/self/comm`. It enforces the renderer's capability ceiling, supplementary
 group policy, no-new-privileges and seccomp filter. It rejects a policy that
 differs from the one compiled into the binary. Build the server and runtime
 from the same revision. There is no support for arbitrary OCI bundles,
@@ -159,8 +168,9 @@ The argument counts complete start, exit, wait and delete cycles on one
 prepared bundle. Each cycle re-creates the limited cgroup, namespaces and
 mounts and checks the exact exit code. The test checks the volume write
 count, descriptor count and state cleanup every 10,000 cycles and at the
-end. The initial fault tests cover stale network receipts, a failed PID
-record, exhaustion of the task PID budget and timed-out exec descendants.
+end. The initial fault tests cover stale network receipts, broker death during
+identity publication, a failed PID record, exhaustion of the task PID
+budget and timed-out exec descendants.
 The service and proxy tests measure fresh network provisioning separately.
 
 The [controlled study](../benchmarks/runtime/launcher/README.md)

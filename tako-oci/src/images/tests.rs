@@ -240,6 +240,17 @@ async fn tako_run_lifecycle() {
     assert!(task.start().await.is_err());
     fs::write(&ready, inode).unwrap();
     task.remove().await.unwrap();
+    let broker = crate::task::interrupt_publication().await.unwrap();
+    let failure = task.start().await.unwrap_err();
+    assert!(failure.contains("lost tako-run handoff"), "{failure}");
+    assert_eq!(fs::metadata(bundle.join(".init")).unwrap().len(), 0);
+    assert!(!bundle.join("init").exists());
+    assert_eq!(
+        rustix::process::waitpgid(broker, rustix::process::WaitOptions::NOHANG).unwrap_err(),
+        rustix::io::Errno::CHILD
+    );
+    assert!(!task.adopt().await.unwrap().running);
+    task.remove().await.unwrap();
     fs::write(bundle.join(".init"), "interrupted").unwrap();
     assert!(task.start().await.is_err());
     task.remove().await.unwrap();

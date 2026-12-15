@@ -335,6 +335,35 @@ fn select(engine: &str) {
     systemctl(&["restart", "tako-runtime.service"]);
 }
 
+// Run exactly the same kernel-facing assertions on both backends.
+async fn proc_policy(dir: &Path, engine: &str) {
+    let digest = fs::read_to_string(dir.join("proc-config-id")).unwrap();
+    let image = client::import_archive(&dir.join("proc-tako.tar"), digest.trim())
+        .await
+        .unwrap();
+    let args = [
+        "--name=bench-proc",
+        "--label=sh.tako.managed=true",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--",
+        &image,
+        "proc-policy",
+    ]
+    .map(str::to_string);
+    let id = client::create(&args, &[], false).await.unwrap();
+    let bundle = run_dir().join("tasks").join(&id);
+    assert_eq!(bundle.join("run.json").exists(), engine == "tako-run");
+    assert_eq!(bundle.join("config.json").exists(), engine == "crun");
+    client::start(&id).await.unwrap();
+    let code = tokio::time::timeout(Duration::from_secs(10), client::wait(&id))
+        .await
+        .unwrap()
+        .unwrap();
+    client::remove(&id).await.unwrap();
+    assert_eq!(code, 0, "{engine} procfs policy");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "disposable installed services only, intentionally kills the runtime supervisor"]
 async fn installed_recovery() {
@@ -346,9 +375,11 @@ async fn installed_recovery() {
         .await
         .unwrap();
     select("tako-run");
+    proc_policy(dir, "tako-run").await;
     let native = Canary::launch(&image, "bench-native", "tako-run").await;
     select("crun");
     native.verify().await;
+    proc_policy(dir, "crun").await;
     let original = Canary::launch(&image, "bench-original", "crun").await;
     let supervisor = || systemctl(&["show", "tako-runtime.service", "-p", "MainPID", "--value"]);
     let previous = supervisor();

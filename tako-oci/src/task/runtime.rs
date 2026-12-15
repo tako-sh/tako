@@ -7,6 +7,7 @@ use std::{
     io::{Error, Result},
     path::{Path, PathBuf},
     process::Stdio,
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -75,7 +76,7 @@ async fn check(configured: bool) -> Result<()> {
         return Ok(());
     }
     let output = timeout(
-        std::time::Duration::from_secs(5),
+        Duration::from_secs(5),
         command()?.arg("task-check").output(),
     )
     .await??;
@@ -106,14 +107,35 @@ struct Broker {
 }
 
 impl Broker {
-    fn spawn() -> Result<Self> {
-        let mut child = command()?
+    fn spawn(mut command: Command) -> Result<Self> {
+        let mut child = command
             .arg("serve-tasks")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
         let output = BufReader::new(child.stdout.take().unwrap());
         Ok(Self { child, output })
+    }
+
+    // CLONE_PARENT makes a child that dies before publication our zombie.
+    // The broker has a dedicated process group. Init calls setsid before
+    // any application code, so a previously handed-off task cannot be
+    // collected here. Never signal the group or wait for unrelated children.
+    async fn discard(mut self) -> Result<()> {
+        use rustix::process::{Pid, WaitOptions, waitpgid};
+        let Some(group) = self.child.id().and_then(|p| Pid::from_raw(p as i32)) else {
+            return Ok(());
+        };
+        let _ = self.child.start_kill();
+        self.child.wait().await?;
+        loop {
+            match waitpgid(group, WaitOptions::NOHANG) {
+                Ok(Some(_)) | Err(rustix::io::Errno::CHILD) => return Ok(()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Ok(None) => tokio::time::sleep(Duration::from_millis(1)).await,
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     async fn launch(&mut self, id: &str, logs: bool) -> Result<String> {
@@ -139,39 +161,69 @@ impl Broker {
 // connection, including late or partial responses, before the next request.
 static BROKER: Mutex<Option<Broker>> = Mutex::const_new(None);
 
+#[cfg(test)]
+pub(crate) async fn interrupt_publication() -> Result<rustix::process::Pid> {
+    // Only the test broker inherits this limit. Writing the regular .init
+    // file triggers SIGXFSZ after clone and before the child is released.
+    let mut cmd = command()?;
+    // SAFETY: setrlimit is a single syscall with a stack-allocated argument.
+    unsafe {
+        cmd.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let broker = Broker::spawn(cmd)?;
+    let group = rustix::process::Pid::from_raw(broker.child.id().unwrap() as i32).unwrap();
+    *BROKER.lock().await = Some(broker);
+    Ok(group)
+}
+
 pub(super) async fn launch(id: &str, logs: bool) -> Result<u32> {
-    timeout(DEADLINE, async {
-        let mut slot = BROKER.lock().await;
-        let mut broker = match slot.take() {
-            Some(mut old) => {
-                if old.child.try_wait()?.is_none() {
-                    old
-                } else {
-                    Broker::spawn()?
-                }
-            }
-            None => Broker::spawn()?,
-        };
-        let reply = broker.launch(id, logs).await?;
-        if let Some(value) = reply.strip_prefix("failed ") {
-            let pid = value.parse::<u32>().map_err(Error::other)?;
-            *slot = Some(broker);
+    // Queueing must not consume the broker's 30 s setup timeout. Reserve
+    // time to reap failures within the client's 60 s Start deadline.
+    let mut slot = timeout(Duration::from_secs(20), BROKER.lock()).await?;
+    let mut broker = if let Some(mut old) = slot.take()
+        && old.child.try_wait()?.is_none()
+    {
+        old
+    } else {
+        Broker::spawn(command()?)?
+    };
+    let reply = timeout(DEADLINE + Duration::from_secs(5), broker.launch(id, logs))
+        .await
+        .map_err(Error::from)
+        .and_then(|value| value);
+    let reply = match reply {
+        Ok(line) => line,
+        Err(error) => {
             drop(slot);
-            // CLONE_PARENT makes setup failures our children too.
-            if pid > 1 {
-                let task = Process::open(pid, id)?;
-                task.wait(true).await?;
-            }
-            return Err(Error::other("tako-run failed to start task"));
+            timeout(Duration::from_secs(2), broker.discard()).await??;
+            return Err(error);
         }
-        let pid = reply.parse::<u32>().map_err(Error::other)?;
-        if !(2..=i32::MAX as u32).contains(&pid) {
-            return Err(Error::other("invalid tako-run PID"));
-        }
+    };
+    if let Some(value) = reply.strip_prefix("failed ") {
+        let pid = value.parse::<u32>().map_err(Error::other)?;
         *slot = Some(broker);
-        Ok(pid)
-    })
-    .await?
+        drop(slot);
+        if pid > 1 {
+            let task = Process::open(pid, id)?;
+            timeout(Duration::from_secs(2), task.wait(true)).await??;
+        }
+        return Err(Error::other("tako-run failed to start task"));
+    }
+    let pid = reply.parse::<u32>().map_err(Error::other)?;
+    if !(2..=i32::MAX as u32).contains(&pid) {
+        return Err(Error::other("invalid tako-run PID"));
+    }
+    *slot = Some(broker);
+    Ok(pid)
 }
 
 pub(super) async fn state(bundle: &Path, id: &str) -> Result<Option<u32>> {

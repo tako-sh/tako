@@ -29,29 +29,40 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn mapped(text: &str) -> bool {
-    // unshare --map-root-user --map-auto, including subordinate IDs.
-    let mut rows = text.lines().map(|line| {
-        line.split_whitespace()
-            .map(str::parse::<u32>)
-            .collect::<Result<Vec<_>, _>>()
-    });
-    matches!(rows.next(), Some(Ok(row)) if matches!(row.as_slice(), [0, 1..=u32::MAX, 1]))
-        && matches!(rows.next(), Some(Ok(row)) if matches!(row.as_slice(), [1, 1..=u32::MAX, 65535..=u32::MAX]))
-        && rows.next().is_none()
-}
+// The kernel exports immutable, non-overlapping namespace mappings.
+// util-linux may use only the first of several subordinate allocations.
+struct IdMap(Vec<std::ops::Range<u32>>);
 
-fn check_anchor() -> io::Result<()> {
-    if !process::geteuid().is_root()
-        || !process::getegid().is_root()
-        || !mapped(&fs::read_to_string("/proc/self/uid_map")?)
-        || !mapped(&fs::read_to_string("/proc/self/gid_map")?)
-    {
-        return Err(io::Error::other(
-            "a rootless Tako namespace anchor is required",
-        ));
+impl IdMap {
+    fn parse(text: &str) -> io::Result<Self> {
+        let invalid = || io::Error::other("invalid rootless ID map");
+        let mut ranges = Vec::new();
+        for line in text.lines() {
+            let mut fields = line.split_whitespace().map(str::parse::<u32>);
+            let (Some(Ok(inner)), Some(Ok(outer)), Some(Ok(count)), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return Err(invalid());
+            };
+            if outer == 0
+                || count == 0
+                || outer.checked_add(count).is_none()
+                || (inner == 0) != ranges.is_empty()
+                || inner == 0 && count != 1
+            {
+                return Err(invalid());
+            }
+            ranges.push(inner..inner.checked_add(count).ok_or_else(invalid)?);
+        }
+        if ranges.len() < 2 {
+            return Err(invalid());
+        }
+        Ok(Self(ranges))
     }
-    Ok(())
+
+    fn contains(&self, id: u32) -> bool {
+        self.0.iter().any(|range| range.contains(&id))
+    }
 }
 
 #[cfg(any(test, feature = "fixtures"))]
@@ -82,6 +93,8 @@ struct Anchor {
     work: File,
     parent: PathBuf,
     last_cap: u32,
+    uids: IdMap,
+    gids: IdMap,
     spawned: std::cell::Cell<i32>,
 }
 
@@ -89,7 +102,11 @@ impl Anchor {
     fn with_parent(filter: &'static [u8], parent: PathBuf) -> io::Result<Self> {
         let width = size_of::<libc::sock_filter>();
         assert!(filter.len().is_multiple_of(width) && (1..=4096).contains(&(filter.len() / width)));
-        check_anchor()?;
+        if !process::geteuid().is_root() || !process::getegid().is_root() {
+            return Err(io::Error::other(
+                "a rootless Tako namespace anchor is required",
+            ));
+        }
         let last_cap = fs::read_to_string("/proc/sys/kernel/cap_last_cap")?
             .trim()
             .parse()
@@ -100,6 +117,8 @@ impl Anchor {
         Ok(Self {
             filter,
             work: File::open(".")?,
+            uids: IdMap::parse(&fs::read_to_string("/proc/self/uid_map")?)?,
+            gids: IdMap::parse(&fs::read_to_string("/proc/self/gid_map")?)?,
             parent,
             spawned: std::cell::Cell::new(0),
             last_cap,
@@ -134,6 +153,19 @@ impl Anchor {
         setup: init::Context<'_>,
         detached: bool,
     ) -> io::Result<(i32, OwnedFd)> {
+        // devpts uses the renderer's fixed tty group. Inherited service
+        // groups are deliberately preserved separately from explicit GIDs.
+        if !self.uids.contains(plan.uid)
+            || !self.gids.contains(plan.gid)
+            || plan.service.as_ref().is_some_and(|s| {
+                !self.gids.contains(5)
+                    || s.groups.iter().any(|gid| !self.gids.contains(gid.as_raw()))
+            })
+        {
+            return Err(io::Error::other(
+                "task UID or GID outside the anchor mapping",
+            ));
+        }
         let (mut receiver, mut sender) = UnixStream::pair()?;
         let managed_init = plan.service.is_some() && matches!(setup, init::Context::Init(_));
         receiver.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
@@ -275,10 +307,22 @@ mod tests {
 
     #[test]
     fn require_unprivileged_root_and_subordinate_range() {
-        assert!(mapped("  0 1001  1\n  1 100000 65535\n"));
-        assert!(!mapped("0 0 4294967295"));
-        assert!(!mapped("0 1000 1"));
-        assert!(!mapped("0 0 1\n1 100000 65536"));
-        assert!(!mapped("0 1000 1\n1 0 65536"));
+        let full = IdMap::parse("  0 1001  1\n  1 100000 65535\n").unwrap();
+        assert!(full.contains(65535) && !full.contains(65536));
+        let short = IdMap::parse("0 1001 1\n1 100000 8191").unwrap();
+        assert!(short.contains(8191) && !short.contains(8192));
+        let split = IdMap::parse("0 1001 1\n1 100000 12\n1000 110000 100").unwrap();
+        assert!(split.contains(5) && !split.contains(13) && split.contains(1000));
+        for invalid in [
+            "0 0 4294967295",
+            "0 1000 1",
+            "0 0 1\n1 100000 65536",
+            "0 1000 1\n1 0 65536",
+            "0 1000 1\n1 5 0",
+            "0 1000 1\n1 4294967295 1",
+            "0 1000 1\n1 5 1 extra",
+        ] {
+            assert!(IdMap::parse(invalid).is_err());
+        }
     }
 }

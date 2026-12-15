@@ -145,7 +145,6 @@ fn installed_proxy() {
             max_instances: 1,
             launch: AppLaunch::Container { image, port: 3000 },
             sdk_socket_dir: Some(sdk),
-            health_check_host: "bench.localhost".into(),
             env_vars: [("GOMAXPROCS".to_string(), "1".to_string())].into(),
             ..Default::default()
         })

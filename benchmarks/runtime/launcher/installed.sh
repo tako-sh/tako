@@ -11,6 +11,8 @@ export TAKO_MEASURE_COUNT=100
 rounds=5
 bench=benchmarks/runtime/launcher
 "$bench/build-sdk.sh" "$out"
+rustc --edition 2024 -O -C target-feature=+crt-static -C panic=abort "$bench/probe.rs" -o "$out/proc-http"
+python3 -B "$bench/../workloads/scratch.py" "$out" proc "$(go env GOARCH)"
 cargo test --locked -p tako-oci --test installed --no-run
 cargo test --locked --release -p tako-server --bin tako-server --no-run
 ( set -C; : > "$out/proxy.jsonl" )

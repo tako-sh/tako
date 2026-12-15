@@ -65,6 +65,43 @@ fn replica() {
     }
 }
 
+fn proc_policy() {
+    fs::write("/proc/self/comm", "tako-probe").unwrap();
+    assert_eq!(
+        fs::read_to_string("/proc/self/comm").unwrap().trim(),
+        "tako-probe"
+    );
+    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    for path in [
+        "/proc/bus",
+        "/proc/fs",
+        "/proc/irq",
+        "/proc/sys",
+        "/proc/sysrq-trigger",
+    ] {
+        if Path::new(path).try_exists().unwrap() {
+            assert!(
+                mounts.lines().any(|line| {
+                    let mut fields = line.split_whitespace();
+                    fields.nth(4) == Some(path)
+                        && fields
+                            .next()
+                            .unwrap()
+                            .split(',')
+                            .any(|option| option == "ro")
+                }),
+                "{path} must remain read-only"
+            );
+        }
+    }
+    assert!(
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/proc/sys/kernel/hostname")
+            .is_err()
+    );
+}
+
 fn managed(health: bool) {
     assert!(Path::new("/sys/fs/cgroup/cgroup.procs").exists());
     assert_eq!(
@@ -88,6 +125,7 @@ fn managed(health: bool) {
     assert!(fs::write("/no", "x").is_err());
     assert!(Path::new("/dev/ptmx").exists());
     if health {
+        proc_policy();
         let mut input = String::new();
         io::stdin().read_to_string(&mut input).unwrap();
         assert_eq!(input, "input");
@@ -111,6 +149,7 @@ fn managed(health: bool) {
 
 fn main() {
     match env::args().nth(1).as_deref() {
+        Some("proc-policy") => return proc_policy(),
         Some("managed-limit") => {
             // PID 1 and this exec leave 30 of 32 slots. All children
             // inherit the parent task budget, even in the exec subtree.

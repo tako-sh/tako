@@ -12,6 +12,7 @@ mod files;
 pub(crate) mod limits;
 mod parse;
 mod process;
+mod procfs;
 mod seccomp;
 #[cfg(test)]
 mod tests;
@@ -127,7 +128,7 @@ fn config(
             "maskedPaths":["/proc/acpi","/proc/asound","/proc/interrupts","/proc/kcore",
                "/proc/keys","/proc/latency_stats","/proc/sched_debug","/proc/scsi",
                "/proc/timer_list","/proc/timer_stats","/sys/firmware","/sys/devices/virtual/powercap"],
-            "readonlyPaths":["/proc/bus","/proc/fs","/proc/irq","/proc/sys","/proc/sysrq-trigger"],
+            "readonlyPaths":procfs::READ_ONLY,
             "seccomp":seccomp::profile()
         }
     }))
