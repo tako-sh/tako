@@ -56,5 +56,5 @@ if __name__ == "__main__":
     # artifacts or a custom target directory. Require exactly one result.
     directory, = (Path(row["out_dir"]) for row in map(json.loads, sys.stdin)
                   if row["reason"] == "build-script-executed"
-                  and "#tako-run@" in row["package_id"])
+                  and (Path(row["out_dir"]) / "original.bpf").is_file())
     verify(directory)

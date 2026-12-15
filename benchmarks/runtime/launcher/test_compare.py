@@ -36,8 +36,9 @@ class Pipeline(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()) as log:
                 with self.assertRaisesRegex(RuntimeError, "launch"):
                     with readers(self.task) as fd, writers(self.task) as (out, err):
-                        err.write(detail)
-                        raise RuntimeError("launch")
+                        args = [sys.executable, "-c", "import sys; sys.stderr.write(sys.argv[1]); sys.exit(1)",
+                                detail.decode()]
+                        invoke(args, self.task, out, err)
             self.assertEqual(log.getvalue(), "task stderr: setup failed\n" if detail else "")
             self.assertTrue(out.closed and err.closed)
             with self.assertRaises(OSError):
