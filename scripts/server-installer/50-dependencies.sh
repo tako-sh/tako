@@ -1,7 +1,27 @@
 
 install_oci_runtime() {
+  # Do not opt existing deployments or retained releases out of pull support.
+  # A fresh upload-only host keeps its choice across unattended refreshes.
+  registry_setting=/usr/local/libexec/tako/registry-pulls
+  if [ -z "${TAKO_REGISTRY_PULLS:-}" ] && [ -f "$registry_setting" ]; then
+    IFS= read -r TAKO_REGISTRY_PULLS < "$registry_setting"
+  fi
+  case "${TAKO_REGISTRY_PULLS:=1}" in
+    1) ;;
+    0)
+      if [ "$(cat "$registry_setting" 2>/dev/null || true)" != 0 ] &&
+         { [ -e /usr/local/libexec/tako/install-settings ] || [ -e "$TAKO_HOME/apps" ]; }; then
+        echo "error: TAKO_REGISTRY_PULLS=0 requires a fresh upload-only server" >&2
+        exit 1
+      fi
+      ;;
+    *) echo "error: TAKO_REGISTRY_PULLS must be 0 or 1" >&2; exit 1 ;;
+  esac
   set --
-  for helper in crun slirp4netns skopeo; do
+  if [ "$TAKO_REGISTRY_PULLS" = 1 ] && ! skopeo_installed; then
+    set -- skopeo
+  fi
+  for helper in crun slirp4netns; do
     if ! need_cmd "$helper"; then set -- "$@" "$helper"; fi
   done
   if ! need_cmd bwrap; then set -- "$@" bubblewrap; fi
@@ -32,7 +52,11 @@ install_oci_runtime() {
       install_pkgs "$@"
     fi
   fi
-  for dependency in crun slirp4netns skopeo bwrap newuidmap newgidmap unshare runuser; do
+  if [ "$TAKO_REGISTRY_PULLS" = 1 ] && ! skopeo_installed; then
+    echo "error: registry pulls require /usr/bin/skopeo" >&2
+    exit 1
+  fi
+  for dependency in crun slirp4netns bwrap newuidmap newgidmap unshare runuser; do
     need_cmd "$dependency" || { echo "error: missing rootless runtime dependency: $dependency" >&2; exit 1; }
   done
   # Older helpers lack nftables isolation. Check before replacing the proxy.
@@ -64,6 +88,8 @@ install_oci_runtime() {
     fi
   fi
 }
+
+skopeo_installed() { [ -x /usr/bin/skopeo ]; }
 
 # Search in the same order as the runtime. Some distributions keep both
 # standalone networking programs under a shared package directory.

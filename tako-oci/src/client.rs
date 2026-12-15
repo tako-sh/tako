@@ -29,7 +29,7 @@ async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Str
         Request::Pull(..) => Some(1800),
         Request::Import(..) | Request::Gc(..) => Some(600),
         Request::Stop(_, grace) => Some(grace.saturating_add(30)),
-        Request::Check => Some(5),
+        Request::CheckService => Some(5),
         _ => Some(60),
     };
     let operation = async {
@@ -49,19 +49,10 @@ async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Str
 }
 
 pub async fn check_runtime() -> Result<(), String> {
-    call(Request::Check).await
+    call(Request::CheckService).await
 }
-pub async fn create(
-    args: &[String],
-    env: &[(String, String)],
-    job: bool,
-) -> Result<String, String> {
-    call(Request::Create {
-        args: args.to_vec(),
-        env: env.to_vec(),
-        job,
-    })
-    .await
+pub async fn create(service: crate::service::Service) -> Result<String, String> {
+    call(Request::Create(Box::new(service))).await
 }
 pub async fn start(id: &str) -> Result<(), String> {
     call(Request::Start(id.into())).await

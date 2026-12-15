@@ -121,12 +121,38 @@ exit "$RESULT"
             self.assertEqual(unit.read_text(), 'legacy')
         self.assertLess(start, SOURCE.index('install -m 0755 "$tmp_bin"'))
 
+    def test_registry_setting_survives_refresh_and_protects_retained_releases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = DEPENDENCIES.replace('/usr/local/libexec/tako/', tmp + '/').replace('apt-get', 'aptget')
+            script += """
+SERVICE_MANAGER=none
+need_cmd() { return 0; }
+aptget() { :; }
+oci_network_program() { echo "$1"; }
+netavark() { echo "netavark 1.16.1"; }
+unshare() { echo --map-auto; }
+skopeo_installed() { return 1; }
+install_oci_runtime
+"""
+            def run(**env):
+                return subprocess.run(['sh', '-eu'], input=script, text=True, capture_output=True,
+                                      env={'TAKO_HOME': tmp, **env}, timeout=5)
+            (Path(tmp) / 'apps').mkdir()
+            self.assertIn('fresh upload-only', run(TAKO_REGISTRY_PULLS='0').stderr)
+            self.assertIn('must be 0 or 1', run(TAKO_REGISTRY_PULLS='bad').stderr)
+            (Path(tmp) / 'registry-pulls').write_text('0\n')
+            result = run()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('/usr/bin/skopeo', run(TAKO_REGISTRY_PULLS='1').stderr)
+
     def test_install_minimal_dependencies(self):
         for manager, mapping in [('aptget', 'uidmap'), ('dnf', 'shadow-utils')]:
             with self.subTest(manager=manager):
                 script = DEPENDENCIES.replace('apt-get', 'aptget') + """
 SERVICE_MANAGER=none
 installed=no
+TAKO_HOME=/nonexistent
+skopeo_installed() { [ "$installed" = yes ]; }
 need_cmd() { [ "$1" = "$manager" ] || [ "$installed" = yes ]; }
 aptget() { printf '%s\\n' "$@"; installed=yes; }
 dnf() { printf '%s\\n' "$@"; installed=yes; }
@@ -142,6 +168,10 @@ install_oci_runtime
                 self.assertLessEqual({'crun', 'slirp4netns', 'bubblewrap', 'skopeo', 'util-linux', mapping},
                                      packages)
                 self.assertTrue(packages.isdisjoint({'docker', 'podman', 'docker-compose'}))
+                result = subprocess.run(['sh', '-eu'], input=script, text=True, capture_output=True,
+                                        env={'manager': manager, 'TAKO_REGISTRY_PULLS': '0'}, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn('skopeo', result.stdout.splitlines())
                 for version in ('1.9.9', 'invalid', '1.10.0', '2.1.0'):
                     result = subprocess.run(['sh', '-eu'], input=script, text=True, capture_output=True,
                                             env={'manager': manager, 'NETAVARK_VERSION': version}, timeout=5)

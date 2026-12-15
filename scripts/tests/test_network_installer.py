@@ -233,7 +233,7 @@ systemctl() {
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_server_and_helper_are_required_before_replacing_either(self):
-        check = SOURCE[SOURCE.index('for binary in tako-server'):SOURCE.index('install_umoci "$arch"')]
+        check = SOURCE[SOURCE.index('for binary in tako-server'):SOURCE.index('tmp_bin="$tmp_extract/tako-server"')]
         with tempfile.TemporaryDirectory() as tmp:
             server = Path(tmp) / 'tako-server'
             helper = Path(tmp) / 'tako-network-helper'

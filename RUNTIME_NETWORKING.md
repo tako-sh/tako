@@ -63,6 +63,28 @@ All four projects publish libraries. I checked the following stable releases aga
 
 Measure one change at a time on native hardware. Separate process launch, namespace and link setup, firewall work, DNS publication through first successful lookup, teardown, and shared and incremental PSS. Require equivalent isolation and restart tests for each variant. Publish any library results separately from distro CLI results.
 
+### Server WireGuard and routing tools
+
+Keep the server packages for now. This is a source review of the Linux
+helper and the published crates, without a live kernel benchmark.
+
+- [wireguard-uapi 3.0.1](https://docs.rs/wireguard-uapi/3.0.1/wireguard_uapi/)
+  exposes device enumeration, reads and writes. The helper needs the behavior
+  of `wg syncconf`, including leaving unchanged sessions alone. A replacement
+  must compute peer differences, remove superseded leases before committing
+  new state, and handle errors between individual netlink messages. Its device
+  reads return private keys and preshared keys in ordinary arrays with derived
+  debug output. Restrict port inventory to the fields needed and clear key
+  material on every path. Public-key derivation with `x25519-dalek` alone
+  would leave the other three `wg` operations in place.
+- [rtnetlink 0.24.0](https://docs.rs/rtnetlink/0.24.0/rtnetlink/) covers links,
+  addresses and route dumps. Multipath entries in routes do not cover the
+  separate nexthop object inventory checked by `linux/routes.rs`. Its handle
+  has no dedicated nexthop dump. Before dropping `ip`, verify a lower-level
+  dump against the existing ownership tests, including foreign nexthops,
+  both address families and all tables. Check pairing and runtime namespaces
+  separately.
+
 ### DNS, Compose and private services
 
 - Preserve the [validated model](tako-compose/src/validation.rs) and [production mapping](tako-compose/src/service_plan.rs). Project bridges require IPv4, allow additional IPv6, support internal networks and multiple attachments, and retain the service name and explicit aliases across replicas. Preserve hostname, extra hosts, DNS search and options. Continue rejecting host networking, arbitrary external networks, custom IPAM and attachable networks. Keep standalone HTTP, hooks and workers on their own [app-scoped bridge](tako-compose/src/native_network.rs) with project DNS disabled.

@@ -274,7 +274,7 @@ impl crate::ServerState {
         );
         let outcome = async {
             let name = format!("tako-hook-{}", nanoid::nanoid!(16));
-            let args = crate::container_runtime::build_container_role_args(
+            let service = crate::container_runtime::role_service(
                 &image,
                 &env,
                 hook,
@@ -306,7 +306,7 @@ impl crate::ServerState {
                 }
                 return release_command::run_fixture(hook, &release_path, &runtime).await;
             }
-            release_command::run(&name, &args, &release_path, &runtime).await
+            release_command::run(&name, service, &release_path, &runtime).await
         };
         let outcome = crate::process_output::during_preparation(self.drain_flag(), outcome).await;
         drop(release_databases);

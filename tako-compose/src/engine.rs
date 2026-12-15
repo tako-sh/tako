@@ -91,9 +91,9 @@ impl ComposeRuntime {
         model: Value,
         generation: &str,
     ) -> Result<ServiceContainer, String> {
-        let id = crate::service_plan::Create::new(self, &model, generation)?
-            .execute()
-            .await?;
+        let request = crate::service_plan::create_request(self, &model, generation)?;
+        crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
+        let id = tako_oci::client::create(request).await?;
         inspect_container(&id, false)
             .await?
             .filter(|c| c.id == id && c.generation == generation)

@@ -26,6 +26,7 @@ set -eu
 #   TAKO_ADVERTISED_HTTPS_PORT  external HTTPS port when using port forwarding
 #   TAKO_PAIRING_TOKEN_FILE new root-only token file in a trusted directory for unattended installs
 #
+#   TAKO_REGISTRY_PULLS     install Skopeo for registry pulls (default: 1, fresh upload-only host: 0)
 #   TAKO_SERVER_URL         override archive URL (.tar.zst or .tar.gz; optional)
 #   TAKO_DOWNLOAD_BASE_URL  override release download base URL (optional)
 #   TAKO_ALLOW_INSECURE_DOWNLOAD_BASE
@@ -598,9 +599,10 @@ EOF
   printf '%s\n%s\n%s\n' "$TAKO_USER" "$TAKO_HOME" "$TAKO_SOCKET" > "$helper_dir/install-settings"
   chown root:root "$helper_dir/install-settings"
   chmod 0644 "$helper_dir/install-settings"
+  printf '%s\n' "$TAKO_REGISTRY_PULLS" > "$helper_dir/registry-pulls"
   printf '%s\n' "$TAKO_VPN" > "$helper_dir/vpn-provider"
-  chown root:root "$helper_dir/vpn-provider"
-  chmod 0644 "$helper_dir/vpn-provider"
+  chown root:root "$helper_dir/vpn-provider" "$helper_dir/registry-pulls"
+  chmod 0644 "$helper_dir/vpn-provider" "$helper_dir/registry-pulls"
   cat > "$TAKO_SERVER_INSTALL_REFRESH_HELPER" <<'EOF'
 #!/bin/sh
 set -eu
@@ -659,6 +661,7 @@ printf '%s\n' "$expected_sha" > "$archive.sha256"
 zstd -d "$archive" --stdout | tar -xOf - scripts/install-tako-server.sh > "$installer"
 
 
+rm -f /usr/local/libexec/tako/upgrade.prev.tar
 install -m 0755 /usr/local/bin/tako-server /usr/local/bin/tako-server.prev
 if ! TAKO_SERVER_URL="file://$archive" TAKO_ALLOW_INSECURE_DOWNLOAD_BASE=1 TAKO_RESTART_SERVICE=0 sh "$installer" </dev/null; then
   /usr/local/bin/tako-server-service rollback
@@ -678,7 +681,7 @@ set -eu
 
 action="${1:-}"
 case "$action" in
-  reload|restart|upgrade-companions|rollback|cleanup-upgrade|reset|implode)
+  reload|restart|sync-runtime|upgrade-companions|rollback|cleanup-upgrade|reset|implode)
     [ "$#" -eq 1 ] || { echo "error: expected one maintenance action" >&2; exit 1; }
     ;;
   configure)
@@ -708,7 +711,30 @@ if [ -r /usr/local/libexec/tako/vpn-provider ]; then
   IFS= read -r saved_vpn < /usr/local/libexec/tako/vpn-provider
 fi
 
+# Workload scopes, the namespace anchor and networking stay alive. Only
+# replace a running controller if it cannot serve this binary's requests.
+sync_runtime() {
+  uid="$(id -u tako)"
+  runtime_dir="/run/user/$uid"
+  [ -S "$runtime_dir/bus" ] || return 0
+  as_tako() {
+    runuser -u tako -- env XDG_RUNTIME_DIR="$runtime_dir" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" "$@" </dev/null
+  }
+  as_tako systemctl --user daemon-reload
+  if as_tako systemctl --user is-active --quiet tako-runtime.service &&
+     ! as_tako /usr/local/bin/tako-server runtime-ctl check >/dev/null 2>&1; then
+    as_tako systemctl --user restart tako-runtime.service
+    as_tako /usr/local/bin/tako-server runtime-ctl check
+  fi
+}
+
+backup=/usr/local/libexec/tako/upgrade.prev.tar
 case "$action" in
+  sync-runtime)
+    sync_runtime
+    exit 0
+    ;;
   upgrade-companions)
     # These processes execute the same binary as the primary. Refresh them
     # after its successful handoff (and after rollback), while upgrades still
@@ -722,11 +748,19 @@ case "$action" in
     ;;
   rollback)
     [ -f /usr/local/bin/tako-server.prev ] || { echo "error: previous tako-server binary not found" >&2; exit 1; }
-    install -m 0755 /usr/local/bin/tako-server.prev /usr/local/bin/tako-server
+    install -m 0755 /usr/local/bin/tako-server.prev /usr/local/bin/tako-server.new
+    mv -f /usr/local/bin/tako-server.new /usr/local/bin/tako-server
+    if [ -f "$backup" ]; then
+      tar -C / --unlink-first -xf "$backup"
+      systemctl daemon-reload
+      systemctl try-restart tako-network-helper.service
+      sync_runtime
+      rm -f "$backup"
+    fi
     exit 0
     ;;
   cleanup-upgrade)
-    rm -f /usr/local/bin/tako-server.prev
+    rm -f /usr/local/bin/tako-server.prev "$backup"
     exit 0
     ;;
   configure)
@@ -1119,8 +1153,28 @@ After=tako-network.target'
 }
 
 install_oci_runtime() {
+  # Do not opt existing deployments or retained releases out of pull support.
+  # A fresh upload-only host keeps its choice across unattended refreshes.
+  registry_setting=/usr/local/libexec/tako/registry-pulls
+  if [ -z "${TAKO_REGISTRY_PULLS:-}" ] && [ -f "$registry_setting" ]; then
+    IFS= read -r TAKO_REGISTRY_PULLS < "$registry_setting"
+  fi
+  case "${TAKO_REGISTRY_PULLS:=1}" in
+    1) ;;
+    0)
+      if [ "$(cat "$registry_setting" 2>/dev/null || true)" != 0 ] &&
+         { [ -e /usr/local/libexec/tako/install-settings ] || [ -e "$TAKO_HOME/apps" ]; }; then
+        echo "error: TAKO_REGISTRY_PULLS=0 requires a fresh upload-only server" >&2
+        exit 1
+      fi
+      ;;
+    *) echo "error: TAKO_REGISTRY_PULLS must be 0 or 1" >&2; exit 1 ;;
+  esac
   set --
-  for helper in crun slirp4netns skopeo; do
+  if [ "$TAKO_REGISTRY_PULLS" = 1 ] && ! skopeo_installed; then
+    set -- skopeo
+  fi
+  for helper in crun slirp4netns; do
     if ! need_cmd "$helper"; then set -- "$@" "$helper"; fi
   done
   if ! need_cmd bwrap; then set -- "$@" bubblewrap; fi
@@ -1151,7 +1205,11 @@ install_oci_runtime() {
       install_pkgs "$@"
     fi
   fi
-  for dependency in crun slirp4netns skopeo bwrap newuidmap newgidmap unshare runuser; do
+  if [ "$TAKO_REGISTRY_PULLS" = 1 ] && ! skopeo_installed; then
+    echo "error: registry pulls require /usr/bin/skopeo" >&2
+    exit 1
+  fi
+  for dependency in crun slirp4netns bwrap newuidmap newgidmap unshare runuser; do
     need_cmd "$dependency" || { echo "error: missing rootless runtime dependency: $dependency" >&2; exit 1; }
   done
   # Older helpers lack nftables isolation. Check before replacing the proxy.
@@ -1183,6 +1241,8 @@ install_oci_runtime() {
     fi
   fi
 }
+
+skopeo_installed() { [ -x /usr/bin/skopeo ]; }
 
 # Search in the same order as the runtime. Some distributions keep both
 # standalone networking programs under a shared package directory.
@@ -1539,6 +1599,43 @@ for binary in tako-server tako-network-helper; do
 done
 tmp_bin="$tmp_extract/tako-server"
 
+# The previous refresh helper already saved the server executable. Save the
+# matching root-owned companions before changing any of them, including when
+# upgrading from a release that did not know about this archive.
+if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; then
+  (
+    umask 077
+    cd /
+    set --
+    for path in usr/local/libexec/tako/tako-network-helper \
+        usr/local/libexec/tako/umoci \
+        usr/local/libexec/tako/enter-runtime \
+        usr/local/libexec/tako/check-runtime \
+        usr/local/libexec/tako/complete-pairing \
+        usr/local/libexec/tako/installed-pairing.sha256 \
+        usr/local/libexec/tako/userns/unshare \
+        usr/local/libexec/tako/userns/nsenter \
+        usr/local/libexec/tako/userns/bwrap \
+        etc/systemd/user/tako-runtime.service \
+        etc/systemd/user/tako-runtime-anchor.service \
+        etc/systemd/user/tako-runtime-network.service \
+        etc/systemd/system/tako-server.service \
+        etc/systemd/system/tako-server-standby.service \
+        etc/systemd/system/tako-runtime-ready.service \
+        etc/systemd/system/tako-network-agent.service \
+        etc/systemd/system/tako-network-helper.service \
+        etc/systemd/system/tako-network@.service \
+        etc/systemd/system/tako-pairing.service \
+        etc/systemd/system/tako-pairing-complete.service etc/systemd/system/tako-pairing-complete.path \
+        etc/systemd/system/tako-network-helper.socket etc/systemd/system/tako-network.target; do
+      if [ -f "$path" ]; then set -- "$@" "$path"; fi
+    done
+    backup=usr/local/libexec/tako/upgrade.prev.tar
+    tar -cf "$backup.new" "$@"
+    mv -f "$backup.new" "$backup"
+  )
+fi
+
 install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
 
 if ! need_cmd cmp || ! cmp -s "$tmp_bin" /usr/local/bin/tako-server; then
@@ -1873,6 +1970,7 @@ fi
 
 if [ "$SERVICE_MANAGER" = "systemd" ]; then
   systemctl daemon-reload
+  /bin/sh /usr/local/libexec/tako/service sync-runtime
   if is_enabled "$TAKO_RESTART_SERVICE" && [ ! -e "$TAKO_HOME/native-network.json" ] && [ ! -L "$TAKO_HOME/native-network.json" ]; then
     if can_handoff_pairing_token; then
       systemctl enable --now tako-pairing-complete.path
@@ -1887,7 +1985,6 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
     echo 'This server is already enrolled. Using its existing network membership.'
     systemctl enable tako-server
     if systemctl is-active --quiet tako-server; then
-      # Leave the independent OCI runtime and existing user scopes running.
       echo "Restarting tako-server service"
       systemctl restart tako-server
       echo "OK tako-server restarted with updated service settings"

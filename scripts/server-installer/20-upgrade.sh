@@ -20,9 +20,10 @@ EOF
   printf '%s\n%s\n%s\n' "$TAKO_USER" "$TAKO_HOME" "$TAKO_SOCKET" > "$helper_dir/install-settings"
   chown root:root "$helper_dir/install-settings"
   chmod 0644 "$helper_dir/install-settings"
+  printf '%s\n' "$TAKO_REGISTRY_PULLS" > "$helper_dir/registry-pulls"
   printf '%s\n' "$TAKO_VPN" > "$helper_dir/vpn-provider"
-  chown root:root "$helper_dir/vpn-provider"
-  chmod 0644 "$helper_dir/vpn-provider"
+  chown root:root "$helper_dir/vpn-provider" "$helper_dir/registry-pulls"
+  chmod 0644 "$helper_dir/vpn-provider" "$helper_dir/registry-pulls"
   cat > "$TAKO_SERVER_INSTALL_REFRESH_HELPER" <<'EOF'
 #!/bin/sh
 set -eu
@@ -81,6 +82,7 @@ printf '%s\n' "$expected_sha" > "$archive.sha256"
 zstd -d "$archive" --stdout | tar -xOf - scripts/install-tako-server.sh > "$installer"
 
 
+rm -f /usr/local/libexec/tako/upgrade.prev.tar
 install -m 0755 /usr/local/bin/tako-server /usr/local/bin/tako-server.prev
 if ! TAKO_SERVER_URL="file://$archive" TAKO_ALLOW_INSECURE_DOWNLOAD_BASE=1 TAKO_RESTART_SERVICE=0 sh "$installer" </dev/null; then
   /usr/local/bin/tako-server-service rollback
@@ -100,7 +102,7 @@ set -eu
 
 action="${1:-}"
 case "$action" in
-  reload|restart|upgrade-companions|rollback|cleanup-upgrade|reset|implode)
+  reload|restart|sync-runtime|upgrade-companions|rollback|cleanup-upgrade|reset|implode)
     [ "$#" -eq 1 ] || { echo "error: expected one maintenance action" >&2; exit 1; }
     ;;
   configure)
@@ -130,7 +132,30 @@ if [ -r /usr/local/libexec/tako/vpn-provider ]; then
   IFS= read -r saved_vpn < /usr/local/libexec/tako/vpn-provider
 fi
 
+# Workload scopes, the namespace anchor and networking stay alive. Only
+# replace a running controller if it cannot serve this binary's requests.
+sync_runtime() {
+  uid="$(id -u tako)"
+  runtime_dir="/run/user/$uid"
+  [ -S "$runtime_dir/bus" ] || return 0
+  as_tako() {
+    runuser -u tako -- env XDG_RUNTIME_DIR="$runtime_dir" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" "$@" </dev/null
+  }
+  as_tako systemctl --user daemon-reload
+  if as_tako systemctl --user is-active --quiet tako-runtime.service &&
+     ! as_tako /usr/local/bin/tako-server runtime-ctl check >/dev/null 2>&1; then
+    as_tako systemctl --user restart tako-runtime.service
+    as_tako /usr/local/bin/tako-server runtime-ctl check
+  fi
+}
+
+backup=/usr/local/libexec/tako/upgrade.prev.tar
 case "$action" in
+  sync-runtime)
+    sync_runtime
+    exit 0
+    ;;
   upgrade-companions)
     # These processes execute the same binary as the primary. Refresh them
     # after its successful handoff (and after rollback), while upgrades still
@@ -144,11 +169,19 @@ case "$action" in
     ;;
   rollback)
     [ -f /usr/local/bin/tako-server.prev ] || { echo "error: previous tako-server binary not found" >&2; exit 1; }
-    install -m 0755 /usr/local/bin/tako-server.prev /usr/local/bin/tako-server
+    install -m 0755 /usr/local/bin/tako-server.prev /usr/local/bin/tako-server.new
+    mv -f /usr/local/bin/tako-server.new /usr/local/bin/tako-server
+    if [ -f "$backup" ]; then
+      tar -C / --unlink-first -xf "$backup"
+      systemctl daemon-reload
+      systemctl try-restart tako-network-helper.service
+      sync_runtime
+      rm -f "$backup"
+    fi
     exit 0
     ;;
   cleanup-upgrade)
-    rm -f /usr/local/bin/tako-server.prev
+    rm -f /usr/local/bin/tako-server.prev "$backup"
     exit 0
     ;;
   configure)

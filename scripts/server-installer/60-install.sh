@@ -142,6 +142,43 @@ for binary in tako-server tako-network-helper; do
 done
 tmp_bin="$tmp_extract/tako-server"
 
+# The previous refresh helper already saved the server executable. Save the
+# matching root-owned companions before changing any of them, including when
+# upgrading from a release that did not know about this archive.
+if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; then
+  (
+    umask 077
+    cd /
+    set --
+    for path in usr/local/libexec/tako/tako-network-helper \
+        usr/local/libexec/tako/umoci \
+        usr/local/libexec/tako/enter-runtime \
+        usr/local/libexec/tako/check-runtime \
+        usr/local/libexec/tako/complete-pairing \
+        usr/local/libexec/tako/installed-pairing.sha256 \
+        usr/local/libexec/tako/userns/unshare \
+        usr/local/libexec/tako/userns/nsenter \
+        usr/local/libexec/tako/userns/bwrap \
+        etc/systemd/user/tako-runtime.service \
+        etc/systemd/user/tako-runtime-anchor.service \
+        etc/systemd/user/tako-runtime-network.service \
+        etc/systemd/system/tako-server.service \
+        etc/systemd/system/tako-server-standby.service \
+        etc/systemd/system/tako-runtime-ready.service \
+        etc/systemd/system/tako-network-agent.service \
+        etc/systemd/system/tako-network-helper.service \
+        etc/systemd/system/tako-network@.service \
+        etc/systemd/system/tako-pairing.service \
+        etc/systemd/system/tako-pairing-complete.service etc/systemd/system/tako-pairing-complete.path \
+        etc/systemd/system/tako-network-helper.socket etc/systemd/system/tako-network.target; do
+      if [ -f "$path" ]; then set -- "$@" "$path"; fi
+    done
+    backup=usr/local/libexec/tako/upgrade.prev.tar
+    tar -cf "$backup.new" "$@"
+    mv -f "$backup.new" "$backup"
+  )
+fi
+
 install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
 
 if ! need_cmd cmp || ! cmp -s "$tmp_bin" /usr/local/bin/tako-server; then

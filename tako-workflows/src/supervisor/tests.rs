@@ -29,7 +29,6 @@ fn sleep_spec(cwd: PathBuf, workers: u32, sleep_secs: &str) -> WorkerSpec {
         isolation: None,
         lanes: Vec::new(),
         external: false,
-        container: false,
     }
 }
 
@@ -144,7 +143,6 @@ async fn shutdown_reaps_children_that_ignore_sigterm() {
         isolation: None,
         lanes: Vec::new(),
         external: false,
-        container: false,
     };
     let sup = WorkerSupervisor::new(spec);
     sup.start().await.unwrap();
@@ -186,7 +184,6 @@ fn failing_spec(cwd: PathBuf) -> WorkerSpec {
         isolation: None,
         lanes: Vec::new(),
         external: false,
-        container: false,
     }
 }
 
@@ -254,7 +251,6 @@ async fn clean_idle_exit_does_not_mark_unhealthy() {
         isolation: None,
         lanes: Vec::new(),
         external: false,
-        container: false,
     };
     let sup = WorkerSupervisor::new(spec);
     sup.wake().unwrap();
@@ -281,7 +277,6 @@ async fn background_reaper_collects_clean_idle_exit_without_poll() {
         isolation: None,
         lanes: Vec::new(),
         external: false,
-        container: false,
     };
     let sup = WorkerSupervisor::new(spec);
     sup.wake().unwrap();
@@ -314,7 +309,6 @@ async fn wake_accepts_clean_exit_when_worker_closes_bootstrap_pipe() {
         isolation: None,
         lanes: Vec::new(),
         external: false,
-        container: false,
     };
     let sup = WorkerSupervisor::new(spec);
 
@@ -433,7 +427,6 @@ async fn effective_env_sets_concurrency_and_idle_timeout() {
         isolation: None,
         lanes: Vec::new(),
         external: false,
-        container: false,
     };
     let [mut lane] = spec.resolved_lanes().try_into().unwrap();
     let env = spec.effective_env(&lane);

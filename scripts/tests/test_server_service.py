@@ -13,7 +13,7 @@ IS_ENABLED = SOURCE[
 SERVICE_SETUP = SOURCE[
     SOURCE.rindex('\nif [ "$SERVICE_MANAGER" = "systemd" ]; then\n') :
     SOURCE.index('\necho "OK installed tako-server"')
-]
+].replace('/bin/sh /usr/local/libexec/tako/service sync-runtime', ':')
 
 
 class ServerServiceTests(unittest.TestCase):

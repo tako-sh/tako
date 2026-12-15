@@ -34,6 +34,19 @@ fn pinned(name: &str, pin: &str) -> String {
     format!("docker://{repo}@{pin}")
 }
 
+const SKOPEO: &str = "/usr/bin/skopeo";
+
+fn require_skopeo(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if !path
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    {
+        return Err("Registry pulls require /usr/bin/skopeo. Install skopeo on the server or deploy an uploaded image.".into());
+    }
+    Ok(())
+}
+
 fn skopeo(arch: &str, stage: &Path, seconds: u64) -> Command {
     // The supervisor is UID 0 inside the mapped namespace. Registry tools
     // must see the real service account for its policy, credentials and
@@ -60,7 +73,7 @@ fn skopeo(arch: &str, stage: &Path, seconds: u64) -> Command {
         .arg(format!("--setenv=TMPDIR={}", stage.display()))
         .args([
             "--",
-            "/usr/bin/skopeo",
+            SKOPEO,
             "--override-os",
             "linux",
             "--override-arch",
@@ -168,6 +181,7 @@ pub(super) async fn copy(
     }
     let stage = layout.parent().ok_or("invalid image staging directory")?;
     let (name, requested) = reference(source)?;
+    require_skopeo(Path::new(SKOPEO))?;
     let pin = match requested {
         Some(pin) => pin.to_owned(),
         None => {
@@ -265,6 +279,20 @@ pub(super) async fn copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn registry_pull_checks_its_executable_before_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skopeo");
+        assert!(
+            require_skopeo(&path)
+                .unwrap_err()
+                .contains("/usr/bin/skopeo")
+        );
+        fs::write(&path, b"").unwrap();
+        assert!(require_skopeo(&path).is_err());
+        assert!(require_skopeo(Path::new("/bin/sh")).is_ok());
+    }
+
     #[test]
     fn registry_diagnostics_omit_remote_text_and_credentials() {
         assert_eq!(

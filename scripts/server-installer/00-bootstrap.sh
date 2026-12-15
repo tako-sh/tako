@@ -26,6 +26,7 @@ set -eu
 #   TAKO_ADVERTISED_HTTPS_PORT  external HTTPS port when using port forwarding
 #   TAKO_PAIRING_TOKEN_FILE new root-only token file in a trusted directory for unattended installs
 #
+#   TAKO_REGISTRY_PULLS     install Skopeo for registry pulls (default: 1, fresh upload-only host: 0)
 #   TAKO_SERVER_URL         override archive URL (.tar.zst or .tar.gz; optional)
 #   TAKO_DOWNLOAD_BASE_URL  override release download base URL (optional)
 #   TAKO_ALLOW_INSECURE_DOWNLOAD_BASE

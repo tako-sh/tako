@@ -112,6 +112,57 @@ rm() { printf 'rm %s\\n' "$*"; command rm "$@"; }
                 self.assertEqual('setcap ' in result.stdout, provider != 'native')
                 self.assertNotIn('systemctl ', result.stdout)
 
+    def test_refresh_restarts_only_an_incompatible_active_controller(self):
+        script = MAINTENANCE.replace('[ -S "$runtime_dir/bus" ]', 'true')
+        for active, compatible, fail_restart in [(0, 0, 0), (1, 1, 0), (1, 0, 0), (1, 0, 1)]:
+            with self.subTest(active=active, compatible=compatible, fail_restart=fail_restart):
+                fake = """
+id() { echo 990; }
+runuser() {
+  case "$*" in
+    *is-active*) [ "$ACTIVE" = 1 ];;
+    *runtime-ctl*) [ "$COMPATIBLE" = 1 ];;
+    *restart*) echo "$*"; [ "$FAIL" = 0 ] || return 1; COMPATIBLE=1;;
+  esac
+}
+"""
+                result = subprocess.run(['sh', '-s', '--', 'sync-runtime'], input=fake + script,
+                                        text=True, capture_output=True, timeout=5,
+                                        env={'ACTIVE':str(active),'COMPATIBLE':str(compatible),
+                                             'FAIL':str(fail_restart)})
+                self.assertEqual(result.returncode == 0, not fail_restart, result.stderr)
+                self.assertEqual('restart tako-runtime.service' in result.stdout,
+                                 bool(active and not compatible))
+                self.assertNotIn('tako-runtime-anchor', result.stdout)
+                self.assertNotIn('tako-runtime-network', result.stdout)
+
+    def test_rollback_restores_matching_companions_and_units(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / 'usr/local/bin/tako-server'
+            binary.parent.mkdir(parents=True)
+            binary.with_suffix('.prev').write_text('old')
+            paths = ['usr/local/libexec/tako/tako-network-helper',
+                     'usr/local/libexec/tako/enter-runtime', 'usr/local/libexec/tako/umoci',
+                     'etc/systemd/user/tako-runtime.service', 'etc/systemd/system/tako-server.service']
+            for path in paths:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text('old')
+            old = SOURCE[SOURCE.index('# The previous refresh helper'):SOURCE.index('install_umoci "$arch"')]
+            old = old.replace('cd /', 'cd ' + tmp).replace('/usr/local/bin/', tmp + '/usr/local/bin/')
+            subprocess.run(['sh', '-eu'], input=old, text=True, check=True, env={'SERVICE_MANAGER': 'systemd'})
+            for path in paths:
+                (root / path).write_text('new')
+            binary.write_text('new')
+            script = MAINTENANCE.replace('/usr/local/', tmp + '/usr/local/').replace('tar -C / ', 'tar -C ' + tmp + ' ')
+            script = script.replace('/run/user/', tmp + '/run/user/')
+            fake = 'systemctl() { echo "$*"; }\nid() { echo 990; }\n'
+            subprocess.run(['sh', '-s', '--', 'rollback'], input=fake + script, text=True, check=True,
+                           capture_output=True)
+            self.assertEqual(binary.read_text(), 'old')
+            for path in paths:
+                self.assertEqual((root / path).read_text(), 'old')
+
     def test_upgrade_refreshes_installed_companions_without_starting_inactive_services(self):
         for standby in (False, True):
             with self.subTest(standby=standby):
