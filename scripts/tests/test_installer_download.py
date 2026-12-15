@@ -40,7 +40,7 @@ class InstallerDownloadTests(unittest.TestCase):
                 pass
 
         source = (Path(__file__).resolve().parents[1] / 'install-tako-server.sh').read_text()
-        functions = source[source.index('github_auth_header() {'):source.index('download_stdout() {')]
+        functions = source[source.index('github_auth_header() {'):source.index('is_enabled() {')]
         if legacy_curl:
             functions += '''
 curl() {

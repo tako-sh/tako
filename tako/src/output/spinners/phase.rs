@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use indicatif::ProgressBar;
 
-use super::{finish_spinner_ok, phase_spinner_style};
+use super::{finish_spinner_ok, spinner_style};
 use crate::output::cursor::{
     clear_active_progress_bar, hide_cursor, register_active_progress_bar, show_cursor,
 };
@@ -35,7 +35,7 @@ impl PhaseSpinner {
             };
         }
 
-        let style = phase_spinner_style();
+        let style = spinner_style();
         let pb = if is_interactive() {
             let pb = ProgressBar::new_spinner();
             pb.set_style(style);

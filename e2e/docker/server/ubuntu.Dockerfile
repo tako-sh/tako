@@ -29,7 +29,6 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
         ca-certificates \
         curl \
         iptables \
-        netcat-openbsd \
         sudo \
         systemd systemd-sysv systemd-resolved libpam-systemd dbus iproute2 wireguard-tools nftables python3 dbus-user-session \
         crun slirp4netns uidmap netavark aardvark-dns bubblewrap skopeo util-linux \

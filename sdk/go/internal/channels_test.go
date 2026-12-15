@@ -363,3 +363,26 @@ func TestChannelRegistrationAcceptsTopLevelCombinatorsThatOnlyConstrainParams(t 
 		}
 	}
 }
+
+func TestChannelRegistryOwnsDefinitions(t *testing.T) {
+	r := NewChannelRegistry()
+	auth := &ChannelAuthScheme{}
+	schema := json.RawMessage(`{"type":"object"}`)
+	r.Register("test", ChannelDefinition{Auth: auth, ParamsSchema: schema})
+	if auth.HeaderName != "" {
+		t.Fatal("default header applied to caller's scheme")
+	}
+	auth.CookieName = "caller"
+	schema[0] = '!'
+	def := r.Lookup("test")
+	def.Auth.HeaderName = "lookup"
+	def.ParamsSchema[0] = '?'
+	r.Metadata()[0].ParamsSchema[0] = '.'
+	want := ChannelAuthScheme{HeaderName: "authorization"}
+	if got := r.Lookup("test"); *got.Auth != want || string(got.ParamsSchema) != `{"type":"object"}` {
+		t.Fatalf("registry aliases caller data: %+v", got)
+	}
+	if got := r.Metadata()[0]; got.Auth.Scheme != want || string(got.ParamsSchema) != `{"type":"object"}` {
+		t.Fatalf("unexpected metadata: %+v", got)
+	}
+}

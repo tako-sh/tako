@@ -60,9 +60,44 @@ const TEST_SERVER_CHECKSUM_MANIFEST_SIG_BASE64: &str = "nZdPJ9zO2xgD3KYpdDWovNaM
 
 #[test]
 fn build_upgrade_owner_is_shell_safe() {
-    let owner = build_upgrade_owner("prod-1");
+    let owner = build_upgrade_owner("prod-1").unwrap();
+    assert_ne!(owner, build_upgrade_owner("prod-1").unwrap());
     assert!(owner.contains("upgrade-prod-1-"));
     assert!(owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+}
+
+#[tokio::test]
+async fn lost_upgrade_reply_releases_only_the_attempted_owner_without_replaying_entry() {
+    let mut calls = Vec::new();
+    let result = enter_upgrade_mode("attempt", |command| {
+        std::future::ready(match command {
+            Command::EnterUpgrading { owner } => {
+                calls.push(("enter", owner));
+                Err(crate::ssh::SshError::Timeout("lost reply".into()))
+            }
+            Command::ExitUpgrading { owner } => {
+                calls.push(("exit", owner));
+                Ok(Response::ok(serde_json::Value::Null))
+            }
+            _ => panic!("unexpected command"),
+        })
+    })
+    .await;
+    assert!(result.unwrap_err().contains("lost reply"));
+    assert_eq!(
+        calls,
+        [("enter", "attempt".into()), ("exit", "attempt".into())]
+    );
+}
+
+#[tokio::test]
+async fn rejected_upgrade_does_not_attempt_to_release_another_owner() {
+    let result = enter_upgrade_mode("attempt", |command| {
+        assert!(matches!(command, Command::EnterUpgrading { .. }));
+        std::future::ready(Ok(Response::error("already upgrading")))
+    })
+    .await;
+    assert_eq!(result.unwrap_err(), "already upgrading");
 }
 
 #[test]
@@ -144,8 +179,8 @@ fn upgrade_reload_handoff_commands_write_and_remove_owner_marker() {
 
 #[test]
 fn build_upgrade_owner_differs_by_server_name() {
-    let a = build_upgrade_owner("prod-1");
-    let b = build_upgrade_owner("prod-2");
+    let a = build_upgrade_owner("prod-1").unwrap();
+    let b = build_upgrade_owner("prod-2").unwrap();
     assert_ne!(a, b, "different servers should produce different owner IDs");
     assert!(a.contains("prod-1"));
     assert!(b.contains("prod-2"));

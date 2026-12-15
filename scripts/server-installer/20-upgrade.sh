@@ -2,9 +2,6 @@
 install_upgrade_helpers() {
   mkdir -p /etc/tako
   # The privileged helper reads only this root-owned configuration.
-  case "$TAKO_HOME:$TAKO_USER" in
-    *[!a-zA-Z0-9_./:-]*) echo "error: unsupported isolation path or user" >&2; exit 1 ;;
-  esac
   printf '%s\n%s\n' "$TAKO_HOME" "$TAKO_USER" > /etc/tako/isolation.conf
   chown root:root /etc/tako /etc/tako/isolation.conf
   chmod 0755 /etc/tako
@@ -20,9 +17,6 @@ EOF
   mkdir -p "$helper_dir"
   chown root:root "$helper_dir"
   chmod 0755 "$helper_dir"
-  case "$TAKO_SOCKET" in
-    *[!a-zA-Z0-9_./:-]*) echo "error: unsupported socket path" >&2; exit 1 ;;
-  esac
   printf '%s\n%s\n%s\n' "$TAKO_USER" "$TAKO_HOME" "$TAKO_SOCKET" > "$helper_dir/install-settings"
   chown root:root "$helper_dir/install-settings"
   chmod 0644 "$helper_dir/install-settings"

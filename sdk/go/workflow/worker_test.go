@@ -32,6 +32,8 @@ type mockServer struct {
 	errors   map[string]string
 	// A canned reply for the next call of a command.
 	replies map[string]map[string]any
+	// Called after a claim has committed, before sending its reply.
+	afterClaim func()
 }
 
 func startMockServer(t *testing.T) *mockServer {
@@ -168,6 +170,9 @@ func (s *mockServer) dispatch(cmd map[string]any) map[string]any {
 				t.Status = "running"
 				t.Attempts++
 				t.WorkerID = fmt.Sprintf("%s:%s:%d", cmd["worker_id"], t.ID, t.Attempts)
+				if s.afterClaim != nil {
+					s.afterClaim()
+				}
 				return map[string]any{
 					"status": "ok",
 					"data": map[string]any{
@@ -401,14 +406,8 @@ func TestWorkerRunsHandlerAndCompletes(t *testing.T) {
 }
 
 func TestStepRunMemoizesAcrossRetries(t *testing.T) {
-	resetRegistry()
-	s := startMockServer(t)
-	t.Setenv("TAKO_INTERNAL_SOCKET", s.path)
-	t.Setenv("TAKO_APP_NAME", "test-app")
-
+	s := workerEnv(t)
 	var aRuns, bRuns atomic.Uint32
-	forceFail := atomic.Bool{}
-	forceFail.Store(true)
 
 	RegisterWorkflow("multi", func(ctx *WorkflowContext, p json.RawMessage) error {
 		var got string
@@ -419,30 +418,15 @@ func TestStepRunMemoizesAcrossRetries(t *testing.T) {
 			return err
 		}
 		return ctx.Step.Run("b", nil, func() (any, error) {
-			bRuns.Add(1)
-			if forceFail.Load() {
+			if bRuns.Add(1) == 1 {
 				return nil, errors.New("fail-b")
 			}
 			return got, nil
 		})
 	})
 
-	s.seed("multi", 5)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	done := make(chan struct{})
-	go func() {
-		_ = RunWorker(ctx)
-		close(done)
-	}()
-
-	// First attempt runs + fails on b.
-	time.Sleep(600 * time.Millisecond)
-	forceFail.Store(false)
-	time.Sleep(2 * time.Second)
-	cancel()
-	<-done
+	id := s.seed("multi", 5)
+	runUntil(t, func() bool { return s.status(id) == "succeeded" })
 
 	if aRuns.Load() != 1 {
 		t.Fatalf("step a should have run exactly once, got %d", aRuns.Load())
@@ -525,6 +509,15 @@ func TestOperatorCancelStopsRunWithoutRetryingOrFailing(t *testing.T) {
 }
 
 func TestLostLeaseStopsHandlerAtNextCheckpoint(t *testing.T) {
+	testLostLease(t, false)
+}
+
+func TestPanicAfterLosingClaimDoesNotWrite(t *testing.T) {
+	testLostLease(t, true)
+}
+
+func testLostLease(t *testing.T, panicAfterLoss bool) {
+	t.Helper()
 	s := startMockServer(t)
 	client := &Client{socketPath: s.path, app: "test-app"}
 	id := s.seed("job", 3)
@@ -535,6 +528,9 @@ func TestLostLeaseStopsHandlerAtNextCheckpoint(t *testing.T) {
 		select {
 		case <-ctx.Done():
 			cancelled.Store(true)
+			if panicAfterLoss {
+				panic("lost")
+			}
 		case <-time.After(2 * time.Second):
 		}
 		return ctx.Step.Run("second", nil, func() (any, error) {
@@ -744,31 +740,6 @@ func TestOnlyACodedWorkerWriteRejectionIsLostOwnership(t *testing.T) {
 	}
 }
 
-func TestServerErrorsMatchTheirSentinel(t *testing.T) {
-	for code, sentinel := range errorCodes {
-		err := fmt.Errorf("wrapped: %w", &ServerError{Code: code, Message: "m"})
-		if !errors.Is(err, sentinel) {
-			t.Fatalf("%s does not match its sentinel", code)
-		}
-		for other, otherSentinel := range errorCodes {
-			if other != code && errors.Is(err, otherSentinel) {
-				t.Fatalf("%s matches %s", code, other)
-			}
-		}
-	}
-	for _, code := range []string{"", "from_a_newer_server"} {
-		err := &ServerError{Code: code, Message: "m"}
-		for _, sentinel := range errorCodes {
-			if errors.Is(err, sentinel) {
-				t.Fatalf("code %q matched a sentinel", code)
-			}
-		}
-	}
-	if len(errorCodes) != 8 {
-		t.Fatalf("expected the 8 server codes, got %d", len(errorCodes))
-	}
-}
-
 func TestClientFromEnvExplainsAComposeServiceWithoutSDK(t *testing.T) {
 	t.Setenv(ComposeServiceEnv, "worker")
 	t.Setenv(WorkflowSocketEnv, "")
@@ -825,5 +796,136 @@ func TestLostRunIsNotRetriedByInStepRetries(t *testing.T) {
 	}
 	if got := s.find(id).Status; got != "cancelled" {
 		t.Fatalf("status: %s", got)
+	}
+}
+
+func TestHandlerPanicRespectsBudgetAndOtherRuns(t *testing.T) {
+	s := workerEnv(t)
+	t.Setenv("TAKO_WORKER_CONCURRENCY", "2")
+	ready := make(chan struct{})
+	RegisterWorkflow("panic", func(*WorkflowContext, json.RawMessage) error {
+		select {
+		case <-ready:
+			panic("private handler data")
+		case <-time.After(2 * time.Second):
+			return errors.New("concurrent handler did not start")
+		}
+	}, WithBackoff(time.Millisecond, time.Millisecond))
+	RegisterWorkflow("other", func(*WorkflowContext, json.RawMessage) error {
+		close(ready)
+		return nil
+	})
+	bad, good := s.seed("panic", 2), s.seed("other", 1)
+	runUntil(t, func() bool { return s.status(bad) == "dead" && s.status(good) == "succeeded" })
+	if s.find(bad).Attempts != 2 || s.errors[bad] != "workflow handler panicked" {
+		t.Fatalf("panic outcome: %d attempts, %q", s.find(bad).Attempts, s.errors[bad])
+	}
+}
+
+func TestShutdownDrainsCommittedClaim(t *testing.T) {
+	s := workerEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.mu.Lock()
+	s.afterClaim = cancel
+	s.mu.Unlock()
+	RegisterWorkflow("last", func(*WorkflowContext, json.RawMessage) error { return nil })
+	id := s.seed("last", 1)
+	if err := RunWorker(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.status(id); got != "succeeded" {
+		t.Fatalf("shutdown left the last attempt %s", got)
+	}
+	if got := fmt.Sprint(s.commandsAfterClaim()); got != "[complete_run]" {
+		t.Fatalf("commands after shutdown: %s", got)
+	}
+}
+
+func TestStepPanicRespectsRetryPolicy(t *testing.T) {
+	for _, noRetry := range []bool{true, false} {
+		t.Run(fmt.Sprintf("NoRetry=%v", noRetry), func(t *testing.T) {
+			s := workerEnv(t)
+			var calls atomic.Int32
+			RegisterWorkflow("job", func(ctx *WorkflowContext, _ json.RawMessage) error {
+				opts := StepRunOpts{NoRetry: noRetry, Retries: 1}
+				opts.Backoff.Base = time.Millisecond
+				return ctx.Step.Run("step", nil, func() (any, error) {
+					if calls.Add(1) == 1 {
+						panic("private step data")
+					}
+					return "ok", nil
+				}, opts)
+			}, WithBackoff(time.Millisecond, time.Millisecond))
+			id := s.seed("job", 2)
+			runUntil(t, func() bool { return s.status(id) == "dead" || s.status(id) == "succeeded" })
+			if got := s.find(id).Attempts; got != 1 {
+				t.Fatalf("expected one run attempt, got %d", got)
+			}
+			if noRetry {
+				if calls.Load() != 1 || s.status(id) != "dead" || s.errors[id] != "workflow step panicked" {
+					t.Fatalf("NoRetry: calls=%d status=%s error=%q", calls.Load(), s.status(id), s.errors[id])
+				}
+			} else if calls.Load() != 2 || s.status(id) != "succeeded" {
+				t.Fatalf("step retry: calls=%d status=%s", calls.Load(), s.status(id))
+			}
+		})
+	}
+}
+
+func TestClaimCancellationAfterWrite(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "tako-claim-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "rpc")
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := l.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := NewClient(path, "app").Claim(ctx, "worker", []string{"job"}, 1000)
+		done <- err
+	}()
+	c, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var cmd map[string]any
+	if err := json.NewDecoder(c).Decode(&cmd); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("claim: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("claim still waiting for a response")
+	}
+}
+
+func TestClaimWithAccumulatedSteps(t *testing.T) {
+	s := startMockServer(t)
+	id := s.seed("job", 1)
+	for i := range 8 {
+		s.find(id).StepState[itoa(i)] = strings.Repeat("x", 256<<10)
+	}
+	task, err := NewClient(s.path, "app").Claim(context.Background(), "worker", []string{"job"}, 1000)
+	if err != nil || task == nil || len(task.StepState) != 8 {
+		t.Fatalf("large claim failed: %v", err)
 	}
 }

@@ -12,6 +12,7 @@ pub mod container;
 pub mod database;
 mod error_code;
 mod error_codes;
+mod error_names;
 pub mod instance_env;
 pub mod network;
 mod protocol;

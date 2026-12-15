@@ -44,6 +44,7 @@ impl StateStore {
 
     pub(crate) const UPGRADE_LOCK_STALE_SECS: i64 = 600;
 
+    // A failed enter or exit must never commit the owner without its mode.
     pub fn try_acquire_upgrade_lock(&self, owner: &str) -> Result<bool, StateStoreError> {
         self.write(|tx| {
             let mut lock = tx.open_table(LOCK)?;
@@ -61,6 +62,7 @@ impl StateStore {
                 }
             }
             lock.insert((), (owner, now))?;
+            tx.open_table(MODE)?.insert((), "upgrading")?;
             Ok(true)
         })
     }
@@ -72,6 +74,7 @@ impl StateStore {
                 return Ok(false);
             }
             lock.remove(())?;
+            tx.open_table(MODE)?.insert((), "normal")?;
             Ok(true)
         })
     }

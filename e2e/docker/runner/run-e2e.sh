@@ -128,7 +128,7 @@ wait_tako_socket() {
   local host=$1
   for _ in $(seq 1 120); do
     if ssh_exec "$host" \
-      "printf '%s\n' '{\"command\":\"list\"}' | nc -U /var/run/tako/tako.sock | head -n 1 | grep -q ." \
+      "printf '%s\n' '{\"command\":\"server_info\"}' | /usr/local/bin/tako-server --socket-request" \
       >/dev/null 2>&1; then
       return 0
     fi

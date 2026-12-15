@@ -3,8 +3,9 @@ mod readiness;
 mod task_tree;
 
 use crate::output;
-use crate::ssh::SshClient;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use crate::ssh::{SshClient, SshResult};
+use std::time::Duration;
+use tako_core::{Command, Response};
 use tracing::Instrument;
 
 #[cfg(test)]
@@ -31,15 +32,62 @@ struct VerifiedReleaseAsset {
     expected_sha256: String,
 }
 
-fn build_upgrade_owner(server_name: &str) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let raw = format!("upgrade-{server_name}-{now}-{}", std::process::id());
-    raw.chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-        .collect()
+fn build_upgrade_owner(server_name: &str) -> Result<String, String> {
+    // Different controllers can have the same PID and start in the same second.
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(|e| format!("Failed to generate upgrade owner: {e}"))?;
+    let name = server_name.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    Ok(format!("upgrade-{name}-{}", hex::encode(nonce)))
+}
+
+async fn enter_upgrade_mode<F: Future<Output = SshResult<Response>> + Send>(
+    owner: &str,
+    mut send: impl FnMut(Command) -> F,
+) -> Result<(), String> {
+    match send(Command::EnterUpgrading {
+        owner: owner.into(),
+    })
+    .await
+    {
+        Ok(Response::Ok { .. }) => Ok(()),
+        Ok(Response::Error { message, .. }) => Err(message),
+        Err(error) => {
+            // Never replay entry. Only this attempt's owner can undo a
+            // committed upgrade whose reply was lost.
+            release_after_failure(owner, send).await;
+            Err(error.to_string())
+        }
+    }
+}
+
+async fn exit_upgrade_mode<F: Future<Output = SshResult<Response>> + Send>(
+    owner: &str,
+    mut send: impl FnMut(Command) -> F,
+) -> Result<(), String> {
+    match send(Command::ExitUpgrading {
+        owner: owner.into(),
+    })
+    .await
+    {
+        Ok(Response::Ok { .. }) => Ok(()),
+        Ok(Response::Error { message, .. }) => Err(message),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+async fn release_after_failure<F: Future<Output = SshResult<Response>> + Send>(
+    owner: &str,
+    mut send: impl FnMut(Command) -> F,
+) {
+    for attempt in 1..=5 {
+        match exit_upgrade_mode(owner, &mut send).await {
+            Ok(()) => return,
+            Err(error) if attempt == 5 => {
+                tracing::warn!("Could not confirm upgrade lock release for {owner}: {error}")
+            }
+            Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+        }
+    }
 }
 
 fn first_non_empty_line(value: &str) -> Option<&str> {
@@ -334,7 +382,7 @@ async fn run_server_upgrade(
     target: &crate::config::ServerTarget,
     force: bool,
 ) -> Result<Option<String>, String> {
-    let owner = build_upgrade_owner(name);
+    let owner = build_upgrade_owner(name)?;
     let mut upgrade_mode_entered = false;
     let mut binary_replaced = false;
     let mut reload_handoff_data_dir = None;
@@ -354,12 +402,7 @@ async fn run_server_upgrade(
             .map_err(|e| format!("Failed to verify release metadata: {e}"))?;
 
         let _t = output::timed("Enter upgrade mode");
-        ssh.tako_enter_upgrading_allow_incompatible(&owner, force)
-            .await
-            .map_err(|e| match &e {
-                crate::ssh::SshError::CommandFailed(m) => m.clone(),
-                other => other.to_string(),
-            })?;
+        enter_upgrade_mode(&owner, |cmd| ssh.maintenance_rpc(cmd, force)).await?;
         drop(_t);
         upgrade_mode_entered = true;
 
@@ -393,7 +436,7 @@ async fn run_server_upgrade(
             tracing::debug!("Binary unchanged, skipping reload");
             // An earlier upgrade may have left these on an older binary.
             refresh_upgrade_companions(ssh).await?;
-            ssh.tako_exit_upgrading_allow_incompatible(&owner, force)
+            exit_upgrade_mode(&owner, |cmd| ssh.maintenance_rpc(cmd, force))
                 .await
                 .map_err(|error| format!("Failed to exit upgrading mode: {error}"))?;
             upgrade_mode_entered = false;
@@ -435,7 +478,7 @@ async fn run_server_upgrade(
 
         refresh_upgrade_companions(ssh).await?;
 
-        ssh.tako_exit_upgrading_allow_incompatible(&owner, force)
+        exit_upgrade_mode(&owner, |cmd| ssh.maintenance_rpc(cmd, force))
             .await
             .map_err(|error| format!("Failed to exit upgrading mode: {error}"))?;
         upgrade_mode_entered = false;
@@ -490,26 +533,7 @@ async fn run_server_upgrade(
     }
 
     if result.is_err() && upgrade_mode_entered {
-        tracing::debug!("Upgrade failed, attempting to release upgrade lock (owner: {owner})");
-        for attempt in 0..5 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-            match ssh
-                .tako_exit_upgrading_allow_incompatible(&owner, force)
-                .await
-            {
-                Ok(()) => {
-                    tracing::debug!("Upgrade lock released (attempt {attempt})");
-                    break;
-                }
-                Err(e) => {
-                    tracing::debug!(
-                        "Failed to release upgrade lock, retrying (attempt {attempt}): {e}"
-                    );
-                }
-            }
-        }
+        release_after_failure(&owner, |cmd| ssh.maintenance_rpc(cmd, force)).await;
     }
 
     if let Some(data_dir) = reload_handoff_data_dir {

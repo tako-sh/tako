@@ -6,7 +6,7 @@ import { initBootstrapFromFd, readBootstrapData } from "./secrets-fd";
 import { bootstrapWorker, type WorkerBootstrapOptions } from "../workflows/bootstrap";
 import { workflowsEngine } from "../workflows/engine";
 
-export async function startBunWorker(options?: WorkerBootstrapOptions): Promise<void> {
+export async function startWorker(options?: WorkerBootstrapOptions): Promise<void> {
   installStdioBridge("worker");
   installErrorHooks("worker");
   installConsoleBridge("worker");

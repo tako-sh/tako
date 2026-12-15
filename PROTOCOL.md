@@ -153,6 +153,8 @@ No management command carries secret values. Before a deploy, the CLI publishes 
 
 Server upgrades run the candidate binary in check-only mode before reload. The candidate checks the invoking CLI version and every active release, then repeats the check after the new process is ready. A mismatch aborts the upgrade. If a failure happens after reload starts, Tako restores and restarts the previous binary before leaving upgrade mode. `tako network server upgrade --force` permits an incompatible attempt but does not disable readiness or rollback.
 
+Each upgrade attempt uses a fresh owner ID. If another management operation holds the lock, the server rejects `EnterUpgrading` immediately. It records ownership and upgrade mode in one transaction. If the entry reply is lost, the CLI sends `ExitUpgrading` with the same owner ID. Only that owner can release the lock.
+
 Before the controlled reload, the CLI writes a one-shot upgrade-owner marker under the server data directory. The candidate consumes it and preserves the matching persisted upgrade fence through state restoration and the post-readiness check. An ordinary reload has no marker, so it still clears a stale upgrade lock.
 
 ## Executable owners
@@ -226,6 +228,8 @@ Every reply is `tako_core::Response`: `{"status":"ok","data":...}` or `{"status"
 | `channel_closed`         | The stream has a retained close marker.                                                                                                                            | `channel_publish`; network `publish`                                                                  |
 | `signal_inbox_full`      | A run-addressed signal would take the run's inbox past 1,000 entries or 8 MiB of payload. Nothing was stored.                                                      | `signal` with `run_id`                                                                                |
 | `unavailable`            | Draining, an unhealthy worker, network or publisher overload, an unreachable destination, the stream limit, or a busy or disconnected workflow store. Retry later. | `enqueue_run`, `network_call`, `channel_publish`, `channel_close`, `kv`, workflow commands            |
+
+After editing the `socket` scope of `errkit.json`, run `bun run errors` and commit the generated files. Errkit generates the Rust catalogs. The same command derives the readable wire names for the server and all three SDKs. Keep the six-character IDs in the catalog and the entry names on the socket.
 
 SDKs decide lost ownership only from `run_not_owned` on a worker write, never from message text: other messages, such as the `run_id_conflict` one, echo caller-chosen values. A network recipient replies with the same shape; a rejection from its own internal socket keeps its code, not its message. JavaScript exposes the code as `TakoError.reason` (with `code: "TAKO_RPC_ERROR"`), Go as `*ServerError.Code` matched by sentinels such as `ErrRunNotOwned` with `errors.Is`, and Rust as `tako::ErrorCode` (`ErrorCode::of(&io::Error)` for network calls, `StoreError::Rejected(Option<ErrorCode>)` for Store invalidations).
 

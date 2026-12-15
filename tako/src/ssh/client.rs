@@ -93,14 +93,6 @@ impl SshConfig {
         self
     }
 
-    /// Same target and key, different SSH user.
-    pub fn as_user(&self, user: &str) -> Self {
-        Self {
-            user: user.to_string(),
-            ..self.clone()
-        }
-    }
-
     /// Get the SSH keys directory
     pub fn keys_directory(&self) -> PathBuf {
         self.keys_dir.clone().unwrap_or_else(|| {
@@ -203,10 +195,7 @@ impl Handler for SshHandler {
 /// SSH client for remote operations
 pub struct SshClient {
     config: SshConfig,
-    /// SSH session handle (public for SFTP access)
-    pub handle: Option<Handle<SshHandler>>,
-    authenticated_public_key: Option<String>,
-
+    handle: Option<Handle<SshHandler>>,
     tako_hello_checked: std::sync::atomic::AtomicBool,
 }
 
@@ -216,7 +205,6 @@ impl SshClient {
         Self {
             config,
             handle: None,
-            authenticated_public_key: None,
             tako_hello_checked: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -313,21 +301,6 @@ impl SshClient {
     /// Check if connected
     pub fn is_connected(&self) -> bool {
         self.handle.is_some()
-    }
-
-    /// Get the config
-    pub fn config(&self) -> &SshConfig {
-        &self.config
-    }
-
-    pub fn authenticated_public_key(&self) -> Option<&str> {
-        self.authenticated_public_key.as_deref()
-    }
-}
-
-impl Drop for SshClient {
-    fn drop(&mut self) {
-        // Connection will be closed when handle is dropped
     }
 }
 
