@@ -274,6 +274,15 @@ jobs:
             (cd "$dir" && go build -o /dev/null .)
           done
 
+  errkit:
+    name: Generated error catalogs
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: lilienblum/errkit@3d9a52572ce81a98323315467b5e4ebc8fa6d722 # v0.6.1
+
   bun:
     name: Bun
     needs: [detect-changes]
@@ -288,11 +297,6 @@ jobs:
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
-
-      - name: Check generated error catalogs
-        run: |
-          bun run errors
-          git diff --exit-code
 
       - name: SDK build
         run: bun run --filter 'tako.sh' build
