@@ -63,6 +63,7 @@ jobs:
           rustfmt --edition 2024 --check probe.rs
           cargo test --release --locked
           cargo build --release --locked --message-format=json | /usr/bin/python3 -B filter_equivalence.py
+          python3 -B -m unittest test_compare
           python3 -B ../report.py ../results/launcher-*.jsonl.gz
       - name: Check the rootless environment
         run: |

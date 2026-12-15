@@ -134,8 +134,7 @@ def invoke(command, work, log, errors=None):
                 child.kill()
                 raise TimeoutError("launcher")
         require(child.wait() == 0, "launch failed")
-        if child.stdout:
-            return int(child.stdout.readline())
+        return int(child.stdout.readline()) if child.stdout is not None else None
 
 
 @contextlib.contextmanager
@@ -157,6 +156,32 @@ def checked(result):
     if result != 0:
         number = ctypes.get_errno()
         raise OSError(number, os.strerror(number))
+
+
+def nonblocking(path, flags):
+    return os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+
+
+@contextlib.contextmanager
+def readers(task):
+    with (open(task / "stdout.pipe", "r+b", buffering=0, opener=nonblocking) as output,
+          open(task / "stderr.pipe", "r+b", buffering=0, opener=nonblocking) as errors):
+        try:
+            yield output.fileno()
+        except BaseException:
+            # An empty nonblocking FIFO returns None. Preserve the launch
+            # failure whether or not the application wrote diagnostics.
+            detail = errors.read(4096)
+            if detail:
+                print("task stderr:", detail.decode(errors="replace"), file=sys.stderr)
+            raise
+
+
+@contextlib.contextmanager
+def writers(task):
+    with (open(task / "stdout.pipe", "wb", buffering=0) as output,
+          open(task / "stderr.pipe", "wb", buffering=0) as errors):
+        yield output, errors
 
 
 @contextlib.contextmanager
@@ -187,19 +212,8 @@ def bundle(work, use_sdk=False):
         options = f"lowerdir={work}/lower,upperdir={task}/upper,workdir={task}/work,userxattr"
         checked(libc.mount(b"overlay", bytes(target), b"overlay", 6, options.encode()))  # nosuid,nodev
         stack.callback(lambda: checked(libc.umount(bytes(target))))
-        for stream in ("stdout", "stderr"):
-            fd = os.open(task / (stream + ".pipe"), os.O_RDWR | os.O_NONBLOCK)
-            stack.callback(os.close, fd)
-            if stream == "stdout":
-                stdout = fd
-        try:
+        with readers(task) as stdout:
             yield task, stdout
-        except BaseException:
-            try:
-                print("task stderr:", os.read(fd, 4096).decode(errors="replace"), file=sys.stderr)
-            except BlockingIOError:
-                pass
-            raise
     # Never walk a merged image or remove recovery state after a failure.
     shutil.rmtree(task)
 
@@ -217,8 +231,7 @@ def sample(engine, work, parent, profile, server, use_sdk):
         crun = [launch.crun_override() or "crun", "--root", work / "state", "--cgroup-manager=cgroupfs"]
         if engine == "crun":
             (task / "config.json").write_text(json.dumps(config(task, group, profile, use_sdk)))
-            log = stack.enter_context(open(task / "stdout.pipe", "wb", buffering=0))
-            errors = stack.enter_context(open(task / "stderr.pipe", "wb", buffering=0))
+            log, errors = stack.enter_context(writers(task))
             command = [*crun, "run", "-d", "--pid-file", task / "pid", "-b", task, task.name]
         else:
             if use_sdk:
