@@ -8,7 +8,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = (ROOT / 'scripts/install-tako-server.sh').read_text()
 MAINTENANCE = SOURCE.split('cat > "$helper_dir/service" <<\'EOF\'\n', 1)[1].split('\nEOF\n', 1)[0]
-DIRECTORY_SETUP = SOURCE[SOURCE.index('socket_dir="$(dirname "$TAKO_SOCKET")"'):
+DIRECTORY_SETUP = SOURCE[SOURCE.index('mkdir -p "$TAKO_HOME" "$socket_dir"'):
                          SOURCE.index('echo "OK prepared data and socket directories"')]
 
 
@@ -37,9 +37,9 @@ class NativeAgentLifecycleTests(unittest.TestCase):
                 ['sh', '-eu'], text=True, capture_output=True, timeout=5,
                 input='chown() { printf "%s\\n" "$*"; }\n' + DIRECTORY_SETUP,
                 env={**os.environ, 'TAKO_USER': 'tako', 'TAKO_HOME': str(home),
-                     'TAKO_SOCKET': f'{tmp}/run/tako.sock'})
+                     'socket_dir': f'{tmp}/run/tako'})
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.splitlines(), [f'tako:tako-app {home}', f'tako:tako {tmp}/run'])
+            self.assertEqual(result.stdout.splitlines(), [f'tako:tako-app {home}', f'tako:tako {tmp}/run/tako'])
             for path in (layer.parent, archive):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o700)
             self.assertEqual(layer.stat().st_mode & 0o777, 0o600)

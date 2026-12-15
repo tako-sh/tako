@@ -184,7 +184,6 @@ fi
 
 install_upgrade_helpers
 
-socket_dir="$(dirname "$TAKO_SOCKET")"
 mkdir -p "$TAKO_HOME" "$socket_dir"
 chown "$TAKO_USER":tako-app "$TAKO_HOME"
 chown "$TAKO_USER":"$TAKO_USER" "$socket_dir"

@@ -14,7 +14,7 @@ set -eu
 # - installs maintenance helpers and sudoers for the tako service user
 #
 # Optional env vars:
-#   TAKO_SOCKET             absolute management socket path, default: /var/run/tako/tako.sock
+#   TAKO_SOCKET             socket in /run/tako or /var/run/tako, default: /var/run/tako/tako.sock
 #   TAKO_HTTP_PORT          public HTTP port for tako-server (default: 80)
 #   TAKO_HTTPS_PORT         public HTTPS port for tako-server (default: 443)
 #   TAKO_VPN_PROVIDER       native only (alias: TAKO_VPN; default: native)
@@ -123,8 +123,19 @@ if [ "$TAKO_USER" != tako ] || [ "$TAKO_HOME" != /opt/tako ]; then
   echo 'error: native networking requires TAKO_USER=tako and TAKO_HOME=/opt/tako' >&2
   exit 1
 fi
-case "$TAKO_SOCKET" in
-  *[!a-zA-Z0-9_./:-]*|[!/]*) echo "error: unsupported socket path" >&2; exit 1 ;;
+# Installation changes the parent to tako:tako 0700. Only the directory
+# provisioned by the units' RuntimeDirectory=tako is dedicated to this socket.
+socket_dir="${TAKO_SOCKET%/*}"
+case "$socket_dir" in
+  /run/tako|/var/run/tako) ;;
+  *) echo "error: TAKO_SOCKET must be directly under /run/tako or /var/run/tako" >&2; exit 1 ;;
+esac
+if [ -L "$socket_dir" ]; then
+  echo "error: socket directory must not be a symlink" >&2
+  exit 1
+fi
+case "${TAKO_SOCKET##*/}" in
+  ''|.|*..*|*[!a-zA-Z0-9_.:-]*) echo "error: unsupported socket filename" >&2; exit 1 ;;
 esac
 
 github_auth_header() {
@@ -1570,7 +1581,6 @@ fi
 
 install_upgrade_helpers
 
-socket_dir="$(dirname "$TAKO_SOCKET")"
 mkdir -p "$TAKO_HOME" "$socket_dir"
 chown "$TAKO_USER":tako-app "$TAKO_HOME"
 chown "$TAKO_USER":"$TAKO_USER" "$socket_dir"
