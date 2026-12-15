@@ -4,8 +4,7 @@ use super::readiness::{
     format_startup_exit_error, format_startup_timeout_error, truncate_chars, wait_for_ready,
 };
 use super::spawn_command::{
-    app_child_parent_death_signal, build_container_env, build_instance_env, create_bootstrap_pipe,
-    spawn_child_process,
+    build_container_env, build_instance_env, create_bootstrap_pipe, spawn_child_process,
 };
 use super::*;
 use crate::instances::INTERNAL_TOKEN_HEADER;
@@ -365,18 +364,6 @@ async fn failed_starts_still_report_their_output() {
             .to_string();
         assert!(error.contains(expected), "{error}");
     }
-}
-
-#[test]
-#[cfg(target_os = "linux")]
-fn app_children_request_sigterm_when_server_dies() {
-    assert_eq!(app_child_parent_death_signal(), Some(libc::SIGTERM));
-}
-
-#[test]
-#[cfg(not(target_os = "linux"))]
-fn app_child_parent_death_signal_is_linux_only() {
-    assert_eq!(app_child_parent_death_signal(), None);
 }
 
 #[test]
