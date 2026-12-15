@@ -1,8 +1,4 @@
 
-ensure_privileged_bind_capability() {
-  : # Native units grant capabilities to the proxy; the agent binary has none.
-}
-
 if is_enabled "$TAKO_RESTART_SERVICE" && [ "$SERVICE_MANAGER" = "none" ]; then
   echo "error: systemd must be running to start tako-server" >&2
   exit 1

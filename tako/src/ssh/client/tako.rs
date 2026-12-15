@@ -4,7 +4,6 @@ use tako_core::{Command, Response, ServerRuntimeInfo};
 
 use super::*;
 
-const MANAGEMENT_AUTH_KEYS_PATH: &str = "/opt/tako/management-authorized-keys";
 #[cfg(test)]
 pub(super) const INSTALL_SERVER_SCRIPT: &str =
     include_str!("../../../../scripts/install-tako-server.sh");
@@ -33,14 +32,6 @@ impl SshClient {
         "if command -v systemctl >/dev/null 2>&1; then tako_service_state=$(systemctl is-active tako-server 2>/dev/null) || true; printf '%s\\n' \"${tako_service_state:-unknown}\"; else echo unknown; fi"
     }
 
-    fn service_start_hint() -> &'static str {
-        "sudo /usr/local/bin/tako-server-service restart"
-    }
-
-    pub fn tako_start_hint() -> &'static str {
-        Self::service_start_hint()
-    }
-
     pub async fn tako_reload(&self) -> SshResult<()> {
         self.exec_checked(&Self::tako_reload_command()).await?;
         Ok(())
@@ -56,21 +47,15 @@ impl SshClient {
         Ok(output.stdout.trim().to_string())
     }
 
-    pub async fn tako_command(&self, json_command: &str) -> SshResult<String> {
-        self.ensure_tako_hello().await?;
-        self.tako_command_raw(json_command).await
-    }
-
     async fn tako_command_allow_incompatible(
         &self,
         json_command: &str,
         allow_incompatible: bool,
     ) -> SshResult<String> {
-        if allow_incompatible {
-            self.tako_command_raw(json_command).await
-        } else {
-            self.tako_command(json_command).await
+        if !allow_incompatible {
+            self.ensure_tako_hello().await?;
         }
+        self.tako_command_raw(json_command).await
     }
 
     async fn tako_command_raw(&self, json_command: &str) -> SshResult<String> {
@@ -78,17 +63,19 @@ impl SshClient {
         payload.push_str(json_command);
         payload.push('\n');
         let output = self
-            .exec_checked_with_stdin(&Self::socket_request_command(), payload.as_bytes())
+            .exec_checked_with_stdin(Self::socket_request_command(), payload.as_bytes())
             .await?;
         Self::extract_socket_stdout(output)
     }
 
-    pub(super) fn socket_request_command() -> String {
-        Self::socket_request_command_on_path("/var/run/tako/tako.sock")
-    }
-
-    pub(super) fn socket_request_command_on_path(socket_path: &str) -> String {
-        format!("nc -U '{}' | head -n 1", socket_path.replace('\'', "'\\''"))
+    // Select the transport before sending any bytes. Older installations
+    // still need their existing nc to enter upgrade mode for the first time.
+    pub(super) fn socket_request_command() -> &'static str {
+        r#"if /usr/local/bin/tako-server --help </dev/null | grep -q -- --socket-request; then
+  exec /usr/local/bin/tako-server --socket-request
+else
+  nc -U /var/run/tako/tako.sock | head -n 1
+fi"#
     }
 
     pub(super) fn extract_socket_stdout(output: CommandOutput) -> SshResult<String> {
@@ -154,38 +141,6 @@ impl SshClient {
             .unwrap_or_else(|| SshError::CommandFailed("tako-server handshake failed".to_string())))
     }
 
-    pub async fn tako_app_status(&self, app_name: &str) -> SshResult<Response> {
-        let cmd = Command::Status {
-            app: app_name.to_string(),
-        };
-        let json =
-            serde_json::to_string(&cmd).map_err(|e| SshError::CommandFailed(e.to_string()))?;
-        let response_str = self.tako_command(&json).await?;
-        let response: Response = serde_json::from_str(&response_str)
-            .map_err(|e| SshError::CommandFailed(e.to_string()))?;
-        Ok(response)
-    }
-
-    pub async fn tako_list_apps(&self) -> SshResult<Response> {
-        let cmd = Command::List;
-        let json =
-            serde_json::to_string(&cmd).map_err(|e| SshError::CommandFailed(e.to_string()))?;
-        let response_str = self.tako_command(&json).await?;
-        let response: Response = serde_json::from_str(&response_str)
-            .map_err(|e| SshError::CommandFailed(e.to_string()))?;
-        Ok(response)
-    }
-
-    pub async fn tako_routes(&self) -> SshResult<Response> {
-        let cmd = Command::Routes;
-        let json =
-            serde_json::to_string(&cmd).map_err(|e| SshError::CommandFailed(e.to_string()))?;
-        let response_str = self.tako_command(&json).await?;
-        let response: Response = serde_json::from_str(&response_str)
-            .map_err(|e| SshError::CommandFailed(e.to_string()))?;
-        Ok(response)
-    }
-
     pub async fn tako_server_info(&self) -> SshResult<ServerRuntimeInfo> {
         self.tako_server_info_allow_incompatible(false).await
     }
@@ -201,29 +156,6 @@ impl SshClient {
             .tako_command_allow_incompatible(&json, allow_incompatible)
             .await?;
         parse_ok_data_response(response_str)
-    }
-
-    pub async fn enroll_management_key(&self) -> SshResult<()> {
-        let public_key = self.authenticated_public_key().ok_or_else(|| {
-            SshError::Authentication("No authenticated SSH key available to enroll".to_string())
-        })?;
-        let command = Self::enroll_management_key_command();
-
-        self.exec_checked_with_stdin(&command, format!("{public_key}\n").as_bytes())
-            .await?;
-        Ok(())
-    }
-
-    pub(super) fn enroll_management_key_command() -> String {
-        format!(
-            "umask 077; cat > {path} && chmod 600 {path}",
-            path = MANAGEMENT_AUTH_KEYS_PATH
-        )
-    }
-
-    pub async fn tako_enter_upgrading(&self, owner: &str) -> SshResult<()> {
-        self.tako_enter_upgrading_allow_incompatible(owner, false)
-            .await
     }
 
     pub async fn tako_enter_upgrading_allow_incompatible(
@@ -242,11 +174,6 @@ impl SshClient {
         parse_ok_unit_response(response_str)
     }
 
-    pub async fn tako_exit_upgrading(&self, owner: &str) -> SshResult<()> {
-        self.tako_exit_upgrading_allow_incompatible(owner, false)
-            .await
-    }
-
     pub async fn tako_exit_upgrading_allow_incompatible(
         &self,
         owner: &str,
@@ -261,35 +188,6 @@ impl SshClient {
             .tako_command_allow_incompatible(&json, allow_incompatible)
             .await?;
         parse_ok_unit_response(response_str)
-    }
-
-    pub async fn tako_command_on_socket(
-        &self,
-        socket_path: &str,
-        json_command: &str,
-    ) -> SshResult<String> {
-        let mut payload = String::with_capacity(json_command.len() + 1);
-        payload.push_str(json_command);
-        payload.push('\n');
-        let output = self
-            .exec_checked_with_stdin(
-                &Self::socket_request_command_on_path(socket_path),
-                payload.as_bytes(),
-            )
-            .await?;
-        Self::extract_socket_stdout(output)
-    }
-
-    pub async fn tako_hello_on_socket(&self, socket_path: &str) -> SshResult<()> {
-        let cmd = Command::Hello {
-            protocol_version: tako_core::PROTOCOL_VERSION,
-        };
-        let json =
-            serde_json::to_string(&cmd).map_err(|e| SshError::CommandFailed(e.to_string()))?;
-        let response_str = self.tako_command_on_socket(socket_path, &json).await?;
-        let response: Response = serde_json::from_str(&response_str)
-            .map_err(|e| SshError::CommandFailed(e.to_string()))?;
-        Self::interpret_hello_response(&response).map_err(SshError::CommandFailed)
     }
 
     pub fn clear_tako_hello_cache(&mut self) {

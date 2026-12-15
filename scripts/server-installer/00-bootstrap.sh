@@ -14,9 +14,7 @@ set -eu
 # - installs maintenance helpers and sudoers for the tako service user
 #
 # Optional env vars:
-#   TAKO_USER               default: tako
-#   TAKO_HOME               default: /opt/tako
-#   TAKO_SOCKET             default: /var/run/tako/tako.sock
+#   TAKO_SOCKET             absolute management socket path, default: /var/run/tako/tako.sock
 #   TAKO_HTTP_PORT          public HTTP port for tako-server (default: 80)
 #   TAKO_HTTPS_PORT         public HTTPS port for tako-server (default: 443)
 #   TAKO_VPN_PROVIDER       native only (alias: TAKO_VPN; default: native)
@@ -67,7 +65,6 @@ TAKO_RESTART_SERVICE="${TAKO_RESTART_SERVICE:-1}"
 TAKO_MANAGEMENT_ARGS=""
 TAKO_NETWORK_UNIT_ARGS=""
 TAKO_PUBLIC_PORT_ARGS=""
-TAKO_SERVER_CAPABILITIES="cap_net_bind_service,cap_setuid,cap_setgid,cap_kill"
 TAKO_SERVER_INSTALL_REFRESH_HELPER="/usr/local/bin/tako-server-install-refresh"
 TAKO_SERVER_SERVICE_HELPER="/usr/local/bin/tako-server-service"
 
@@ -120,6 +117,16 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+# Native services require fixed account and data paths. Reject overrides
+# before creating an account, installing packages or changing any files.
+if [ "$TAKO_USER" != tako ] || [ "$TAKO_HOME" != /opt/tako ]; then
+  echo 'error: native networking requires TAKO_USER=tako and TAKO_HOME=/opt/tako' >&2
+  exit 1
+fi
+case "$TAKO_SOCKET" in
+  *[!a-zA-Z0-9_./:-]*|[!/]*) echo "error: unsupported socket path" >&2; exit 1 ;;
+esac
+
 github_auth_header() {
   url="$1"
   case "$url" in
@@ -156,31 +163,6 @@ download_file() {
           wget --header="$auth_header" -qO "$dest" "$src"
         else
           wget -qO "$dest" "$src"
-        fi
-      fi
-      ;;
-  esac
-}
-
-download_stdout() {
-  url="$1"
-  case "$url" in
-    file://*)
-      cat "${url#file://}"
-      ;;
-    *)
-      auth_header="$(github_auth_header "$url")"
-      if need_cmd curl; then
-        if [ -n "$auth_header" ]; then
-          curl -fsSL -H "$auth_header" "$url"
-        else
-          curl -fsSL "$url"
-        fi
-      else
-        if [ -n "$auth_header" ]; then
-          wget --header="$auth_header" -qO- "$url"
-        else
-          wget -qO- "$url"
         fi
       fi
       ;;

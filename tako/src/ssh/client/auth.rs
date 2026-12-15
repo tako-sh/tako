@@ -6,16 +6,13 @@ use russh::keys::{Error as KeyError, PrivateKeyWithHashAlg, load_secret_key};
 use super::*;
 
 impl SshClient {
-    pub(super) async fn authenticate(&mut self, handle: &mut Handle<SshHandler>) -> SshResult<()> {
+    pub(super) async fn authenticate(&self, handle: &mut Handle<SshHandler>) -> SshResult<()> {
         // An explicit key is used exclusively — no default-key or agent fallback,
         // so a misconfigured key surfaces instead of silently authenticating.
-        if let Some(key_path) = self.config.key_path.clone() {
-            return match self.try_key_auth(handle, &key_path).await? {
-                Some(public_key) => {
-                    self.authenticated_public_key = Some(public_key);
-                    Ok(())
-                }
-                None => Err(SshError::Authentication(format!(
+        if let Some(key_path) = self.config.key_path.as_deref() {
+            return match self.try_key_auth(handle, key_path).await? {
+                true => Ok(()),
+                false => Err(SshError::Authentication(format!(
                     "SSH key {} was not accepted by the server",
                     key_path.display()
                 ))),
@@ -37,11 +34,8 @@ impl SshClient {
             found_any_key_file = true;
 
             match self.try_key_auth(handle, &key_path).await {
-                Ok(Some(public_key)) => {
-                    self.authenticated_public_key = Some(public_key);
-                    return Ok(());
-                }
-                Ok(None) => {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
                     tracing::trace!("Key not accepted ({key_name})");
                 }
                 Err(e) => {
@@ -52,11 +46,8 @@ impl SshClient {
         }
 
         match self.try_agent_auth(handle).await {
-            Ok(Some(public_key)) => {
-                self.authenticated_public_key = Some(public_key);
-                return Ok(());
-            }
-            Ok(None) => {}
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
             Err(e) => last_error = Some(e),
         }
 
@@ -69,14 +60,14 @@ impl SshClient {
         }
     }
 
-    async fn try_agent_auth(&self, handle: &mut Handle<SshHandler>) -> SshResult<Option<String>> {
+    async fn try_agent_auth(&self, handle: &mut Handle<SshHandler>) -> SshResult<bool> {
         #[cfg(unix)]
         {
             use russh::keys::agent::client::AgentClient;
 
             let mut agent = match AgentClient::connect_env().await {
                 Ok(agent) => agent,
-                Err(_) => return Ok(None),
+                Err(_) => return Ok(false),
             };
 
             let keys = agent.request_identities().await.map_err(|e| {
@@ -91,18 +82,13 @@ impl SshClient {
                 match handle
                     .authenticate_publickey_with(
                         self.config.user.as_str(),
-                        public_key.clone(),
+                        public_key,
                         None,
                         &mut agent,
                     )
                     .await
                 {
-                    Ok(result) if result.success() => {
-                        return public_key
-                            .to_openssh()
-                            .map(Some)
-                            .map_err(|e| SshError::Authentication(e.to_string()));
-                    }
+                    Ok(result) if result.success() => return Ok(true),
                     Ok(_) => continue,
                     Err(e) => {
                         return Err(SshError::Authentication(format!(
@@ -112,13 +98,13 @@ impl SshClient {
                 }
             }
 
-            Ok(None)
+            Ok(false)
         }
 
         #[cfg(not(unix))]
         {
             let _ = handle;
-            Ok(None)
+            Ok(false)
         }
     }
 
@@ -126,7 +112,7 @@ impl SshClient {
         &self,
         handle: &mut Handle<SshHandler>,
         key_path: &Path,
-    ) -> SshResult<Option<String>> {
+    ) -> SshResult<bool> {
         let key = match load_secret_key(key_path, None) {
             Ok(k) => k,
             Err(KeyError::KeyIsEncrypted) => match self
@@ -169,18 +155,11 @@ impl SshClient {
         let auth_result = handle
             .authenticate_publickey(
                 self.config.user.as_str(),
-                PrivateKeyWithHashAlg::new(Arc::new(key.clone()), None),
+                PrivateKeyWithHashAlg::new(Arc::new(key), None),
             )
             .await
             .map_err(|e| SshError::Authentication(e.to_string()))?;
 
-        if !auth_result.success() {
-            return Ok(None);
-        }
-
-        key.public_key()
-            .to_openssh()
-            .map(Some)
-            .map_err(|e| SshError::Authentication(e.to_string()))
+        Ok(auth_result.success())
     }
 }

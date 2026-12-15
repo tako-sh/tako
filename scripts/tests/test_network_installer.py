@@ -136,7 +136,6 @@ class NativeInstallerTests(unittest.TestCase):
         # Relocate privileged paths; command fakes never alter this machine's services.
         for prefix in ('/usr/local/', '/etc/', '/var/lib/', '/opt/tako/', '/run/sshd'):
             script = script.replace(prefix, str(root) + prefix)
-        script = script.replace('[ "$TAKO_USER:$TAKO_HOME" = tako:/opt/tako ]', '[ "$TAKO_USER" = tako ]')
         result = subprocess.run(['sh', '-eu'], input=IS_ENABLED + '''
 need_cmd() { case "$1" in apt-get|wg|ip|nft) return 0;; *) return 1;; esac; }
 install_pkgs() { printf 'packages %s\\n' "$*"; }
@@ -251,6 +250,17 @@ systemctl() {
             helper.unlink()
             helper.write_text('helper')
             self.assertTrue(valid())
+
+    def test_unsupported_paths_fail_during_bootstrap(self):
+        bootstrap = SOURCE[SOURCE.index('TAKO_USER="'):SOURCE.index('github_auth_header() {')]
+        for name, value in [('TAKO_USER', 'custom'), ('TAKO_HOME', '/srv/tako'),
+                            ('TAKO_SOCKET', 'relative.sock'), ('TAKO_SOCKET', '/run/bad path')]:
+            result = subprocess.run(['sh', '-eu'], input=bootstrap, text=True, capture_output=True,
+                                    env={name: value})
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("error:", result.stderr)
+        subprocess.run(['sh', '-eu'], input=bootstrap, text=True, check=True,
+                       env={'TAKO_SOCKET': '/run/custom.sock'})
 
     def test_removed_providers_fail_before_installing_dependencies(self):
         for provider in ('netbird', 'tailscale'):

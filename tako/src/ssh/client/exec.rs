@@ -93,49 +93,4 @@ impl SshClient {
 
         Ok(output)
     }
-
-    /// Execute a command and stream output to callbacks
-    pub async fn exec_streaming<F, G>(
-        &self,
-        command: &str,
-        mut on_stdout: F,
-        mut on_stderr: G,
-    ) -> SshResult<u32>
-    where
-        F: FnMut(&[u8]),
-        G: FnMut(&[u8]),
-    {
-        let handle = self.handle.as_ref().ok_or(SshError::NotConnected)?;
-
-        let mut channel = handle
-            .channel_open_session()
-            .await
-            .map_err(|e| SshError::Channel(e.to_string()))?;
-
-        channel
-            .exec(true, command)
-            .await
-            .map_err(|e| SshError::CommandFailed(e.to_string()))?;
-
-        let mut exit_code = 0u32;
-
-        loop {
-            match channel.wait().await {
-                Some(ChannelMsg::Data { data }) => {
-                    on_stdout(&data);
-                }
-                Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
-                    on_stderr(&data);
-                }
-                Some(ChannelMsg::ExitStatus { exit_status }) => {
-                    exit_code = exit_status;
-                }
-                Some(ChannelMsg::Eof) => {}
-                None => break,
-                _ => {}
-            }
-        }
-
-        Ok(exit_code)
-    }
 }

@@ -1,39 +1,6 @@
 use super::*;
 use russh::keys::load_secret_key;
 
-#[cfg(unix)]
-#[test]
-fn management_key_enrollment_writes_as_service_user() {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::{Command, Stdio};
-
-    let directory = tempfile::tempdir().unwrap();
-    let key_path = directory.path().join("management-authorized-keys");
-    let command = SshClient::enroll_management_key_command().replace(
-        "/opt/tako/management-authorized-keys",
-        key_path.to_str().unwrap(),
-    );
-    let mut child = Command::new("sh")
-        .args(["-c", &format!("sudo() {{ return 99; }}; {command}")])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let public_key = "ssh-ed25519 test-key\n";
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(public_key.as_bytes())
-        .unwrap();
-    assert!(child.wait().unwrap().success());
-    assert_eq!(std::fs::read_to_string(&key_path).unwrap(), public_key);
-    assert_eq!(
-        std::fs::metadata(key_path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-}
-
 const ENCRYPTED_ED25519_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n\
 b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABCRv2KPnI\n\
 IRphE01i7dWiijAAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIBS7MYzXocRVMCqK\n\
@@ -334,20 +301,6 @@ fn extract_socket_stdout_errors_on_empty_output() {
 }
 
 #[test]
-fn socket_request_command_reads_one_line() {
-    let command = SshClient::socket_request_command();
-    assert!(command.contains("| head -n 1"));
-    assert!(command.contains("nc -U '/var/run/tako/tako.sock'"));
-}
-
-#[test]
-fn socket_request_command_on_path_uses_custom_socket() {
-    let command = SshClient::socket_request_command_on_path("/tmp/tako-next.sock");
-    assert!(command.contains("nc -U '/tmp/tako-next.sock'"));
-    assert!(command.contains("| head -n 1"));
-}
-
-#[test]
 fn tako_restart_command_uses_service_helper_with_root_or_sudo() {
     let command = SshClient::tako_restart_command();
     assert!(command.contains("if [ \"$(id -u)\" -eq 0 ]"));
@@ -447,6 +400,7 @@ fn tako_service_status_returns_unknown_without_systemctl() {
 fn install_server_script_installs_and_verifies_runtime_dependencies() {
     let script = super::tako::INSTALL_SERVER_SCRIPT;
     // Image codecs are statically linked into tako-server.
+    assert!(!script.contains("netcat"));
     assert!(!script.contains("vips"));
     assert!(!script.contains("libheif"));
     assert!(!script.contains("rpms.remirepo.net"));
@@ -816,4 +770,32 @@ fn expand_tilde_resolves_home_prefix() {
         crate::ssh::expand_tilde(std::path::Path::new("relative/key")),
         std::path::PathBuf::from("relative/key")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn upgrade_selects_socket_transport_without_replaying_failed_requests() {
+    // Substitute a shell function for the remote server binary.
+    let command = SshClient::socket_request_command()
+        .replace("exec /usr/local/bin/tako-server", "server")
+        .replace("/usr/local/bin/tako-server", "server");
+    for (help, expected, code) in [("--socket-request", "native", 42), ("--socket", "nc", 0)] {
+        let script = format!(
+            r#"
+server() {{
+  if [ "$1" = --help ]; then echo '{help}'; return; fi
+  [ "$1" = --socket-request ] || exit 1
+  printf native
+  return 42
+}}
+nc() {{ printf nc; }}
+{command}"#
+        );
+        let result = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert_eq!(result.stdout, expected.as_bytes());
+        assert_eq!(result.status.code(), Some(code));
+    }
 }

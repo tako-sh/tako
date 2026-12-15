@@ -7,8 +7,6 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = (ROOT / 'scripts/install-tako-server.sh').read_text()
-CAPABILITIES = SOURCE[SOURCE.index('ensure_privileged_bind_capability() {'):
-                      SOURCE.index('\nif is_enabled "$TAKO_RESTART_SERVICE" &&')]
 MAINTENANCE = SOURCE.split('cat > "$helper_dir/service" <<\'EOF\'\n', 1)[1].split('\nEOF\n', 1)[0]
 DIRECTORY_SETUP = SOURCE[SOURCE.index('socket_dir="$(dirname "$TAKO_SOCKET")"'):
                          SOURCE.index('echo "OK prepared data and socket directories"')]
@@ -49,18 +47,7 @@ class NativeAgentLifecycleTests(unittest.TestCase):
             self.assertEqual(layer.stat().st_nlink, 2)
 
     def test_native_binary_gets_no_file_capabilities(self):
-        for provider in ('native',):
-            for manager in ('systemd', 'none'):
-                with self.subTest(provider=provider, manager=manager):
-                    result = subprocess.run(['sh', '-eu'], input='''
-need_cmd() { return 0; }
-setcap() { printf 'setcap %s\\n' "$*"; }
-''' + CAPABILITIES + '\nensure_privileged_bind_capability\n',
-                        env={**os.environ, 'TAKO_VPN': provider, 'SERVICE_MANAGER': manager,
-                             'TAKO_SERVER_CAPABILITIES': 'cap_net_bind_service,cap_setuid,cap_setgid,cap_kill'},
-                        text=True, capture_output=True, timeout=5)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual('setcap ' in result.stdout, provider != 'native')
+        self.assertNotIn('setcap ', SOURCE)
 
     def maintenance(self, action, provider='native', standby=False, fail_agent=False, reset_state=None,
                     fail_cleanup=False, with_layer=False):
