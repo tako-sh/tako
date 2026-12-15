@@ -13,6 +13,7 @@ mod axum_shutdown_tests;
 #[cfg(unix)]
 mod database_relay;
 pub mod error;
+mod error_codes;
 pub mod handler;
 pub mod internal_http;
 mod kv;

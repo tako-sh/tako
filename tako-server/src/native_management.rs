@@ -197,12 +197,8 @@ where
                         state.drain_server_before_management(*timeout_seconds).await,
                     );
                 }
-                let _guard = if crate::operations::command_is_read_only(&command) {
-                    None
-                } else {
-                    Some(state.management_lock.lock().await)
-                };
-                // Consume the signed nonce only when dispatch can proceed, using current authority.
+                let guard = crate::management_http::management_guard(&state, &command).await;
+                // Authorize after any lock wait. Even a busy response requires current authority.
                 let permissions = match permissions_for(&signed, authorize(wire).await) {
                     Ok(permissions) => permissions,
                     Err(response) => return response,
@@ -213,6 +209,10 @@ where
                     return error(StatusCode::FORBIDDEN, &message);
                 }
                 policy::keep_database_bindings(&permissions, &mut command);
+                let _guard = match guard {
+                    Ok(guard) => guard,
+                    Err(response) => return rpc_response(response),
+                };
                 let caller = if permissions.is_full() {
                     crate::operations::Caller::Full
                 } else {

@@ -22,6 +22,63 @@ function mockFetchStream(chunks: string[]): typeof fetch {
 }
 
 describe("SseReader", () => {
+  test("overlapping readers leave browser globals untouched", async () => {
+    const globals = () =>
+      ["window", "document"].map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+    const before = globals();
+    const readers = [1, 2].map(
+      () =>
+        new SseReader("http://fixture/events", {
+          fetch: async () => new Response(new ReadableStream()),
+          onMessage: () => {},
+        }),
+    );
+    try {
+      await Promise.all(readers.map((reader) => reader.start()));
+      for (const reader of readers) {
+        expect(globals()).toEqual(before);
+        reader.close();
+        await reader.drain();
+      }
+    } finally {
+      for (const reader of readers) reader.close();
+    }
+    expect(globals()).toEqual(before);
+  });
+
+  test("invalid headers report a startup error without leaving the reader pending", async () => {
+    const errors: Error[] = [];
+    const reader = new SseReader("http://fixture/events", {
+      headers: { "invalid name": "bad" },
+      onMessage: () => {},
+      onError: (error) => errors.push(error),
+    });
+    await reader.start();
+    await reader.drain();
+    expect(errors).toHaveLength(1);
+  });
+
+  test("decodes split UTF-8 and CRLF across chunks", async () => {
+    const messages: string[] = [];
+    const bytes = new TextEncoder().encode("id: 8\r\ndata: café\r\n\r\n");
+    const reader = new SseReader("http://fixture/events", {
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+              controller.close();
+            },
+          }),
+        ),
+      onMessage: (message) => messages.push(message.data),
+    });
+    await reader.start();
+    await reader.drain();
+    expect(messages).toEqual(["café"]);
+    expect(reader.lastEventId).toBe("8");
+  });
+
   test("recovers a midstream reset without delivering a control message", async () => {
     const messages: string[] = [];
     const recovery: SseRecoveryReason[] = [];

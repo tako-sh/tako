@@ -259,6 +259,7 @@ impl ServerState {
         self.routes.clone()
     }
 
+    #[cfg(test)]
     pub async fn set_server_mode(&self, mode: UpgradeMode) -> Result<(), StateStoreError> {
         self.state_store.set_server_mode(mode)?;
         *self.server_mode.write().await = mode;
@@ -266,18 +267,20 @@ impl ServerState {
     }
 
     pub async fn try_enter_upgrading(&self, owner: &str) -> Result<bool, StateStoreError> {
+        let mut mode = self.server_mode.write().await;
         if !self.state_store.try_acquire_upgrade_lock(owner)? {
             return Ok(false);
         }
-        self.set_server_mode(UpgradeMode::Upgrading).await?;
+        *mode = UpgradeMode::Upgrading;
         Ok(true)
     }
 
     pub async fn exit_upgrading(&self, owner: &str) -> Result<bool, StateStoreError> {
+        let mut mode = self.server_mode.write().await;
         if !self.state_store.release_upgrade_lock(owner)? {
             return Ok(false);
         }
-        self.set_server_mode(UpgradeMode::Normal).await?;
+        *mode = UpgradeMode::Normal;
         Ok(true)
     }
 

@@ -11,163 +11,36 @@ pub(super) async fn spawn_dev_event_forwarder(
     log_tx: mpsc::Sender<ScopedLog>,
 ) {
     let mut ev_rx = match crate::dev_server_client::subscribe_events(&config_key).await {
-        Ok(rx) => Some(rx),
+        Ok(rx) => rx,
         Err(e) => {
             let _ = log_tx
                 .send(ScopedLog::warn(
                     "tako",
-                    format!("failed to subscribe to dev server events: {}", e),
+                    format!("failed to subscribe to dev server events: {e}"),
                 ))
                 .await;
-            None
+            return;
         }
     };
 
-    if let Some(mut ev_rx) = ev_rx.take() {
-        tokio::spawn(async move {
-            use crate::dev_server_client::DevServerEvent;
-            loop {
-                let ev = tokio::select! {
-                    _ = event_tx.closed() => break,
-                    event = ev_rx.recv() => match event {
-                        Some(event) => event,
-                        None => {
-                            let _ = event_tx.send(DevEvent::ExitWithMessage(
-                                "disconnected from dev server".to_string(),
-                            )).await;
-                            let _ = should_exit_tx.send(true);
-                            break;
-                        }
-                    },
-                };
-                match ev {
-                    DevServerEvent::AppStatusChanged {
-                        ref config_path,
-                        ref status,
-                        ..
-                    } if config_path == &config_key && status == "stopped" => {
-                        let _ = event_tx
-                            .send(DevEvent::ExitWithMessage(
-                                "stopped by another client".to_string(),
-                            ))
-                            .await;
-                        let _ = should_exit_tx.send(true);
-                        break;
-                    }
-                    DevServerEvent::AppStatusChanged {
-                        ref config_path,
-                        ref status,
-                        ..
-                    } if config_path == &config_key && status == "idle" => {
-                        let _ = event_tx.send(DevEvent::AppStopped).await;
-                    }
-                    DevServerEvent::ClientConnected {
-                        ref config_path,
-                        client_id,
-                        ..
-                    } if config_path == &config_key => {
-                        let _ = event_tx
-                            .send(DevEvent::ClientConnected {
-                                is_self: false,
-                                client_id,
-                            })
-                            .await;
-                    }
-                    DevServerEvent::ClientDisconnected {
-                        ref config_path,
-                        client_id,
-                        ..
-                    } if config_path == &config_key => {
-                        let _ = event_tx
-                            .send(DevEvent::ClientDisconnected { client_id })
-                            .await;
-                    }
-                    DevServerEvent::AppLaunching {
-                        ref config_path, ..
-                    } if config_path == &config_key => {
-                        let _ = event_tx.send(DevEvent::AppLaunching).await;
-                    }
-                    DevServerEvent::AppStarted {
-                        ref config_path, ..
-                    } if config_path == &config_key => {
-                        let _ = event_tx.send(DevEvent::AppStarted).await;
-                    }
-                    DevServerEvent::AppReady {
-                        ref config_path, ..
-                    } if config_path == &config_key => {
-                        let _ = event_tx.send(DevEvent::AppReady).await;
-                    }
-                    DevServerEvent::AppPid {
-                        ref config_path,
-                        pid,
-                        ..
-                    } if config_path == &config_key => {
-                        let _ = event_tx.send(DevEvent::AppPid(pid)).await;
-                    }
-                    DevServerEvent::AppProcessExited {
-                        ref config_path,
-                        ref message,
-                        ..
-                    } if config_path == &config_key => {
-                        let _ = event_tx
-                            .send(DevEvent::AppProcessExited(message.clone()))
-                            .await;
-                    }
-                    DevServerEvent::AppError {
-                        ref config_path,
-                        ref message,
-                        ..
-                    } if config_path == &config_key => {
-                        let _ = event_tx.send(DevEvent::AppError(message.clone())).await;
-                    }
-                    DevServerEvent::LanModeChanged {
-                        enabled,
-                        ref lan_ip,
-                        ref ca_url,
-                    } => {
-                        let _ = event_tx
-                            .send(DevEvent::LanModeChanged {
-                                enabled,
-                                lan_ip: lan_ip.clone(),
-                                ca_url: ca_url.clone(),
-                            })
-                            .await;
-                    }
-                    DevServerEvent::TunnelModeChanged {
-                        ref config_path,
-                        enabled,
-                        ref url,
-                        expires_at,
-                        close_reason,
-                        ..
-                    } if config_path == &config_key => {
-                        let _ = event_tx
-                            .send(DevEvent::TunnelModeChanged {
-                                enabled,
-                                url: url.clone(),
-                                expires_at,
-                                close_reason: close_reason.map(TunnelCloseReason::from),
-                            })
-                            .await;
-                    }
-                    DevServerEvent::TunnelConnectionChanged {
-                        ref config_path,
-                        connected,
-                        ref url,
-                        ..
-                    } if config_path == &config_key => {
-                        let _ = event_tx
-                            .send(DevEvent::TunnelConnectionChanged {
-                                connected,
-                                url: url.clone(),
-                            })
-                            .await;
-                    }
-                    _ => {}
-                }
+    tokio::spawn(async move {
+        loop {
+            let event = tokio::select! {
+                _ = event_tx.closed() => return,
+                event = ev_rx.recv() => match event {
+                    Some(ev) => DevEvent::from_server(ev, &config_key, None),
+                    None => Some(DevEvent::ExitWithMessage("disconnected from dev server".into())),
+                },
+            };
+            let Some(event) = event else { continue };
+            let exit = matches!(event, DevEvent::ExitWithMessage(_));
+            let _ = event_tx.send(event).await;
+            if exit {
+                let _ = should_exit_tx.send(true);
+                return;
             }
-        });
-    }
+        }
+    });
 }
 
 pub(super) fn spawn_log_forwarder(config_key: String, log_tx: mpsc::Sender<ScopedLog>) {

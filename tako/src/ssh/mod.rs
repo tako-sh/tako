@@ -1,8 +1,7 @@
 //! SSH client for remote server operations
 //!
-//! Provides async SSH connectivity for command execution and streaming
-//! command output. Release artifacts travel over the signed management
-//! HTTP API, not SSH.
+//! SSH runs maintenance commands. Release artifacts travel over the signed
+//! management HTTP API.
 
 mod client;
 mod error;

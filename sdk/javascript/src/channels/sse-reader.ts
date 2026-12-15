@@ -1,4 +1,4 @@
-import { fetchEventSource, type EventSourceMessage } from "@microsoft/fetch-event-source";
+import { createParser, type EventSourceMessage } from "eventsource-parser";
 import type { SseRecoveryReason } from "../types";
 
 export interface SseReaderMessage {
@@ -33,25 +33,6 @@ interface DrainOptions {
 }
 
 type Listener = EventListenerOrEventListenerObject;
-type FetchEventSourceGlobal = typeof globalThis & {
-  window?: typeof globalThis;
-  document?: {
-    hidden: boolean;
-    addEventListener(type: string, listener: EventListenerOrEventListenerObject): void;
-    removeEventListener(type: string, listener: EventListenerOrEventListenerObject): void;
-  };
-};
-
-interface FetchEventSourceGlobalSnapshot {
-  global: FetchEventSourceGlobal;
-  hadWindow: boolean;
-  previousWindow: typeof globalThis | undefined;
-  hadDocument: boolean;
-  previousDocument: FetchEventSourceGlobal["document"];
-}
-
-let fetchEventSourceGlobalSnapshot: FetchEventSourceGlobalSnapshot | null = null;
-let fetchEventSourceGlobalRefs = 0;
 
 class SseResponseError extends Error {
   constructor(readonly status: number) {
@@ -147,133 +128,130 @@ export class SseReader {
   }
 
   async #run(): Promise<void> {
-    let attempt = 0;
+    const { signal } = this.#abort;
     const fetchImpl = this.#opts.fetch ?? globalThis.fetch;
-    const headers = headersRecord(this.#opts.headers, this.lastEventId);
-    let activeHeaders: HeadersInit | undefined;
-    const clearCursor = () => {
-      this.lastEventId = undefined;
-      for (const target of [headers, activeHeaders]) {
-        if (!target) continue;
-        if (target instanceof Headers) target.delete("last-event-id");
-        else if (Array.isArray(target)) {
-          for (let i = target.length - 1; i >= 0; i--) {
-            if (target[i]![0].toLowerCase() === "last-event-id") target.splice(i, 1);
-          }
-        } else {
-          for (const name of Object.keys(target)) {
-            if (name.toLowerCase() === "last-event-id") Reflect.deleteProperty(target, name);
-          }
-        }
-      }
-    };
-    const cleanupGlobals = installFetchEventSourceGlobals();
-
+    let attempt = 0;
     try {
-      if (this.#abort.signal.aborted) return;
-      await fetchEventSource(this.#url, {
-        fetch: Object.assign(
-          async (input: RequestInfo | URL, init?: RequestInit) => {
-            activeHeaders = init?.headers;
-            const response = await fetchImpl(input, init);
-            if (response.status === 410) {
-              clearCursor();
-            }
-            return response;
-          },
-          { preconnect: fetchImpl.preconnect },
-        ),
-        headers,
-        signal: this.#abort.signal,
-        openWhenHidden: true,
-        onopen: async (response) => {
+      const headers = new Headers(this.#opts.headers);
+      if (!headers.has("accept")) headers.set("accept", "text/event-stream");
+      if (this.lastEventId !== undefined) headers.set("last-event-id", this.lastEventId);
+
+      while (!signal.aborted) {
+        let reason: SseRecoveryReason = "reconnecting";
+        try {
+          const response = await fetchImpl(this.#url, { headers: new Headers(headers), signal });
           if (!response.ok) {
+            void response.body?.cancel().catch(() => {});
             throw new SseResponseError(response.status);
           }
-          if (!response.body) {
-            throw new Error("SSE response body is not readable.");
+          if (!response.body) throw new Error("SSE response body is not readable.");
+          if (signal.aborted) {
+            void response.body.cancel().catch(() => {});
+            return;
           }
           attempt = 0;
-          this.#connections++;
-          this.#resolveConnectionWaiters();
-          this.#resolveStart?.();
-          this.#opts.onOpen?.();
-          this.dispatchEvent(new Event("open"));
-        },
-        onmessage: (message) => {
-          if (this.streamClosed) return;
-          if (message.event === "tako.reset") {
-            clearCursor();
-            throw new SseResponseError(410);
-          }
-          if (message.event === "tako.close") {
-            this.#handleClose(message);
-            return;
-          }
-          this.#handleMessage(message);
-        },
-        onclose: () => {
-          if (this.#abort.signal.aborted || !this.#opts.retryOnDisconnect) {
-            return;
-          }
-          throw new Error("SSE stream disconnected; reconnecting.");
-        },
-        onerror: (error) => {
-          if (this.#abort.signal.aborted) {
-            return;
-          }
+          await this.#read(response.body, headers, signal);
+          if (!this.#opts.retryOnDisconnect) return;
+        } catch (error) {
+          if (signal.aborted) return;
           const err = asError(error);
-          const terminal = err instanceof SseResponseError && [401, 403, 404].includes(err.status);
-          if (terminal || !this.#opts.retryOnDisconnect) {
-            this.#opts.onError?.(err);
-            this.dispatchEvent(new ErrorEvent("error", { error: err, message: err.message }));
+          const status = err instanceof SseResponseError ? err.status : 0;
+          if (status === 410) {
+            this.lastEventId = undefined;
+            headers.delete("last-event-id");
+          }
+          if (!this.#opts.retryOnDisconnect || [401, 403, 404].includes(status)) {
             throw err;
           }
-          try {
-            void Promise.resolve(
-              this.#opts.onRecovery?.(
-                err instanceof SseResponseError && err.status === 410
-                  ? "history-expired"
-                  : "reconnecting",
-              ),
-            ).catch((error) => {
-              console.error("SseReader onRecovery handler threw:", error);
-            });
-          } catch (error) {
-            console.error("SseReader onRecovery handler threw:", error);
-          }
-          if (this.#abort.signal.aborted) throw err;
-          attempt++;
-          return backoff(attempt, this.#opts);
-        },
-      });
-    } catch {
-      // Errors are reported through onerror. A rejection means the stream is done.
+          if (status === 410) reason = "history-expired";
+        }
+        if (signal.aborted) return;
+        this.#recover(reason);
+        await waitForRetry(backoff(++attempt, this.#opts), signal);
+      }
+    } catch (error) {
+      const err = asError(error);
+      const detail = { error: err, message: err.message };
+      try {
+        this.#opts.onError?.(err);
+        this.dispatchEvent(
+          typeof ErrorEvent === "undefined"
+            ? Object.assign(new Event("error"), detail)
+            : new ErrorEvent("error", detail),
+        );
+      } catch (observerError) {
+        console.error("SseReader error handler threw:", observerError);
+      }
     } finally {
       this.close();
-      cleanupGlobals();
       this.#resolveStart?.();
     }
   }
 
+  async #read(
+    body: ReadableStream<Uint8Array>,
+    headers: Headers,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    const cancel = () => {
+      void reader.cancel().catch(() => {});
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      this.#connections++;
+      this.#resolveConnectionWaiters();
+      this.#resolveStart?.();
+      this.#opts.onOpen?.();
+      this.dispatchEvent(new Event("open"));
+
+      const parser = createParser({
+        onEvent: (message) => {
+          if (signal.aborted) return;
+          if (message.event === "tako.reset") throw new SseResponseError(410);
+          if (message.id !== undefined) {
+            this.lastEventId = message.id || undefined;
+            if (message.id) headers.set("last-event-id", message.id);
+            else headers.delete("last-event-id");
+          }
+          if (message.event === "tako.close") this.#handleClose();
+          else this.#handleMessage(message);
+        },
+      });
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        parser.feed(decoder.decode(value, { stream: true }));
+      }
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      cancel();
+      reader.releaseLock();
+    }
+  }
+
+  #recover(reason: SseRecoveryReason): void {
+    try {
+      void Promise.resolve(this.#opts.onRecovery?.(reason)).catch((error) => {
+        console.error("SseReader onRecovery handler threw:", error);
+      });
+    } catch (error) {
+      console.error("SseReader onRecovery handler threw:", error);
+    }
+  }
+
   #handleMessage(message: EventSourceMessage): void {
-    if (message.id !== "") {
-      this.lastEventId = message.id;
-    }
-    if (message.data === "" && message.event === "" && message.id === "") {
-      return;
-    }
     const parsed: SseReaderMessage = { data: message.data };
-    if (message.id !== "") parsed.id = message.id;
-    if (message.event !== "") parsed.type = message.event;
+    if (message.id) parsed.id = message.id;
+    if (message.event) parsed.type = message.event;
     this.#opts.onMessage(parsed);
     this.dispatchEvent(new MessageEvent("message", { data: message.data }));
   }
 
-  #handleClose(message: EventSourceMessage): void {
+  #handleClose(): void {
     // The terminal marker is final: stop before the response ends so the
     // reader never reconnects, then report the end once.
-    if (message.id !== "") this.lastEventId = message.id;
     this.streamClosed = true;
     this.close();
     try {
@@ -307,89 +285,15 @@ function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
-function headersRecord(
-  headers: Record<string, string> | undefined,
-  lastEventId: string | undefined,
-): Record<string, string> {
-  const out = Object.fromEntries(new Headers(headers));
-  if (lastEventId !== undefined) {
-    out["last-event-id"] = lastEventId;
-  }
-  return out;
-}
-
-function installFetchEventSourceGlobals(): () => void {
-  if (fetchEventSourceGlobalSnapshot) {
-    fetchEventSourceGlobalRefs++;
-    return uninstallFetchEventSourceGlobals;
-  }
-
-  const global = globalThis as FetchEventSourceGlobal;
-  const snapshot: FetchEventSourceGlobalSnapshot = {
-    global,
-    hadWindow: Object.hasOwn(global, "window"),
-    previousWindow: global.window,
-    hadDocument: Object.hasOwn(global, "document"),
-    previousDocument: global.document,
-  };
-  if (snapshot.hadWindow && snapshot.hadDocument) {
-    return () => {};
-  }
-
-  fetchEventSourceGlobalSnapshot = snapshot;
-  fetchEventSourceGlobalRefs = 1;
-
-  if (!snapshot.hadWindow) {
-    Object.defineProperty(global, "window", {
-      configurable: true,
-      writable: true,
-      value: globalThis,
-    });
-  }
-  if (!snapshot.hadDocument) {
-    Object.defineProperty(global, "document", {
-      configurable: true,
-      writable: true,
-      value: {
-        hidden: false,
-        addEventListener() {},
-        removeEventListener() {},
-      },
-    });
-  }
-
-  return uninstallFetchEventSourceGlobals;
-}
-
-function uninstallFetchEventSourceGlobals(): void {
-  if (!fetchEventSourceGlobalSnapshot) {
-    return;
-  }
-  fetchEventSourceGlobalRefs--;
-  if (fetchEventSourceGlobalRefs > 0) {
-    return;
-  }
-
-  const snapshot = fetchEventSourceGlobalSnapshot;
-  fetchEventSourceGlobalSnapshot = null;
-  fetchEventSourceGlobalRefs = 0;
-
-  if (snapshot.hadWindow) {
-    Object.defineProperty(snapshot.global, "window", {
-      configurable: true,
-      writable: true,
-      value: snapshot.previousWindow,
-    });
-  } else {
-    Reflect.deleteProperty(snapshot.global, "window");
-  }
-  if (snapshot.hadDocument) {
-    Object.defineProperty(snapshot.global, "document", {
-      configurable: true,
-      writable: true,
-      value: snapshot.previousDocument,
-    });
-  } else {
-    Reflect.deleteProperty(snapshot.global, "document");
-  }
+function waitForRetry(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+    function finish() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    }
+  });
 }

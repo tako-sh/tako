@@ -1,5 +1,4 @@
 mod phase;
-mod transfer;
 
 pub use phase::PhaseSpinner;
 
@@ -35,13 +34,6 @@ fn teal_spinner_token() -> String {
 }
 
 pub fn spinner_style() -> ProgressStyle {
-    let s = teal_spinner_token();
-    ProgressStyle::with_template(&format!("{s} {{msg}}"))
-        .unwrap()
-        .tick_strings(SPINNER_TICKS)
-}
-
-pub(super) fn phase_spinner_style() -> ProgressStyle {
     let s = teal_spinner_token();
     ProgressStyle::with_template(&format!("{s} {{msg}}"))
         .unwrap()

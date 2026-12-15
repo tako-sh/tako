@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"bytes"
 	"encoding/json"
 	"sort"
 	"strconv"
@@ -160,6 +161,15 @@ type ChannelDefinition struct {
 	Transport ChannelTransport
 }
 
+func (d ChannelDefinition) clone() ChannelDefinition {
+	d.ParamsSchema = bytes.Clone(d.ParamsSchema)
+	if d.Auth != nil {
+		auth := *d.Auth
+		d.Auth = &auth
+	}
+	return d
+}
+
 // ChannelAuthorizeInput is the internal authorization request shape used by
 // Tako channel endpoints.
 type ChannelAuthorizeInput struct {
@@ -249,6 +259,7 @@ func (r *ChannelRegistry) Register(name string, definition ChannelDefinition) {
 			panic("tako: channel " + strconv.Quote(name) + " declares param " + strconv.Quote(reserved) + ", a name Tako reserves on channel routes; rename the param")
 		}
 	}
+	definition = definition.clone()
 	if definition.ParamsSchema == nil {
 		// Params select channel and presence streams, so tako-server rejects
 		// params a schema does not declare; without a schema there are none.
@@ -440,13 +451,16 @@ func (r *ChannelRegistry) Lookup(channel string) *ChannelDefinition {
 	if !ok {
 		return nil
 	}
+	definition = definition.clone()
 	return &definition
 }
 
 // Authorize runs the registered authorization policy for a channel request.
 func (r *ChannelRegistry) Authorize(input ChannelAuthorizeInput) (ChannelAuthorizeResponse, bool, bool) {
-	definition := r.Lookup(input.Channel)
-	if definition == nil {
+	r.mu.RLock()
+	definition, ok := r.definitions[input.Channel]
+	r.mu.RUnlock()
+	if !ok {
 		return ChannelAuthorizeResponse{}, false, false
 	}
 
@@ -521,7 +535,7 @@ func (r *ChannelRegistry) Metadata() []ChannelDefinitionMeta {
 		out = append(out, ChannelDefinitionMeta{
 			ChannelLifecycleConfig: definition.ChannelLifecycleConfig.withDefaults(),
 			Channel:                name,
-			ParamsSchema:           definition.ParamsSchema,
+			ParamsSchema:           bytes.Clone(definition.ParamsSchema),
 			Auth:                   auth,
 			Transport:              definition.Transport,
 		})

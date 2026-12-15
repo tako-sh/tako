@@ -1,3 +1,5 @@
+import { SOCKET_REASONS } from "./error-reasons";
+
 /**
  * Stable error codes raised by the Tako internal-RPC layer. Apps can switch
  * on `err.code` to render a user-safe message; the original cause is on
@@ -23,26 +25,9 @@ export type TakoErrorCode =
  * - `signal_inbox_full`: a workflow run already holds the maximum buffered signals; this one was not stored.
  * - `unavailable`: the server is draining, overloaded, or its storage is unreachable; retry later.
  */
-export type TakoErrorReason =
-  | "run_not_owned"
-  | "run_id_conflict"
-  | "invalid_request"
-  | "channel_unknown"
-  | "channel_params_invalid"
-  | "channel_closed"
-  | "signal_inbox_full"
-  | "unavailable";
+export type TakoErrorReason = (typeof SOCKET_REASONS)[number];
 
-const REASONS: ReadonlySet<string> = new Set<TakoErrorReason>([
-  "run_not_owned",
-  "run_id_conflict",
-  "invalid_request",
-  "channel_unknown",
-  "channel_params_invalid",
-  "channel_closed",
-  "signal_inbox_full",
-  "unavailable",
-]);
+const REASONS: ReadonlySet<string> = new Set(SOCKET_REASONS);
 
 /**
  * The reason a server error reply carries, or undefined for an unclassified

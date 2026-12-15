@@ -208,7 +208,7 @@ func (s *StepAPI) run(name string, out any, fn func() (any, error), opts ...Step
 		if s.ownershipLost() {
 			return errOwnershipLost
 		}
-		value, err := fn()
+		value, err := invokeStep(fn)
 		if err == nil {
 			saved, perr := s.saveStep(name, value)
 			if perr != nil {
@@ -476,6 +476,9 @@ func RunWorker(ctx context.Context) error {
 		}
 	}
 	if err := client.RegisterSchedules(ctx, schedules); err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return nil
+		}
 		return fmt.Errorf("register schedules: %w", err)
 	}
 
@@ -546,7 +549,9 @@ func (w *worker) run() error {
 			return nil
 		}
 
-		task, err := w.client.Claim(w.ctx, w.workerID, names, w.leaseMs)
+		// The server can spend the last attempt before the reply arrives.
+		// Drain this claim like an active run, bounded by Client.call's timeout.
+		task, err := w.client.Claim(w.runCtx, w.workerID, names, w.leaseMs)
 		if err != nil {
 			<-slots
 			if w.ctx.Err() != nil {
@@ -623,6 +628,26 @@ func stopped(runID string) {
 	fmt.Fprintf(os.Stderr, "tako-worker: run %s stopped: this worker no longer owns it\n", runID)
 }
 
+// Recover at each application boundary so panics obey the same retry rules
+// as returned errors. Never persist panic values, which may contain secrets.
+func invokeStep(fn func() (any, error)) (value any, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("workflow step panicked")
+		}
+	}()
+	return fn()
+}
+
+func invokeHandler(handler Handler, ctx *WorkflowContext, payload json.RawMessage) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("workflow handler panicked")
+		}
+	}()
+	return handler(ctx, payload)
+}
+
 func (w *worker) execute(task *Run) {
 	if task.WorkerID == "" {
 		fmt.Fprintf(os.Stderr, "tako-worker: claim failed for run %s: claim response is missing its ownership identifier\n", task.ID)
@@ -667,7 +692,7 @@ func (w *worker) execute(task *Run) {
 	})
 	defer close(hbStop)
 
-	err := reg.handler(ctx, task.Payload)
+	err := invokeHandler(reg.handler, ctx, task.Payload)
 	// Never fail, retry, or complete a run this attempt no longer owns.
 	if lost.Load() || isStaleOwner(err) {
 		stopped(task.ID)

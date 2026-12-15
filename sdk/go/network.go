@@ -1,13 +1,9 @@
 package tako
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"net"
 	"os"
 	"time"
 
@@ -106,7 +102,7 @@ func Publish(ctx context.Context, address string, params any, messageType string
 	return callNetwork(ctx, address, map[string]any{"operation": "publish", "params": params, "message": map[string]any{"type": messageType, "data": data}})
 }
 
-func callNetwork(ctx context.Context, address string, request any) (data json.RawMessage, err error) {
+func callNetwork(ctx context.Context, address string, request any) (json.RawMessage, error) {
 	socket, app := os.Getenv("TAKO_INTERNAL_SOCKET"), os.Getenv("TAKO_APP_NAME")
 	if socket == "" || app == "" {
 		if err := internal.ComposeSDKError(false); err != nil {
@@ -124,29 +120,9 @@ func callNetwork(ctx context.Context, address string, request any) (data json.Ra
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	defer func() {
-		// Cancellation closes the connection to interrupt in-flight I/O. Preserve
-		// the context error instead of exposing that implementation's socket error.
-		if err != nil && ctx.Err() != nil {
-			err = ctx.Err()
-		}
-	}()
-	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	line, err := internal.SocketRequest(ctx, socket, body, limit)
 	if err != nil {
 		return nil, err
-	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-	if _, err := io.Copy(conn, bytes.NewReader(append(body, '\n'))); err != nil {
-		return nil, err
-	}
-	line, err := bufio.NewReader(io.LimitReader(conn, limit+1)).ReadBytes('\n')
-	if err != nil {
-		return nil, err
-	}
-	if len(line) > limit {
-		return nil, errors.New("tako: network response too large")
 	}
 	var response struct {
 		Status string          `json:"status"`

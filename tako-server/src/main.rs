@@ -239,6 +239,10 @@ pub struct Args {
     #[arg(long)]
     pub socket: Option<String>,
 
+    /// Send one JSON request from stdin to the management socket and print its reply
+    #[arg(long)]
+    pub socket_request: bool,
+
     /// HTTP port
     #[arg(long = "http-port", default_value_t = 80)]
     pub http_port: u16,
@@ -380,9 +384,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return isolation::run_helper(&std::env::args().skip(2).collect::<Vec<_>>())
             .map_err(|error| std::io::Error::other(error).into());
     }
-    install_rustls_crypto_provider();
-
     let args = Args::parse();
+    if args.socket_request {
+        socket::request(args.socket)?;
+        return Ok(());
+    }
+    install_rustls_crypto_provider();
     if let Some(name) = &args.server_name {
         let data_dir = Path::new(args.data_dir.as_deref().unwrap_or("/opt/tako"));
         println!("{}", boot::server_name(data_dir, name.as_deref())?);

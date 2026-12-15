@@ -1,61 +1,4 @@
 
-ensure_nc() {
-  nc_supports_unix_socket() {
-    if ! need_cmd nc; then
-      return 1
-    fi
-
-    # Preferred check: implementation advertises -U in help output.
-    if nc -h 2>&1 | grep -Eq '(^|[[:space:][:punct:]])-U([[:space:][:punct:]]|$)'; then
-      return 0
-    fi
-
-    # Fallback probe: detect option-parser errors for -U.
-    nc_err="$(nc -U /var/run/tako/nonexistent.sock 2>&1 >/dev/null || true)"
-    if printf "%s" "$nc_err" | grep -Eqi 'unrecognized option|illegal option|invalid option'; then
-      return 1
-    fi
-
-    # If parser accepted -U, treat as supported even if connect failed.
-    return 0
-  }
-
-  if nc_supports_unix_socket; then
-    return
-  fi
-
-  if need_cmd nc; then
-    echo "warning: installed netcat ('nc') does not support Unix sockets (-U); installing a compatible netcat implementation." >&2
-  fi
-
-  if need_cmd apt-get; then
-    apt-get update -y
-    apt-get install -y netcat-openbsd || apt-get install -y netcat-traditional
-  elif need_cmd dnf; then
-    dnf install -y nmap-ncat || dnf install -y nc
-  elif need_cmd yum; then
-    yum install -y nmap-ncat || yum install -y nc
-  elif need_cmd pacman; then
-    pacman -Sy --noconfirm openbsd-netcat || pacman -Sy --noconfirm gnu-netcat
-  elif need_cmd zypper; then
-    zypper --non-interactive install netcat-openbsd || zypper --non-interactive install netcat
-  else
-    echo "error: unsupported package manager; install netcat ('nc') manually" >&2
-    exit 1
-  fi
-
-  if ! need_cmd nc; then
-    echo "error: netcat ('nc') not found after install. Install it manually and retry." >&2
-    exit 1
-  fi
-
-  if ! nc_supports_unix_socket; then
-    echo "error: netcat ('nc') does not support Unix sockets (-U)." >&2
-    echo "Install a compatible implementation (for example: netcat-openbsd or nmap-ncat), then retry." >&2
-    exit 1
-  fi
-}
-
 libc="$(detect_libc)"
 case "$libc" in
   glibc) ;;
@@ -90,7 +33,6 @@ fi
 if ! need_cmd zstd; then
   install_pkgs zstd
 fi
-ensure_nc
 install_oci_runtime
 
 download_url="${TAKO_SERVER_URL:-}"
@@ -208,7 +150,6 @@ if ! need_cmd cmp || ! cmp -s "$tmp_bin" /usr/local/bin/tako-server; then
 fi
 echo "OK installed tako-server binary"
 verify_tako_server_runtime_deps
-ensure_privileged_bind_capability
 
 # Create `tako` user.
 if ! id -u "$TAKO_USER" >/dev/null 2>&1; then
@@ -243,7 +184,6 @@ fi
 
 install_upgrade_helpers
 
-socket_dir="$(dirname "$TAKO_SOCKET")"
 mkdir -p "$TAKO_HOME" "$socket_dir"
 chown "$TAKO_USER":tako-app "$TAKO_HOME"
 chown "$TAKO_USER":"$TAKO_USER" "$socket_dir"

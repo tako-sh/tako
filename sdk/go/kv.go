@@ -1,14 +1,10 @@
 package tako
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"os"
 	"sort"
 	"time"
@@ -129,7 +125,7 @@ func (k *KV) Delete(ctx context.Context, key string) error {
 	return err
 }
 
-func (k *KV) call(ctx context.Context, key string, request map[string]any) (data json.RawMessage, err error) {
+func (k *KV) call(ctx context.Context, key string, request map[string]any) (json.RawMessage, error) {
 	if key == "" {
 		return nil, errors.New("tako: KV key cannot be empty")
 	}
@@ -153,29 +149,9 @@ func (k *KV) call(ctx context.Context, key string, request map[string]any) (data
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	defer func() {
-		// Cancellation closes the connection to interrupt in-flight I/O. Report
-		// the context error rather than the socket error that causes.
-		if err != nil && ctx.Err() != nil {
-			err = ctx.Err()
-		}
-	}()
-	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	line, err := internal.SocketRequest(ctx, socket, body, kvMaxLineBytes)
 	if err != nil {
 		return nil, err
-	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-	if _, err := io.Copy(conn, bytes.NewReader(append(body, '\n'))); err != nil {
-		return nil, err
-	}
-	line, err := bufio.NewReader(io.LimitReader(conn, kvMaxLineBytes+1)).ReadBytes('\n')
-	if err != nil {
-		return nil, err
-	}
-	if len(line) > kvMaxLineBytes {
-		return nil, errors.New("tako: KV response too large")
 	}
 	var response struct {
 		Status  string          `json:"status"`

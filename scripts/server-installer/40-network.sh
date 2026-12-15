@@ -20,10 +20,6 @@ install_pkgs() {
 
 install_native_network() {
   [ "$TAKO_VPN" = native ] || { echo "error: only native Tako networking is supported" >&2; return 1; }
-  [ "$TAKO_USER:$TAKO_HOME" = tako:/opt/tako ] || {
-    echo 'error: native networking requires TAKO_USER=tako and TAKO_HOME=/opt/tako' >&2
-    exit 1
-  }
   if need_cmd pacman; then
     install_pkgs wireguard-tools iproute2 nftables openssh
   elif need_cmd apt-get || need_cmd zypper; then

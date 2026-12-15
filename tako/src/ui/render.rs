@@ -298,7 +298,7 @@ fn render_block_bar_spans(spans: &mut Vec<Span<'static>>, fraction: f64) {
     }
 }
 
-#[allow(dead_code)] // used by deploy/upgrade test assertions
+#[cfg(test)]
 pub fn render_plain_lines(tree: &[TreeNode]) -> Vec<String> {
     let now = Instant::now();
     let mut lines = Vec::new();
@@ -325,6 +325,7 @@ pub fn render_plain_lines(tree: &[TreeNode]) -> Vec<String> {
     lines
 }
 
+#[cfg(test)]
 fn render_task_item_plain(
     lines: &mut Vec<String>,
     task: &TaskItemState,

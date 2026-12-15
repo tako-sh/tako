@@ -136,7 +136,6 @@ class NativeInstallerTests(unittest.TestCase):
         # Relocate privileged paths; command fakes never alter this machine's services.
         for prefix in ('/usr/local/', '/etc/', '/var/lib/', '/opt/tako/', '/run/sshd'):
             script = script.replace(prefix, str(root) + prefix)
-        script = script.replace('[ "$TAKO_USER:$TAKO_HOME" = tako:/opt/tako ]', '[ "$TAKO_USER" = tako ]')
         result = subprocess.run(['sh', '-eu'], input=IS_ENABLED + '''
 need_cmd() { case "$1" in apt-get|wg|ip|nft) return 0;; *) return 1;; esac; }
 install_pkgs() { printf 'packages %s\\n' "$*"; }
@@ -251,6 +250,35 @@ systemctl() {
             helper.unlink()
             helper.write_text('helper')
             self.assertTrue(valid())
+
+    def test_unsupported_paths_fail_during_bootstrap(self):
+        bootstrap = SOURCE[SOURCE.index('TAKO_USER="'):SOURCE.index('github_auth_header() {')]
+        def check(**env):
+            return subprocess.run(['sh', '-eu'], input=bootstrap, text=True, capture_output=True,
+                                  env=env)
+        for env in [{'TAKO_USER': 'custom'}, {'TAKO_HOME': '/srv/tako'}]:
+            self.assertEqual(check(**env).returncode, 1)
+        for path in ('relative.sock', '/run/tako/bad path', '/run/custom.sock', '/custom.sock',
+                     '/var/run/custom.sock', '/run/systemd/custom.sock', '/run/tako/',
+                     '/run/tako/.', '/run/tako/..', '/run/tako/../custom.sock',
+                     '/run/tako/nested/custom.sock', '/var/run/tako//custom.sock'):
+            with self.subTest(path=path):
+                result = check(TAKO_SOCKET=path)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("error:", result.stderr)
+        for path in ('/run/tako/custom.sock', '/var/run/tako/tako.sock'):
+            result = check(TAKO_SOCKET=path)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_socket_directory_cannot_redirect_ownership_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / 'tako'
+            directory.symlink_to(tmp)
+            bootstrap = SOURCE[SOURCE.index('TAKO_USER="'):SOURCE.index('github_auth_header() {')]
+            result = subprocess.run(['sh', '-eu'], input=bootstrap.replace('/run/tako', str(directory)),
+                                    text=True, capture_output=True, env={'TAKO_SOCKET': str(directory / 'tako.sock')})
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('symlink', result.stderr)
 
     def test_removed_providers_fail_before_installing_dependencies(self):
         for provider in ('netbird', 'tailscale'):

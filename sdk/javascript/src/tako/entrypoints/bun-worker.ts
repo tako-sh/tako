@@ -1,4 +1,4 @@
 #!/usr/bin/env bun
-import { startBunWorker } from "../bun-worker";
+import { startWorker } from "../worker";
 
-if (import.meta.main) void startBunWorker();
+if (import.meta.main) void startWorker();

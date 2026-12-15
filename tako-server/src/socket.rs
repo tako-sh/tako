@@ -20,6 +20,49 @@ pub use tako_core::{
     AppState, AppStatus, BuildStatus, Command, InstanceState, InstanceStatus, Response,
 };
 
+/// The installer records the service user, home and socket on separate lines.
+fn installed_socket() -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+    match std::fs::read_to_string("/usr/local/libexec/tako/install-settings") {
+        Ok(settings) => settings
+            .lines()
+            .nth(2)
+            .filter(|path| path.starts_with('/'))
+            .map(str::to_owned)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid installed socket path")),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok("/var/run/tako/tako.sock".into()),
+        Err(e) => Err(e),
+    }
+}
+
+/// SSH sends one command per process. The server keeps the connection open
+/// for more commands, so stop after the first reply instead of waiting for EOF.
+#[tokio::main(flavor = "current_thread")]
+pub async fn request(path: Option<String>) -> std::io::Result<()> {
+    use serde_json::Value;
+    use std::io::{Error, ErrorKind};
+    use tako_socket::{read_json_line, write_json_line};
+    use tokio::io::BufReader;
+
+    let path = match path {
+        Some(path) => path,
+        None => installed_socket()?,
+    };
+    let input: Value = read_json_line(&mut BufReader::new(tokio::io::stdin()))
+        .await?
+        .ok_or_else(|| Error::new(ErrorKind::UnexpectedEof, "missing socket request"))?;
+    let reply: Value = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut stream = UnixStream::connect(path).await?;
+        write_json_line(&mut stream, &input).await?;
+        read_json_line(&mut BufReader::new(stream))
+            .await?
+            .ok_or_else(|| Error::new(ErrorKind::UnexpectedEof, "missing socket reply"))
+    })
+    .await??;
+    println!("{reply}");
+    Ok(())
+}
+
 /// Management socket server.
 ///
 /// Binds a pid-specific socket (`tako-{pid}.sock`) and atomically swaps a

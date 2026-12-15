@@ -1,6 +1,6 @@
 import { startBunServer } from "../bun-server";
 import type { EntrypointOptions } from "../create-entrypoint";
-import { startBunWorker } from "../bun-worker";
+import { startWorker } from "../worker";
 import { initBootstrapFromFd, readBootstrapData } from "../secrets-fd";
 import { initServerRuntime } from "../init";
 import type { ModuleLoader } from "../module-loaders";
@@ -21,7 +21,7 @@ export async function startBunRelease(options: BunReleaseOptions): Promise<void>
       });
       return;
     case "worker":
-      await startBunWorker({ modules: options.workflows });
+      await startWorker({ modules: options.workflows });
       return;
     case "hook": {
       if (!options.hook) throw new Error("This release has no JavaScript release hook");

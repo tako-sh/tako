@@ -2,14 +2,6 @@ use super::super::error::SshResult;
 use super::SshClient;
 
 impl SshClient {
-    /// Check if tako-server is installed
-    pub async fn is_tako_installed(&self) -> SshResult<bool> {
-        let output = self
-            .exec("command -v tako-server 2>/dev/null || echo not_found")
-            .await?;
-        Ok(!output.stdout.contains("not_found"))
-    }
-
     /// Get tako-server version (just the version number, not the binary name prefix).
     pub async fn tako_version(&self) -> SshResult<Option<String>> {
         let output = self
