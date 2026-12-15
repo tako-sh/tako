@@ -3,39 +3,98 @@ use crate::socket::{Command, Response};
 use std::collections::HashMap;
 use tako_core::{HelloResponse, PROTOCOL_VERSION};
 
-/// Commands that only inspect state. Management dispatch runs them without the
-/// management lock, so probes and status reads keep answering within the CLI's
-/// short RPC timeout while a deployment, drain, or resume holds the lock.
-pub(crate) fn command_is_read_only(command: &Command) -> bool {
-    matches!(
-        command,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManagementLock {
+    Skip,
+    Wait,
+    Try,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DuringDrain {
+    Allow,
+    Reject,
+}
+
+/// Decide both gates for each new command. Database work can take minutes
+/// and uses per-database locks. Skipping the global lock does not grant
+/// permission to mutate state or bypass upgrade checks.
+pub(crate) fn command_policy(command: &Command) -> (ManagementLock, DuringDrain) {
+    use DuringDrain::{Allow, Reject};
+    use ManagementLock::{Skip, Try, Wait};
+
+    match command {
+        Command::EnterUpgrading { .. } => (Try, Allow),
+        Command::PrepareRelease { .. }
+        | Command::PrepareReleaseUpload { .. }
+        | Command::PrepareDeploy { .. }
+        | Command::FinalizeRelease { .. }
+        | Command::RunRelease { .. }
+        | Command::Deploy { .. }
+        | Command::Scale { .. }
+        | Command::Start { .. }
+        | Command::Stop {
+            service: Some(_), ..
+        }
+        | Command::Rollback { .. }
+        | Command::EnqueueRun { .. }
+        | Command::RegisterSchedules { .. }
+        | Command::ClaimRun { .. }
+        | Command::Signal { .. }
+        | Command::RetryWorkflowRun { .. } => (Wait, Reject),
+        Command::DrainServer { .. }
+        | Command::ResumeServer
+        | Command::CleanupPreparedDeploy { .. }
+        | Command::CleanupRelease { .. }
+        | Command::SecretsDigest { .. }
+        | Command::Stop { service: None, .. }
+        | Command::Delete { .. }
+        | Command::ExitUpgrading { .. }
+        | Command::InjectChallengeToken { .. }
+        | Command::CancelWorkflowRun { .. }
+        | Command::HeartbeatRun { .. }
+        | Command::SaveStep { .. }
+        | Command::GetRunResult { .. }
+        | Command::CompleteRun { .. }
+        | Command::CancelRun { .. }
+        | Command::FailRun { .. }
+        | Command::DeferRun { .. }
+        | Command::WaitForEvent { .. }
+        | Command::WaitForRun { .. }
+        | Command::NetworkCall { .. }
+        | Command::Cache { .. }
+        | Command::Kv { .. }
+        | Command::ChannelPublish { .. }
+        | Command::ChannelClose { .. }
+        | Command::CreateDatabase { .. }
+        | Command::DeleteDatabase { .. }
+        | Command::ConfigureDatabaseBackup { .. }
+        | Command::GrantDatabases { .. } => (Wait, Allow),
         Command::Hello { .. }
-            | Command::ServerInfo
-            | Command::Status { .. }
-            | Command::List
-            | Command::ListReleases { .. }
-            | Command::Routes
-            | Command::GetSecretsHash { .. }
-            | Command::CheckDeploySpace { .. }
-            | Command::ListWorkflowRuns { .. }
-            | Command::GetWorkflowRun { .. }
-            // Database operations serialize per database and can run for
-            // minutes (snapshots, transfers); they must not hold up deploys.
-            | Command::DatabaseStatus { .. }
-            | Command::ListDatabaseSnapshots { .. }
-            | Command::SnapshotDatabase { .. }
-            | Command::RestoreDatabase { .. }
-            | Command::QueryDatabase { .. }
-            | Command::QueryKv { .. }
-            | Command::MigrateDatabase { .. }
-            | Command::ResetDatabase { .. }
-            | Command::BeginDatabaseImport { .. }
-            | Command::DatabaseImportChunk { .. }
-            | Command::FinishDatabaseImport { .. }
-            | Command::BeginDatabaseExport { .. }
-            | Command::DatabaseExportChunk { .. }
-            | Command::FinishDatabaseExport { .. }
-    )
+        | Command::ServerInfo
+        | Command::CheckDeploySpace { .. }
+        | Command::Status { .. }
+        | Command::List
+        | Command::ListReleases { .. }
+        | Command::Routes
+        | Command::GetSecretsHash { .. }
+        | Command::ListWorkflowRuns { .. }
+        | Command::GetWorkflowRun { .. }
+        | Command::DatabaseStatus { .. }
+        | Command::SnapshotDatabase { .. }
+        | Command::ListDatabaseSnapshots { .. }
+        | Command::RestoreDatabase { .. }
+        | Command::QueryDatabase { .. }
+        | Command::QueryKv { .. }
+        | Command::MigrateDatabase { .. }
+        | Command::ResetDatabase { .. }
+        | Command::BeginDatabaseImport { .. }
+        | Command::DatabaseImportChunk { .. }
+        | Command::FinishDatabaseImport { .. }
+        | Command::BeginDatabaseExport { .. }
+        | Command::DatabaseExportChunk { .. }
+        | Command::FinishDatabaseExport { .. } => (Skip, Allow),
+    }
 }
 
 impl crate::ServerState {
@@ -46,7 +105,7 @@ impl crate::ServerState {
 
     /// Handle a command sent by `caller`.
     pub(crate) async fn handle_command_as(&self, cmd: Command, caller: super::Caller) -> Response {
-        if self.is_draining() && super::drain::blocked_while_draining(&cmd) {
+        if self.is_draining() && command_policy(&cmd).1 == DuringDrain::Reject {
             return Response::error(
                 "Server is drained; resume it before starting new application work.",
             );

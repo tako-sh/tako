@@ -1392,10 +1392,9 @@ fn assert_remote_reclaim_recovers_budget(
     assert!(claim().is_none());
 }
 
-/// Operator commands belong to the management path. An app process may not
-/// list, show, retry, or cancel runs, neither its own nor another app's.
+/// Even an authenticated app may not issue management commands.
 #[test]
-fn operator_workflow_commands_are_rejected_on_the_internal_socket() {
+fn management_commands_are_rejected_on_the_internal_socket() {
     let (db, _db_store) = store();
     let id = db
         .enqueue("work", &serde_json::json!({}), &EnqueueOpts::default())
@@ -1410,6 +1409,17 @@ fn operator_workflow_commands_are_rejected_on_the_internal_socket() {
     });
     for app in ["app", "other"] {
         for cmd in [
+            Command::Stop {
+                app: app.into(),
+                service: Some("web".into()),
+            },
+            Command::MigrateDatabase {
+                name: "orders".into(),
+                owner: "shop".into(),
+                migrations: vec![],
+                dry_run: false,
+                app: (app == "app").then(|| app.to_string()),
+            },
             Command::ListWorkflowRuns {
                 app: app.into(),
                 status: None,
