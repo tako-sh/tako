@@ -316,7 +316,7 @@ impl Connection {
         &mut self,
         sql: &str,
         args: &Args<'_>,
-        sink: impl FnMut(Event) -> Result<(), Error>,
+        sink: impl FnMut(Event<'_>) -> Result<(), Error>,
     ) -> Result<(u64, Option<i64>), Error> {
         let outcome = self.run(Instant::now(), sql, args, true, sink)?;
         Ok((outcome.affected, outcome.last_insert_rowid))
@@ -420,7 +420,7 @@ impl Connection {
         sql: &str,
         args: &Args<'_>,
         want_rows: bool,
-        sink: impl FnMut(Event) -> Result<(), Error>,
+        sink: impl FnMut(Event<'_>) -> Result<(), Error>,
     ) -> Result<Outcome, Error> {
         let started = Instant::now();
         let command = check_statement(sql)?;
@@ -505,7 +505,7 @@ impl Connection {
         }
         let result = result?;
         if !output.began {
-            (output.sink)(Event::Begin(PendingColumns(result.cols)))?;
+            (output.sink)(Event::Begin(PendingColumns(&result.cols)))?;
         }
         Ok(Outcome {
             rows: output.rows,
@@ -548,8 +548,8 @@ struct Output<F> {
     error: Option<Error>,
 }
 
-impl<F: FnMut(Event) -> Result<(), Error>> Output<F> {
-    fn emit(&mut self, event: Event) -> anyhow::Result<()> {
+impl<F: FnMut(Event<'_>) -> Result<(), Error>> Output<F> {
+    fn emit(&mut self, event: Event<'_>) -> anyhow::Result<()> {
         if self.truncated {
             return Ok(());
         }
@@ -566,13 +566,13 @@ impl<F: FnMut(Event) -> Result<(), Error>> Output<F> {
         Ok(())
     }
 }
-impl<F: FnMut(Event) -> Result<(), Error>> ResultRows for Output<F> {
+impl<F: FnMut(Event<'_>) -> Result<(), Error>> ResultRows for Output<F> {
     fn streams_rows(&self) -> bool {
         true
     }
     fn begin(&mut self, cols: &[hrana::Col]) -> anyhow::Result<()> {
         self.began = true;
-        self.emit(Event::Begin(PendingColumns(cols.to_vec())))
+        self.emit(Event::Begin(PendingColumns(cols)))
     }
     fn row(
         &mut self,
@@ -591,14 +591,16 @@ struct Outcome {
     last_insert_rowid: Option<i64>,
 }
 
-pub enum Event {
-    Begin(PendingColumns),
+pub enum Event<'a> {
+    Begin(PendingColumns<'a>),
     Row(PendingRow),
 }
 
-pub struct PendingColumns(Vec<hrana::Col>);
+// Column names and declared types can be large. Borrow them until the
+// consumer has reserved space for the response.
+pub struct PendingColumns<'a>(&'a [hrana::Col]);
 
-impl PendingColumns {
+impl PendingColumns<'_> {
     pub fn encoded_size(&self) -> usize {
         self.0
             .iter()
@@ -607,10 +609,10 @@ impl PendingColumns {
     }
     pub fn into_cols(self) -> Vec<Col> {
         self.0
-            .into_iter()
+            .iter()
             .map(|col| Col {
-                name: col.name,
-                decltype: col.decltype,
+                name: col.name.clone(),
+                decltype: col.decltype.clone(),
             })
             .collect()
     }

@@ -685,6 +685,34 @@ fn response_budget_counts_text_as_json_encodes_it() {
 }
 
 #[test]
+fn result_sink_can_reserve_columns_before_copying_names_and_types() {
+    let cols = [hrana::Col {
+        name: Some("a".repeat(4096)),
+        decltype: Some("TEXT".into()),
+    }];
+    let mut output = Output {
+        sink: |event: Event<'_>| {
+            let Event::Begin(pending) = event else {
+                panic!("expected columns");
+            };
+            assert!(std::ptr::eq(pending.0, cols.as_slice()));
+            let size = pending.encoded_size();
+            let copied = pending.into_cols();
+            assert_eq!(copied[0].name, cols[0].name);
+            assert_eq!(copied[0].decltype, cols[0].decltype);
+            assert!(size >= serde_json::to_vec(&copied).unwrap().len());
+            Ok(())
+        },
+        writing_rows: false,
+        truncated: false,
+        began: false,
+        rows: 0,
+        error: None,
+    };
+    output.begin(&cols).unwrap();
+}
+
+#[test]
 fn result_sink_can_reserve_a_row_before_copying_text_and_blobs() {
     let values = [Value::Text("a".repeat(4096)), Value::Blob(vec![1; 4096])];
     let row = hrana::Row {
@@ -692,7 +720,7 @@ fn result_sink_can_reserve_a_row_before_copying_text_and_blobs() {
     };
     let original = row.values.as_ptr();
     let mut output = Output {
-        sink: |event| {
+        sink: |event: Event<'_>| {
             let Event::Row(pending) = event else {
                 panic!("expected a row");
             };

@@ -254,8 +254,8 @@ impl Claim {
         if source.pending {
             return self.release(remote).await;
         }
-        // An in-place restore holds the original claim until installation.
-        // Keep its move history so an unfinished move can still be abandoned.
+        // Restore the complete pre-reservation claim. The previous holder
+        // may itself belong to a move still awaiting network publication.
         if self.holder.epoch != source.epoch {
             source.epoch = nanoid::nanoid!();
             self.switch(remote, source).await?;
@@ -1106,10 +1106,10 @@ pub(crate) async fn restore(
     let original_inode = primary_inode(state, &stored)?;
     let remote = store(&backup)?;
     let mut claim = Claim::read(remote.as_ref(), &stored).await?;
+    let source = claim.holder.clone();
     claim
         .reserve(remote.as_ref(), state.databases.server_id().as_deref())
         .await?;
-    let source = claim.holder.clone();
     let restored = restore_from(
         state,
         &stored,
@@ -1460,6 +1460,13 @@ mod tests {
         let mut current = Claim::read(&remote, &stored).await.unwrap();
         assert_ne!(current.holder.epoch, active.epoch);
         assert_eq!(current.holder.owner.suffix, "original");
+        assert_eq!(current.holder.owner.server, "server-a");
+
+        // Another failed move must not erase server-a's ability to abandon
+        // its own move and hand the archive back to the previous holder.
+        let before_move = current.holder.clone();
+        current.reserve(&remote, Some("server-b")).await.unwrap();
+        current.rollback(&remote, before_move).await.unwrap();
         assert_eq!(current.holder.owner.server, "server-a");
         current.release(&remote).await.unwrap();
         assert_eq!(current.holder.owner.server, UNCLAIMED_HOLDER);

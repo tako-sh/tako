@@ -715,6 +715,7 @@ async fn kv_stores_snapshot_again_when_their_backup_destination_moves() {
         Command::ConfigureDatabaseBackup {
             name: "moving".into(),
             backup: Some(backup("kv-moving-new")),
+            recovery_generation: None,
         },
     )
     .await;

@@ -331,6 +331,10 @@ pub enum Command {
     ConfigureDatabaseBackup {
         name: String,
         backup: Option<StorageBinding>,
+        /// Only when resuming a move. Guard this generation against publishing
+        /// before applying the recovery destination.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery_generation: Option<String>,
     },
 
     /// Let an app environment running on other servers use databases hosted

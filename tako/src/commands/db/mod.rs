@@ -19,7 +19,7 @@ use tako_core::{
 use crate::commands::project_context;
 use crate::commands::project_resources::database_user_label;
 use crate::config::{ServerInventory, TakoToml};
-use crate::management_http::ManagementClient;
+use crate::management_http::{ManagementClient, ManagementError};
 use crate::network::databases::DatabaseRecord;
 use crate::output;
 
@@ -1374,6 +1374,7 @@ pub(crate) async fn restore(
                     Command::ConfigureDatabaseBackup {
                         name: name.to_owned(),
                         backup: Some(backup),
+                        recovery_generation: Some(record.generation.clone()),
                     },
                 )
                 .await?;
@@ -1381,28 +1382,30 @@ pub(crate) async fn restore(
         }
     }
     let _t = output::timed(&format!("Restore {name}"));
-    let restored: Result<serde_json::Value, String> = output::with_spinner_async(
+    let restored = output::with_spinner_async(
         &format!("Restoring {name}"),
         &format!("Restored {name}"),
-        async {
-            send(
-                &target,
-                Command::RestoreDatabase {
-                    name: name.to_owned(),
-                    target: DatabaseRestoreTarget::Latest,
-                    backup_key_base64: Some(backup_key.clone()),
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())
-        },
+        send::<serde_json::Value>(
+            &target,
+            Command::RestoreDatabase {
+                name: name.to_owned(),
+                target: DatabaseRestoreTarget::Latest,
+                backup_key_base64: Some(backup_key),
+            },
+        ),
     )
     .await;
     let value = match restored {
         Ok(value) => value,
         Err(error) => {
-            // Remove the empty copy, so the recovery can be retried. Its
-            // backups are the database's, which it was restoring from.
+            // A lost reply can mean the restore is still installing or has
+            // already finished. Only remove a copy on a confirmed failure.
+            if error.is::<ManagementError>() {
+                return Err(format!(
+                    "Could not confirm the restore of {name} on {}. The server may still be restoring it. Check its status before retrying. {error}",
+                    target.name
+                ).into());
+            }
             if created
                 && let Err(cleanup) = send::<serde_json::Value>(
                     &target,
@@ -1426,7 +1429,7 @@ pub(crate) async fn restore(
                 )
                 .into());
             }
-            return Err(error.into());
+            return Err(error);
         }
     };
     if moving {
@@ -1457,6 +1460,7 @@ pub(crate) async fn restore(
             Command::ConfigureDatabaseBackup {
                 name: name.to_owned(),
                 backup: None,
+                recovery_generation: None,
             },
         )
         .await;

@@ -15,6 +15,7 @@ use tokio::sync::{Notify, Semaphore};
 
 use crate::engine::{self, EngineConfig};
 use crate::proto::Error;
+use crate::response_budget::Budget;
 
 /// A database's identifier: its name, unique within a network. Names start
 /// with a lowercase letter and contain only lowercase letters, digits, `-`
@@ -859,7 +860,7 @@ impl DatabaseHost {
         let (active, permit) = self.admit(&database).await?;
         // Results go back through the management relay, which carries at
         // most 16 MiB; leave room for its envelope.
-        let budget = self
+        let limit = self
             .inner
             .config
             .max_response_bytes
@@ -873,10 +874,17 @@ impl DatabaseHost {
             let mut rows = Vec::new();
             let mut columns = Vec::new();
             let mut truncated = false;
-            let mut size = 0usize;
+            let mut budget = Budget::new(limit);
+            let too_large = || Error::new(
+                "RESPONSE_TOO_LARGE",
+                "the result is larger than 8 MiB; select fewer rows or columns, or use `tako db export`",
+            );
             let outcome = conn.execute_streaming(&sql, &engine::Args::Positional(&[]), |event| {
                 match event {
                     engine::Event::Begin(cols) => {
+                        if !budget.charge(cols.encoded_size()) {
+                            return Err(too_large());
+                        }
                         columns = cols
                             .into_cols()
                             .into_iter()
@@ -888,16 +896,11 @@ impl DatabaseHost {
                             // One row past the limit shows there are more.
                             truncated = true;
                             return Err(Error::new(engine::STOP, "row limit reached"));
-                        } else {
-                            size += row.encoded_size();
-                            if size > budget {
-                                return Err(Error::new(
-                                    "RESPONSE_TOO_LARGE",
-                                    "the result is larger than 8 MiB; select fewer rows or columns, or use `tako db export`",
-                                ));
-                            }
-                            rows.push(row.into_values()?);
                         }
+                        if !budget.charge(row.encoded_size()) {
+                            return Err(too_large());
+                        }
+                        rows.push(row.into_values()?);
                     }
                 }
                 Ok(())

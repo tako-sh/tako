@@ -369,6 +369,9 @@ fn management_url(host: &str, path: &str) -> String {
 
 fn management_rpc_timeout_for_command(command: &Command) -> Duration {
     match command {
+        // Restore downloads a checkpoint and seeds a new archive. Each
+        // transfer can take 30 minutes. Match the management relay budget.
+        Command::RestoreDatabase { .. } => Duration::from_secs(4000),
         Command::DrainServer { timeout_seconds } => {
             Duration::from_secs((*timeout_seconds).min(3600) + 30)
         }
@@ -395,7 +398,6 @@ fn management_rpc_timeout_for_command(command: &Command) -> Duration {
         | Command::GrantDatabases { .. }
         | Command::SnapshotDatabase { .. }
         | Command::ListDatabaseSnapshots { .. }
-        | Command::RestoreDatabase { .. }
         | Command::QueryDatabase { .. }
         | Command::QueryKv { .. }
         | Command::MigrateDatabase { .. }
@@ -635,6 +637,16 @@ mod tests {
             }),
             MANAGEMENT_DEPLOY_RPC_TIMEOUT
         );
+    }
+
+    #[test]
+    fn restore_allows_both_checkpoint_transfers() {
+        let command = Command::RestoreDatabase {
+            name: "shop".into(),
+            target: tako_core::DatabaseRestoreTarget::Latest,
+            backup_key_base64: None,
+        };
+        assert!(management_rpc_timeout_for_command(&command) > Duration::from_secs(60 * 60));
     }
 
     #[test]

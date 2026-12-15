@@ -1131,6 +1131,29 @@ async fn limebase_write_survives_reopen_and_snapshot_replacement() {
 }
 
 #[tokio::test]
+async fn admin_query_charges_column_names_even_without_rows() {
+    let h = harness(HostConfig {
+        max_response_bytes: 128,
+        ..HostConfig::default()
+    });
+    let long_name = "x".repeat(160);
+    let error = h
+        .host
+        .admin_query(&h.id, format!("SELECT 1 AS {long_name} WHERE 0"), 10)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("RESPONSE_TOO_LARGE"), "{error}");
+
+    let result = h
+        .host
+        .admin_query(&h.id, "SELECT 1 AS x WHERE 0".into(), 10)
+        .await
+        .unwrap();
+    assert_eq!(result.columns, ["x"]);
+    assert!(result.rows.is_empty());
+}
+
+#[tokio::test]
 async fn truncating_admin_returning_rows_preserves_the_write() {
     let h = harness(HostConfig::default());
     pipeline(

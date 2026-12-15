@@ -236,6 +236,7 @@ async fn run(prep: &Preparation<'_>) -> Result<Prepared, Box<dyn std::error::Err
                 Command::ConfigureDatabaseBackup {
                     name: planned.database_name.clone(),
                     backup: storage,
+                    recovery_generation: None,
                 },
             )
             .await

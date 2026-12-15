@@ -951,8 +951,13 @@ impl ServerState {
                     .await
             }
             Command::DatabaseStatus { name } => self.database_status(name.as_deref()),
-            Command::ConfigureDatabaseBackup { name, backup } => {
-                self.configure_database_backup(&name, backup).await
+            Command::ConfigureDatabaseBackup {
+                name,
+                backup,
+                recovery_generation,
+            } => {
+                self.configure_database_backup(&name, backup, recovery_generation.as_deref())
+                    .await
             }
             Command::GrantDatabases {
                 app,
@@ -1346,6 +1351,7 @@ impl ServerState {
         &self,
         id: &str,
         backup: Option<StorageBinding>,
+        recovery_generation: Option<&str>,
     ) -> Result<serde_json::Value, String> {
         self.hosted_database(id)?;
         if let Some(backup) = &backup {
@@ -1355,6 +1361,16 @@ impl ServerState {
         let lock = self.databases.lock(id);
         let _guard = lock.lock().await;
         let stored = self.hosted_database(id)?;
+        if let Some(generation) = recovery_generation {
+            if stored.generation != generation {
+                return Err(format!(
+                    "Database {id} has a different generation on this server."
+                ));
+            }
+            // A former home can still hold stale data. Re-establish the guard
+            // before the scheduler sees the new destination, even on a retry.
+            backups::mark_unrestored(self, &stored, true)?;
+        }
         let moved = match (&stored.secrets.backup, &backup) {
             (Some(old), Some(new)) => !tako_core::same_backup_destination(old, new),
             (None, None) => false,

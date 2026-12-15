@@ -959,6 +959,7 @@ async fn moving_the_backup_destination_resets_snapshot_status() {
         Command::ConfigureDatabaseBackup {
             name: ID.into(),
             backup: Some(backup("second-bucket")),
+            recovery_generation: None,
         },
     )
     .await;
@@ -982,6 +983,7 @@ async fn a_restore_point_uses_the_backups_configured_when_it_runs() {
         Command::ConfigureDatabaseBackup {
             name: ID.into(),
             backup: None,
+            recovery_generation: None,
         },
     )
     .await;
@@ -1705,6 +1707,65 @@ async fn a_copy_left_by_a_move_stops_publishing_snapshots() {
     .await;
     let names = query(&new, ID, "SELECT name FROM items ORDER BY rowid").await;
     assert_eq!(names["rows"], json!([["moved"], ["new"]]));
+}
+
+#[tokio::test]
+async fn resuming_a_move_cannot_publish_the_former_homes_stale_data() {
+    let temp = TempDir::new().unwrap();
+    let target = state(&temp);
+    target
+        .open_databases(Some("server-a".into()))
+        .await
+        .unwrap();
+    create(&target, ID, Some("former-home")).await;
+    query(&target, ID, "CREATE TABLE stale (id INTEGER PRIMARY KEY)").await;
+    ok(
+        &target,
+        Command::SnapshotDatabase {
+            name: ID.into(),
+            reason: SnapshotReason::Manual,
+            app: None,
+        },
+    )
+    .await;
+    assert!(
+        !target
+            .databases
+            .database_dir(ID)
+            .join("unrestored")
+            .exists()
+    );
+    ok(
+        &target,
+        Command::ConfigureDatabaseBackup {
+            name: ID.into(),
+            backup: None,
+            recovery_generation: None,
+        },
+    )
+    .await;
+
+    let resume = |generation: &str| Command::ConfigureDatabaseBackup {
+        name: ID.into(),
+        backup: Some(backup("resumed-move")),
+        recovery_generation: Some(generation.into()),
+    };
+    let mismatch = error(&target, resume("00000000000000000000000000000000")).await;
+    assert!(mismatch.contains("generation"));
+    assert!(target.hosted_database(ID).unwrap().secrets.backup.is_none());
+
+    ok(&target, resume(GENERATION)).await;
+    crate::databases::backups::back_up(&target, ID).await;
+    let failed = error(
+        &target,
+        Command::RestoreDatabase {
+            name: ID.into(),
+            target: DatabaseRestoreTarget::Latest,
+            backup_key_base64: Some(key()),
+        },
+    )
+    .await;
+    assert!(failed.contains("No confirmed backup"), "{failed}");
 }
 
 #[tokio::test]
