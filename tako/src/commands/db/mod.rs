@@ -936,6 +936,7 @@ pub(crate) async fn create_database(
             generation: record.generation.clone(),
             backup_key_base64: backup_key.clone(),
             backup: None,
+            recovery: false,
         },
     )
     .await?;
@@ -1357,6 +1358,7 @@ pub(crate) async fn restore(
                         generation: record.generation.clone(),
                         backup_key_base64: backup_key.clone(),
                         backup: Some(backup),
+                        recovery: true,
                     },
                 )
                 .await?;

@@ -930,9 +930,17 @@ impl ServerState {
                 generation,
                 backup_key_base64,
                 backup,
+                recovery,
             } => {
-                self.create_database(name, engine, generation, backup_key_base64, backup)
-                    .await
+                self.create_database(
+                    name,
+                    engine,
+                    generation,
+                    backup_key_base64,
+                    backup,
+                    recovery,
+                )
+                .await
             }
             Command::DeleteDatabase {
                 name,
@@ -1025,6 +1033,7 @@ impl ServerState {
         generation: String,
         backup_key_base64: String,
         backup: Option<StorageBinding>,
+        recovery: bool,
     ) -> Result<serde_json::Value, String> {
         tako_core::validate_database_name(&id)?;
         tako_core::validate_database_generation(&generation)?;
@@ -1084,16 +1093,15 @@ impl ServerState {
                 backup,
             },
         };
+        // Persist the publication guard before the database becomes visible.
+        // After a crash the scheduler may run before the move resumes.
+        if let Err(error) = backups::mark_unrestored(self, &stored, recovery) {
+            undo(false);
+            return Err(error);
+        }
         if let Err(error) = self.state_store.create_database(&stored) {
             undo(false);
             return Err(format!("record database: {error}"));
-        }
-        // A copy created for a move backs up only once it is restored; a new
-        // database clears this on its first backup. Marked before the
-        // database is registered, so no scheduler tick finds it unmarked.
-        if let Err(error) = backups::mark_unrestored(self, &id) {
-            undo(true);
-            return Err(error);
         }
         let databases = self.databases.clone();
         let register_id = id.clone();

@@ -896,7 +896,7 @@ impl DatabaseHost {
                                     "the result is larger than 8 MiB; select fewer rows or columns, or use `tako db export`",
                                 ));
                             }
-                            rows.push(row.into_values());
+                            rows.push(row.into_values()?);
                         }
                     }
                 }

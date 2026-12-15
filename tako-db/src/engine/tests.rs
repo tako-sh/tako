@@ -418,6 +418,40 @@ fn statements_stop_at_the_time_limit() {
 }
 
 #[test]
+fn sequences_and_migrations_give_the_last_statement_only_the_remaining_time() {
+    let fixture = fixture();
+    let config = EngineConfig {
+        statement_timeout: Duration::from_secs(10),
+        ..EngineConfig::default()
+    };
+    let mut conn = Connection::open(&fixture.path, &config).unwrap();
+    for migration in [false, true] {
+        if migration {
+            conn.sequence("BEGIN IMMEDIATE").unwrap();
+        }
+        // Account for time spent earlier in the script without sleeping or
+        // relying on the speed of a particular query on the test machine.
+        let now = Instant::now();
+        let began = now - Duration::from_millis(9800);
+        let error = conn
+            .script(
+                "SELECT 1; WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n) SELECT count(*) FROM n",
+                migration,
+                began,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "SQLITE_INTERRUPT");
+        assert!(now.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            conn.engine.query_limits().statement_timeout,
+            config.statement_timeout
+        );
+        conn.rollback();
+        conn.sequence("SELECT 1").unwrap();
+    }
+}
+
+#[test]
 fn preparing_a_statement_counts_toward_the_time_limit() {
     let fixture = fixture();
     let config = EngineConfig {
@@ -646,8 +680,37 @@ fn response_budget_counts_text_as_json_encodes_it() {
         assert_eq!(super::escaped_len(text), encoded.len() - 2, "{text:?}");
     }
     let controls = "\u{1}".repeat(1000);
-    let row = PendingRow(vec![Value::Text(controls)]);
+    let row = PendingRow(vec![to_hrana(&Value::Text(controls))]);
     assert!(row.encoded_size() >= 6000);
+}
+
+#[test]
+fn result_sink_can_reserve_a_row_before_copying_text_and_blobs() {
+    let values = [Value::Text("a".repeat(4096)), Value::Blob(vec![1; 4096])];
+    let row = hrana::Row {
+        values: values.iter().map(to_hrana).collect(),
+    };
+    let original = row.values.as_ptr();
+    let mut output = Output {
+        sink: |event| {
+            let Event::Row(pending) = event else {
+                panic!("expected a row");
+            };
+            let size = pending.encoded_size();
+            assert_eq!(pending.0.as_ptr(), original);
+            let row = pending.into_values()?;
+            assert_eq!(row, values);
+            let entry = crate::proto::CursorEntry::Row { row };
+            assert!(size > serde_json::to_vec(&entry).unwrap().len());
+            Ok(())
+        },
+        writing_rows: false,
+        truncated: false,
+        began: false,
+        rows: 0,
+        error: None,
+    };
+    block_on(output.row(row, 0)).unwrap();
 }
 
 #[test]
@@ -826,12 +889,19 @@ fn value_sizes_cover_their_encoding() {
     for value in values {
         // With the comma after it.
         let encoded = serde_json::to_vec(&value).unwrap().len() + 1;
-        assert!(value_size(&value) >= encoded, "{value:?}: {encoded}");
+        assert!(
+            value_size(&to_hrana(&value)) >= encoded,
+            "{value:?}: {encoded}"
+        );
     }
     // A row of empty values, with its brackets and comma.
-    let row = PendingRow(vec![Value::Text(String::new()); 2000]);
-    let encoded = serde_json::to_vec(&row.0).unwrap().len() + 1;
-    assert!(row.encoded_size() >= encoded, "{encoded}");
+    let row = PendingRow(vec![to_hrana(&Value::Text(String::new())); 2000]);
+    let size = row.encoded_size();
+    let encoded = serde_json::to_vec(&row.into_values().unwrap())
+        .unwrap()
+        .len()
+        + 1;
+    assert!(size >= encoded, "{encoded}");
 }
 
 #[test]

@@ -303,6 +303,8 @@ pub enum Command {
         /// Private S3 storage that receives snapshots.
         #[serde(default)]
         backup: Option<StorageBinding>,
+        /// A move creates an empty copy that must not publish until restored.
+        recovery: bool,
     },
 
     /// Delete a database hosted on this server. Refused while bound. Its

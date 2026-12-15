@@ -395,7 +395,7 @@ pub(crate) fn run_cursor(
                             };
                             (
                                 CursorEntry::Row {
-                                    row: row.into_values(),
+                                    row: row.into_values()?,
                                 },
                                 Some(reserved),
                             )

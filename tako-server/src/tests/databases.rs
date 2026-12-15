@@ -82,6 +82,14 @@ async fn count(state: &ServerState, id: &str) -> i64 {
 }
 
 async fn create(state: &ServerState, id: &str, bucket: Option<&str>) {
+    create_sql(state, id, bucket, false).await;
+}
+
+async fn create_recovery_target(state: &ServerState, bucket: &str) {
+    create_sql(state, ID, Some(bucket), true).await;
+}
+
+async fn create_sql(state: &ServerState, id: &str, bucket: Option<&str>, recovery: bool) {
     ok(
         state,
         Command::CreateDatabase {
@@ -90,6 +98,7 @@ async fn create(state: &ServerState, id: &str, bucket: Option<&str>) {
             generation: GENERATION.into(),
             backup_key_base64: key(),
             backup: bucket.map(backup),
+            recovery,
         },
     )
     .await;
@@ -166,8 +175,13 @@ async fn restore_recovers_the_latest_uploaded_state() {
     );
     assert!(rows.next().await.unwrap().is_none());
 
-    // Restoring the archive keeps the original confirmation and metadata.
-    assert_eq!(latest_snapshot(&state).await, first["snapshot"]);
+    // A fresh checkpoint can have a different size. It still describes
+    // the original confirmation.
+    let latest = latest_snapshot(&state).await;
+    for field in ["id", "reason", "created_at_unix_secs"] {
+        assert_eq!(latest[field], first["snapshot"][field]);
+    }
+    assert!(latest["stored_bytes"].as_u64().unwrap() > 0);
 
     let status = ok(
         &state,
@@ -180,6 +194,62 @@ async fn restore_recovers_the_latest_uploaded_state() {
     assert_eq!(database["name"], "shop");
     assert_eq!(database["backup"]["bucket"], "restore-bucket");
     assert!(database["backup"]["last_snapshot"]["id"].is_string());
+}
+
+#[tokio::test]
+async fn in_place_restore_survives_a_late_confirmation_from_the_same_server() {
+    const BUCKET: &str = "in-place-restore";
+    let temp = TempDir::new().unwrap();
+    let state = state(&temp);
+    state.open_databases(Some("server-a".into())).await.unwrap();
+    create(&state, ID, Some(BUCKET)).await;
+    let snapshot = || Command::SnapshotDatabase {
+        name: ID.into(),
+        reason: SnapshotReason::Manual,
+        app: None,
+    };
+    let restore = || Command::RestoreDatabase {
+        name: ID.into(),
+        target: DatabaseRestoreTarget::Latest,
+        backup_key_base64: None,
+    };
+    query(&state, ID, "CREATE TABLE items (id INTEGER PRIMARY KEY)").await;
+    let first = ok(&state, snapshot()).await;
+    // The first restore makes server-a the holder. The second restore
+    // must isolate the archive even though the holder stays the same.
+    ok(&state, restore()).await;
+    let store = crate::databases::backups::test_store(BUCKET).unwrap();
+    let root = format!("_tako/databases/{ID}/{GENERATION}");
+    let holder = object_store::path::Path::from(format!("{root}/holder"));
+    let holder: Value =
+        serde_json::from_slice(&store.get(&holder).await.unwrap().bytes().await.unwrap()).unwrap();
+    let suffix = holder["suffix"].as_str().unwrap();
+    let stale = limebase::Database::new(
+        store,
+        object_store::path::Path::from(format!("{root}/moves/{suffix}/native")),
+        [7; 32],
+    );
+    assert!(stale.backup_info().await.unwrap().is_some());
+    query(&state, ID, "INSERT INTO items VALUES (1)").await;
+    ok(&state, restore()).await;
+
+    // Finish publishing the displaced history after the local swap.
+    let previous = state.databases.database_dir(ID).join("previous");
+    let displaced = tokio::task::spawn_blocking(move || tako_db::open(&previous))
+        .await
+        .unwrap()
+        .unwrap();
+    displaced.backup(&stale).await.unwrap();
+    drop(displaced);
+    assert_eq!(latest_snapshot(&state).await["id"], first["snapshot"]["id"]);
+
+    query(&state, ID, "INSERT INTO items VALUES (2)").await;
+    ok(&state, snapshot()).await;
+    ok(&state, restore()).await;
+    assert_eq!(
+        query(&state, ID, "SELECT id FROM items").await["rows"],
+        json!([[2]])
+    );
 }
 
 #[tokio::test]
@@ -935,16 +1005,17 @@ async fn a_restore_that_stopped_before_clearing_its_marker_backs_up() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
     state.open_databases(Some("server-a".into())).await.unwrap();
-    create(&state, ID, Some("swap-crash-bucket")).await;
-    assert!(crate::databases::backups::is_unrestored(&state, ID).unwrap());
+    create_recovery_target(&state, "swap-crash-bucket").await;
+    assert!(state.databases.database_dir(ID).join("unrestored").exists());
     // A restore swapped the native directory, then the server stopped
     // before it removed the marker.
     let path = state.databases.database_path(ID);
     let staged = path.with_extension("staged");
-    tako_db::DatabaseHost::create(&staged).unwrap();
+    tako_db::create_with_key(&staged, [7; 32]).unwrap();
     std::fs::rename(&path, state.databases.database_dir(ID).join("previous")).unwrap();
     std::fs::rename(&staged, &path).unwrap();
-    assert!(!crate::databases::backups::is_unrestored(&state, ID).unwrap());
+    crate::databases::backups::back_up(&state, ID).await;
+    assert_eq!(latest_snapshot(&state).await["id"], "0");
     assert!(
         !state.databases.database_dir(ID).join("unrestored").exists(),
         "the stale marker is cleared"
@@ -1005,6 +1076,7 @@ async fn a_plain_db_round_trips_between_databases_with_different_keys() {
             generation: GENERATION.into(),
             backup_key_base64: BASE64.encode(source_key),
             backup: None,
+            recovery: false,
         },
     )
     .await;
@@ -1170,6 +1242,7 @@ async fn deleting_a_database_revokes_its_grants() {
             generation: GENERATION.into(),
             backup_key_base64: key(),
             backup: None,
+            recovery: false,
         },
     )
     .await;
@@ -1592,7 +1665,7 @@ async fn a_copy_left_by_a_move_stops_publishing_snapshots() {
     // tells the old copy to stop.
     let new = state(&new_dir);
     new.open_databases(Some("server-b".into())).await.unwrap();
-    create(&new, ID, Some("fence-bucket")).await;
+    create_recovery_target(&new, "fence-bucket").await;
     ok(
         &new,
         Command::RestoreDatabase {
@@ -1635,6 +1708,60 @@ async fn a_copy_left_by_a_move_stops_publishing_snapshots() {
 }
 
 #[tokio::test]
+async fn a_recovery_target_cannot_seed_an_empty_archive() {
+    for (engine, bucket) in [
+        (tako_core::DatabaseEngine::Sql, "empty-sql-recovery"),
+        (tako_core::DatabaseEngine::Kv, "empty-kv-recovery"),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let target = state(&temp);
+        target
+            .open_databases(Some("server-b".into()))
+            .await
+            .unwrap();
+        ok(
+            &target,
+            Command::CreateDatabase {
+                name: ID.into(),
+                engine,
+                generation: GENERATION.into(),
+                backup_key_base64: key(),
+                backup: Some(backup(bucket)),
+                recovery: true,
+            },
+        )
+        .await;
+
+        // The first tick runs before the CLI requests a restore. It must
+        // never create a revision-zero backup for the restore to select.
+        crate::databases::backups::back_up(&target, ID).await;
+        let failed = error(
+            &target,
+            Command::RestoreDatabase {
+                name: ID.into(),
+                target: DatabaseRestoreTarget::Latest,
+                backup_key_base64: Some(key()),
+            },
+        )
+        .await;
+        assert!(failed.contains("No confirmed backup"));
+        // A failed restore leaves the guard in place for retries.
+        let refused = error(
+            &target,
+            Command::SnapshotDatabase {
+                name: ID.into(),
+                reason: SnapshotReason::Manual,
+                app: None,
+            },
+        )
+        .await;
+        assert!(refused.contains("until it is restored"));
+        let listed = ok(&target, Command::ListDatabaseSnapshots { name: ID.into() }).await;
+        assert_eq!(listed["snapshots"], json!([]));
+    }
+}
+
+#[tokio::test]
 async fn a_new_copy_backs_up_nothing_until_it_is_restored() {
     let (old_dir, new_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let old = state(&old_dir);
@@ -1655,7 +1782,7 @@ async fn a_new_copy_backs_up_nothing_until_it_is_restored() {
     // restore lists the backups.
     let new = state(&new_dir);
     new.open_databases(Some("server-b".into())).await.unwrap();
-    create(&new, ID, Some("move-target-bucket")).await;
+    create_recovery_target(&new, "move-target-bucket").await;
     crate::databases::backups::back_up(&new, ID).await;
     let status = ok(
         &new,
@@ -1714,7 +1841,7 @@ async fn a_copy_that_lost_the_database_cannot_change_the_confirmed_archive() {
     .await;
     let new = state(&new_dir);
     new.open_databases(Some("server-b".into())).await.unwrap();
-    create(&new, ID, Some("lost-bucket")).await;
+    create_recovery_target(&new, "lost-bucket").await;
     ok(
         &new,
         Command::RestoreDatabase {
@@ -1791,7 +1918,7 @@ async fn a_failed_move_leaves_the_old_copy_snapshotting() {
     // snapshot with the wrong key.
     let new = state(&new_dir);
     new.open_databases(Some("server-b".into())).await.unwrap();
-    create(&new, ID, Some("unfenced-bucket")).await;
+    create_recovery_target(&new, "unfenced-bucket").await;
     error(
         &new,
         Command::RestoreDatabase {
@@ -1833,7 +1960,7 @@ async fn deleting_a_database_fences_its_snapshots_from_a_copy_that_holds_them() 
         .open_databases(Some("server-b".into()))
         .await
         .unwrap();
-    create(&target, ID, Some("held-elsewhere-bucket")).await;
+    create_recovery_target(&target, "held-elsewhere-bucket").await;
     ok(
         &target,
         Command::RestoreDatabase {
@@ -1882,7 +2009,7 @@ async fn a_copy_the_delete_could_not_reach_publishes_nothing_afterwards() {
     // a server that is offline while the database is deleted.
     let stale = state(&stale_dir);
     stale.open_databases(Some("server-b".into())).await.unwrap();
-    create(&stale, ID, Some("deleted-fence-bucket")).await;
+    create_recovery_target(&stale, "deleted-fence-bucket").await;
     ok(
         &home,
         Command::DeleteDatabase {
@@ -1926,7 +2053,7 @@ async fn moves_resume_and_abandoned_moves_give_the_snapshots_back() {
     ok(&old, snapshot()).await;
     let new = state(&new_dir);
     new.open_databases(Some("server-b".into())).await.unwrap();
-    create(&new, ID, Some("abandon-bucket")).await;
+    create_recovery_target(&new, "abandon-bucket").await;
     let restore = || Command::RestoreDatabase {
         name: ID.into(),
         target: DatabaseRestoreTarget::Latest,
@@ -1976,6 +2103,7 @@ async fn a_create_that_fails_to_open_leaves_nothing_behind() {
             generation: GENERATION.into(),
             backup_key_base64: key(),
             backup: None,
+            recovery: false,
         },
     )
     .await;

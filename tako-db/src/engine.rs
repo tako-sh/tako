@@ -185,10 +185,20 @@ pub fn restore(path: &Path, replacement: &Path, previous: &Path) -> Result<(), S
         // Place both generations under one parent, then switch them with
         // one filesystem operation. The live path always names a primary.
         use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let parent = File::open(path.parent().unwrap_or(Path::new(".")))?;
         fs::rename(replacement, previous)?;
-        renameat_with(CWD, path, CWD, previous, RenameFlags::EXCHANGE)?;
-        if let Some(parent) = path.parent() {
-            File::open(parent)?.sync_all()?;
+        let exchange = || renameat_with(CWD, path, CWD, previous, RenameFlags::EXCHANGE);
+        exchange()?;
+        if let Err(error) = parent.sync_all() {
+            // The caller reverts the backup holder on failure. Put the
+            // corresponding primary back before releasing the pause.
+            exchange().map_err(|rollback| {
+                anyhow::anyhow!(
+                    "failed to sync restored database ({error}) and undo the swap ({rollback})"
+                )
+            })?;
+            parent.sync_all()?;
+            return Err(error.into());
         }
         Ok(())
     }
@@ -265,7 +275,7 @@ impl Connection {
         let started = Instant::now();
         let mut rows = Vec::new();
         let mut cols = Vec::new();
-        let outcome = self.run(sql, args, want_rows, |event| match event {
+        let outcome = self.run(started, sql, args, want_rows, |event| match event {
             Event::Begin(columns) => {
                 if !budget.charge(columns.encoded_size()) {
                     return Err(Error::new(
@@ -284,7 +294,7 @@ impl Connection {
                             "result exceeds the response size limit; use the cursor endpoint or LIMIT",
                         ));
                     }
-                    rows.push(row.into_values());
+                    rows.push(row.into_values()?);
                 }
                 Ok(())
             }
@@ -308,22 +318,21 @@ impl Connection {
         args: &Args<'_>,
         sink: impl FnMut(Event) -> Result<(), Error>,
     ) -> Result<(u64, Option<i64>), Error> {
-        let outcome = self.run(sql, args, true, sink)?;
+        let outcome = self.run(Instant::now(), sql, args, true, sink)?;
         Ok((outcome.affected, outcome.last_insert_rowid))
     }
 
     pub(crate) fn sequence_in_transaction(&mut self, sql: &str) -> Result<bool, Error> {
-        self.script(sql, true)
+        self.script(sql, true, Instant::now())
     }
 
     pub fn sequence(&mut self, sql: &str) -> Result<(), Error> {
-        self.script(sql, false).map(|_| ())
+        self.script(sql, false, Instant::now()).map(|_| ())
     }
 
-    fn script(&mut self, sql: &str, in_migration: bool) -> Result<bool, Error> {
+    fn script(&mut self, sql: &str, in_migration: bool, began: Instant) -> Result<bool, Error> {
         let mut parser = Parser::new(sql.as_bytes());
         let mut start = 0;
-        let began = Instant::now();
         while let Some(cmd) = parser.next_cmd().map_err(parse_error)? {
             if in_migration
                 && matches!(
@@ -337,29 +346,35 @@ impl Connection {
             {
                 return Ok(false);
             }
-            self.check_time(began)?;
             let end = parser.offset();
-            self.run(&sql[start..end], &Args::Positional(&[]), false, |_| Ok(()))?;
+            self.run(
+                began,
+                &sql[start..end],
+                &Args::Positional(&[]),
+                false,
+                |_| Ok(()),
+            )?;
             start = end;
         }
         Ok(true)
     }
 
-    fn check_time(&self, start: Instant) -> Result<(), Error> {
-        let limit = self.engine.query_limits().statement_timeout;
-        if !limit.is_zero() && start.elapsed() >= limit {
-            return Err(Error::new(
-                "SQLITE_INTERRUPT",
-                "SQL statement deadline exceeded",
-            ));
+    fn remaining_limits(&self, began: Instant) -> Result<QueryLimits, Error> {
+        let mut limits = self.engine.query_limits();
+        if !limits.statement_timeout.is_zero() {
+            // Zero disables the VM timeout. Never pass it for an expired deadline.
+            limits.statement_timeout = limits.statement_timeout.saturating_sub(began.elapsed());
+            if limits.statement_timeout.is_zero() {
+                return Err(map_error(limebase::sql::QueryError::Timeout.into()));
+            }
         }
-        Ok(())
+        Ok(limits)
     }
 
     pub fn describe(&mut self, sql: &str, budget: &mut Budget) -> Result<DescribeResult, Error> {
         let start = Instant::now();
         check_statement(sql)?;
-        self.check_time(start)?;
+        self.remaining_limits(start)?;
         let result =
             block_on(self.session.describe(&self.engine, sql.into())).map_err(map_error)?;
         let size: usize = result
@@ -401,6 +416,7 @@ impl Connection {
 
     fn run(
         &mut self,
+        began: Instant,
         sql: &str,
         args: &Args<'_>,
         want_rows: bool,
@@ -413,7 +429,6 @@ impl Connection {
             command.stmt(),
             Stmt::Update(_) | Stmt::Insert { .. } | Stmt::Delete { .. }
         );
-        self.check_time(started)?;
         let bind = || {
             let mut stmt = hrana::Stmt::new(sql, want_rows);
             match args {
@@ -443,8 +458,15 @@ impl Connection {
         let autocommit = self.is_autocommit();
         let mut delay = Duration::from_millis(1);
         let result = loop {
-            let result = block_on(self.session.execute_to(&self.engine, bind(), &mut output))
-                .map_err(map_error);
+            let stmt = bind();
+            let limits = self.remaining_limits(began)?;
+            // Apply the sequence's remaining time to this VM execution only.
+            // Keep the session, transaction and engine caches across statements.
+            let db = self.engine.db.clone().with_query_limits(limits);
+            let original = std::mem::replace(&mut self.engine.db, db);
+            let result = block_on(self.session.execute_to(&self.engine, stmt, &mut output));
+            self.engine.db = original;
+            let result = result.map_err(map_error);
             let committed = self.session.take_committed_receipt().is_some();
             self.wrote |= committed;
             // An ambiguous flush leaves every session on this native primary
@@ -463,9 +485,13 @@ impl Connection {
             {
                 break result;
             }
-            std::thread::sleep(delay.min(self.busy_timeout.saturating_sub(started.elapsed())));
+            let mut wait = delay.min(self.busy_timeout.saturating_sub(started.elapsed()));
+            let remaining = self.remaining_limits(began)?.statement_timeout;
+            if !remaining.is_zero() {
+                wait = wait.min(remaining);
+            }
+            std::thread::sleep(wait);
             delay = (delay * 2).min(Duration::from_millis(25));
-            self.check_time(started)?;
         };
         if let Some(error) = output.error {
             if error.code == STOP {
@@ -554,19 +580,7 @@ impl<F: FnMut(Event) -> Result<(), Error>> ResultRows for Output<F> {
         _: usize,
     ) -> impl Future<Output = anyhow::Result<()>> + Send {
         self.rows += 1;
-        let values = row
-            .values
-            .into_iter()
-            .map(|v| match v {
-                hrana::Value::Null => Ok(Value::Null),
-                hrana::Value::Integer { value } => Ok(Value::Integer(value)),
-                hrana::Value::Float { value } => Ok(Value::Float(value)),
-                hrana::Value::Text { value } => Ok(Value::Text(value.to_string())),
-                hrana::Value::Blob { value } => Ok(Value::Blob(value.to_vec())),
-                hrana::Value::None => Err(anyhow::anyhow!("missing value")),
-            })
-            .collect::<anyhow::Result<_>>();
-        std::future::ready(values.and_then(|v| self.emit(Event::Row(PendingRow(v)))))
+        std::future::ready(self.emit(Event::Row(PendingRow(row.values))))
     }
 }
 pub(crate) const STOP: &str = "TAKO_STOP";
@@ -602,14 +616,27 @@ impl PendingColumns {
     }
 }
 
-pub struct PendingRow(Vec<Value>);
+// Keep Limebase's row intact while the consumer waits for buffer permits.
+// Only copy text and blobs once the consumer has reserved the row's bytes.
+pub struct PendingRow(Vec<hrana::Value>);
 
 impl PendingRow {
     pub fn encoded_size(&self) -> usize {
-        8 + self.0.iter().map(value_size).sum::<usize>()
+        // Include the cursor entry wrapper and newline.
+        24 + self.0.iter().map(value_size).sum::<usize>()
     }
-    pub fn into_values(self) -> Vec<Value> {
+    pub fn into_values(self) -> Result<Vec<Value>, Error> {
         self.0
+            .into_iter()
+            .map(|v| match v {
+                hrana::Value::Null => Ok(Value::Null),
+                hrana::Value::Integer { value } => Ok(Value::Integer(value)),
+                hrana::Value::Float { value } => Ok(Value::Float(value)),
+                hrana::Value::Text { value } => Ok(Value::Text(value.to_string())),
+                hrana::Value::Blob { value } => Ok(Value::Blob(value.to_vec())),
+                hrana::Value::None => Err(Error::new("SQLITE_ERROR", "missing value")),
+            })
+            .collect()
     }
 }
 
@@ -628,11 +655,11 @@ fn to_hrana(value: &Value) -> hrana::Value {
 }
 
 // Upper bound including the Hrana type tag, delimiters and comma.
-fn value_size(value: &Value) -> usize {
+fn value_size(value: &hrana::Value) -> usize {
     32 + match value {
-        Value::Null | Value::Integer(_) | Value::Float(_) => 24,
-        Value::Text(text) => escaped_len(text),
-        Value::Blob(blob) => blob.len().div_ceil(3) * 4,
+        hrana::Value::Text { value } => escaped_len(value),
+        hrana::Value::Blob { value } => value.len().div_ceil(3) * 4,
+        _ => 24,
     }
 }
 

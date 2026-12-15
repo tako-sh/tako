@@ -57,8 +57,8 @@ fn holder_key(stored: &StoredDatabase) -> String {
     format!("{}/holder", prefix(stored))
 }
 
-// A moved primary publishes to a fresh namespace. Even an upload that
-// started before the move can finish only in its original namespace.
+// Each restore publishes to a fresh namespace. An earlier upload can
+// finish only in its original namespace, even on the same server.
 const DELETED_HOLDER: &str = "(deleted)";
 const UNCLAIMED_HOLDER: &str = "(none)";
 
@@ -202,8 +202,8 @@ impl Claim {
         Ok(())
     }
 
-    /// Block new publishers before selecting a receipt. An interrupted move
-    /// can be retried using the same source or abandoned by removing its copy.
+    /// Fence another server before selecting a receipt. For an in-place
+    /// restore the caller already holds the local database lock.
     async fn reserve(&mut self, remote: &dyn ObjectStore, own: Option<&str>) -> Result<(), String> {
         if self.holder.owner.server == DELETED_HOLDER {
             return Err("The database backups have been deleted.".into());
@@ -245,55 +245,81 @@ impl Claim {
             .ok_or("missing previous backup holder")?;
         self.switch(remote, Holder::active(previous)).await
     }
+
+    async fn rollback(
+        &mut self,
+        remote: &dyn ObjectStore,
+        mut source: Holder,
+    ) -> Result<(), String> {
+        if source.pending {
+            return self.release(remote).await;
+        }
+        // An in-place restore holds the original claim until installation.
+        // Keep its move history so an unfinished move can still be abandoned.
+        if self.holder.epoch != source.epoch {
+            source.epoch = nanoid::nanoid!();
+            self.switch(remote, source).await?;
+        }
+        Ok(())
+    }
 }
 
-/// A move creates an empty primary before restore. Keep it from publishing
-/// to the archive it is about to restore. A new database with an unused
-/// prefix clears this marker before its first backup.
+/// A new database may start an empty archive. A move must restore first,
+/// even if its configured bucket contains no confirmed backup.
+#[derive(Serialize, Deserialize)]
+struct InitialPrimary {
+    inode: u64,
+    recovery: bool,
+}
+
 fn unrestored_marker(state: &ServerState, name: &str) -> PathBuf {
     state.databases.database_dir(name).join("unrestored")
 }
 
-fn primary_directory(state: &ServerState, name: &str) -> Result<PathBuf, String> {
-    Ok(match state.hosted_database(name)?.engine {
-        DatabaseEngine::Sql => state.databases.database_path(name),
-        // The KV owner keeps its lock files and exchanges only data/.
-        DatabaseEngine::Kv => state.databases.kv_path(name).join("data"),
-    })
-}
-
-/// The marker records the empty directory's inode: a restore
-/// renames another directory into place, so a marker that a crash left after
-/// such a swap no longer matches and is cleared (see [`is_unrestored`]).
-pub(crate) fn mark_unrestored(state: &ServerState, name: &str) -> Result<(), String> {
-    let marked = file_id(&primary_directory(state, name)?)
-        .and_then(|id| write_durably(&unrestored_marker(state, name), id.to_string().as_bytes()));
-    marked.map_err(|e| format!("mark the new copy of {name}: {e}"))
-}
-
-fn file_id(path: &Path) -> std::io::Result<u64> {
+fn primary_inode(state: &ServerState, stored: &StoredDatabase) -> Result<u64, String> {
     use std::os::unix::fs::MetadataExt as _;
-    Ok(std::fs::metadata(path)?.ino())
+    let path = match stored.engine {
+        DatabaseEngine::Sql => state.databases.database_path(&stored.name),
+        // The KV owner keeps its lock files and exchanges only data/.
+        DatabaseEngine::Kv => state.databases.kv_path(&stored.name).join("data"),
+    };
+    std::fs::metadata(path)
+        .map(|metadata| metadata.ino())
+        .map_err(|e| format!("read the primary directory of {}: {e}", stored.name))
 }
 
-/// Whether this copy still holds the empty directory `CreateDatabase` made.
-pub(crate) fn is_unrestored(state: &ServerState, name: &str) -> Result<bool, String> {
-    let marker = unrestored_marker(state, name);
-    let recorded = match std::fs::read_to_string(&marker) {
-        Ok(recorded) => recorded,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+pub(super) fn mark_unrestored(
+    state: &ServerState,
+    stored: &StoredDatabase,
+    recovery: bool,
+) -> Result<(), String> {
+    let primary = InitialPrimary {
+        inode: primary_inode(state, stored)?,
+        recovery,
+    };
+    let bytes = serde_json::to_vec(&primary).map_err(|e| e.to_string())?;
+    write_durably(&unrestored_marker(state, &stored.name), &bytes)
+        .map_err(|e| format!("mark the new copy of {}: {e}", stored.name))
+}
+
+fn initial_primary(
+    state: &ServerState,
+    stored: &StoredDatabase,
+) -> Result<Option<InitialPrimary>, String> {
+    let name = &stored.name;
+    let bytes = match std::fs::read(unrestored_marker(state, name)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("read the restore marker of {name}: {error}")),
     };
-    let current = file_id(&primary_directory(state, name)?).ok();
-    match (recorded.trim().parse::<u64>().ok(), current) {
-        (Some(recorded), Some(current)) if recorded != current => {
-            // Another directory was swapped in; the server stopped before it
-            // removed the marker.
-            clear_unrestored(state, name)?;
-            Ok(false)
-        }
-        _ => Ok(true),
+    let primary: InitialPrimary = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("invalid restore marker of {name}: {error}"))?;
+    if primary.inode != primary_inode(state, stored)? {
+        // A restore swapped the directory but stopped before clearing its marker.
+        clear_unrestored(state, name)?;
+        return Ok(None);
     }
+    Ok(Some(primary))
 }
 
 /// Writes `bytes` to `path` through a synced temporary file renamed over
@@ -920,8 +946,8 @@ pub(super) async fn backup_locked(
             .check_writer(stored, state.databases.server_id().as_deref())?;
         let cached = cached_archive(state, stored, remote.clone(), &claim.holder)?;
         let archive = &cached.db;
-        if is_unrestored(state, &stored.name)? {
-            if scan_archive(archive).await?.is_some() {
+        if let Some(primary) = initial_primary(state, stored)? {
+            if primary.recovery || scan_archive(archive).await?.is_some() {
                 return Err(format!(
                     "this copy of {} cannot publish backups until it is restored",
                     stored.name
@@ -1077,12 +1103,13 @@ pub(crate) async fn restore(
     // have finished while this waited for it.
     let stored = state.hosted_database(id)?;
     let backup = require_backup(&stored)?;
+    let original_inode = primary_inode(state, &stored)?;
     let remote = store(&backup)?;
     let mut claim = Claim::read(remote.as_ref(), &stored).await?;
     claim
         .reserve(remote.as_ref(), state.databases.server_id().as_deref())
         .await?;
-    let moving = claim.holder.pending;
+    let source = claim.holder.clone();
     let restored = restore_from(
         state,
         &stored,
@@ -1091,28 +1118,35 @@ pub(crate) async fn restore(
         key_override.as_deref(),
     )
     .await;
-    if let Err(error) = &restored
-        && moving
-        && let Err(revert) = claim.release(remote.as_ref()).await
-    {
-        return Err(format!(
-            "{error} (could not restore the previous holder: {revert})"
-        ));
+    if let Err(error) = &restored {
+        // If the filesystem could not undo an exchange, the live primary
+        // may already be on the new history. Never point it at the old one.
+        if claim.holder.epoch != source.epoch && primary_inode(state, &stored) != Ok(original_inode)
+        {
+            return Err(format!(
+                "{error} (could not verify rollback, kept the restored archive)"
+            ));
+        }
+        if let Err(revert) = claim.rollback(remote.as_ref(), source).await {
+            return Err(format!(
+                "{error} (could not restore the previous holder: {revert})"
+            ));
+        }
     }
     restored
 }
 
 // Start the new archive with the exact recovered receipt, before preparing
-// local runtime state. The old server can still finish a delayed confirmation
-// in the old archive, but can never advance this one.
-async fn seed_move(
+// local runtime state. Even a timed-out confirmation from this same server
+// can arrive after the final source check and must stay in the old archive.
+async fn seed_restore(
     remote: Arc<dyn ObjectStore>,
     stored: &StoredDatabase,
-    pending: &Holder,
+    source: &Holder,
     recovered: &Database,
     snapshot: &mut DatabaseSnapshot,
 ) -> Result<Holder, String> {
-    let mut next = pending.clone();
+    let mut next = source.clone();
     next.pending = false;
     next.epoch = nanoid::nanoid!();
     next.owner.suffix = nanoid::nanoid!();
@@ -1125,12 +1159,12 @@ async fn seed_move(
     let uploaded = recovered
         .backup(&target)
         .await
-        .map_err(|e| format!("seed moved backup of {}: {e:#}", stored.name))?;
+        .map_err(|e| format!("seed restored backup of {}: {e:#}", stored.name))?;
     let (revision, bytes) = confirmed(&target)
         .await?
-        .ok_or("moved backup was not confirmed")?;
+        .ok_or("restored backup was not confirmed")?;
     if uploaded != expected || revision != expected.map_or(0, |receipt| receipt.revision) {
-        return Err("The moved backup differs from the restored database.".into());
+        return Err("The new backup differs from the restored database.".into());
     }
     snapshot.stored_bytes = bytes;
     put_json_object(remote.as_ref(), &metadata_key(&root), snapshot).await?;
@@ -1184,26 +1218,20 @@ async fn restore_from(
     {
         return Err("The confirmed backup changed during restore. Retry the restore.".into());
     }
-    let next = if claim.holder.pending {
-        Some(
-            keeping_fresh(
-                &work,
-                with_deadline(
-                    TRANSFER_TIMEOUT,
-                    seed_move(
-                        remote.clone(),
-                        stored,
-                        &claim.holder,
-                        &recovered,
-                        &mut snapshot,
-                    ),
-                ),
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
+    let next = keeping_fresh(
+        &work,
+        with_deadline(
+            TRANSFER_TIMEOUT,
+            seed_restore(
+                remote.clone(),
+                stored,
+                &claim.holder,
+                &recovered,
+                &mut snapshot,
+            ),
+        ),
+    )
+    .await?;
     // NamedTempFile creates a private file (0600) and write_durably
     // syncs the file and directory before installation.
     let key_name = match stored.engine {
@@ -1240,11 +1268,7 @@ async fn restore_from(
             stored.name
         ));
     }
-    if let Some(next) = next {
-        claim.switch(remote.as_ref(), next).await?;
-    } else {
-        claim.verify(remote.as_ref(), stored).await?;
-    }
+    claim.switch(remote.as_ref(), next).await?;
     // Keep the pause and work directory alive even if the requester
     // disconnects during the filesystem operation.
     let previous = state.databases.database_dir(&stored.name).join("previous");
@@ -1416,6 +1440,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_in_place_install_restores_the_archive_and_previous_owner() {
+        let remote = object_store::memory::InMemory::new();
+        let stored = fixture();
+        let mut claim = Claim::read(&remote, &stored).await.unwrap();
+        claim.reserve(&remote, Some("server-a")).await.unwrap();
+        let mut active = claim.holder.clone();
+        active.pending = false;
+        active.epoch = nanoid::nanoid!();
+        active.owner.suffix = "original".into();
+        claim.switch(&remote, active.clone()).await.unwrap();
+
+        let mut next = active.clone();
+        next.epoch = nanoid::nanoid!();
+        next.owner.suffix = "replacement".into();
+        claim.switch(&remote, next).await.unwrap();
+        claim.rollback(&remote, active.clone()).await.unwrap();
+
+        let mut current = Claim::read(&remote, &stored).await.unwrap();
+        assert_ne!(current.holder.epoch, active.epoch);
+        assert_eq!(current.holder.owner.suffix, "original");
+        assert_eq!(current.holder.owner.server, "server-a");
+        current.release(&remote).await.unwrap();
+        assert_eq!(current.holder.owner.server, UNCLAIMED_HOLDER);
+    }
+
+    #[tokio::test]
     async fn delayed_confirmation_cannot_advance_a_moved_archive() {
         let dir = tempfile::tempdir().unwrap();
         let stored = fixture();
@@ -1457,7 +1507,7 @@ mod tests {
         let mut snapshot = metadata(remote.as_ref(), &root, revision, bytes)
             .await
             .unwrap();
-        let next = seed_move(
+        let next = seed_restore(
             remote.clone(),
             &stored,
             &claim.holder,

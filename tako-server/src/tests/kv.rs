@@ -51,6 +51,7 @@ async fn create(state: &ServerState, name: &str, engine: DatabaseEngine) {
             generation: GENERATION.into(),
             backup_key_base64: BASE64.encode([7u8; 32]),
             backup: None,
+            recovery: false,
         },
     )
     .await;
@@ -220,6 +221,7 @@ async fn kv_stores_are_created_queried_and_deleted() {
             generation: GENERATION.into(),
             backup_key_base64: BASE64.encode([7u8; 32]),
             backup: None,
+            recovery: false,
         },
     )
     .await;
@@ -277,6 +279,7 @@ async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
             generation: GENERATION.into(),
             backup_key_base64: BASE64.encode([7u8; 32]),
             backup: Some(backup("kv-snapshots")),
+            recovery: false,
         },
     )
     .await;
@@ -657,6 +660,7 @@ async fn kv_snapshot_scheduler_stays_responsive_during_an_ownership_handoff() {
             generation: GENERATION.into(),
             backup_key_base64: BASE64.encode([7u8; 32]),
             backup: Some(backup("kv-handoff")),
+            recovery: false,
         },
     )
     .await;
@@ -693,6 +697,7 @@ async fn kv_stores_snapshot_again_when_their_backup_destination_moves() {
             generation: GENERATION.into(),
             backup_key_base64: BASE64.encode([7u8; 32]),
             backup: Some(backup("kv-moving-old")),
+            recovery: false,
         },
     )
     .await;

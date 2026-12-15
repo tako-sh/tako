@@ -245,6 +245,7 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
                 generation: format!("{key:032x}"),
                 backup_key_base64: base64::engine::general_purpose::STANDARD.encode([key; 32]),
                 backup: None,
+                recovery: false,
             })
             .await;
         assert!(matches!(created, Response::Ok { .. }), "{created:?}");
