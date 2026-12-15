@@ -56,12 +56,13 @@ jobs:
       - name: Check the experimental Rust launcher and recorded samples
         working-directory: benchmarks/runtime/launcher
         run: |
+          set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y libseccomp-dev
+          sudo apt-get install -y libseccomp-dev python3-z3
           cargo fmt --check
           rustfmt --edition 2024 --check probe.rs
           cargo test --release --locked
-          cargo build --release --locked
+          cargo build --release --locked --message-format=json | /usr/bin/python3 -B filter_equivalence.py
           python3 -B ../report.py ../results/launcher-*.jsonl.gz
       - name: Check the rootless environment
         run: |

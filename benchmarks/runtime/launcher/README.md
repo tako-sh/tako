@@ -177,9 +177,16 @@ variant merges adjacent, unconditional native allows. Wrong architectures,
 holes and conditional rules go to libseccomp. The build rejects overlapping
 sets and interprets the emitted prefix over every comparison partition,
 including the out-of-range and mismatched architecture cases. On the tested
-x86-64 build the programs were 116 and 315 instructions. This check covers
-the prefix. Independent policy review and cross-architecture verification
-are still required.
+x86-64 build the programs were 116 and 315 instructions.
+
+[The equivalence check](filter_equivalence.py) independently decodes both
+complete programs. It asks Z3 whether any 64-byte seccomp input can produce
+different return values, including errno bits, across the two programs.
+The solver found no counterexample on the measured x86-64 build. Unsupported
+instructions, timeouts and inconclusive answers fail the check. This result
+depends on the instruction model and the policy translation shared by both
+variants. It does not validate the policy itself, the kernel JIT, crun's own
+compiler or untested architectures.
 
 ## Workflow coverage and release requirements
 
@@ -213,7 +220,8 @@ Use a dedicated Linux VM with delegated cgroup v2 CPU, memory and PID
 controllers, cgroup.kill, clone3 into cgroups, pidfds, the new mount API,
 rootless OverlayFS, subordinate IDs, uidmap and a systemd user session.
 Use a recent util-linux with `unshare --map-auto`, Python 3.12+, native
-Rust and Go toolchains, libseccomp development files and crun 1.31.
+Rust and Go toolchains, libseccomp development files, Python Z3 bindings
+(`python3-z3` on Debian) and crun 1.31.
 Build only the repository fixtures. Run as a regular user. Keep host
 security policy enabled and record any denials. The shell wrapper expects
 an exclusive delegated scope and an executable home filesystem.
@@ -221,7 +229,7 @@ an exclusive delegated scope and an executable home filesystem.
 From the checkout root run the following in Bash.
 
 ```bash
-set -eu
+set -euo pipefail
 out=$(mktemp -d)
 cd benchmarks/runtime/launcher
 export TAKO_BENCH_CRUN=$(command -v crun)
@@ -232,7 +240,7 @@ rustc --version
 go version
 cargo fmt --check
 cargo test --release --locked
-cargo build --release --locked
+cargo build --release --locked --message-format=json | python3 -B filter_equivalence.py
 rustc --edition 2024 -O -C target-feature=+crt-static -C panic=abort probe.rs -o "$out/probe"
 for app in go rust job; do
   "../workloads/build-$app.sh" "$out"
