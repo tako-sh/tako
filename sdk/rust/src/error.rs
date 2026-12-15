@@ -2,55 +2,9 @@
 
 use std::{fmt, io};
 
-/// The machine-readable reason a rejection carries. The server sends one only
-/// where app code may need to branch; other rejections have none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ErrorCode {
-    /// A workflow worker write named a run this attempt no longer owns.
-    RunNotOwned,
-    /// An enqueue ID belongs to a different workflow or payload.
-    RunIdConflict,
-    /// The request or its arguments are malformed; retrying cannot succeed.
-    InvalidRequest,
-    /// The channel is not defined by this build or by the recipient app.
-    ChannelUnknown,
-    /// Channel params are malformed or fail the channel's params schema.
-    ChannelParamsInvalid,
-    /// The channel stream was closed and accepts no more messages.
-    ChannelClosed,
-    /// A workflow run's signal inbox is full; the signal was not stored.
-    SignalInboxFull,
-    /// The server is draining, overloaded, or its storage is unreachable; retry later.
-    Unavailable,
-}
+pub use crate::error_codes::ErrorCode;
 
 impl ErrorCode {
-    const ALL: [Self; 8] = [
-        Self::RunNotOwned,
-        Self::RunIdConflict,
-        Self::InvalidRequest,
-        Self::ChannelUnknown,
-        Self::ChannelParamsInvalid,
-        Self::ChannelClosed,
-        Self::SignalInboxFull,
-        Self::Unavailable,
-    ];
-
-    /// The code as an error reply's `code` field carries it.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::RunNotOwned => "run_not_owned",
-            Self::RunIdConflict => "run_id_conflict",
-            Self::InvalidRequest => "invalid_request",
-            Self::ChannelUnknown => "channel_unknown",
-            Self::ChannelParamsInvalid => "channel_params_invalid",
-            Self::ChannelClosed => "channel_closed",
-            Self::SignalInboxFull => "signal_inbox_full",
-            Self::Unavailable => "unavailable",
-        }
-    }
-
     /// The code a reply's `code` field names, or `None` for a code this SDK
     /// version does not know.
     pub fn from_wire(code: &str) -> Option<Self> {

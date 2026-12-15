@@ -227,6 +227,8 @@ Every reply is `tako_core::Response`: `{"status":"ok","data":...}` or `{"status"
 | `signal_inbox_full`      | A run-addressed signal would take the run's inbox past 1,000 entries or 8 MiB of payload. Nothing was stored.                                                      | `signal` with `run_id`                                                                                |
 | `unavailable`            | Draining, an unhealthy worker, network or publisher overload, an unreachable destination, the stream limit, or a busy or disconnected workflow store. Retry later. | `enqueue_run`, `network_call`, `channel_publish`, `channel_close`, `kv`, workflow commands            |
 
+After editing the `socket` scope of `errkit.json`, run `bun run errors` and commit the generated files. Errkit generates the Rust catalogs. The same command derives the readable wire names for the server and all three SDKs. Keep the six-character IDs in the catalog and the entry names on the socket.
+
 SDKs decide lost ownership only from `run_not_owned` on a worker write, never from message text: other messages, such as the `run_id_conflict` one, echo caller-chosen values. A network recipient replies with the same shape; a rejection from its own internal socket keeps its code, not its message. JavaScript exposes the code as `TakoError.reason` (with `code: "TAKO_RPC_ERROR"`), Go as `*ServerError.Code` matched by sentinels such as `ErrRunNotOwned` with `errors.Is`, and Rust as `tako::ErrorCode` (`ErrorCode::of(&io::Error)` for network calls, `StoreError::Rejected(Option<ErrorCode>)` for Store invalidations).
 
 ## Server-local cache

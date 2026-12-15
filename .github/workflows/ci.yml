@@ -291,6 +291,11 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Check generated error catalogs
+        run: |
+          bun run errors
+          git diff --exit-code
+
       - name: SDK build
         run: bun run --filter 'tako.sh' build
 
