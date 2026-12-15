@@ -1,36 +1,6 @@
 
-install_pkgs() {
-  # Avoid arrays for POSIX sh compatibility.
-  if need_cmd apt-get; then
-    apt-get update -y
-    apt-get install -y "$@"
-  elif need_cmd dnf; then
-    dnf install -y "$@"
-  elif need_cmd yum; then
-    yum install -y "$@"
-  elif need_cmd pacman; then
-    pacman -Sy --noconfirm "$@"
-  elif need_cmd zypper; then
-    zypper --non-interactive install "$@"
-  else
-    echo "error: unsupported package manager; install curl + ca-certificates + tar manually" >&2
-    exit 1
-  fi
-}
-
 install_native_network() {
   [ "$TAKO_VPN" = native ] || { echo "error: only native Tako networking is supported" >&2; return 1; }
-  if need_cmd pacman; then
-    install_pkgs wireguard-tools iproute2 nftables openssh
-  elif need_cmd apt-get || need_cmd zypper; then
-    install_pkgs wireguard-tools iproute2 nftables openssh-server
-  else
-    install_pkgs wireguard-tools iproute nftables openssh-server
-  fi
-  for native_command in wg ip nft; do
-    need_cmd "$native_command" || { echo "error: missing $native_command" >&2; exit 1; }
-  done
-
   # The verified server archive supplies both binaries. Use rename so an
   # active socket service can finish with its current executable.
   helper=/usr/local/libexec/tako/tako-network-helper

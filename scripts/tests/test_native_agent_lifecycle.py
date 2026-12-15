@@ -136,6 +136,94 @@ runuser() {
                 self.assertNotIn('tako-runtime-anchor', result.stdout)
                 self.assertNotIn('tako-runtime-network', result.stdout)
 
+    def test_previous_refresh_can_undo_an_early_install_failure(self):
+        # A pre-upgrade refresh helper invokes whichever service script is
+        # installed when the installer exits, even if the server copy fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = root / 'usr/local/libexec/tako'
+            tools.mkdir(parents=True)
+            binary = root / 'usr/local/bin/tako-server'
+            binary.parent.mkdir(parents=True)
+            binary.write_text('old')
+            binary.with_suffix('.prev').write_text('old')
+            (tools / 'umoci').write_text('old')
+            (tools / 'service').write_text('cp usr/local/bin/tako-server.prev usr/local/bin/tako-server\n')
+            (root / 'service.new').write_text(MAINTENANCE.replace('/usr/local/', tmp + '/usr/local/')
+                .replace('tar -C / ', 'tar -C ' + tmp + ' ').replace('/run/user/', tmp + '/run/user/'))
+            work = SOURCE[SOURCE.index('tmp_bin="$tmp_extract/tako-server"'):
+                          SOURCE.index('mkdir -p "$TAKO_HOME" "$socket_dir"')]
+            work = work.replace('cd /', 'cd ' + tmp).replace('/usr/local/', tmp + '/usr/local/')
+            fake = """
+SERVICE_MANAGER=systemd
+TAKO_USER=tako
+tmp_extract=.
+arch=x86_64
+id() { echo 990; }
+getent() { :; }
+usermod() { :; }
+verify_oci_subids() { :; }
+systemctl() { [ "$1" != is-active ]; }
+install_upgrade_helpers() { cp service.new usr/local/libexec/tako/service; }
+install_umoci() { echo new > "$3"; }
+need_cmd() { return 1; }
+install() { echo 'simulated failure copying server' >&2; return 1; }
+"""
+            result = subprocess.run(['sh', '-eu'], input=fake + work, cwd=root, text=True,
+                                    capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('simulated failure copying server', result.stderr)
+            self.assertEqual((tools / 'umoci').read_text().strip(), 'new')
+            rollback = 'id() { echo 990; }\nsystemctl() { :; }\n' + (tools / 'service').read_text()
+            subprocess.run(['sh', '-s', '--', 'rollback'], input=rollback, cwd=root,
+                           check=True, text=True, timeout=5)
+            self.assertEqual((tools / 'umoci').read_text(), 'old')
+            self.assertEqual(binary.read_text(), 'old')
+            self.assertFalse((tools / 'upgrade.prev.tar').exists())
+
+    def test_runtime_failure_still_recovers_all_active_companions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / 'usr/local/bin/tako-server'
+            binary.parent.mkdir(parents=True)
+            binary.with_suffix('.prev').write_text('old')
+            backup = root / 'usr/local/libexec/tako/upgrade.prev.tar'
+            backup.parent.mkdir(parents=True)
+            script = MAINTENANCE.replace('/usr/local/', tmp + '/usr/local/').replace('tar -C / ', 'tar -C ' + tmp + ' ')
+            script = script.replace('[ -S "$runtime_dir/bus" ]', '[ "$failure" != bus ]')
+            fake = """
+id() { echo 990; }
+systemctl() {
+  echo "$*" >> calls
+  case "$1" in
+    is-active) [ "$3" = tako-network-helper.service ];;
+  esac
+}
+runuser() {
+  case "$*" in
+    *is-active*) return 1;;
+    *'restart tako-runtime.service') [ "$failure" != restart ];;
+    *runtime-ctl*) [ "$failure" != readiness ];;
+  esac
+}
+"""
+            for failure in ('bus', 'restart', 'readiness'):
+                with self.subTest(failure=failure):
+                    subprocess.run(['tar', '-cf', backup, '--files-from', '/dev/null'], check=True)
+                    active = Path(str(backup) + '.active')
+                    active.write_text('tako-runtime\ntako-network-helper\ntako-network-agent\ntako-server-standby\n')
+                    (root / 'calls').write_text('')
+                    result = subprocess.run(['sh', '-s', '--', 'rollback'], input=fake + script,
+                                            cwd=root, env={'failure': failure}, text=True,
+                                            capture_output=True, timeout=5)
+                    self.assertNotEqual(result.returncode, 0)
+                    calls = (root / 'calls').read_text().splitlines()
+                    self.assertIn('try-restart tako-network-helper.service', calls)
+                    self.assertIn('start tako-network-agent.service', calls)
+                    self.assertIn('start tako-server-standby.service', calls)
+                    self.assertFalse(backup.exists())
+                    self.assertFalse(active.exists())
+
     def test_rollback_restores_matching_companions_and_units(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

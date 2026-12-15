@@ -69,8 +69,6 @@ TAKO_PUBLIC_PORT_ARGS=""
 TAKO_SERVER_INSTALL_REFRESH_HELPER="/usr/local/bin/tako-server-install-refresh"
 TAKO_SERVER_SERVICE_HELPER="/usr/local/bin/tako-server-service"
 
-need_cmd() { command -v "$1" >/dev/null 2>&1; }
-
 usage() {
   cat <<EOF
 Usage: install-tako-server.sh [--http-port PORT] [--https-port PORT]

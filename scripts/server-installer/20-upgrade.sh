@@ -24,7 +24,7 @@ EOF
   printf '%s\n' "$TAKO_VPN" > "$helper_dir/vpn-provider"
   chown root:root "$helper_dir/vpn-provider" "$helper_dir/registry-pulls"
   chmod 0644 "$helper_dir/vpn-provider" "$helper_dir/registry-pulls"
-  cat > "$TAKO_SERVER_INSTALL_REFRESH_HELPER" <<'EOF'
+  cat > "$TAKO_SERVER_INSTALL_REFRESH_HELPER.new" <<'EOF'
 #!/bin/sh
 set -eu
 exec /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/sh /usr/local/libexec/tako/refresh "$@"
@@ -90,9 +90,8 @@ if ! TAKO_SERVER_URL="file://$archive" TAKO_ALLOW_INSECURE_DOWNLOAD_BASE=1 TAKO_
   exit 1
 fi
 EOF
-  chmod 0755 "$TAKO_SERVER_INSTALL_REFRESH_HELPER"
 
-  cat > "$TAKO_SERVER_SERVICE_HELPER" <<'EOF'
+  cat > "$TAKO_SERVER_SERVICE_HELPER.new" <<'EOF'
 #!/bin/sh
 set -eu
 exec /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/sh /usr/local/libexec/tako/service "$@"
@@ -141,7 +140,7 @@ was_active() {
 # Workload scopes, the namespace anchor and networking stay alive. Only
 # replace a running controller if it cannot serve this binary's requests.
 sync_runtime() {
-  uid="$(id -u tako)"
+  uid="$(id -u tako)" || return 1
   runtime_dir="/run/user/$uid"
   if ! [ -S "$runtime_dir/bus" ]; then
     if was_active tako-runtime; then echo 'error: runtime user bus unavailable during rollback' >&2; return 1; fi
@@ -151,18 +150,18 @@ sync_runtime() {
     runuser -u tako -- env XDG_RUNTIME_DIR="$runtime_dir" \
       DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" "$@" </dev/null
   }
-  as_tako systemctl --user daemon-reload
+  as_tako systemctl --user daemon-reload || return 1
   if as_tako systemctl --user is-active --quiet tako-runtime.service; then
     if as_tako /usr/local/bin/tako-server runtime-ctl check >/dev/null 2>&1; then return 0; fi
     # A failed restart can leave the unit inactive or start-limited. Remember
     # that it was running so rollback can recover it without starting idle units.
-    if [ -f "$backup" ]; then echo tako-runtime >> "$backup.active"; fi
+    if [ -f "$backup" ]; then echo tako-runtime >> "$backup.active" || return 1; fi
   elif [ "$action" = rollback ] && was_active tako-runtime; then
-    as_tako systemctl --user reset-failed tako-runtime.service
+    as_tako systemctl --user reset-failed tako-runtime.service || return 1
   else
     return 0
   fi
-  as_tako systemctl --user restart tako-runtime.service
+  as_tako systemctl --user restart tako-runtime.service || return 1
   as_tako /usr/local/bin/tako-server runtime-ctl check
 }
 
@@ -189,16 +188,21 @@ case "$action" in
     if [ -f "$backup" ]; then
       tar -C / --unlink-first -xf "$backup"
       systemctl daemon-reload
-      sync_runtime
+      # In a conditional the shell disables errexit inside sync_runtime.
+      # Its individual failures must propagate while other services recover.
+      failed=0
+      sync_runtime || failed=1
       for unit in tako-network-helper tako-network-agent tako-server-standby; do
         if was_active "$unit" && ! systemctl is-active --quiet "$unit.service"; then
-          systemctl reset-failed "$unit.service"
-          systemctl start "$unit.service"
-        elif [ "$unit" = tako-network-helper ]; then
-          systemctl try-restart tako-network-helper.service
+          systemctl reset-failed "$unit.service" || failed=1
+          systemctl start "$unit.service" || failed=1
+        elif [ "$unit" = tako-network-helper ] || [ "$failed" = 1 ]; then
+          # The CLI refreshes active companions only after a successful rollback.
+          systemctl try-restart "$unit.service" || failed=1
         fi
       done
       rm -f "$backup" "$backup.active"
+      exit "$failed"
     fi
     exit 0
     ;;
@@ -333,11 +337,13 @@ else
   exit 1
 fi
 EOF
-  chmod 0755 "$TAKO_SERVER_SERVICE_HELPER"
-  chown root:root "$TAKO_SERVER_SERVICE_HELPER" "$TAKO_SERVER_INSTALL_REFRESH_HELPER" "$helper_dir/refresh.new" "$helper_dir/service.new"
+  chmod 0755 "$TAKO_SERVER_SERVICE_HELPER.new" "$TAKO_SERVER_INSTALL_REFRESH_HELPER.new"
+  chown root:root "$TAKO_SERVER_SERVICE_HELPER.new" "$TAKO_SERVER_INSTALL_REFRESH_HELPER.new" "$helper_dir/refresh.new" "$helper_dir/service.new"
   chmod 0644 "$helper_dir/refresh.new" "$helper_dir/service.new"
   mv -f "$helper_dir/service.new" "$helper_dir/service"
+  mv -f "$TAKO_SERVER_SERVICE_HELPER.new" "$TAKO_SERVER_SERVICE_HELPER"
   mv -f "$helper_dir/refresh.new" "$helper_dir/refresh"
+  mv -f "$TAKO_SERVER_INSTALL_REFRESH_HELPER.new" "$TAKO_SERVER_INSTALL_REFRESH_HELPER"
 
   cat > /etc/sudoers.d/tako <<EOF
 # Managed by Tako install-server.

@@ -1,4 +1,12 @@
 
+# Some shells report any existing absolute path as a command.
+need_cmd() {
+  case "$1" in
+    /*) [ -f "$1" ] && [ -x "$1" ] ;;
+    *) command -v "$1" >/dev/null 2>&1 ;;
+  esac
+}
+
 install_oci_runtime() {
   # Do not opt existing deployments or retained releases out of pull support.
   # A fresh upload-only host keeps its choice across unattended refreshes.
@@ -17,15 +25,14 @@ install_oci_runtime() {
       ;;
     *) echo "error: TAKO_REGISTRY_PULLS must be 0 or 1" >&2; exit 1 ;;
   esac
-  set --
-  if [ "$TAKO_REGISTRY_PULLS" = 1 ] && ! skopeo_installed; then
-    set -- skopeo
+  if [ "$TAKO_REGISTRY_PULLS" = 1 ] && ! need_cmd /usr/bin/skopeo; then
+    set -- "$@" skopeo
   fi
   for helper in crun slirp4netns; do
     if ! need_cmd "$helper"; then set -- "$@" "$helper"; fi
   done
-  if ! need_cmd bwrap; then set -- "$@" bubblewrap; fi
-  if ! need_cmd unshare || ! need_cmd runuser; then
+  if ! need_cmd /usr/bin/bwrap; then set -- "$@" bubblewrap; fi
+  if ! need_cmd /usr/bin/unshare || ! need_cmd runuser; then
     set -- "$@" util-linux
   fi
   for helper in netavark aardvark-dns; do
@@ -33,30 +40,23 @@ install_oci_runtime() {
       set -- "$@" "$helper"
     fi
   done
-  if ! need_cmd newuidmap || ! need_cmd newgidmap; then
-    if need_cmd apt-get; then set -- "$@" uidmap
-    elif need_cmd dnf || need_cmd yum; then set -- "$@" shadow-utils
+  if need_cmd apt-get; then
+    if ! need_cmd newuidmap || ! need_cmd newgidmap; then set -- "$@" uidmap; fi
+    if ! need_cmd useradd || ! need_cmd groupadd || ! need_cmd usermod; then set -- "$@" passwd; fi
+  elif ! need_cmd newuidmap || ! need_cmd newgidmap || ! need_cmd useradd || ! need_cmd groupadd || ! need_cmd usermod; then
+    if need_cmd dnf || need_cmd yum; then set -- "$@" shadow-utils
     else set -- "$@" shadow
     fi
   fi
   if need_cmd apt-get && [ ! -e /usr/lib/systemd/user/dbus.socket ]; then
     set -- "$@" dbus-user-session
   fi
-  if [ "$#" -gt 0 ]; then
-    if need_cmd apt-get; then
-      apt-get update -y
-      apt-get install -y --no-install-recommends "$@"
-    elif need_cmd dnf; then
-      dnf install -y --setopt=install_weak_deps=False "$@"
-    else
-      install_pkgs "$@"
-    fi
-  fi
-  if [ "$TAKO_REGISTRY_PULLS" = 1 ] && ! skopeo_installed; then
+  if [ "$#" -gt 0 ]; then install_pkgs "$@"; fi
+  if [ "$TAKO_REGISTRY_PULLS" = 1 ] && ! need_cmd /usr/bin/skopeo; then
     echo "error: registry pulls require /usr/bin/skopeo" >&2
     exit 1
   fi
-  for dependency in crun slirp4netns bwrap newuidmap newgidmap unshare runuser; do
+  for dependency in crun slirp4netns /usr/bin/bwrap newuidmap newgidmap /usr/bin/unshare runuser; do
     need_cmd "$dependency" || { echo "error: missing rootless runtime dependency: $dependency" >&2; exit 1; }
   done
   # Older helpers lack nftables isolation. Check before replacing the proxy.
@@ -74,12 +74,12 @@ install_oci_runtime() {
     echo "error: install Netavark 1.10 or newer for nftables network isolation" >&2
     exit 1
   fi
-  if ! unshare --help | grep -q -- '--map-auto'; then
+  if ! /usr/bin/unshare --help | grep -q -- '--map-auto'; then
     echo "error: install util-linux with unshare --map-auto support" >&2
     exit 1
   fi
   if [ "$SERVICE_MANAGER" = systemd ]; then
-    for dependency in systemd-run loginctl; do
+    for dependency in /usr/bin/systemd-run loginctl; do
       need_cmd "$dependency" || { echo "error: missing $dependency" >&2; exit 1; }
     done
     if [ ! -c /dev/net/tun ] || [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
@@ -89,13 +89,60 @@ install_oci_runtime() {
   fi
 }
 
-skopeo_installed() { [ -x /usr/bin/skopeo ]; }
+# The standalone CI runtime uses only the OCI dependencies above. A server
+# install adds host tools to the same package transaction, before replacing files.
+install_server_dependencies() {
+  set --
+  if ! need_cmd curl && ! need_cmd wget; then set -- curl; fi
+  if ! need_cmd sha256sum; then set -- "$@" coreutils; fi
+  for tool in tar sudo zstd; do
+    if ! need_cmd "$tool"; then set -- "$@" "$tool"; fi
+  done
+  case "${TAKO_SERVER_URL:-}" in
+    file://*) ;;
+    *) if ! need_cmd openssl; then set -- "$@" openssl; fi ;;
+  esac
+  if ! need_cmd wg; then set -- "$@" wireguard-tools; fi
+  if ! need_cmd nft; then set -- "$@" nftables; fi
+  if ! need_cmd ip; then
+    if need_cmd dnf || need_cmd yum; then set -- "$@" iproute
+    else set -- "$@" iproute2
+    fi
+  fi
+  if ! need_cmd /usr/sbin/sshd || ! need_cmd ssh-keygen; then
+    if need_cmd pacman; then set -- "$@" openssh
+    else set -- "$@" openssh-server
+    fi
+  fi
+  install_oci_runtime "$@"
+  for tool in tar sudo zstd sha256sum useradd groupadd usermod wg ip nft /usr/sbin/sshd ssh-keygen; do
+    need_cmd "$tool" || { echo "error: missing server dependency: $tool" >&2; exit 1; }
+  done
+}
+
+install_pkgs() {
+  if need_cmd apt-get; then
+    apt-get update -y
+    apt-get install -y --no-install-recommends "$@"
+  elif need_cmd dnf; then
+    dnf install -y --setopt=install_weak_deps=False "$@"
+  elif need_cmd yum; then
+    yum install -y "$@"
+  elif need_cmd pacman; then
+    pacman -Sy --noconfirm "$@"
+  elif need_cmd zypper; then
+    zypper --non-interactive install "$@"
+  else
+    echo "error: unsupported package manager; install these packages manually: $*" >&2
+    exit 1
+  fi
+}
 
 # Search in the same order as the runtime. Some distributions keep both
 # standalone networking programs under a shared package directory.
 oci_network_program() {
   for dir in /usr/lib/podman /usr/libexec/podman /usr/bin /usr/local/bin; do
-    if [ -x "$dir/$1" ]; then printf '%s\n' "$dir/$1"; return 0; fi
+    if need_cmd "$dir/$1"; then printf '%s\n' "$dir/$1"; return 0; fi
   done
   return 1
 }
@@ -188,30 +235,14 @@ verify_oci_subids() {
   done
 }
 
-missing_runtime_libraries() {
-  _bin="$1"
-  if ! need_cmd ldd; then
-    return
-  fi
-
-  ldd "$_bin" 2>&1 | awk '
+verify_runtime_libraries() {
+  need_cmd ldd || return 0
+  missing="$(ldd "$1" 2>&1 | awk '
     /not found/ { print $1 }
-    /Error loading shared library/ {
-      lib = $5
-      sub(/:$/, "", lib)
-      print lib
-    }
-  ' || true
-}
-
-verify_tako_server_runtime_deps() {
-  if ! need_cmd ldd; then
-    return
-  fi
-
-  missing="$(missing_runtime_libraries /usr/local/bin/tako-server)"
+    /Error loading shared library/ { sub(/:$/, "", $5); print $5 }
+  ')"
   if [ -n "$missing" ]; then
-    echo "error: tako-server is missing runtime libraries:" >&2
+    echo "error: ${1##*/} is missing runtime libraries:" >&2
     printf '%s\n' "$missing" >&2
     echo "Install the missing packages, then rerun the installer." >&2
     exit 1

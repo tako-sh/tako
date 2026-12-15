@@ -68,6 +68,7 @@ The Bun + Redis example checks first deployment, service status, logs, code upda
 The `javascript/channels-workflows` and `compose/sdk` fixtures run three checks on Ubuntu and AlmaLinux. Each records live Podman container IDs, PIDs, start timestamps and loopback ports for the HTTP and workflow processes. The Compose check also covers nginx and Redis. Each transition must preserve those values, complete a new SDK workflow, and deliver events to a new channel subscription.
 
 - **Graceful upgrade** uses the server upgrade lock, the real installer with `TAKO_RESTART_SERVICE=0`, the reload marker, the installed reload helper and the companion refresh. The test uses the same verified local build for both processes. It checks that systemd keeps the same service invocation while the primary PID changes and the predecessor exits. Every fresh HTTP connection must return the expected response during the installer refresh and handover.
+- **Failed upgrade** forces the network agent to fail during a restart on each disposable systemd host. Rollback must restore the agent unit, start the agent again and preserve the standby state. The test checks container IDs, HTTP forwarding, channels and workflow delivery after recovery.
 - **Service restart** runs the installed restart helper. The proxy may be briefly unavailable while systemd starts its replacement.
 - **Proxy crash** sends SIGKILL to the primary PID alone and waits for systemd to recover it. The runner never manually starts a replacement during this check.
 
