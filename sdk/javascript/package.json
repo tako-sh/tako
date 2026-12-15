@@ -74,8 +74,8 @@
     "typecheck": "bun check"
   },
   "dependencies": {
-    "@microsoft/fetch-event-source": "^2.0.1",
     "@sinclair/typebox": "^0.34.52",
+    "eventsource-parser": "^3.1.1",
     "typescript": "^6.0.3"
   },
   "devDependencies": {
