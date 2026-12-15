@@ -5,6 +5,11 @@ prepared by [tako-oci](../tako-oci/src/spec.rs). **crun remains the installed
 default.** The same service controls HTTP applications, workers, Compose
 replicas, hooks, health checks and exec sessions with either backend.
 
+[Installed benchmarks](../BENCHMARKS.md#installed-tako-run-and-scale-to-zero)
+separate the start RPC, authenticated readiness and the complete task
+creation path. Network provisioning accounts for most of the observed
+wake latency with tako-run.
+
 ## Lifecycle
 
 1. The service admits the image, reserves a name, prepares the overlay and

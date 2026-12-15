@@ -90,11 +90,59 @@ unverified end to end.
 
 ## Tako runtime measurements and migration decision
 
-**Production now uses the [Tako OCI runtime](RUNTIME.md) with direct crun.** The launch and density tables below measure the controlled benchmark harness. They exclude parts of the production path such as per-task network attachment. Use them to compare launch mechanisms. Measure deployed applications separately before making latency or capacity commitments.
+**The [Tako OCI service](RUNTIME.md) defaults to direct crun.** The first
+comparison below uses the installed service. The controlled launcher and
+density experiments isolate individual costs and exclude parts of the
+deployed path. Measure deployed applications separately before making
+latency or capacity commitments.
 
 The [reproduction guide](benchmarks/runtime/README.md) describes the harness. [Raw measurements](benchmarks/runtime/results/) include failures and limitations where relevant. See the separate [runtime comparison](RUNTIME_OPTIONS.md), [storage analysis](RUNTIME_STORAGE.md) and [networking analysis](RUNTIME_NETWORKING.md).
 
-### Rust launcher and scale to zero
+### Installed tako-run and scale to zero
+
+The [release run](https://github.com/tako-sh/tako/actions/runs/49539397692/job/152524227472)
+at `11371249` used the [opt-in runtime](tako-run/README.md), a release
+supervisor, the distribution's crun 1.21 and the same unmodified Go SDK
+application. The GitHub runner was Ubuntu 26.04 x86-64, Linux 7.0.0-1018-aws.
+The [raw data](benchmarks/runtime/results/installed-sdk-release.jsonl.gz)
+contains 1,000 starts per backend after 40 warmups each, split across five
+balanced rounds. The benchmark checks adoption during warmup and removes
+every task before the next create. Images are already imported. Each latency
+cell gives **p50 / p95 / p99 in milliseconds** by nearest rank.
+
+| Clock | crun 1.21 | tako-run | p50 speedup |
+| --- | ---: | ---: | ---: |
+| Prepare, including port lookup | 18.997 / 26.059 / 27.927 | 18.435 / 25.410 / 27.401 | 1.03× |
+| Start RPC | 13.613 / 20.781 / 22.907 | 1.443 / 1.567 / 1.700 | 9.43× |
+| Start to authenticated readiness | 15.422 / 22.611 / 24.738 | 3.132 / 3.411 / 3.594 | 4.92× |
+| Start to first HTTP | 15.549 / 22.750 / 24.866 | 3.300 / 3.567 / 3.791 | 4.71× |
+| Wake to authenticated readiness | 34.810 / 44.189 / 48.184 | 21.610 / 28.643 / 30.548 | 1.61× |
+| Wake to first HTTP | 34.953 / 44.368 / 48.314 | 21.789 / 28.790 / 30.720 | 1.60× |
+| Stop and remove | 43.851 / 53.896 / 58.033 | 41.171 / 52.048 / 56.129 | 1.07× |
+
+The 3× target holds through application readiness when the task is
+prepared. A full wake begins at create, includes a fresh network and
+overlay, checks the authenticated status and verifies the page body through
+the published TCP port. It excludes the front proxy, TLS and external
+routing. The median gain from zero was 1.60×. All five rounds improved.
+
+The [network journal interval](benchmarks/runtime/launcher/README.md#workflow-coverage)
+was 16.755 / 23.807 / 25.446 ms for tako-run and 17.262 / 24.233 / 26.247 ms
+for crun. The median of the per-sample network share of wake-to-HTTP was
+77% with tako-run. At 11.651 ms, the 3× full-wake budget is already shorter
+than the typical network setup interval. Optimizing launch alone cannot
+close that gap.
+
+An [earlier 128-sample run](benchmarks/runtime/launcher/README.md#initial-installed-run)
+had worse wake-to-HTTP p99 with tako-run. The release run used a different
+VM, supervisor build and network journal write path. Keep both observations
+when evaluating tail risk. The results cannot isolate the effect of any one
+of those changes.
+
+Recompute the installed tables from the checkout root with
+`python3 -B benchmarks/runtime/report.py benchmarks/runtime/results/installed-sdk-*.jsonl.gz`.
+
+### Controlled Rust launcher study
 
 The [dedicated launcher study](benchmarks/runtime/launcher/README.md) based
 on master at `d854a51f` measured new rootless tasks on a shared x86-64 Linux 6.18.64 host.
