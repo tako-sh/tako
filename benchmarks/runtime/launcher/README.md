@@ -218,8 +218,9 @@ compiler or untested architectures.
 | Recovery | Kill the launcher, check stale ticks, invalid plans, symlink mounts and rejected syscalls | Restart the supervisor during a live SDK warmup and verify PID, start tick and authenticated response |
 
 The [installed comparator](installed.sh) runs only on a disposable Actions
-VM. It alternates four blocks in crun, tako-run, tako-run, crun order with
-a fresh supervisor for each block. It excludes image import, four warmups
+VM with release builds of the supervisor and runtime. It repeats five rounds
+of four blocks in crun, tako-run, tako-run, crun order, with 100 measurements
+and a fresh supervisor per block. It excludes image import, four warmups
 per block, deliberate restart and teardown from the startup measurements.
 Each measured sample creates a new task. Prepare includes image resolution,
 network setup, overlay, plan and port lookup. Launch covers the start RPC.
@@ -227,6 +228,37 @@ Ready ends after a valid authenticated response from PID 1. HTTP additionally
 includes the first verified public page. Wake clocks start before create.
 The probe connects directly to the published TCP port. These clocks exclude
 external routing, TLS and the proxy's own readiness scheduling.
+
+The diagnostic `lease_to_ready_ms` uses the modification times of the
+network lease and the network manager's ready marker. That window includes
+the namespace bind, Netavark and listener setup. It excludes the initial
+port reservation and precedes app startup. It can differ from the monotonic
+clocks by a filesystem timestamp tick. A backward wall-clock adjustment
+omits only that diagnostic. All startup timings use a monotonic clock.
+
+### Initial installed run
+
+The [first installed run](https://github.com/tako-sh/tako/actions/runs/49532389247/job/152499803996)
+used revision `70ee0942`, a debug supervisor, release tako-run and the
+distribution's crun 1.21 on Ubuntu 26.04 x86-64, Linux 7.0.0-1020-azure.
+The [raw series](../results/installed-sdk-initial.jsonl.gz) contains one round
+of four blocks with 64 samples each and four additional warmups per block.
+Each entry below is p50 / p95 / p99 in milliseconds, nearest rank.
+
+| Clock | crun | tako-run |
+| --- | ---: | ---: |
+| Prepare | 25.377 / 29.401 / 34.058 | 25.479 / 36.080 / 128.556 |
+| Start RPC | 13.034 / 16.749 / 18.590 | 2.486 / 2.874 / 4.743 |
+| Start to authenticated ready | 15.594 / 19.529 / 21.107 | 5.080 / 5.531 / 10.741 |
+| Start to HTTP | 15.907 / 19.836 / 21.436 | 5.409 / 5.894 / 11.529 |
+| Wake to authenticated ready | 41.152 / 46.799 / 51.902 | 30.536 / 43.226 / 133.934 |
+| Wake to HTTP | 41.505 / 47.089 / 52.254 | 30.964 / 43.562 / 134.222 |
+
+The largest five tako-run wake times included 74–142 ms in create alone,
+followed by 2.42–2.60 ms in start. One crun create exceeded 50 ms. At
+128 measurements the second largest observation determines p99. This tail
+regression prompted the larger release comparison and separate network
+diagnostic. Keep these series separate when comparing percentiles.
 
 ## Reproduce
 

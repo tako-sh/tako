@@ -1,4 +1,4 @@
-name: Runtime benchmark
+name: Tako runtime
 
 on:
   workflow_dispatch:
@@ -20,7 +20,15 @@ concurrency:
 
 jobs:
   service:
-    name: tako-run with the installed supervisor
+    name: tako-run / ${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: service integration
+            profile: debug
+          - suite: installed SDK latency
+            profile: release
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     env:
@@ -37,7 +45,11 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 update -qq
           sudo apt-get install -y --no-install-recommends nasm libseccomp-dev
           cargo build --locked --release --manifest-path tako-run/Cargo.toml
-          cargo build --locked -p tako-server --bin tako-server
+          if [[ '${{ matrix.profile }}' == release ]]; then
+            cargo build --locked --release -p tako-server --bin tako-server
+          else
+            cargo build --locked -p tako-server --bin tako-server
+          fi
       - name: Install the opt-in runtime on a fresh deployment
         run: |
           set -euo pipefail
@@ -47,7 +59,7 @@ jobs:
           sudo install -m 0755 tako-run/target/release/tako-run /usr/local/bin/
           sudo install -Dm644 tako-run/systemd/anchor.conf /etc/systemd/user/tako-runtime-anchor.service.d/tako-run.conf
           sudo install -Dm644 tako-run/systemd/runtime.conf /etc/systemd/user/tako-runtime.service.d/tako-run.conf
-          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/debug/tako-server" "$TAKO_DATA_DIR"
+          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/${{ matrix.profile }}/tako-server" "$TAKO_DATA_DIR"
           export PATH="/usr/local/libexec/tako/userns:$PATH"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
@@ -58,13 +70,16 @@ jobs:
           tako-server runtime-ctl check
           systemctl --user show tako-runtime.service -p Environment --value | grep -qw 'TAKO_OCI_RUNTIME=tako-run'
       - name: Compare installed launch and authenticated SDK readiness
+        if: matrix.profile == 'release'
         run: |
           set -euo pipefail
           uname -a
           crun --version
           go version
+          sha256sum /usr/local/bin/{tako-server,tako-run} "$(command -v crun)"
           benchmarks/runtime/launcher/installed.sh
       - name: Exercise workers, jobs, services and exec
+        if: matrix.profile == 'debug'
         run: |
           set -euo pipefail
           cargo test -p tako-compose --locked --test detached --test runtime -- --ignored --test-threads=1
@@ -82,7 +97,7 @@ jobs:
             systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service
           fi
       - name: Keep installed service measurements
-        if: always()
+        if: always() && matrix.profile == 'release'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: installed-sdk
@@ -140,7 +155,7 @@ jobs:
           cargo build --release --locked --message-format=json | /usr/bin/python3 -B filter_equivalence.py
           cd ../benchmarks/runtime/launcher
           python3 -B -m unittest test_compare
-          python3 -B ../report.py ../results/launcher-*.jsonl.gz
+          python3 -B ../report.py ../results/launcher-*.jsonl.gz ../results/installed-sdk-*.jsonl.gz
       - name: Check the rootless environment
         run: |
           set -euo pipefail

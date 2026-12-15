@@ -141,6 +141,19 @@ async fn sample(image: &str, engine: &str, adopt: bool) -> Value {
         page.lines().next().unwrap().contains(" 200 ") && page.contains("<h1>Tako Go app</h1>")
     );
     let first = Instant::now();
+    // Read the service's existing boot-local journal after the timed
+    // requests. These timestamps are coarse filesystem wall times, only
+    // diagnostic. The startup percentiles above use a monotonic clock.
+    let network = run_dir().join("networks").join(&id);
+    let modified = |file| {
+        fs::metadata(network.join(file))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    let network_window = modified("ready")
+        .duration_since(modified("lease.json"))
+        .ok();
     let bundle = run_dir().join("tasks").join(&id);
     assert_eq!(bundle.join("run.json").exists(), engine == "tako-run");
     assert_eq!(bundle.join("config.json").exists(), engine == "crun");
@@ -175,11 +188,15 @@ async fn sample(image: &str, engine: &str, adopt: bool) -> Value {
     }
     client::remove(&id).await.unwrap();
     let end = Instant::now();
-    assert!(!bundle.exists() && !run_dir().join("networks").join(&id).exists());
-    json!({"engine":engine, "create_ms":millis(created-wake), "prepare_ms":millis(start-wake),
+    assert!(!bundle.exists() && !network.exists());
+    let mut sample = json!({"engine":engine, "create_ms":millis(created-wake), "prepare_ms":millis(start-wake),
         "launch_ms":millis(launched-start), "app_ready_ms":millis(ready-start),
         "first_http_ms":millis(first-start), "wake_ready_ms":millis(ready-wake),
-        "wake_http_ms":millis(first-wake),"stop_ms":millis(end-stop)})
+        "wake_http_ms":millis(first-wake),"stop_ms":millis(end-stop)});
+    if let Some(window) = network_window {
+        sample["lease_to_ready_ms"] = millis(window).into();
+    }
+    sample
 }
 
 #[tokio::test]

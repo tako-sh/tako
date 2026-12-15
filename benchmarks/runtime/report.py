@@ -42,6 +42,10 @@ def summarize(path):
             for row in rows:
                 if not all(math.isfinite(row[k]) and row[k] > 0 for k in fields):
                     raise ValueError("invalid launch measurement")
+                if expected.get("workload") == "installed-sdk":
+                    if not (0 < row["create_ms"] <= row["prepare_ms"]
+                            and row["launch_ms"] <= row["app_ready_ms"]):
+                        raise ValueError("inconsistent installed task timeline")
                 if (max(row["launch_ms"], row["app_ready_ms"]) > row["first_http_ms"]
                         or not math.isclose(row["prepare_ms"] + row["app_ready_ms"], row["wake_ready_ms"])
                         or not math.isclose(row["prepare_ms"] + row["first_http_ms"], row["wake_http_ms"])):
