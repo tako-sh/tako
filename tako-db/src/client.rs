@@ -273,6 +273,30 @@ mod tests {
     use crate::testing::TestServer;
 
     #[test]
+    fn workflow_binding_recovers_when_the_previous_server_releases_the_writer() {
+        let mut config = crate::HostConfig::default();
+        config.engine.busy_timeout = std::time::Duration::ZERO;
+        let server = TestServer::start_with(config);
+        let database = server.database("shop/production#workflows");
+        let client = Client::new(&server.url, &database.token).unwrap();
+
+        // Open directly to hold the directory lock outside Tako's shared
+        // primary cache, just as another server process would.
+        let key = std::fs::read(database.path.join(".key")).unwrap();
+        let previous = crate::engine::block_on(limebase::Database::open(
+            database.path.join("data"),
+            key.try_into().unwrap(),
+        ))
+        .unwrap();
+        let statements = [Statement::new("SELECT 1", vec![])];
+        let error = client.batch(&statements).unwrap_err();
+        assert!(error.is_unavailable(), "{error:?}");
+
+        drop(previous);
+        assert_eq!(client.batch(&statements).unwrap()[0][0][0], 1);
+    }
+
+    #[test]
     fn transaction_uses_real_host_rollback_and_revocable_binding() {
         let server = TestServer::start();
         let database = server.database("shop/production#channels");

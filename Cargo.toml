@@ -37,7 +37,9 @@ thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.1"
-limebase = { git = "https://github.com/lilienblum/limebase", rev = "12ed82392d0b07231c996b3a7903d1d5ac45a7de", default-features = false }
+limebase = { version = "0.4.0", default-features = false }
+turso_ast = { package = "limebase-turso-ast", version = "=0.9.0-limebase.2" }
+turso_parser = { package = "limebase-turso-parser", version = "=0.9.0-limebase.2" }
 # Match the version pinned by russh 0.66.
 ssh-key = { version = "=0.7.0-rc.13", features = ["ed25519", "getrandom"] }
 

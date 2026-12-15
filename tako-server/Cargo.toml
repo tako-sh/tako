@@ -44,7 +44,8 @@ aes-gcm = { version = "0.11", features = ["zeroize"] }
 getrandom = "0.4"
 redb = "5"
 limebase = { workspace = true, features = ["cluster"] }
-turso_parser = "=0.8.4"
+turso_ast.workspace = true
+turso_parser.workspace = true
 tako-storage = { path = "../tako-storage" }
 object_store = { version = "=0.14.2", default-features = false, features = ["fs", "aws"] }
 futures-util = "0.3"

@@ -30,7 +30,8 @@ reqwest = { version = "0.13", default-features = false, features = [
 ], optional = true }
 limebase.workspace = true
 rustix = { version = "1", features = ["fs"] }
-turso_parser = "=0.8.4"
+turso_ast.workspace = true
+turso_parser.workspace = true
 anyhow = "1"
 serde.workspace = true
 serde_json.workspace = true

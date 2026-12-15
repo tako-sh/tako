@@ -1,10 +1,8 @@
 //! Prepare Tako's runtime tables in a single transaction on the staged database.
 
 use limebase::{Database, Error, Result, Transaction};
-use turso_parser::{
-    ast::{Cmd, Stmt},
-    parser::Parser,
-};
+use turso_ast::{Cmd, Stmt};
+use turso_parser::parser::Parser;
 
 pub(super) async fn prepare_runtime_state(
     current: &Database,

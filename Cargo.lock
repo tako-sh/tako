@@ -184,6 +184,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "anodized"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76be0784ccd6185d62569cc96d018d725ea14b549aace4ab9debbfe3556465a6"
+dependencies = [
+ "anodized-logic",
+ "anodized-macros",
+]
+
+[[package]]
+name = "anodized-core"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c262446e9ac1e80911ba63c43912d2318b5f1880e09695b86a803c540dc6ea8"
+dependencies = [
+ "bitflags 2.13.1",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "anodized-logic"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d41949d7fd211327956314e1d2b566b4074528b96b2a229229be4ad3b74cb810"
+dependencies = [
+ "num-bigint 0.4.8",
+]
+
+[[package]]
+name = "anodized-macros"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f2794c23bd8f66b97494e438daa4d5d00a4eff39ae57938e192bc8b19071891"
+dependencies = [
+ "anodized-core",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -575,19 +618,6 @@ dependencies = [
  "blowfish",
  "pbkdf2",
  "sha2 0.11.0",
-]
-
-[[package]]
-name = "bigdecimal"
-version = "0.4.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fa3f3d8cbf4dffcfe4991de61d012bef509a409ecbe9dd41049bfe32b4d4653"
-dependencies = [
- "autocfg",
- "libm",
- "num-bigint 0.4.8",
- "num-integer",
- "num-traits",
 ]
 
 [[package]]
@@ -3649,8 +3679,9 @@ dependencies = [
 
 [[package]]
 name = "limebase"
-version = "0.3.2"
-source = "git+https://github.com/lilienblum/limebase?rev=12ed82392d0b07231c996b3a7903d1d5ac45a7de#12ed82392d0b07231c996b3a7903d1d5ac45a7de"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb24028e141c94c148a74d91f1c041a472d36886988bd846fbce69b94ad0a51a"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3663,6 +3694,7 @@ dependencies = [
  "libc",
  "libsql-hrana",
  "limebase-turso",
+ "limebase-turso-parser",
  "log",
  "object_store",
  "prost 0.14.6",
@@ -3674,7 +3706,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
- "turso_parser 0.8.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "url",
  "uuid",
  "winapi-util",
@@ -3682,8 +3713,9 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso"
-version = "0.8.4-limebase.3"
-source = "git+https://github.com/lilienblum/turso.git?rev=bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf#bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf"
+version = "0.9.0-limebase.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72c1abfdaba7f1ba6ab6f033f0c649451483e687a2233e50022c3719465f2227"
 dependencies = [
  "limebase-turso-core",
  "limebase-turso-sdk-kit",
@@ -3694,18 +3726,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "limebase-turso-ast"
+version = "0.9.0-limebase.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6854a4668643dca541249afcb9f16ebefc9e1baa710504ea17eb56e87b85b81"
+dependencies = [
+ "bitflags 2.13.1",
+ "limebase-turso-macros",
+ "miette",
+ "strum 0.26.3",
+ "strum_macros 0.26.4",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "limebase-turso-core"
-version = "0.8.4-limebase.3"
-source = "git+https://github.com/lilienblum/turso.git?rev=bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf#bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf"
+version = "0.9.0-limebase.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41e09483e1b678700d03c500b81e8bdad46912a5ed5b9dfd65f90446ca67c4d6"
 dependencies = [
  "aegis",
  "aes 0.8.4",
  "aes-gcm 0.10.3",
  "allocator-api2 0.4.0",
+ "anodized",
  "antithesis_sdk",
  "arc-swap",
  "aristo",
- "bigdecimal",
  "bitflags 2.13.1",
  "branches",
  "bumpalo",
@@ -3729,9 +3776,11 @@ dependencies = [
  "libc",
  "libloading",
  "libm",
+ "limebase-turso-ast",
+ "limebase-turso-ext",
+ "limebase-turso-macros",
  "loom",
  "miette",
- "num-bigint 0.4.8",
  "num-traits",
  "pack1",
  "parking_lot 0.12.5",
@@ -3748,7 +3797,6 @@ dependencies = [
  "serde_json",
  "shuttle",
  "simdutf8",
- "simsimd",
  "smallvec",
  "strum 0.26.3",
  "strum_macros 0.26.4",
@@ -3756,9 +3804,6 @@ dependencies = [
  "thiserror 2.0.20",
  "tracing",
  "tracing-subscriber",
- "turso_ext",
- "turso_macros 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf)",
- "turso_parser 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf)",
  "twox-hash",
  "uncased",
  "uuid",
@@ -3766,59 +3811,121 @@ dependencies = [
 ]
 
 [[package]]
+name = "limebase-turso-ext"
+version = "0.9.0-limebase.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3edda9bd4dc92bcd01fe54401e8bf8ae5526e13f7f938aed094cc17430186cf1"
+dependencies = [
+ "chrono",
+ "getrandom 0.4.3",
+ "limebase-turso-macros",
+]
+
+[[package]]
+name = "limebase-turso-macros"
+version = "0.9.0-limebase.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0ac8c3d414fa878f387e5fa9018f24fb5a228b074e4e69f4b6b15478c010f76"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "limebase-turso-parser"
+version = "0.9.0-limebase.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7ec9890337043e45fdded55c25e3f703dbd0f82d2b147fadd23add188221ffa"
+dependencies = [
+ "limebase-turso-ast",
+ "limebase-turso-macros",
+ "memchr",
+]
+
+[[package]]
 name = "limebase-turso-sdk-kit"
-version = "0.8.4-limebase.3"
-source = "git+https://github.com/lilienblum/turso.git?rev=bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf#bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf"
+version = "0.9.0-limebase.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0aa4c0cef4bb7d958f56e206c5b3f51a74e7520bd514cd232ceb74ef161c2a3b"
 dependencies = [
  "bindgen",
  "env_logger",
+ "find-msvc-tools",
  "limebase-turso-core",
+ "limebase-turso-ext",
+ "limebase-turso-sdk-kit-macros",
+ "limebase-turso-sqlite",
  "parking_lot 0.12.5",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "turso_ext",
- "turso_sdk_kit_macros",
+]
+
+[[package]]
+name = "limebase-turso-sdk-kit-macros"
+version = "0.9.0-limebase.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06d5a6313d5eb68dda0a92586495ad05649246e14705a5504bfb734df8a8f68b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "limebase-turso-sqlite"
+version = "0.9.0-limebase.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27d3a8656943c15d5df7752b73ee9c6cac1e80de4007c72c6ecf8f31aeedcd7b"
+dependencies = [
+ "limebase-turso-core",
+ "limebase-turso-parser",
 ]
 
 [[package]]
 name = "limebase-turso-sync-engine"
-version = "0.8.4-limebase.3"
-source = "git+https://github.com/lilienblum/turso.git?rev=bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf#bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf"
+version = "0.9.0-limebase.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8dcd4012a521c424a58e9559abd250c41a2f1cfb4fc85266c316d72786e08c9e"
 dependencies = [
+ "aristo",
  "base64 0.22.1",
  "bytes",
  "crc32c",
  "genawaiter",
+ "getrandom 0.4.3",
  "http",
  "libc",
  "limebase-turso-core",
+ "limebase-turso-parser",
+ "limebase-turso-sqlite",
  "prost 0.14.6",
  "roaring",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
  "tracing",
- "turso_parser 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf)",
  "uuid",
 ]
 
 [[package]]
 name = "limebase-turso-sync-sdk-kit"
-version = "0.8.4-limebase.3"
-source = "git+https://github.com/lilienblum/turso.git?rev=bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf#bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf"
+version = "0.9.0-limebase.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4fbf32e15926c394123bccbae77412b746f0e0eaf06ffad504b07086987b9a3"
 dependencies = [
  "bindgen",
  "env_logger",
  "genawaiter",
  "limebase-turso-core",
  "limebase-turso-sdk-kit",
+ "limebase-turso-sdk-kit-macros",
  "limebase-turso-sync-engine",
  "parking_lot 0.12.5",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "turso_sdk_kit_macros",
 ]
 
 [[package]]
@@ -6212,7 +6319,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6780,15 +6887,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
-name = "simsimd"
-version = "6.5.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4fb3bc3cdce07a7d7d4caa4c54f8aa967f6be41690482b54b24100a2253fa70"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "siphasher"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7315,6 +7413,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "limebase",
+ "limebase-turso-ast",
+ "limebase-turso-parser",
  "parking_lot 0.13.0",
  "reqwest",
  "rustix 1.1.4",
@@ -7326,7 +7426,6 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tracing",
- "turso_parser 0.8.4 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -7489,6 +7588,8 @@ dependencies = [
  "ipnet",
  "libc",
  "limebase",
+ "limebase-turso-ast",
+ "limebase-turso-parser",
  "mimalloc",
  "nanoid",
  "object_store",
@@ -7536,7 +7637,6 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "turso_parser 0.8.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "x509-parser",
  "zeroize",
  "zstd 0.14.0",
@@ -8075,76 +8175,6 @@ dependencies = [
  "digest 0.11.3",
  "keccak",
  "sponge-cursor",
-]
-
-[[package]]
-name = "turso_ext"
-version = "0.8.4"
-source = "git+https://github.com/lilienblum/turso.git?rev=bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf#bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf"
-dependencies = [
- "chrono",
- "getrandom 0.4.3",
- "turso_macros 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf)",
-]
-
-[[package]]
-name = "turso_macros"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f68286413cd9988629ec370a9bcc5bd4ba2acdd4f6862b1f6d4184a9ab7cb3e"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "turso_macros"
-version = "0.8.4"
-source = "git+https://github.com/lilienblum/turso.git?rev=bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf#bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "turso_parser"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4aa81f07bff1d2b0dda0358118577a1dc7bc0a3ba40fcdc7cb4cb6acd1751dc"
-dependencies = [
- "bitflags 2.13.1",
- "memchr",
- "miette",
- "strum 0.26.3",
- "strum_macros 0.26.4",
- "thiserror 2.0.20",
- "turso_macros 0.8.4 (registry+https://github.com/rust-lang/crates.io-index)",
-]
-
-[[package]]
-name = "turso_parser"
-version = "0.8.4"
-source = "git+https://github.com/lilienblum/turso.git?rev=bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf#bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf"
-dependencies = [
- "bitflags 2.13.1",
- "memchr",
- "miette",
- "strum 0.26.3",
- "strum_macros 0.26.4",
- "thiserror 2.0.20",
- "turso_macros 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf)",
-]
-
-[[package]]
-name = "turso_sdk_kit_macros"
-version = "0.8.4"
-source = "git+https://github.com/lilienblum/turso.git?rev=bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf#bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]

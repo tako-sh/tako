@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use limebase::Database;
 use limebase::sql::{Engine, QueryLimits, ResultRows, Session, proto as hrana};
 use parking_lot::Mutex;
-use turso_parser::{ast::Stmt, parser::Parser};
+use turso_ast::{Cmd, Stmt};
+use turso_parser::parser::Parser;
 
 use crate::proto::{Col, DescribeParam, DescribeResult, Error, NamedArg, StmtResult, Value};
 use crate::response_budget::{Budget, col_size, escaped_len};
@@ -141,9 +142,12 @@ fn open_primary(
     let db = loop {
         match block_on(Database::open(&directory, key)) {
             Ok(db) => break Arc::new(db),
-            Err(limebase::Error::Io(e))
-                if e.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < timeout =>
-            {
+            Err(limebase::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // During a graceful upgrade the previous server can still own
+                // the writer. Let workflow recovery retry without dropping routes.
+                if start.elapsed() >= timeout {
+                    return Err(limebase::sql::QueryError::WriterBusy.into());
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(error) => return Err(error.into()),
@@ -489,7 +493,7 @@ fn parse_error(e: impl std::fmt::Display) -> Error {
     Error::new("SQL_PARSE_ERROR", e.to_string())
 }
 
-fn check_statement(sql: &str) -> Result<turso_parser::ast::Cmd, Error> {
+fn check_statement(sql: &str) -> Result<Cmd, Error> {
     let mut parser = Parser::new(sql.as_bytes());
     let cmd = parser
         .next_cmd()
