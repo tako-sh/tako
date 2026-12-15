@@ -212,3 +212,9 @@ A full restart closed the public listener. Killing the proxy also interrupted co
 After a full guest reboot, the server restored the release from local storage with a new task and PID 711. HTTPS returned the expected body once startup completed. Restarting the runtime and separately killing the network manager preserved this task, its PID and its kernel start time. HTTPS succeeded after each recovery. A transient hook returned the expected exit code 42. Two services on the same private network resolved a service alias and exchanged an HTTP request. An exec command wrote and read a named volume.
 
 The [runner fixtures](benchmarks/runtime/workloads/README.md) cover other application types. Production latency distributions, whole-host memory including the shared networking services, physical ARM64 results and full distro parity still require separate measurements.
+
+## Load balancer lookup
+
+Run `cargo test --release -p tako-server --bin tako-server benchmark_get_backend -- --ignored --nocapture`
+on an idle host. This measures one million lookups across eight healthy instances
+in memory. It excludes proxy I/O and request handling.

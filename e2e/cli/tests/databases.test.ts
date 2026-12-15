@@ -74,7 +74,7 @@ async function runClients(command: string[] = ["bun", CLIENTS]): Promise<Record<
 }
 
 describe("tako run with a database binding", () => {
-  test("serves a local database to @libsql/client and @tursodatabase/serverless", async () => {
+  test("serves both JS drivers and persists committed rows across runs", async () => {
     const report = await runClients();
 
     expect(report["url"]).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
@@ -109,13 +109,11 @@ describe("tako run with a database binding", () => {
     expect(report["tursoError"]).not.toBe("ok");
 
     expect(report["badToken"]).not.toBe("ok");
-  });
 
-  test("keeps data across runs", async () => {
-    const report = await runClients();
-    // Each run inserts two users that persist (the insert and the commit).
-    expect(report["previousRows"]).toBe(2);
-  });
+    // A second CLI process must see the insert and the committed transaction.
+    const reopened = await runClients();
+    expect(reopened["previousRows"]).toBe(2);
+  }, 30_000);
 
   test("other environments get no databases", async () => {
     const child = Bun.spawn(

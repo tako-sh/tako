@@ -4,7 +4,7 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 GlobalRegistrator.register();
 
 import { act, cleanup, render, renderHook, waitFor } from "@testing-library/react";
-import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
 
 // Later test files in the same run expect Bun's own globals, such as fetch.
 afterAll(async () => {
@@ -15,6 +15,13 @@ import { Channel } from "../src/channels";
 import { createElement, startTransition, Suspense, useLayoutEffect, useState } from "react";
 import type { ChannelConnectOptions, ChannelMessage } from "../src/types";
 import { configureChannels, resetChannelsConfig } from "../src/channels/configure";
+
+// The first retry is due after 1 s plus up to 30% jitter.
+function advanceReconnect() {
+  act(() => {
+    jest.advanceTimersByTime(1_300);
+  });
+}
 
 class MockEventSource extends EventTarget {
   url: string;
@@ -567,7 +574,8 @@ describe("useChannel (ws)", () => {
     expect(sockets[0]!.sent).toHaveLength(1);
   });
 
-  test("auto-reconnects after an unexpected close", async () => {
+  test("auto-reconnects after an unexpected close", () => {
+    jest.useFakeTimers();
     const { result } = renderHook(() =>
       useChannel("chat:1", {
         transport: "ws",
@@ -585,11 +593,8 @@ describe("useChannel (ws)", () => {
     });
     expect(result.current.status).toBe("connecting");
 
-    // Backoff min is 1s with jitter — wait a bit past that for the retry socket.
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 1500));
-    });
-    expect(sockets.length).toBeGreaterThanOrEqual(2);
+    advanceReconnect();
+    expect(sockets).toHaveLength(2);
 
     act(() => {
       sockets.at(-1)!.emitOpen();
@@ -597,7 +602,8 @@ describe("useChannel (ws)", () => {
     expect(result.current.status).toBe("open");
   });
 
-  test("reconnect resumes from the last received message id", async () => {
+  test("reconnect resumes from the last received message id", () => {
+    jest.useFakeTimers();
     renderHook(() =>
       useChannel("chat:1", {
         transport: "ws",
@@ -612,14 +618,13 @@ describe("useChannel (ws)", () => {
       sockets[0]!.emitClose();
     });
 
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 1500));
-    });
+    advanceReconnect();
 
     expect(sockets.at(-1)!.url).toBe("ws://test/_tako/channels/ws/chat%3A1?last_message_id=m7");
   });
 
-  test("closes the socket on unmount and stops reconnecting", async () => {
+  test("closes the socket on unmount and stops reconnecting", () => {
+    jest.useFakeTimers();
     const { unmount } = renderHook(() =>
       useChannel("chat:1", {
         transport: "ws",
@@ -630,11 +635,12 @@ describe("useChannel (ws)", () => {
     unmount();
     expect(sockets[0]!.closedWith).not.toBeNull();
 
-    await new Promise((r) => setTimeout(r, 1500));
+    advanceReconnect();
     expect(sockets).toHaveLength(1);
   });
 
-  test("onMessage option fires over the websocket and survives reconnect", async () => {
+  test("onMessage option fires over the websocket and survives reconnect", () => {
+    jest.useFakeTimers();
     const received: unknown[] = [];
     renderHook(() =>
       useChannel<number>("chat:1", {
@@ -651,9 +657,7 @@ describe("useChannel (ws)", () => {
       sockets[0]!.emitClose();
     });
 
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 1500));
-    });
+    advanceReconnect();
     act(() => {
       sockets.at(-1)!.emitOpen();
       sockets.at(-1)!.emitMessage({ id: "m2", channel: "chat:1", type: "chat", data: 2 });
@@ -751,7 +755,8 @@ describe("channel recovery", () => {
     unmount();
   });
 
-  test.each([4401, 4403, 4404])("stops on terminal WebSocket code %i", async (code) => {
+  test.each([4401, 4403, 4404])("stops on terminal WebSocket code %i", (code) => {
+    jest.useFakeTimers();
     const sockets: MockWebSocket[] = [];
     const recoveries: string[] = [];
     const { result, unmount } = renderHook(() =>
@@ -772,9 +777,7 @@ describe("channel recovery", () => {
       globalThis.dispatchEvent(new Event("online"));
     });
     expect(result.current.error?.message).toContain(String(code));
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 1400));
-    });
+    advanceReconnect();
     expect(sockets).toHaveLength(1);
     expect(recoveries).toEqual([]);
     unmount();
@@ -947,7 +950,8 @@ describe("usePresence", () => {
     expect(JSON.parse(sockets[1]!.sent.at(-1) as string).data).toEqual({ typing: true });
     unmount();
   });
-  test("rejects invalid metadata without poisoning the next reconnect", async () => {
+  test("rejects invalid metadata without poisoning the next reconnect", () => {
+    jest.useFakeTimers();
     const sockets: MockWebSocket[] = [];
     const { result, unmount } = renderHook(() =>
       usePresence<unknown>("lobby", {
@@ -967,9 +971,7 @@ describe("usePresence", () => {
     act(() => result.current.update(1n));
     expect(result.current.error).not.toBeNull();
     act(() => sockets[0]!.emitClose());
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-    });
+    advanceReconnect();
     act(() => {
       sockets[1]!.emitOpen();
       sockets[1]!.emitMessage({ type: "tako.presence.ready" });
@@ -1082,7 +1084,8 @@ describe("usePresence", () => {
     unmount();
   });
 
-  test("stops retrying after authorization is rejected", async () => {
+  test("stops retrying after authorization is rejected", () => {
+    jest.useFakeTimers();
     const socket = new MockWebSocket("");
     let connections = 0;
     const { result, unmount } = renderHook(() =>
@@ -1097,13 +1100,12 @@ describe("usePresence", () => {
     );
     act(() => socket.emitClose(4403));
     expect(result.current.error?.message).toContain("4403");
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-    });
+    advanceReconnect();
     expect(connections).toBe(1);
     unmount();
   });
-  test("rejoins after a 4410 reset instead of treating it as a rejection", async () => {
+  test("rejoins after a 4410 reset instead of treating it as a rejection", () => {
+    jest.useFakeTimers();
     const sockets: MockWebSocket[] = [];
     const { result, unmount } = renderHook(() =>
       usePresence("lobby", {
@@ -1127,9 +1129,7 @@ describe("usePresence", () => {
     expect(result.current.status).toBe("connecting");
     expect(result.current.error).toBeNull();
     expect(result.current.members).toEqual([]);
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-    });
+    advanceReconnect();
     expect(sockets).toHaveLength(2);
     act(() => {
       sockets[1]!.emitOpen();
@@ -1173,7 +1173,8 @@ describe("usePresence", () => {
     expect(socket.closedWith).not.toBeNull();
   });
 
-  test("clears stale members on disconnect and rejoins with latest data", async () => {
+  test("clears stale members on disconnect and rejoins with latest data", () => {
+    jest.useFakeTimers();
     const sockets: MockWebSocket[] = [];
     const { result, unmount } = renderHook(() =>
       usePresence("lobby", {
@@ -1200,9 +1201,7 @@ describe("usePresence", () => {
     expect(result.current.members).toEqual([]);
     expect(result.current.connectionId).toBeNull();
     expect(result.current.status).toBe("connecting");
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-    });
+    advanceReconnect();
     act(() => {
       sockets[1]!.emitOpen();
       sockets[1]!.emitMessage({ type: "tako.presence.ready" });
@@ -1214,6 +1213,7 @@ describe("usePresence", () => {
 
 afterEach(() => {
   cleanup();
+  jest.useRealTimers();
   resetChannelsConfig();
 });
 
@@ -1476,7 +1476,8 @@ describe("useChannel closed streams", () => {
     expect(result.current.status).toBe("closed");
   });
 
-  test("WebSocket from the start resumes by cursor, then stops at 4200", async () => {
+  test("WebSocket from the start resumes by cursor, then stops at 4200", () => {
+    jest.useFakeTimers();
     const sockets: MockWebSocket[] = [];
     let closes = 0;
     const { result } = renderHook(() =>
@@ -1501,9 +1502,7 @@ describe("useChannel closed streams", () => {
       sockets[0]!.emitClose(1006);
     });
     expect(result.current.closed).toBe(false);
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 1500));
-    });
+    advanceReconnect();
     expect(sockets).toHaveLength(2);
     expect(sockets[1]!.url).toBe(
       "ws://test/_tako/channels/ws/reply?requestId=r1&last_message_id=m1",
@@ -1520,9 +1519,7 @@ describe("useChannel closed streams", () => {
     expect(closes).toBe(1);
     expect(() => result.current.send?.({ type: "late" })).toThrow("stream is closed");
 
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 1500));
-    });
+    advanceReconnect();
     expect(sockets).toHaveLength(2);
   });
 });
