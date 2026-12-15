@@ -8,17 +8,17 @@ publish = false
 limebase = { workspace = true, features = ["cluster"] }
 rustix = { version = "1", features = ["fs"] }
 getrandom = "0.4"
-hex = "0.4"
+hex.workspace = true
 parking_lot = "0.13"
 redb = "5"
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.11"
+sha2.workspace = true
 tako-core = { path = "../tako-core" }
 tako-socket = { path = "../tako-socket" }
 thiserror.workspace = true
 tokio.workspace = true
-tempfile = "=3.27.0"
+tempfile.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
