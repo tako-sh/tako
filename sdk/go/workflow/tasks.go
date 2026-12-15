@@ -8,15 +8,15 @@
 package workflow
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"time"
+
+	"tako.sh/internal"
 )
 
 const (
@@ -479,31 +479,21 @@ type wireResponse struct {
 }
 
 func (c *Client) call(ctx context.Context, cmd map[string]any) (json.RawMessage, error) {
-	d := net.Dialer{Timeout: 5 * time.Second}
-	conn, err := d.DialContext(ctx, "unix", c.socketPath)
-	if err != nil {
-		return nil, fmt.Errorf("tako: dial workflow socket: %w", err)
-	}
-	defer conn.Close()
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	} else {
-		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
-	}
-
 	body, err := json.Marshal(cmd)
 	if err != nil {
 		return nil, fmt.Errorf("tako: marshal: %w", err)
 	}
-	body = append(body, '\n')
-	if _, err := conn.Write(body); err != nil {
-		return nil, fmt.Errorf("tako: write: %w", err)
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
 	}
-
-	r := bufio.NewReader(conn)
-	line, err := r.ReadBytes('\n')
+	// A claim includes the accumulated results of many steps. The smaller
+	// operator reply limit only applies to list and inspection commands.
+	const maxWorkflowReply = 64 << 20
+	line, err := internal.SocketRequest(ctx, c.socketPath, body, maxWorkflowReply)
 	if err != nil {
-		return nil, fmt.Errorf("tako: read: %w", err)
+		return nil, fmt.Errorf("tako: workflow socket: %w", err)
 	}
 	var resp wireResponse
 	if err := json.Unmarshal(line, &resp); err != nil {

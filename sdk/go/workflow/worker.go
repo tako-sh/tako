@@ -476,6 +476,9 @@ func RunWorker(ctx context.Context) error {
 		}
 	}
 	if err := client.RegisterSchedules(ctx, schedules); err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return nil
+		}
 		return fmt.Errorf("register schedules: %w", err)
 	}
 
@@ -623,6 +626,17 @@ func stopped(runID string) {
 	fmt.Fprintf(os.Stderr, "tako-worker: run %s stopped: this worker no longer owns it\n", runID)
 }
 
+// Recover only the application callback. Panic values can contain secrets.
+// A recovered panic follows the same claim and retry rules as a returned error.
+func invokeHandler(handler Handler, ctx *WorkflowContext, payload json.RawMessage) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("workflow handler panicked")
+		}
+	}()
+	return handler(ctx, payload)
+}
+
 func (w *worker) execute(task *Run) {
 	if task.WorkerID == "" {
 		fmt.Fprintf(os.Stderr, "tako-worker: claim failed for run %s: claim response is missing its ownership identifier\n", task.ID)
@@ -667,7 +681,7 @@ func (w *worker) execute(task *Run) {
 	})
 	defer close(hbStop)
 
-	err := reg.handler(ctx, task.Payload)
+	err := invokeHandler(reg.handler, ctx, task.Payload)
 	// Never fail, retry, or complete a run this attempt no longer owns.
 	if lost.Load() || isStaleOwner(err) {
 		stopped(task.ID)

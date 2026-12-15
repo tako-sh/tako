@@ -26,22 +26,6 @@ func TestSecretStoreInjectAndGet(t *testing.T) {
 	}
 }
 
-func TestSecretStoreAll(t *testing.T) {
-	s := NewSecretStore()
-	s.Inject(map[string]string{"A": "1", "B": "2"})
-
-	all := s.All()
-	if len(all) != 2 {
-		t.Fatalf("All() returned %d entries, want 2", len(all))
-	}
-
-	// Verify it's a copy — modifying the returned map shouldn't affect the store
-	all["A"] = "modified"
-	if got := s.Get("A"); got != "1" {
-		t.Errorf("store was modified through All() return value")
-	}
-}
-
 func TestSecretStoreString(t *testing.T) {
 	s := NewSecretStore()
 	s.Inject(map[string]string{"KEY": "value"})
@@ -211,5 +195,13 @@ func TestBootstrapFromRuntimePrefersFdOverEnv(t *testing.T) {
 	}
 	if got := os.Getenv(BootstrapDataEnv); got != "" {
 		t.Errorf("%s still set after fd bootstrap won: %q", BootstrapDataEnv, got)
+	}
+}
+
+func TestInvalidBootstrapReturnsNoPartialSecrets(t *testing.T) {
+	for _, data := range []string{`{"token":"private",`, `{"token":"private","secrets":false}`} {
+		if b, err := parseBootstrap([]byte(data)); b != nil || err == nil {
+			t.Fatal("expected a malformed envelope to fail without returning data")
+		}
 	}
 }

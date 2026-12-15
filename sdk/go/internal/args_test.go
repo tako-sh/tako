@@ -61,11 +61,6 @@ func TestParseConfigDefaults(t *testing.T) {
 	if cfg.Host != "0.0.0.0" {
 		t.Errorf("Host = %q, want %q", cfg.Host, "0.0.0.0")
 	}
-}
-
-func TestParseConfigDevMode(t *testing.T) {
-	cfg := ParseConfigFrom(func(string) string { return "" }, nil)
-
 	if cfg.InstanceID != "" {
 		t.Errorf("InstanceID should be empty in dev mode, got %q", cfg.InstanceID)
 	}

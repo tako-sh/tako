@@ -1,14 +1,10 @@
 package internal
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"os"
 	"time"
 )
@@ -45,27 +41,9 @@ func publishStoreInvalidation(ctx context.Context, name string, params json.RawM
 	// reads and writes, not just while connecting. Publication is attempted once.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", socketPath)
+	line, err := SocketRequest(ctx, socketPath, body, maxInternalBodyBytes)
 	if err != nil {
-		return fmt.Errorf("tako: connect store invalidation socket: %w", err)
-	}
-	defer conn.Close()
-	deadline, _ := ctx.Deadline()
-	if err := conn.SetDeadline(deadline); err != nil {
-		return fmt.Errorf("tako: set store invalidation deadline: %w", err)
-	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-	if _, err := io.Copy(conn, bytes.NewReader(append(body, '\n'))); err != nil {
-		return storeSocketError(ctx, "write store invalidation", err)
-	}
-	reader := bufio.NewReader(io.LimitReader(conn, maxInternalBodyBytes+1))
-	line, err := reader.ReadBytes('\n')
-	if err != nil || len(line) > maxInternalBodyBytes {
-		if err == nil {
-			err = errors.New("response exceeds limit")
-		}
-		return storeSocketError(ctx, "read store invalidation response", err)
+		return fmt.Errorf("tako: store invalidation: %w", err)
 	}
 	var response struct {
 		Status string `json:"status"`
@@ -80,11 +58,4 @@ func publishStoreInvalidation(ctx context.Context, name string, params json.RawM
 		return &ServerError{Code: response.Code, Message: "store invalidation failed"}
 	}
 	return nil
-}
-
-func storeSocketError(ctx context.Context, operation string, err error) error {
-	if ctx.Err() != nil {
-		return fmt.Errorf("tako: %s: %w", operation, ctx.Err())
-	}
-	return fmt.Errorf("tako: %s: %w", operation, err)
 }

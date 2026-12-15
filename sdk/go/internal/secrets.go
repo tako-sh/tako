@@ -73,9 +73,9 @@ func readContainerBootstrap(readFile func(string) ([]byte, error)) *Bootstrap {
 			fmt.Fprintf(os.Stderr, "tako: failed to read mounted bootstrap: %v\n", err)
 			os.Exit(1)
 		}
-		return parseBootstrap(payload, bootstrapMount)
+		return mustParseBootstrap(payload, bootstrapMount)
 	}
-	return parseBootstrap([]byte(data), BootstrapDataEnv)
+	return mustParseBootstrap([]byte(data), BootstrapDataEnv)
 }
 
 func clearBootstrapEnv() {
@@ -113,19 +113,28 @@ func bootstrapFromFd(fd int) *Bootstrap {
 		os.Exit(1)
 	}
 
-	return parseBootstrap(data, fmt.Sprintf("fd %d", fd))
+	return mustParseBootstrap(data, fmt.Sprintf("fd %d", fd))
 }
 
-func parseBootstrap(data []byte, source string) *Bootstrap {
+func mustParseBootstrap(data []byte, source string) *Bootstrap {
+	b, err := parseBootstrap(data)
+	if err != nil {
+		// Decoder diagnostics can include bytes from the secret envelope.
+		fmt.Fprintf(os.Stderr, "tako: invalid bootstrap JSON from %s\n", source)
+		os.Exit(1)
+	}
+	return b
+}
+
+func parseBootstrap(data []byte) (*Bootstrap, error) {
 	var b Bootstrap
 	if err := json.Unmarshal(data, &b); err != nil {
-		fmt.Fprintf(os.Stderr, "tako: invalid bootstrap JSON from %s: %v\n", source, err)
-		os.Exit(1)
+		return nil, err
 	}
 	if b.Secrets == nil {
 		b.Secrets = map[string]string{}
 	}
-	return &b
+	return &b, nil
 }
 
 // SecretStore is a thread-safe store for Tako-managed secrets.
@@ -147,17 +156,6 @@ func (s *SecretStore) Get(name string) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.secrets[name]
-}
-
-// All returns a copy of all secrets.
-func (s *SecretStore) All() map[string]string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make(map[string]string, len(s.secrets))
-	for k, v := range s.secrets {
-		out[k] = v
-	}
-	return out
 }
 
 // Inject replaces all secrets with the given map.
