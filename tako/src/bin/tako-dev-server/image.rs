@@ -128,12 +128,7 @@ async fn load_image_source(
 ) -> Result<ImageSourceBytes, ImageError> {
     match source {
         ImageSource::LocalPath(path) => {
-            fetch::local(
-                &format!("http://127.0.0.1:{upstream_port}{path}"),
-                host,
-                limits,
-            )
-            .await
+            fetch::local(([127, 0, 0, 1], upstream_port).into(), path, host, limits).await
         }
         ImageSource::RemoteUrl(url) => fetch::remote(url, limits).await,
     }

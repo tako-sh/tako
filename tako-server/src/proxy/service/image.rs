@@ -271,7 +271,6 @@ impl TakoProxy {
             _ => return Err(ImageError::TransformFailed),
         };
         let endpoint = backend.endpoint().ok_or(ImageError::TransformFailed)?;
-        let url = format!("http://{endpoint}{path}");
         let internal_host = internal_app_host_for_app_id(app_name);
         let host = if host.is_empty() {
             internal_host.as_str()
@@ -279,7 +278,9 @@ impl TakoProxy {
             host
         };
         backend.request_started();
-        let result = fetch::local(&url, host, limits).await.map(Into::into);
+        let result = fetch::local(endpoint, path, host, limits)
+            .await
+            .map(Into::into);
         backend.request_finished();
         result
     }

@@ -12,44 +12,58 @@ pub struct ImageSourceBytes {
 }
 
 pub async fn remote(url: &str, limits: &TransformLimits) -> Result<ImageSourceBytes, ImageError> {
-    let parsed = Url::parse(url).map_err(|_| ImageError::InvalidSource)?;
-    let client = match parsed.host().ok_or(ImageError::InvalidSource)? {
-        url::Host::Domain(host) => {
-            let port = parsed
-                .port_or_known_default()
-                .ok_or(ImageError::InvalidSource)?;
-            let addrs = resolve_remote_addrs(host, port).await?;
-            image_http_client_builder()
-                .resolve_to_addrs(host, &addrs)
-                .build()
-                .map_err(|_| ImageError::TransformFailed)?
-        }
-        url::Host::Ipv4(ip) if !ip_is_private_or_local(ip.into()) => image_http_client().clone(),
-        url::Host::Ipv6(ip) if !ip_is_private_or_local(ip.into()) => image_http_client().clone(),
-        _ => return Err(ImageError::InvalidSource),
+    let parsed = crate::source::parse_remote_url(url)?;
+    let client = if let Some(host) = parsed.domain() {
+        let port = parsed
+            .port_or_known_default()
+            .ok_or(ImageError::InvalidSource)?;
+        let addrs = resolve_remote_addrs(host, port).await?;
+        image_http_client_builder()
+            .resolve_to_addrs(host, &addrs)
+            .build()
+            .map_err(|_| ImageError::TransformFailed)?
+    } else {
+        // Literal IPs were already checked by parse_remote_url.
+        image_http_client().clone()
     };
-    fetch_image_source(&client, url, None, limits).await
+    fetch_image_source(client.get(parsed), limits).await
 }
 
-/// Only the caller's selected local app may use a loopback upstream.
+/// HTTP is confined to the selected app's loopback listener on this path.
+/// Set the path and query separately so they cannot change the authority.
+fn local_url(endpoint: SocketAddr, path: &str) -> Result<Url, ImageError> {
+    if !endpoint.ip().is_loopback() || endpoint.port() == 0 || !path.starts_with('/') {
+        return Err(ImageError::InvalidSource);
+    }
+    let mut url = Url::parse("http://127.0.0.1/").expect("valid loopback URL");
+    url.set_ip_host(endpoint.ip())
+        .map_err(|_| ImageError::InvalidSource)?;
+    url.set_port(Some(endpoint.port()))
+        .map_err(|_| ImageError::InvalidSource)?;
+    let (path, query) = path
+        .split_once('?')
+        .map_or((path, None), |(path, query)| (path, Some(query)));
+    url.set_path(path);
+    url.set_query(query);
+    Ok(url)
+}
+
 pub async fn local(
-    url: &str,
+    endpoint: SocketAddr,
+    path: &str,
     host: &str,
     limits: &TransformLimits,
 ) -> Result<ImageSourceBytes, ImageError> {
-    fetch_image_source(image_http_client(), url, Some(host), limits).await
+    let request = image_http_client()
+        .get(local_url(endpoint, path)?)
+        .header("Host", host);
+    fetch_image_source(request, limits).await
 }
 
 async fn fetch_image_source(
-    client: &Client,
-    url: &str,
-    host_header: Option<&str>,
+    request: reqwest::RequestBuilder,
     limits: &TransformLimits,
 ) -> Result<ImageSourceBytes, ImageError> {
-    let mut request = client.get(url);
-    if let Some(host) = host_header {
-        request = request.header("Host", host);
-    }
     let mut response = request
         .send()
         .await
@@ -184,6 +198,54 @@ pub fn image_etag(bytes: &[u8], content_type: &str) -> String {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn local_fetch_keeps_the_app_endpoint_and_forwards_the_host_and_query() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let path = "//other.example/a%20b.png?q=a%2Fb&v=1";
+        let app = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            assert_eq!(
+                lines.next_line().await.unwrap().unwrap(),
+                format!("GET {path} HTTP/1.1")
+            );
+            let mut found_host = false;
+            while let Some(header) = lines.next_line().await.unwrap() {
+                if header.is_empty() {
+                    break;
+                }
+                found_host |= header.eq_ignore_ascii_case("host: app.example");
+            }
+            assert!(found_host);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nimg")
+                .await
+                .unwrap();
+        });
+        let image = local(addr, path, "app.example", &TransformLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(image.bytes, b"img");
+        app.await.unwrap();
+    }
+
+    #[test]
+    fn local_fetch_rejects_non_loopback_endpoints_and_absolute_urls() {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 47831));
+        for (endpoint, path) in [
+            (addr, "https://other.example/img"),
+            ("192.0.2.1:80".parse().unwrap(), "/img"),
+            ("127.0.0.1:0".parse().unwrap(), "/img"),
+        ] {
+            assert_eq!(local_url(endpoint, path), Err(ImageError::InvalidSource));
+        }
+    }
+
     #[test]
     fn image_errors_map_to_public_safe_status_codes() {
         assert_eq!(image_error_status(&ImageError::InvalidSignature), 403);
@@ -257,11 +319,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn private_literals_are_rejected_before_connecting() {
+    async fn invalid_remote_sources_are_rejected_before_connecting() {
         for url in [
-            "http://127.0.0.1/",
-            "http://[::1]/",
-            "http://[::ffff:127.0.0.1]/",
+            "https://127.0.0.1/",
+            "https://[::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://user:pass@93.184.216.34/",
+            "ftp://93.184.216.34/",
         ] {
             assert!(matches!(
                 remote(url, &TransformLimits::default()).await,
