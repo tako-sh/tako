@@ -96,14 +96,15 @@ The [reproduction guide](benchmarks/runtime/README.md) describes the harness. [R
 
 ### Rust launcher and scale to zero
 
-The [dedicated launcher study](benchmarks/runtime/launcher/README.md) at
-d854a51f measured new rootless tasks on a shared x86-64 Linux 6.18.64 host.
+The [dedicated launcher study](benchmarks/runtime/launcher/README.md) based
+on master at `d854a51f` measured new rootless tasks on a shared x86-64 Linux 6.18.64 host.
 A single resident Rust launcher beat crun 1.31 by over 3× at median prepared
 PID handoff. From task preparation through a successful response the median
 speedups were 2.22× for Rust, 1.83× for Go and 1.53× for the **Go SDK app**
 including authenticated HTTP readiness. These are warm-image cgroupfs
 measurements without the production bridge, systemd scopes or proxy. The
-experiment has no production selection path.
+[installed runtime](tako-run/README.md) uses a separate service plan. Its
+end-to-end measurements include the published TCP port and task network.
 
 Each latency cell is **p50 / p95 / p99 in milliseconds**, nearest rank,
 1,000 starts per path and workload. The study includes raw samples, repeat

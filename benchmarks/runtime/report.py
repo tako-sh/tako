@@ -23,7 +23,7 @@ def summarize(path):
             row = json.loads(line)
             if completed:
                 raise ValueError("unexpected rows after launch teardown")
-            if "idle_launcher_pss_kib" in row:
+            if "idle_launcher_pss_kib" in row or row.get("service_teardown") is True:
                 completed = True
             if "engines" in row and "samples" in row:
                 if expected is not None:

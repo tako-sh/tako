@@ -7,6 +7,7 @@ on:
       - benchmarks/runtime/**
       - tako-run/**
       - tako-oci/src/**
+      - tako-oci/tests/**
       - .github/workflows/runtime-benchmark.yml
       - tako-server/src/proxy/server/runtime_benchmark.rs
 
@@ -37,7 +38,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends nasm libseccomp-dev
           cargo build --locked --release --manifest-path tako-run/Cargo.toml
           cargo build --locked -p tako-server --bin tako-server
-      - name: Exercise the opt-in runtime on a fresh deployment
+      - name: Install the opt-in runtime on a fresh deployment
         run: |
           set -euo pipefail
           export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"
@@ -50,9 +51,22 @@ jobs:
           export PATH="/usr/local/libexec/tako/userns:$PATH"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-          trap 'tako-server runtime-ctl reset; systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service' EXIT
+          echo "/usr/local/libexec/tako/userns" >> "$GITHUB_PATH"
+          for name in TAKO_TEST_RUNTIME_DATA TAKO_DATA_DIR XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; do
+            echo "$name=${!name}" >> "$GITHUB_ENV"
+          done
           tako-server runtime-ctl check
           systemctl --user show tako-runtime.service -p Environment --value | grep -qw 'TAKO_OCI_RUNTIME=tako-run'
+      - name: Compare installed launch and authenticated SDK readiness
+        run: |
+          set -euo pipefail
+          uname -a
+          crun --version
+          go version
+          benchmarks/runtime/launcher/installed.sh
+      - name: Exercise workers, jobs, services and exec
+        run: |
+          set -euo pipefail
           cargo test -p tako-compose --locked --test detached --test runtime -- --ignored --test-threads=1
           pgrep -u "$USER" -x tako-run
           cargo test -p tako-compose --locked --lib -- --ignored --test-threads=1
@@ -60,6 +74,20 @@ jobs:
           cargo test -p tako-server --locked --bin tako-server tests::compose_scaling -- --ignored --test-threads=1
           cargo test -p tako-server --locked --bin tako-server tests::compose_sdk -- --ignored --test-threads=1
           cargo test -p tako-cli --locked --bin tako-dev-server tests::compose -- --ignored --test-threads=1
+      - name: Stop test services
+        if: always()
+        run: |
+          if [[ -n "${TAKO_TEST_RUNTIME_DATA:-}" ]]; then
+            tako-server runtime-ctl reset
+            systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service
+          fi
+      - name: Keep installed service measurements
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: installed-sdk
+          path: ${{ runner.temp }}/installed-sdk/service.jsonl
+          if-no-files-found: warn
       - name: Show runtime errors
         if: failure()
         run: journalctl --user -u tako-runtime -u tako-runtime-anchor -u tako-runtime-network --no-pager -n 100
@@ -100,7 +128,7 @@ jobs:
           cargo fmt --check
           cargo test --release --locked
           cargo build --release --locked
-      - name: Check the experimental Rust launcher and recorded samples
+      - name: Check tako-run and recorded samples
         working-directory: tako-run
         run: |
           set -euo pipefail
@@ -108,7 +136,7 @@ jobs:
           sudo apt-get install -y libseccomp-dev python3-z3
           cargo fmt --check
           rustfmt --edition 2024 --check ../benchmarks/runtime/launcher/probe.rs
-          cargo test --release --locked
+          cargo test --release --locked --all-features
           cargo build --release --locked --message-format=json | /usr/bin/python3 -B filter_equivalence.py
           cd ../benchmarks/runtime/launcher
           python3 -B -m unittest test_compare

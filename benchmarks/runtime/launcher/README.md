@@ -1,9 +1,9 @@
-# Can a dedicated Rust launcher make Tako wake three times faster?
+# Measuring Tako runtime startup
 
-**Keep crun in production.** This experiment lives outside the server workspace.
-There is no runtime switch, installer change, fallback or new production
-protocol. Only run it on disposable hosts with the trusted fixtures below.
-It cannot safely replace crun for general Tako deployments.
+These controlled measurements informed the design of [tako-run](../../../tako-run/README.md).
+They use a synthetic fixture plan and an isolated controller. The installed
+runtime uses Tako's own service plans. Its default build excludes the
+fixture commands. Use only the trusted fixtures on a disposable host.
 
 ## Results
 
@@ -88,7 +88,7 @@ repeat, wake-to-HTTP p99 was 20.581 ms with the compact filter, 16.695 ms
 with the original filter and 26.281 ms with crun. For that same workload
 the fresh Rust CLI reached 18.406 ms. Do not infer a reliable tail win
 from a single series. Benchmark burst arrivals and compare both filters
-before adopting custom BPF.
+when evaluating tail latency.
 
 ## What the clocks include
 
@@ -179,7 +179,7 @@ sets and interprets the emitted prefix over every comparison partition,
 including the out-of-range and mismatched architecture cases. On the tested
 x86-64 build the programs were 116 and 315 instructions.
 
-[The equivalence check](filter_equivalence.py) independently decodes both
+[The equivalence check](../../../tako-run/filter_equivalence.py) independently decodes both
 complete programs. It asks Z3 whether any 64-byte seccomp input can produce
 different return values, including errno bits, across the two programs.
 The solver found no counterexample on the measured x86-64 build. Unsupported
@@ -188,31 +188,27 @@ depends on the instruction model and the policy translation shared by both
 variants. It does not validate the policy itself, the kernel JIT, crun's own
 compiler or untested architectures.
 
-## Workflow coverage and release requirements
+## Workflow coverage
 
-The production owners and capabilities are described in [RUNTIME.md](../../../RUNTIME.md).
-The following checks exercise kernel behavior for the prototype. The
-production Compose and runtime tests still target crun.
-
-| Workflow | Exercised here | Required before rollout |
+| Workflow | Controlled fixture | Installed service |
 | --- | --- | --- |
-| HTTP and scale to zero | New process, mounts, cgroup and network per request, peer or SDK authentication, HTTP response, graceful stop and teardown | Route through the real proxy and SDK listeners. Coalesce concurrent cold hits, test cancellations, idle eviction, restarts and tail latency under load. |
-| Compose and replicas | Two concurrent generations, writable upper layers, a persistent directory handed to a replacement after forced death, peer continuity and a one-PID limit | Render all supported specs, exercise health dependencies, rolling update and rollback, volume ownership, bridge aliases, published ports, DNS and egress with Netavark/Aardvark. |
-| Workers and logs | Detached non-HTTP process, inherited FD and environment checks, socket, read-only secret, data writes, FIFO output and exit 42 | Test production log rotation and backpressure, SDK relays, wait observers, restart policy and shutdown during deployments. |
-| Hooks and completed jobs | Success and nonzero results, interrupted recorder, single-use claim and ambiguous-result refusal, mapped non-root IDs | Run transient systemd jobs and verify durable result adoption across supervisor crashes, full release rollback and host reboot. |
-| Exec and health commands | Generation and PID validation, pidfd namespace entry, same confinement, stdin/stdout, cancellation and wrong-target refusal | Exercise the real task API, streamed I/O, deadlines, concurrent stop and helper crashes. |
-| Recovery and isolation | Kill the resident launcher, reopen the live init, reject stale start ticks and invalid plans, missing programs, symlink mounts, disallowed syscalls and descriptor leaks | Audit namespace and mount races, process identity, filter equivalence and cleanup under faults on amd64 and arm64. Verify quarantine, leases and mixed-engine adoption with real service restarts. |
+| HTTP | Fresh process, mounts, cgroup and network for each request, SDK token and body validation | Import the Go SDK image, publish a loopback port, probe through the network broker and verify the page |
+| Compose and replicas | Two concurrent generations, writable overlays, replacement with persistent data and a one-PID limit | Run the Compose runtime, project, scaling, SDK and dev-server integration suites |
+| Workers and logs | Detached worker, FIFO, secret, data writes and exit 42 | Use the service's detached task, log and observer paths |
+| Hooks | Nonzero results, interrupted recorder, single-use claim and mapped non-root IDs | Use a transient systemd job with an independent exit recorder |
+| Exec and health | Pinned generation, cancellation and wrong-target refusal | Run service exec and health commands under the same process policy |
+| Recovery | Kill the launcher, check stale ticks, invalid plans, symlink mounts and rejected syscalls | Restart the supervisor during a live SDK warmup and verify PID, start tick and authenticated response |
 
-The private plan deliberately has a smaller contract than
-[tako-oci](../../../tako-oci/src/spec.rs). It requires absolute executable
-paths, explicit numeric identities and positive resource limits. It drops
-all groups and capabilities and requires pre-existing mount targets.
-Production supports additional process/limit variants, group retention,
-selected root capabilities, approved bind targets, tmpfs, named volumes,
-image user lookup and runtime-generated files. These need a reviewed
-adapter from the existing validated spec. Silently omitting a requested
-feature or switching engines after a launch failure is unsafe. Keep
-production on crun until every workflow passes on clean deployment hosts.
+The [installed comparator](installed.sh) runs only on a disposable Actions
+VM. It alternates four blocks in crun, tako-run, tako-run, crun order with
+a fresh supervisor for each block. It excludes image import, four warmups
+per block, deliberate restart and teardown from the startup measurements.
+Each measured sample creates a new task. Prepare includes image resolution,
+network setup, overlay, plan and port lookup. Launch covers the start RPC.
+Ready ends after a valid authenticated response from PID 1. HTTP additionally
+includes the first verified public page. Wake clocks start before create.
+The probe connects directly to the published TCP port. These clocks exclude
+external routing, TLS and the proxy's own readiness scheduling.
 
 ## Reproduce
 
@@ -231,7 +227,7 @@ From the checkout root run the following in Bash.
 ```bash
 set -euo pipefail
 out=$(mktemp -d)
-cd benchmarks/runtime/launcher
+cd tako-run
 export TAKO_BENCH_CRUN=$(command -v crun)
 "$TAKO_BENCH_CRUN" --version
 uname -a
@@ -239,8 +235,9 @@ lscpu
 rustc --version
 go version
 cargo fmt --check
-cargo test --release --locked
-cargo build --release --locked --message-format=json | python3 -B filter_equivalence.py
+cargo test --release --locked --all-features
+cargo build --release --locked --features fixtures --message-format=json | python3 -B filter_equivalence.py
+cd ../benchmarks/runtime/launcher
 rustc --edition 2024 -O -C target-feature=+crt-static -C panic=abort probe.rs -o "$out/probe"
 for app in go rust job; do
   "../workloads/build-$app.sh" "$out"

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Run only on a disposable Actions VM. This restarts the user's runtime
+# service and deliberately checks live process adoption between measurements.
+set -euo pipefail
+test "${GITHUB_ACTIONS:-}" = true
+test "$(id -u)" != 0
+out="$RUNNER_TEMP/installed-sdk"
+mkdir -m 700 "$out"
+export TAKO_MEASURE_DIR=$out
+export TAKO_MEASURE_COUNT=64
+bench=benchmarks/runtime/launcher
+"$bench/build-sdk.sh" "$out"
+cargo test --locked -p tako-oci --test installed --no-run
+config="$XDG_RUNTIME_DIR/systemd/user/tako-runtime.service.d"
+mkdir -p "$config"
+override="$config/zz-tako-run-test.conf"
+( set -C; : > "$override" )
+restore() {
+  unlink "$override"
+  systemctl --user daemon-reload
+  systemctl --user restart tako-runtime.service
+}
+trap restore EXIT
+data="$out/service.jsonl"
+printf '{"manifest":"%s","config":"%s","workload":"installed-sdk","samples":%d,"warmups":8,"engines":["crun","tako-run"]}\n' \
+  "$(jq -er '.manifests[0].digest' "$out/sdk-oci/index.json")" "$(cat "$out/sdk-config-id")" "$((2 * TAKO_MEASURE_COUNT))" > "$data"
+# ABBA blocks balance order, with a fresh supervisor for every block.
+# Import and restart the supervisor outside the measured interval.
+for block in crun:0 tako-run:0 "tako-run:$TAKO_MEASURE_COUNT" "crun:$TAKO_MEASURE_COUNT"; do
+  export TAKO_MEASURE_ENGINE=${block%:*}
+  export TAKO_MEASURE_OFFSET=${block#*:}
+  printf '[Service]\nEnvironment=TAKO_OCI_RUNTIME=%s\n' "$TAKO_MEASURE_ENGINE" > "$override"
+  systemctl --user daemon-reload
+  systemctl --user restart tako-runtime.service
+  cargo test -p tako-oci --locked --test installed -- --ignored --exact installed_sdk
+done
+restore
+trap - EXIT
+echo '{"service_teardown":true}' >> "$data"
+python3 -B benchmarks/runtime/report.py "$data"

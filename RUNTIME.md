@@ -2,11 +2,17 @@
 
 Tako builds on the client or in CI. On Linux, the server sends verified
 image references and service settings to the [Tako OCI service](tako-oci/src/daemon.rs).
-The service constructs the bundle and invokes crun directly. An HTTP
+The service constructs the bundle and invokes crun directly by default. An HTTP
 application is a one-service deployment. A worker uses the same image with
 its own command and lifetime. Compose adds service dependencies, replicas,
 aliases, update order and persistent volume names. Local development and
 `tako preview` keep their existing tools.
+
+The optional [tako-run backend](tako-run/README.md) consumes the same
+resolved process, resource and mount policy. It launches tasks in a delegated
+subtree under the anchor. The installer continues to select crun. The
+descriptions below follow that default path. See the runtime guide for
+host requirements, bootstrapping, live adoption and rollback.
 
 ## Who owns a running application
 

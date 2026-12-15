@@ -16,7 +16,8 @@ and the two loopback test ports must be exclusive to this experiment.
 For the separate [Tako Rust launcher experiment](launcher/README.md), use
 its delegated scope, workload checks and interleaved crun comparator. Its
 results include task preparation and a Go SDK application with authenticated
-readiness. The production service continues to invoke crun.
+readiness. The service defaults to crun. See [tako-run](../../tako-run/README.md)
+for the opt-in runtime and installed measurements.
 
 ## Launch and memory
 
