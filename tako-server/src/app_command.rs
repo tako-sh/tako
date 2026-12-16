@@ -33,6 +33,10 @@ pub(crate) struct ReleaseManifest {
     pub environment: String,
     #[serde(default)]
     pub version: String,
+    /// An explicit installer for an operator-supplied image. Empty disables
+    /// installation, while omission honors the image's install label.
+    #[serde(default)]
+    pub install: Option<Vec<String>>,
     #[serde(default)]
     pub hook: Option<Vec<String>>,
     #[serde(default)]
@@ -115,6 +119,7 @@ pub(crate) fn load_release_manifest(release_dir: &Path) -> Result<ReleaseManifes
             if manifest.container_image_id.is_some()
                 || manifest.container_image.is_some()
                 || manifest.public_dir.is_some()
+                || manifest.install.is_some()
                 || manifest.hook.is_some()
                 || !manifest.workers.is_empty()
                 || !manifest.server_workers.is_empty()
@@ -147,6 +152,11 @@ impl ReleaseManifest {
             && (!self.workers.is_empty() || !self.server_workers.is_empty())
         {
             return Err("Workflow workers require an SDK image".into());
+        }
+        if let Some(command) = &self.install
+            && !command.is_empty()
+        {
+            validate_argv(command).map_err(|error| format!("Invalid image install: {error}"))?;
         }
         if let Some(command) = &self.hook {
             validate_argv(command).map_err(|error| format!("Invalid image hook: {error}"))?;

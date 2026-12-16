@@ -20,3 +20,7 @@ dev = ["vite", "dev"]
 
 [tanstack-start.bun]
 dev = ["bun", "--bun", "./node_modules/.bin/vite", "dev"]
+
+# withTako() generates this entry alongside the standalone Next.js build.
+[nextjs]
+main = ".next/tako-entry.mjs"

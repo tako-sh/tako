@@ -38,7 +38,7 @@ fn path_ok(value: &str) -> bool {
             .all(|part| !matches!(part, "" | "." | ".."))
 }
 
-fn approved(source: &Path, dest: &str, ro: bool) -> bool {
+fn approved(source: &Path, dest: &str, ro: bool, cache_owner: Option<(u32, u32)>) -> bool {
     if !source.to_str().is_some_and(path_ok) {
         return false;
     }
@@ -58,9 +58,23 @@ fn approved(source: &Path, dest: &str, ro: bool) -> bool {
     let Some(home) = env::var_os("HOME") else {
         return false;
     };
-    if let Ok(suffix) =
-        source.strip_prefix(Path::new(&home).join(".local/share/tako-runtime/volumes"))
-    {
+    let private = Path::new(&home).join(".local/share/tako-runtime");
+    if let Ok(suffix) = source.strip_prefix(private.join("install-cache")) {
+        // Only the per-identity leaf is writable. Keep the scope directory,
+        // other users' downloads and the prepared overlays out of the job.
+        let Some((uid, gid)) = cache_owner else {
+            return false;
+        };
+        let mut parts = suffix.iter().filter_map(|part| part.to_str());
+        return dest == "/tako/cache"
+            && !ro
+            && parts.next().is_some_and(crate::managed::valid_id)
+            && parts
+                .next()
+                .is_some_and(|owner| owner == format!("{uid}-{gid}"))
+            && parts.next().is_none();
+    }
+    if let Ok(suffix) = source.strip_prefix(private.join("volumes")) {
         return suffix.iter().count() == 2 && suffix.ends_with("_data");
     }
     let root = env::var_os("TAKO_DATA_DIR").unwrap_or_else(|| "/opt/tako".into());
@@ -76,7 +90,7 @@ fn approved(source: &Path, dest: &str, ro: bool) -> bool {
     }
 }
 
-pub fn validate(mounts: &[Volume]) -> std::io::Result<()> {
+pub fn validate(mounts: &[Volume], job_owner: Option<(u32, u32)>) -> std::io::Result<()> {
     let invalid = || Error::other("invalid service mount");
     if mounts.len() < 3 || mounts.len() > 1024 {
         return Err(invalid());
@@ -102,6 +116,9 @@ pub fn validate(mounts: &[Volume]) -> std::io::Result<()> {
         {
             return Err(invalid());
         }
+        // The first three mounts are fixed system files. Installation
+        // jobs have exactly one additional mount and no other app data.
+        let cache_owner = job_owner.filter(|_| i == 3 && mounts.len() == 4);
         let has = |s: &str| m.options.iter().any(|key| key == s);
         if !has("nodev") || !has("nosuid") {
             return Err(invalid());
@@ -116,7 +133,7 @@ pub fn validate(mounts: &[Volume]) -> std::io::Result<()> {
                             "bind" | "ro" | "rw" | "nosuid" | "nodev" | "noexec"
                         )
                     })
-                    && approved(&m.source, &m.destination, has("ro")) => {}
+                    && approved(&m.source, &m.destination, has("ro"), cache_owner) => {}
             "tmpfs"
                 if m.source == Path::new("tmpfs")
                     && m.options.iter().all(|o| {

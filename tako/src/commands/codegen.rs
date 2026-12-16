@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::build::{self, PresetGroup, detect_build_adapter};
+use crate::build::{self, PresetGroup, resolve_local_build_adapter};
 use crate::commands::project_context;
 use crate::config::TakoToml;
 use crate::output;
@@ -27,17 +27,7 @@ pub fn run(
         return Ok(());
     }
 
-    let adapter = if let Some(runtime) = tako_config
-        .runtime
-        .as_deref()
-        .map(str::trim)
-        .filter(|v: &&str| !v.is_empty())
-    {
-        build::BuildAdapter::from_id(runtime).unwrap_or(detect_build_adapter(&ctx.project_dir))
-    } else {
-        detect_build_adapter(&ctx.project_dir)
-    };
-
+    let adapter = resolve_local_build_adapter(&ctx.project_dir, &tako_config)?;
     match adapter.preset_group() {
         PresetGroup::Js => {
             let result = build::js::write_generated_files_with_schemas(

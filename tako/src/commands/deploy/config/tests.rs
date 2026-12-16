@@ -147,14 +147,14 @@ fn resolve_build_preset_ref_errors_when_runtime_is_unknown_for_local_alias() {
 }
 
 #[test]
-fn package_json_alone_does_not_select_a_runtime() {
+fn package_json_defaults_to_node_unless_bun_is_detected() {
     let temp = TempDir::new().unwrap();
     std::fs::write(temp.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
     let config = TakoToml::default();
     let preset = resolve_build_preset_ref(temp.path(), &config).unwrap();
     assert_eq!(
         resolve_effective_build_adapter(temp.path(), &config, &preset).unwrap(),
-        BuildAdapter::Unknown
+        BuildAdapter::Node
     );
     std::fs::write(temp.path().join("bun.lock"), "").unwrap();
     assert_eq!(
@@ -178,14 +178,37 @@ fn resolve_build_preset_ref_uses_build_adapter_override_when_preset_is_missing()
 }
 
 #[test]
-fn node_requires_an_explicit_container() {
+fn node_supports_generated_images_and_the_nextjs_preset() {
     let temp = TempDir::new().unwrap();
     let config = TakoToml {
         runtime: Some("node".to_string()),
         ..Default::default()
     };
-    let error = resolve_build_preset_ref(temp.path(), &config).unwrap_err();
-    assert!(error.contains("Dockerfile"));
+    assert_eq!(
+        resolve_build_preset_ref(temp.path(), &config).unwrap(),
+        "node"
+    );
+    std::fs::write(temp.path().join("bun.lock"), "").unwrap();
+    let next = TakoToml::parse("preset='nextjs@abc1234'").unwrap();
+    let preset = resolve_build_preset_ref(temp.path(), &next).unwrap();
+    assert_eq!(preset, "javascript/nextjs@abc1234");
+    assert_eq!(
+        resolve_effective_build_adapter(temp.path(), &next, &preset).unwrap(),
+        BuildAdapter::Node
+    );
+}
+
+#[test]
+fn compiled_requires_bun_after_runtime_detection() {
+    let temp = TempDir::new().unwrap();
+    std::fs::write(temp.path().join("package.json"), "{}").unwrap();
+    let config = TakoToml::parse("compile=true").unwrap();
+    let preset = resolve_build_preset_ref(temp.path(), &config).unwrap();
+    assert!(
+        resolve_effective_build_adapter(temp.path(), &config, &preset)
+            .unwrap_err()
+            .contains("Bun")
+    );
 }
 
 #[test]

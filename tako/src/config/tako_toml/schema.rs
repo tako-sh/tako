@@ -24,6 +24,14 @@ pub struct TakoToml {
     /// Build runtime override used for default preset selection when `preset` is omitted.
     pub runtime: Option<String>,
 
+    /// Numeric suffix of the top-level runtime, e.g. 1.4.5 in bun@1.4.5.
+    #[serde(skip)]
+    pub runtime_version_pin: Option<String>,
+
+    /// Compile a Bun app to a standalone executable instead of shipping source.
+    #[serde(default)]
+    pub compile: bool,
+
     /// Containerfile used for container releases. When set, production releases
     /// use this file instead of a generated Dockerfile.
     pub container: Option<String>,
@@ -39,6 +47,9 @@ pub struct TakoToml {
     /// Custom dev command override (e.g. `["vite", "dev"]`).
     #[serde(default)]
     pub dev: Vec<String>,
+
+    /// Run once inside the image on each server before the release hook.
+    pub install: Option<Install<Vec<String>>>,
 
     /// Production command to start the generated image.
     #[serde(default)]
@@ -90,7 +101,7 @@ pub struct TakoToml {
     pub kv: HashMap<String, DatabaseResourceConfig>,
 
     /// Release hook run on the deploy leader before activation.
-    /// Native releases use a packaged executable or Bun module.
+    /// Generated JavaScript images also accept a module that exports a hook.
     /// Can be overridden per environment via `[envs.<name>].release`.
     pub release: Option<String>,
 
@@ -108,6 +119,37 @@ pub struct TakoToml {
     pub images: ImagesConfig,
 }
 
+/// Omit the field to use the runtime default. An explicit `false` disables it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(untagged, expecting = "expected false or an install command")]
+pub enum Install<T> {
+    #[serde(with = "disabled_install")]
+    #[cfg_attr(test, schemars(schema_with = "disabled_install::schema"))]
+    Disabled,
+    Command(T),
+}
+
+mod disabled_install {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(false)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+        match bool::deserialize(deserializer)? {
+            false => Ok(()),
+            true => Err(serde::de::Error::custom("omit install to use the default")),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({ "const": false })
+    }
+}
+
 /// Build configuration from [build].
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -116,8 +158,20 @@ pub struct BuildConfig {
     /// Build command (e.g. "vinxi build", "bun run build").
     pub run: Option<String>,
 
-    /// Optional pre-build install command (e.g. "bun install").
-    pub install: Option<String>,
+    /// Shell command that installs build dependencies. Set to false to skip installation.
+    pub install: Option<Install<String>>,
+
+    /// Base image for the generated build stage.
+    pub builder_image: Option<String>,
+
+    /// Base image for the generated production stage.
+    pub runtime_image: Option<String>,
+
+    /// Shell command to prepare the builder image before installing dependencies.
+    pub builder_setup: Option<String>,
+
+    /// Shell command to prepare the production image during the build.
+    pub runtime_setup: Option<String>,
 
     /// Working directory for build commands, relative to the project root.
     pub cwd: Option<String>,
@@ -145,9 +199,9 @@ pub struct BuildStage {
     #[serde(default)]
     pub cwd: Option<String>,
 
-    /// Optional preparatory command run before `run`.
+    /// Shell command that installs dependencies before `run`. Set to false to skip it.
     #[serde(default)]
-    pub install: Option<String>,
+    pub install: Option<Install<String>>,
 
     /// Required stage command.
     pub run: String,

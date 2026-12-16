@@ -103,8 +103,9 @@ not instructions. Avoid printing secrets into logs or copying them into reports.
   a Compose HTTP service. Preview uses non-secret production variables by
   default. It skips hosted bindings and release hooks. Stop it with Ctrl+C.
 - Build production images locally or in CI. Tako generates images for Bun,
-  Go and Rust. Use a Dockerfile and explicit dev command for Node.js and
-  Next.js. Registry images and Compose projects are also supported.
+  Node.js, Go and Rust. Use `preset = "nextjs"` with Node.js and `withTako()`
+  for a standalone Next.js build. Dockerfiles, registry images and Compose
+  projects are also supported.
   Production uses Tako's rootless OCI service and tako-run. Local preview and
   Compose development use Docker. An existing Podman installation needs a
   separate migration. Back up volumes and pause writes. For a default
@@ -112,9 +113,18 @@ not instructions. Avoid printing secrets into logs or copying them into reports.
   Other installations can move to a fresh host. Verify routes, workers,
   persistent data and rollback before reopening traffic. See `deployment`
   and `servers`.
-- Generated Bun images compile the app, SDK workers and selected release
-  hook ahead of time. Use the same `--env` and hook path for `tako build`
-  and `tako deploy --image`. Rebuild when the hook changes.
+- Keep the runtime version written by `tako init` (for example,
+  `runtime = "bun@1.4.5"`). Init checks the tool in the selected project
+  directory and falls back to a stable version. Custom `[build]` base images
+  receive the selected toolchain before setup. Local dev uses local tools.
+- Bun and Node.js source images omit `node_modules`. Commit the lockfile.
+  Each server installs production dependencies inside the image on deploy
+  and rollback. Verify registry access before relying on a rollback.
+  Top-level `install` accepts a literal argument array or `false`.
+  `[build].install` accepts a shell command or `false`. Omit both for defaults.
+  Compiled Bun (`compile = true`) and Next.js standalone install at build time.
+- Use the same `--env` and hook path for `tako build` and `tako deploy --image`.
+  Rebuild when the hook or dependency inputs change.
 
 - Read `deployment` and the target environment in `tako.toml`. Check the configured
   servers, production routes, required credentials, and storage bindings.

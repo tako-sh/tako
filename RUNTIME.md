@@ -50,7 +50,7 @@ supervisor is unavailable long enough to fill its pipe.
 
 The private release store deduplicates compressed distribution bytes. The
 upload protocol only advertises reuse from the authorized deployment's
-history. Release-local hard links pin the bytes needed for offline restore.
+history. Release-local hard links pin the bytes needed to restore uploaded images.
 Prepared images and named volumes live under the service account’s
 `~/.local/share/tako-runtime`. Bundled images can be reconstituted from
 retained layers. For registry releases, transient systemd user units run Skopeo as the
@@ -66,6 +66,17 @@ private PID, mount, IPC, UTS, cgroup and network namespaces. Workloads share
 the service account's rootless UID/GID mapping. Isolation also depends on
 the mount allowlist, capability restrictions, seccomp and network policy.
 Do not treat the service account as a tenant login.
+
+For an image with a production install command, a one-shot task runs before
+activation. Only this task mounts a package download cache, scoped to the
+application, environment and container user. The cache expires after 30 days
+of inactivity. The task receives no app secrets, SDK socket or app data.
+On success, the runtime unmounts the task's filesystem and publishes its
+OverlayFS upper directory as an immutable lower layer for the release hook,
+HTTP replicas and workers. Each consumer still has its own writable layer.
+An active installation can be rebuilt if it disappears. Rollback runs the
+installation again, so a cold cache can require package registry access.
+Retained releases alone do not keep installed dependencies on disk.
 
 Netavark configures private bridges and nftables rules. Aardvark provides
 service discovery. Each leased IPv4 address determines a locally administered

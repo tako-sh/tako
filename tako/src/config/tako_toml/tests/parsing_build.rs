@@ -198,7 +198,7 @@ run = "bun run build"
         BuildStage {
             name: Some("frontend-assets".to_string()),
             cwd: Some("frontend".to_string()),
-            install: Some("bun install".to_string()),
+            install: Some(Install::Command("bun install".to_string())),
             run: "bun run build".to_string(),
             exclude: Vec::new(),
         }
@@ -419,4 +419,66 @@ preset = "bun"
 "#;
     let err = TakoToml::parse(build_preset).unwrap_err();
     assert!(err.to_string().contains("Unknown key 'build.preset'"));
+}
+
+#[test]
+fn image_and_install_settings_distinguish_defaults_from_false() {
+    let defaults = TakoToml::parse("runtime = 'bun'").unwrap();
+    assert!(!defaults.compile);
+    assert_eq!(defaults.install, None);
+    assert_eq!(defaults.build.install, None);
+
+    let compiled = TakoToml::parse("runtime = 'bun'\ncompile = true\ninstall = false").unwrap();
+    assert!(compiled.compile);
+    assert_eq!(compiled.install, Some(Install::Disabled));
+
+    let app = TakoToml::parse(
+        r#"
+runtime = "node"
+install = ["pnpm", "install", "--prod", "--frozen-lockfile"]
+[build]
+install = false
+builder_image = "registry.example.org:5000/tools/node:24"
+runtime_image = "node:24-slim"
+builder_setup = "corepack enable"
+runtime_setup = "npm i -g pnpm@10"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        app.install,
+        Some(Install::Command(vec![
+            "pnpm".into(),
+            "install".into(),
+            "--prod".into(),
+            "--frozen-lockfile".into()
+        ]))
+    );
+    assert_eq!(app.build.install, Some(Install::Disabled));
+    assert_eq!(
+        app.build.builder_image.as_deref(),
+        Some("registry.example.org:5000/tools/node:24")
+    );
+    assert_eq!(app.build.runtime_image.as_deref(), Some("node:24-slim"));
+    assert_eq!(app.build.builder_setup.as_deref(), Some("corepack enable"));
+    assert_eq!(app.build.runtime_setup.as_deref(), Some("npm i -g pnpm@10"));
+    let serialized = toml::to_string(&app.build).unwrap();
+    assert!(serialized.contains("install = false"));
+    assert_eq!(
+        toml::from_str::<BuildConfig>(&serialized).unwrap(),
+        app.build
+    );
+
+    let staged = TakoToml::parse(
+        r#"
+[build]
+builder_image = "node:24"
+
+[[build_stages]]
+install = false
+run = "npm run build"
+"#,
+    )
+    .unwrap();
+    assert_eq!(staged.build_stages[0].install, Some(Install::Disabled));
 }

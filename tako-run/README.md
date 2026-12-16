@@ -72,6 +72,12 @@ differs from the one compiled into the binary. Build the server and runtime
 from the same revision. There is no support for arbitrary OCI bundles,
 runtime hooks, host namespace switches or user-supplied filters.
 
+A production dependency installation runs as a foreground job. Its only
+additional mount is the writable download cache at `/tako/cache`. The
+controller selects the application and environment scope. The helper
+checks the cache path against the job’s UID and GID. The installed files
+stay in the overlay used by the [release](../RUNTIME.md).
+
 ## Installation and upgrades
 
 The signed Linux archive contains matching `tako-server` and `tako-run`

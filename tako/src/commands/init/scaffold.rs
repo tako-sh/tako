@@ -77,7 +77,7 @@ pub(super) fn preset_default_main(
     group_presets: &[PresetDefinition],
 ) -> Option<String> {
     match preset_ref {
-        "bun" => {
+        "bun" | "node" => {
             let def = adapter.runtime_def()?;
             def.preset.main
         }
@@ -151,11 +151,15 @@ app_root = "{}"
             .to_string()
     };
     let runtime_line = format!("runtime = \"{runtime}\"");
-    let preset_example = match *runtime {
+    let preset_example = match runtime.split_once('@').map_or(*runtime, |(id, _)| id) {
         "bun" => "tanstack-start",
+        "node" => "nextjs",
         _ => "my-preset",
     };
-    let preset_line = if let Some(preset_ref) = preset_ref {
+    let preset_line = if *preset_ref == Some("nextjs") {
+        "# Wrap your Next.js config with withTako() from tako.sh/nextjs.\npreset = \"nextjs\""
+            .to_string()
+    } else if let Some(preset_ref) = preset_ref {
         format!("preset = \"{}\"", preset_ref)
     } else {
         format!("# preset = \"{}\"", preset_example)
@@ -195,7 +199,7 @@ name = "{app_name}"
 {app_root_block}
 {main_line}
 
-# Runtime for the generated production image and local development.
+# The version selects the toolchain in generated images. Local dev uses your installed runtime.
 {runtime_line}
 
 # App preset (provides main + assets defaults).

@@ -34,7 +34,7 @@ function escapeJsdocText(value: string): string {
 }
 
 if (import.meta.main) {
-  const channelsDir = Bun.argv[2];
+  const channelsDir = process.argv[2];
   if (!channelsDir) {
     console.error("usage: tako-gen-channel-types <channels-dir>");
     process.exit(2);
@@ -42,7 +42,7 @@ if (import.meta.main) {
   process.stdout.write(
     await generateChannelTypes(
       resolve(channelsDir),
-      Bun.argv[3] === undefined ? undefined : resolve(Bun.argv[3]),
+      process.argv[3] === undefined ? undefined : resolve(process.argv[3]),
     ),
   );
 }

@@ -4,6 +4,7 @@ mod presets;
 mod project;
 mod scaffold;
 mod ssl;
+mod version;
 mod wizard;
 
 use std::fs;
@@ -100,7 +101,7 @@ pub fn run(config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
         app_root: app_root_for_toml,
         main: main_entry.as_deref().map(str::trim),
         production_route: &production_route,
-        runtime: (adapter != BuildAdapter::Unknown).then(|| adapter.id()),
+        runtime: version::runtime_spec(&project_dir, adapter, existing.as_ref()).as_deref(),
         preset_ref: selected_preset_for_toml.as_deref(),
         assets: &assets,
         excludes: &excludes,
@@ -172,6 +173,17 @@ pub fn run(config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+fn has_next_config(project_dir: &Path) -> bool {
+    [
+        "next.config.js",
+        "next.config.mjs",
+        "next.config.ts",
+        "next.config.mts",
+    ]
+    .iter()
+    .any(|name| project_dir.join(name).is_file())
+}
+
 /// Unknown selects the project's own Dockerfile and skips runtime generation.
 fn init_adapter(project_dir: &Path, existing: Option<&TakoToml>) -> Result<BuildAdapter, String> {
     if let Some(runtime) = existing.and_then(|config| config.runtime.as_deref())
@@ -180,16 +192,19 @@ fn init_adapter(project_dir: &Path, existing: Option<&TakoToml>) -> Result<Build
         return Ok(adapter);
     }
     let detected = detect_build_adapter(project_dir);
-    if detected != BuildAdapter::Unknown {
-        return Ok(detected);
-    }
-    if project_dir.join("Dockerfile").is_file() {
+    if matches!(detected, BuildAdapter::Unknown | BuildAdapter::Node)
+        && project_dir.join("Dockerfile").is_file()
+    {
         return Ok(BuildAdapter::Unknown);
     }
-    if project_dir.join("package.json").is_file() {
-        return Err(crate::build::NODE_DOCKER_HINT.to_string());
+    if detected.preset_group() == PresetGroup::Js && has_next_config(project_dir) {
+        return Ok(BuildAdapter::Node);
     }
-    Ok(BuildAdapter::Bun)
+    Ok(if detected == BuildAdapter::Unknown {
+        BuildAdapter::Bun
+    } else {
+        detected
+    })
 }
 
 #[cfg(test)]

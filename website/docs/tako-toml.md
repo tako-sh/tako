@@ -39,19 +39,21 @@ App names are DNS-compatible. They use lowercase letters, numbers, and hyphens, 
 
 ## Top-Level Fields
 
-| Field       | Type     | Purpose                                                                                                                                                                                                                                                                                     |
-| ----------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`      | string   | Stable app identity. Must be DNS-friendly lowercase letters, numbers, and hyphens.                                                                                                                                                                                                          |
-| `runtime`   | string   | Select `bun`, `go`, or `rust` for a generated production image. For [Node.js](/fetch-handler/) use `container`.                                                                                                                                                                             |
-| `preset`    | string   | Runtime-local preset alias such as `vite` or `tanstack-start` for Bun.                                                                                                                                                                                                                      |
-| `main`      | string   | Entrypoint override. For Rust, use the Cargo binary name.                                                                                                                                                                                                                                   |
-| `app_root`  | string   | JS channels, presence, stores, and workflows root, relative to `tako.toml`. Defaults to `src`; use `.` for root-level files.                                                                                                                                                                |
-| `schemas`   | string[] | External `tako-schema.json` files or HTTP(S) URLs. File paths are relative to `tako.toml` and may refer to sibling apps with `..`. Defaults to `[]`. `tako gen` compiles them into native types. Remote sources are pinned in `tako-schema.lock`; refresh with `tako gen --update-schemas`. |
-| `dev`       | array    | Custom `tako dev` command. Overrides preset and runtime defaults unless a CLI command is passed.                                                                                                                                                                                            |
-| `start`     | array    | Program and arguments to start in a generated image.                                                                                                                                                                                                                                        |
-| `assets`    | array    | Additional directories merged into `/tako-public` in a generated image.                                                                                                                                                                                                                     |
-| `container` | string   | Container file path for container releases.                                                                                                                                                                                                                                                 |
-| `release`   | string   | One-shot command run on the leader server before rolling update.                                                                                                                                                                                                                            |
+| Field       | Type           | Purpose                                                                                                                                                                                                                                                                                     |
+| ----------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`      | string         | Stable app identity. Must be DNS-friendly lowercase letters, numbers, and hyphens.                                                                                                                                                                                                          |
+| `runtime`   | string         | Select `bun`, `node`, `go`, or `rust` with an optional version, such as `bun@1.4.5`.                                                                                                                                                                                                        |
+| `compile`   | boolean        | Set to `true` to compile a Bun app into a standalone executable. Defaults to `false`.                                                                                                                                                                                                       |
+| `preset`    | string         | Runtime-local preset alias such as `vite`, `tanstack-start`, or `nextjs` for Node.js.                                                                                                                                                                                                       |
+| `install`   | array or false | Run a program with literal arguments in the image on each server before activation. Omit for the image default or set to `false` to skip.                                                                                                                                                   |
+| `main`      | string         | Entrypoint override. For Rust, use the Cargo binary name.                                                                                                                                                                                                                                   |
+| `app_root`  | string         | JS channels, presence, stores, and workflows root, relative to `tako.toml`. Defaults to `src`; use `.` for root-level files.                                                                                                                                                                |
+| `schemas`   | string[]       | External `tako-schema.json` files or HTTP(S) URLs. File paths are relative to `tako.toml` and may refer to sibling apps with `..`. Defaults to `[]`. `tako gen` compiles them into native types. Remote sources are pinned in `tako-schema.lock`; refresh with `tako gen --update-schemas`. |
+| `dev`       | array          | Custom `tako dev` command. Overrides preset and runtime defaults unless a CLI command is passed.                                                                                                                                                                                            |
+| `start`     | array          | Program and arguments to start in a generated image.                                                                                                                                                                                                                                        |
+| `assets`    | array          | Additional directories merged into `/tako-public` in a generated image.                                                                                                                                                                                                                     |
+| `container` | string         | Container file path for container releases.                                                                                                                                                                                                                                                 |
+| `release`   | string         | One-shot command run on the leader server before rolling update.                                                                                                                                                                                                                            |
 
 `image = "registry/name:tag"` selects a prebuilt container image. `container`, `image`, and `[compose]` are mutually exclusive.
 
@@ -61,9 +63,31 @@ App names are DNS-compatible. They use lowercase letters, numbers, and hyphens, 
 
 With `container`, `image`, or `[compose]`, the image or Compose service defines the startup command. Include all required files in each image.
 
-For generated images, `start` selects a program inside the image. Specify each argument separately. For a Bun fetch handler, set `main` and leave `start` unset so the SDK starts the HTTP server.
+For a Bun or Node.js [fetch handler](/fetch-handler/), set `main` and leave `start` unset so the SDK starts the HTTP server. For a script with its own listener, `start` selects a program and its arguments inside the image. With `compile = true`, `start = ["bun", "server.ts"]` and `start = ["bun", "run", "server.ts"]` compile the script directly. Use source mode when startup needs a package script or runtime flag. For a plain HTTP listener without the SDK, set `container_options.sdk = false` and configure its health check.
 
-For a script that starts its own HTTP server, `start = ["bun", "server.ts"]` and `start = ["bun", "run", "server.ts"]` compile the script directly. Additional arguments are passed to the executable. Use a Dockerfile for package scripts such as `bun run start`, Bun runtime flags or other commands that require a JavaScript interpreter.
+## Runtime versions
+
+`tako init` records the installed runtime version from the [project directory](/cli/#project-setup). You can edit it at any time. Use a full version such as `node@24.24.0` to select a specific release. A shorter version such as `node@24` or `go@1.27` follows the corresponding upstream tag. The version must be available for your target architecture in the official Linux image for that runtime.
+
+A bare runtime like `bun` uses the stable version bundled with your Tako CLI. Builds read the selection from `tako.toml` and never depend on the developer’s installed version. `tako dev` uses your local tools. Changing the pin does not install software on your workstation or server host.
+
+## Production install
+
+The top-level `install` applies to standalone images. For Bun and Node.js source apps, omitting it selects a frozen production install. Compiled Bun, Next.js standalone, Go and Rust skip this step by default. For a Dockerfile or registry image, an explicit `install` overrides the `sh.tako.install` image label (a JSON argument array). An unlabeled image skips installation by default. Use `install = false` for a self-contained image. `true` is invalid. The generated Bun launcher disables Bun’s automatic downloads at startup.
+
+To override both install commands, put the production argument array before the first TOML table and the build shell command under `[build]`.
+
+```toml
+runtime = "node"
+main = "dist/index.js"
+install = ["pnpm", "install", "--prod", "--frozen-lockfile"]
+
+[build]
+install = "pnpm install --frozen-lockfile"
+run = "pnpm run build"
+```
+
+The [production install](/deployment/#installing-production-dependencies) runs inside the image on every target for each rollout, including rollback. A `release` hook runs on the deploy leader after installation. Use it for operations that need app bindings.
 
 ## Routes And Environments
 
@@ -124,7 +148,7 @@ Simple build:
 
 ```toml
 [build]
-install = "bun install"
+install = "bun install --frozen-lockfile"
 run = "bun run build"
 cwd = "packages/web"
 include = ["dist/**", "package.json"]
@@ -140,7 +164,7 @@ include = ["migrations/**"]
 [[build_stages]]
 name = "shared-ui"
 cwd = "packages/ui"
-install = "bun install"
+install = "bun install --frozen-lockfile"
 run = "bun run build"
 exclude = ["**/*.map"]
 
@@ -150,11 +174,38 @@ cwd = "apps/web"
 run = "bun run build"
 ```
 
-Use `[build]` for a simple build or `[[build_stages]]` for multiple stages. Build stage precedence is `[[build_stages]]`, then `[build]`, then the runtime default. Bun runs the package’s `build` script when present before compiling the production executable. Go builds `app`, and also `worker` when `cmd/worker/main.go` exists.
+Use `[build]` for a simple build or `[[build_stages]]` for multiple stages. Build stage precedence is `[[build_stages]]`, then `[build]`, then the runtime default. Bun and Node.js run the package’s `build` script when present. Go builds `app`, and also `worker` when `cmd/worker/main.go` exists.
 
-Set `[build].include` in either build mode to package private runtime files such as `migrations/**`. Include globs are relative to the project root and apply after all stages run. With `[[build_stages]]`, set commands and exclusions on the individual stages. Each stage accepts `name`, `cwd`, `install`, `run`, and `exclude`, and requires a non-empty `run`.
+For compiled apps and Next.js, set `[build].include` in either build mode to package extra runtime files such as `migrations/**`. Bun and Node.js source images already contain the filtered workspace, so `include` does not restrict which files they ship. Include globs are relative to the project root and apply after all stages run. With `[[build_stages]]`, set commands and exclusions on the individual stages. Each stage accepts `name`, `cwd`, `install`, `run`, and `exclude`, and requires a non-empty `run`.
 
-The Bun build stage installs dependencies with `bun install --frozen-lockfile` using the nearest `bun.lock` or `bun.lockb`. Set `install` in the build or a stage to supply a different installation command. The [generated image](/deployment/#generated-images) omits the Bun CLI and `node_modules`. Included files retain their project-relative paths under `/app`.
+For JavaScript, the nearest lockfile selects the package manager. The runtime selects how to start the app. For example, a Node.js app can use Bun to install packages. In a source workspace, both the default production install and an explicit top-level `install` run at the lockfile root. Without a lockfile, an explicit command runs in the app directory. The default build install also uses the lockfile root. The app starts in its own directory.
+
+| Lockfile                                     | Default build install            | Default production install for source apps   |
+| -------------------------------------------- | -------------------------------- | -------------------------------------------- |
+| `bun.lock` or `bun.lockb`                    | `bun install --frozen-lockfile`  | `bun install --production --frozen-lockfile` |
+| `package-lock.json` or `npm-shrinkwrap.json` | `npm ci --include=dev`           | `npm ci --omit=dev --prefer-offline`         |
+| `pnpm-lock.yaml`                             | `pnpm install --frozen-lockfile` | `pnpm install --prod --frozen-lockfile`      |
+
+Tako also passes `--no-audit --no-fund --prefix .` to npm so it uses the selected lockfile even inside another workspace. If the same directory has lockfiles for multiple package managers, remove the unused ones or specify the matching `packageManager` in that directory’s `package.json`. For pnpm, pin the version in the `package.json` beside the lockfile with a value such as `"packageManager": "pnpm@10.34.10"`. Tako installs that version in the image stages that need it.
+
+When you omit `[build].install`, a source app installs dependencies during the build if it has a build script, a `run` command, or build stages. Compiled Bun and Next.js install build dependencies by default. Set `install = false` under `[build]` to skip that step or supply a shell command there.
+
+With `[[build_stages]]`, set `install` on the stages instead. For JavaScript, put `cwd` on the stages too. Any stage with an explicit `install`, including `false`, disables the automatic build install for the whole build. Each custom install runs in that stage’s `cwd` before its `run`. These settings are independent of the [production install](/tako-toml/#production-install).
+
+The following `[build]` fields apply to generated images. Both setup commands run while building the image, so tools installed by `runtime_setup` are available on every server.
+
+| Field           | Purpose                                                                        |
+| --------------- | ------------------------------------------------------------------------------ |
+| `builder_image` | Base image for installing build dependencies and running build commands.       |
+| `runtime_image` | Base image for the final stage. Source apps and Next.js include their runtime. |
+| `builder_setup` | Shell command to install tools in the build stage.                             |
+| `runtime_setup` | Shell command to install tools or system libraries in the final stage.         |
+
+Tako installs the selected toolchain into a custom base before the setup command runs. For example, `runtime = "node@24.24.0"` with `runtime_image = "debian:bookworm-slim"` adds Node.js and npm to Debian. The setup command runs in `/app` before Tako copies project files into that stage. For compiled apps the final stage receives only the build output and any assets.
+
+Use a glibc-compatible Linux base with the runtime’s shared libraries, a shell for setup commands, and any required build tools. Keep native dependencies compatible across stages. Pin base images by digest for reproducible builds. For a different ABI such as Alpine’s musl, supply a Dockerfile with matching binaries.
+
+For a source app with a production install, the package manager needs write access to the workspace. If your custom runtime image uses a non-root user, set `container_options.user = { uid = 1000, gid = 1000 }` before `[build]`, replacing the numbers with that user’s IDs. Tako gives this user ownership of `/app` and its files. Without this setting, the image’s default user must already be able to write there.
 
 Simple `[build].cwd` must stay inside the project. Multi-stage `cwd` can use `..` for monorepos but cannot escape the source workspace.
 
@@ -302,7 +353,7 @@ For an image worker, `run` names a program in the image followed by literal argu
 
 `retention` controls when finished workflow runs and their saved steps become eligible for cleanup. It defaults to `"184d"`, covering six calendar months; set `"forever"` to keep them. Use a positive whole number followed by `s`, `m`, `h`, or `d`, such as `"1h"` or `"30d"`. Cleanup is best effort and runs in bounded batches while the workflow runtime is active. Pending and running workflows are never pruned. Set retention only in the app's `[workflows]` section, not in a per-server worker group.
 
-Tako supervises a separate worker pool per group. Generated Bun images discover groups from workflow definitions and use the compiled SDK worker by default. Go images can include a worker from `cmd/worker`. For a Dockerfile or registry image, configure `run` with the worker executable and arguments.
+Tako supervises a separate worker pool per group. Generated Bun and Node.js source images discover groups from workflow definitions and use the SDK worker by default. Compiled Bun bundles the worker into the executable. Go images can include a worker from `cmd/worker`. For a Dockerfile or registry image, configure `run` with the worker executable and arguments.
 
 Worker settings resolve in this order, from lowest to highest priority: defaults (`workers = 0`, `concurrency = 10`), `[workflows]`, `[workflows.<group>]`, `[servers.<server>.workflows]`, and `[servers.<server>.workflows.<group>]`. Set `workers = 0` to start a worker on demand and scale it to zero after 300 seconds idle. A positive count sets the number of processes to start for that group. `concurrency` sets how many runs each worker can handle at once. Group and server names follow the app-name rules.
 

@@ -272,6 +272,29 @@ impl TryFrom<service::Service> for Spec {
             spec.cap_drop.push(super::process::drop_capability(&cap)?);
         }
         let limits = service.limits;
+        if let Some(installation) = service.installation {
+            let (option, key) = match installation {
+                service::Installation::Install { cache } => {
+                    if !service.job
+                        || !spec.mounts.is_empty()
+                        || !spec.secrets.is_empty()
+                        || !spec.network.networks.is_empty()
+                        || !spec.network.ports.is_empty()
+                    {
+                        return Err(
+                            "An installer must be a one-shot job with only its download cache"
+                                .into(),
+                        );
+                    }
+                    ("tako-install-cache", cache)
+                }
+                service::Installation::Prepared { key } => ("tako-prepared", key),
+            };
+            if !crate::valid_id(&key) {
+                return Err("Invalid installation key".into());
+            }
+            spec.options.insert(option.into(), key);
+        }
         let health = service.health;
         // Check launch settings while Compose can still reject the whole plan
         // before stopping any of its current services.

@@ -63,20 +63,19 @@ pub(super) fn spawn_config_reload_loop(
                 let _ = ctx.log_tx.send(ScopedLog::error("tako", error)).await;
                 continue;
             }
-            let adapter =
-                match super::super::project::resolve_dev_build_adapter(&ctx.project_dir, &cfg) {
-                    Ok(adapter) => adapter,
-                    Err(message) => {
-                        let _ = ctx
-                            .log_tx
-                            .send(ScopedLog::error(
-                                "tako",
-                                format!("Failed to resolve runtime: {message}"),
-                            ))
-                            .await;
-                        continue;
-                    }
-                };
+            let adapter = match crate::build::resolve_local_build_adapter(&ctx.project_dir, &cfg) {
+                Ok(adapter) => adapter,
+                Err(message) => {
+                    let _ = ctx
+                        .log_tx
+                        .send(ScopedLog::error(
+                            "tako",
+                            format!("Failed to resolve runtime: {message}"),
+                        ))
+                        .await;
+                    continue;
+                }
+            };
             // The daemon keeps serving the same database. The app sees the
             // new schema without a restart.
             if change == watcher::WatchChange::Migrations {

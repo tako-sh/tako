@@ -3,7 +3,7 @@ title: Container Workflows
 description: "Run workflow workers from the same image as your HTTP app and configure commands, concurrency, and worker groups."
 ---
 
-This page covers standalone Dockerfile and registry images. Generated Bun images bundle the SDK worker in `/usr/local/bin/tako-app`, and generated Go images can include `cmd/worker`. Compose groups run workers as separate services marked `sdk: true`. See [Compose workflows](/docker-compose/#channels-and-workflows).
+This page covers standalone Dockerfile and registry images. Generated Bun and Node.js source images use the SDK worker. Compiled Bun bundles it in `/usr/local/bin/tako-app`. Generated Go images can include `cmd/worker`. Compose groups run workers as separate services marked `sdk: true`. See [Compose workflows](/docker-compose/#channels-and-workflows).
 
 Tako starts a separate container for each worker process using the same image as the HTTP app. Both receive the internal socket and app data directory when SDK support is enabled. The directory defaults to `/tako/data`. Set `container_options.data_dir` to change it and read `TAKO_DATA_DIR` in the app.
 

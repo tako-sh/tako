@@ -16,14 +16,15 @@ runtime = "bun"
 preset = "tanstack-start"
 ```
 
-Bun supports these built-in aliases.
+The JavaScript presets provide these defaults.
 
-| Preset           | Defaults                                                                                   |
-| ---------------- | ------------------------------------------------------------------------------------------ |
-| `vite`           | `dev = ["vite", "dev"]`                                                                    |
-| `tanstack-start` | `main = "dist/server/tako-entry.mjs"`, `assets = ["dist/client"]`, `dev = ["vite", "dev"]` |
+| Preset           | Defaults                                                                                    |
+| ---------------- | ------------------------------------------------------------------------------------------- |
+| `vite`           | `dev = ["vite", "dev"]`                                                                     |
+| `tanstack-start` | `main = "dist/server/tako-entry.mjs"`, `assets = ["dist/client"]`, `dev = ["vite", "dev"]`  |
+| `nextjs`         | Node.js only. `main = ".next/tako-entry.mjs"`, standalone image and SDK-managed `next dev`. |
 
-Go and Rust apps can use generated images without a framework preset. For [Node.js](/fetch-handler/) or [Next.js](/nextjs/), set `container = "Dockerfile"` and supply a local `dev` command.
+Select `runtime = "node"` for [Next.js](/nextjs/) and wrap the Next.js config with `withTako()`. Plain Bun and Node.js [fetch handlers](/fetch-handler/), Go apps and Rust apps need no framework preset.
 
 Do not use namespaced aliases such as `js/tanstack-start` in `tako.toml`. Choose the runtime with the top-level `runtime` field and keep `preset` runtime-local. `github:` preset references are not supported in project config.
 
@@ -57,7 +58,7 @@ Preset `main` is used only when `tako.toml main` and the runtime manifest main f
 
 Tako merges preset `assets` and top-level `assets` into the image under `/tako-public` after the build. Later asset roots overwrite earlier ones.
 
-Preset `dev` is used by `tako dev` unless a command is passed on the CLI or top-level `dev` overrides it. Set production build commands in `[build]` or `[[build_stages]]`. Bun runs the project’s build script when present, and Go builds the executable by default.
+Preset `dev` is used by `tako dev` unless a command is passed on the CLI or top-level `dev` overrides it. Set production build commands in `[build]` or `[[build_stages]]`. Bun and Node.js run the project’s build script when present. Go builds the executable by default.
 
 ## Creating Presets
 

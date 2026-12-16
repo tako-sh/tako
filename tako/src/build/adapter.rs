@@ -3,8 +3,6 @@ use std::path::Path;
 
 use tako_runtime::RuntimeDef;
 
-pub(crate) const NODE_DOCKER_HINT: &str = "Node.js and Next.js apps need a Dockerfile. Set `container = \"Dockerfile\"` in tako.toml and remove `runtime`, `preset` and `main`.";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresetGroup {
     Js,
@@ -25,6 +23,7 @@ impl PresetGroup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildAdapter {
     Bun,
+    Node,
     Go,
     Rust,
     Unknown,
@@ -34,6 +33,7 @@ impl BuildAdapter {
     pub fn from_id(value: &str) -> Option<Self> {
         match value {
             "bun" => Some(BuildAdapter::Bun),
+            "node" => Some(BuildAdapter::Node),
             "go" => Some(BuildAdapter::Go),
             "rust" => Some(BuildAdapter::Rust),
             _ => None,
@@ -43,6 +43,7 @@ impl BuildAdapter {
     pub fn id(self) -> &'static str {
         match self {
             BuildAdapter::Bun => "bun",
+            BuildAdapter::Node => "node",
             BuildAdapter::Go => "go",
             BuildAdapter::Rust => "rust",
             BuildAdapter::Unknown => "unknown",
@@ -55,7 +56,7 @@ impl BuildAdapter {
 
     pub fn preset_group(self) -> PresetGroup {
         match self {
-            BuildAdapter::Bun => PresetGroup::Js,
+            BuildAdapter::Bun | BuildAdapter::Node => PresetGroup::Js,
             BuildAdapter::Go => PresetGroup::Go,
             BuildAdapter::Rust | BuildAdapter::Unknown => PresetGroup::Unknown,
         }
@@ -105,13 +106,52 @@ pub fn builtin_base_preset_content_for_alias(alias: &str) -> Option<String> {
     Some(out)
 }
 
+pub(crate) fn resolve_local_build_adapter(
+    project_dir: &Path,
+    cfg: &crate::config::TakoToml,
+) -> Result<BuildAdapter, String> {
+    if let Some(adapter_override) = cfg
+        .runtime
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return BuildAdapter::from_id(adapter_override).ok_or_else(|| {
+            format!("Invalid runtime '{adapter_override}'. Choose bun, node, go, or rust.")
+        });
+    }
+
+    if cfg
+        .preset
+        .as_deref()
+        .is_some_and(crate::build::is_nextjs_preset)
+    {
+        return Ok(BuildAdapter::Node);
+    }
+
+    // A Cargo project owns its runtime even inside a Bun workspace. Otherwise
+    // an ancestor `bun.lock` would cause JavaScript code generation
+    // and delete the Rust app's schema. A local JavaScript manifest still wins
+    // for mixed projects such as a Bun app with a native addon.
+    if crate::build::schemas::has_rust_schema_exporter(project_dir, cfg)
+        || crate::build::schemas::is_rust_native_project(project_dir, cfg)
+    {
+        return Ok(BuildAdapter::Unknown);
+    }
+
+    let adapter = detect_build_adapter(project_dir);
+    if adapter == BuildAdapter::Node && (cfg.container.is_some() || cfg.image.is_some()) {
+        // A supplied image may run an entirely different program.
+        return Ok(BuildAdapter::Unknown);
+    }
+    Ok(adapter)
+}
+
 pub fn detect_build_adapter(project_dir: &Path) -> BuildAdapter {
     // A nested npm, Yarn or pnpm project owns its own dependencies, even if
     // the surrounding workspace uses Bun.
     let js_root = tako_runtime::find_js_project_root(project_dir);
-    if js_root.starts_with(find_workspace_root(project_dir))
-        && (js_root.join("bun.lock").is_file() || js_root.join("bun.lockb").is_file())
-    {
+    if js_root.join("bun.lock").is_file() || js_root.join("bun.lockb").is_file() {
         return BuildAdapter::Bun;
     }
 
@@ -131,24 +171,10 @@ pub fn detect_build_adapter(project_dir: &Path) -> BuildAdapter {
     {
         return BuildAdapter::Bun;
     }
-    BuildAdapter::Unknown
-}
-
-/// Find the workspace root: the nearest ancestor (or self) containing `.git`.
-/// Falls back to `max_levels` directories up if no `.git` is found.
-fn find_workspace_root(start: &Path) -> &Path {
-    const MAX_LEVELS: usize = 5;
-    let mut current = start;
-    for _ in 0..MAX_LEVELS {
-        if current.join(".git").exists() {
-            return current;
-        }
-        match current.parent() {
-            Some(parent) => current = parent,
-            None => break,
-        }
+    if project_dir.join("package.json").is_file() {
+        return BuildAdapter::Node;
     }
-    current
+    BuildAdapter::Unknown
 }
 
 /// Read a main entrypoint from an arbitrary manifest file and field.
@@ -191,12 +217,12 @@ mod tests {
     }
 
     #[test]
-    fn package_json_without_bun_evidence_has_no_generated_runtime() {
+    fn package_json_without_bun_evidence_selects_node() {
         let temp = TempDir::new().unwrap();
         std::fs::write(temp.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
-        assert_eq!(detect_build_adapter(temp.path()), BuildAdapter::Unknown);
+        assert_eq!(detect_build_adapter(temp.path()), BuildAdapter::Node);
         std::fs::write(temp.path().join("package-lock.json"), "{}").unwrap();
-        assert_eq!(detect_build_adapter(temp.path()), BuildAdapter::Unknown);
+        assert_eq!(detect_build_adapter(temp.path()), BuildAdapter::Node);
     }
 
     #[test]
@@ -213,12 +239,17 @@ mod tests {
     fn nearest_package_lock_takes_precedence_over_workspace_bun() {
         let temp = TempDir::new().unwrap();
         std::fs::write(temp.path().join("bun.lock"), "").unwrap();
-        for lock in ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"] {
+        for lock in [
+            "package-lock.json",
+            "npm-shrinkwrap.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+        ] {
             let nested = temp.path().join("packages").join(lock);
             std::fs::create_dir_all(&nested).unwrap();
             std::fs::write(nested.join("package.json"), r#"{"name":"my-app"}"#).unwrap();
             std::fs::write(nested.join(lock), "").unwrap();
-            assert_eq!(detect_build_adapter(&nested), BuildAdapter::Unknown);
+            assert_eq!(detect_build_adapter(&nested), BuildAdapter::Node);
         }
     }
 
@@ -307,7 +338,11 @@ mod tests {
         let go = builtin_base_preset_content_for_alias("go").expect("go preset");
 
         assert!(bun.contains("main = \"src/index.ts\""));
-        assert!(builtin_base_preset_content_for_alias("node").is_none());
+        assert!(
+            builtin_base_preset_content_for_alias("node")
+                .unwrap()
+                .contains("main = \"index.js\"")
+        );
         assert!(go.contains("main = \"app\""));
         assert!(builtin_base_preset_content_for_alias("rust").is_none());
     }
@@ -315,7 +350,7 @@ mod tests {
     #[test]
     fn build_adapter_from_id_parses_known_values() {
         assert_eq!(BuildAdapter::from_id("bun"), Some(BuildAdapter::Bun));
-        assert_eq!(BuildAdapter::from_id("node"), None);
+        assert_eq!(BuildAdapter::from_id("node"), Some(BuildAdapter::Node));
         assert_eq!(BuildAdapter::from_id("go"), Some(BuildAdapter::Go));
         assert_eq!(BuildAdapter::from_id("rust"), Some(BuildAdapter::Rust));
         assert_eq!(BuildAdapter::from_id("python"), None);
@@ -324,6 +359,7 @@ mod tests {
     #[test]
     fn build_adapter_maps_to_preset_group() {
         assert_eq!(BuildAdapter::Bun.preset_group(), PresetGroup::Js);
+        assert_eq!(BuildAdapter::Node.preset_group(), PresetGroup::Js);
         assert_eq!(BuildAdapter::Go.preset_group(), PresetGroup::Go);
         assert_eq!(BuildAdapter::Unknown.preset_group(), PresetGroup::Unknown);
         assert_eq!(PresetGroup::Js.id(), "javascript");
@@ -350,7 +386,7 @@ mod tests {
 
     #[test]
     fn builtin_base_preset_content_parses_as_valid_preset() {
-        for alias in &["bun", "go"] {
+        for alias in &["bun", "node", "go"] {
             let content = builtin_base_preset_content_for_alias(alias).unwrap();
             let parsed: toml::Value = toml::from_str(&content).unwrap_or_else(|e| {
                 panic!("failed to parse generated preset for {alias}: {e}\n---\n{content}")

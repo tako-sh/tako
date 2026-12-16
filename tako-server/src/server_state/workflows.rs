@@ -2,6 +2,7 @@ use super::*;
 use tako_workflows::manager::{PreparedWorkflow, ScheduleActivation};
 
 pub(crate) struct WorkflowBindings<'a> {
+    pub(crate) install_key: Option<&'a str>,
     pub(crate) secrets: &'a HashMap<String, String>,
     pub(crate) storages: &'a HashMap<String, tako_core::StorageBinding>,
     pub(crate) databases: &'a HashMap<String, tako_core::DatabaseConnection>,
@@ -129,11 +130,16 @@ impl ServerState {
         let bindings = self.state_store.get_app_databases(app_name)?;
         let databases = self.databases.connections(&bindings);
         let kv = crate::databases::kv_connections(&bindings);
+        let install_key = self
+            .app_manager
+            .get_app(app_name)
+            .and_then(|app| app.config.read().install_key.clone());
         let prepared = self
             .prepare_app_workflows(
                 app_name,
                 release_path,
                 WorkflowBindings {
+                    install_key: install_key.as_deref(),
                     secrets: &secrets,
                     storages: &storages,
                     databases: &databases,
@@ -224,6 +230,7 @@ impl ServerState {
         }
 
         let WorkflowBindings {
+            install_key,
             secrets,
             storages,
             databases,
@@ -261,13 +268,14 @@ impl ServerState {
         };
 
         let image = release_image(&manifest).map_err(StateStoreError::InvalidData)?;
-        crate::process_output::during_preparation(
+        let install = crate::process_output::during_preparation(
             self.drain_flag(),
             crate::container_runtime::ensure_release_image(
                 &self.runtime.data_dir,
                 app_name,
                 build,
                 &image,
+                install_key,
             ),
         )
         .await
@@ -293,6 +301,7 @@ impl ServerState {
                 Some(&socket_dir),
                 &manifest.container_options,
                 None,
+                install.as_deref(),
             )
             .map_err(StateStoreError::InvalidData)?;
             Ok::<_, StateStoreError>(tako_workflows::WorkerCommand::Container(

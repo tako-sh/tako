@@ -957,7 +957,11 @@ async fn deploy_clients_cannot_add_a_route_overlapping_another_app_environment()
         refused.contains("overlaps route '*.example.com' of shop/production"),
         "{refused}"
     );
-    let refused = message(state.rollback_app_as(app_id, "v1", Caller::Deploy).await);
+    let refused = message(
+        state
+            .rollback_app_as(app_id, "v1", Caller::Deploy, None)
+            .await,
+    );
     assert!(
         refused.contains("overlaps route '*.example.com'"),
         "{refused}"
@@ -979,7 +983,11 @@ async fn deploy_clients_cannot_add_a_route_overlapping_another_app_environment()
         !full.contains("overlaps") && !full.contains("belongs to"),
         "{full}"
     );
-    let full = message(state.rollback_app_as(app_id, "v1", Caller::Full).await);
+    let full = message(
+        state
+            .rollback_app_as(app_id, "v1", Caller::Full, None)
+            .await,
+    );
     assert!(!full.contains("overlaps"), "{full}");
     for caller in [Caller::Full, Caller::Deploy] {
         let taken = message(

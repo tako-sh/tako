@@ -3,7 +3,7 @@
 Run from the repository root.
 
 ```bash
-just e2e e2e/fixtures/javascript/node
+just test e2e e2e/fixtures/javascript/node
 ```
 
-The runner stages the built SDK under `tako-sdk/`. The Dockerfile uses `npm ci --install-links` and Node.js 24 to load `index.ts` through the SDK server entrypoint. The checks cover HTTP, signed storage URLs and a cold start after pruning the server's image cache.
+The runner stages the built SDK under `tako-sdk/`. Tako installs the pinned Node.js runtime and npm into a Debian base. The setup command checks the version before the app is copied. The lockfile uses `--install-links` for that local SDK. Every target runs `npm ci` in the image before starting `index.ts`. The checks cover HTTP, signed storage URLs and reuse of the same installation after pruning the server's base image.

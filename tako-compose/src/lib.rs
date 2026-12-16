@@ -1129,7 +1129,8 @@ fn image_fingerprint(metadata: &Value) -> Result<String, String> {
     )))
 }
 
-async fn engine_output(mut command: Command, deadline: Duration) -> Result<Vec<u8>, String> {
+/// Run a Docker client command with bounded output, deadline and cancellation.
+pub async fn engine_output(mut command: Command, deadline: Duration) -> Result<Vec<u8>, String> {
     process_output::check_cancellation().map_err(|e| e.to_string())?;
     let child = command
         .stdout(std::process::Stdio::piped())

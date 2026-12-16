@@ -6,7 +6,7 @@ JavaScript runtime examples for Tako.
 
 - `demo/`: TanStack Start app using the `tako.sh` SDK with tenant-aware routing.
 - `tanstack-start/`: TanStack Start app based on `TanStack/router` `start-basic`, with `tako.sh/vite` server-entry wrapping.
-- `nextjs/` builds a Node.js 24 image from an explicit Dockerfile. The Next.js adapter produces the standalone server and the SDK entrypoint.
+- [Next.js](nextjs/) uses the `nextjs` preset with Node.js 24. The Next.js adapter produces the standalone server and the SDK entrypoint.
 
 ## Run
 
@@ -31,12 +31,12 @@ bun install
 bun run dev
 ```
 
-Run Next.js locally with Node.js 24 and the Tako CLI installed.
+Run Next.js locally with Node.js 24 and the Tako CLI installed. The example has its own npm lockfile inside this Bun workspace, so pass `--prefix .` to npm.
 
 ```bash
 cd examples/javascript/nextjs
-npm ci
+npm ci --prefix .
 npm run dev
 ```
 
-The example's `dev.mjs` starts Next.js through the SDK so Tako receives the listening port. For production, set the destination and route in `tako.toml` and run `tako deploy`. The Dockerfile installs the locked dependencies, builds Next.js and copies the standalone server, SDK, public files and static assets into the release image.
+Run `npm run preview` to check the generated production image with Docker and Buildx. For deployment instructions, see the [Next.js example](nextjs/README.md).

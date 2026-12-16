@@ -232,7 +232,7 @@ fn programs(command: &str, env: &[String]) -> Result<Vec<CString>> {
     Ok(candidates)
 }
 
-pub fn read(id: &str, exec: Option<&str>) -> Result<Plan> {
+pub fn read(id: &str, exec: Option<&str>, job: bool) -> Result<Plan> {
     let mut task: Service = serde_json::from_slice(&private_input("run.json", 8 << 20)?)
         .map_err(|_| Error::other("invalid service plan"))?;
     if let Some(dir) = exec {
@@ -240,10 +240,10 @@ pub fn read(id: &str, exec: Option<&str>) -> Result<Plan> {
             serde_json::from_slice(&private_input(&format!("{dir}/process.json"), 512 << 10)?)
                 .map_err(|_| Error::other("invalid exec arguments"))?;
     }
-    compile(task, id)
+    compile(task, id, job)
 }
 
-fn compile(task: Service, id: &str) -> Result<Plan> {
+fn compile(task: Service, id: &str, job: bool) -> Result<Plan> {
     static POLICY: OnceLock<serde_json::Value> = OnceLock::new();
     let expected = POLICY.get_or_init(|| {
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/seccomp.json"))).unwrap()
@@ -283,7 +283,7 @@ fn compile(task: Service, id: &str) -> Result<Plan> {
         }
         _ => return Err(Error::other("unsupported rlimit")),
     };
-    crate::volumes::validate(&task.mounts)?;
+    crate::volumes::validate(&task.mounts, job.then_some((user.uid, user.gid)))?;
     let settings = Settings {
         keep_groups: task.keep_groups,
         groups: user
@@ -343,7 +343,7 @@ mod tests {
     #[test]
     fn reject_modified_policy_or_task_identity() {
         let valid = plan();
-        let decode = |value| compile(serde_json::from_value(value)?, "sample");
+        let decode = |value| compile(serde_json::from_value(value)?, "sample", false);
         let settings = decode(valid.clone()).unwrap().service.unwrap();
         assert_eq!(settings.programs[1].as_bytes(), b"/app/worker");
         assert_eq!(settings.groups, [Gid::from_raw(1001)]);
@@ -375,6 +375,38 @@ mod tests {
     }
 
     #[test]
+    fn only_jobs_can_mount_an_isolated_install_cache_for_their_user() {
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let caches = home.join(".local/share/tako-runtime/install-cache");
+        let scope = "a".repeat(64);
+        let mut value = plan();
+        value["mounts"].as_array_mut().unwrap().push(json!({
+            "type":"bind", "destination":"/tako/cache",
+            "source": caches.join(&scope).join("1000-1000"),
+            "options":["bind","nosuid","nodev","rw"]
+        }));
+        let decode = |value, job| compile(serde_json::from_value(value)?, "sample", job);
+        assert!(decode(value.clone(), true).is_ok());
+        assert!(decode(value.clone(), false).is_err());
+        for (field, replacement) in [
+            ("source", json!(caches.join(&scope))),
+            ("source", json!(caches.join("other/1000-1000"))),
+            ("source", json!(caches.join(&scope).join("0-0"))),
+            ("source", json!(caches.join(&scope).join("1000-1000/npm"))),
+            ("destination", json!("/app/node_modules")),
+            ("options", json!(["bind", "nosuid", "nodev", "ro"])),
+        ] {
+            let mut bad = value.clone();
+            bad["mounts"][3][field] = replacement;
+            assert!(decode(bad, true).is_err(), "{field}");
+        }
+        value["mounts"].as_array_mut().unwrap().push(json!({
+            "type":"tmpfs","destination":"/tmp","source":"tmpfs","options":["nosuid","nodev"]
+        }));
+        assert!(decode(value, true).is_err());
+    }
+
+    #[test]
     fn reject_unsafe_mount_destinations_and_options() {
         let check = |destination: &str, option: &str| {
             let mut value = plan();
@@ -382,7 +414,7 @@ mod tests {
                 "type":"tmpfs","destination":destination,"source":"tmpfs",
                 "options":["nosuid","nodev",option]
             }));
-            compile(serde_json::from_value(value)?, "sample")
+            compile(serde_json::from_value(value)?, "sample", false)
         };
         assert!(check("/cache", "size=1024").is_ok());
         for path in [

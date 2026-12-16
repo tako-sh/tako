@@ -72,3 +72,16 @@ fn build_preset_selection_options_includes_presets_and_custom_mode() {
     );
     assert_eq!(options[2], ("custom".to_string(), None));
 }
+
+#[test]
+fn nextjs_is_only_offered_for_node() {
+    let next = PresetDefinition {
+        name: "nextjs".into(),
+        main: Some(".next/tako-entry.mjs".into()),
+    };
+    assert!(normalize_group_preset_definitions(BuildAdapter::Bun, vec![next.clone()]).is_empty());
+    assert_eq!(
+        normalize_group_preset_definitions(BuildAdapter::Node, vec![next.clone()]),
+        [next]
+    );
+}

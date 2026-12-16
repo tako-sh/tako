@@ -47,3 +47,13 @@ fn resolve_dev_worker_command_uses_configured_app_root() {
     assert!(resolve_dev_worker_command(temp.path(), "app", BuildAdapter::Bun).is_some());
     assert!(resolve_dev_worker_command(temp.path(), "src", BuildAdapter::Bun).is_none());
 }
+
+#[test]
+fn node_worker_uses_local_sdk_when_workflows_exist() {
+    let project = TempDir::new().unwrap();
+    std::fs::create_dir_all(project.path().join("app/workflows")).unwrap();
+    let cmd = resolve_dev_worker_command(project.path(), "app", BuildAdapter::Node).unwrap();
+    assert_eq!(cmd[0], "node");
+    assert!(cmd[1].ends_with("entrypoints/node-worker.mjs"));
+    assert!(resolve_dev_worker_command(project.path(), "src", BuildAdapter::Node).is_none());
+}

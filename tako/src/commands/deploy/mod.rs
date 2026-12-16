@@ -798,19 +798,9 @@ async fn run_async(
         output::info(&format_parallel_deploy_step(targets.len()));
     }
 
-    // Watch channel: leader publishes the release-command result; followers
-    // observe it before proceeding into Starting. Sender is not Clone, so
-    // it moves into the leader's spawned task via `take()`. Receiver is
-    // Clone — followers each get their own clone.
-    type ReleaseSignal = Option<Result<(), String>>;
-    let (mut release_tx, release_rx_template) = if deploy_config.release_command.is_some() {
-        let (tx, rx) = tokio::sync::watch::channel::<ReleaseSignal>(None);
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
-    let leader_server_name = deploy_config.leader_server.clone();
-    let (prepared_tx, prepared_rx) = tokio::sync::mpsc::unbounded_channel();
+    // Every target must finish its install before the leader runs a release
+    // hook or any target starts switching traffic.
+    let (prepared_tx, prepared_rx) = tokio::sync::mpsc::channel(targets.len());
     let mut prepared_rx = Some(prepared_rx);
 
     // Spawn parallel deploy tasks
@@ -823,20 +813,10 @@ async fn run_async(
         let deploy_config = deploy_config.clone();
         let use_spinner = use_per_server_spinners;
         let task_tree = deploy_task_tree.clone();
-        let is_leader = target.name == leader_server_name;
-        let release_tx_for_task = if is_leader { release_tx.take() } else { None };
-        let release_rx_for_task = if !is_leader {
-            release_rx_template.clone()
+        let preparation = if target.name == deploy_config.leader_server {
+            remote::ReleasePreparation::Leader(prepared_rx.take().expect("one deploy leader"))
         } else {
-            None
-        };
-
-        let preparation = if deploy_config.release_command.is_none() {
-            None
-        } else if is_leader {
-            prepared_rx.take().map(remote::ReleasePreparation::Leader)
-        } else {
-            Some(remote::ReleasePreparation::Follower(prepared_tx.clone()))
+            remote::ReleasePreparation::Follower(prepared_tx.clone())
         };
 
         let span = output::scope(&server_name);
@@ -850,8 +830,6 @@ async fn run_async(
                     &target_label,
                     use_spinner,
                     task_tree,
-                    release_tx_for_task,
-                    release_rx_for_task,
                     preparation,
                 )
                 .await;

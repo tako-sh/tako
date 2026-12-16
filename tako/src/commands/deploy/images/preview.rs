@@ -1,5 +1,6 @@
 //! Run a production image on the local Docker client without a deployment.
 mod compose;
+mod install;
 
 use std::path::Path;
 use std::process::Stdio;
@@ -109,12 +110,42 @@ impl PreviewOptions {
             if let Err(error) = built {
                 // Buildx may already have loaded the tag when its client exits.
                 // Check this attempt's exact tag before removing anything.
-                return remove_failed_build(&tag, error).await;
+                return Err(failed_build_error(&tag, error).await);
             }
             (tag.as_str(), staged.runtime)
         };
+        let result = self
+            .run_image(project, config, runtime, image, &name, stop)
+            .await;
+        if config.image.is_none() {
+            remove_image(&tag, result).await
+        } else {
+            result
+        }
+    }
+
+    async fn run_image(
+        &self,
+        project: &Path,
+        config: &TakoToml,
+        runtime: BuildAdapter,
+        image: &str,
+        name: &str,
+        stop: &Notify,
+    ) -> Result<(), String> {
+        let options = &config.container_options;
+        let mut up = docker_command();
+        up.args([
+            "run",
+            "--name",
+            name,
+            "--publish",
+            &format!("127.0.0.1:{}:{}", self.port, options.port),
+            "--pull=never",
+        ]);
+        let image = install::prepare(project, config, runtime, image, name, &mut up).await?;
         let mut defaults = std::collections::HashMap::new();
-        if runtime == BuildAdapter::Bun {
+        if runtime.preset_group() == super::PresetGroup::Js {
             defaults.insert("TAKO_APP_ROOT".into(), config.js_app_root().into());
             defaults.insert(
                 tako_core::container::TAKO_RELEASE_ROLE.into(),
@@ -134,17 +165,6 @@ impl PreviewOptions {
         vars.entry("NODE_ENV".into())
             .or_insert_with(|| "production".into());
 
-        let mut up = docker_command();
-        up.args([
-            "run",
-            "--name",
-            &name,
-            "--publish",
-            &format!("127.0.0.1:{}:{}", self.port, options.port),
-        ]);
-        if config.image.is_none() {
-            up.arg("--pull=never");
-        }
         for (key, value) in vars {
             up.arg("--env").arg(format!("{key}={value}"));
         }
@@ -162,19 +182,19 @@ impl PreviewOptions {
         if let Some(entrypoint) = &options.entrypoint {
             up.arg("--entrypoint").arg(entrypoint);
         }
-        up.arg(image).args(&options.command);
+        up.arg(&image.reference).args(&image.command);
         let mut down = docker_command();
-        down.args(["rm", "--force", "--volumes", &name]);
-        let result = run_preview(up, down, self.port, &name, stop).await;
-        if config.image.is_none() {
-            remove_image(&tag, result).await
+        down.args(["rm", "--force", "--volumes", name]);
+        let result = run_preview(up, down, self.port, name, stop).await;
+        if image.temporary {
+            remove_image(&image.reference, result).await
         } else {
             result
         }
     }
 }
 
-async fn remove_failed_build(tag: &str, error: String) -> Result<(), String> {
+async fn failed_build_error(tag: &str, error: String) -> String {
     let mut list = docker_command();
     list.args([
         "image",
@@ -186,16 +206,17 @@ async fn remove_failed_build(tag: &str, error: String) -> Result<(), String> {
     match timeout(Duration::from_secs(10), list.output()).await {
         Ok(Ok(output)) if output.status.success() => {
             if output.stdout.is_empty() {
-                return Err(error);
+                return error;
             }
         }
         _ => {
-            return Err(format!(
-                "{error}\nCould not check for leftover preview image {tag}"
-            ));
+            return format!("{error}\nCould not check for leftover preview image {tag}");
         }
     }
-    remove_image(tag, Err(error)).await
+    match remove_image(tag, Ok(())).await {
+        Ok(()) => error,
+        Err(cleanup) => format!("{error}\n{cleanup}"),
+    }
 }
 
 async fn remove_image(tag: &str, result: Result<(), String>) -> Result<(), String> {

@@ -34,10 +34,10 @@ mod tests {
     #[test]
     fn compiled_runtime_has_tls_roots_and_only_conditional_openssl() {
         for runtime in [BuildAdapter::Bun, BuildAdapter::Go, BuildAdapter::Rust] {
-            let mut file = Dockerfile(String::new());
+            let mut file = Dockerfile::default();
             finish(&mut file, runtime);
             let (builder, release) = file
-                .0
+                .body
                 .split_once("FROM debian:bookworm-slim@sha256:")
                 .unwrap();
             assert!(release.contains("COPY --from=build /etc/ssl/certs/ca-certificates.crt"));

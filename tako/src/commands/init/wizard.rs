@@ -136,7 +136,12 @@ pub(super) fn prompt_interactive_config(
                 }
             }
             1 => {
-                let mut adapters = vec![BuildAdapter::Bun, BuildAdapter::Go, BuildAdapter::Rust];
+                let mut adapters = vec![
+                    BuildAdapter::Bun,
+                    BuildAdapter::Node,
+                    BuildAdapter::Go,
+                    BuildAdapter::Rust,
+                ];
                 if project_dir.join("Dockerfile").is_file() {
                     adapters.push(BuildAdapter::Unknown);
                 }
@@ -236,7 +241,13 @@ pub(super) fn prompt_interactive_config(
                 };
                 let group_preset_names: Vec<String> =
                     group_presets.iter().map(|p| p.name.clone()).collect();
-                let existing_preset_ref = existing.as_ref().and_then(|c| c.preset.as_deref());
+                let existing_preset_ref = existing
+                    .as_ref()
+                    .and_then(|c| c.preset.as_deref())
+                    .or_else(|| {
+                        (adapter == BuildAdapter::Node && super::has_next_config(project_dir))
+                            .then_some("nextjs")
+                    });
 
                 if let Some(options) = build_preset_selection_options(adapter, &group_preset_names)
                 {
@@ -278,7 +289,14 @@ pub(super) fn prompt_interactive_config(
                 let preset_dm = selected_preset
                     .as_deref()
                     .and_then(|preset| preset_default_main(preset, adapter, &group_presets));
-                let inferred_main = adapter.infer_main_entrypoint(project_dir);
+                let inferred_main = if selected_preset
+                    .as_deref()
+                    .is_some_and(crate::build::is_nextjs_preset)
+                {
+                    None
+                } else {
+                    adapter.infer_main_entrypoint(project_dir)
+                };
 
                 push_history_if_interactive(&mut step_history, 3, prompted_for_preset);
 

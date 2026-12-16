@@ -19,7 +19,7 @@ fn error(e: impl std::fmt::Display) -> String {
     format!("OCI filesystem: {e}")
 }
 
-fn directory(path: &Path) -> Result<File, String> {
+pub(super) fn directory(path: &Path) -> Result<File, String> {
     let fd = sys::openat2(
         sys::CWD,
         path,
@@ -31,7 +31,7 @@ fn directory(path: &Path) -> Result<File, String> {
     Ok(fd.into())
 }
 
-fn private_dir(path: &Path) -> Result<File, String> {
+pub(super) fn private_dir(path: &Path) -> Result<File, String> {
     let file = directory(path)?;
     let metadata = file.metadata().map_err(error)?;
     if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o777 != 0o700 {
@@ -41,18 +41,21 @@ fn private_dir(path: &Path) -> Result<File, String> {
 }
 
 pub(super) fn check_bundle(bundle: &Path, id: &str) -> Result<(), String> {
-    if id.len() != 64
-        || !id.bytes().all(|c| c.is_ascii_hexdigit())
-        || bundle != crate::run_dir().join("tasks").join(id)
-    {
+    if !crate::valid_id(id) || bundle != crate::run_dir().join("tasks").join(id) {
         return Err("Invalid runtime task path".into());
     }
     private_dir(bundle)?;
     Ok(())
 }
 
-pub(super) fn overlay(bundle: &Path, id: &str, lower: &Path) -> Result<(), String> {
-    let writable = crate::data_dir().join("writable");
+pub(super) fn overlay(
+    root: &Path,
+    bundle: &Path,
+    id: &str,
+    lower: &Path,
+    prepared: Option<&Path>,
+) -> Result<(), String> {
+    let writable = root.join("writable");
     private_dir(&writable)?;
     let layer = writable.join(id);
     let target = bundle.join("rootfs");
@@ -72,12 +75,12 @@ pub(super) fn overlay(bundle: &Path, id: &str, lower: &Path) -> Result<(), Strin
             .map(str::to_owned)
             .ok_or("Unsafe overlay path")
     };
-    let opts = format!(
-        "lowerdir={},upperdir={}/upper,workdir={}/work,userxattr",
-        text(lower)?,
-        text(&layer)?,
-        text(&layer)?
-    );
+    let lower = match prepared {
+        Some(installed) => format!("{}:{}", text(installed)?, text(lower)?),
+        None => text(lower)?,
+    };
+    let layer = text(&layer)?;
+    let opts = format!("lowerdir={lower},upperdir={layer}/upper,workdir={layer}/work,userxattr");
     mount::mount(
         "overlay",
         &target,
@@ -88,7 +91,7 @@ pub(super) fn overlay(bundle: &Path, id: &str, lower: &Path) -> Result<(), Strin
     .map_err(error)
 }
 
-pub(super) fn cleanup(bundle: &Path) -> Result<(), String> {
+pub(super) fn unmount(bundle: &Path) -> Result<PathBuf, String> {
     let id = bundle
         .file_name()
         .and_then(|s| s.to_str())
@@ -108,7 +111,11 @@ pub(super) fn cleanup(bundle: &Path) -> Result<(), String> {
     }
     let writable = crate::data_dir().join("writable");
     private_dir(&writable)?;
-    match fs::remove_dir_all(writable.join(id)) {
+    Ok(writable.join(id))
+}
+
+pub(super) fn cleanup(bundle: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(unmount(bundle)?) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(error(e)),
@@ -261,6 +268,7 @@ pub(super) fn mounts(
     image: &Image,
     network: &NetworkState,
     hostname: &str,
+    user: &Value,
 ) -> Result<Vec<Value>, String> {
     let mut mounts = Vec::new();
     for (name, contents) in [
@@ -270,6 +278,10 @@ pub(super) fn mounts(
     ] {
         let path = write(bundle, name, contents.as_bytes(), 0, 0, 0o444)?;
         mounts.push(bind(&path, &format!("/etc/{name}"), true, true))
+    }
+    if let Some(scope) = spec.option("tako-install-cache") {
+        let path = super::install::cache(&crate::data_dir(), scope, user)?;
+        mounts.push(bind(&path, "/tako/cache", false, false));
     }
     let root = std::env::var_os("TAKO_DATA_DIR")
         .map(PathBuf::from)

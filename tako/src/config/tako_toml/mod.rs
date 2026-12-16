@@ -8,6 +8,7 @@ mod parse;
 mod schema;
 mod validation;
 
+pub(crate) use parse::valid_runtime_version;
 pub use schema::*;
 
 #[cfg(test)]

@@ -19,11 +19,11 @@ pub(super) fn run_non_interactive(
     adapter: BuildAdapter,
     existing: Option<&TakoToml>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let preset = adapter.default_preset().to_string();
-    let preset_dm = preset_default_main(&preset, adapter, &[]);
+    let nextjs = adapter == BuildAdapter::Node && super::has_next_config(project_dir);
+    let preset_dm = preset_default_main(adapter.default_preset(), adapter, &[]);
 
     let inferred_main = adapter.infer_main_entrypoint(project_dir);
-    let main = if adapter == BuildAdapter::Unknown {
+    let main = if adapter == BuildAdapter::Unknown || nextjs {
         None
     } else if let Some(inferred) = inferred_main {
         if preset_dm.as_deref() == Some(inferred.as_str()) {
@@ -64,8 +64,8 @@ pub(super) fn run_non_interactive(
         app_root: app_root.as_deref(),
         main: main.as_deref().map(str::trim),
         production_route: &sanitize_route(&production_route),
-        runtime: (adapter != BuildAdapter::Unknown).then(|| adapter.id()),
-        preset_ref: None,
+        runtime: super::version::runtime_spec(project_dir, adapter, existing).as_deref(),
+        preset_ref: nextjs.then_some("nextjs"),
         assets: &[],
         excludes: &[],
     });
