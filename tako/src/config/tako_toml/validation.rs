@@ -47,7 +47,7 @@ impl TakoToml {
         if let Some(preset) = &self.preset {
             let trimmed = preset.trim();
             if is_nextjs_preset(trimmed)
-                && (self.compiled
+                && (self.compile
                     || self
                         .runtime
                         .as_deref()
@@ -87,9 +87,9 @@ impl TakoToml {
                     "Set runtime to bun, node, go, or rust with an optional @version".into(),
                 ));
             }
-            if self.compiled && trimmed != "bun" {
+            if self.compile && trimmed != "bun" {
                 return Err(ConfigError::Validation(
-                    "compiled = true requires the Bun runtime".into(),
+                    "compile = true requires the Bun runtime".into(),
                 ));
             }
         }
@@ -523,7 +523,7 @@ pub(super) const TOP_LEVEL_KEYS: &[&str] = &[
     "name",
     "schemas",
     "runtime",
-    "compiled",
+    "compile",
     "container",
     "image",
     "compose",
@@ -619,9 +619,9 @@ fn validate_relative_file(value: &str, field: &str) -> Result<()> {
 }
 
 fn validate_container_release_config(config: &TakoToml) -> Result<()> {
-    if config.compiled {
+    if config.compile {
         return Err(ConfigError::Validation(
-            "compiled = true requires a generated Bun image".into(),
+            "compile = true requires a generated Bun image".into(),
         ));
     }
     if !config.build.include.is_empty() {

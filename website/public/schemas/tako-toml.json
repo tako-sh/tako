@@ -568,7 +568,7 @@
       },
       "type": "array"
     },
-    "compiled": {
+    "compile": {
       "default": false,
       "description": "Compile a Bun app to a standalone executable. By default Bun images ship source.",
       "type": "boolean"

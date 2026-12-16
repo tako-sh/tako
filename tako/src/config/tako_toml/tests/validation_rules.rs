@@ -310,10 +310,10 @@ fn node_and_nextjs_support_generated_images() {
 #[test]
 fn invalid_image_and_install_settings_are_rejected() {
     for config in [
-        "compiled = 'true'",
-        "runtime = 'node'\ncompiled = true",
-        "compiled = true\ncontainer = 'Dockerfile'",
-        "preset = 'nextjs'\ncompiled = true",
+        "compile = 'true'",
+        "runtime = 'node'\ncompile = true",
+        "compile = true\ncontainer = 'Dockerfile'",
+        "preset = 'nextjs'\ncompile = true",
         "install = true",
         "install = []",
         "install = [' ', 'install']",

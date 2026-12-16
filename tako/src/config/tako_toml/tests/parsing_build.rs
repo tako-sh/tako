@@ -424,12 +424,12 @@ preset = "bun"
 #[test]
 fn image_and_install_settings_distinguish_defaults_from_false() {
     let defaults = TakoToml::parse("runtime = 'bun'").unwrap();
-    assert!(!defaults.compiled);
+    assert!(!defaults.compile);
     assert_eq!(defaults.install, None);
     assert_eq!(defaults.build.install, None);
 
-    let compiled = TakoToml::parse("runtime = 'bun'\ncompiled = true\ninstall = false").unwrap();
-    assert!(compiled.compiled);
+    let compiled = TakoToml::parse("runtime = 'bun'\ncompile = true\ninstall = false").unwrap();
+    assert!(compiled.compile);
     assert_eq!(compiled.install, Some(Install::Disabled));
 
     let app = TakoToml::parse(

@@ -128,7 +128,7 @@ fn stages_and_commands_preserve_argument_boundaries_without_dockerfile_injection
     fs::create_dir_all(&app).unwrap();
     let mut config = TakoToml::parse(
         r#"
-compiled = true
+compile = true
 start = ["bun", "entry file.ts", "$VAR"]
 [[build_stages]]
 install = "prepare"
@@ -191,7 +191,7 @@ fn bun_uses_builder_only_for_dependencies_and_compilation() {
     )
     .unwrap();
     let config =
-        TakoToml::parse("compiled=true\n[build]\ninclude=['migrations/input.txt']").unwrap();
+        TakoToml::parse("compile=true\n[build]\ninclude=['migrations/input.txt']").unwrap();
     let mut recipe = recipe(BuildAdapter::Bun, "dist/server.mjs");
     recipe.bun_hook = Some("migrations/run.ts".into());
     recipe.assets.push("public".into());
@@ -233,7 +233,7 @@ fn bun_preserves_dependency_cache_without_skipping_implicit_native_builds() {
             .render(
                 root.path(),
                 Path::new(""),
-                &TakoToml::parse("compiled=true").unwrap(),
+                &TakoToml::parse("compile=true").unwrap(),
             )
             .unwrap()
     };
@@ -254,7 +254,7 @@ fn custom_bun_http_scripts_keep_their_main_and_separate_sdk_hook() {
     let mut recipe = recipe(BuildAdapter::Bun, "");
     recipe.bun_hook = Some("release.ts".into());
     let render = |start: &str| {
-        let config = TakoToml::parse(&format!("compiled=true\nstart={start}")).unwrap();
+        let config = TakoToml::parse(&format!("compile=true\nstart={start}")).unwrap();
         recipe.render(root.path(), Path::new(""), &config)
     };
     let file = render("['bun','run','http.ts','two words']").unwrap();
@@ -290,7 +290,7 @@ fn bun_compiler_generates_static_lazy_imports_for_every_sdk_role() {
     let unusual = "quoted\"<>\u{2028}\u{2029}.ts";
     fs::write(root.path().join("server/channels").join(unusual), "").unwrap();
     fs::write(root.path().join("index.ts"), "").unwrap();
-    let config = TakoToml::parse("compiled=true\napp_root='server'").unwrap();
+    let config = TakoToml::parse("compile=true\napp_root='server'").unwrap();
     let mut recipe = recipe(BuildAdapter::Bun, "index.ts");
     recipe.bun_hook = Some("migrate.ts".into());
     let file = recipe.render(root.path(), Path::new(""), &config).unwrap();
@@ -803,12 +803,7 @@ runtime_setup = "echo release"
 fn compiler_pins_do_not_install_tools_in_final_images() {
     let root = TempDir::new().unwrap();
     for (runtime, pin, provider, extra) in [
-        (
-            BuildAdapter::Bun,
-            "1.3.9",
-            "oven/bun:1.3.9",
-            "compiled=true",
-        ),
+        (BuildAdapter::Bun, "1.3.9", "oven/bun:1.3.9", "compile=true"),
         (BuildAdapter::Go, "1.25", "golang:1.25-bookworm", ""),
         (BuildAdapter::Rust, "1.92", "rust:1.92-bookworm", ""),
     ] {

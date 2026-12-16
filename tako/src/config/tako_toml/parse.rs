@@ -79,12 +79,12 @@ impl TakoToml {
         let schemas = parse_string_array(&raw, "schemas")?.unwrap_or_default();
         let main = parse_optional_string(&raw, "main")?;
         let (runtime, runtime_version_pin) = parse_runtime_spec(&raw)?;
-        let compiled = match raw.get("compiled") {
+        let compile = match raw.get("compile") {
             Some(toml::Value::Boolean(value)) => *value,
             None => false,
             _ => {
                 return Err(ConfigError::Validation(
-                    "'compiled' must be a boolean".into(),
+                    "'compile' must be a boolean".into(),
                 ));
             }
         };
@@ -133,7 +133,7 @@ impl TakoToml {
             main,
             runtime,
             runtime_version_pin,
-            compiled,
+            compile,
             container,
             image,
             compose,

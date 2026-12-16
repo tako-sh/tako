@@ -89,7 +89,7 @@ Check both API versions with `docker version` and the available target platforms
 | Project                                     | How Tako builds the release                                                                                                |
 | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `runtime = "bun"` or `"node"`               | Runs [JavaScript or TypeScript](/fetch-handler/) from source. Each server installs production dependencies before rollout. |
-| `runtime = "bun"` with `compiled = true`    | Compiles the app and SDK into a standalone executable during the build.                                                    |
+| `runtime = "bun"` with `compile = true`     | Compiles the app and SDK into a standalone executable during the build.                                                    |
 | `runtime = "node"` with `preset = "nextjs"` | Packages the [Next.js](/nextjs/) standalone server, traced dependencies, SDK and assets.                                   |
 | `runtime = "go"`                            | Compiles the app in a Linux build stage. Put a worker in `cmd/worker` when needed.                                         |
 | `runtime = "rust"`                          | Builds a Cargo binary with the committed `Cargo.lock`. Set `main` to the binary name when needed.                          |
@@ -166,7 +166,7 @@ For a fresh host, plan a maintenance window for stateful services.
 3. Redeploy from source or an immutable registry reference. Restore data, verify ownership and exercise an application read and write on the new server. Check the new routes and logs before directing users to the server.
 4. Switch traffic after verification. Run `tako status --json` and check requests, workflow processing and persistence. New rollback history starts with releases deployed to the new runtime.
 
-**Existing Bun apps** now run from source by default. To keep the previous executable and dependency behavior, add `compiled = true` beside `runtime = "bun"` before rebuilding. To switch an existing [Node.js](/fetch-handler/) or [Next.js](/nextjs/) Dockerfile project to a generated image, replace `container` and the custom `dev` command with the settings in its guide. Test either change with `tako preview`.
+**Existing Bun apps** now run from source by default. To keep the previous executable and dependency behavior, add `compile = true` beside `runtime = "bun"` before rebuilding. To switch an existing [Node.js](/fetch-handler/) or [Next.js](/nextjs/) Dockerfile project to a generated image, replace `container` and the custom `dev` command with the settings in its guide. Test either change with `tako preview`.
 
 ### Deploy an image built in CI
 
@@ -209,7 +209,7 @@ release = 'migrations/run.ts "release argument"'
 release = ""
 ```
 
-For a generated Bun or Node.js source image, point `release` directly at a JavaScript or TypeScript module that default-exports a function. With `compiled = true`, Bun compiles it into the app executable. At release time, the SDK initializes bindings before loading the module and passes the arguments to the function. For other commands, specify the program and arguments available inside the image. Use a shell explicitly if the command needs shell syntax.
+For a generated Bun or Node.js source image, point `release` directly at a JavaScript or TypeScript module that default-exports a function. With `compile = true`, Bun compiles it into the app executable. At release time, the SDK initializes bindings before loading the module and passes the arguments to the function. For other commands, specify the program and arguments available inside the image. Use a shell explicitly if the command needs shell syntax.
 
 The leader runs the hook once in the release image after every server prepares its images and completes any install step. A failure or timeout aborts activation. The hook can use temporary [database](/databases/) and [KV](/kv/) bindings with an updated SDK. Tako revokes temporary bindings when it finishes.
 

@@ -254,8 +254,8 @@ pub(super) fn resolve_effective_build_adapter(
         BuildAdapter::Unknown => infer_adapter_from_preset_reference(preset_ref),
         other => other,
     };
-    if tako_config.compiled && runtime != BuildAdapter::Bun {
-        return Err("compiled = true requires the Bun runtime".into());
+    if tako_config.compile && runtime != BuildAdapter::Bun {
+        return Err("compile = true requires the Bun runtime".into());
     }
     Ok(runtime)
 }

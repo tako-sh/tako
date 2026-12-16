@@ -137,7 +137,7 @@ fn promoted_generated_image_retains_preset_only_assets() {
     let project = TempDir::new().unwrap();
     let app = project.path();
     let mut config = TakoToml::parse(
-        "runtime='bun'\ncompiled=true\npreset='tanstack-start@abc1234'\nrelease='migrate.ts example'",
+        "runtime='bun'\ncompile=true\npreset='tanstack-start@abc1234'\nrelease='migrate.ts example'",
     )
     .unwrap();
     let preset = super::super::config::resolve_build_preset_ref(app, &config).unwrap();
@@ -193,7 +193,7 @@ async fn bun_sdk_roles_share_the_compiled_binary_and_preserve_hook_arguments() {
     let config = TakoToml::parse(
         r#"
 runtime = "bun"
-compiled = true
+compile = true
 main = "index.ts"
 app_root = "src"
 release = "production.ts"
@@ -225,7 +225,7 @@ fn generated_bun_rejects_commands_requiring_an_interpreter_in_the_image() {
         "[workflows]\nrun=['node', 'worker.js']",
         "[servers.lax.workflows]\nrun=['/usr/local/bin/bun', 'worker.ts']",
     ] {
-        let config = TakoToml::parse(&format!("compiled=true\n{source}")).unwrap();
+        let config = TakoToml::parse(&format!("compile=true\n{source}")).unwrap();
         let resolve = |runtime| roles::resolve(&config, app.path(), "production", runtime);
         assert!(
             resolve(BuildAdapter::Bun)

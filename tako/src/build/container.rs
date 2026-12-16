@@ -167,7 +167,7 @@ impl ImageRecipe {
         let js = matches!(self.runtime, BuildAdapter::Bun | BuildAdapter::Node)
             .then(|| javascript::Plan::resolve(context, &app, config))
             .transpose()?;
-        let source = js.as_ref().filter(|_| !config.compiled);
+        let source = js.as_ref().filter(|_| !config.compile);
         let mut file = Dockerfile::default();
         tools.stage(&mut file, "build", config.build.builder_image.as_deref());
         file.line("WORKDIR /app");
@@ -244,7 +244,7 @@ impl ImageRecipe {
         file.run(&["mkdir", "-p", "/out", "/tako-public"]);
         if let Some(js) = &js {
             js.build(&mut file, self.runtime);
-            if config.compiled {
+            if config.compile {
                 bun::finish(&mut file, self, &app, &mut command, config)?;
             }
         } else {
@@ -344,7 +344,7 @@ impl ImageRecipe {
             js.copy_source(&mut file, config, &directory, !activation.is_empty());
         } else {
             file.line("COPY --from=build /out/ /app/");
-            if config.compiled {
+            if config.compile {
                 file.line("COPY --from=build /tako-bin/ /usr/local/bin/");
             }
         }

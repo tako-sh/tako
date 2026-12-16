@@ -111,7 +111,7 @@ fn tako_toml_json_schema_accepts_reference_examples_the_parser_accepts() {
 #[test]
 fn runtime_pins_preserve_adapter_and_preset_selection() {
     for (runtime, version, extra) in [
-        ("bun", "1.4.5", "compiled = true"),
+        ("bun", "1.4.5", "compile = true"),
         ("node", "24", "preset = 'nextjs'"),
         ("go", "1.27", ""),
         ("rust", "1.100.0", ""),
@@ -138,7 +138,7 @@ fn tako_toml_json_schema_rejects_common_mistakes_the_parser_rejects() {
         ("wrong type", format!("name = 1\n{route}")),
         ("invalid app name", format!("name = \"My App\"\n{route}")),
         ("unknown runtime", format!("runtime = \"python\"\n{route}")),
-        ("nonboolean compiled", format!("compiled = 'yes'\n{route}")),
+        ("nonboolean compile", format!("compile = 'yes'\n{route}")),
         ("true install", format!("install = true\n{route}")),
         ("shell install", format!("install = 'npm ci'\n{route}")),
         ("blank install", format!("install = [' ']\n{route}")),

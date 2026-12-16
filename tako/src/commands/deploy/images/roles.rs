@@ -48,7 +48,7 @@ pub(super) fn resolve(
         .transpose()?;
     let mut bun_hook = None;
     let javascript = runtime.preset_group() == PresetGroup::Js;
-    let compiled = runtime == BuildAdapter::Bun && config.compiled;
+    let compiled = runtime == BuildAdapter::Bun && config.compile;
     let dispatcher = || {
         if compiled {
             vec![BUN_APP.into()]

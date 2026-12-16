@@ -1,6 +1,6 @@
 name = "bench-worker"
 runtime = "bun"
-compiled = true
+compile = true
 main = "index.ts"
 
 [workflows]

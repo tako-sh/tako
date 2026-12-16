@@ -113,7 +113,7 @@ pub(super) fn generate() -> Value {
             "description": "Runtime for local development and generated images. An optional numeric @version selects the toolchain for generated images independently of custom base images.",
             "examples": ["bun@1.4.5", "node@24", "go", "rust"],
         },
-        "compiled": {
+        "compile": {
             "type": "boolean",
             "default": false,
             "description": "Compile a Bun app to a standalone executable. By default Bun images ship source.",

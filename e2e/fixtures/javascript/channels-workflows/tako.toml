@@ -1,6 +1,6 @@
 name = "cw-e2e"
 runtime = "bun"
-compiled = true
+compile = true
 
 # Keep the worker warm for process identity checks across proxy handover.
 [workflows]

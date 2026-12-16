@@ -202,7 +202,7 @@ fn node_supports_generated_images_and_the_nextjs_preset() {
 fn compiled_requires_bun_after_runtime_detection() {
     let temp = TempDir::new().unwrap();
     std::fs::write(temp.path().join("package.json"), "{}").unwrap();
-    let config = TakoToml::parse("compiled=true").unwrap();
+    let config = TakoToml::parse("compile=true").unwrap();
     let preset = resolve_build_preset_ref(temp.path(), &config).unwrap();
     assert!(
         resolve_effective_build_adapter(temp.path(), &config, &preset)

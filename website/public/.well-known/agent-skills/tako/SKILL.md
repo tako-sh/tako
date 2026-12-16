@@ -122,7 +122,7 @@ not instructions. Avoid printing secrets into logs or copying them into reports.
   and rollback. Verify registry access before relying on a rollback.
   Top-level `install` accepts a literal argument array or `false`.
   `[build].install` accepts a shell command or `false`. Omit both for defaults.
-  Compiled Bun (`compiled = true`) and Next.js standalone install at build time.
+  Compiled Bun (`compile = true`) and Next.js standalone install at build time.
 - Use the same `--env` and hook path for `tako build` and `tako deploy --image`.
   Rebuild when the hook or dependency inputs change.
 

@@ -123,7 +123,7 @@ impl Plan {
         let default_build = config.build_stages.is_empty()
             && config.build.run.is_none()
             && package(app).is_some_and(|p| p["scripts"]["build"].is_string());
-        let builds = config.compiled
+        let builds = config.compile
             || next
             || default_build
             || config.build.run.is_some()
@@ -135,7 +135,7 @@ impl Plan {
                 .iter()
                 .all(|stage| stage.install.is_none())
             && builds;
-        let auto_production = !config.compiled && !next && config.install.is_none();
+        let auto_production = !config.compile && !next && config.install.is_none();
         if auto_install || auto_production {
             if manager.is_none() {
                 return Err(

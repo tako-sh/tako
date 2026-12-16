@@ -1,6 +1,6 @@
 name = "demo"
 runtime = "bun"
-compiled = true
+compile = true
 preset = "tanstack-start"
 main = "dist/server/tako-entry.mjs"
 

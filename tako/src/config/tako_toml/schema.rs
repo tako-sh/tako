@@ -30,7 +30,7 @@ pub struct TakoToml {
 
     /// Compile a Bun app to a standalone executable instead of shipping source.
     #[serde(default)]
-    pub compiled: bool,
+    pub compile: bool,
 
     /// Containerfile used for container releases. When set, production releases
     /// use this file instead of a generated Dockerfile.
