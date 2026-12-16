@@ -191,7 +191,11 @@ fn init_adapter(project_dir: &Path, existing: Option<&TakoToml>) -> Result<Build
     {
         return Ok(adapter);
     }
-    let config = existing.cloned().unwrap_or_default();
+    let mut config = existing.cloned().unwrap_or_default();
+    // Existing arbitrary commands and images do not change file detection.
+    config.start.clear();
+    config.container = None;
+    config.image = None;
     let detected = resolve_build_adapter(project_dir, &config)?;
     if matches!(detected, BuildAdapter::Unknown | BuildAdapter::Node)
         && project_dir.join("Dockerfile").is_file()

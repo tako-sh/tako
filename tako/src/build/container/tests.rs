@@ -40,6 +40,24 @@ fn cargo_workspace_selects_named_binary_and_requires_lockfile() {
 }
 
 #[test]
+fn cargo_recipe_uses_the_single_binary_target_when_main_is_omitted() {
+    let root = TempDir::new().unwrap();
+    let app = root.path();
+    fs::write(app.join("Cargo.lock"), "").unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = 'users'\n\n[[bin]]\nname = 'server'\npath = 'src/server.rs'\n",
+    )
+    .unwrap();
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(app.join("src/server.rs"), "fn main() {}\n").unwrap();
+    let dockerfile = recipe(BuildAdapter::Rust, "")
+        .render(app, Path::new(""), &TakoToml::default())
+        .unwrap();
+    assert!(dockerfile.contains(r#""--bin","server""#));
+}
+
+#[test]
 fn go_builds_http_and_worker_in_linux_and_copies_assets_and_selected_files() {
     let root = TempDir::new().unwrap();
     fs::create_dir_all(root.path().join("cmd/worker")).unwrap();

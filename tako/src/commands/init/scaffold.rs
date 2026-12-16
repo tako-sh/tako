@@ -138,19 +138,22 @@ app_root = "{}"
     } else {
         String::new()
     };
+    let runtime_id = runtime.split_once('@').map_or(*runtime, |(id, _)| id);
+    let supports_presets =
+        BuildAdapter::from_id(runtime_id).is_some_and(BuildAdapter::supports_presets);
     let main_line = if let Some(main) = main {
         format!(
             "# Required: runtime entrypoint used by `tako dev` and `tako deploy` (relative to project root).\nmain = \"{}\"",
             main
         )
-    } else {
+    } else if supports_presets {
         "# Entrypoint comes from the selected preset default `main`.\n# main = \"index.ts\""
+            .to_string()
+    } else {
+        "# Entrypoint defaults to the runtime binary; set main to override it.\n# main = \"my-binary\""
             .to_string()
     };
     let runtime_line = format!("runtime = \"{runtime}\"");
-    let runtime_id = runtime.split_once('@').map_or(*runtime, |(id, _)| id);
-    let supports_presets =
-        BuildAdapter::from_id(runtime_id).is_some_and(BuildAdapter::supports_presets);
     let preset_example = match runtime_id {
         "bun" => "tanstack-start",
         "node" => "nextjs",

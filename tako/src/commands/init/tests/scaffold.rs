@@ -327,6 +327,10 @@ fn init_template_can_leave_preset_unset() {
     });
     assert!(rendered.contains("runtime = \"go\""));
     assert!(!rendered.contains("preset ="));
+    assert!(
+        rendered.contains("# Entrypoint defaults to the runtime binary; set main to override it.")
+    );
+    assert!(!rendered.contains("selected preset default"));
 }
 
 #[test]
