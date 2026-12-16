@@ -19,9 +19,8 @@ The installer checks cgroup v2 and requires at least 65,536 subordinate UIDs and
 
 The signed server archive includes the `tako-run` launcher. It needs delegated cgroup v2 controllers, `cgroup.kill`, rootless OverlayFS and Linux support for `clone3` into a cgroup, pidfds and `mount_setattr`. The service checks delegation and its compiled policy before startup.
 
-Run `tako-server runtime-ctl backend` as the service account to check the runtime for new tasks. The default is `tako-run`. Existing tasks keep their original runtime across upgrades. During the first upgrade from a crun-only release, new tasks use crun until the upgrade commits so the old server can still recover them. Keep crun installed. To select crun for new tasks, set `Environment=TAKO_OCI_RUNTIME=crun` in a `[Service]` drop-in for the user unit `tako-runtime.service`, then reload the user manager and restart that unit. Leave the namespace anchor running.
+Run `tako-server runtime-ctl check` as the service account to verify the `tako-run` runtime is ready for new tasks.
 
-An older installation with `tako-podman-runtime.service` requires an [offline migration or a fresh host](/deployment/#upgrade-an-existing-application). The installer stops before replacing that installation.
 
 Run the installer on the server.
 
@@ -95,7 +94,6 @@ Use the provider’s web console or root SSH to run `sudo tako-server client inv
 tako network server reload production/edge
 tako network server reload production/edge --force
 tako network server upgrade production/edge
-tako network server upgrade production/edge --force
 tako network server remove production/edge
 tako network server remove production/edge --uninstall --yes
 tako network server reload edge --network production
@@ -106,7 +104,7 @@ Drain and resume use the enrolled full client's signed HTTPS access. For reload,
 
 Use the exact selector shown by `tako network server list --json`, or a bare server name. The selector has the form `<alias>/<server>`, where the alias is this machine's name for the network. Aliases are unique on a machine, so networks that share a name still get distinct selectors. Duplicate server names within a network also append `/<device-id>`. A bare name resolves in `--network`, or in the only network; with several networks, pass `--network`. Interactive server pickers list every `<alias>/<server>`. `tako network server upgrade` without a name upgrades every server in that network. Ambiguous short names are rejected. App placement in `[envs.<env>].servers` uses enrolled server names or device IDs within that environment's network; do not put maintenance selectors there.
 
-`reload` is zero-downtime by default. Its `--force` flag performs a restart. `upgrade` installs a candidate `tako-server` binary, enters upgrade mode, and checks its protocol against the CLI and every active release before reloading. It checks again after readiness, then restarts the running network agent and optional running standby on the installed binary before leaving upgrade mode. An intentionally stopped standby stays stopped. Rollback also refreshes these companion processes. A mismatch fails before reload; any failure after reload begins restores and restarts the previous binary before upgrade mode ends. `upgrade --force` attempts a protocol mismatch but keeps readiness and rollback enabled. `network server revoke <selector>` revokes the server's network membership after confirmation. Enforcement on offline peers remains pending until they reconnect. It does not uninstall the service or delete app data.
+`reload` is zero-downtime by default. Its `--force` flag performs a restart. `upgrade` installs a candidate `tako-server` binary, enters upgrade mode, and reloads it. It restarts the running network agent and optional running standby on the installed binary before leaving upgrade mode. An intentionally stopped standby stays stopped. Rollback also refreshes these companion processes. Any failure after reload begins restores and restarts the previous binary before upgrade mode ends. `network server revoke <selector>` revokes the server's network membership after confirmation. Enforcement on offline peers remains pending until they reconnect. It does not uninstall the service or delete app data.
 
 ### What happens to running apps
 

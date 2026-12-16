@@ -39,9 +39,7 @@ Use `tako --config release.toml deploy --env production` for an alternate config
 
 When `--env` is omitted, deploy targets `production`. In an interactive terminal, an implicit production deploy asks for confirmation — but only if `tako.toml` declares more than one deployable environment (`development` doesn't count). With a single environment, there's nothing the deploy could have implicitly missed, so it proceeds without asking. Passing `--env production`, `--yes`, or `-y` also skips the prompt by making the target explicit.
 
-The CLI, server, and release manifest must use the same protocol version. Tako checks before parallel deployment starts and again on each server before image validation, release hooks, workflow synchronization, or app startup. A mismatch fails the deploy without starting those workloads. `--force` attempts the incompatible deploy but does not skip validation or readiness checks; unlike `--yes`, it does not control confirmation prompts.
-
-Inspect a mismatch before choosing to force it. For automation, select the environment explicitly and use `--yes` only when the deployment is already authorized.
+The CLI, server, and release manifest must use the same protocol version. Tako checks before parallel deployment starts and again on each server before image validation, release hooks, workflow synchronization, or app startup. A mismatch fails the deploy without starting those workloads. For automation, select the environment explicitly and use `--yes` only when the deployment is already authorized.
 
 Deploy validates secrets, storage credentials, provider credentials, routes, live server platforms, workflow/channel storage requirements, and local-storage limitations before build work starts.
 
@@ -155,9 +153,9 @@ Press Ctrl+C to stop the containers and remove temporary data volumes and locall
 
 ### Upgrade an existing application
 
-Use matching CLI, server and SDK versions. The installer stops when it finds the old `tako-podman-runtime.service` unit. Containers and named volumes are separate between runtimes. Older binary releases require a new image deployment.
+Use matching CLI, server and SDK versions. Older binary releases require a new image deployment.
 
-For an image-only Podman host with the default `tako` account, storage and `/opt/tako` layout, follow the [offline migration guide](https://github.com/tako-sh/tako/blob/master/scripts/MIGRATION.md) from the matching release. Take a full snapshot, stop writes and run the migration dry run first. Every active and retained release needs either a retained bundle or an immutable registry digest. The migration copies and verifies named volumes. Tako recreates Compose image pins from the private release inputs. Verify a historical rollback and a return to the active version before reopening traffic.
+Legacy Podman installations are not migrated in place. Back up application data, stop writes and deploy to a fresh server or a fresh installation. Verify historical rollback and data access before reopening traffic; old release bundles and container-friendly runtimes are not compatible.
 
 For a fresh host, plan a maintenance window for stateful services.
 

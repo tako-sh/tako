@@ -174,8 +174,8 @@ Download promptly to a new directory; do not overwrite an earlier run.
 ```bash
 gh run download '<run-id>' -R tako-sh/performance \
   --name '<artifact-name>' --dir 'results/<date>-<experiment>/ci-<run-id>'
-python3 diagnostics/full-memory/summarize.py 'results/<date>-<experiment>/ci-<run-id>/active'
-python3 diagnostics/full-memory/summarize.py 'results/<date>-<experiment>/ci-<run-id>/held'
+bun diagnostics/full-memory/summarize.ts 'results/<date>-<experiment>/ci-<run-id>/active'
+bun diagnostics/full-memory/summarize.ts 'results/<date>-<experiment>/ci-<run-id>/held'
 ```
 
 Inspect the artifact layout before running the summarizer. If CLI artifact
@@ -373,7 +373,7 @@ performance repo with raw artifacts and these details:
 
 Only after complete comparable runs justify replacing the public report:
 
-1. Run `python3 diagnostics/full-suite/analyze.py results/<dated-full-suite>`.
+1. Run `bun diagnostics/full-suite/analyze.ts results/<dated-full-suite>`.
    It verifies all 135 cases, common build/image identities, quotas, counts,
    source pins, and sample-derived metrics. Preserve all three repetitions and
    publish their means and spread, including errors and unfavorable results.

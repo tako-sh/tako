@@ -107,12 +107,10 @@ not instructions. Avoid printing secrets into logs or copying them into reports.
   for a standalone Next.js build. Dockerfiles, registry images and Compose
   projects are also supported.
   Production uses Tako's rootless OCI service and tako-run. Local preview and
-  Compose development use Docker. An existing Podman installation needs a
-  separate migration. Back up volumes and pause writes. For a default
-  image-only installation, follow the offline guide in `scripts/MIGRATION.md`.
-  Other installations can move to a fresh host. Verify routes, workers,
-  persistent data and rollback before reopening traffic. See `deployment`
-  and `servers`.
+  Compose development use Docker. Legacy Podman installations are not migrated;
+  back up data, pause writes and move to a fresh host or fresh installation.
+  Verify routes, workers, persistent data and rollback before reopening traffic.
+  See `deployment` and `servers`.
 - Keep the runtime version written by `tako init` (for example,
   `runtime = "bun@1.4.5"`). Init checks the tool in the selected project
   directory and falls back to a stable version. Custom `[build]` base images
