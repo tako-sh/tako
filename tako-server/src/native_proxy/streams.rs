@@ -1,7 +1,9 @@
 //! Each runtime relay passes its chosen deployment identity through a private
 //! Unix socket. Only effective WireGuard servers can send a second hop.
 use super::{NativeProxy, ServerState, now};
+use crate::native_services::PrivateRoute;
 use crate::proxy::{BackendResolution, PrivateHttp, resolve_service_backend};
+use std::net::{Ipv6Addr, SocketAddrV6};
 use std::{
     io,
     net::IpAddr,
@@ -18,7 +20,7 @@ use tokio::{
     time::timeout,
 };
 
-const PORT: u16 = 9849;
+pub(super) const PORT: u16 = 9849;
 const LIMIT: usize = 512;
 const HANDSHAKE: Duration = Duration::from_secs(4);
 
@@ -40,7 +42,7 @@ async fn listen(
     state: &Arc<ServerState>,
     http: &Arc<PrivateHttp>,
 ) -> io::Result<()> {
-    let mesh = TcpListener::bind((proxy.address, PORT)).await?;
+    let mesh = TcpListener::bind((proxy.address, proxy.service_port)).await?;
     let path = proxy.path.join("services.sock");
     let uid = unsafe { libc::geteuid() };
     if let Ok(metadata) = std::fs::symlink_metadata(&path) {
@@ -95,16 +97,93 @@ async fn read_target(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Servic
 }
 
 impl NativeProxy {
-    pub(crate) fn admits_http(
+    /// Recheck placement on each request, including HTTP keep-alive reuse.
+    /// The directory only permits remote forwarding for a local caller.
+    pub(crate) fn http_route(
         &self,
         target: &ServiceTarget,
         peer: Option<IpAddr>,
         apps: &crate::instances::AppManager,
-    ) -> bool {
-        !self.export_replaced.load(Ordering::Acquire)
-            && target.tcp_port().is_none()
-            && self.directory.read().destination(target, peer, now()) == Some(self.address)
-            && matches_release(apps, target)
+    ) -> PrivateRoute {
+        if self.export_replaced.load(Ordering::Acquire) || target.tcp_port().is_some() {
+            return PrivateRoute::Unavailable;
+        }
+        let Some(address) = self.directory.read().destination(target, peer, now()) else {
+            return PrivateRoute::Unavailable;
+        };
+        if address != self.address {
+            return PrivateRoute::Remote(HttpRelay {
+                source: self.address,
+                destination: SocketAddrV6::new(address, self.service_port, 0, 0),
+                target: target.clone().into(),
+            });
+        }
+        if matches_release(apps, target) {
+            PrivateRoute::Local(target.clone())
+        } else {
+            PrivateRoute::Unavailable
+        }
+    }
+}
+
+async fn connect_service(
+    source: Ipv6Addr,
+    destination: SocketAddrV6,
+    target: &str,
+) -> io::Result<tokio::net::TcpStream> {
+    timeout(HANDSHAKE, async {
+        let socket = TcpSocket::new_v6()?;
+        socket.bind((source, 0).into())?;
+        let mut upstream = socket.connect(destination.into()).await?;
+        upstream.write_u16(target.len() as u16).await?;
+        upstream.write_all(target.as_bytes()).await?;
+        Ok(upstream)
+    })
+    .await?
+}
+
+/// Pingora owns the HTTP request on the forwarding server as well as the
+/// destination. The peer handshake is sent once, before the first request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HttpRelay {
+    source: Ipv6Addr,
+    destination: SocketAddrV6,
+    target: String,
+}
+
+impl HttpRelay {
+    pub(crate) fn peer(self) -> Box<pingora_core::upstreams::peer::HttpPeer> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut peer =
+            pingora_core::upstreams::peer::HttpPeer::new(self.destination, false, String::new());
+        // One mesh endpoint serves multiple apps and environments. Never
+        // reuse a connection whose first frame selected another target.
+        let mut key = DefaultHasher::new();
+        self.target.hash(&mut key);
+        peer.group_key = key.finish();
+        peer.options.custom_l4 = Some(Arc::new(self));
+        peer.options.connection_timeout = Some(HANDSHAKE);
+        peer.options.write_timeout = Some(Duration::from_secs(30));
+        Box::new(peer)
+    }
+}
+
+#[async_trait::async_trait]
+impl pingora_core::connectors::l4::Connect for HttpRelay {
+    async fn connect(
+        &self,
+        _addr: &pingora_core::protocols::l4::socket::SocketAddr,
+    ) -> pingora_core::Result<pingora_core::protocols::l4::stream::Stream> {
+        connect_service(self.source, self.destination, &self.target)
+            .await
+            .map(Into::into)
+            .map_err(|error| {
+                pingora_core::Error::because(
+                    pingora_core::ErrorType::ConnectError,
+                    "Connecting to private HTTP service",
+                    error,
+                )
+            })
     }
 }
 
@@ -151,9 +230,7 @@ async fn handle(
     let Some(address) = proxy.directory.read().destination(&target, peer, now()) else {
         return Ok(());
     };
-    if target.tcp_port().is_some() {
-        guard.mark_long_lived();
-    } else if address == proxy.address {
+    if target.tcp_port().is_none() {
         // From here Pingora owns admission and drain accounting per request,
         // including upgrades, streaming responses and keep-alive reuse.
         drop(guard);
@@ -162,6 +239,7 @@ async fn handle(
             .await
             .map_err(io::Error::other);
     }
+    guard.mark_long_lived();
     let (mut upstream, _active) = if address == proxy.address {
         let app = target.app().as_str();
         let BackendResolution::Ready { backend, .. } = resolve_service_backend(
@@ -190,12 +268,12 @@ async fn handle(
             Some(active),
         )
     } else {
-        let socket = TcpSocket::new_v6()?;
-        socket.bind((proxy.address, 0).into())?;
-        let mut upstream = timeout(HANDSHAKE, socket.connect((address, PORT).into())).await??;
-        let name = String::from(target);
-        upstream.write_u16(name.len() as u16).await?;
-        upstream.write_all(name.as_bytes()).await?;
+        let upstream = connect_service(
+            proxy.address,
+            SocketAddrV6::new(address, proxy.service_port, 0, 0),
+            &String::from(target),
+        )
+        .await?;
         (upstream, None)
     };
     tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
@@ -207,7 +285,19 @@ mod tests {
     use super::*;
     use crate::instances::{AppConfig, InstanceState};
     use crate::socket::AppState;
+    use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::UnixStream;
+
+    async fn read_headers(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                return;
+            }
+        }
+    }
 
     struct Fixture {
         _data: crate::isolation::fixture::TestDataDir,
@@ -290,15 +380,13 @@ mod tests {
 
     #[tokio::test]
     async fn private_http_holds_the_backend_until_the_response_and_rechecks_keepalive() {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-
         let target = "data/production/web";
         let f = fixture("web", target).await;
         let (mut client, relay) = UnixStream::pair().unwrap();
         let serve = handle(
             f.proxy.clone(),
             f.state.clone(),
-            PrivateHttp::new(&f.state).unwrap(),
+            PrivateHttp::new(&f.state, None).unwrap(),
             relay,
             None,
         );
@@ -310,14 +398,7 @@ mod tests {
             client.write_all(request).await.unwrap();
             let (socket, _) = f.upstream.accept().await.unwrap();
             let mut backend = BufReader::new(socket);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                assert!(backend.read_line(&mut line).await.unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-            }
+            read_headers(&mut backend).await;
             assert_eq!(f.instance.short_in_flight(), 1);
             backend
                 .get_mut()
@@ -325,13 +406,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut client = BufReader::new(client);
-            loop {
-                line.clear();
-                assert!(client.read_line(&mut line).await.unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-            }
+            read_headers(&mut client).await;
             assert_eq!(f.instance.short_in_flight(), 1);
             backend.get_mut().write_all(b"done").await.unwrap();
             let mut body = [0; 4];
@@ -342,7 +417,7 @@ mod tests {
             }
             f.proxy.clear();
             client.get_mut().write_all(request).await.unwrap();
-            line.clear();
+            let mut line = String::new();
             client.read_line(&mut line).await.unwrap();
             assert!(line.starts_with("HTTP/1.1 503"), "{line}");
         };
@@ -352,6 +427,128 @@ mod tests {
         .await
         .unwrap();
         result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn private_http_serves_signed_storage_from_the_selected_app() {
+        use tako_core::{StorageBinding, StorageProvider};
+        let target = "data/production/web";
+        let f = fixture("web", target).await;
+        let binding = StorageBinding {
+            provider: StorageProvider::Local,
+            resource: None,
+            bucket: None,
+            endpoint: None,
+            region: None,
+            access_key_id: None,
+            secret_access_key: None,
+            force_path_style: false,
+            public_base_url: None,
+            path: Some("storage/uploads".into()),
+            signing_key: Some("test-signing-key".into()),
+        };
+        let app = f.state.app_manager.get_app("data/production").unwrap();
+        app.config
+            .write()
+            .storages
+            .insert("uploads".into(), binding);
+        let paths = crate::release::app_runtime_data_paths(f._data.path(), "data/production");
+        let root = paths.tako.join("storages/objects/storage/uploads/avatars");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a b.txt"), "hello").unwrap();
+
+        let (mut client, relay) = UnixStream::pair().unwrap();
+        client.write_u16(target.len() as u16).await.unwrap();
+        client.write_all(target.as_bytes()).await.unwrap();
+        client.write_all(b"GET /_tako/storages/uploads/avatars/a%20b.txt?expires=4102444800&token=970ee037d59e09374aca4ce2cea30fe57b397bed8e40ecd921dc49496cf05eb9 HTTP/1.1\r\nHost: sibling.internal\r\nConnection: close\r\n\r\n").await.unwrap();
+        timeout(
+            Duration::from_secs(5),
+            handle(
+                f.proxy,
+                f.state.clone(),
+                PrivateHttp::new(&f.state, None).unwrap(),
+                relay,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("hello"));
+    }
+
+    #[tokio::test]
+    async fn remote_http_releases_idle_requests_and_drains_event_streams() {
+        let target = "data/production/web";
+        let mut f = fixture("web", target).await;
+        let mesh = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let proxy = Arc::get_mut(&mut f.proxy).unwrap();
+        proxy.address = Ipv6Addr::UNSPECIFIED;
+        proxy.service_port = mesh.local_addr().unwrap().port();
+        proxy
+            .directory
+            .write()
+            .set_fixture_address(Ipv6Addr::LOCALHOST);
+        let (mut client, relay) = UnixStream::pair().unwrap();
+        let serve = handle(
+            f.proxy.clone(),
+            f.state.clone(),
+            PrivateHttp::new(&f.state, None).unwrap(),
+            relay,
+            None,
+        );
+        let exercise = async {
+            client.write_u16(target.len() as u16).await.unwrap();
+            client.write_all(target.as_bytes()).await.unwrap();
+            let request = b"GET / HTTP/1.1\r\nHost: web.internal\r\n\r\n";
+            client.write_all(request).await.unwrap();
+            let mut client = BufReader::new(client);
+            let (mut socket, _) = mesh.accept().await.unwrap();
+            assert_eq!(
+                read_target(&mut socket).await.unwrap(),
+                target.parse().unwrap()
+            );
+            let mut remote = BufReader::new(socket);
+            read_headers(&mut remote).await;
+            assert_eq!(f.state.proxy_requests.active_count(), 1);
+            remote
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            drop(remote);
+            read_headers(&mut client).await;
+            let mut body = [0; 2];
+            client.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"ok");
+            while f.state.proxy_requests.active_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+
+            client.get_mut().write_all(request).await.unwrap();
+            let (mut socket, _) = mesh.accept().await.unwrap();
+            assert_eq!(
+                read_target(&mut socket).await.unwrap(),
+                target.parse().unwrap()
+            );
+            let mut remote = BufReader::new(socket);
+            read_headers(&mut remote).await;
+            remote.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\ndata\n\r\n").await.unwrap();
+            read_headers(&mut client).await;
+            assert_eq!(f.state.proxy_requests.active_count(), 1);
+            f.state.proxy_requests.begin_drain();
+            client.read_to_end(&mut Vec::new()).await.unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(8), async {
+            tokio::join!(serve, exercise)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(f.state.proxy_requests.active_count(), 0);
     }
 
     #[tokio::test]
@@ -387,7 +584,7 @@ mod tests {
                 handle(
                     proxy,
                     state.clone(),
-                    PrivateHttp::new(&state).unwrap(),
+                    PrivateHttp::new(&state, None).unwrap(),
                     relay,
                     None
                 ),

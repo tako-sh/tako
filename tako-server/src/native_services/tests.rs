@@ -3,6 +3,13 @@ use tako_network::{
     Approval, DeviceKind, LocalDeviceKeys, NetworkDescriptor, Permissions, ServerInfo, WgChallenge,
 };
 
+#[cfg(target_os = "linux")]
+impl ServiceDirectory {
+    pub(crate) fn set_fixture_address(&mut self, address: Ipv6Addr) {
+        self.view.as_mut().unwrap().address = address;
+    }
+}
+
 #[test]
 fn invocations_require_server_attestation_and_bind_target_body_and_nonce() {
     use crate::native_invocation::{ReplayGuard, SignedInvocation};

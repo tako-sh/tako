@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 mod streams;
+#[cfg(target_os = "linux")]
+pub(crate) use streams::HttpRelay;
 
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::PathBuf;
@@ -26,6 +28,8 @@ pub(crate) struct NativeProxy {
     /// Server addresses that database routes were last resolved against.
     database_peers: parking_lot::Mutex<Option<Vec<(String, IpAddr)>>>,
     pub(crate) address: Ipv6Addr,
+    #[cfg(target_os = "linux")]
+    service_port: u16,
 }
 
 impl NativeProxy {
@@ -91,6 +95,8 @@ impl NativeProxy {
             invocations: Default::default(),
             database_peers: Default::default(),
             address: config.network.id.address(&member.request.wg_public_key),
+            #[cfg(target_os = "linux")]
+            service_port: streams::PORT,
         });
         let directory = Directory::open(&service.path, true)?;
         {
@@ -165,7 +171,12 @@ impl NativeProxy {
             runtime.spawn(streams::serve(
                 service.clone(),
                 state.clone(),
-                crate::proxy::PrivateHttp::new(&state)?,
+                crate::proxy::PrivateHttp::new(
+                    &state,
+                    Some(crate::native_channels::Client::new(
+                        service.path.join("channels.sock"),
+                    )),
+                )?,
             ));
         }
         state
@@ -435,6 +446,8 @@ mod tests {
             invocations: Default::default(),
             database_peers: Default::default(),
             address: Ipv6Addr::LOCALHOST,
+            #[cfg(target_os = "linux")]
+            service_port: streams::PORT,
         }
     }
 

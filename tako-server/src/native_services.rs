@@ -44,7 +44,9 @@ pub enum PrivateRoute {
     Public,
     Forbidden,
     Unavailable,
-    Local(AppEnv),
+    Local(ServiceTarget),
+    #[cfg(target_os = "linux")]
+    Remote(crate::native_proxy::HttpRelay),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -503,7 +505,7 @@ impl ServiceDirectory {
         }
         let placements = self.placements(&app, now);
         if placements.iter().any(|p| p.server_id == self.local_server) {
-            return PrivateRoute::Local(app);
+            return PrivateRoute::Local(app.into());
         }
         PrivateRoute::Unavailable
     }

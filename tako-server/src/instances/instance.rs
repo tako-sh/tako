@@ -248,7 +248,6 @@ impl Instance {
         &self.build_version
     }
 
-    #[cfg(test)]
     pub fn port(&self) -> Option<u16> {
         self.endpoint().map(|endpoint| endpoint.port())
     }

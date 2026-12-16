@@ -59,6 +59,7 @@ impl TakoProxy {
 pub struct RequestCtx {
     pub(super) request_guard: Option<crate::request_drain::RequestGuard>,
     pub(super) private_request: bool,
+    pub(super) relay_peer: Option<Box<HttpPeer>>,
     pub(super) backend: Option<Backend>,
     pub(super) backend_request_started: bool,
     /// The upstream answered `101 Switching Protocols`.
@@ -165,6 +166,7 @@ impl ProxyHttp for TakoProxy {
         RequestCtx {
             request_guard: None,
             private_request: false,
+            relay_peer: None,
             backend: None,
             backend_request_started: false,
             upgraded: false,
@@ -288,6 +290,9 @@ impl ProxyHttp for TakoProxy {
         _session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
+        if let Some(peer) = &ctx.relay_peer {
+            return Ok(peer.clone());
+        }
         // ctx.is_https was already computed in request_filter
 
         let backend = ctx

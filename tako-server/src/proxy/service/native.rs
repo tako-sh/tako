@@ -15,7 +15,10 @@ pub(super) struct RelayRoute {
 
 #[cfg(target_os = "linux")]
 impl PrivateHttp {
-    pub(crate) fn new(state: &crate::ServerState) -> Result<Arc<Self>> {
+    pub(crate) fn new(
+        state: &crate::ServerState,
+        native_channels: Option<crate::native_channels::Client>,
+    ) -> Result<Arc<Self>> {
         // This listener has no public routes, control endpoint, or TLS redirects.
         let mut proxy = TakoProxy::new(
             state.load_balancer.clone(),
@@ -30,6 +33,16 @@ impl PrivateHttp {
         proxy.draining = state.drain_flag();
         proxy.spawn_gate = state.spawn_gate.clone();
         proxy.proxy_requests = state.proxy_requests.clone();
+        let store = state.state_store.clone();
+        let target: crate::channels::ChannelTargetResolver =
+            Arc::new(move |app: &str| crate::channels::ChannelTarget::for_app(&store, app));
+        if let Some(client) = native_channels {
+            proxy.set_native_channel_client(client.with_target_resolver(target.clone()));
+        }
+        proxy.set_channel_target_resolver(target);
+        proxy.direct_channel_stores = state.direct_channel_stores.clone();
+        proxy.channel_credentials_generation = state.channel_credentials_generation.clone();
+        proxy.channel_registry = state.channel_registry.clone();
         let conf = Arc::new(super::super::server::proxy_server_conf()?);
         let mut http = pingora_proxy::http_proxy(&conf, proxy);
         http.server_options = Some(super::super::server::public_http_server_options());
@@ -111,6 +124,17 @@ impl TakoProxy {
     }
 
     pub(super) fn native_route(&self, session: &Session) -> PrivateRoute {
+        #[cfg(target_os = "linux")]
+        if let Some(route) = session
+            .digest()
+            .and_then(|digest| digest.proxy_digest.as_ref())
+            .and_then(|digest| digest.user_data.as_ref())
+            .and_then(|data| data.downcast_ref::<RelayRoute>())
+        {
+            return route
+                .proxy
+                .http_route(&route.target, route.peer, self.lb.app_manager());
+        }
         let host = request_host(session.req_header());
         match &self.native_services {
             Some(services) => {
