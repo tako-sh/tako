@@ -12,12 +12,12 @@ Requires the `tako` binary to be built first (`cargo build -p tako-cli`).
 
 Focused native-network tests live in `e2e/cli/`. Run `cargo test -p tako-cli --bin tako network::` for configuration, identity, ownership, resolver cleanup, SSH configuration, and transport unit tests.
 
-The following scripts must run inside disposable privileged Linux containers, with the checkout mounted read-only. They reject execution outside a container. Install Python, iproute2, ping, wireguard-tools, wireguard-go, OpenSSH client/server, systemd-resolved, and D-Bus in the test image:
+The following scripts must run inside disposable privileged Linux containers, with the checkout mounted read-only. They reject execution outside a container. Install Bun, iproute2, ping, wireguard-tools, wireguard-go, OpenSSH client/server, systemd-resolved, and D-Bus in the test image:
 
 ```bash
-python3 /checkout/e2e/cli/embedded-wireguard.py /checkout/target/debug/tako
-python3 /checkout/e2e/cli/private-dns.py /checkout/target/debug/tako
-python3 /checkout/e2e/cli/rootless-ssh.py /checkout/target/debug/deps/tako-TEST_HASH
+bun /checkout/e2e/cli/embedded-wireguard.ts /checkout/target/debug/tako
+bun /checkout/e2e/cli/private-dns.ts /checkout/target/debug/tako
+bun /checkout/e2e/cli/rootless-ssh.ts /checkout/target/debug/deps/tako-TEST_HASH
 ```
 
 Use the test executable reported by `cargo test -p tako-cli --bin tako --no-run` for `tako-TEST_HASH`. The first script exercises two embedded tunnels in isolated namespaces; it substitutes the resolver adapter because D-Bus cannot see those namespaces. The second uses real systemd-resolved and a peer DNS server to check private names, split DNS, conflict rollback, and disconnect cleanup even with a stopped resolver or damaged hosts block. The third drops privileges before exercising a 1 MiB TCP round trip and a slow reader across TCP closure, then checks concurrent OpenSSH channels, paths with spaces and percent signs, and exclusion between active SSH sessions and system connection changes. It also enables nonlocal binding to check that unassigned addresses are not mistaken for active system tunnels. The reference WireGuard executable is a test peer, not a Tako runtime dependency.
@@ -79,7 +79,7 @@ A second Compose app uses the same service and volume names. Each web service mu
 
 ### Disposable VM reboot
 
-Use a dedicated Linux VM with the installed service, its default `tako` account and **one** deployed fixture. Use `standalone` for `e2e/fixtures/javascript/channels-workflows` or `compose` for `e2e/fixtures/compose/sdk`. Point a valid HTTPS hostname directly at this VM. Ensure no other host can claim the test workflows. From a workstation with Bash, GNU `timeout`, SSH, curl and jq, use a trusted SSH host alias with passwordless sudo access for the service account.
+Use a dedicated Linux VM with the installed service, its default `tako` account and **one** deployed fixture. Use `standalone` for `e2e/fixtures/javascript/channels-workflows` or `compose` for `e2e/fixtures/compose/sdk`. Point a valid HTTPS hostname directly at this VM. Ensure no other host can claim the test workflows. From a workstation with Bash, GNU `timeout`, SSH, curl and jq, with Bun available on the VM for the service account, use a trusted SSH host alias with passwordless sudo access for the service account.
 
 ```bash
 e2e/verify-host-reboot.sh standalone admin@disposable-vm https://cw.example.com
@@ -106,7 +106,7 @@ For `on_demand_integration` and `rolling_update_integration`, an installed dispo
 
 On disposable GitHub Actions runners, `e2e/prepare-ci-host.sh` loads the host's WireGuard module and verifies interface creation and IPv6 addressing in a temporary network namespace. The runner's AppArmor profiles also apply inside the privileged AlmaLinux fixture. The script permits DAC reads by `unix-chkpwd` for the mode-000 shadow file and lets `pasta` receive SIGTERM from Podman during namespace teardown ([runner issue 15182](https://github.com/actions/runner-images/issues/15182)). These changes apply only to the disposable runner.
 
-The native host jobs also boot Ubuntu and AlmaLinux fixtures with systemd and run `e2e/docker/server/verify-native-helper.py`. This checks the installed helper's real socket, restricted service permissions, WireGuard configuration, IPv6 addressing, repeated reconciliation, isolation, removal, and temporary key-file cleanup before the Rust build finishes. WireGuard temporary configuration lives in the root-only `/etc/wireguard/tako` directory accepted by Ubuntu's default `wg` AppArmor profile.
+The native host jobs also boot Ubuntu and AlmaLinux fixtures with systemd and run `e2e/docker/server/verify-native-helper.ts`. This checks the installed helper's real socket, restricted service permissions, WireGuard configuration, IPv6 addressing, repeated reconciliation, isolation, removal, and temporary key-file cleanup before the Rust build finishes. WireGuard temporary configuration lives in the root-only `/etc/wireguard/tako` directory accepted by Ubuntu's default `wg` AppArmor profile.
 
 For a focused installed-isolation check after building the glibc server:
 
@@ -122,7 +122,7 @@ Verify the standalone Bun SDK bootstraps using Bun 1.4.4 on Linux:
 
 ```sh
 bun run --filter tako.sh build
-python3 e2e/verify-bun-executable.py
+bun e2e/verify-bun-executable.ts
 ```
 
 The Bun deploy fixture checks the compiled executable inside the deployed image.

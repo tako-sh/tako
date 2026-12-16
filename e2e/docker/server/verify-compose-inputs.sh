@@ -7,10 +7,12 @@ test "$#" = 0
 # and a current service placement. The normal web healthcheck uses localhost.
 runtime="/run/user/$(id -u tako)"
 runuser -u tako -- env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" sh -eu <<'CHECK_RELAY'
-web=$(/usr/local/bin/tako-server runtime-ctl list | python3 -c '
-import json, sys
-print(next(item["id"] for item in json.load(sys.stdin) if item["running"]
-           and item["labels"].get("sh.tako.compose.service") == "web"))')
+web=$(/usr/local/bin/tako-server runtime-ctl list | /usr/local/bin/bun -e '
+const items = await new Response(Bun.stdin).json();
+const web = items.find((item) => item.running && item.labels?.["sh.tako.compose.service"] === "web");
+if (!web) process.exit(1);
+console.log(web.id);
+')
 test -n "$web"
 /usr/local/bin/tako-server runtime-ctl exec "$web" bun -e '
   for (const host of ["web.internal", "bun-redis.internal"]) {
@@ -42,11 +44,13 @@ if [ -z "$record" ]; then
   exit 1
 fi
 test "$(stat -c %U:%a "$record")" = tako:600
-source=$(python3 - "$release/app.json" <<'PY'
-import json, pathlib, sys
-manifest = pathlib.Path(sys.argv[1])
-print(manifest.parent / json.loads(manifest.read_text()).get('app_dir', ''))
-PY
+source=$(/usr/local/bin/bun -e '
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+const manifest = process.argv[1];
+const parsed = JSON.parse(readFileSync(manifest, "utf8"));
+console.log(resolve(dirname(manifest), parsed.app_dir ?? ""));
+' "$release/app.json"
 )
 setpriv --reuid="$identity" --regid="$identity" --groups=tako-app --no-new-privs sh -s -- "$source" "$private" "$record" <<'SH'
 set -eu

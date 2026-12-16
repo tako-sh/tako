@@ -13,4 +13,4 @@ esac
 rustc --edition 2024 -O -C target-feature=+crt-static -C strip=symbols -C panic=abort \
     rust/main.rs -o "$out/rust-http"
 chmod 755 "$out/rust-http"
-python3 scratch.py "$out" rust "$arch"
+bun scratch.ts "$out" rust "$arch"

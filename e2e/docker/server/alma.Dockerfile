@@ -14,12 +14,24 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
       openssh-clients \
       procps-ng \
       sudo \
-      systemd systemd-resolved dbus iproute wireguard-tools nftables python3 \
-      crun slirp4netns netavark aardvark-dns shadow-utils bubblewrap skopeo util-linux \
+      systemd systemd-resolved dbus iproute wireguard-tools nftables \
+      curl \
+      unzip \
+      slirp4netns netavark aardvark-dns shadow-utils bubblewrap skopeo util-linux \
       xz \
       zstd \
     && dnf clean all \
     && rm -rf /var/cache/dnf
+
+# Bun runs the disposable fixture control scripts and proxy wrapper.
+RUN --mount=type=bind,source=scripts/install-bun.sh,target=/tmp/install-bun.sh \
+    --mount=type=secret,id=proxy_ca,mode=0444 \
+  if [ -s /run/secrets/proxy_ca ]; then \
+    export SSL_CERT_FILE=/run/secrets/proxy_ca CURL_CA_BUNDLE=/run/secrets/proxy_ca NODE_EXTRA_CA_CERTS=/run/secrets/proxy_ca; \
+  fi; \
+  BUN_INSTALL=/usr/local/bun bash /tmp/install-bun.sh bun-v1.4.4; \
+  ln -sf /usr/local/bun/bin/bun /usr/local/bin/bun; \
+  chmod -R a+rX /usr/local/bun
 
 # Pre-install tako-server (with dummy binary, installer creates user/service)
 COPY scripts/install-tako-server.sh /tmp/install-tako-server.sh

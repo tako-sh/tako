@@ -18,7 +18,6 @@ effective=$(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status)
 test "$((0x$effective & 6))" -eq 0
 ! command -v podman
 /usr/local/libexec/tako/umoci --version
-crun --version
 ! command -v docker
 exec env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin sudo -n -l
 SH

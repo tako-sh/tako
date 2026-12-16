@@ -12,7 +12,7 @@ rounds=5
 bench=benchmarks/runtime/launcher
 "$bench/build-sdk.sh" "$out"
 rustc --edition 2024 -O -C target-feature=+crt-static -C panic=abort "$bench/probe.rs" -o "$out/proc-http"
-python3 -B "$bench/../workloads/scratch.py" "$out" proc "$(go env GOARCH)"
+bun "$bench/../workloads/scratch.ts" "$out" proc "$(go env GOARCH)"
 cargo test --locked -p tako-oci --test installed --no-run
 cargo test --locked --release -p tako-server --bin tako-server --no-run
 ( set -C; : > "$out/proxy.jsonl" )
@@ -48,5 +48,5 @@ cargo test -p tako-oci --locked --test installed -- --ignored --exact installed_
 restore
 trap - EXIT
 echo '{"service_teardown":true}' >> "$data"
-python3 -B benchmarks/runtime/report.py "$data"
-python3 -B benchmarks/runtime/report.py --proxy "$out/proxy.jsonl"
+bun benchmarks/runtime/report.ts "$data"
+bun benchmarks/runtime/report.ts --proxy "$out/proxy.jsonl"

@@ -6,7 +6,7 @@ Record the commit, toolchain versions, architecture and image IDs with the run.
 
 ## Matched native and OCI binaries
 
-On Linux with Python 3, Go, and Rust with a static C runtime available:
+On Linux with Bun, Go, and Rust with a static C runtime available:
 
 ```sh
 out=$(mktemp -d)
@@ -14,8 +14,8 @@ go version
 rustc -Vv
 ./build-go.sh "$out"
 ./build-rust.sh "$out"
-python3 smoke.py "$out/go-http" "$out/rust-http"
-python3 ../launch.py "$out/go-oci" --workload go --engines native --samples 5
+bun smoke.ts "$out/go-http" "$out/rust-http"
+bun ../launch.ts "$out/go-oci" --workload go --engines native --samples 5
 ```
 
 Each script generates `NAME-http`, `NAME-oci/` and `NAME-image.tar` for Go or Rust

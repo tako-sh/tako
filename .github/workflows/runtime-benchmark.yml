@@ -41,6 +41,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
+      BUN_VERSION: 1.4.4
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       TAKO_TELEMETRY: '0'
@@ -48,13 +49,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Setup Bun
+        run: bash scripts/install-bun.sh "${{ env.BUN_VERSION }}"
       - name: Build the service and runtime
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=5 update -qq
-          sudo apt-get install -y --no-install-recommends nasm libseccomp-dev python3-z3 gperf
+          sudo apt-get install -y --no-install-recommends nasm libseccomp-dev z3 gperf
           cargo test --manifest-path tako-run/Cargo.toml --release --locked --all-features
-          sh scripts/build-tako-run.sh --message-format=json | /usr/bin/python3 -B tako-run/filter_equivalence.py
+          sh scripts/build-tako-run.sh --message-format=json | bun tako-run/filter_equivalence.ts
           if [[ '${{ matrix.profile }}' == release ]]; then
             cargo build --locked --release -p tako-server --bin tako-server
           else
@@ -66,9 +69,7 @@ jobs:
           export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"
           export TAKO_DATA_DIR="$TAKO_TEST_RUNTIME_DATA"
           mkdir -m 700 "$TAKO_DATA_DIR"
-          setup=fresh
-          if [[ '${{ matrix.profile }}' == debug ]]; then setup=legacy-anchor; fi
-          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/${{ matrix.profile }}/tako-server" "$TAKO_DATA_DIR" "$PWD/tako-run/target/release/tako-run" "$setup"
+          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/${{ matrix.profile }}/tako-server" "$TAKO_DATA_DIR" "$PWD/tako-run/target/release/tako-run"
           export PATH="/usr/local/libexec/tako/userns:$PATH"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
@@ -127,6 +128,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Setup Bun
+        run: bash scripts/install-bun.sh "${{ env.BUN_VERSION }}"
       - name: Verify pinned runtime executables
         run: |
           set -euo pipefail
@@ -161,15 +164,15 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y libseccomp-dev python3-z3
+          sudo apt-get install -y libseccomp-dev z3
           cargo fmt --check
           rustfmt --edition 2024 --check ../benchmarks/runtime/launcher/probe.rs
           cargo test --release --locked --all-features
-          cargo build --release --locked --message-format=json | /usr/bin/python3 -B filter_equivalence.py
+          cargo build --release --locked --message-format=json | bun filter_equivalence.ts
           cd ../benchmarks/runtime/launcher
-          python3 -B -m unittest test_compare
-          python3 -B ../report.py ../results/launcher-*.jsonl.gz ../results/installed-sdk-*.jsonl.gz
-          python3 -B ../report.py --proxy --bursts 1 ../results/installed-proxy-7f499740-*.jsonl.gz
+          bun test test_compare.test.ts
+          bun ../report.ts ../results/launcher-*.jsonl.gz ../results/installed-sdk-*.jsonl.gz
+          bun ../report.ts --proxy --bursts 1 ../results/installed-proxy-7f499740-*.jsonl.gz
       - name: Check the rootless environment
         run: |
           set -euo pipefail
@@ -200,7 +203,7 @@ jobs:
           for app in go rust job; do
             "./workloads/build-$app.sh" "$out"
           done
-          python3 workloads/smoke.py "$out/go-http" "$out/rust-http"
+          bun workloads/smoke.ts "$out/go-http" "$out/rust-http"
           engines=(native crun youki crun-split youki-split)
           # Historical comparison is opt-in. Normal runtime CI uses no engine.
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
@@ -211,13 +214,13 @@ jobs:
             engines+=(podman-cli podman-run)
           fi
           for app in go rust; do
-            python3 -B launch.py "$out/$app-oci" --workload "$app" --engines "${engines[@]}" --samples 32 |
+            bun launch.ts "$out/$app-oci" --workload "$app" --engines "${engines[@]}" --samples 32 |
               tee "$results/$app.jsonl"
-            python3 -B report.py "$results/$app.jsonl"
+            bun report.ts "$results/$app.jsonl"
           done
-          python3 -B jobs.py "$out/job-oci" "$runtime" | tee "$results/jobs.jsonl"
-          python3 -B lifecycle.py "$out/go-oci" "$runtime" --samples 32 | tee "$results/supervisor.jsonl"
-          python3 -B fleet.py "$out/go-oci" "$runtime" --counts 1 10 50 | tee "$results/fleet.jsonl"
+          bun jobs.ts "$out/job-oci" "$runtime" | tee "$results/jobs.jsonl"
+          bun lifecycle.ts "$out/go-oci" "$runtime" --samples 32 | tee "$results/supervisor.jsonl"
+          bun fleet.ts "$out/go-oci" "$runtime" --counts 1 10 50 | tee "$results/fleet.jsonl"
       - name: Retain raw measurements, including partial runs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

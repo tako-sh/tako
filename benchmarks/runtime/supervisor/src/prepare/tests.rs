@@ -16,10 +16,10 @@ fn fixture() -> Result<(TempDir, PathBuf, String)> {
         .tempdir()?;
     fs::write(out.path().join(PROGRAM), PAYLOAD)?;
     // Exercise the actual packager so a change in its format fails this test.
-    let package = Command::new("python3")
+    let package = Command::new("bun")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../workloads/scratch.py"
+            "/../workloads/scratch.ts"
         ))
         .arg(out.path())
         .args(["go", platform()?])

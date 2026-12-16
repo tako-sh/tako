@@ -1,4 +1,4 @@
-//! Accept only the exact raw USTAR / OCI format emitted by workloads/scratch.py.
+//! Accept only the exact raw USTAR / OCI format emitted by workloads/scratch.ts.
 //! The caller pins a trusted manifest. A digest obtained from an untrusted
 //! index does not authenticate its publisher. Never use this as a layer applier.
 use oci_spec::image::{Descriptor, DigestAlgorithm, ImageIndex, ImageManifest, MediaType};

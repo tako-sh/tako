@@ -3,8 +3,8 @@
 lifecycle_host() {
   local host=$1
   shift
-  timeout 180 ssh "${SSH_OPTS[@]}" "tako@$host" timeout 170 python3 - "$@" \
-    < "$WORKSPACE/e2e/docker/server/lifecycle.py"
+  timeout 180 ssh "${SSH_OPTS[@]}" "tako@$host" timeout 170 /usr/local/bin/bun - "$@" \
+    < "$WORKSPACE/e2e/docker/server/lifecycle.ts"
 }
 
 # Use a fresh TCP connection on every request. A keepalive connection to the
