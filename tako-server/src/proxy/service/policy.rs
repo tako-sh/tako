@@ -54,6 +54,29 @@ impl TakoProxy {
             return Ok(true);
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(route) = session
+            .digest()
+            .and_then(|digest| digest.proxy_digest.as_ref())
+            .and_then(|digest| digest.user_data.as_ref())
+            .and_then(|data| data.downcast_ref::<native::RelayRoute>())
+        {
+            // Recheck each request so a keep-alive connection cannot outlive
+            // its placement or accidentally route to a replacement protocol.
+            if !route
+                .proxy
+                .admits_http(&route.target, route.peer, self.lb.app_manager())
+            {
+                return native::reject(session, 503).await;
+            }
+            let app = Arc::from(route.target.app().as_str());
+            ctx.compose_service = route.target.service().map(Arc::from);
+            ctx.private_request = true;
+            ctx.observation.set_app_route(&app, None);
+            native::strip_credentials(session.req_header_mut());
+            return self.proxy_to_backend(session, ctx, app).await;
+        }
+
         let private_app = match self.native_route(session) {
             crate::native_services::PrivateRoute::Public => None,
             crate::native_services::PrivateRoute::Forbidden => {
@@ -313,8 +336,17 @@ impl TakoProxy {
             }
         }
 
+        self.proxy_to_backend(session, ctx, app_name).await
+    }
+
+    async fn proxy_to_backend(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestCtx,
+        app_name: Arc<str>,
+    ) -> Result<bool> {
         let backend = match self
-            .resolve_service_backend(&app_name, route_match.service.as_deref())
+            .resolve_service_backend(&app_name, ctx.compose_service.as_deref())
             .await
         {
             BackendResolution::Ready {

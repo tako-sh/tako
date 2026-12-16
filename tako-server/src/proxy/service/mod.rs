@@ -10,6 +10,8 @@ mod static_handler;
 mod storage_tests;
 
 pub(crate) use backend::{BackendResolution, resolve_app_backend, resolve_service_backend};
+#[cfg(target_os = "linux")]
+pub(crate) use native::PrivateHttp;
 pub(crate) use native::invoke_network_backend;
 
 use super::TakoProxy;

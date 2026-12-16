@@ -209,7 +209,7 @@ pub(super) fn public_http_server_options() -> pingora_core::apps::HttpServerOpti
     options
 }
 
-fn proxy_server_conf() -> Result<ServerConf> {
+pub(super) fn proxy_server_conf() -> Result<ServerConf> {
     let mut conf = ServerConf::new().ok_or_else(|| {
         Error::explain(
             ErrorType::ReadError,

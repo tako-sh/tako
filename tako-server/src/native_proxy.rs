@@ -36,16 +36,17 @@ impl NativeProxy {
         runtime: &tokio::runtime::Runtime,
         config: &NodeConfig,
         data_dir: &std::path::Path,
-        stop: Arc<AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let path = config.network_dir(data_dir);
         Directory::open(&path, true)?;
         runtime.spawn(async move {
-            let mut relays = std::collections::BTreeMap::new();
-            while !stop.load(Ordering::Acquire) {
+            // These bridges are infrastructure for both draining and restoring
+            // workloads. Only runtime shutdown should stop their supervisors.
+            let mut relays = std::collections::BTreeSet::new();
+            loop {
                 for network in crate::compose_runtime::active_networks() {
-                    let path = path.clone();
-                    relays.entry(network.gateway()).or_insert_with(|| {
+                    if relays.insert(network.gateway()) {
+                        let path = path.clone();
                         tokio::spawn(async move {
                             loop {
                                 let result = network.run_relay(&path).await;
@@ -56,13 +57,10 @@ impl NativeProxy {
                                 );
                                 tokio::time::sleep(Duration::from_secs(3)).await;
                             }
-                        })
-                    });
+                        });
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            for task in relays.into_values() {
-                task.abort();
             }
         });
         Ok(())
@@ -164,7 +162,11 @@ impl NativeProxy {
         if let Some(owner) = &service.export_owner {
             claim_export(&directory, owner)?;
             #[cfg(target_os = "linux")]
-            runtime.spawn(streams::serve(service.clone(), state.clone()));
+            runtime.spawn(streams::serve(
+                service.clone(),
+                state.clone(),
+                crate::proxy::PrivateHttp::new(&state)?,
+            ));
         }
         state
             .native_services

@@ -14,6 +14,8 @@ mod proxy_protocol_service;
 mod request;
 mod server;
 mod service;
+#[cfg(target_os = "linux")]
+pub(crate) use service::PrivateHttp;
 pub(crate) use service::{
     BackendResolution, invoke_network_backend, resolve_app_backend, resolve_service_backend,
 };

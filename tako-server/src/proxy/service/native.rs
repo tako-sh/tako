@@ -1,6 +1,75 @@
 use super::*;
 use crate::native_services::PrivateRoute;
 
+#[cfg(target_os = "linux")]
+pub(crate) struct PrivateHttp(Arc<pingora_proxy::HttpProxy<TakoProxy>>);
+
+/// The relay authenticates this binding before handing the stream to Pingora.
+/// HTTP headers, including Host, cannot change the selected service.
+#[cfg(target_os = "linux")]
+pub(super) struct RelayRoute {
+    pub(super) proxy: Arc<crate::native_proxy::NativeProxy>,
+    pub(super) target: tako_network::ServiceTarget,
+    pub(super) peer: Option<IpAddr>,
+}
+
+#[cfg(target_os = "linux")]
+impl PrivateHttp {
+    pub(crate) fn new(state: &crate::ServerState) -> Result<Arc<Self>> {
+        // This listener has no public routes, control endpoint, or TLS redirects.
+        let mut proxy = TakoProxy::new(
+            state.load_balancer.clone(),
+            Default::default(),
+            crate::proxy::ProxyConfig {
+                redirect_http_to_https: false,
+                ..Default::default()
+            },
+            state.cold_start.clone(),
+            Default::default(),
+        );
+        proxy.draining = state.drain_flag();
+        proxy.spawn_gate = state.spawn_gate.clone();
+        proxy.proxy_requests = state.proxy_requests.clone();
+        let conf = Arc::new(super::super::server::proxy_server_conf()?);
+        let mut http = pingora_proxy::http_proxy(&conf, proxy);
+        http.server_options = Some(super::super::server::public_http_server_options());
+        Ok(Arc::new(Self(Arc::new(http))))
+    }
+
+    pub(crate) async fn serve(
+        &self,
+        mut stream: pingora_core::protocols::l4::stream::Stream,
+        proxy: Arc<crate::native_proxy::NativeProxy>,
+        target: tako_network::ServiceTarget,
+        peer: Option<IpAddr>,
+    ) -> Result<()> {
+        use pingora_core::apps::ServerApp;
+        use pingora_core::protocols::{
+            GetProxyDigest, GetSocketDigest, SocketDigest, raw_connect::ProxyDigest,
+        };
+        use std::os::fd::AsRawFd;
+
+        stream.set_socket_digest(SocketDigest::from_raw_fd(stream.as_raw_fd()));
+        let route = RelayRoute {
+            proxy,
+            target,
+            peer,
+        };
+        // The accepted relay frame is the connection handshake. Its metadata
+        // stays attached across every HTTP/1 keep-alive request.
+        stream.set_proxy_digest(ProxyDigest::new(
+            Box::new(ResponseHeader::build(200, None)?),
+            Some(Box::new(route)),
+        ));
+        let (_sender, shutdown) = tokio::sync::watch::channel(false);
+        self.0
+            .clone()
+            .process_new(Box::new(stream), &shutdown)
+            .await;
+        Ok(())
+    }
+}
+
 impl TakoProxy {
     pub(super) async fn handle_network_request(
         &self,
