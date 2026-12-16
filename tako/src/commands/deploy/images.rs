@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use crate::build::{BuildAdapter, BuildExecutor, BuildPreset, ImageRecipe, PresetGroup};
-use crate::config::TakoToml;
+use crate::config::{Install, TakoToml};
 use crate::output;
 
 use super::BuildPhaseResult;
@@ -49,13 +49,7 @@ async fn generated_preset(
     runtime_adapter: BuildAdapter,
 ) -> Result<BuildPreset, String> {
     if runtime_adapter == BuildAdapter::Unknown {
-        if eff_app_dir.join("package.json").is_file() {
-            return Err(format!(
-                "Could not determine the production image runtime. For Bun projects set `runtime = \"bun\"`. {}",
-                crate::build::NODE_DOCKER_HINT
-            ));
-        }
-        return Err("Could not determine the production image runtime. Set runtime to bun, go or rust, or set container to a Dockerfile that builds and starts your app.".into());
+        return Err("Could not determine the production image runtime. Set runtime to bun, node, go or rust, or set container to a Dockerfile that builds and starts your app.".into());
     }
     let mut preset = if tako_config.preset.is_some() {
         crate::build::load_build_preset(preset_ref)
@@ -115,6 +109,18 @@ struct StagedImage {
     context: PathBuf,
     file: String,
     runtime: BuildAdapter,
+}
+
+// Generated builds carry the resolved command (including workspace cwd) in
+// the image. Promotion by digest must keep that exact command.
+fn install_override(config: &TakoToml, runtime: BuildAdapter) -> Option<Vec<String>> {
+    if runtime != BuildAdapter::Unknown {
+        return None;
+    }
+    config.install.as_ref().map(|install| match install {
+        Install::Disabled => Vec::new(),
+        Install::Command(argv) => argv.clone(),
+    })
 }
 
 /// Keep preview and publication on the same filtered production inputs.
@@ -239,6 +245,7 @@ pub(super) async fn prepare_build_phase(
         }
         container::Plan::Generated(recipe)
     };
+    manifest.install = install_override(&tako_config, runtime_adapter);
     manifest.hook = roles.hook;
     manifest.workers = roles.workers;
     manifest.server_workers = roles.server_workers;

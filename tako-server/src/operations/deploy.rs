@@ -153,20 +153,27 @@ impl crate::ServerState {
         {
             return Response::error(msg);
         }
-        if let AppLaunch::Container { image, .. } = &config.launch
-            && let Err(error) = crate::process_output::during_preparation(
+        config.install_key = if let AppLaunch::Container { image, .. } = &config.launch {
+            match crate::process_output::during_preparation(
                 self.drain_flag(),
                 crate::container_runtime::ensure_release_image(
                     &self.runtime.data_dir,
                     app_name,
                     version,
                     image,
+                    None,
                 ),
             )
             .await
-        {
-            return Response::error(format!("Release preparation failed: {error}"));
-        }
+            {
+                Ok(key) => key,
+                Err(error) => {
+                    return Response::error(format!("Release preparation failed: {error}"));
+                }
+            }
+        } else {
+            None
+        };
         if let Err(error) = crate::process_output::during_preparation(
             self.drain_flag(),
             crate::release::restore_public_cache(&self.runtime.data_dir, &config),
@@ -251,6 +258,7 @@ impl crate::ServerState {
                 app_name,
                 &release_path,
                 crate::server_state::WorkflowBindings {
+                    install_key: config.install_key.as_deref(),
                     secrets: &config.secrets,
                     storages: &config.storages,
                     databases: &database_connections,

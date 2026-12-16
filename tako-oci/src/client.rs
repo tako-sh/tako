@@ -27,7 +27,7 @@ async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Str
     let timeout = match &request {
         Request::Wait(_) => None,
         Request::Pull(..) => Some(1800),
-        Request::Import(..) | Request::Gc(..) => Some(600),
+        Request::Import(..) | Request::Gc(..) | Request::GcInstalls(..) => Some(600),
         Request::Stop(_, grace) => Some(grace.saturating_add(30)),
         Request::Check => Some(5),
         _ => Some(60),
@@ -124,6 +124,21 @@ pub async fn remove_image(reference: &str) -> Result<(), String> {
 }
 pub async fn gc(pins: &[String]) -> Result<(), String> {
     call(Request::Gc(pins.to_vec())).await
+}
+/// Publish a successful job's writes as a read-only layer keyed by its task ID.
+pub async fn commit_install(id: &str) -> Result<(), String> {
+    call(Request::CommitInstall(id.into())).await
+}
+pub async fn has_install(key: &str, image: &str, scope: &str) -> Result<bool, String> {
+    call(Request::HasInstall {
+        key: key.into(),
+        image: image.into(),
+        scope: scope.into(),
+    })
+    .await
+}
+pub async fn gc_installs(pins: &[String]) -> Result<(), String> {
+    call(Request::GcInstalls(pins.to_vec())).await
 }
 pub async fn exec(id: &str, args: &[String], input: Vec<u8>) -> Result<Value, String> {
     call(Request::Exec(id.into(), args.to_vec(), input)).await

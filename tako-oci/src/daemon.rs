@@ -8,9 +8,9 @@ use crate::{
     network::{NetworkManager, PublishedPort},
     protocol::{self, Reply, Request},
     run_dir,
-    spec::{self, Spec},
+    spec::{self, Spec, install},
     task::Task,
-    volume_root,
+    valid_id, volume_root,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,7 +26,7 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     net::{UnixListener, UnixStream},
-    sync::Mutex as Gate,
+    sync::{Mutex as Gate, RwLock},
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -46,6 +46,8 @@ struct Inventory {
 struct Runtime {
     network: NetworkManager,
     inventory: Mutex<Inventory>,
+    // A mount is protected first by this gate and then by its inventory record.
+    installs: RwLock<()>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -165,13 +167,6 @@ fn private(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn valid_id(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
 fn save(bundle: &Path, record: &Record) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(bundle).map_err(error)?;
     file.write_all(&serde_json::to_vec(record).map_err(|_| "Invalid service record")?)
@@ -202,7 +197,10 @@ impl Runtime {
 
     async fn clean(&self, id: &str, bundle: &Path) -> Result<()> {
         self.network.remove(id).await?;
-        spec::cleanup(bundle)?;
+        let dir = bundle.to_owned();
+        tokio::task::spawn_blocking(move || spec::cleanup(&dir))
+            .await
+            .map_err(|_| "OCI writable layer cleanup failed")??;
         // Never recurse into a live rootfs mount. Only tear down our own bundle.
         if bundle.join("rootfs").exists() {
             fs::remove_dir(bundle.join("rootfs")).map_err(error)?;
@@ -237,6 +235,68 @@ impl Runtime {
         Ok(())
     }
 
+    async fn commit_install(&self, id: &str) -> Result<()> {
+        let item = self.task(id)?;
+        let _control = item.control.lock().await;
+        let scope = item
+            .record
+            .spec
+            .option("tako-install-cache")
+            .ok_or("Not an installer")?;
+        let status = item.task.inspect();
+        if !item.record.job || status.running || status.exit_code != Some(0) {
+            return Err("Installation did not finish successfully".into());
+        }
+        item.cancel_monitor()?;
+        item.task.remove().await?;
+        // After this point recovery can discard the bundle, never restart it.
+        // The normal Remove request still owns network, logs and name cleanup.
+        fs::remove_file(item.bundle.join("record.json")).map_err(error)?;
+        let _guard = self.installs.read().await;
+        let service = item.clone();
+        let scope = scope.to_owned();
+        tokio::task::spawn_blocking(move || {
+            install::commit(&service.bundle, &service.id, &service.image.id, &scope)
+        })
+        .await
+        .map_err(|_| "OCI installation failed")?
+    }
+
+    async fn gc_installs(&self, keys: Vec<String>) -> Result<tempfile::TempDir> {
+        let _guard = self.installs.write().await;
+        let mut pins = install::Pins::default();
+        pins.prepared.extend(keys);
+        {
+            let inventory = self.inventory.lock().unwrap();
+            if !inventory.quarantine.is_empty() {
+                return Err("Installation collection suspended for unreconciled tasks".into());
+            }
+            for item in inventory.tasks.values() {
+                pins.pin(&item.id, &item.record.spec);
+            }
+        }
+        tokio::task::spawn_blocking(move || pins.retire(&data_dir()))
+            .await
+            .map_err(|_| "OCI installation collection failed")?
+    }
+
+    // An installer can outlive a crashed proxy. Its usual deadline is ten
+    // minutes. Bound each sweep and leave other one-shot commands alone.
+    async fn reap_installers(&self) {
+        let expired: Vec<_> = self
+            .snapshot()
+            .into_iter()
+            .filter(|item| item.record.job && install::abandoned(&item.bundle, &item.record.spec))
+            .take(4)
+            .map(|item| item.id.clone())
+            .collect();
+        for id in expired {
+            if let Err(e) = self.remove(&id).await {
+                tracing::warn!(%id,%e,"Could not remove abandoned installation job");
+            }
+        }
+    }
+
     async fn create(
         &self,
         args: Vec<String>,
@@ -249,6 +309,11 @@ impl Runtime {
         {
             return Err("Unmanaged container request".into());
         }
+        let installer = spec.option("tako-install-cache").is_some();
+        if installer && !job {
+            return Err("Installation requires a one-shot task".into());
+        }
+        let mut mount_guard = None;
         let image = images::resolve(&spec.image)?;
         let mut entropy = [0; 32];
         io::Read::read_exact(
@@ -275,6 +340,9 @@ impl Runtime {
             // damaged record cannot make a live worker name available again.
             fs::write(bundle.join("name"), &name).map_err(error)?;
             let network = self.network.setup(&id, &spec.network).await?;
+            if installer || spec.option("tako-prepared").is_some() {
+                mount_guard = Some(self.installs.read().await);
+            }
             let record = Record {
                 spec,
                 job,
@@ -311,6 +379,9 @@ impl Runtime {
         if result.is_err() {
             if let Err(e) = self.clean(&id, &bundle).await {
                 tracing::error!(%id,%e,"Incomplete OCI rollback");
+                if mount_guard.is_some() {
+                    self.inventory.lock().unwrap().quarantine.insert(id.clone());
+                }
             }
             self.inventory.lock().unwrap().names.remove(&name);
         }
@@ -385,8 +456,9 @@ impl Runtime {
             for dir in fs::read_dir(data_dir().join(kind)).map_err(error)? {
                 let dir = dir.map_err(error)?;
                 let name = dir.file_name();
-                if name.to_str().is_some_and(valid_id)
-                    && !tasks.join(name).try_exists().map_err(error)?
+                if name.to_str().is_some_and(|id| {
+                    valid_id(id) || kind == "writable" && id.starts_with(".retired-")
+                }) && !tasks.join(name).try_exists().map_err(error)?
                     && let Err(e) = fs::remove_dir_all(dir.path())
                 {
                     tracing::warn!(%e,"Could not reclaim stale task directory");
@@ -458,13 +530,19 @@ impl Runtime {
                 pins.extend(self.pins());
                 images::gc(&pins).await?
             }
+            Request::CommitInstall(id) => self.commit_install(&id).await?,
+            Request::HasInstall { key, image, scope } => {
+                let image = images::resolve(&image)?;
+                let _guard = self.installs.read().await;
+                return install::present(&data_dir(), &key, &image.id, &scope).map(Value::Bool);
+            }
             Request::Exec(id, args, input) => {
                 let result = self.task(&id)?.task.exec_input(&args, input).await?;
                 return Ok(
                     json!({"exit_code":result.status.code().unwrap_or(-1),"stdout":String::from_utf8_lossy(&result.stdout),"stderr":String::from_utf8_lossy(&result.stderr)}),
                 );
             }
-            Request::Assets(..) => unreachable!(),
+            Request::Assets(..) | Request::GcInstalls(_) => unreachable!(),
         }
         Ok(Value::Null)
     }
@@ -483,6 +561,20 @@ impl Runtime {
             protocol::receive::<Request>(&mut stream),
         )
         .await??;
+        if let Request::GcInstalls(pins) = request {
+            let trash = match self.gc_installs(pins).await {
+                Ok(trash) => trash,
+                Err(e) => return protocol::send(&mut stream, &Reply::Err(e)).await,
+            };
+            // The proxy holds its publication lock until the reply. Unlink
+            // retired contents after releasing it, even if the proxy exits.
+            let sent = protocol::send(&mut stream, &Reply::Ok(Value::Null)).await;
+            if let Err(e) = tokio::task::spawn_blocking(move || trash.close()).await? {
+                tracing::warn!(%e, "Could not reclaim retired installation files");
+            }
+            self.reap_installers().await;
+            return sent;
+        }
         if let Request::Assets(reference, source) = request {
             match images::copy_assets(&reference, &source).await {
                 Ok(file) => {
@@ -528,6 +620,8 @@ pub async fn serve() -> Result<()> {
         data_dir(),
         volume_root(),
         data_dir().join("writable"),
+        data_dir().join("prepared"),
+        data_dir().join("install-cache"),
         data_dir().join("logs"),
     ] {
         private(&path)?
@@ -535,6 +629,7 @@ pub async fn serve() -> Result<()> {
     let runtime = Arc::new(Runtime {
         network: NetworkManager::new(root.clone())?,
         inventory: Mutex::default(),
+        installs: RwLock::new(()),
     });
     runtime.recover().await?;
     let path = root.join("control.sock");

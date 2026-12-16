@@ -42,6 +42,14 @@ async fn load_build_preset_with_mode(
 
     let (repo, commit, content) = if let Some(commit) = commit_override {
         resolve_by_commit(&official_repo, &path, &commit).await?
+    } else if super::is_nextjs_preset(alias) {
+        // The adapter entrypoint is part of the generated standalone image
+        // recipe. Keep it in sync with this CLI even with a stale preset cache.
+        (
+            official_repo,
+            "embedded".into(),
+            super::EMBEDDED_JS_GROUP_PRESETS.into(),
+        )
     } else {
         resolve_by_branch(&official_repo, &path, OFFICIAL_PRESET_BRANCH, mode).await?
     };
@@ -182,7 +190,17 @@ pub async fn load_available_group_preset_definitions(
         PresetResolveMode::Deploy,
     )
     .await?;
-    super::parse_group_manifest_preset_definitions(path, &content)
+    let mut presets = super::parse_group_manifest_preset_definitions(path, &content)?;
+    if group == PresetGroup::Js
+        && !presets.iter().any(|p| super::is_nextjs_preset(&p.name))
+        && let Some(nextjs) =
+            super::parse_group_manifest_preset_definitions(path, super::EMBEDDED_JS_GROUP_PRESETS)?
+                .into_iter()
+                .find(|p| super::is_nextjs_preset(&p.name))
+    {
+        presets.push(nextjs);
+    }
+    Ok(presets)
 }
 
 pub async fn load_available_group_presets(group: PresetGroup) -> Result<Vec<String>, String> {
@@ -275,6 +293,15 @@ fn parse_github_branch_commit_sha(raw: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[tokio::test]
+    async fn nextjs_uses_the_cli_adapter_for_deploy_and_dev() {
+        let deploy = load_build_preset("javascript/nextjs").await.unwrap();
+        let dev = load_dev_build_preset("javascript/nextjs").await.unwrap();
+        assert_eq!(deploy, dev);
+        assert_eq!(deploy.0.main.as_deref(), Some(".next/tako-entry.mjs"));
+        assert_eq!(deploy.1.commit, "embedded");
+    }
 
     #[test]
     fn fetch_preset_content_from_master_branch_returns_generic_fetch_error() {

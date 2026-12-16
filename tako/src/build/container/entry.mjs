@@ -3,7 +3,7 @@
 import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const { root, main, hook, workerOnly, entry } = JSON.parse(process.argv[1]);
+const { root, main, hook, workerOnly, entry, node } = JSON.parse(process.argv[1]);
 // Keep module specifiers literal for the bundler. JSON handles quotes and
 // backslashes but leaves JS line separators and markup delimiters intact.
 function literal(value) {
@@ -41,10 +41,25 @@ const fallback = !main || (workerOnly && !existsSync(main) && workflows !== "[]"
 const app = fallback
   ? "async () => ({ default: () => new Response(null, {status: 404}) })"
   : loader(main);
+// Node's server and worker entrypoints discover app modules on disk.
+// Resolve the SDK from this project, including hoisted workspace installs.
+let http = main;
+if (node && fallback) {
+  http = ".tako-empty.generated.mjs";
+  writeFileSync(http, "export default () => new Response(null, { status: 404 });", { flag: "wx" });
+}
+const dispatch = node
+  ? `if (process.env.TAKO_RELEASE_ROLE === "http" || process.env.TAKO_RELEASE_ROLE === "worker") {
+  const worker = process.env.TAKO_RELEASE_ROLE === "worker";
+  if (!worker) process.argv[2] = ${literal(http)};
+  const role = worker ? "node-worker.mjs" : "node-server.mjs";
+  await import(new URL("./entrypoints/" + role, import.meta.resolve("tako.sh")));
+} else `
+  : "";
 writeFileSync(
   entry,
   `import { startBunRelease } from "tako.sh/bun-release";
-await startBunRelease({
+${dispatch}await startBunRelease({
   app: ${app},
   hook: ${hook ? loader(hook) : "undefined"},
   modules: {

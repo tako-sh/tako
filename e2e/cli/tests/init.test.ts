@@ -32,17 +32,17 @@ afterEach(async () => {
 });
 
 describe("tako init --ci", () => {
-  test("requires a Dockerfile for an npm project", async () => {
+  test("selects Node for an npm project", async () => {
     await rm(join(tempDir, "bun.lock"));
     await writeFile(join(tempDir, "package.json"), JSON.stringify({ name: "node-app" }));
     await writeFile(join(tempDir, "package-lock.json"), "{}");
-    const { screen, exitCode } = await run(["--ci", "init"], {
+    const { exitCode } = await run(["--ci", "init"], {
       cwd: tempDir,
       env: { HOME: tempDir, TAKO_HOME: join(tempDir, ".tako") },
     });
-    expect(exitCode).toBe(1);
-    expect(screen).toContain("Dockerfile");
-    expect(await Bun.file(join(tempDir, "tako.toml")).exists()).toBe(false);
+    expect(exitCode).toBe(0);
+    const toml = await readFile(join(tempDir, "tako.toml"), "utf-8");
+    expect(toml).toMatch(/^runtime = "node"$/m);
   });
 
   test("creates tako.toml in non-interactive mode", async () => {

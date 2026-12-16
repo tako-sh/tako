@@ -327,6 +327,10 @@ pub(crate) async fn prepare_release_runtime(
                 .with_file_name("archives")
                 .join(version);
             prepare_release_image(&retained, &manifest, allow_mutable_pull).await?;
+            let data = env
+                .get(TAKO_APP_DATA_DIR_ENV)
+                .ok_or("Missing application data path")?;
+            crate::container_runtime::install_release(release_dir, &manifest, data).await?;
             public_assets::prepare(release_dir, &manifest).await
         }
         ReleaseKind::Compose => crate::compose_runtime::prepare(release_dir, &manifest, env).await,
@@ -348,6 +352,7 @@ pub(crate) async fn restore_public_cache(
             &config.deployment_id(),
             &config.version,
             &release_image(&manifest)?,
+            config.install_key.as_deref(),
         )
         .await?;
         public_assets::prepare(&release_dir, &manifest).await?;

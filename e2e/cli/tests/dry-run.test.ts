@@ -232,7 +232,7 @@ describe("deploy --dry-run", () => {
     expect(screen).toContain("✘");
   });
 
-  test("directs legacy Node apps to a Dockerfile before checking the builder", async () => {
+  test("accepts Node apps without a Dockerfile", async () => {
     await setupProject({ runtime: "node", servers: { prod: { host: "10.0.0.1" } } });
 
     const { screen, exitCode } = await run(["--ci", "--dry-run", "deploy"], {
@@ -241,9 +241,9 @@ describe("deploy --dry-run", () => {
       cols: 160,
     });
 
-    expect(exitCode).not.toBe(0);
-    expect(screen).toContain("Node.js and Next.js apps need a Dockerfile");
-    expect(screen).toContain('container = "Dockerfile"');
+    expect(exitCode).toBe(0);
+    expect(screen).toContain("Build (dry-run)");
+    expect(screen).toContain("Deploy to fleet/prod (dry-run)");
   });
 
   test("skip markers are colored in dry-run", async () => {

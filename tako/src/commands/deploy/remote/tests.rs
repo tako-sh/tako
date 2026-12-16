@@ -211,3 +211,30 @@ async fn deploy_task_tree_defers_failed_start_state_until_cleanup_finishes() {
             .any(|line| line == "    Warm instance startup failed")
     );
 }
+
+#[tokio::test]
+async fn an_install_failure_prevents_all_servers_from_starting() {
+    let (tx, rx) = tokio::sync::mpsc::channel(3);
+    let leader = ReleasePreparation::Leader(rx).synchronize(3, async {
+        panic!("a failed install must skip the release hook")
+    });
+    // A third server failed without sending its ready signal.
+    let follower =
+        ReleasePreparation::Follower(tx).synchronize(3, async { panic!("follower hook") });
+    let (leader, follower) = tokio::join!(leader, follower);
+    assert!(leader.is_err());
+    assert!(follower.is_err());
+}
+
+#[tokio::test]
+async fn all_servers_observe_only_the_leaders_release_result() {
+    for result in [Ok(()), Err(String::from("hook failed"))] {
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let leader = ReleasePreparation::Leader(rx).synchronize(2, async { result.clone() });
+        let follower =
+            ReleasePreparation::Follower(tx).synchronize(2, async { panic!("follower hook") });
+        let (leader, follower) = tokio::join!(leader, follower);
+        assert_eq!(leader, result);
+        assert_eq!(follower, result);
+    }
+}

@@ -120,17 +120,17 @@ fn tako_toml_json_schema_rejects_common_mistakes_the_parser_rejects() {
         ("wrong type", format!("name = 1\n{route}")),
         ("invalid app name", format!("name = \"My App\"\n{route}")),
         ("unknown runtime", format!("runtime = \"python\"\n{route}")),
+        ("nonboolean compiled", format!("compiled = 'yes'\n{route}")),
+        ("true install", format!("install = true\n{route}")),
+        ("shell install", format!("install = 'npm ci'\n{route}")),
+        ("blank install", format!("install = [' ']\n{route}")),
         (
-            "removed Node runtime",
-            format!("runtime = \"node\"\n{route}"),
+            "true build install",
+            format!("[build]\ninstall = true\n{route}"),
         ),
         (
-            "removed Next.js preset",
-            format!("preset = \"nextjs\"\n{route}"),
-        ),
-        (
-            "pinned Next.js preset",
-            format!("preset = \"nextjs@abcdef0\"\n{route}"),
+            "argv build install",
+            format!("[build]\ninstall = ['npm', 'ci']\n{route}"),
         ),
         (
             "removed package manager key",

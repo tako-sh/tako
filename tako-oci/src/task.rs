@@ -5,6 +5,7 @@ mod jobs;
 mod logs;
 mod process;
 
+use crate::valid_id;
 use process::Process;
 use rustix::process::Signal;
 use serde::{Deserialize, Serialize};
@@ -60,13 +61,6 @@ struct State {
 struct Live {
     process: Arc<Process>,
     result: watch::Receiver<Option<Response<i32>>>,
-}
-
-fn valid_id(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 fn message(e: Error) -> String {

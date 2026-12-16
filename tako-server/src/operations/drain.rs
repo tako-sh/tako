@@ -43,6 +43,7 @@ pub(super) fn blocked_while_draining(command: &Command) -> bool {
             service: Some(_), ..
         }
         | Command::Rollback { .. }
+        | Command::StageRollback { .. }
         | Command::EnqueueRun { .. }
         | Command::RegisterSchedules { .. }
         | Command::ClaimRun { .. }

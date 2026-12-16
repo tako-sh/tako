@@ -1,6 +1,7 @@
 name = "network-caller-e2e"
 schemas = ["mail-schema.json"]
 runtime = "bun"
+compiled = true
 
 [envs.production]
 route = "network-caller-e2e.example.com"

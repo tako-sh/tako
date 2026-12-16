@@ -258,6 +258,7 @@ pub fn parse(args: &[String], env: &[(String, String)]) -> Result<Spec, String> 
             "image-volume" if value == "ignore" => continue,
             "http-proxy" if value == "false" => continue,
             "security-opt" if value == "no-new-privileges" => continue,
+            "tako-prepared" | "tako-install-cache" if crate::valid_id(value) => {}
             "group-add" if value == "keep-groups" => {}
             "name" if identifier(value) && spec.name.is_empty() => {
                 spec.name = value.to_owned();
@@ -382,6 +383,15 @@ pub fn parse(args: &[String], env: &[(String, String)]) -> Result<Spec, String> 
         {
             return Err("Named volume is outside the service project".into());
         }
+    }
+    if spec.option("tako-install-cache").is_some()
+        && (spec.option("tako-prepared").is_some()
+            || !spec.mounts.is_empty()
+            || !spec.secrets.is_empty()
+            || !spec.network.networks.is_empty()
+            || !spec.network.ports.is_empty())
+    {
+        return Err("An installer can only mount its download cache".into());
     }
     check_targets(&spec)?;
     limits::resources(&spec)?;

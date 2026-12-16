@@ -5,7 +5,9 @@ import { join, resolve } from "node:path";
 
 const tako = process.env.TAKO_BIN ?? resolve(import.meta.dirname, "../../../target/debug/tako");
 
-function fixture(config: string, docker: string) {
+const imageId = "sha256:" + "a".repeat(64);
+
+function fixture(config: string, docker: string, imageConfig: object = {}) {
   const home = mkdtempSync(join(tmpdir(), "tako-preview-"));
   const cwd = join(home, "app");
   mkdirSync(cwd);
@@ -16,6 +18,12 @@ function fixture(config: string, docker: string) {
 set -e
 test -z "$TAKO_CLIENT_IDENTITY$CI_SECRET" || exit 99
 echo "$*" >> "$HOME/calls"
+if [ "$1 $2" = "image inspect" ]; then
+  cat <<'JSON'
+${JSON.stringify({ Id: imageId, Config: imageConfig })}
+JSON
+  exit 0
+fi
 ${docker}
 `,
     { mode: 0o755 },
@@ -71,15 +79,16 @@ fi`,
     });
     expect(result.stderr.toString()).toContain("app output");
     const calls = f.calls();
-    expect(calls).toHaveLength(4);
+    expect(calls).toHaveLength(5);
     const name = calls[0]!.match(/--tag (tako-preview-[a-f0-9]+):local/)![1];
     expect(calls[0]).not.toContain("--push");
-    expect(calls[1]).toContain("127.0.0.1:8181:3000");
-    expect(calls[1]).toContain("FLAVOR=stage");
-    expect(calls[1]).toContain("ENV=staging");
     expect(calls[1]).toEndWith(name + ":local");
-    expect(calls[2]).toBe("rm --force --volumes " + name);
-    expect(calls[3]).toBe("image rm " + name + ":local");
+    expect(calls[2]).toContain("127.0.0.1:8181:3000");
+    expect(calls[2]).toContain("FLAVOR=stage");
+    expect(calls[2]).toContain("ENV=staging");
+    expect(calls[2]).toEndWith(imageId);
+    expect(calls[3]).toBe("rm --force --volumes " + name);
+    expect(calls[4]).toBe("image rm " + name + ":local");
     expect(existsSync(join(f.cwd, "Tako.generated.Dockerfile"))).toBe(false);
   } finally {
     f.remove();
@@ -114,15 +123,92 @@ fi`,
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain("17");
     const calls = f.calls();
-    expect(calls).toHaveLength(2);
-    expect(calls[0]).toContain("127.0.0.1:3000:9000");
-    expect(result.stderr.toString()).toContain("cleanup failed for " + calls[1]!.split(" ").at(-1));
-    expect(calls[0]).toContain("--env PORT=9000");
-    expect(calls[0]).toContain(
+    expect(calls).toHaveLength(3);
+    expect(calls[1]).toContain("127.0.0.1:3000:9000");
+    expect(result.stderr.toString()).toContain("cleanup failed for " + calls[2]!.split(" ").at(-1));
+    expect(calls[1]).toContain("--env PORT=9000");
+    expect(calls[1]).toContain(
       "--user 1000:1001 --tmpfs /tako/data:rw,uid=1000,gid=1001,mode=0700",
     );
-    expect(calls[0]).toContain("--entrypoint /start example.test/app:1 serve two words");
-    expect(calls[1]).toStartWith("rm --force --volumes tako-preview-");
+    expect(calls[1]).toContain(`--entrypoint /start ${imageId} serve two words`);
+    expect(calls[2]).toStartWith("rm --force --volumes tako-preview-");
+  } finally {
+    f.remove();
+  }
+});
+
+test("preview installs a source app once in the image before launching its original command", () => {
+  const f = fixture(
+    `runtime="node"
+main="index.js"
+[vars]
+APP_ONLY="yes"
+`,
+    `
+if [ "$1" = buildx ]; then
+  grep -q 'LABEL sh.tako.install=' Tako.generated.Dockerfile
+  test ! -e node_modules
+  test ! -e nested/node_modules
+  test ! -e nested/.npmrc
+fi`,
+    {
+      Labels: { "sh.tako.install": JSON.stringify(["npm", "ci", "--omit=dev"]) },
+      Entrypoint: ["/bin/dispatcher", "-v"],
+      Cmd: ["node", "index.js"],
+      Env: ["npm_config_cache=/app-cache"],
+    },
+  );
+  try {
+    writeFileSync(join(f.cwd, "package.json"), "{}");
+    writeFileSync(join(f.cwd, "package-lock.json"), "{}");
+    writeFileSync(join(f.cwd, "index.js"), "export default {};");
+    mkdirSync(join(f.cwd, "node_modules"));
+    mkdirSync(join(f.cwd, "nested/node_modules"), { recursive: true });
+    writeFileSync(join(f.cwd, "nested/.npmrc"), "private");
+    const result = Bun.spawnSync([tako, "preview"], f.options);
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    const calls = f.calls();
+    const name = calls[0]!.match(/--tag (tako-preview-[a-f0-9]+):local/)![1]!;
+    expect(calls).toHaveLength(9);
+    expect(calls[2]).toStartWith("run --no-healthcheck --name " + name + "-install ");
+    expect(calls[2]).toContain("src=tako-preview-cache-");
+    expect(calls[2]).toContain("dst=/tako/cache,volume-nocopy");
+    expect(calls[2]).toContain("npm_config_cache=/tako/cache/npm");
+    expect(calls[2]).toEndWith(imageId + " ci --omit=dev");
+    expect(calls[2]).not.toMatch(/node_modules|APP_ONLY|TAKO_DATA_DIR|--publish/);
+    expect(calls[3]).toBe(`commit ${name}-install ${name}:prepared`);
+    expect(calls[4]).toBe("rm --force --volumes " + name + "-install");
+    expect(calls[5]).toContain("APP_ONLY=yes");
+    expect(calls[5]).toContain("npm_config_cache=/app-cache");
+    expect(calls[5]).not.toContain("/tako/cache");
+    expect(calls[5]).toEndWith(name + ":prepared /bin/dispatcher -v node index.js");
+    expect(calls[6]).toBe("rm --force --volumes " + name);
+    expect(calls[7]).toBe("image rm " + name + ":prepared");
+    expect(calls[8]).toBe("image rm " + name + ":local");
+  } finally {
+    f.remove();
+  }
+});
+
+test("preview cleans up a failed install without starting the app", () => {
+  const f = fixture(
+    'image="example.test/app:1"\ninstall=["custom", "two words"]\n',
+    `if [ "$1" = run ]; then
+  for arg do last="$arg"; done
+  test "$last" = "two words" || exit 9
+  echo "bad lockfile" >&2
+  exit 17
+fi`,
+    { Cmd: ["start"], Labels: { "sh.tako.install": '["ignored"]' } },
+  );
+  try {
+    const result = Bun.spawnSync([tako, "preview"], f.options);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain("bad lockfile");
+    const calls = f.calls();
+    expect(calls[1]).toContain("--entrypoint custom");
+    expect(calls[2]).toStartWith("rm --force --volumes tako-preview-");
+    expect(calls.join("\n")).not.toMatch(/commit|--publish|ignored/);
   } finally {
     f.remove();
   }
@@ -177,10 +263,10 @@ fi`,
         child.kill("SIGINT");
         expect(await child.exited).toBe(130);
         const message = await new Response(child.stderr).text();
-        expect(message.includes("cleanup failed for " + f.calls()[1]!.split(" ").at(-1))).toBe(
+        expect(message.includes("cleanup failed for " + f.calls()[2]!.split(" ").at(-1))).toBe(
           cleanup !== 0,
         );
-        expect(f.calls()[1]).toStartWith("rm --force --volumes tako-preview-");
+        expect(f.calls()[2]).toStartWith("rm --force --volumes tako-preview-");
       } finally {
         if (child.exitCode === null) child.kill();
         f.remove();

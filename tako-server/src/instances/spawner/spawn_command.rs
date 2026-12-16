@@ -216,6 +216,7 @@ pub(super) async fn spawn_container_process(
     host_port: u16,
     env: &HashMap<String, String>,
     instance: &Instance,
+    install: Option<&str>,
 ) -> Result<DetachedContainer, String> {
     let secrets = &config.secrets;
     let name = format!(
@@ -226,6 +227,7 @@ pub(super) async fn spawn_container_process(
     let run = ContainerRunConfig {
         name: &name,
         image,
+        install,
         host_port,
         container_port,
         env,

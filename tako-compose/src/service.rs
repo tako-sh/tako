@@ -27,6 +27,11 @@ pub enum ServiceRole<'a> {
     Worker {
         command: &'a [String],
     },
+    Install {
+        name: &'a str,
+        command: &'a [String],
+        cache: &'a str,
+    },
 }
 
 pub(crate) enum Lifecycle {
@@ -217,6 +222,10 @@ impl Service {
         umask: u32,
     ) -> Result<Self, String> {
         options.validate()?;
+        let installer = match &role {
+            ServiceRole::Install { cache, .. } => Some(*cache),
+            _ => None,
+        };
         let (name, kind, program, port) = match role {
             ServiceRole::Http {
                 name,
@@ -240,12 +249,18 @@ impl Service {
                 Program::override_command(command)?,
                 None,
             ),
+            ServiceRole::Install { name, command, .. } => (
+                Some(name),
+                "install",
+                Program::override_command(command)?,
+                None,
+            ),
             // The supervisor assigns a fresh name to each worker at spawn.
             ServiceRole::Worker { command } => {
                 (None, "worker", Program::override_command(command)?, None)
             }
         };
-        let lifecycle = if kind == "hook" {
+        let lifecycle = if kind == "hook" || installer.is_some() {
             Lifecycle::Hook
         } else {
             Lifecycle::Create
@@ -266,6 +281,15 @@ impl Service {
             nofile: Some("4096:4096".into()),
         };
         service.labels.push(("sh.tako.kind".into(), kind.into()));
+        // Installation has outbound access on its own network. Never pass
+        // data mounts, SDK sockets or the private service network to it.
+        if let Some(cache) = installer {
+            service.options.push("--no-healthcheck".into());
+            service
+                .options
+                .push(format!("--tako-install-cache={cache}"));
+            return Ok(service);
+        }
         let data = env.get(TAKO_APP_DATA_DIR_ENV);
         if let Some(path) = data {
             service
@@ -311,6 +335,13 @@ impl Service {
                 .push(("sh.tako.network".into(), network.network_id().to_owned()));
         }
         Ok(service)
+    }
+
+    pub fn with_install(mut self, key: Option<&str>) -> Self {
+        if let Some(key) = key {
+            self.options.push(format!("--tako-prepared={key}"));
+        }
+        self
     }
 
     /// The common OCI request renderer for application containers.

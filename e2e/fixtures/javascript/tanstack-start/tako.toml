@@ -1,5 +1,6 @@
 name = "tanstack-start-e2e"
 runtime = "bun"
+compiled = true
 preset = "tanstack-start"
 
 [build]

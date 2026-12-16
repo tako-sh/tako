@@ -837,3 +837,29 @@ fn sdk_tool_reports_missing_build_output_before_spawning_a_generator() {
     assert!(!error.contains("Reinstall"), "{error}");
     assert!(!error.contains("tako-gen-"), "{error}");
 }
+
+#[test]
+fn node_codegen_uses_the_installed_sdk_with_node() {
+    let project = TempDir::new().unwrap();
+    let sdk = project.path().join("node_modules/tako.sh");
+    fs::create_dir_all(sdk.join("dist")).unwrap();
+    fs::write(
+        sdk.join("package.json"),
+        r#"{"name":"tako.sh","bin":{"tako-gen-network-types":"./dist/gen-network-types.mjs"}}"#,
+    )
+    .unwrap();
+    let script = sdk.join("dist/gen-network-types.mjs");
+    fs::write(&script, "").unwrap();
+    let command = sdk_codegen_command(
+        project.path(),
+        &|| js_codegen_command(BuildAdapter::Node),
+        "gen-network-types",
+        true,
+    )
+    .unwrap();
+    assert_eq!(command.get_program(), "node");
+    assert_eq!(
+        fs::canonicalize(command.get_args().next().unwrap()).unwrap(),
+        fs::canonicalize(script).unwrap()
+    );
+}

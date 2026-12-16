@@ -42,7 +42,13 @@ fn name(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| "Invalid release inventory name".into())
 }
 
-pub(super) fn pins(data: &Path) -> Result<Vec<String>, String> {
+pub(super) struct Pins {
+    pub images: Vec<String>,
+    pub installs: Vec<String>,
+}
+
+pub(super) fn pins(data: &Path) -> Result<Pins, String> {
+    let mut installs = Vec::new();
     let mut pins = BTreeSet::new();
     for app in directories(&data.join("apps"))? {
         for environment in directories(&app)? {
@@ -81,12 +87,22 @@ pub(super) fn pins(data: &Path) -> Result<Vec<String>, String> {
                     }
                     if manifest.release_kind == ReleaseKind::Container {
                         pins.insert(crate::container_runtime::release_image(&manifest)?);
+                        // Historical archives pin image inputs only. Compaction
+                        // drops the expanded tree after the last task drains.
+                        if tree == "releases"
+                            && let Some(key) = crate::container_runtime::install::read_key(&root)?
+                        {
+                            installs.push(key);
+                        }
                     }
                 }
             }
         }
     }
-    Ok(pins.into_iter().collect())
+    Ok(Pins {
+        images: pins.into_iter().collect(),
+        installs,
+    })
 }
 
 // Every stored blob has a single canonical digest name. Its hard links in
@@ -137,9 +153,16 @@ mod tests {
         let old = release(root, "archives", "old", true);
         let pending = release(root, "archives", "next", true);
         fs::write(pending.join("pending"), []).unwrap();
-        release(root, "releases", "active", false);
+        let expanded = release(root, "releases", "active", false);
+        let key = "e".repeat(64);
+        let marker = crate::container_runtime::install::MARKER;
+        fs::write(expanded.join(marker), &key).unwrap();
+        fs::write(old.join(marker), "f".repeat(64)).unwrap();
+        assert_eq!(pins(root).unwrap().installs, [key]);
+        fs::remove_file(expanded.join(marker)).unwrap();
+        assert!(pins(root).unwrap().installs.is_empty());
         release(root, "archives", "active", false);
-        let ids = pins(root).unwrap();
+        let ids = pins(root).unwrap().images;
         assert_eq!(ids.len(), 3);
         assert!(ids.contains(&format!("sha256:{}", "a".repeat(64))));
         for archive in [old, pending.clone()] {

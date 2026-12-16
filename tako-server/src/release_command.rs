@@ -34,35 +34,63 @@ pub async fn run(
     cwd: &Path,
     env: &HashMap<String, String>,
 ) -> Result<ReleaseCommandOutcome, String> {
-    use tako_oci::client;
-    use tokio::io::AsyncReadExt;
     crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
     let mut args = args.to_vec();
     if !cwd.is_dir() || !args.contains(&format!("--name={name}")) {
         return Err("Invalid release hook context".into());
     }
     let env = tako_compose::service_env::prepare(&mut args, env)?;
-    let id = client::create(&args, &env, true).await?;
-    let result=async {
+    run_job(&args, &env, None).await.map(|(outcome, _)| outcome)
+}
+
+/// Hooks discard their filesystem. An installer publishes its private layer
+/// only after a successful exit, before removing the one-shot task.
+pub(crate) async fn run_job(
+    args: &[String],
+    env: &[(String, String)],
+    install_marker: Option<&Path>,
+) -> Result<(ReleaseCommandOutcome, String), String> {
+    use tako_oci::client;
+    use tokio::io::AsyncReadExt;
+    crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
+    let id = client::create(args, env, true).await?;
+    let result = async {
         client::start(&id).await?;
-        let exit=tokio::select!{
-            result=tokio::time::timeout(RELEASE_COMMAND_TIMEOUT,client::wait(&id))=>result.ok().transpose()?,
-            ()=crate::process_output::cancelled()=>return Err("Release hook cancelled during drain".to_owned()),
+        let exit = tokio::select!{
+            result = tokio::time::timeout(RELEASE_COMMAND_TIMEOUT,client::wait(&id)) => result.ok().transpose()?,
+            () = crate::process_output::cancelled() => return Err("Release preparation cancelled during drain".to_owned()),
         };
-        if exit.is_none(){client::stop(&id,10).await?;}
-        async fn output(id:&str,stderr:bool)->Result<String,String>{
-            let mut log=client::log_stream(id,stderr,false).await?;
-            let mut bytes=Vec::new();
-            log.read_to_end(&mut bytes).await.map_err(|e|e.to_string())?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        if exit.is_none() {
+            client::stop(&id, 10).await?;
         }
-        Ok(ReleaseCommandOutcome{exit_code:exit,stdout:output(&id,false).await?,stderr:output(&id,true).await?,timed_out:exit.is_none()})
+        async fn output(id: &str, stderr: bool) -> Result<String, String> {
+            let mut log = client::log_stream(id,stderr,false).await?;
+            let mut bytes = Vec::new();
+            log.read_to_end(&mut bytes).await.map_err(|e| e.to_string())?;
+            let start = bytes.len().saturating_sub(64 * 1024);
+            Ok(String::from_utf8_lossy(&bytes[start..]).into_owned())
+        }
+        let mut outcome = ReleaseCommandOutcome {
+            exit_code: exit,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: exit.is_none(),
+        };
+        if let Some(marker) = install_marker && outcome.succeeded() {
+            crate::container_runtime::install::publish(marker, &id).await?;
+        } else {
+            outcome.stdout = output(&id, false).await?;
+            outcome.stderr = output(&id, true).await?;
+        }
+        Ok(outcome)
     }.await;
-    if result.is_err() {
-        client::stop(&id, 10).await?;
+    if result.is_err()
+        && let Err(error) = client::stop(&id, 10).await
+    {
+        tracing::warn!(%id, %error, "Could not stop failed release task");
     }
     client::remove(&id).await?;
-    result
+    result.map(|outcome| (outcome, id))
 }
 
 #[cfg(test)]

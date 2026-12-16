@@ -41,15 +41,18 @@ impl crate::ServerState {
             Ok(paths) => paths,
             Err(error) => return Response::error(error),
         };
-        let active = self
-            .app_manager
-            .get_app(app)
-            .map(|current| current.version());
+        let current = self.app_manager.get_app(app);
+        let active = current.as_ref().map(|app| app.version());
         let already_active = active.as_deref() == Some(version);
+        // An inactive version may still be draining. It must finish
+        // preparation before any target runs the hook or switches traffic.
+        let reinstall =
+            current.is_some_and(|app| !already_active || app.config.read().install_key.is_some());
         let data_dir = self.runtime.data_dir.clone();
         let app = app.to_owned();
         let result = tokio::task::spawn_blocking(move || {
             let mut plan = prepare_release_upload_inner(paths, already_active)?;
+            plan.preparation_required |= reinstall;
             if plan.upload_required {
                 let roots = retained_image_archives(&data_dir, &app, active.as_deref());
                 plan.cached_layers =
@@ -400,10 +403,29 @@ impl crate::ServerState {
         // archives too, including committed aliases awaiting activation.
         // Keep the management and drain guards through the daemon's sweep.
         let data = self.runtime.data_dir.clone();
-        let pins = tokio::task::spawn_blocking(move || runtime_gc::pins(&data))
+        let collection = crate::container_runtime::install::COLLECTION.lock().await;
+        let mut pins = tokio::task::spawn_blocking(move || runtime_gc::pins(&data))
             .await
             .map_err(|error| error.to_string())??;
-        tako_oci::client::gc(&pins).await
+        // A pending activation can replace a version's marker before the
+        // committed generation has been superseded (including scale to zero).
+        for app in self.state_store.load_apps().map_err(|e| e.to_string())? {
+            let config = app.config;
+            if let Some(key) = &config.install_key {
+                use crate::container_runtime::install;
+                let root = app_release_root(
+                    &self.runtime.data_dir,
+                    &config.deployment_id(),
+                    &config.version,
+                );
+                let repair = install::repair_marker(&root, key)?;
+                pins.installs.push(key.clone());
+                pins.installs.extend(install::read_record(&repair)?);
+            }
+        }
+        tako_oci::client::gc_installs(&pins.installs).await?;
+        drop(collection);
+        tako_oci::client::gc(&pins.images).await
     }
 
     pub(crate) async fn compact_app_releases(&self, app_name: &str) -> Result<(), String> {
@@ -437,7 +459,15 @@ impl crate::ServerState {
         };
         let active = if let Some(app) = self.app_manager.get_app(app_name) {
             let paths = self.release_paths(app_name, &app.version())?;
-            if current.as_ref() == Some(&paths.release_path) {
+            // A nonempty marker belongs to a rollback that may be waiting
+            // for other servers, even if this server already runs the version.
+            if current.as_ref() == Some(&paths.release_path)
+                && !paths
+                    .archive_root
+                    .join("pending")
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+            {
                 clear_pending_marker(&paths.archive_root)?;
             }
             Some(paths.release_path)
@@ -504,6 +534,17 @@ impl crate::ServerState {
             );
         }
         Ok(paths)
+    }
+
+    pub(super) fn pending_release_marker(
+        &self,
+        app: &str,
+        version: &str,
+    ) -> Result<PathBuf, String> {
+        Ok(self
+            .release_paths(app, version)?
+            .archive_root
+            .join("pending"))
     }
 
     fn release_paths(&self, app: &str, version: &str) -> Result<ReleasePaths, String> {
@@ -739,7 +780,12 @@ fn copy_release_metadata(source: &Path, dest: &Path) -> std::io::Result<()> {
         for entry in std::fs::read_dir(source)? {
             let entry = entry?;
             let name = entry.file_name();
-            if skip_internal && (name == "pending" || name == "image-release" || name == "images") {
+            if skip_internal
+                && (name == "pending"
+                    || name == "image-release"
+                    || name == "images"
+                    || name == crate::container_runtime::install::MARKER)
+            {
                 continue;
             }
             let path = dest.join(name);
@@ -781,7 +827,15 @@ fn restore_release_images(paths: &ReleasePaths, active: bool) -> Result<(PathBuf
         .open(marker)
         .map_err(|e| format!("mark release preparation: {e}"))?;
     if paths.release_path.is_dir() {
-        return Ok((paths.release_path.clone(), pending && !active));
+        let reinstall = paths
+            .release_path
+            .join(crate::container_runtime::install::MARKER)
+            .try_exists()
+            .map_err(|e| e.to_string())?;
+        return Ok((
+            paths.release_path.clone(),
+            reinstall || (pending && !active),
+        ));
     }
     std::fs::create_dir_all(&paths.releases_root).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&paths.shared_logs).map_err(|e| e.to_string())?;

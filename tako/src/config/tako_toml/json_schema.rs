@@ -109,16 +109,20 @@ pub(super) fn generate() -> Value {
         "schemas": merge(string_array("External `tako-schema.json` files or HTTP(S) URLs. File paths are relative to `tako.toml`. `tako gen` compiles them into native types."), json!({ "default": [] })),
         "runtime": {
             "type": "string",
-            "pattern": "^\\s*(bun|go|rust)\\s*$",
-            "description": "Production image runtime. Use `bun`, `go`, or `rust` without a version suffix. For Node.js, set `container` to a Dockerfile path instead.",
-            "examples": ["bun", "go", "rust"],
+            "pattern": "^\\s*(bun|node|go|rust)\\s*$",
+            "description": "Production image runtime. Omit the version suffix.",
+            "examples": ["bun", "node", "go", "rust"],
+        },
+        "compiled": {
+            "type": "boolean",
+            "default": false,
+            "description": "Compile a Bun app to a standalone executable. By default Bun images ship source.",
         },
         "preset": {
             "type": "string",
             "pattern": "^[^:/]*\\S[^:/]*$",
-            "not": { "pattern": "^\\s*(node|nextjs)\\s*(@.*)?$" },
             "description": "Runtime-local preset alias such as `vite` or `tanstack-start`. Provides `main` and `assets` defaults.",
-            "examples": ["vite", "tanstack-start"],
+            "examples": ["vite", "tanstack-start", "nextjs"],
         },
         "main": {
             "type": "string",
@@ -131,6 +135,18 @@ pub(super) fn generate() -> Value {
             "default": DEFAULT_JS_APP_ROOT,
         },
         "dev": string_array("Custom `tako dev` command, such as `[\"vite\", \"dev\"]`. Overrides preset and runtime defaults unless a CLI command is passed."),
+        "install": {
+            "anyOf": [
+                { "const": false },
+                {
+                    "type": "array",
+                    "prefixItems": [{ "type": "string", "pattern": NON_BLANK_PATTERN }],
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                },
+            ],
+            "description": "Command and literal arguments to install production dependencies inside the image on each server before the release hook. Omit to use the runtime default or set to false to skip.",
+        },
         "start": {
             "type": "array",
             "items": { "type": "string" },
@@ -150,9 +166,9 @@ pub(super) fn generate() -> Value {
         "container_options": merge(container_options, json!({ "description": "Runtime options for generated and explicit images." })),
         "release": {
             "type": "string",
-            "description": "One-shot release hook run on the leader before activation. Use an image executable or a Bun hook module, followed by arguments. Can be overridden per environment.",
+            "description": "One-shot release hook run on the leader before activation. Use an image executable or a JavaScript or TypeScript hook module, followed by arguments. Can be overridden per environment.",
         },
-        "build": merge(build, json!({ "description": "Generated image build settings. Use `include` with either build mode. When using `[[build_stages]]`, set `run` and `exclude` on the individual stages." })),
+        "build": merge(build, json!({ "description": "Generated image build settings. Use `include` with either build mode. When using `[[build_stages]]`, set `install`, `run` and `exclude` on the individual stages." })),
         "build_stages": {
             "type": "array",
             "items": build_stage,

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::build::{
     BuildAdapter, BuildPreset, PresetReference, infer_adapter_from_preset_reference,
-    parse_preset_reference, qualify_runtime_local_preset_ref,
+    parse_preset_reference, qualify_runtime_local_preset_ref, resolve_local_build_adapter,
 };
 use crate::config::TakoToml;
 use crate::validation::validate_dev_route;
@@ -324,40 +324,12 @@ pub(super) fn inject_dev_secrets(
     Ok(secrets)
 }
 
-pub(super) fn resolve_dev_build_adapter(
-    project_dir: &Path,
-    cfg: &TakoToml,
-) -> Result<BuildAdapter, String> {
-    if let Some(adapter_override) = cfg
-        .runtime
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return BuildAdapter::from_id(adapter_override).ok_or_else(|| {
-            format!("Invalid runtime '{adapter_override}'. Choose bun, go, or rust.")
-        });
-    }
-
-    // A Cargo project owns its runtime even inside a Bun workspace. Otherwise
-    // an ancestor `bun.lock` would make `tako dev` generate JavaScript files
-    // and delete the Rust app's schema. A local JavaScript manifest still wins
-    // for mixed projects such as a Bun app with a native addon.
-    if crate::build::schemas::has_rust_schema_exporter(project_dir, cfg)
-        || crate::build::schemas::is_rust_native_project(project_dir, cfg)
-    {
-        return Ok(BuildAdapter::Unknown);
-    }
-
-    Ok(crate::build::detect_build_adapter(project_dir))
-}
-
 pub(super) fn resolve_effective_dev_build_adapter(
     project_dir: &Path,
     cfg: &TakoToml,
     preset_ref: &str,
 ) -> Result<BuildAdapter, String> {
-    let configured_or_detected = resolve_dev_build_adapter(project_dir, cfg)?;
+    let configured_or_detected = resolve_local_build_adapter(project_dir, cfg)?;
     if configured_or_detected != BuildAdapter::Unknown {
         return Ok(configured_or_detected);
     }
@@ -371,7 +343,7 @@ pub(super) fn resolve_effective_dev_build_adapter(
 }
 
 pub(super) fn resolve_dev_preset_ref(project_dir: &Path, cfg: &TakoToml) -> Result<String, String> {
-    let runtime = resolve_dev_build_adapter(project_dir, cfg)?;
+    let runtime = resolve_local_build_adapter(project_dir, cfg)?;
     if let Some(preset_ref) = cfg
         .preset
         .as_deref()
@@ -396,9 +368,11 @@ fn unknown_runtime_dev_command_hint() -> String {
 
 fn resolve_runtime_default_dev_command(
     runtime_adapter: BuildAdapter,
+    project_dir: &Path,
     main: &str,
 ) -> Result<Vec<String>, String> {
-    let Some(runtime_def) = runtime_adapter.runtime_def() else {
+    let Some(runtime_def) = tako_runtime::runtime_def_for(runtime_adapter.id(), Some(project_dir))
+    else {
         return Err(unknown_runtime_dev_command_hint());
     };
     if runtime_def.preset.dev.is_empty() {
@@ -447,13 +421,19 @@ pub(super) fn resolve_dev_worker_command(
             _ => None,
         };
     }
-    let base = "node_modules/tako.sh/dist/entrypoints";
     match runtime_adapter {
-        BuildAdapter::Bun => Some(vec![
-            "bun".to_string(),
-            "run".to_string(),
-            format!("{base}/bun-worker.mjs"),
-        ]),
+        BuildAdapter::Bun | BuildAdapter::Node => {
+            let mut cmd = vec![runtime_adapter.id().to_string()];
+            if runtime_adapter == BuildAdapter::Bun {
+                cmd.push("run".into());
+            }
+            cmd.push(tako_runtime::js_sdk_entrypoint(
+                Some(project_dir),
+                runtime_adapter.id(),
+                "worker",
+            ));
+            Some(cmd)
+        }
         BuildAdapter::Go if project_dir.join("cmd/worker/main.go").is_file() => Some(vec![
             "go".to_string(),
             "run".to_string(),
@@ -495,7 +475,7 @@ pub(super) fn uses_explicit_command_without_runtime_preset(
     if cfg.container.is_some() || cfg.image.is_some() {
         return Ok(true);
     }
-    Ok(resolve_dev_build_adapter(project_dir, cfg)? == BuildAdapter::Unknown)
+    Ok(resolve_local_build_adapter(project_dir, cfg)? == BuildAdapter::Unknown)
 }
 
 /// Resolve the entrypoint used by `{main}` in an explicit dev command. A
@@ -520,6 +500,14 @@ pub(super) fn resolve_explicit_dev_main(
     Ok(String::new())
 }
 
+// Next's own dev server doesn't speak the SDK readiness protocol. Give
+// the SDK a fetch handler that manages it, just like the production adapter.
+fn nextjs_dev_entry(project_dir: &Path) -> std::io::Result<String> {
+    let path = project_dir.join(".tako/nextjs-dev.mjs");
+    crate::build::schemas::write_generated(&path, include_str!("nextjs-dev.mjs"))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 pub(super) fn resolve_dev_run_command(
     cfg: &TakoToml,
     preset: &BuildPreset,
@@ -539,6 +527,11 @@ pub(super) fn resolve_dev_run_command(
         command_override.to_vec()
     } else if !cfg.dev.is_empty() {
         cfg.dev.clone()
+    } else if runtime_adapter == BuildAdapter::Node && crate::build::is_nextjs_preset(&preset.name)
+    {
+        let entry = nextjs_dev_entry(project_dir)
+            .map_err(|error| format!("Failed to write the Next.js dev entrypoint: {error}"))?;
+        return resolve_runtime_default_dev_command(runtime_adapter, project_dir, &entry);
     } else if let Some(runtime_dev) = preset
         .runtime_overrides
         .get(runtime_adapter.id())
@@ -549,7 +542,7 @@ pub(super) fn resolve_dev_run_command(
     } else if !preset.dev.is_empty() {
         preset.dev.clone()
     } else {
-        return resolve_runtime_default_dev_command(runtime_adapter, &abs_main);
+        return resolve_runtime_default_dev_command(runtime_adapter, project_dir, &abs_main);
     };
 
     Ok(raw

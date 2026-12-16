@@ -28,6 +28,20 @@ pub fn data_dir() -> PathBuf {
         .join(".local/share/tako-runtime")
 }
 
+/// Shared across installs for one app and environment on this server.
+pub fn install_scope(data_path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(data_path.as_bytes()))
+}
+
+#[cfg(target_os = "linux")]
+fn valid_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 pub fn volume_root() -> PathBuf {
     data_dir().join("volumes")
 }

@@ -81,14 +81,16 @@ With `TAKO_CLIENT_IDENTITY` set, the command acts as that client and keeps its k
 
 Run `tako deploy --env production` on the build machine. For local builds install Docker with Buildx and platform-specific image export (client and daemon API 1.48 or newer). Compose builds also need the Docker Compose plugin. On macOS, a Linux VM such as Docker Desktop or Colima can supply Docker. On Linux, use a local Docker daemon or a CI runner with Docker. Check available platforms with `docker buildx inspect --bootstrap`. Cross-platform builds need a native builder or emulation for the target architecture.
 
-| Project                              | How Tako builds the release                                                                                                    |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
-| `runtime = "bun"`                    | Compiles the JavaScript or TypeScript app and SDK ahead of time in a Linux build stage. Commit `bun.lock` or `bun.lockb`.      |
-| `runtime = "go"`                     | Compiles the app in a Linux build stage. Put a worker in `cmd/worker` when needed.                                             |
-| `runtime = "rust"`                   | Builds a Cargo binary with the committed `Cargo.lock`. Set `main` to the binary name when needed.                              |
-| `container = "Dockerfile"`           | Uses your Dockerfile. Choose this for [Node.js](/fetch-handler/) and [Next.js](/nextjs/) and include all runtime dependencies. |
-| `image = "ghcr.io/org/app@sha256:…"` | Sends the reference. The server pulls the image using its registry access.                                                     |
-| `[compose]`                          | Builds services with a build context and preserves registry references for the others.                                         |
+| Project                                     | How Tako builds the release                                                                                                |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `runtime = "bun"` or `"node"`               | Runs [JavaScript or TypeScript](/fetch-handler/) from source. Each server installs production dependencies before rollout. |
+| `runtime = "bun"` with `compiled = true`    | Compiles the app and SDK into a standalone executable during the build.                                                    |
+| `runtime = "node"` with `preset = "nextjs"` | Packages the [Next.js](/nextjs/) standalone server, traced dependencies, SDK and assets.                                   |
+| `runtime = "go"`                            | Compiles the app in a Linux build stage. Put a worker in `cmd/worker` when needed.                                         |
+| `runtime = "rust"`                          | Builds a Cargo binary with the committed `Cargo.lock`. Set `main` to the binary name when needed.                          |
+| `container = "Dockerfile"`                  | Builds your Dockerfile. You supply the runtime and startup command.                                                        |
+| `image = "ghcr.io/org/app@sha256:…"`        | Sends the reference. The server pulls the image using its registry access.                                                 |
+| `[compose]`                                 | Builds services with a build context and preserves registry references for the others.                                     |
 
 Tako asks each server for its current architecture and groups builds by Linux platform. An x86-64 server needs `linux/amd64` and an ARM64 server needs `linux/arm64`. The host C library does not select the image. The server needs no language compiler, Docker Engine, or Compose provider.
 
@@ -104,17 +106,29 @@ Each retained release keeps its own image index and hard links to its layers. Ro
 
 ### Generated images
 
-For Bun, Go and Rust, the final image uses `debian:bookworm-slim` and the CA certificate bundle from the build stage. Tako installs `libssl3` when a Go or Rust executable links to `libssl.so.3` or `libcrypto.so.3`. Use a Dockerfile for other system dependencies.
+For JavaScript SDK apps, commit the lockfile for your package manager and put `tako.sh` in `dependencies`. A Bun or Node.js source image contains the filtered workspace, including build output, without the workspace’s `node_modules` directories. When the lockfile is above the app, Tako keeps workspace package manifests, package manager files, patches, and source for the app and its local runtime dependencies. Keep files needed at runtime inside the app or a referenced package. Unrelated sibling app source and arbitrary files at the workspace root stay out of the image.
 
-For Rust, BuildKit keeps downloaded Cargo registry and Git dependencies on the builder for subsequent builds. The cache mounts exclude the compiled `target/` directory.
+Use `assets` for public files, which Tako collects under `/tako-public`.
 
-For Bun, the builder runs `bun install --frozen-lockfile` at the nearest Bun lockfile, unless you specify an install command. It runs your configured build stages or the package's `build` script when present. Then `bun build --compile --bytecode` turns the SDK entrypoint and application modules into `/usr/local/bin/tako-app`. Tako sets `TAKO_RELEASE_ROLE` to `http`, `worker` or `hook` to select the code to run in each container.
+By default, a source app installs build dependencies only if it has a build to run. Compiled Bun and Next.js standalone apps install dependencies during the build. See the [build settings](/tako-toml/#build) for package managers, install commands, and custom base images.
 
-The default Bun image leaves source files, `node_modules` and the Bun CLI in the build stage. Use `[build].include` for files the app opens at runtime. For example, `include = ["migrations/**"]` keeps migration files under `/app/migrations`. Use `assets` for public files, which Tako collects under `/tako-public`. Run `tako preview` to check that the compiled app can load its files.
+For compiled Bun, `bun build --compile --bytecode` bundles the app and SDK in `/usr/local/bin/tako-app`. The final image omits the Bun CLI, source tree and `node_modules`. Use `[build].include` for files the app opens at runtime. For example, `include = ["migrations/**"]` preserves files under `/app/migrations`. Tako sets `TAKO_RELEASE_ROLE` to `http`, `worker` or `hook` to select the code to run.
+
+The default final image for compiled Bun, Go and Rust uses `debian:bookworm-slim` and the CA certificate bundle from the build stage. Tako installs `libssl3` when a Go or Rust executable links to `libssl.so.3` or `libcrypto.so.3`. BuildKit caches Cargo registry and Git downloads on the builder, excluding the compiled `target/` directory.
+
+### Installing production dependencies
+
+On each target server, Tako runs the install command once inside the release image before starting the new version. The host needs no Bun, Node.js or package manager. The installer has no app secrets, SDK bindings or persistent app data. Keep database migrations in the leader-only [release command](/deployment/#release-commands).
+
+HTTP replicas, workers and the release command start from the installed filesystem. Starting another replica or waking an idle app reuses that installation. BuildKit caches package downloads by app name and target architecture. Each server keeps a separate cache for the deployed app and mounts it only during installation. A cache becomes eligible for cleanup after 30 days without use. Tako never mounts a shared `node_modules` directory. Local `tako dev` uses your local dependencies and package manager cache.
+
+Rollback selects a retained image and runs its install step again. For both deploys and rollbacks, the CLI waits for every target server to finish installation before any server switches traffic. If an install fails, the current release keeps serving. The previous installation can be removed after its processes drain.
+
+Allow registry access on each server for cache misses, even on rollback. Keep credentials out of install and setup commands because image metadata can expose them. For private packages the installer cannot access, build a self-contained image.
 
 ### Preview locally
 
-Run `tako preview` to test the production start command before deploying. Use a local Docker engine with Buildx. Tako builds the generated Dockerfile or your own Dockerfile for the local engine, or runs the registry image configured in `image`. It uses the same filtered build inputs as a release. It skips the runtime dev command, release hooks, standalone workers, registry pushes and server connections.
+Run `tako preview` to test the production start command before deploying. Use a local Docker engine with Buildx. Tako builds the generated Dockerfile or your own Dockerfile for the local engine, or runs the registry image configured in `image`. It uses the same filtered build inputs and production install command as a release. Docker keeps the package download cache in a local volume for the next preview. Preview skips the runtime dev command, release hooks, standalone workers, registry pushes and server connections.
 
 ```bash
 tako preview --port 8080
@@ -126,7 +140,7 @@ The standalone container receives the selected environment's variables, `HOST=0.
 
 For a Compose group, install Docker Compose and declare the HTTP port with `expose` or `ports` (SDK HTTP services default to 3000). Tako starts the group in a separate project and publishes only the selected HTTP service on loopback. Use `tako preview --service web` when several services handle HTTP. Compose uses the selected variables for interpolation. Specify each service's environment in the Compose file. Preview uses the production restrictions on bind mounts and external resources.
 
-Press Ctrl+C to stop the containers and remove preview volumes and locally built preview tags. Run the command again to include source changes. For live reload, local SDK bindings and managed HTTPS routes, use `tako dev`.
+Press Ctrl+C to stop the containers and remove temporary data volumes and locally built preview tags. The package cache survives. Run the command again to include source changes. For live reload, local SDK bindings and managed HTTPS routes, use `tako dev`.
 
 ### Upgrade an existing application
 
@@ -141,7 +155,7 @@ For a fresh host, plan a maintenance window for stateful services.
 3. Redeploy from source or an immutable registry reference. Restore data, verify ownership and exercise an application read and write on the new server. Check the new routes and logs before directing users to the server.
 4. Switch traffic after verification. Run `tako status --json` and check requests, workflow processing and persistence. New rollback history starts with releases deployed to the new runtime.
 
-For a Node.js app, remove `runtime = "node"` and any `preset = "nextjs"`. Set `container = "Dockerfile"`, install Node and the SDK in the image, and configure a local `dev` command. See the [fetch handler](/fetch-handler/) and [Next.js](/nextjs/) examples. For Bun, remove any `workflows.run` override that launches the Bun CLI to use the compiled worker.
+**Existing Bun apps** now run from source by default. To keep the previous executable and dependency behavior, add `compiled = true` beside `runtime = "bun"` before rebuilding. To switch an existing [Node.js](/fetch-handler/) or [Next.js](/nextjs/) Dockerfile project to a generated image, replace `container` and the custom `dev` command with the settings in its guide. Test either change with `tako preview`.
 
 ### Deploy an image built in CI
 
@@ -153,7 +167,7 @@ tako build --env production --push "ghcr.io/org/app:$GIT_SHA" --json
 
 The default target is a multi-platform index for Linux AMD64 and ARM64. Use `--platform linux/amd64` to select one platform. Standalone output has an `image` field. Compose appends the service name to the repository, for example `ghcr.io/org/app-api`, and publishes only services with a build context. Use the same environment and app configuration in both jobs.
 
-Pass a digest to promote a published image without rebuilding it. Use `tako deploy --env production --image "$IMAGE_REF"` for a standalone deployment. A generated Bun image embeds the selected release hook. Use the same `--env` and hook path in both jobs. Rebuild the image if the hook changes.
+Pass a digest to promote a published image without rebuilding it. Use `tako deploy --env production --image "$IMAGE_REF"` for a standalone deployment. Generated JavaScript images carry the selected hook and the install command in effect at build time. Use the same `--env` and hook path in both jobs. Rebuild the image if the hook, install command or dependency inputs change. Promoting the digest keeps the install command and working directory from the build.
 
 For a Compose group, use `--service-image "api=$API_REF"` and repeat the flag for each service you want to replace. Each reference must contain the repository name and a full `@sha256:` digest. Unspecified services keep their Compose settings. These flags apply to one deploy.
 
@@ -184,9 +198,9 @@ release = 'migrations/run.ts "release argument"'
 release = ""
 ```
 
-For a generated Bun image, point `release` directly at a JavaScript or TypeScript module that default-exports a function. The build compiles it into the app executable. At release time, the SDK initializes bindings before loading the module and passes the arguments to the function. For other commands, specify the program and arguments available inside the image. Use a shell explicitly if the command needs shell syntax.
+For a generated Bun or Node.js source image, point `release` directly at a JavaScript or TypeScript module that default-exports a function. With `compiled = true`, Bun compiles it into the app executable. At release time, the SDK initializes bindings before loading the module and passes the arguments to the function. For other commands, specify the program and arguments available inside the image. Use a shell explicitly if the command needs shell syntax.
 
-The leader runs the hook once in the release image after every server prepares its images. A failure or timeout aborts activation. The hook can use temporary [database](/databases/) and [KV](/kv/) bindings with an updated SDK. Tako revokes temporary bindings when it finishes.
+The leader runs the hook once in the release image after every server prepares its images and completes any install step. A failure or timeout aborts activation. The hook can use temporary [database](/databases/) and [KV](/kv/) bindings with an updated SDK. Tako revokes temporary bindings when it finishes.
 
 The working directory follows the app root. The timeout is ten minutes. Tako retains the last 64 KiB of each output stream for diagnostics and continues draining output through the end of the command.
 

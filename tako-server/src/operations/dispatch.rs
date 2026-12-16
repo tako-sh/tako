@@ -391,16 +391,10 @@ impl crate::ServerState {
             }
             Command::Routes => self.list_routes().await,
             Command::Rollback { app, version } => {
-                if let Err(msg) = validate_app_name(&app) {
-                    return Response::error(msg);
-                }
-                if let Err(msg) = validate_release_version(&version) {
-                    return Response::error(msg);
-                }
-                if let Some(resp) = self.reject_mutating_when_upgrading("rollback").await {
-                    return resp;
-                }
-                self.rollback_app_as(&app, &version, caller).await
+                self.rollback_app_as(&app, &version, caller, None).await
+            }
+            Command::StageRollback { app, version, phase } => {
+                self.rollback_app_as(&app, &version, caller, Some(phase)).await
             }
             Command::SecretsDigest { app, published } => {
                 if let Err(msg) = validate_app_name(&app) {

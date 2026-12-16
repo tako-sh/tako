@@ -79,6 +79,15 @@ impl TakoToml {
         let schemas = parse_string_array(&raw, "schemas")?.unwrap_or_default();
         let main = parse_optional_string(&raw, "main")?;
         let runtime = parse_optional_string(&raw, "runtime")?.map(|value| value.trim().to_owned());
+        let compiled = match raw.get("compiled") {
+            Some(toml::Value::Boolean(value)) => *value,
+            None => false,
+            _ => {
+                return Err(ConfigError::Validation(
+                    "'compiled' must be a boolean".into(),
+                ));
+            }
+        };
         let container = parse_optional_string(&raw, "container")?;
         let image = parse_optional_string(&raw, "image")?;
         if raw
@@ -102,6 +111,7 @@ impl TakoToml {
             .unwrap_or_default();
         let preset = parse_optional_string(&raw, "preset")?;
         let dev = parse_string_array(&raw, "dev")?.unwrap_or_default();
+        let install = parse_install(&raw, "install", "an array of command arguments")?;
         let start = raw
             .get("start")
             .map(|value| parse_command_args(value, "start"))
@@ -122,12 +132,14 @@ impl TakoToml {
             schemas,
             main,
             runtime,
+            compiled,
             container,
             image,
             compose,
             container_options,
             preset,
             dev,
+            install,
             start,
             app_root,
             assets,
@@ -400,6 +412,20 @@ fn parse_u32_field(value: &toml::Value, path: &str) -> Result<u32> {
     })
 }
 
+fn parse_install<T: serde::de::DeserializeOwned>(
+    raw: &toml::Value,
+    field: &str,
+    expected: &str,
+) -> Result<Option<Install<T>>> {
+    raw.get("install")
+        .map(|value| {
+            value.clone().try_into().map_err(|_| {
+                ConfigError::Validation(format!("'{field}' must be false or {expected}"))
+            })
+        })
+        .transpose()
+}
+
 fn parse_build_config(raw: &toml::Value) -> Result<BuildConfig> {
     let Some(value) = raw.get("build") else {
         return Ok(BuildConfig::default());
@@ -409,20 +435,17 @@ fn parse_build_config(raw: &toml::Value) -> Result<BuildConfig> {
         .as_table()
         .ok_or_else(|| ConfigError::Validation("'build' must be a table ([build])".to_string()))?;
     validate_build_keys(table)?;
-    let table_value = toml::Value::Table(table.clone());
-
-    let run = parse_optional_string(&table_value, "run")?;
-    let install = parse_optional_string(&table_value, "install")?;
-    let cwd = parse_optional_string(&table_value, "cwd")?;
-    let include = parse_string_array(&table_value, "include")?.unwrap_or_default();
-    let exclude = parse_string_array(&table_value, "exclude")?.unwrap_or_default();
 
     Ok(BuildConfig {
-        run,
-        install,
-        cwd,
-        include,
-        exclude,
+        run: parse_optional_string(value, "run")?,
+        install: parse_install(value, "build.install", "a shell command")?,
+        builder_image: parse_optional_string(value, "builder_image")?,
+        runtime_image: parse_optional_string(value, "runtime_image")?,
+        builder_setup: parse_optional_string(value, "builder_setup")?,
+        runtime_setup: parse_optional_string(value, "runtime_setup")?,
+        cwd: parse_optional_string(value, "cwd")?,
+        include: parse_string_array(value, "include")?.unwrap_or_default(),
+        exclude: parse_string_array(value, "exclude")?.unwrap_or_default(),
     })
 }
 
@@ -430,7 +453,15 @@ fn validate_build_keys(table: &toml::value::Table) -> Result<()> {
     for key in table.keys() {
         if !matches!(
             key.as_str(),
-            "run" | "install" | "cwd" | "include" | "exclude"
+            "run"
+                | "install"
+                | "cwd"
+                | "include"
+                | "exclude"
+                | "builder_image"
+                | "runtime_image"
+                | "builder_setup"
+                | "runtime_setup"
         ) {
             return Err(ConfigError::Validation(format!(
                 "Unknown key 'build.{key}'"
@@ -479,7 +510,11 @@ fn parse_build_stages(raw: &toml::Value) -> Result<Vec<BuildStage>> {
 
         let name = parse_build_stage_optional_string(stage_table, index, "name")?;
         let cwd = parse_build_stage_optional_string(stage_table, index, "cwd")?;
-        let install = parse_build_stage_optional_string(stage_table, index, "install")?;
+        let install = parse_install(
+            stage_value,
+            &format!("build_stages[{index}].install"),
+            "a shell command",
+        )?;
         let run = parse_build_stage_required_string(stage_table, index, "run")?;
         let exclude =
             parse_build_stage_string_array(stage_table, index, "exclude")?.unwrap_or_default();

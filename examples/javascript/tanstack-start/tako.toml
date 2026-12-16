@@ -1,5 +1,6 @@
 name = "tanstack-start-example"
 runtime = "bun"
+compiled = true
 preset = "tanstack-start"
 
 [envs.production]

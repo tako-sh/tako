@@ -77,7 +77,7 @@ pub(super) fn preset_default_main(
     group_presets: &[PresetDefinition],
 ) -> Option<String> {
     match preset_ref {
-        "bun" => {
+        "bun" | "node" => {
             let def = adapter.runtime_def()?;
             def.preset.main
         }
@@ -153,9 +153,13 @@ app_root = "{}"
     let runtime_line = format!("runtime = \"{runtime}\"");
     let preset_example = match *runtime {
         "bun" => "tanstack-start",
+        "node" => "nextjs",
         _ => "my-preset",
     };
-    let preset_line = if let Some(preset_ref) = preset_ref {
+    let preset_line = if *preset_ref == Some("nextjs") {
+        "# Wrap your Next.js config with withTako() from tako.sh/nextjs.\npreset = \"nextjs\""
+            .to_string()
+    } else if let Some(preset_ref) = preset_ref {
         format!("preset = \"{}\"", preset_ref)
     } else {
         format!("# preset = \"{}\"", preset_example)

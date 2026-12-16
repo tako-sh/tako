@@ -65,6 +65,7 @@ impl Manifest {
                 !matches!(
                     name.as_str(),
                     "hook"
+                        | "install"
                         | "workers"
                         | "server_workers"
                         | "public_dir"

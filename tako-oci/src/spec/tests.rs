@@ -281,3 +281,32 @@ fn secret_files_never_overwrite_an_existing_path() {
     assert!(write("secret-1").is_err());
     assert_eq!(fs::read(original).unwrap(), b"private");
 }
+
+#[test]
+fn installer_requires_a_private_cache_and_no_data_mounts() {
+    let key = "a".repeat(64);
+    let cache = format!("--tako-install-cache={key}");
+    let prepared = format!("--tako-prepared={key}");
+    assert!(request(&[&cache], &[]).is_ok());
+    for flag in [
+        "--tako-install-cache=../other",
+        "--tako-prepared=deadbeef",
+        &format!("--tako-prepared={}", key.to_uppercase()),
+    ] {
+        assert!(request(&[flag], &[]).is_err(), "{flag}");
+    }
+    for incompatible in [
+        "--mount=type=bind,source=/opt/tako/apps/app/prod/data/app,target=/tako/data",
+        "--publish=127.0.0.1::80/tcp",
+        &prepared,
+    ] {
+        assert!(request(&[&cache, incompatible], &[]).is_err());
+    }
+    assert!(
+        request(
+            &[&cache, "--secret=key,type=mount,target=/key"],
+            &[("__TAKO_OCI_SECRET_key", "secret")]
+        )
+        .is_err()
+    );
+}

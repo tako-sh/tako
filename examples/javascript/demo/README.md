@@ -66,7 +66,7 @@ channels, or workflow execution. The schedule activates on the default branch.
 
 ## Notes
 
-- `tako.toml` sets `preset = "tanstack-start"` with `runtime = "bun"`.
+- `tako.toml` sets `preset = "tanstack-start"` with `runtime = "bun"` and `compiled = true`.
 - `bun run dev` wraps Vite with `tako dev`, so local development uses real Tako channels + workflows.
 - The cleanup cron workflow runs daily and removes supply requests older than three days plus empty stale bases.
 - Base context is read server-side from the wildcard host, so no env var is needed.

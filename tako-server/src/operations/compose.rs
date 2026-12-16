@@ -101,6 +101,7 @@ impl crate::ServerState {
                     &app_name,
                     &release_path,
                     crate::server_state::WorkflowBindings {
+                        install_key: None,
                         secrets: &config.secrets,
                         storages: &config.storages,
                         databases: &HashMap::new(),

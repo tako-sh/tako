@@ -27,6 +27,13 @@ pub(crate) enum Request {
     Image(String),
     Evict(String),
     Gc(Vec<String>),
+    CommitInstall(String),
+    HasInstall {
+        key: String,
+        image: String,
+        scope: String,
+    },
+    GcInstalls(Vec<String>),
     Assets(String, String),
     Exec(String, Vec<String>, Vec<u8>),
 }

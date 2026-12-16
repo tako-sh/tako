@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::super::manifest::normalize_main_path;
-use crate::build::{BUN_APP, BuildAdapter, ImageRecipe, js};
+use crate::build::{BUN_APP, BuildAdapter, ImageRecipe, PresetGroup, js};
 use crate::config::TakoToml;
 use tako_core::container::ContainerWorker;
 
@@ -10,7 +10,7 @@ const DEFAULT_WORKER: &str = "default";
 
 pub(super) struct Roles {
     pub hook: Option<Vec<String>>,
-    /// Source path consumed only by the Bun build stage.
+    /// Source module bundled or referenced by the JavaScript dispatcher.
     pub bun_hook: Option<String>,
     pub workers: BTreeMap<String, ContainerWorker>,
     pub server_workers: BTreeMap<String, BTreeMap<String, ContainerWorker>>,
@@ -47,30 +47,40 @@ pub(super) fn resolve(
         .map(|command| shlex::split(&command).ok_or("Invalid quoting in release command"))
         .transpose()?;
     let mut bun_hook = None;
-    if runtime == BuildAdapter::Bun
-        && let Some(program) = hook.as_mut().and_then(|args| args.first_mut())
+    let javascript = runtime.preset_group() == PresetGroup::Js;
+    let compiled = runtime == BuildAdapter::Bun && config.compiled;
+    let dispatcher = || {
+        if compiled {
+            vec![BUN_APP.into()]
+        } else {
+            ImageRecipe::js_dispatcher(runtime)
+        }
+    };
+    if javascript
+        && let Some(args) = &mut hook
+        && let Some(program) = args.first()
     {
         if matches!(
             Path::new(program).extension().and_then(|ext| ext.to_str()),
             Some("ts" | "tsx" | "js" | "mjs" | "mts" | "cjs" | "cts" | "jsx")
         ) {
             bun_hook = Some(normalize_main_path(program, "release")?);
-            *program = BUN_APP.into();
-        } else if ImageRecipe::requires_js_runtime(program) {
+            args.splice(..1, dispatcher());
+        } else if compiled && ImageRecipe::requires_js_runtime(program) {
             return Err(format!(
-                "Generated Bun images do not include `{program}`. Set `release` to the hook file directly (e.g. `migrate.ts`) or use a Dockerfile."
+                "Compiled Bun images do not include `{program}`. Set `release` to the hook file directly (e.g. `migrate.ts`) or use a Dockerfile."
             ));
         }
     }
     let mut groups = BTreeSet::new();
     let workflow_dir = js::js_app_root_dir(app, config.js_app_root()).join("workflows");
-    let fallback = if runtime == BuildAdapter::Bun && workflow_dir.is_dir() {
+    let fallback = if javascript && workflow_dir.is_dir() {
         groups.extend(
             tako_workflows::workflow_lanes_from_dir(&workflow_dir, 0, 10)
                 .into_iter()
                 .map(|lane| lane.name),
         );
-        Some(vec![BUN_APP.into()])
+        Some(dispatcher())
     } else if runtime == BuildAdapter::Go && app.join("cmd/worker/main.go").is_file() {
         groups.insert(DEFAULT_WORKER.to_string());
         Some(vec!["./worker".into()])
@@ -121,11 +131,11 @@ pub(super) fn resolve(
                         format!("Configure workflows.{group}.run with an executable in the image")
                     })?
                     .to_vec();
-                if runtime == BuildAdapter::Bun
+                if compiled
                     && let Some(program) = command.first()
                     && ImageRecipe::requires_js_runtime(program)
                 {
-                    return Err(format!("Generated Bun images do not include `{program}`. Remove the `run` override for workflow group '{group}' to use the compiled SDK worker or use a Dockerfile."));
+                    return Err(format!("Compiled Bun images do not include `{program}`. Remove the `run` override for workflow group '{group}' to use the compiled SDK worker or use a Dockerfile."));
                 }
                 Ok((
                     group,

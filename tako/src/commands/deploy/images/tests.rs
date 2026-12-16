@@ -68,6 +68,7 @@ async fn registry_release_stages_only_manifest_and_retains_worker_overrides() {
     let config = TakoToml::parse(
         r#"
 image = "registry.example/app:latest"
+install = ["npm", "ci", "--omit=dev"]
 release = "./migrate 'a b'"
 [workflows]
 run = ["./worker"]
@@ -103,6 +104,7 @@ run = ["./custom"]
     let manifest: super::super::manifest::ImageReleaseManifest =
         serde_json::from_slice(&std::fs::read(path.join("app.json")).unwrap()).unwrap();
     assert_eq!(manifest.public_dir, None);
+    assert_eq!(manifest.install.unwrap(), ["npm", "ci", "--omit=dev"]);
     assert_eq!(manifest.hook.unwrap(), ["./migrate", "a b"]);
     assert_eq!(manifest.workers["default"].command, ["./worker"]);
     assert_eq!(
@@ -135,7 +137,7 @@ fn promoted_generated_image_retains_preset_only_assets() {
     let project = TempDir::new().unwrap();
     let app = project.path();
     let mut config = TakoToml::parse(
-        "runtime='bun'\npreset='tanstack-start@abc1234'\nrelease='migrate.ts example'",
+        "runtime='bun'\ncompiled=true\npreset='tanstack-start@abc1234'\nrelease='migrate.ts example'",
     )
     .unwrap();
     let preset = super::super::config::resolve_build_preset_ref(app, &config).unwrap();
@@ -191,6 +193,7 @@ async fn bun_sdk_roles_share_the_compiled_binary_and_preserve_hook_arguments() {
     let config = TakoToml::parse(
         r#"
 runtime = "bun"
+compiled = true
 main = "index.ts"
 app_root = "src"
 release = "production.ts"
@@ -222,7 +225,7 @@ fn generated_bun_rejects_commands_requiring_an_interpreter_in_the_image() {
         "[workflows]\nrun=['node', 'worker.js']",
         "[servers.lax.workflows]\nrun=['/usr/local/bin/bun', 'worker.ts']",
     ] {
-        let config = TakoToml::parse(source).unwrap();
+        let config = TakoToml::parse(&format!("compiled=true\n{source}")).unwrap();
         let resolve = |runtime| roles::resolve(&config, app.path(), "production", runtime);
         assert!(
             resolve(BuildAdapter::Bun)
@@ -232,6 +235,39 @@ fn generated_bun_rejects_commands_requiring_an_interpreter_in_the_image() {
         );
         assert!(resolve(BuildAdapter::Unknown).is_ok());
     }
+}
+
+#[test]
+fn generated_source_images_dispatch_hooks_and_workers_using_the_runtime() {
+    let app = TempDir::new().unwrap();
+    let workflows = app.path().join("src/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(workflows.join("notify.ts"), "export default {};").unwrap();
+    for runtime in [BuildAdapter::Node, BuildAdapter::Bun] {
+        let config = TakoToml::parse("release=\"./migrate.ts 'one two' --dry-run\"").unwrap();
+        let roles = roles::resolve(&config, app.path(), "production", runtime).unwrap();
+        assert_eq!(roles.bun_hook.as_deref(), Some("migrate.ts"));
+        let mut command = ImageRecipe::js_dispatcher(runtime);
+        assert_eq!(roles.workers["default"].command, command);
+        command.extend(["one two".to_owned(), "--dry-run".to_owned()]);
+        assert_eq!(roles.hook.unwrap(), command);
+        let config =
+            TakoToml::parse("release='node migrate.js'\n[workflows]\nrun=['node','worker.js']")
+                .unwrap();
+        let roles = roles::resolve(&config, app.path(), "production", runtime).unwrap();
+        assert_eq!(roles.hook.unwrap(), ["node", "migrate.js"]);
+        assert_eq!(roles.workers["default"].command, ["node", "worker.js"]);
+    }
+}
+
+#[test]
+fn generated_images_keep_the_built_install_command_on_promotion() {
+    let config = TakoToml::parse("install=false").unwrap();
+    assert_eq!(
+        install_override(&config, BuildAdapter::Unknown),
+        Some(vec![])
+    );
+    assert_eq!(install_override(&config, BuildAdapter::Node), None);
 }
 
 #[test]

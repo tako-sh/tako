@@ -9,21 +9,21 @@ Choose the page matching the existing application. Keep its router and business 
 
 | Application                   | Guide                              | Integration                                                          |
 | ----------------------------- | ---------------------------------- | -------------------------------------------------------------------- |
-| Next.js                       | [Next.js](/nextjs/)                | `withTako()` and a Node.js Dockerfile                                |
+| Next.js                       | [Next.js](/nextjs/)                | `withTako()` and the `nextjs` preset for Node.js                     |
 | React TanStack Start          | [TanStack Start](/tanstack-start/) | Tako Vite plugin and the `tanstack-start` preset                     |
 | Other Vite application        | [Vite](/vite/)                     | Dev readiness and explicitly verified fetch-compatible server output |
-| Plain Bun or Node.js HTTP app | [Fetch Handlers](/fetch-handler/)  | SDK fetch handler in a generated Bun image or Node.js Dockerfile     |
+| Plain Bun or Node.js HTTP app | [Fetch Handlers](/fetch-handler/)  | SDK fetch handler in a generated Bun or Node.js image                |
 | Go standard library           | [Go net/http](/go-http/)           | `tako.ListenAndServe(http.Handler)`                                  |
 | Gin                           | [Gin](/gin/)                       | Pass the Gin engine to the Go SDK                                    |
 | Echo                          | [Echo](/echo/)                     | Pass the Echo application to the Go SDK                              |
 | Chi                           | [Chi](/chi/)                       | Pass the Chi router to the Go SDK                                    |
 | Rust/Axum                     | [Rust and Axum](/axum/)            | `tako::axum::serve` with the `axum` feature                          |
 
-For an image-based release, use the [Docker section](/docker/). A Dockerfile changes packaging; the app still needs its SDK's bootstrap and authenticated status handling.
+For a custom image, use the [Docker section](/docker/). A Dockerfile changes packaging; the app still needs its SDK's bootstrap and authenticated status handling.
 
 ## Pick a preset first
 
-Bun apps can use the `tanstack-start` and `vite` presets. Vite provides a development command. For Node.js, including Next.js, supply a Dockerfile and a local development command.
+The `tanstack-start` preset supplies a server entrypoint and client assets. The `vite` preset supplies a development command. For Next.js, use `runtime = "node"` with `preset = "nextjs"`.
 
 See [Presets](/presets/) for defaults. A framework being built with Vite does not establish that its server output implements the fetch contract. For frameworks not listed here, inspect and adapt their actual server exports or listener integration before choosing `main`.
 

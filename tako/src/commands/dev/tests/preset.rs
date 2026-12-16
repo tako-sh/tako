@@ -1,5 +1,5 @@
 use super::*;
-use crate::commands::dev::project::resolve_dev_build_adapter;
+use crate::build::resolve_local_build_adapter;
 
 #[test]
 fn rust_project_ignores_an_ancestor_bun_workspace() {
@@ -10,7 +10,7 @@ fn rust_project_ignores_an_ancestor_bun_workspace() {
     std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"users\"\n").unwrap();
 
     assert_eq!(
-        resolve_dev_build_adapter(&app, &TakoToml::default()).unwrap(),
+        resolve_local_build_adapter(&app, &TakoToml::default()).unwrap(),
         BuildAdapter::Unknown
     );
     let command = vec!["cargo".to_string(), "run".to_string()];
@@ -36,7 +36,7 @@ fn a_local_bun_manifest_wins_over_a_mixed_cargo_project() {
     };
 
     assert_eq!(
-        resolve_dev_build_adapter(temp.path(), &cfg).unwrap(),
+        resolve_local_build_adapter(temp.path(), &cfg).unwrap(),
         BuildAdapter::Bun
     );
 }
@@ -60,7 +60,7 @@ fn a_rust_exporter_keeps_rust_startup_for_a_mixed_project() {
     let command = vec!["cargo".to_string(), "run".to_string()];
 
     assert_eq!(
-        resolve_dev_build_adapter(temp.path(), &cfg).unwrap(),
+        resolve_local_build_adapter(temp.path(), &cfg).unwrap(),
         BuildAdapter::Unknown
     );
     assert!(
@@ -550,4 +550,66 @@ dev = ["bunx", "--bun", "vite", "dev"]
     .expect("cli dev command");
 
     assert_eq!(cmd, vec!["npm", "run", "dev", "--", "--host", "127.0.0.1"]);
+}
+
+#[test]
+fn node_dev_starts_the_sdk_http_server() {
+    let project = TempDir::new().unwrap();
+    std::fs::write(project.path().join("package.json"), "{}").unwrap();
+    let cfg = TakoToml::default();
+    assert_eq!(
+        resolve_dev_preset_ref(project.path(), &cfg).unwrap(),
+        "node"
+    );
+    let cmd = resolve_dev_run_command(
+        &cfg,
+        &crate::build::BuildPreset::default(),
+        "index.js",
+        BuildAdapter::Node,
+        false,
+        project.path(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(cmd[0], "node");
+    assert!(cmd[1].ends_with("entrypoints/node-server.mjs"));
+    assert_eq!(Path::new(&cmd[2]), project.path().join("index.js"));
+}
+
+#[tokio::test]
+async fn nextjs_dev_runs_the_sdk_with_a_managed_next_server() {
+    let project = TempDir::new().unwrap();
+    std::fs::write(project.path().join("bun.lock"), "").unwrap();
+    let mut cfg = TakoToml {
+        preset: Some("nextjs".into()),
+        ..Default::default()
+    };
+    let preset_ref = resolve_dev_preset_ref(project.path(), &cfg).unwrap();
+    assert_eq!(preset_ref, "javascript/nextjs");
+    let adapter = resolve_effective_dev_build_adapter(project.path(), &cfg, &preset_ref).unwrap();
+    assert_eq!(adapter, BuildAdapter::Node);
+    let (preset, _) = crate::build::load_dev_build_preset(&preset_ref)
+        .await
+        .unwrap();
+    let resolve = |cfg: &TakoToml| {
+        resolve_dev_run_command(
+            cfg,
+            &preset,
+            preset.main.as_deref().unwrap(),
+            adapter,
+            true,
+            project.path(),
+            None,
+        )
+        .unwrap()
+    };
+    let cmd = resolve(&cfg);
+    assert_eq!(cmd[0], "node");
+    assert!(cmd[1].ends_with("entrypoints/node-server.mjs"));
+    let module = std::fs::read_to_string(&cmd[2]).unwrap();
+    assert!(module.contains("createNextjsFetchHandler"));
+    assert!(module.contains("next/dist/bin/next"));
+    assert!(!project.path().join(".next").exists());
+    cfg.dev = vec!["custom".into()];
+    assert_eq!(resolve(&cfg), ["custom"]);
 }
