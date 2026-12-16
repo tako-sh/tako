@@ -39,7 +39,7 @@ pub enum ServerCommands {
         /// Server name or network/server selector (omit to choose interactively)
         name: Option<String>,
 
-        /// Skip the confirmation prompt. Required to revoke a network's last server
+        /// Skip the confirmation prompt
         #[arg(short = 'y', long = "yes")]
         yes: bool,
     },
@@ -54,7 +54,7 @@ pub enum ServerCommands {
         #[arg(long)]
         uninstall: bool,
 
-        /// Skip confirmation prompts. Required to remove a network's last server
+        /// Skip confirmation prompts
         #[arg(short = 'y', long = "yes")]
         yes: bool,
 
