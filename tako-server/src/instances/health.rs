@@ -373,6 +373,10 @@ async fn probe_endpoint_tcp(
             ));
         }
     };
+    // Private TCP services have no HTTP health path.
+    if health_path.is_empty() {
+        return Ok(());
+    }
     let token_header = internal_token
         .map(|token| format!("{INTERNAL_TOKEN_HEADER}: {token}\r\n"))
         .unwrap_or_default();

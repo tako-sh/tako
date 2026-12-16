@@ -126,7 +126,6 @@ async fn benchmark_release_images() {
                 adapter.id().into(),
                 adapter,
                 Default::default(),
-                1,
                 groups,
                 None,
                 None,

@@ -67,27 +67,6 @@ impl TakoProxy {
                 native::strip_credentials(session.req_header_mut());
                 Some(app.to_string())
             }
-            crate::native_services::PrivateRoute::Remote { app, address } => {
-                // App invocations are signed for one destination server. Ordinary
-                // private HTTP may route through another server; proofs may not.
-                if session.req_header().uri.path() == tako_core::network::NETWORK_HTTP_PATH {
-                    return native::reject(session, 403).await;
-                }
-                ctx.private_request = true;
-                ctx.native_remote = Some(address);
-                native::strip_credentials(session.req_header_mut());
-                let peer = native::socket_addresses(session).1;
-                if let Some(peer) = peer {
-                    if !self.ip_tracker.try_acquire(peer) {
-                        return native::reject(session, 429).await;
-                    }
-                    ctx.client_ip = Some(peer);
-                }
-                ctx.observation.set_app_route(&app.to_string(), None);
-                ctx.observation.set_handler("network", "remote_service");
-                ctx.start_request_metrics(&app.to_string(), self.metrics_enabled());
-                return Ok(false);
-            }
         };
         let path = session.req_header().uri.path();
         if path == tako_core::network::NETWORK_HTTP_PATH && !ctx.private_request {

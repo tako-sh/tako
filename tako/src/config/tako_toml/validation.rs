@@ -119,11 +119,6 @@ impl TakoToml {
                 if env.route.is_some() || env.routes.is_some() {
                     return Err(ConfigError::Validation("Compose routes belong in services.<name>.x-tako.envs.<environment> in compose.yaml".into()));
                 }
-                if env.servers.len() > 1 {
-                    return Err(ConfigError::Validation(
-                        "Compose deployments require exactly one target server".into(),
-                    ));
-                }
             }
         }
         if let Some(image) = &self.image {
@@ -135,6 +130,14 @@ impl TakoToml {
             tako_core::container::validate_registry_image(image)
                 .map_err(ConfigError::Validation)?;
             validate_container_release_config(self)?;
+        }
+        if self.container_options.tcp_port.is_some()
+            && self.image.is_none()
+            && self.container.is_none()
+        {
+            return Err(ConfigError::Validation(
+                "container_options.tcp_port requires image or container".into(),
+            ));
         }
         self.container_options
             .validate()
@@ -217,7 +220,15 @@ impl TakoToml {
                 )));
             }
 
+            if self.container_options.tcp_port.is_some()
+                && (env_config.route.is_some() || env_config.routes.is_some())
+            {
+                return Err(ConfigError::Validation(
+                    "Private TCP services cannot have HTTP routes".into(),
+                ));
+            }
             if self.compose.is_none()
+                && self.container_options.tcp_port.is_none()
                 && !is_development
                 && env_config.route.is_none()
                 && env_config.routes.is_none()

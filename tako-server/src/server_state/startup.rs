@@ -232,6 +232,7 @@ impl ServerState {
         Ok(Self {
             app_manager,
             load_balancer,
+            native_services: Default::default(),
             cert_manager,
             acme_client: AsyncRwLock::new(acme_client),
             challenge_tokens,

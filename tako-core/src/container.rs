@@ -38,6 +38,9 @@ pub struct ContainerOptions {
     pub entrypoint: Option<String>,
     /// Port the app listens on inside the container.
     pub port: u16,
+    /// Advertise this private TCP port instead of HTTP. The backend uses `port`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_port: Option<u16>,
     /// Use the Tako SDK bootstrap and authenticated health contract.
     pub sdk: bool,
     /// HTTP health check path.
@@ -67,6 +70,7 @@ impl Default for ContainerOptions {
             command: Vec::new(),
             entrypoint: None,
             port: 3000,
+            tcp_port: None,
             sdk: true,
             health_path: "/status".into(),
             health_host: None,
@@ -79,6 +83,12 @@ impl Default for ContainerOptions {
 
 impl ContainerOptions {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(port) = self.tcp_port {
+            if port == 0 || self.sdk || self.health_host.is_some() || self.health_path != "/status"
+            {
+                return Err("container_options.tcp_port requires a nonzero port, sdk = false and no HTTP health options".into());
+            }
+        }
         validate_health_host(self.health_host.as_deref())?;
         if self.sdk && self.health_host.is_some() {
             return Err("SDK containers use Tako's internal health host".into());

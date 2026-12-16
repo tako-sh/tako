@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AppEnv, DeviceId, DeviceKind, LocalDeviceKeys, Member, MemberKind, NetworkId, RegistrySnapshot,
-    Result, error::invalid,
+    Result, ServiceTarget, error::invalid,
 };
 
 pub const SERVICE_NAMESPACE: &str = "tako-native-services-v0";
@@ -23,7 +23,7 @@ pub struct ServiceLease {
     pub server_id: DeviceId,
     pub issued_at: u64,
     pub expires_at: u64,
-    pub apps: Vec<AppEnv>,
+    pub apps: Vec<ServiceTarget>,
     pub signature: String,
 }
 
@@ -31,7 +31,7 @@ impl ServiceLease {
     pub fn sign(
         keys: &LocalDeviceKeys,
         network_id: NetworkId,
-        apps: BTreeSet<AppEnv>,
+        apps: BTreeSet<ServiceTarget>,
         now: u64,
     ) -> Result<Self> {
         let mut lease = Self {

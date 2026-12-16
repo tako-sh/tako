@@ -38,7 +38,7 @@ pub(crate) async fn ensure_release_image(
     if image == TEST_IMAGE {
         return Ok(());
     }
-    if let Some(network) = crate::compose_runtime::NATIVE_NETWORK.get() {
+    if let Some(network) = crate::compose_runtime::native_network(app)? {
         let data = crate::release::app_runtime_data_paths(data_dir, app);
         network
             .ensure_standalone(&data.app.to_string_lossy())
@@ -206,7 +206,12 @@ fn single_service(
         options,
         env,
         socket_dir,
-        crate::compose_runtime::NATIVE_NETWORK.get(),
+        crate::compose_runtime::native_network(
+            env.get(tako_core::instance_env::TAKO_APP_NAME_ENV)
+                .map(String::as_str)
+                .unwrap_or_default(),
+        )?
+        .as_ref(),
         tako_spawn::APP_DATA_UMASK,
     )
 }

@@ -14,6 +14,19 @@ pub struct NativeNetwork {
 }
 
 impl NativeNetwork {
+    /// Only the local runtime consumes this bridge key. Mesh signatures
+    /// always use the original network identity and the environment name.
+    pub fn for_slot(network_id: &str, slot: u8) -> Result<Self, String> {
+        tako_oci::network::native_gateway(network_id)?;
+        if !(1..=254).contains(&slot) {
+            return Err("invalid subnet slot".into());
+        }
+        let mut key = network_id.to_owned();
+        key.replace_range(10..12, &format!("{slot:02x}"));
+        key.replace_range(14..16, &format!("{slot:02x}"));
+        Self::new(&key)
+    }
+
     pub fn new(network_id: &str) -> Result<Self, String> {
         let gateway = tako_oci::network::native_gateway(network_id)?;
         Ok(Self {

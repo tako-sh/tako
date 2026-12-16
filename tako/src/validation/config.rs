@@ -67,6 +67,7 @@ pub fn validate_tako_toml(config: &TakoToml) -> ValidationResult {
         let is_development = env_name == "development";
 
         if config.compose.is_none()
+            && config.container_options.tcp_port.is_none()
             && !is_development
             && env_config.route.is_none()
             && env_config.routes.is_none()

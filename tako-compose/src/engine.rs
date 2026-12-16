@@ -63,6 +63,21 @@ impl ComposeRuntime {
         if let Some(sdk) = self.sdk_for(&container.service) {
             return Ok(sdk_ready(port, &sdk.health_host, &sdk.token).await);
         }
+        if self
+            .config
+            .services
+            .get(&container.service)
+            .is_some_and(|s| s.tcp_port.is_some())
+        {
+            return Ok(matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::net::TcpStream::connect(("127.0.0.1", port))
+                )
+                .await,
+                Ok(Ok(_))
+            ));
+        }
         Ok(http_ready(port).await)
     }
 

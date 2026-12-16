@@ -239,14 +239,20 @@ One network owns `.tako` names on a workstation at a time, so `connect` disconne
 
 ## Use private service addresses
 
-Private names live under `.tako`:
+Within a deployment, use `http://shop.internal`, `postgres.internal:5432` or `redis.internal:6379`. These names use the caller's environment. No SDK or environment variable is required. Check `service_urls` in `tako status --json`.
+
+Standalone apps use the app name. [Compose services](/docker-compose/#connect-bun-to-postgres-and-redis) use the service name. When two groups export the same service, use `postgres.data.internal` to select the `data` group. An app owns its own short name. A missing service never falls back to another environment.
+
+The rootless runtime gives each environment a separate bridge and resolver. Production always gets subnet 1. Other environments start at 2. Each subnet reserves 126 task addresses and 127 stable service addresses. Withdrawn addresses stay reserved so cached IPs cannot select a different database. The resolver handles the whole `.internal` suffix inside deployments, including names that would otherwise belong to cloud DNS. Keep database authentication enabled. Public routes remain public.
+
+A connected workstation has no deployment environment. It uses the following `.tako` names.
 
 ```text
 shop.production.tako    # app "shop", environment "production"
 edge-a.tako             # server "edge-a"
 ```
 
-App names have two labels: app and environment. Server names have one label, the lowercased server name. Active servers in a network must have unique names; enrollment rejects a duplicate. Names that are not a single DNS label, such as names containing dots, are not published. Native service discovery uses current authenticated placement information. Missing, expired, revoked, or drained placements are unavailable; a private name must not fall through to a public wildcard route. Placements are short-lived and signed by the server that runs the app, so keep server clocks synchronized: peers accept a placement signed up to five seconds ahead of their own clock and ignore one further ahead until their clock catches up. Supported Compose services use Tako's private gateway and resolver for this traffic.
+App names have two labels: app and environment. Server names have one label, the lowercased server name. Active servers in a network must have unique names; enrollment rejects a duplicate. Names that are not a single DNS label, such as names containing dots, are not published. Native service discovery uses current authenticated placement information. Missing, expired, revoked, or drained placements are unavailable; a private name must not fall through to a public wildcard route. Placements are short-lived and signed by the server that runs the app, so keep server clocks synchronized: peers accept a placement signed up to five seconds ahead of their own clock and ignore one further ahead until their clock catches up.
 
 Automatic private DNS for native processes on the server requires an active systemd-resolved service. If it is absent, the WireGuard helper can still configure the link but reports `dns_supported = false` with a DNS error; do not treat link setup as successful DNS setup. Compose uses its managed gateway DNS independently of host systemd-resolved.
 

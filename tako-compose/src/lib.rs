@@ -675,9 +675,14 @@ impl ComposeRuntime {
         Ok(model)
     }
 
-    /// HTTP apps own a backend pool. SDK workers, plain services and jobs do not.
+    /// HTTP apps and private TCP services each own a backend pool.
     pub fn is_ingress(&self, service: &str) -> bool {
         self.config.is_http(service)
+            || self
+                .config
+                .services
+                .get(service)
+                .is_some_and(|s| s.tcp_port.is_some())
     }
 
     pub fn ingress_count(&self, replicas: &BTreeMap<String, u32>) -> u32 {

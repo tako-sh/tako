@@ -239,7 +239,12 @@ and approved SSH aliases (for scp, rsync, loopback port forwarding, and editors)
 managed settings. `connect` names servers without a WireGuard handshake (check
 their UDP endpoint) and switches away from any other connected network.
 Neither mode needs an external WireGuard executable.
-Private app names are `{app}.{env}.tako`; server names are `<server>.tako` and
+Deployed apps use `http://shop.internal` and `postgres.internal:5432` in their
+own environment. Compose services publish private TCP with
+`x-tako: { tcp_port: 5432 }`. Check `service_urls` in `tako status --json`.
+Each target runs the full group with independent volumes. Keep a shared
+database on a single target. Workstations use `{app}.{env}.tako` while connected.
+Server names are `<server>.tako` and
 must be unique among a network's active servers. Public ingress
 and DNS remain separately provisioned. Native process DNS on a server requires
 active systemd-resolved; without it, WireGuard can work while the helper reports

@@ -275,14 +275,20 @@ fn format_app_lines(apps: &[super::GlobalAppStatusResult]) -> Vec<String> {
             details = segments.join("  "),
         ));
         if let Some(status) = &app.status.app_status {
+            for url in status.service_urls.values() {
+                lines.push(format!("{}{}", output::INDENT.repeat(3), url));
+            }
             for child in &status.applications {
                 let label = match (child.kind, child.sdk) {
                     (ComposeServiceKind::Http, true) => "HTTP app, SDK",
                     (ComposeServiceKind::Http, false) => "HTTP app",
+                    (ComposeServiceKind::Tcp, _) => "private TCP",
                     (ComposeServiceKind::Worker, _) => "SDK worker",
                 };
                 let count = match child.kind {
-                    ComposeServiceKind::Http => format!("{} instance(s)", child.instances.len()),
+                    ComposeServiceKind::Http | ComposeServiceKind::Tcp => {
+                        format!("{} instance(s)", child.instances.len())
+                    }
                     ComposeServiceKind::Worker => format!(
                         "{} container(s)",
                         status
@@ -556,6 +562,7 @@ mod tests {
                     service_status: "active".to_string(),
                     server_version: Some("0.1.0".to_string()),
                     app_status: Some(AppStatus {
+                        service_urls: Default::default(),
                         kind: Default::default(),
                         applications: Vec::new(),
                         replica_overrides: Default::default(),
@@ -667,6 +674,7 @@ mod tests {
                     service_status: "active".to_string(),
                     server_version: None,
                     app_status: Some(AppStatus {
+                        service_urls: Default::default(),
                         kind: Default::default(),
                         applications: Vec::new(),
                         replica_overrides: Default::default(),

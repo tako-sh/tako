@@ -133,6 +133,28 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn private_tcp_has_no_public_routes_or_http_health_contract() {
+        let validate = |settings: Value| {
+            let model = json!({"services":{"postgres":{"x-tako":settings},"replica":{"x-tako":{"tcp_port":5432}}}});
+            ComposeConfig {
+                file: "compose.yaml".into(),
+                services: service_configs(&model)?,
+            }
+            .validate()
+        };
+        validate(json!({"tcp_port":5432})).unwrap();
+        for bad in [
+            json!({"tcp_port":0}),
+            json!({"tcp_port":65536}),
+            json!({"tcp_port":5432,"http":true}),
+            json!({"tcp_port":5432,"sdk":true}),
+            json!({"tcp_port":5432,"envs":{"production":{"route":"db.example.com"}}}),
+        ] {
+            assert!(validate(bad).is_err());
+        }
+    }
+
+    #[test]
     fn marker_defines_apps_independently_of_routes() {
         let model = json!({"services": {
             "web": {"x-tako": {"envs": {"production": {"route": "example.com"}}}},
@@ -360,7 +382,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(
                 error,
-                "Compose service 'private': x-tako needs routes, `http: true` or `sdk: true`"
+                "Compose service 'private': x-tako needs routes, `http: true`, `tcp_port` or `sdk: true`"
             );
         }
         let services =

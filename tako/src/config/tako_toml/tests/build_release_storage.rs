@@ -525,7 +525,7 @@ file = "compose.yaml"
 servers = ["one"]
 "#;
     TakoToml::parse(base).unwrap();
-    assert!(TakoToml::parse(&base.replace("[\"one\"]", "[\"one\", \"two\"]")).is_err());
+    TakoToml::parse(&base.replace("[\"one\"]", "[\"one\", \"two\"]")).unwrap();
     assert!(TakoToml::parse(&base.replace("compose.yaml", "../compose.yaml")).is_err());
     assert!(TakoToml::parse(&format!("container = \"Dockerfile\"\n{base}")).is_err());
     assert!(TakoToml::parse(&format!("main = \"app.js\"\n{base}")).is_err());

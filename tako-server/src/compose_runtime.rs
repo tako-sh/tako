@@ -8,22 +8,128 @@ use std::collections::HashMap;
 use std::path::Path;
 pub(crate) use tako_compose::ComposeRuntime;
 
-pub(crate) static NATIVE_NETWORK: std::sync::OnceLock<tako_compose::NativeNetwork> =
-    std::sync::OnceLock::new();
+use std::collections::BTreeMap as Slots;
+use std::sync::OnceLock;
+use tako_network::node_config::protected::Directory;
 
-pub(crate) fn configure_native_network(network: &tako_network::NetworkId) -> Result<(), String> {
-    let config = tako_compose::NativeNetwork::new(&network.to_string())?;
-    if let Some(previous) = NATIVE_NETWORK.get() {
-        return if previous == &config {
-            Ok(())
-        } else {
-            Err("native Compose network already configured".into())
-        };
-    }
-    NATIVE_NETWORK
-        .set(config)
-        .map_err(|_| "native Compose network initialization raced".into())
+struct Network {
+    id: String,
+    path: std::path::PathBuf,
+    scopes: parking_lot::Mutex<Slots<String, u8>>,
 }
+static NATIVE_NETWORK: OnceLock<Network> = OnceLock::new();
+const SLOTS: &str = "environment-slots.json";
+
+pub(crate) fn read_slots(files: &Directory) -> Result<Slots<String, u8>, String> {
+    if !files.exists(SLOTS).map_err(|e| e.to_string())? {
+        return Ok(Default::default());
+    }
+    let slots: Slots<String, u8> =
+        serde_json::from_slice(&files.read(SLOTS, 64 * 1024).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let mut used = std::collections::BTreeSet::new();
+    for (env, slot) in &slots {
+        if format!("app/{env}")
+            .parse::<tako_network::AppEnv>()
+            .is_err()
+            || !(1..=254).contains(slot)
+            || (*slot == 1) != (env == "production")
+            || !used.insert(*slot)
+        {
+            return Err("invalid environment subnet assignment".into());
+        }
+    }
+    Ok(slots)
+}
+
+pub(crate) fn configure_native_network(
+    config: &tako_network::NodeConfig,
+    data: &Path,
+) -> Result<(), String> {
+    let path = config.network_dir(data);
+    let files = Directory::open(&path, true).map_err(|e| e.to_string())?;
+    let scopes = read_slots(&files)?.into();
+    NATIVE_NETWORK
+        .set(Network {
+            id: config.network.id.to_string(),
+            path,
+            scopes,
+        })
+        .map_err(|_| "native network already configured".to_string())
+}
+
+fn allocate(slots: &Slots<String, u8>, env: &str) -> Result<u8, String> {
+    if env == "production" {
+        return Ok(1);
+    }
+    (2..=254)
+        .find(|n| !slots.values().any(|v| v == n))
+        .ok_or("environment subnets exhausted".into())
+}
+
+/// Stable, host-local bridge numbers. A replacement server can overlap with the
+/// previous process, so reread the authoritative map under the file lock.
+pub(crate) fn native_network(app: &str) -> Result<Option<tako_compose::NativeNetwork>, String> {
+    let Some(network) = NATIVE_NETWORK.get() else {
+        return Ok(None);
+    };
+    let scope: tako_network::AppEnv = app.parse().map_err(|_| "invalid deployment identity")?;
+    let env = scope.as_str().split_once('/').unwrap().1;
+    let mut scopes = network.scopes.lock();
+    let slot = if let Some(&slot) = scopes.get(env) {
+        slot
+    } else {
+        let files = Directory::open(&network.path, true).map_err(|e| e.to_string())?;
+        let _guard = files
+            .lock("environment-slots.lock")
+            .map_err(|e| e.to_string())?;
+        let mut slots = read_slots(&files)?;
+        let slot = match slots.get(env) {
+            Some(slot) => *slot,
+            None => {
+                let slot = allocate(&slots, env)?;
+                slots.insert(env.into(), slot);
+                files
+                    .write(
+                        SLOTS,
+                        &serde_json::to_vec(&slots).map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())?;
+                slot
+            }
+        };
+        *scopes = slots;
+        slot
+    };
+    tako_compose::NativeNetwork::for_slot(&network.id, slot).map(Some)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn active_networks() -> Vec<tako_compose::NativeNetwork> {
+    let Some(network) = NATIVE_NETWORK.get() else {
+        return Vec::new();
+    };
+    network
+        .scopes
+        .lock()
+        .values()
+        .map(|slot| {
+            tako_compose::NativeNetwork::for_slot(&network.id, *slot)
+                .expect("validated runtime scope")
+        })
+        .collect()
+}
+
+#[test]
+fn reserves_production_when_staging_deploys_first() {
+    let mut slots = Slots::new();
+    let staging = allocate(&slots, "staging").unwrap();
+    assert_eq!(staging, 2);
+    slots.insert("staging".into(), staging);
+    assert_eq!(allocate(&slots, "production").unwrap(), 1);
+    assert_eq!(allocate(&slots, "preview").unwrap(), 3);
+}
+
 #[cfg(test)]
 use tako_compose::{render_override, validate_model};
 #[cfg(test)]
@@ -133,6 +239,7 @@ pub(crate) fn for_config(config: &crate::instances::AppConfig) -> Result<Compose
     if let Some(data) = config.env_vars.get(crate::release::TAKO_APP_DATA_DIR_ENV) {
         env.insert(crate::release::TAKO_APP_DATA_DIR_ENV.into(), data.clone());
     }
+    let network = native_network(&config.deployment_id())?;
     production_runtime(
         config.path.clone(),
         config
@@ -149,8 +256,8 @@ pub(crate) fn for_config(config: &crate::instances::AppConfig) -> Result<Compose
         if let Some(sdk) = sdk_runtime(config) {
             runtime = runtime.with_sdk(sdk);
         }
-        match NATIVE_NETWORK.get() {
-            Some(network) => runtime.with_native_network(network.clone()),
+        match network {
+            Some(network) => runtime.with_native_network(network),
             None => runtime,
         }
     })

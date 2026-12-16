@@ -16,7 +16,7 @@ async fn refuses_to_change_the_host_namespace() {
 }
 
 #[test]
-fn only_dns_and_http_reach_the_gateway() {
+fn only_its_own_bridge_can_reach_service_addresses() {
     let text = rules(&NativeNetwork::new(ID).unwrap());
     for rule in [
         r#"meta ibrname "tks001122334455" drop"#,
@@ -37,7 +37,8 @@ fn only_dns_and_http_reach_the_gateway() {
             r#"iifname "lo" ip daddr 10.70.119.1 tcp dport 53 accept"#,
             r#"iifname "lo" ip saddr 10.70.119.1 ip daddr 10.70.119.1 udp sport 53 accept"#,
             r#"iifname "lo" ip saddr 10.70.119.1 ip daddr 10.70.119.1 tcp sport 53 accept"#,
-            r#"iifname "tks001122334455" ip saddr 10.70.119.0/24 ip daddr 10.70.119.1 tcp dport { 53, 80 } accept"#,
+            r#"iifname "tks001122334455" ip saddr 10.70.119.0/24 ip daddr 10.70.119.1 tcp dport 53 accept"#,
+            r#"iifname "tks001122334455" ip saddr 10.70.119.0/24 ip daddr 10.70.119.128/25 meta l4proto tcp accept"#,
             r#"iifname "tks001122334455" ip saddr 10.70.119.0/24 ip daddr 10.70.119.1 udp dport 53 accept"#,
         ]
     );
@@ -47,23 +48,34 @@ fn only_dns_and_http_reach_the_gateway() {
 async fn relays_http_half_close_and_frames_udp_and_tcp_dns() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path().to_owned();
-    let http_backend = UnixListener::bind(dir.join("compose-http.sock"))?;
+    let http_backend = UnixListener::bind(dir.join("services.sock"))?;
     let dns_backend = UnixListener::bind(dir.join("compose-dns.sock"))?;
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let dns = TcpListener::bind("127.0.0.1:0").await?;
     let udp = UdpSocket::bind("127.0.0.1:0").await?;
-    let http_addr = http.local_addr()?;
+    let port = http.local_addr()?.port();
+    drop(http);
+    let http_addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 1, 128), port);
+    std::fs::write(
+        dir.join("service-addresses-1.json"),
+        format!(r#"[["app/production",{port}]]"#),
+    )?;
     let tcp_addr = dns.local_addr()?;
     let udp_addr = udp.local_addr()?;
-    let relay = tokio::spawn(async move { serve(&dir, http, dns, udp).await });
+    let relay =
+        tokio::spawn(async move { serve(&dir, Ipv4Addr::new(127, 0, 1, 1), dns, udp).await });
     let upstream = async {
         let (mut socket, _) = http_backend.accept().await?;
+        let mut target = vec![0; socket.read_u16().await? as usize];
+        socket.read_exact(&mut target).await?;
+        assert_eq!(target, b"app/production");
         let mut request = Vec::new();
         socket.read_to_end(&mut request).await?;
         socket.write_all(&request).await?;
         socket.shutdown().await?;
         for transport in [1, 0] {
             let (mut socket, _) = dns_backend.accept().await?;
+            assert_eq!(socket.read_u8().await?, 1);
             let mut frame = [0; 8];
             socket.read_exact(&mut frame).await?;
             assert_eq!(frame[0], transport);
@@ -73,7 +85,12 @@ async fn relays_http_half_close_and_frames_udp_and_tcp_dns() -> io::Result<()> {
         Ok::<_, io::Error>(())
     };
     let client = async {
-        let mut socket = TcpStream::connect(http_addr).await?;
+        let mut socket = loop {
+            if let Ok(s) = TcpStream::connect(http_addr).await {
+                break s;
+            }
+            sleep(Duration::from_millis(10)).await;
+        };
         let request = b"GET / HTTP/1.1\r\nHost: app.tako\r\n\r\n";
         socket.write_all(request).await?;
         socket.shutdown().await?;

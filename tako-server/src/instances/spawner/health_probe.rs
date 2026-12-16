@@ -16,6 +16,10 @@ pub(super) async fn probe_endpoint_tcp(
         Ok(result) => result?,
         Err(_) => return Ok(false),
     };
+    // Private TCP services have no HTTP health path.
+    if health_check_path.is_empty() {
+        return Ok(true);
+    }
     let token_header = internal_token
         .map(|token| format!("{INTERNAL_TOKEN_HEADER}: {token}\r\n"))
         .unwrap_or_default();

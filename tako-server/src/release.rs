@@ -239,6 +239,7 @@ pub(crate) fn apply_release_runtime_to_config(
             .ok_or("Compose release is missing compose settings")?;
         compose.validate()?;
         config.launch = AppLaunch::Compose;
+        config.container_options = Default::default();
         // Compose owns health checks; no application HTTP path is assumed.
         config.health_check_path.clear();
         config.compose = Some(compose);
@@ -248,7 +249,11 @@ pub(crate) fn apply_release_runtime_to_config(
     } else {
         manifest.container_options.validate()?;
         config.container_options = manifest.container_options.clone();
-        config.health_check_path = manifest.container_options.health_path.clone();
+        config.health_check_path = if manifest.container_options.tcp_port.is_some() {
+            String::new()
+        } else {
+            manifest.container_options.health_path.clone()
+        };
         config.health_check_host = manifest
             .container_options
             .health_host

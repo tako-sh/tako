@@ -108,7 +108,7 @@ async fn either_admission_gate_rejects_without_leaking_context_guard() {
 }
 
 #[tokio::test]
-async fn remote_ws_and_sse_are_long_lived_without_a_local_backend() {
+async fn ws_and_sse_are_long_lived_without_a_local_backend() {
     let temp = tempfile::tempdir().unwrap();
     for (status, content_type, long_lived) in [
         (101, None, true),
@@ -121,7 +121,6 @@ async fn remote_ws_and_sse_are_long_lived_without_a_local_backend() {
         let proxy = proxy(temp.path().into());
         let (_client, mut session) = downstream(8192).await;
         let mut ctx = proxy.new_ctx();
-        ctx.native_remote = Some("fd00::2".parse().unwrap());
         ctx.request_guard = proxy.proxy_requests.register(Some(descriptor()));
         assert!(ctx.backend.is_none());
         let mut response = ResponseHeader::build(status, None).unwrap();
@@ -150,7 +149,6 @@ async fn response_classification_after_begin_cannot_escape_shutdown() {
         let proxy = proxy(temp.path().into());
         let (_client, mut session) = downstream(8192).await;
         let mut ctx = proxy.new_ctx();
-        ctx.native_remote = Some("fd00::2".parse().unwrap());
         ctx.request_guard = proxy.proxy_requests.register(Some(descriptor()));
         proxy.proxy_requests.begin_drain();
         let mut response = ResponseHeader::build(status, None).unwrap();
