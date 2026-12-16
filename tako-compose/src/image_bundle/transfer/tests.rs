@@ -457,3 +457,39 @@ async fn stale_cache_drains_the_signed_body_and_corrupt_layers_fail_verification
         .await
         .unwrap();
 }
+
+#[test]
+fn release_limit_counts_header_and_all_archives_even_with_cached_layers() {
+    let limit = tako_core::MAX_RELEASE_IMAGES_BYTES;
+    let header = 1020;
+    let mut control = Control {
+        manifest: serde_json::from_value(manifest()).unwrap(),
+        compose: None,
+        sizes: vec![limit - 1024],
+        omitted: vec![vec![]],
+    };
+    assert_eq!(control.sizes(header).unwrap(), (limit, limit));
+    control.sizes[0] -= 1;
+    assert_eq!(control.sizes(header).unwrap(), (limit - 1, limit - 1));
+
+    let cached = Layer {
+        id: format!("sha256:{}", "a".repeat(64)),
+        offset: 512,
+        length: limit - 4096,
+    };
+    control.omitted[0].push(cached);
+    assert_eq!(control.sizes(header).unwrap(), (4095, limit - 1));
+    control.sizes[0] += 2;
+    let error = control.sizes(header).unwrap_err();
+    assert!(error.contains(&format!("{} bytes", limit + 1)));
+    // The diagnostic must include the last archive even when the previous
+    // archive already exceeded the limit.
+    control.sizes.extend([2048, 8192]);
+    control.omitted.extend([vec![], vec![]]);
+    let error = control.sizes(header).unwrap_err();
+    assert!(error.contains(&format!("{} bytes", limit + 10241)));
+    assert!(error.contains("512 MiB") && error.contains("cached layers"));
+    assert!(error.contains("Reduce"));
+    control.sizes[0] = u64::MAX;
+    assert!(control.sizes(header).is_err());
+}

@@ -45,13 +45,22 @@ fn go_builds_http_and_worker_in_linux_and_copies_assets_and_selected_files() {
     fs::create_dir_all(root.path().join("cmd/worker")).unwrap();
     fs::write(root.path().join("cmd/worker/main.go"), "package main").unwrap();
     let config = TakoToml::parse("[build]\ninclude = ['private/**']").unwrap();
+    fs::create_dir_all(root.path().join("cmd/migrate")).unwrap();
+    fs::write(root.path().join("cmd/migrate/main.go"), "package main").unwrap();
     let mut recipe = recipe(BuildAdapter::Go, "web");
+    recipe.programs.insert("migrate".into());
     recipe.assets.push("dist".into());
     let dockerfile = recipe.render(root.path(), Path::new(""), &config).unwrap();
     assert!(dockerfile.contains(r#""-o","/out/web",".""#));
     assert!(dockerfile.contains(r#""/out/worker","./cmd/worker""#));
+    assert!(dockerfile.contains(r#""/out/migrate","./cmd/migrate""#));
+    assert_eq!(
+        dockerfile.matches(r#"RUN --mount=type=cache,target=/root/.cache/go-build ["go","build","-trimpath","-buildvcs=false""#).count(),
+        3
+    );
     assert!(dockerfile.contains("private/**"));
-    assert!(dockerfile.contains("COPY --from=build /tako-public/"));
+    let assets = dockerfile.find("COPY --from=build /tako-public/").unwrap();
+    assert!(assets < dockerfile.find("COPY --from=build /out/").unwrap());
     assert!(!dockerfile.contains("CGO_ENABLED=0"));
     assert!(dockerfile.ends_with("CMD [\"./web\"]\n"));
 }
@@ -93,6 +102,7 @@ fn generated_image_collects_runtime_files_like_input_staging() {
     let args = dockerfile
         .lines()
         .filter_map(|line| line.strip_prefix("RUN "))
+        .filter(|line| line.starts_with('['))
         .map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
         .find(|args| args.get(3).is_some_and(|arg| arg == "include"))
         .unwrap();
