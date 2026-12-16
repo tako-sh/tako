@@ -118,6 +118,7 @@ struct Claim {
     name: DeviceName,
     owner: DeviceId,
     resume_hash: KeyFingerprint,
+    expires_at: u64,
     admission: Admission,
 }
 
@@ -240,8 +241,15 @@ fn issue_grant(
     if directory.exists(NODE_CONFIG_FILE)? {
         return Err("pairing has already completed".into());
     }
-    if directory.exists(STATE)? && grant(directory)?.claim.is_some() {
-        return Err("Pairing is in progress. On the original workstation, run tako network server add with the same --name and --network and add --resume.".into());
+    if directory.exists(STATE)? {
+        let current = grant(directory)?;
+        if current
+            .claim
+            .as_ref()
+            .is_some_and(|claim| clock < claim.expires_at)
+        {
+            return Err("Pairing is in progress. On the original workstation, run tako network server add with the same --name and --network and add --resume.".into());
+        }
     }
     let expires_at = clock + TOKEN_LIFETIME;
     directory.write(
@@ -281,7 +289,9 @@ pub(super) fn handle(
     let resume_hash =
         tako_network::pairing::binding(&request.resume).map_err(|_| Status::FORBIDDEN)?;
     if let Some(claim) = &grant.claim {
-        if !openssl::memcmp::eq(claim.resume_hash.as_bytes(), resume_hash.as_bytes()) {
+        if !openssl::memcmp::eq(claim.resume_hash.as_bytes(), resume_hash.as_bytes())
+            || clock >= claim.expires_at
+        {
             return Err(Status::FORBIDDEN);
         }
     } else if !matches!(&request.action, PairingAction::Claim { .. }) {
@@ -314,6 +324,7 @@ pub(super) fn handle(
                     name,
                     owner,
                     resume_hash,
+                    expires_at: clock.saturating_add(TOKEN_LIFETIME),
                     admission: Admission::Undecided,
                 });
             }

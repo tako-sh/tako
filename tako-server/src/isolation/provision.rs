@@ -244,9 +244,37 @@ enum DataAccess {
     AppEntry { app_uid: u32, migrate_service: bool },
 }
 
+fn entry_kind(parent: &File, name: &str) -> io::Result<Option<libc::mode_t>> {
+    let name = CString::new(name).map_err(io::Error::other)?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: parent remains open and the output storage is uniquely owned.
+    let rc = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    // SAFETY: fstatat succeeded and initialized the structure.
+    Ok(Some(unsafe { stat.assume_init().st_mode } & libc::S_IFMT))
+}
+
 fn secure_data_tree(file: &File, uid: u32, gid: u32, access: DataAccess) -> io::Result<()> {
     let private = matches!(access, DataAccess::Private);
     let metadata = file.metadata()?;
+    if !metadata.is_dir() && !metadata.is_file() {
+        // Sockets, FIFOs, devices and other special entries cannot carry
+        // persistent data and may reject or block normal open/chmod paths.
+        return Ok(());
+    }
     let mode = if metadata.is_dir() {
         if private { 0o700 } else { 0o2770 }
     } else if private {
@@ -271,10 +299,35 @@ fn secure_data_tree(file: &File, uid: u32, gid: u32, access: DataAccess) -> io::
             let name = name
                 .to_str()
                 .ok_or_else(|| io::Error::other("non-UTF8 data name"))?;
-            match open_child(file, name, false) {
-                Ok(child) => secure_data_tree(&child, uid, gid, child_access)?,
-                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => (),
-                Err(e) => return Err(e),
+            let Some(kind) = entry_kind(file, name)? else {
+                continue;
+            };
+            match kind {
+                libc::S_IFDIR | libc::S_IFREG => {
+                    match open_child(file, name, kind == libc::S_IFDIR) {
+                        Ok(child) => {
+                            let metadata = child.metadata()?;
+                            // A concurrent replacement may have changed the
+                            // entry type between fstatat and openat.
+                            if metadata.is_dir() || metadata.is_file() {
+                                secure_data_tree(&child, uid, gid, child_access)?;
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.raw_os_error(),
+                                Some(libc::ELOOP)
+                                    | Some(libc::ENOENT)
+                                    | Some(libc::ENXIO)
+                                    | Some(libc::ENODEV)
+                            ) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                // Skip symlinks and special files instead of opening them as
+                // regular files. Provisioning never follows or changes them.
+                libc::S_IFLNK | libc::S_IFIFO | libc::S_IFSOCK | libc::S_IFCHR | libc::S_IFBLK => {}
+                _ => return Err(io::Error::other("unsupported provisioning entry")),
             }
         }
     }
@@ -583,5 +636,31 @@ mod tests {
             ownership(&temp.path().join("shared/data/app")),
             (65533, 65532, 0o2770)
         );
+    }
+
+    #[test]
+    fn provisioning_skips_sockets_and_fifos_without_following_or_failing() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let root = File::open(temp.path()).unwrap();
+        let directory = temp.path().join("nested");
+        std::fs::create_dir(&directory).unwrap();
+        let regular = directory.join("value.txt");
+        std::fs::write(&regular, b"value").unwrap();
+        let fifo = directory.join("events.fifo");
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let socket = directory.join("app.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        secure_data_tree(&root, uid, gid, DataAccess::Group).unwrap();
+        assert_eq!(
+            std::fs::metadata(&regular).unwrap().permissions().mode() & 0o7777,
+            0o660
+        );
+        assert!(std::fs::metadata(&fifo).unwrap().file_type().is_fifo());
+        assert!(std::fs::metadata(&socket).unwrap().file_type().is_socket());
     }
 }

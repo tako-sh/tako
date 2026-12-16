@@ -98,7 +98,6 @@ async fn deploy_without_secrets_keeps_existing() {
             storages: None,
             databases: None,
             ssl: tako_core::SslBinding::default(),
-            force: false,
         })
         .await;
 
@@ -175,7 +174,6 @@ async fn failed_deploy_does_not_persist_credentials_for_unregistered_app() {
             storages: Some(storages),
             databases: None,
             ssl: tako_core::SslBinding::default(),
-            force: false,
         })
         .await;
 
@@ -265,7 +263,7 @@ async fn restore_from_state_store_rehydrates_apps_routes_and_secrets() {
             tako_core::SourceIpMode::CloudflareProxy,
         );
     }
-    state_a.persist_app_state(app_id).await;
+    state_a.persist_app_state(app_id).await.unwrap();
     drop(state_a);
 
     let state_b = ServerState::new(
@@ -350,7 +348,7 @@ async fn restore_does_not_start_an_app_whose_secrets_cannot_be_read() {
         ..Default::default()
     });
     state_a.load_balancer.register_app(app);
-    state_a.persist_app_state(app_id).await;
+    state_a.persist_app_state(app_id).await.unwrap();
     state_a.state_store.corrupt_secrets(app_id);
     drop(state_a);
 
@@ -596,7 +594,7 @@ async fn restore_from_state_store_restarts_internal_socket_for_apps_with_workflo
         ..Default::default()
     });
     state_a.load_balancer.register_app(app);
-    state_a.persist_app_state(app_id).await;
+    state_a.persist_app_state(app_id).await.unwrap();
     drop(state_a);
 
     let state_b = ServerState::new(
@@ -665,7 +663,7 @@ async fn restored_apps_serve_while_their_workflow_database_is_unreachable() {
         ..Default::default()
     });
     state_a.load_balancer.register_app(app);
-    state_a.persist_app_state(app_id).await;
+    state_a.persist_app_state(app_id).await.unwrap();
     drop(state_a);
 
     let state_b = ServerState::new(
@@ -748,4 +746,103 @@ fn server_state_new_outside_tokio_runtime_does_not_panic() {
         state.workflows.socket_path(),
         temp.path().join("internal.sock")
     );
+}
+
+#[tokio::test]
+async fn restore_isolates_one_apps_persistence_failure_and_restores_the_other() {
+    let temp = TempDir::new().unwrap();
+    let certs = Arc::new(CertManager::new(CertManagerConfig {
+        cert_dir: temp.path().join("certs"),
+        ..Default::default()
+    }));
+    let state_a = ServerState::new(
+        temp.path().into(),
+        certs.clone(),
+        None,
+        empty_challenge_tokens(),
+    )
+    .unwrap();
+    for name in ["bad", "good"] {
+        let release =
+            crate::release::app_release_root(temp.path(), &format!("{name}/production"), "v1");
+        std::fs::create_dir_all(&release).unwrap();
+        let image = if name == "good" {
+            crate::container_runtime::TEST_IMAGE.to_string()
+        } else {
+            format!("sha256:{}", "a".repeat(64))
+        };
+        std::fs::write(
+            release.join("app.json"),
+            serde_json::json!({
+                "protocol_version": tako_core::PROTOCOL_VERSION,
+                "release_kind": "container",
+                "app_name": name,
+                "environment": "production",
+                "version": "v1",
+                "container_image_id": image,
+                "container_options": {"port": 3000, "sdk": false},
+                "idle_timeout": 300,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        if name == "good" {
+            std::fs::write(
+                release.join("test-command.json"),
+                serde_json::to_vec(&serde_json::json!(["/bin/true"])).unwrap(),
+            )
+            .unwrap();
+        }
+        let config = AppConfig {
+            name: name.into(),
+            environment: "production".into(),
+            version: "v1".into(),
+            http_generation: if name == "good" {
+                "generation-good".into()
+            } else {
+                String::new()
+            },
+            min_instances: 0,
+            ..Default::default()
+        };
+        state_a
+            .state_store
+            .upsert_app(&config, &[format!("{name}.localhost")])
+            .unwrap();
+    }
+    drop(state_a);
+
+    let state_b =
+        ServerState::new(temp.path().into(), certs, None, empty_challenge_tokens()).unwrap();
+    state_b.state_store.fail_app_commits(true);
+    state_b.restore_from_state_store().await.unwrap();
+    assert!(state_b.app_manager.get_app("bad/production").is_none());
+    assert!(
+        state_b.app_manager.get_app("good/production").is_some(),
+        "restore failures: {:?}",
+        state_b
+            .restore_failures
+            .read()
+            .iter()
+            .map(|(app, failure)| (app.clone(), failure.error.clone()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        state_b.routes.read().routes_for_app("good/production"),
+        ["good.localhost"]
+    );
+    assert!(
+        state_b
+            .routes
+            .read()
+            .routes_for_app("bad/production")
+            .is_empty()
+    );
+    assert!(
+        state_b
+            .restore_failures
+            .read()
+            .contains_key("bad/production")
+    );
+    state_b.state_store.fail_app_commits(false);
 }

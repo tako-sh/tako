@@ -180,3 +180,90 @@ fn release_manifest_metadata_reports_the_recorded_sdk() {
         ReleaseManifestMetadata::default()
     );
 }
+
+#[test]
+fn release_version_rejects_internal_staging_names() {
+    for reserved in [
+        ".upload-partial",
+        ".extract-in-progress",
+        ".remove-cleanup",
+        ".upload-",
+        ".extract-",
+        ".remove-",
+    ] {
+        let error = validate_release_version(reserved).unwrap_err();
+        assert!(error.contains("reserved"), "{reserved}: {error}");
+    }
+    for valid in ["v1", "2026.12.16", "release_1-rc.2", ".hidden-not-prefix"] {
+        assert!(validate_release_version(valid).is_ok(), "{valid}");
+    }
+}
+
+#[test]
+fn failed_release_runtime_application_preserves_previous_config() {
+    let temp = TempDir::new().unwrap();
+    std::fs::write(
+        temp.path().join("app.json"),
+        serde_json::json!({
+            "protocol_version": tako_core::PROTOCOL_VERSION,
+            "release_kind": "compose",
+            "app_name": "my-app",
+            "environment": "production",
+            "version": "v2",
+            "idle_timeout": 300,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut config = AppConfig {
+        name: "my-app".into(),
+        environment: "production".into(),
+        version: "v1".into(),
+        command: vec!["/bin/true".into()],
+        compose: Some(tako_core::compose::ComposeConfig {
+            file: "compose.yaml".into(),
+            services: Default::default(),
+        }),
+        compose_replicas: [("web".to_string(), 3)].into_iter().collect(),
+        compose_stopped: ["worker".to_string()].into_iter().collect(),
+        health_check_path: "/health".into(),
+        health_check_host: "internal".into(),
+        startup_timeout: Duration::from_secs(42),
+        min_instances: 2,
+        max_instances: 5,
+        stopped: true,
+        ..Default::default()
+    };
+    let before = (
+        config.version.clone(),
+        config.launch.clone(),
+        config.compose.clone(),
+        config.compose_replicas.clone(),
+        config.compose_stopped.clone(),
+        config.health_check_path.clone(),
+        config.health_check_host.clone(),
+        config.startup_timeout,
+        config.min_instances,
+        config.max_instances,
+        config.stopped,
+    );
+    let error =
+        apply_release_runtime_to_config(&mut config, temp.path().to_path_buf()).unwrap_err();
+    assert!(error.contains("missing compose settings"), "{error}");
+    let after = (
+        config.version.clone(),
+        config.launch.clone(),
+        config.compose.clone(),
+        config.compose_replicas.clone(),
+        config.compose_stopped.clone(),
+        config.health_check_path.clone(),
+        config.health_check_host.clone(),
+        config.startup_timeout,
+        config.min_instances,
+        config.max_instances,
+        config.stopped,
+    );
+    assert_eq!(before, after);
+    assert!(config.compose_replicas.contains_key("web"));
+    assert!(config.compose_stopped.contains("worker"));
+}

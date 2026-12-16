@@ -1,4 +1,5 @@
 use super::*;
+use crate::unix::AcceptBackoff;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, service::service_fn};
@@ -38,13 +39,34 @@ pub(super) async fn serve(path: &Path, identity: Identity, port: u16) -> Result<
     let capacity = Arc::new(Semaphore::new(16));
     let mut tasks = JoinSet::new();
     let directory = Directory::open(path, false)?;
-    loop {
-        if directory.exists(NODE_CONFIG_FILE)? {
-            break;
+    let mut accept_backoff = AcceptBackoff::new();
+    let result: Result<()> = loop {
+        match directory.exists(NODE_CONFIG_FILE) {
+            Ok(true) => break Ok(()),
+            Ok(false) => {}
+            Err(error) => break Err(error.into()),
         }
         tokio::select! {
-            conn = listener.accept() => {
-                let (stream, _) = conn?;
+            conn = listener.accept(), if !accept_backoff.waiting() => {
+                let (stream, _) = match conn {
+                    Ok(accepted) => {
+                        accept_backoff.reset();
+                        accepted
+                    }
+                    Err(error) => {
+                        if let Some(delay) = accept_backoff.record_error(&error) {
+                            tracing::warn!(
+                                %error,
+                                failures = accept_backoff.failures(),
+                                ?delay,
+                                "Pairing listener accept failed; backing off"
+                            );
+                            continue;
+                        }
+                        tracing::error!(%error, "Pairing listener accept failed permanently");
+                        break Err(error.into());
+                    }
+                };
                 let Ok(permit) = capacity.clone().try_acquire_owned() else { continue; };
                 let tls = tls.clone();
                 let path = path.to_owned();
@@ -59,16 +81,17 @@ pub(super) async fn serve(path: &Path, identity: Identity, port: u16) -> Result<
                 });
             }
             _ = tasks.join_next(), if !tasks.is_empty() => (),
+            _ = tokio::time::sleep_until(accept_backoff.deadline()), if accept_backoff.waiting() => accept_backoff.expired(),
             _ = sleep(Duration::from_millis(150)) => (),
         }
-    }
+    };
     // Release the port even if the committing request's reply is lost.
     drop(listener);
     let _ = timeout(Duration::from_secs(2), async {
         while tasks.join_next().await.is_some() {}
     })
     .await;
-    Ok(())
+    result
 }
 
 async fn respond(

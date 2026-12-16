@@ -108,13 +108,18 @@ fn expired_and_rotated_tokens_cannot_claim_and_committed_hosts_do_not_reopen() {
         Err(StatusCode::FORBIDDEN)
     );
     f.exchange(f.claim(&fresh), &resume, 101).unwrap();
-    f.exchange(PairingAction::Resume, &resume, 1000).unwrap();
+    f.exchange(PairingAction::Resume, &resume, 699).unwrap();
+    assert_eq!(
+        f.exchange(PairingAction::Resume, &resume, 701),
+        Err(StatusCode::FORBIDDEN)
+    );
     assert_eq!(
         f.exchange(f.claim(&fresh), &InvitationToken::random().unwrap(), 101),
         Err(StatusCode::FORBIDDEN)
     );
     let host = grant(&dir).unwrap().host;
     assert!(issue_grant(&dir, &f.token, host.clone(), 102).is_err());
+    assert!(issue_grant(&dir, &f.token, host.clone(), 701).is_ok());
     dir.write(NODE_CONFIG_FILE, b"enrolled").unwrap();
     assert_eq!(
         f.exchange(PairingAction::Resume, &resume, 101),

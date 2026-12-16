@@ -5,6 +5,7 @@ use super::{
     lifecycle::{self, BrokerOwner, Control},
     services,
 };
+use crate::unix::AcceptBackoff;
 use std::{
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::Path,
@@ -315,6 +316,7 @@ pub async fn run(data_dir: &Path) -> Result<()> {
     let mut worker_done = false;
     let mut broker_done = false;
     let mut services_done = false;
+    let mut accept_backoff = AcceptBackoff::new();
     let outcome = loop {
         tokio::select! {
             biased;
@@ -333,8 +335,27 @@ pub async fn run(data_dir: &Path) -> Result<()> {
             _ = terminate.recv() => break Ok(()),
             _ = interrupt.recv() => break Ok(()),
             _ = tasks.join_next(), if !tasks.is_empty() => (),
-            accepted = listener.accept() => {
-                let (stream, _) = match accepted { Ok(value) => value, Err(error) => break Err(error.into()) };
+            _ = tokio::time::sleep_until(accept_backoff.deadline()), if accept_backoff.waiting() => accept_backoff.expired(),
+            accepted = listener.accept(), if !accept_backoff.waiting() => {
+                let (stream, _) = match accepted {
+                    Ok(accepted) => {
+                        accept_backoff.reset();
+                        accepted
+                    }
+                    Err(error) => {
+                        if let Some(delay) = accept_backoff.record_error(&error) {
+                            tracing::warn!(
+                                %error,
+                                failures = accept_backoff.failures(),
+                                ?delay,
+                                "Native agent IPC accept failed; backing off"
+                            );
+                            continue;
+                        }
+                        tracing::error!(%error, "Native agent IPC accept failed permanently");
+                        break Err(error.into());
+                    }
+                };
                 // Check SO_PEERCRED before allocating a task, frame, or queue item.
                 if authenticate(&stream, uid).is_err() { continue; }
                 let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };

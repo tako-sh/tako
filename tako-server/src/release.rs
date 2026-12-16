@@ -220,6 +220,18 @@ pub(crate) fn apply_release_runtime_to_config(
     config: &mut AppConfig,
     release_path: PathBuf,
 ) -> Result<(), String> {
+    // Release metadata can fail validation part-way through. Apply it to a
+    // checkpoint so callers keep the previous runtime configuration on error.
+    let mut next = config.clone();
+    apply_release_runtime_to_config_inner(&mut next, release_path)?;
+    *config = next;
+    Ok(())
+}
+
+fn apply_release_runtime_to_config_inner(
+    config: &mut AppConfig,
+    release_path: PathBuf,
+) -> Result<(), String> {
     let manifest = load_release_manifest(&release_path)?;
     if config.compose.is_some() && manifest.release_kind != ReleaseKind::Compose {
         config.max_instances = crate::instances::default_max_instances_for_host();
@@ -454,6 +466,14 @@ pub(crate) fn validate_release_version(version: &str) -> Result<(), String> {
     if version.contains('/') || version.contains('\\') {
         return Err("Invalid release version: path separators are not allowed".to_string());
     }
+    if let Some(prefix) = INTERNAL_RELEASE_PREFIXES
+        .iter()
+        .find(|prefix| version.starts_with(**prefix))
+    {
+        return Err(format!(
+            "Invalid release version: names beginning with internal temporary prefix '{prefix}' are reserved"
+        ));
+    }
     if !version
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
@@ -465,6 +485,9 @@ pub(crate) fn validate_release_version(version: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Staging/removal directories created by release preparation and cleanup.
+pub(crate) const INTERNAL_RELEASE_PREFIXES: [&str; 3] = [".upload-", ".extract-", ".remove-"];
 
 pub(crate) fn validate_release_path_for_app(
     data_dir: &Path,
@@ -508,6 +531,9 @@ pub(crate) fn validate_deploy_routes(routes: &[String]) -> Result<(), String> {
         let host = route.split('/').next().unwrap_or(route);
         if !is_safe_cert_host(host) {
             return Err(format!("Deploy rejected: invalid route host '{host}'"));
+        }
+        if let Err(error) = tako_core::routes::validate_route(route) {
+            return Err(format!("Deploy rejected: invalid route '{route}': {error}"));
         }
     }
     Ok(())

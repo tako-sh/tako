@@ -16,7 +16,6 @@ impl crate::ServerState {
         path: &str,
         routes: Vec<String>,
         ssl: tako_core::SslBinding,
-        force: bool,
     ) -> Response {
         if !routes.is_empty()
             && let Err(msg) = validate_deploy_routes(&routes)
@@ -28,12 +27,6 @@ impl crate::ServerState {
                 Ok(value) => value,
                 Err(msg) => return Response::error(msg),
             };
-        if let Err(error) =
-            crate::protocol_compatibility::validate_release_protocol(&release_path, force)
-        {
-            return Response::error(error);
-        }
-
         let manifest = match load_release_manifest(&release_path) {
             Ok(manifest) => manifest,
             Err(error) => return Response::error(error),
@@ -78,19 +71,12 @@ impl crate::ServerState {
         app_name: &str,
         path: &str,
         secrets: HashMap<String, String>,
-        force: bool,
     ) -> Response {
         let release_path =
             match validate_release_path_for_app(&self.runtime.data_dir, app_name, path) {
                 Ok(value) => value,
                 Err(msg) => return Response::error(msg),
             };
-        if let Err(error) =
-            crate::protocol_compatibility::validate_release_protocol(&release_path, force)
-        {
-            return Response::error(error);
-        }
-
         let manifest = match load_release_manifest(&release_path) {
             Ok(manifest) => manifest,
             Err(error) => return Response::error(format!("Invalid app release: {}", error)),
@@ -147,7 +133,6 @@ impl crate::ServerState {
             secrets,
             storages,
             databases,
-            force,
         } = run;
 
         let release_path =
@@ -155,12 +140,6 @@ impl crate::ServerState {
                 Ok(value) => value,
                 Err(msg) => return Response::error(msg),
             };
-        if let Err(error) =
-            crate::protocol_compatibility::validate_release_protocol(&release_path, force)
-        {
-            return Response::error(error);
-        }
-
         // Acquire the per-app deploy lock so the release command runs inside
         // the same logical deploy transaction. A concurrent deploy or release
         // attempt for the same app sees the existing "already in progress"
@@ -463,7 +442,6 @@ impl crate::ServerState {
                 };
             }
         }
-        let staged = matches!(phase, Some(RollbackPhase::Activate { .. }));
         let response = self
             .rollback_app_locked(app_name, version, caller, phase, &pending)
             .await;
@@ -473,14 +451,10 @@ impl crate::ServerState {
                 .get_app(app_name)
                 .is_some_and(|app| app.version() == version)
         {
-            // Keep the immutable archive when preparation or readiness fails.
+            // Keep the immutable archive and any rollback phase token when
+            // preparation or readiness fails so the operation can retry.
             if let Err(error) = self
-                .discard_restored_release(
-                    app_name,
-                    version,
-                    release_preexisted,
-                    pending_preexisted && !staged,
-                )
+                .discard_restored_release(app_name, version, release_preexisted, pending_preexisted)
                 .await
             {
                 tracing::warn!(app = app_name, version, %error, "Could not clean up failed rollback");
@@ -573,7 +547,7 @@ impl crate::ServerState {
             } else {
                 HashMap::new()
             };
-            let prepared = self.prepare_release(app_name, &path, secrets, false).await;
+            let prepared = self.prepare_release(app_name, &path, secrets).await;
             if !prepared.is_ok() {
                 return prepared;
             }
@@ -615,7 +589,6 @@ impl crate::ServerState {
                 storages: None,
                 databases: None,
                 ssl,
-                force: false,
             })
             .await;
         if matches!(response, Response::Ok { .. }) {
@@ -651,7 +624,6 @@ pub(crate) struct ReleaseRun<'a> {
     pub(crate) secrets: HashMap<String, String>,
     pub(crate) storages: Option<HashMap<String, tako_core::StorageBinding>>,
     pub(crate) databases: HashMap<String, tako_core::DatabaseBinding>,
-    pub(crate) force: bool,
 }
 
 /// Removes a release command's temporary database bindings.

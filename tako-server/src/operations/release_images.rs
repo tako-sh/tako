@@ -6,7 +6,10 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 use tako_compose::image_bundle::{retained, transfer};
 
-use crate::release::{app_release_root, app_root, validate_app_name, validate_release_version};
+use crate::release::{
+    app_release_root, app_root, current_release_version, validate_app_name,
+    validate_release_version,
+};
 use crate::socket::Response;
 
 const OLD_RELEASE_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -43,7 +46,10 @@ impl crate::ServerState {
         };
         let current = self.app_manager.get_app(app);
         let active = current.as_ref().map(|app| app.version());
-        let already_active = active.as_deref() == Some(version);
+        let already_active = match self.is_release_active(app, version) {
+            Ok(active) => active,
+            Err(error) => return Response::error(error),
+        };
         // An inactive version may still be draining. It must finish
         // preparation before any target runs the hook or switches traffic.
         let reinstall =
@@ -71,12 +77,10 @@ impl crate::ServerState {
     pub(crate) async fn cleanup_release(&self, app: &str, version: &str) -> Response {
         let lock = self.get_deploy_lock(app).await;
         let _guard = lock.lock().await;
-        if self
-            .app_manager
-            .get_app(app)
-            .is_some_and(|current| current.version() == version)
-        {
-            return Response::error("Cannot remove the active release");
+        match self.is_release_active(app, version) {
+            Ok(true) => return Response::error("Cannot remove the active release"),
+            Ok(false) => {}
+            Err(error) => return Response::error(error),
         }
         let protected = match self.release_references(app).await {
             Ok(paths) => paths,
@@ -174,10 +178,7 @@ impl crate::ServerState {
         })?;
 
         if paths.archive_root.is_dir() {
-            let active = self
-                .app_manager
-                .get_app(app)
-                .is_some_and(|app| app.version() == version);
+            let active = self.is_release_active(app, version)?;
             let (_, preparation_required) = restore_release_images(&paths, active)?;
             return Ok(release_upload_plan(
                 &paths.release_path,
@@ -227,10 +228,7 @@ impl crate::ServerState {
         version: &str,
     ) -> Result<(PathBuf, bool), String> {
         let paths = self.release_paths(app, version)?;
-        let active = self
-            .app_manager
-            .get_app(app)
-            .is_some_and(|app| app.version() == version);
+        let active = self.is_release_active(app, version)?;
         tokio::task::spawn_blocking(move || restore_release_images(&paths, active))
             .await
             .map_err(|error| format!("release restoration worker failed: {error}"))?
@@ -507,11 +505,56 @@ impl crate::ServerState {
             .map_err(|error| error.to_string())
     }
 
+    fn durable_active_release_versions(
+        &self,
+        app: &str,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        let apps = self
+            .state_store
+            .load_apps()
+            .map_err(|error| format!("Failed to read persisted app state: {error}"))?;
+        Ok(apps
+            .into_iter()
+            .filter(|persisted| persisted.config.deployment_id() == app)
+            .filter(|persisted| !persisted.config.version.is_empty())
+            .map(|persisted| persisted.config.version)
+            .collect())
+    }
+
+    fn is_release_active(&self, app: &str, version: &str) -> Result<bool, String> {
+        if self
+            .app_manager
+            .get_app(app)
+            .is_some_and(|current| current.version() == version)
+        {
+            return Ok(true);
+        }
+        if self.durable_active_release_versions(app)?.contains(version) {
+            return Ok(true);
+        }
+        Ok(
+            current_release_version(&app_root(&self.runtime.data_dir, app)).as_deref()
+                == Some(version),
+        )
+    }
+
     async fn release_references(
         &self,
         app: &str,
     ) -> Result<std::collections::BTreeSet<PathBuf>, String> {
         let mut paths = self.workflows.release_paths(app);
+        let app_root_dir = app_root(&self.runtime.data_dir, app);
+        if let Ok(target) = std::fs::read_link(app_root_dir.join("current")) {
+            let target = if target.is_absolute() {
+                target
+            } else {
+                app_root_dir.join(target)
+            };
+            paths.insert(target);
+        }
+        for version in self.durable_active_release_versions(app)? {
+            paths.insert(app_release_root(&self.runtime.data_dir, app, &version));
+        }
         let Some(app) = self.app_manager.get_app(app) else {
             return Ok(paths);
         };
@@ -819,10 +862,12 @@ fn restore_release_images(paths: &ReleasePaths, active: bool) -> Result<(PathBuf
         _ => return Err("Invalid release preparation marker".into()),
     };
     use std::os::unix::fs::OpenOptionsExt;
+    // The pending marker doubles as the rollback phase token file. Keep its
+    // contents when it already exists instead of truncating the token.
     std::fs::OpenOptions::new()
         .create(true)
         .write(true)
-        .truncate(true)
+        .truncate(false)
         .custom_flags(libc::O_NOFOLLOW)
         .open(marker)
         .map_err(|e| format!("mark release preparation: {e}"))?;

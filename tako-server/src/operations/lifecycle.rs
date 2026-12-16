@@ -168,11 +168,14 @@ impl crate::ServerState {
             return Response::error(message);
         }
         next_config.min_instances = effective_instances as u32;
+        let routes = self.routes.read().routes_for_app(app_name);
+        // Persist the desired replica count before changing runtime state. A
+        // failed durable write leaves the app exactly as it was, and a crash
+        // during scaling recovers to the operator's requested count.
+        if let Err(error) = self.state_store.upsert_app(&next_config, &routes) {
+            return Response::error(format!("Could not persist replica count: {error}"));
+        }
         if next_config.stopped {
-            let routes = self.routes.read().routes_for_app(app_name);
-            if let Err(error) = self.state_store.upsert_app(&next_config, &routes) {
-                return Response::error(format!("Could not persist replica count: {error}"));
-            }
             app.update_config(next_config);
             return Response::ok(serde_json::json!({
                 "status":"scaled", "app":app_name, "instances":effective_instances,
@@ -211,8 +214,15 @@ impl crate::ServerState {
                             let _ = started.kill().await;
                             app.remove_instance(&started.id);
                         }
-                        app.update_config(previous_config);
-                        return Response::error(format!("Scale failed: {}", error));
+                        app.update_config(previous_config.clone());
+                        let rollback = self.state_store.upsert_app(&previous_config, &routes);
+                        return match rollback {
+                            Ok(()) => Response::error(format!("Scale failed: {}", error)),
+                            Err(rollback) => Response::error(format!(
+                                "Scale failed: {}; could not restore persisted replica count: {rollback}",
+                                error
+                            )),
+                        };
                     }
                 }
             }
@@ -232,7 +242,15 @@ impl crate::ServerState {
             let to_remove = running_before - effective_instances as usize;
             for instance in candidates.into_iter().take(to_remove) {
                 if let Err(error) = self.drain_and_stop_instance(&app, &instance).await {
-                    return Response::error(format!("Scale failed: {}", error));
+                    app.update_config(previous_config.clone());
+                    let rollback = self.state_store.upsert_app(&previous_config, &routes);
+                    return match rollback {
+                        Ok(()) => Response::error(format!("Scale failed: {}", error)),
+                        Err(rollback) => Response::error(format!(
+                            "Scale failed: {}; could not restore persisted replica count: {rollback}",
+                            error
+                        )),
+                    };
                 }
             }
         }
@@ -247,8 +265,6 @@ impl crate::ServerState {
         } else {
             app.set_state(AppState::Running);
         }
-
-        self.persist_app_state(app_name).await;
 
         Response::ok(serde_json::json!({
             "status": "scaled",
@@ -357,6 +373,18 @@ impl crate::ServerState {
         let _ = std::fs::remove_dir_all(
             crate::compose_runtime::socket_root(&self.runtime.data_dir).join(project),
         );
+
+        // Commit the durable deletion before detaching in-memory state or
+        // removing files. A failure leaves the app registered, routable and
+        // intact on disk so the operator can retry the delete.
+        if let Err(e) = self.state_store.delete_app(&name, &environment) {
+            tracing::warn!(
+                app = app_name,
+                "Failed to delete persisted app state: {}",
+                e
+            );
+            return Response::error(format!("Delete failed: {e}"));
+        }
         self.app_manager.remove_app(app_name);
         self.databases.remove_bindings(app_name);
         if let Ok(scope) = crate::native_channel_client::app_scope(app_name) {
@@ -372,13 +400,6 @@ impl crate::ServerState {
             route_table.remove_app_routes(app_name);
         }
 
-        if let Err(e) = self.state_store.delete_app(&name, &environment) {
-            tracing::warn!(
-                app = app_name,
-                "Failed to delete persisted app state: {}",
-                e
-            );
-        }
         self.channel_credentials_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let removed = std::fs::remove_dir_all(&app_root);

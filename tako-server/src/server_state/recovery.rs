@@ -174,7 +174,18 @@ impl ServerState {
             // have no committed Compose owner and must leave no live candidates.
             if !was_compose {
                 match tako_compose::cleanup_pending_project(&project).await {
-                    Ok(()) => self.state_store.clear_compose_deployment(&app)?,
+                    Ok(()) => {
+                        if let Err(error) = self.state_store.clear_compose_deployment(&app) {
+                            tracing::error!(%app, %error, "Could not clear interrupted Compose deployment marker");
+                            let message = format!(
+                                "could not clear interrupted Compose deployment marker: {error}"
+                            );
+                            errors.push(format!("{app}: {message}"));
+                            if existing.is_none() {
+                                self.record_restore_failure(&app, "", true, &message);
+                            }
+                        }
+                    }
                     Err(error) => {
                         tracing::error!(%app, %error, "Could not clean interrupted Compose deployment");
                         let error =
@@ -337,12 +348,34 @@ impl ServerState {
                     tracing::warn!(%app_name, %error, "Could not remove retired HTTP generation");
                 } else {
                     config.http_generation.clear();
-                    self.state_store.upsert_app(&config, &routes)?;
+                    if let Err(error) = self.state_store.upsert_app(&config, &routes) {
+                        tracing::error!(app = %app_name, %error, "Failed to persist restored release state");
+                        errors.push(format!("{app_name}: {error}"));
+                        self.databases.remove_bindings(&app_name);
+                        self.retire_sdk_socket(&app_name).await;
+                        let error = app_restore_error(&app_name, &errors[errors_before..]);
+                        self.record_persisted_restore_failure(&persisted.config, &error);
+                        if strict {
+                            break;
+                        }
+                        continue;
+                    }
                 }
             }
             if http && config.http_generation.is_empty() && authoritative {
                 config.http_generation = nanoid::nanoid!(24);
-                self.state_store.upsert_app(&config, &routes)?;
+                if let Err(error) = self.state_store.upsert_app(&config, &routes) {
+                    tracing::error!(app = %app_name, %error, "Failed to persist restored release state");
+                    errors.push(format!("{app_name}: {error}"));
+                    self.databases.remove_bindings(&app_name);
+                    self.retire_sdk_socket(&app_name).await;
+                    let error = app_restore_error(&app_name, &errors[errors_before..]);
+                    self.record_persisted_restore_failure(&persisted.config, &error);
+                    if strict {
+                        break;
+                    }
+                    continue;
+                }
             }
             let app = self.app_manager.register_app(config.clone());
             self.load_balancer.register_app(app.clone());
@@ -425,8 +458,12 @@ impl ServerState {
                         {
                             tracing::warn!(app = %app_name, %error, "Could not finalize restored release");
                         }
-                        if config.compose.is_some() && self.owns_sdk_sockets() {
-                            self.state_store.clear_compose_deployment(&app_name)?;
+                        if config.compose.is_some()
+                            && self.owns_sdk_sockets()
+                            && let Err(error) = self.state_store.clear_compose_deployment(&app_name)
+                        {
+                            tracing::error!(app = %app_name, %error, "Could not clear restored Compose deployment marker");
+                            errors.push(format!("{app_name}: {error}"));
                         }
                         tracing::info!(app = %app_name, "Restored and started app");
                     }
@@ -452,6 +489,13 @@ impl ServerState {
 
         if strict && !errors.is_empty() {
             return Err(StateStoreError::InvalidData(errors.join("; ")));
+        }
+        if !errors.is_empty() {
+            tracing::error!(
+                failed = errors.len(),
+                detail = %errors.join("; "),
+                "Some persisted apps failed to restore; other apps remain available"
+            );
         }
         Ok(())
     }
@@ -488,18 +532,16 @@ impl ServerState {
         );
     }
 
-    pub async fn persist_app_state(&self, app_name: &str) {
+    pub async fn persist_app_state(&self, app_name: &str) -> Result<(), StateStoreError> {
         let Some(app) = self.app_manager.get_app(app_name) else {
-            return;
+            return Ok(());
         };
         let config = app.config.read().clone();
         let routes = {
             let route_table = self.routes.read();
             route_table.routes_for_app(app_name)
         };
-        if let Err(e) = self.state_store.upsert_app(&config, &routes) {
-            tracing::warn!(app = app_name, "Failed to persist app state: {}", e);
-        }
+        self.state_store.upsert_app(&config, &routes)
     }
 }
 

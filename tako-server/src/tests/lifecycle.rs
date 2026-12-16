@@ -172,7 +172,7 @@ async fn deleting_a_compose_child_preserves_the_group_and_files() {
     let root = crate::release::app_root(temp.path(), &app.name());
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("keep"), "group data").unwrap();
-    state.persist_app_state(&app.name()).await;
+    state.persist_app_state(&app.name()).await.unwrap();
     let response = state
         .handle_command(Command::Delete {
             app: "shop/production/api".into(),
@@ -364,7 +364,6 @@ async fn deploy_preserves_scaled_instance_count() {
             storages: Some(HashMap::new()),
             databases: None,
             ssl: tako_core::SslBinding::default(),
-            force: false,
         })
         .await;
 
@@ -488,7 +487,10 @@ async fn delete_command_removes_persisted_state_for_next_boot() {
             vec!["api.example.com".to_string()],
         );
     }
-    state_a.persist_app_state("my-app/production").await;
+    state_a
+        .persist_app_state("my-app/production")
+        .await
+        .unwrap();
 
     let response = state_a
         .handle_command(Command::Delete {
@@ -551,7 +553,6 @@ async fn deploy_on_demand_validates_startup_and_fails_for_unhealthy_build() {
             storages: Some(HashMap::new()),
             databases: None,
             ssl: tako_core::SslBinding::default(),
-            force: false,
         })
         .await;
 
@@ -719,5 +720,86 @@ async fn status_includes_running_builds_for_each_version() {
     assert!(
         versions.contains(&"v1") && versions.contains(&"v2"),
         "expected status to include both running builds: {data}"
+    );
+}
+
+#[tokio::test]
+async fn failed_scale_persistence_leaves_memory_and_disk_unchanged() {
+    let temp = TempDir::new().unwrap();
+    let state = ServerState::new(
+        temp.path().into(),
+        Arc::new(CertManager::new(CertManagerConfig {
+            cert_dir: temp.path().join("certs"),
+            ..Default::default()
+        })),
+        None,
+        empty_challenge_tokens(),
+    )
+    .unwrap();
+    let app_id = "my-app/production";
+    let config = AppConfig {
+        name: "my-app".into(),
+        environment: "production".into(),
+        version: "v1".into(),
+        min_instances: 1,
+        max_instances: 4,
+        ..Default::default()
+    };
+    state.state_store.upsert_app(&config, &[]).unwrap();
+    let app = state.app_manager.register_app(config);
+    app.set_state(AppState::Running);
+
+    state.state_store.fail_app_commits(true);
+    let response = state
+        .handle_command(Command::Scale {
+            app: app_id.into(),
+            instances: Some(0),
+            service: None,
+            reset: false,
+        })
+        .await;
+    let Response::Error { message, .. } = response else {
+        panic!("scale persistence failure must be reported");
+    };
+    assert!(
+        message.contains("Could not persist replica count"),
+        "{message}"
+    );
+    assert_eq!(app.config.read().min_instances, 1);
+    assert_eq!(
+        state
+            .state_store
+            .load_apps()
+            .unwrap()
+            .into_iter()
+            .find(|persisted| persisted.config.deployment_id() == app_id)
+            .unwrap()
+            .config
+            .min_instances,
+        1
+    );
+
+    state.state_store.fail_app_commits(false);
+    let retried = state
+        .handle_command(Command::Scale {
+            app: app_id.into(),
+            instances: Some(0),
+            service: None,
+            reset: false,
+        })
+        .await;
+    assert!(matches!(retried, Response::Ok { .. }), "{retried:?}");
+    assert_eq!(app.config.read().min_instances, 0);
+    assert_eq!(
+        state
+            .state_store
+            .load_apps()
+            .unwrap()
+            .into_iter()
+            .find(|persisted| persisted.config.deployment_id() == app_id)
+            .unwrap()
+            .config
+            .min_instances,
+        0
     );
 }
