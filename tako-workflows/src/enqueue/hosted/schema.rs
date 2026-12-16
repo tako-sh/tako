@@ -95,6 +95,15 @@ const TABLES: &[&str] = &[
         received_at INTEGER NOT NULL,
         PRIMARY KEY (app, run_id, event_name)
     ) STRICT",
+    // Event names whose first value was already delivered to or timed out
+    // for a run. Kept separately from steps because step names and event
+    // names may differ while the event namespace is still first-write-wins.
+    "CREATE TABLE IF NOT EXISTS tako_workflow_run_events (
+        app TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        event_name TEXT NOT NULL,
+        PRIMARY KEY (app, run_id, event_name)
+    ) STRICT",
 ];
 
 /// Statements shared by the hosted client and native restore transactions.

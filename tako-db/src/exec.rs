@@ -149,9 +149,8 @@ pub(crate) fn run_pipeline(
             }
             StreamRequest::Execute { stmt } => execute(stream, database, &stmt, &mut budget)
                 .map(|result| StreamResponse::Execute { result }),
-            StreamRequest::Batch { batch } => Ok(StreamResponse::Batch {
-                result: run_batch(stream, database, &batch, &mut budget),
-            }),
+            StreamRequest::Batch { batch } => run_batch(stream, database, &batch, &mut budget)
+                .map(|result| StreamResponse::Batch { result }),
             StreamRequest::Sequence { sql, sql_id } => {
                 sequence(stream, database, sql.as_deref(), sql_id)
                     .map(|()| StreamResponse::Sequence)
@@ -294,8 +293,10 @@ fn error_size(error: &Error) -> usize {
 /// A statement result's fixed fields: affected_row_count,
 /// last_insert_rowid, rows_read, rows_written, query_duration_ms, and the
 /// keys around the rows. Its columns were charged when they were read.
+const STMT_RESULT_FIXED: usize = 192;
+
 fn stmt_size(_result: &StmtResult) -> usize {
-    192
+    STMT_RESULT_FIXED
 }
 
 /// The JSON size of a result apart from its rows: an upper bound for the
@@ -468,7 +469,15 @@ fn run_batch(
     database: &Database,
     batch: &Batch,
     budget: &mut Budget,
-) -> BatchResult {
+) -> Result<BatchResult, Error> {
+    // Reserve every step's fixed response slot before allocating the result
+    // arrays or running any statement. A batch that cannot report all its
+    // steps is refused as a whole, so it cannot apply some steps and then run
+    // out of budget while accounting for their results.
+    let reserved = batch.steps.len().saturating_mul(BATCH_STEP_SLOT);
+    if !budget.charge(reserved) {
+        return Err(batch_budget_error(budget));
+    }
     let mut outcomes: Vec<Option<bool>> = Vec::with_capacity(batch.steps.len());
     let mut step_results = Vec::with_capacity(batch.steps.len());
     let mut step_errors = Vec::with_capacity(batch.steps.len());
@@ -487,20 +496,17 @@ fn run_batch(
             Ok(result) => (Some(result), None),
             Err(error) => (None, Some(error)),
         };
-        // Charged as each step finishes, so a long batch cannot pile up
-        // results beyond the response's and the host's budgets.
+        // Rows and columns were charged while the statement ran, before it
+        // committed. Only a long error message can exceed the slot already
+        // reserved for this step.
         let size = result.as_ref().map_or(SKIPPED_STEP, stmt_size)
             + error.as_ref().map_or(SKIPPED_STEP, error_size);
-        if !budget.charge(size) {
-            // The remaining steps do not run, and count as skipped.
-            let message = if budget.host_exhausted() {
-                "the server is holding too many database responses; the batch stopped here"
-            } else {
-                "the batch's results exceed the response size limit; it stopped here"
-            };
+        let extra = size.saturating_sub(BATCH_STEP_SLOT);
+        if extra > 0 && !budget.charge(extra) {
+            // The replacement error fits the fixed slot reserved above.
             outcomes.push(Some(false));
             step_results.push(None);
-            step_errors.push(Some(Error::new("RESPONSE_TOO_LARGE", message)));
+            step_errors.push(Some(batch_budget_error(budget)));
             let skipped = batch.steps.len() - step_results.len();
             step_results.extend(std::iter::repeat_with(|| None).take(skipped));
             step_errors.extend(std::iter::repeat_with(|| None).take(skipped));
@@ -510,10 +516,23 @@ fn run_batch(
         step_results.push(result);
         step_errors.push(error);
     }
-    BatchResult {
+    Ok(BatchResult {
         step_results,
         step_errors,
-    }
+    })
+}
+
+/// Fixed space reserved for each batch step: a statement result's fixed
+/// fields and empty error slot, or an empty result slot and a short error.
+const BATCH_STEP_SLOT: usize = STMT_RESULT_FIXED + SKIPPED_STEP;
+
+fn batch_budget_error(budget: &Budget) -> Error {
+    let message = if budget.host_exhausted() {
+        "the server is holding too many database responses; the batch stopped here"
+    } else {
+        "the batch's results exceed the response size limit; it stopped here"
+    };
+    Error::new("RESPONSE_TOO_LARGE", message)
 }
 
 /// The JSON size of a step's empty result or error slot.

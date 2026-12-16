@@ -43,7 +43,7 @@ fn lookup_for(map: std::collections::HashMap<String, Arc<RunsDb>>) -> AppLookup 
             accepting_new_work: accepting_new_work(),
             on_enqueue: Arc::new(|| {}),
             health_check: Arc::new(|| Ok(())),
-            on_claimed: Arc::new(|| {}),
+            on_claimed: Arc::new(|_| {}),
         })
     })
 }
@@ -576,7 +576,7 @@ async fn enqueue_rejects_when_health_check_fails() {
             accepting_new_work: accepting_new_work(),
             on_enqueue: Arc::new(|| {}),
             health_check: Arc::new(|| Err("bootstrap crashed".to_string())),
-            on_claimed: Arc::new(|| {}),
+            on_claimed: Arc::new(|_| {}),
         })
     });
     let handle = spawn(&sock, lookup, None, None, None).unwrap();
@@ -623,7 +623,7 @@ async fn draining_runtime_rejects_enqueue_and_claims_nothing() {
             accepting_new_work: draining_work(),
             on_enqueue: Arc::new(|| {}),
             health_check: Arc::new(|| Ok(())),
-            on_claimed: Arc::new(|| {}),
+            on_claimed: Arc::new(|_| {}),
         })
     });
     let handle = spawn(&sock, lookup, None, None, None).unwrap();
@@ -669,7 +669,7 @@ async fn claim_run_fires_on_claimed() {
 
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = count.clone();
-    let on_claimed: OnClaimed = Arc::new(move || {
+    let on_claimed: OnClaimed = Arc::new(move |_| {
         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     });
     let db_for_lookup = db.clone();
@@ -728,7 +728,7 @@ async fn claim_respects_in_flight_limiter() {
             accepting_new_work: accepting_new_work(),
             on_enqueue: Arc::new(|| {}),
             health_check: Arc::new(|| Ok(())),
-            on_claimed: Arc::new(|| {}),
+            on_claimed: Arc::new(|_| {}),
         })
     });
     let handle = spawn(&sock, lookup, None, None, None).unwrap();
@@ -808,7 +808,7 @@ async fn claim_without_work_does_not_hold_a_slot() {
             accepting_new_work: accepting_new_work(),
             on_enqueue: Arc::new(|| {}),
             health_check: Arc::new(|| Ok(())),
-            on_claimed: Arc::new(|| {}),
+            on_claimed: Arc::new(|_| {}),
         })
     });
     let handle = spawn(&sock, lookup, None, None, None).unwrap();
@@ -857,7 +857,7 @@ async fn complete_releases_a_slot() {
             accepting_new_work: accepting_new_work(),
             on_enqueue: Arc::new(|| {}),
             health_check: Arc::new(|| Ok(())),
-            on_claimed: Arc::new(|| {}),
+            on_claimed: Arc::new(|_| {}),
         })
     });
     let handle = spawn(&sock, lookup, None, None, None).unwrap();
@@ -989,7 +989,7 @@ async fn on_enqueue_fires_for_signal_with_waiters_only() {
             accepting_new_work: accepting_new_work(),
             on_enqueue: on_enq.clone(),
             health_check: Arc::new(|| Ok(())),
-            on_claimed: Arc::new(|| {}),
+            on_claimed: Arc::new(|_| {}),
         })
     });
     let handle = spawn(&sock, lookup, None, None, None).unwrap();
@@ -1043,7 +1043,7 @@ async fn run_addressed_signals_buffer_and_wake_through_the_socket() {
             accepting_new_work: accepting_new_work(),
             on_enqueue: on_enq.clone(),
             health_check: Arc::new(|| Ok(())),
-            on_claimed: Arc::new(|| {}),
+            on_claimed: Arc::new(|_| {}),
         })
     });
     let handle = spawn(&sock, lookup, None, None, None).unwrap();
@@ -1203,7 +1203,7 @@ fn assert_same_process_takeover(db: Arc<RunsDb>, expire: impl FnOnce(&str)) {
                 accepting_new_work: accepting_new_work(),
                 on_enqueue: Arc::new(|| {}),
                 health_check: Arc::new(|| Ok(())),
-                on_claimed: Arc::new(|| {}),
+                on_claimed: Arc::new(|_| {}),
             })
         })
     };
@@ -1354,7 +1354,7 @@ fn assert_remote_reclaim_recovers_budget(
                 accepting_new_work: accepting_new_work(),
                 on_enqueue: Arc::new(|| {}),
                 health_check: Arc::new(|| Ok(())),
-                on_claimed: Arc::new(|| {}),
+                on_claimed: Arc::new(|_| {}),
             })
         })
     };

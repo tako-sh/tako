@@ -414,6 +414,8 @@ impl RunsDb {
         event_name: &str,
         timeout_at_ms: Option<i64>,
     ) -> Result<bool, RunsDbError> {
+        validate_run_id(run_id)?;
+        validate_event_name(event_name)?;
         self.store
             .wait_for_event(run_id, worker_id, step_name, event_name, timeout_at_ms)
     }

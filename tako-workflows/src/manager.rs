@@ -594,8 +594,8 @@ impl WorkflowManager {
             accepting_new_work: accepting_new_work.clone(),
             on_enqueue,
             health_check: Arc::new(move || sup_for_health.check_startup_health()),
-            on_claimed: Arc::new(move || {
-                sup_for_claim.notify_claimed();
+            on_claimed: Arc::new(move |worker_id| {
+                sup_for_claim.notify_claimed_by(worker_id);
             }),
         };
 
@@ -1707,7 +1707,7 @@ mod tests {
                 vec![],
             )
         });
-        assert_eq!(tables, vec![serde_json::json!(7)]);
+        assert_eq!(tables, vec![serde_json::json!(8)]);
         // Nothing of the store lives in the server's data directory.
         assert!(!tmp.path().join("apps").exists());
         drop(store);
@@ -1850,7 +1850,7 @@ mod tests {
         let supervisor = Arc::new(WorkerSupervisor::new(dummy_spec(std::env::temp_dir())));
         let on_enqueue: OnEnqueue = Arc::new(|| {});
         let health_check: HealthCheck = Arc::new(|| Ok(()));
-        let on_claimed: OnClaimed = Arc::new(|| {});
+        let on_claimed: OnClaimed = Arc::new(|_| {});
 
         let workflow = AppWorkflow {
             handlers: AppHandlers {

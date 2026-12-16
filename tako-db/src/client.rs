@@ -16,7 +16,7 @@ use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::proto::Value as SqlValue;
+use crate::proto::{COMMIT_OUTCOME_UNKNOWN, Value as SqlValue};
 
 /// The largest response a call reads.
 const RESPONSE_LIMIT: u64 = 32 * 1024 * 1024;
@@ -54,6 +54,11 @@ pub enum ClientError {
     /// omitted because it can contain application data.
     #[error("database statement failed ({code})")]
     Statement { code: String },
+    /// A write transaction may or may not have committed: its response was
+    /// lost or reported an unknown commit outcome. Retrying could apply the
+    /// write twice and rolling back cannot undo a commit that succeeded.
+    #[error("database commit outcome is uncertain: {0}")]
+    Uncertain(String),
     /// The request or response was malformed.
     #[error("{0}")]
     Invalid(String),
@@ -66,7 +71,16 @@ impl ClientError {
         match self {
             Self::Unavailable(_) => true,
             Self::Statement { code } => code.contains("BUSY") || code.contains("LOCKED"),
-            Self::Unauthorized(_) | Self::Invalid(_) => false,
+            Self::Unauthorized(_) | Self::Uncertain(_) | Self::Invalid(_) => false,
+        }
+    }
+
+    /// Whether a write may have committed despite the failure.
+    pub fn is_uncertain(&self) -> bool {
+        match self {
+            Self::Uncertain(_) => true,
+            Self::Statement { code } => code == COMMIT_OUTCOME_UNKNOWN,
+            Self::Unavailable(_) | Self::Unauthorized(_) | Self::Invalid(_) => false,
         }
     }
 }
@@ -123,15 +137,27 @@ impl Client {
     /// returns each statement's rows. A failing statement rolls back all of
     /// them.
     pub fn batch(&self, statements: &[Statement]) -> Result<Vec<Rows>, ClientError> {
-        self.transaction("BEGIN IMMEDIATE", statements)
+        self.transaction("BEGIN IMMEDIATE", statements, true)
     }
 
     /// Runs `statements` in one read transaction, which sees one snapshot.
     pub fn read_batch(&self, statements: &[Statement]) -> Result<Vec<Rows>, ClientError> {
-        self.transaction("BEGIN", statements)
+        self.transaction("BEGIN", statements, false)
     }
 
-    fn transaction(&self, begin: &str, statements: &[Statement]) -> Result<Vec<Rows>, ClientError> {
+    fn transaction(
+        &self,
+        begin: &str,
+        statements: &[Statement],
+        write: bool,
+    ) -> Result<Vec<Rows>, ClientError> {
+        let lost = |message: &str| {
+            if write {
+                ClientError::Uncertain(format!("{message}; the transaction may have committed"))
+            } else {
+                ClientError::Unavailable(message.into())
+            }
+        };
         let mut steps = Vec::with_capacity(statements.len() + 2);
         steps.push(json!({"stmt":{"sql":begin}}));
         for (i, stmt) in statements.iter().enumerate() {
@@ -157,13 +183,25 @@ impl Client {
             .header(AUTHORIZATION, self.authorization.clone())
             .json(&request)
             .send()
-            .map_err(|_| ClientError::Unavailable("database request failed".into()))?;
+            .map_err(|error| {
+                // A failed connect never reached the database. Any other
+                // transport failure on a write may have happened after COMMIT.
+                if write && !error.is_connect() {
+                    lost("database request failed")
+                } else {
+                    ClientError::Unavailable("database request failed".into())
+                }
+            })?;
         let status = response.status();
         if !status.is_success() {
             let message = format!("database returned HTTP {}", status.as_u16());
             return Err(match status.as_u16() {
                 401 | 403 => ClientError::Unauthorized(message),
                 400 | 404 | 413 => ClientError::Invalid(message),
+                503 => ClientError::Unavailable(message),
+                _ if write => {
+                    ClientError::Uncertain(format!("{message}; the transaction may have committed"))
+                }
                 _ => ClientError::Unavailable(message),
             });
         }
@@ -171,20 +209,37 @@ impl Client {
         response
             .take(RESPONSE_LIMIT + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| ClientError::Unavailable("incomplete database response".into()))?;
+            .map_err(|_| lost("incomplete database response"))?;
         if bytes.len() as u64 > RESPONSE_LIMIT {
-            return Err(invalid("database response exceeds 32 MiB"));
+            return Err(if write {
+                ClientError::Uncertain("database response exceeds 32 MiB".into())
+            } else {
+                invalid("database response exceeds 32 MiB")
+            });
         }
-        let reply: Pipeline =
-            serde_json::from_slice(&bytes).map_err(|_| invalid("invalid database response"))?;
+        let reply: Pipeline = serde_json::from_slice(&bytes).map_err(|_| {
+            if write {
+                ClientError::Uncertain("invalid database response".into())
+            } else {
+                invalid("invalid database response")
+            }
+        })?;
         let mut results = reply.results.into_iter();
-        let Some(Outcome::Ok {
-            response: Reply::Batch { result },
-        }) = results.next()
-        else {
-            return Err(ClientError::Unavailable(
-                "database batch unavailable".into(),
-            ));
+        let first = results.next();
+        let result = match first {
+            Some(Outcome::Ok {
+                response: Reply::Batch { result },
+            }) => result,
+            Some(Outcome::Error { error }) if error.code == COMMIT_OUTCOME_UNKNOWN => {
+                return Err(ClientError::Uncertain(
+                    "database reported an unknown commit outcome".into(),
+                ));
+            }
+            _ => {
+                return Err(ClientError::Unavailable(
+                    "database batch unavailable".into(),
+                ));
+            }
         };
         if !matches!(
             results.next(),
@@ -195,10 +250,27 @@ impl Client {
             || result.step_results.len() != statements.len() + 2
             || result.step_errors.len() != result.step_results.len()
         {
-            return Err(invalid("incomplete database transaction"));
+            return Err(if write {
+                ClientError::Uncertain(
+                    "incomplete database transaction; the transaction may have committed".into(),
+                )
+            } else {
+                invalid("incomplete database transaction")
+            });
         }
-        if let Some(failed) = result.step_errors.into_iter().flatten().next() {
-            return Err(ClientError::Statement { code: failed.code });
+        let failed: Vec<String> = result
+            .step_errors
+            .into_iter()
+            .flatten()
+            .map(|failure| failure.code)
+            .collect();
+        if failed.iter().any(|code| code == COMMIT_OUTCOME_UNKNOWN) {
+            return Err(ClientError::Uncertain(
+                "database reported an unknown commit outcome".into(),
+            ));
+        }
+        if let Some(code) = failed.into_iter().next() {
+            return Err(ClientError::Statement { code });
         }
         let mut steps = result.step_results.into_iter();
         if steps.next().flatten().is_none() || steps.next_back().flatten().is_none() {
@@ -245,7 +317,7 @@ struct Pipeline {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Outcome {
     Ok { response: Reply },
-    Error,
+    Error { error: Failure },
 }
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -271,6 +343,113 @@ struct Failure {
 mod tests {
     use super::*;
     use crate::testing::TestServer;
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    /// One loopback HTTP exchange. `reply` of `None` closes the connection
+    /// after the request is read, before any response bytes.
+    fn one_shot_server(reply: Option<&'static [u8]>) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0;
+            loop {
+                if let Some(end) = header_end {
+                    if request.len() >= end + 4 + content_length {
+                        break;
+                    }
+                }
+                let Ok(read) = stream.read(&mut buf) else {
+                    break;
+                };
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..read]);
+                if header_end.is_none()
+                    && let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos);
+                    let headers = String::from_utf8_lossy(&request[..pos]);
+                    for line in headers.lines() {
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            if let Some(reply) = reply {
+                let _ = stream.write_all(reply);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    fn token() -> String {
+        "a".repeat(64)
+    }
+
+    #[test]
+    fn a_lost_write_reply_is_uncertain_but_a_read_is_unavailable() {
+        let statement = [Statement::new("INSERT INTO t VALUES (1)", vec![])];
+        for (write, expect_uncertain) in [(true, true), (false, false)] {
+            let (url, server) = one_shot_server(None);
+            let client = Client::new(&url, &token()).unwrap();
+            let error = if write {
+                client.batch(&statement).unwrap_err()
+            } else {
+                client.read_batch(&statement).unwrap_err()
+            };
+            server.join().unwrap();
+            if expect_uncertain {
+                assert!(error.is_uncertain(), "{error:?}");
+                assert!(!error.is_unavailable(), "{error:?}");
+                assert!(
+                    !error.is_unavailable(),
+                    "retrying could duplicate the commit"
+                );
+            } else {
+                assert!(error.is_unavailable(), "{error:?}");
+                assert!(!error.is_uncertain(), "{error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_commit_outcome_from_the_server_is_uncertain() {
+        let body = br#"{"results":[
+            {"type":"ok","response":{"type":"batch","result":{
+                "step_results":[null,null,null],
+                "step_errors":[null,null,{"code":"COMMIT_OUTCOME_UNKNOWN"}]}}},
+            {"type":"ok","response":{"type":"close"}}
+        ]}"#;
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        // `one_shot_server` takes a static slice; leak the small response.
+        let response: &'static [u8] = Box::leak(response.into_boxed_slice());
+        let (url, server) = one_shot_server(Some(response));
+        let client = Client::new(&url, &token()).unwrap();
+        let error = client
+            .batch(&[Statement::new("INSERT INTO t VALUES (1)", vec![])])
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(error.is_uncertain(), "{error:?}");
+        assert!(!error.is_unavailable(), "{error:?}");
+    }
 
     #[test]
     fn workflow_binding_recovers_when_the_previous_server_releases_the_writer() {

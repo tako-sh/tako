@@ -159,6 +159,34 @@ async fn expired_rows_do_not_resurface_and_closed_rejections_leave_lifecycle_alo
 }
 
 #[tokio::test]
+async fn a_close_marker_stays_terminal_and_rejects_later_storage_inserts() {
+    with_database(|db| {
+        let app = db.open("one", false);
+        let (marker, appended) = app.publish("room", &close_payload(), None).unwrap();
+        assert!(appended);
+        let sql = db.sql();
+        assert!(
+            sql.execute(
+                "INSERT INTO tako_replay_messages
+                     (app, channel, id, type, data_json, bytes, created_ms)
+                 VALUES ('one', 'room',
+                     (SELECT seq + 1 FROM tako_replay_apps WHERE app = 'one'),
+                     'event', '\"late\"', 5, 1)",
+                (),
+            )
+            .is_err(),
+            "a closed stream must not accept a later storage insert"
+        );
+        assert_eq!(app.close_marker("room").unwrap(), Some(marker.clone()));
+        assert_eq!(
+            app.publish("room", &close_payload(), None).unwrap(),
+            (marker, false)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn range_reads_fence_stream_and_live_restore_epoch_and_fill_logical_pages() {
     with_database(|db| {
         let app = db.open("one", false);

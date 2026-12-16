@@ -961,8 +961,10 @@ fn a_failed_generation_is_reopened_only_after_all_sessions_drain() {
     let second = open(&fixture);
     first.failed.store(true, Ordering::Release);
     assert!(second.unavailable());
+    assert!(second.refuse_if_failed().unwrap_err().is_uncertain_commit());
     drop(first);
-    assert!(super::open(&fixture.path).is_err());
+    let error = super::open(&fixture.path).err().expect("still draining");
+    assert_eq!(map_error(error).code, "COMMIT_OUTCOME_UNKNOWN");
     drop(second);
     assert!(!open(&fixture).unavailable());
 }

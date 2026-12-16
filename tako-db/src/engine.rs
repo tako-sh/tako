@@ -124,10 +124,9 @@ fn open_primary(
     };
     let mut generation = slot.lock();
     if let Some(db) = generation.database.upgrade() {
-        anyhow::ensure!(
-            !generation.failed.load(Ordering::Acquire),
-            "database is draining after an uncertain commit"
-        );
+        if generation.failed.load(Ordering::Acquire) {
+            return Err(anyhow::Error::new(UncertainCommit));
+        }
         return Ok((db, generation.failed.clone()));
     }
     let key = fs::read(path.join(".key"))?
@@ -258,6 +257,9 @@ impl Connection {
         std::mem::take(&mut self.wrote)
     }
     pub fn rollback(&mut self) {
+        if self.unavailable() {
+            return;
+        }
         if !self.is_autocommit() {
             let _ = block_on(
                 self.session
@@ -372,6 +374,7 @@ impl Connection {
     }
 
     pub fn describe(&mut self, sql: &str, budget: &mut Budget) -> Result<DescribeResult, Error> {
+        self.refuse_if_failed()?;
         let start = Instant::now();
         check_statement(sql)?;
         self.remaining_limits(start)?;
@@ -422,6 +425,7 @@ impl Connection {
         want_rows: bool,
         sink: impl FnMut(Event<'_>) -> Result<(), Error>,
     ) -> Result<Outcome, Error> {
+        self.refuse_if_failed()?;
         let started = Instant::now();
         let command = check_statement(sql)?;
         self.dirty |= matches!(command.stmt(), Stmt::Pragma {name, body:Some(_)} if name.name.as_str().eq_ignore_ascii_case("foreign_keys"));
@@ -471,7 +475,7 @@ impl Connection {
             self.wrote |= committed;
             // An ambiguous flush leaves every session on this native primary
             // unusable. Drain this generation and check the disk on reopen.
-            if matches!(&result, Err(e) if e.code == "COMMIT_OUTCOME_UNKNOWN") {
+            if matches!(&result, Err(e) if e.is_uncertain_commit()) {
                 self.failed.store(true, Ordering::Release);
                 self.wrote = true;
                 break result;
@@ -513,7 +517,21 @@ impl Connection {
             last_insert_rowid: result.last_insert_rowid,
         })
     }
+
+    fn refuse_if_failed(&self) -> Result<(), Error> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(Error::new(
+                crate::proto::COMMIT_OUTCOME_UNKNOWN,
+                UncertainCommit.to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("database is draining after an uncertain commit")]
+struct UncertainCommit;
 
 fn parse_error(e: impl std::fmt::Display) -> Error {
     Error::new("SQL_PARSE_ERROR", e.to_string())
@@ -666,6 +684,9 @@ fn value_size(value: &hrana::Value) -> usize {
 }
 
 fn map_error(err: anyhow::Error) -> Error {
+    if err.downcast_ref::<UncertainCommit>().is_some() {
+        return Error::new(crate::proto::COMMIT_OUTCOME_UNKNOWN, err.to_string());
+    }
     let hrana::Error { message, code } = limebase::sql::hrana::sql_error(err);
     let mut error = Error::new(
         match code.as_str() {

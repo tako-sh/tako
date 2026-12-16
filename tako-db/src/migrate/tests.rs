@@ -208,6 +208,37 @@ fn late_migrations_run_with_a_warning() {
 }
 
 #[test]
+fn a_concurrently_recorded_migration_is_rechecked_under_the_write_transaction() {
+    let (_dir, path) = database();
+    let original = migration("0001_init.sql", "CREATE TABLE a (x);");
+    migrate_file(&path, "shop", &[original.clone()], false).unwrap();
+    let mut conn = Connection::open(&path, &config(&EngineConfig::default())).unwrap();
+    // A second runner whose history read predates another commit reaches
+    // apply_one with the migration still in its pending list. A different
+    // hash must fail instead of silently skipping the changed migration.
+    let error = apply_one(
+        &mut conn,
+        "shop",
+        &migration("0001_init.sql", "CREATE TABLE b (x);"),
+    )
+    .unwrap_err();
+    assert!(error.contains("changed after it was applied"), "{error}");
+    assert!(conn.is_autocommit(), "the failed check rolled back");
+    assert!(!tables(&path).contains(&"b".to_owned()));
+    // Same contents are already applied: a harmless no-op.
+    assert!(!apply_one(&mut conn, "shop", &original).unwrap());
+    // A genuinely pending migration still applies and records its hash.
+    assert!(
+        apply_one(
+            &mut conn,
+            "shop",
+            &migration("0002_next.sql", "CREATE TABLE b (x);"),
+        )
+        .unwrap()
+    );
+}
+
+#[test]
 fn apps_sharing_a_database_keep_separate_histories() {
     let (_dir, path) = database();
     migrate_file(

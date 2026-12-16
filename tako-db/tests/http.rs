@@ -876,14 +876,14 @@ async fn pipeline_responses_hold_the_hosts_buffer_budget_until_sent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_batch_stops_once_its_step_results_reach_the_response_limit() {
+async fn a_batch_whose_step_slots_cannot_fit_is_refused_before_it_mutates() {
     let h = harness(HostConfig {
         max_response_bytes: 8 * 1024,
         ..HostConfig::default()
     });
     pipeline(&h, Value::Null, vec![execute("CREATE TABLE t (x)")]).await;
-    // Every step's result is small, but together they outgrow the limit:
-    // the batch stops where they do, and later steps do not run.
+    // Every step's result is small, but the batch's fixed result slots alone
+    // outgrow the limit. The batch is refused before any step commits.
     let steps: Vec<Value> = (0..200)
         .map(|_| json!({"stmt": {"sql": "INSERT INTO t VALUES (1) RETURNING x AS a_long_column_name"}}))
         .collect();
@@ -894,21 +894,13 @@ async fn a_batch_stops_once_its_step_results_reach_the_response_limit() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let result = &body["results"][0]["response"]["result"];
-    let errors = result["step_errors"].as_array().unwrap();
-    assert_eq!(errors.len(), 200);
-    let stopped = errors
-        .iter()
-        .position(|error| !error.is_null())
-        .expect("a step reports the limit");
-    assert_eq!(errors[stopped]["code"], "RESPONSE_TOO_LARGE", "{body}");
-    assert!(stopped > 0 && stopped < 199, "stopped at step {stopped}");
-    assert!(result["step_results"][stopped + 1].is_null());
+    let result = &body["results"][0];
+    assert_eq!(result["type"], "error", "{body}");
+    assert_eq!(result["error"]["code"], "RESPONSE_TOO_LARGE", "{body}");
     let rows = pipeline(&h, Value::Null, vec![execute("SELECT count(*) FROM t")]).await;
     assert_eq!(
-        rows["results"][0]["response"]["result"]["rows"][0][0]["value"],
-        stopped.to_string(),
-        "the oversized RETURNING step rolled back and the remaining steps did not run"
+        rows["results"][0]["response"]["result"]["rows"][0][0]["value"], "0",
+        "no batch step ran"
     );
 }
 

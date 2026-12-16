@@ -297,6 +297,10 @@ pub struct DescribeParam {
     pub name: Option<String>,
 }
 
+/// In-band error code for a write whose commit may or may not have reached
+/// durable storage. Callers must not blindly retry or roll it back.
+pub const COMMIT_OUTCOME_UNKNOWN: &str = "COMMIT_OUTCOME_UNKNOWN";
+
 /// An in-band error: an SQL failure reported inside a `200 OK` response.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Error {
@@ -313,6 +317,12 @@ impl Error {
             code: code.to_owned(),
             extended_code: None,
         }
+    }
+
+    /// Whether a commit may have succeeded even though the statement failed
+    /// to report its outcome.
+    pub fn is_uncertain_commit(&self) -> bool {
+        self.code == COMMIT_OUTCOME_UNKNOWN
     }
 }
 

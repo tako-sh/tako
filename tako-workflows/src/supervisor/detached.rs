@@ -199,12 +199,13 @@ impl WorkerSupervisor {
             },
             self.spec.log_sink.clone(),
         );
+        let claimed_snapshot = state.health.claimed_snapshot(&lane.name);
         state.children.push(ChildEntry {
             process: Process::Container(worker),
             lane: lane.name.clone(),
             replica,
             spawned_at: Instant::now(),
-            claimed_snapshot: state.health.runs_claimed_total,
+            claimed_snapshot,
         });
         Ok(())
     }

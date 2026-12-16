@@ -308,11 +308,21 @@ impl HostedRunsDb {
             WHERE app = ?1 AND status = 'pending' AND run_at <= ?4
               AND name IN (SELECT value FROM json_each(?5))
             ORDER BY run_at, rowid LIMIT 1)";
-        let [_, _, steps, claimed] = split(self.client.batch(&[
+        let [_, _, _, steps, claimed] = split(self.client.batch(&[
             stmt(
                 format!(
                     "INSERT INTO tako_workflow_steps (app, run_id, name, result, completed_at)
                      SELECT app, run_id, step_name, 'null', ?4 FROM tako_workflow_event_waiters
+                     WHERE app = ?1 AND run_id = {candidate}
+                       AND expires_at IS NOT NULL AND expires_at <= ?4
+                     ON CONFLICT DO NOTHING"
+                ),
+                &args,
+            ),
+            stmt(
+                format!(
+                    "INSERT INTO tako_workflow_run_events (app, run_id, event_name)
+                     SELECT DISTINCT app, run_id, event_name FROM tako_workflow_event_waiters
                      WHERE app = ?1 AND run_id = {candidate}
                        AND expires_at IS NOT NULL AND expires_at <= ?4
                      ON CONFLICT DO NOTHING"
@@ -514,6 +524,7 @@ impl HostedRunsDb {
             "tako_workflow_steps",
             "tako_workflow_event_waiters",
             "tako_workflow_run_inbox",
+            "tako_workflow_run_events",
         ]
         .into_iter()
         .map(|table| {
@@ -639,6 +650,14 @@ impl HostedRunsDb {
                     "DELETE FROM tako_workflow_run_inbox
                      WHERE app = ?1 AND run_id = ?2 AND event_name = ?8 AND changes() = 1
                        AND (?6 IS NULL OR received_at <= ?6)",
+                    &args,
+                ),
+                // An on-time buffered signal was consumed: remember its event
+                // name independently of the step name it was saved under.
+                stmt(
+                    "INSERT INTO tako_workflow_run_events (app, run_id, event_name)
+                     SELECT ?1, ?2, ?8 WHERE changes() = 1
+                     ON CONFLICT DO NOTHING",
                     &args,
                 ),
             ],
@@ -793,13 +812,26 @@ impl HostedRunsDb {
             WHERE app = ?1 AND id = ?2 AND status IN ('pending', 'running'))";
         let waiting = "FROM tako_workflow_event_waiters
             WHERE app = ?1 AND run_id = ?2 AND event_name = ?3";
-        // The first value for a name wins, whether a step or a buffered signal.
+        // The first value for a name wins, whether a step, a consumed event
+        // (even one saved under a different step name), or a buffered signal.
         let held = "(EXISTS (SELECT 1 FROM tako_workflow_steps
                 WHERE app = ?1 AND run_id = ?2 AND name = ?3)
             OR EXISTS (SELECT 1 FROM tako_workflow_run_inbox
+                WHERE app = ?1 AND run_id = ?2 AND event_name = ?3)
+            OR EXISTS (SELECT 1 FROM tako_workflow_run_events
                 WHERE app = ?1 AND run_id = ?2 AND event_name = ?3))";
         let inbox = "FROM tako_workflow_run_inbox WHERE app = ?1 AND run_id = ?2";
-        let [_, _, buffered, _, _, delivered, state] = split(self.client.batch(&[
+        let [_, _, _, buffered, _, _, delivered, state] = split(self.client.batch(&[
+            // Any wait for this event (live or already expired) consumes the
+            // event name, whether this signal delivers or times it out.
+            stmt(
+                format!(
+                    "INSERT INTO tako_workflow_run_events (app, run_id, event_name)
+                     SELECT DISTINCT ?1, ?2, event_name {waiting} AND {live}
+                     ON CONFLICT DO NOTHING"
+                ),
+                &args,
+            ),
             // A wait past its deadline has timed out, even before its run is
             // claimed: it gets `null`, and this signal finds the name taken.
             stmt(
@@ -886,6 +918,17 @@ impl HostedRunsDb {
         let waiting = "FROM tako_workflow_event_waiters WHERE app = ?1 AND event_name = ?2";
         let expired = "expires_at IS NOT NULL AND expires_at <= ?4";
         let results = self.client.batch(&[
+            // Every waiter woken by this broadcast (or timed out by it)
+            // consumes the event name for its run, independently of its step
+            // name.
+            stmt(
+                format!(
+                    "INSERT INTO tako_workflow_run_events (app, run_id, event_name)
+                     SELECT DISTINCT app, run_id, event_name {waiting}
+                     ON CONFLICT DO NOTHING"
+                ),
+                &args,
+            ),
             // Waits past their deadline time out; see `signal_run`.
             stmt(
                 format!(

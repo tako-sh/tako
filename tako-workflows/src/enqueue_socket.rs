@@ -43,8 +43,8 @@ pub type HealthCheck = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// Fired whenever a worker successfully claims a run. Signals to the
 /// supervisor's crash-loop guard that the current process is making
-/// forward progress.
-pub type OnClaimed = Arc<dyn Fn() + Send + Sync>;
+/// forward progress. The argument is the claiming worker's ID.
+pub type OnClaimed = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Per-app handlers the internal socket needs to service one connection.
 #[derive(Clone)]
@@ -661,7 +661,7 @@ fn handle_command(
             // server may have reclaimed one of this process's expired leases.
             match limiter.claim(&db, &worker_id, &names, lease_ms) {
                 Ok(Some(run)) => {
-                    (on_claimed)();
+                    (on_claimed)(&worker_id);
                     Response::ok(run)
                 }
                 Ok(None) => Response::ok(serde_json::Value::Null),

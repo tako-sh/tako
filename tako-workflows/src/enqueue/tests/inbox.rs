@@ -136,6 +136,97 @@ fn the_first_value_for_a_name_wins() {
 }
 
 #[test]
+fn event_names_are_first_write_wins_even_when_step_names_differ() {
+    let store = HostedFixture::start();
+    let open = || store.open("app");
+    let db = open();
+    let id = enqueue(&db, "namespaces");
+    let run = claim(&db);
+    assert!(
+        !db.wait_for_event(&id, &run.worker_id, "approval-step", "approval-event", None)
+            .unwrap()
+    );
+    assert_eq!(
+        db.signal_run(&id, "approval-event", &payload("first"))
+            .unwrap(),
+        SignalRunStatus::Delivered
+    );
+    assert_eq!(
+        db.signal_run(&id, "approval-event", &payload("second"))
+            .unwrap(),
+        SignalRunStatus::Duplicate
+    );
+    let run = claim(&db);
+    assert_eq!(run.step_state["approval-step"], payload("first"));
+    assert_eq!(signals_total(&db, &id), 0);
+
+    // A buffered signal is also consumed under its event name.
+    let id = enqueue(&db, "buffered-namespaces");
+    assert_eq!(
+        db.signal_run(&id, "event-a", &payload("buffered")).unwrap(),
+        SignalRunStatus::Buffered
+    );
+    let run = claim(&db);
+    assert!(
+        db.wait_for_event(&id, &run.worker_id, "step-a", "event-a", None)
+            .unwrap()
+    );
+    assert_eq!(
+        db.signal_run(&id, "event-a", &payload("again")).unwrap(),
+        SignalRunStatus::Duplicate
+    );
+    assert_eq!(claim(&db).step_state["step-a"], payload("buffered"));
+    assert_eq!(signals_total(&db, &id), 0);
+}
+
+#[test]
+fn an_expired_wait_consumes_its_event_name_not_its_step_name() {
+    let store = HostedFixture::start();
+    let open = || store.open("app");
+    let db = open();
+    let id = enqueue(&db, "timeout-names");
+    let run = claim(&db);
+    db.wait_for_event(
+        &id,
+        &run.worker_id,
+        "timeout-step",
+        "timeout-event",
+        Some(now_ms() + 20),
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert_eq!(
+        db.signal_run(&id, "timeout-event", &payload("late"))
+            .unwrap(),
+        SignalRunStatus::Duplicate
+    );
+    assert_eq!(claim(&db).step_state["timeout-step"], Value::Null);
+    assert_eq!(signals_total(&db, &id), 0);
+}
+
+#[test]
+fn wait_for_event_validates_its_run_and_event_namespace() {
+    let store = HostedFixture::start();
+    let open = || store.open("app");
+    let db = open();
+    let id = enqueue(&db, "wait-names");
+    let run = claim(&db);
+    for (run_id, event_name) in [
+        ("", "approval"),
+        ("bad\0id", "approval"),
+        (id.as_str(), ""),
+        (id.as_str(), "__run:child"),
+        (id.as_str(), "bad\nname"),
+        (id.as_str(), &"n".repeat(256)),
+    ] {
+        let error = db
+            .wait_for_event(run_id, &run.worker_id, "step", event_name, None)
+            .unwrap_err();
+        assert_eq!(error.socket_code(), Some(ErrorCode::InvalidRequest));
+    }
+}
+
+#[test]
 fn finished_and_missing_runs_store_nothing() {
     let store = HostedFixture::start();
     let open = || store.open("app");
