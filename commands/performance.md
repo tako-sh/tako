@@ -97,7 +97,7 @@ The current memory workflow is a diagnostic, not this full acceptance suite.
    PR runs may check out a merge commit; record the actual measured checkout.
 4. Validate affected harness code and the candidate before measuring. The memory
    workflow runs `cargo test --locked -p tako-server proxy:: -j 4` before the
-   release build. Run affected Go tests, Python syntax checks, and shell checks
+   release build. Run affected Go tests, Bun/TypeScript checks, and shell checks
    when changing those parts.
 5. Confirm the resource limits and measurement boundaries. The memory workflow
    uses a disposable container with **2 CPUs of quota, 8 GiB RAM, and no swap**;
@@ -404,7 +404,7 @@ Controlled names such as `bench.test`, loopback addresses, generic container
 paths, public revisions, and Actions run URLs are appropriate. Provider names
 are fine without account or host identifiers.
 
-Validate what changed: affected Go tests/builds, shell syntax, Python syntax,
+Validate what changed: affected Go tests/builds, shell syntax, Bun/TypeScript checks,
 Rust tests for a candidate, and website build when website files change. Run
 `git diff --check` in each changed repository. Documentation-only edits need
 link/command review, not a new performance run. Let required hooks finish; do not
