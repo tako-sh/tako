@@ -18,8 +18,6 @@ set -eu
 #   TAKO_HTTP_PORT          public HTTP port for tako-server (default: 80)
 #   TAKO_HTTPS_PORT         public HTTPS port for tako-server (default: 443)
 #   TAKO_VPN_PROVIDER       native only (alias: TAKO_VPN; default: native)
-#   TAKO_MANAGEMENT_HOST    assigned native network IP to bind remote management on (optional)
-#                           if unset, installer reads applied native network state
 #   TAKO_SSH_PUBKEY         public key line to authorize for TAKO_USER (optional)
 #   TAKO_PAIRING_ENDPOINT   reachable pairing host:port (default: local route address and HTTPS port)
 #   TAKO_WIREGUARD_ENDPOINT advertised peer IP:UDP port (default: local route address on 51820)
@@ -55,7 +53,6 @@ TAKO_HOME="${TAKO_HOME:-/opt/tako}"
 TAKO_SOCKET="${TAKO_SOCKET:-/var/run/tako/tako.sock}"
 TAKO_HTTP_PORT="${TAKO_HTTP_PORT:-}"
 TAKO_HTTPS_PORT="${TAKO_HTTPS_PORT:-}"
-TAKO_MANAGEMENT_HOST="${TAKO_MANAGEMENT_HOST:-}"
 TAKO_VPN="${TAKO_VPN_PROVIDER:-${TAKO_VPN:-}}"
 TAKO_DOWNLOAD_BASE_URL="${TAKO_DOWNLOAD_BASE_URL:-}"
 TAKO_ALLOW_INSECURE_DOWNLOAD_BASE="${TAKO_ALLOW_INSECURE_DOWNLOAD_BASE:-}"
@@ -63,7 +60,6 @@ TAKO_REPO_OWNER="${TAKO_REPO_OWNER:-tako-sh}"
 TAKO_REPO_NAME="${TAKO_REPO_NAME:-tako}"
 TAKO_RELEASE_TAG="${TAKO_RELEASE_TAG:-latest}"
 TAKO_RESTART_SERVICE="${TAKO_RESTART_SERVICE:-1}"
-TAKO_MANAGEMENT_ARGS=""
 TAKO_NETWORK_UNIT_ARGS=""
 TAKO_PUBLIC_PORT_ARGS=""
 TAKO_SERVER_INSTALL_REFRESH_HELPER="/usr/local/bin/tako-server-install-refresh"
@@ -189,6 +185,3 @@ is_enabled() {
       ;;
   esac
 }
-
-# Shared by installation and the root-owned recovery helper. Accept only an
-# address reported by the selected local agent, never an arbitrary private IP.

@@ -28,9 +28,7 @@ install_oci_runtime() {
   if [ "$TAKO_REGISTRY_PULLS" = 1 ] && ! need_cmd /usr/bin/skopeo; then
     set -- "$@" skopeo
   fi
-  for helper in crun slirp4netns; do
-    if ! need_cmd "$helper"; then set -- "$@" "$helper"; fi
-  done
+  if ! need_cmd slirp4netns; then set -- "$@" slirp4netns; fi
   if ! need_cmd /usr/bin/bwrap; then set -- "$@" bubblewrap; fi
   if ! need_cmd /usr/bin/unshare || ! need_cmd runuser; then
     set -- "$@" util-linux
@@ -56,7 +54,7 @@ install_oci_runtime() {
     echo "error: registry pulls require /usr/bin/skopeo" >&2
     exit 1
   fi
-  for dependency in crun slirp4netns /usr/bin/bwrap newuidmap newgidmap /usr/bin/unshare runuser; do
+  for dependency in slirp4netns /usr/bin/bwrap newuidmap newgidmap /usr/bin/unshare runuser; do
     need_cmd "$dependency" || { echo "error: missing rootless runtime dependency: $dependency" >&2; exit 1; }
   done
   # Older helpers lack nftables isolation. Check before replacing the proxy.

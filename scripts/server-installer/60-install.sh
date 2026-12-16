@@ -185,9 +185,6 @@ if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; t
       if systemctl is-active --quiet "$unit.service"; then printf '%s\n' "$unit" >> "$backup.active"; fi
     done
     mv -f "$backup.new" "$backup"
-    # The old supervisor cannot adopt a Rust bundle. Keep creating crun
-    # bundles until cleanup-upgrade commits the first runtime migration.
-    if [ ! -f usr/local/bin/tako-run ]; then : > "${backup%.tar}.crun"; fi
   )
 fi
 
@@ -213,14 +210,13 @@ chmod 0700 "$socket_dir"
 echo "OK prepared data and socket directories"
 
 install_native_network
-configure_management_http
 
 validate_ssh_pubkey
 
 # Install authorized_keys for SSH and remote management (optional).
 if [ -n "${TAKO_SSH_PUBKEY:-}" ]; then
   printf '%s' "$TAKO_SSH_PUBKEY" | /usr/local/libexec/tako/tako-network-helper --enroll
-  echo 'OK enrolled SSH and management key; existing keys retained'
+  echo 'OK enrolled SSH key; existing keys retained'
 else
   echo 'No new SSH key supplied; existing SSH and management keys retained'
 fi

@@ -106,7 +106,7 @@ case "$action" in
     [ "$#" -eq 1 ] || { echo "error: expected one maintenance action" >&2; exit 1; }
     ;;
   configure)
-    [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || { echo "error: configure requires HTTP and HTTPS ports, a VPN provider, and an optional VPN IP" >&2; exit 1; }
+    [ "$#" -eq 4 ] || { echo "error: configure requires HTTP and HTTPS ports and a VPN provider" >&2; exit 1; }
     case "$4" in
       native) ;;
       *) echo "error: only native Tako networking is supported" >&2; exit 1 ;;
@@ -201,42 +201,21 @@ case "$action" in
           systemctl try-restart "$unit.service" || failed=1
         fi
       done
-      if [ -f "${backup%.tar}.crun" ]; then
-        # Only retire the first helper after the legacy controller has
-        # returned. Preserve the rollback files if recovery needs a retry.
-        [ "$failed" = 0 ] || exit "$failed"
-        rm -f /usr/local/bin/tako-run "${backup%.tar}.crun"
+      if [ "$failed" = 0 ]; then
+        rm -f "$backup" "$backup.active"
       fi
-      rm -f "$backup" "$backup.active"
       exit "$failed"
     fi
     exit 0
     ;;
   cleanup-upgrade)
-    rm -f /usr/local/bin/tako-server.prev "$backup" "$backup.active" "${backup%.tar}.crun"
+    rm -f /usr/local/bin/tako-server.prev "$backup" "$backup.active"
     exit 0
     ;;
   configure)
     [ "$saved_vpn" = native ] && [ "$saved_vpn" = "$4" ] || { echo "error: server uses $saved_vpn; reinstall as administrator to change its VPN provider" >&2; exit 1; }
-    management_host="$(/usr/local/libexec/tako/tako-network-helper --native-address "${5:-}")" || {
-      echo "error: connect this server to $saved_vpn before starting tako-server" >&2; exit 1;
-    }
-    # The helper validates the assigned ULA. Keep its output safe for sed
-    # even if the installed helper is stale or prints an extra diagnostic.
-    case "$management_host" in
-      *[!0-9a-f:]*) exit 1 ;;
-      fc??:*|fd??:*) ;;
-      *) exit 1 ;;
-    esac
     for service_file in /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service; do
       [ -f "$service_file" ] || continue
-      if [ "$service_file" != /etc/systemd/system/tako-server-standby.service ]; then
-        if grep -q -- '--management-host ' "$service_file"; then
-          sed -i "s/--management-host [^ ]*/--management-host $management_host/" "$service_file"
-        else
-          sed -i "s/--https-port [0-9][0-9]*/& --management-host $management_host/" "$service_file"
-        fi
-      fi
       sed -i "s/--http-port [0-9][0-9]*/--http-port $2/g; s/--https-port [0-9][0-9]*/--https-port $3/g" "$service_file"
     done
     if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi

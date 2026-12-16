@@ -26,27 +26,5 @@ systemctl daemon-reload
 backend() {
   runuser -u "$TAKO_USER" -- env XDG_RUNTIME_DIR="/run/user/$tako_uid" /usr/local/bin/tako-server runtime-ctl backend
 }
-# Exercise the upgrade path on a live namespace owner without delegation.
-if [ "${5:-}" = legacy-anchor ]; then
-  unit=/etc/systemd/user/tako-runtime-anchor.service
-  as_runner() {
-    runuser -u "$TAKO_USER" -- env XDG_RUNTIME_DIR="/run/user/$tako_uid" \
-      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$tako_uid/bus" systemctl --user "$@"
-  }
-  sed -i '/^Delegate/d' "$unit"
-  as_runner daemon-reload
-  as_runner start tako-runtime-anchor.service
-  anchor_pid=$(as_runner show -p MainPID --value tako-runtime-anchor.service)
-  grep -q '/tako-runtime-anchor.service$' "/proc/$anchor_pid/cgroup"
-  install_systemd_runtime_units
-  systemctl daemon-reload
-  : > /usr/local/libexec/tako/upgrade.prev.crun
-fi
 systemctl start tako-runtime-ready.service
-if [ "${5:-}" = legacy-anchor ]; then
-  test "$anchor_pid" = "$(as_runner show -p MainPID --value tako-runtime-anchor.service)"
-  grep -q '/tako-runtime-anchor.service/driver$' "/proc/$anchor_pid/cgroup"
-  test "$(backend)" = crun
-  unlink /usr/local/libexec/tako/upgrade.prev.crun
-fi
 test "$(backend)" = tako-run

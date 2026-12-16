@@ -4,14 +4,6 @@ if is_enabled "$TAKO_RESTART_SERVICE" && [ "$SERVICE_MANAGER" = "none" ]; then
   exit 1
 fi
 
-# An old installation can own live containers and volumes outside the data
-# directory. Never replace its executable, units, or rollback state in place.
-if [ -e /etc/systemd/system/tako-podman-runtime.service ] ||
-   [ -L /etc/systemd/system/tako-podman-runtime.service ]; then
-  echo "error: this server uses Podman. Migrate its applications, named volumes and rollback history before installing the OCI runtime." >&2
-  exit 1
-fi
-
 if [ -z "$TAKO_VPN" ] && [ -r /usr/local/libexec/tako/vpn-provider ]; then
   IFS= read -r TAKO_VPN < /usr/local/libexec/tako/vpn-provider
 fi
