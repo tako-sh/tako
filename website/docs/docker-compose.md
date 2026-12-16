@@ -209,7 +209,7 @@ Use named volumes for persistent data. The project identity is stable for one ap
 
 Networks, volumes, configs, and secrets are scoped to the app/environment. Tako isolates project bridges from other managed projects. External resources and custom resource names are rejected in production. The runtime creates project-scoped bridges and local named volumes. Driver options and custom IPAM settings are unsupported. Use service names and aliases for discovery.
 
-Named volumes survive deployment, stop/start, rollback, and app deletion. Back them up separately. The runtime has a separate volume store from Docker and Podman. When [moving to the new runtime](/deployment/#upgrade-an-existing-application), quiesce writes, export data with the service's backup tooling, restore into the new volume and verify ownership and data before switching traffic.
+Named volumes survive deployment, stop/start, rollback, and app deletion. Back them up separately. The runtime has a separate volume store from Docker. Legacy Podman installations are not migrated; quiesce writes, export data with the service's backup tooling, restore into a fresh installation and verify ownership and data before switching traffic.
 
 ## Updates and recovery
 
