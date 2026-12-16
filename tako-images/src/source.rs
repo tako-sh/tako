@@ -43,6 +43,10 @@ pub(crate) fn parse_source(source: &str) -> Result<ImageSource, ImageError> {
         ));
     }
 
+    Ok(ImageSource::RemoteUrl(parse_remote_url(source)?.into()))
+}
+
+pub(crate) fn parse_remote_url(source: &str) -> Result<Url, ImageError> {
     let url = Url::parse(source).map_err(|_| ImageError::InvalidSource)?;
     match url.scheme() {
         "http" | "https" => {}
@@ -58,7 +62,7 @@ pub(crate) fn parse_source(source: &str) -> Result<ImageSource, ImageError> {
         return Err(ImageError::InvalidSource);
     }
 
-    Ok(ImageSource::RemoteUrl(url.to_string()))
+    Ok(url)
 }
 
 pub(crate) fn validate_public_source_allowed(

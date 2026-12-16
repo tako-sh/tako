@@ -220,21 +220,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn errors_when_line_exceeds_limit() {
-        let (a, b) = tokio::io::duplex(1024 * 1024);
-        let (mut _ar, mut aw) = tokio::io::split(a);
-        let (mut br, _bw) = tokio::io::split(b);
-        let mut br = BufReader::new(&mut br);
-
-        // Write a line bigger than our limit.
-        let big = "a".repeat(33);
-        aw.write_all(big.as_bytes()).await.unwrap();
-        aw.write_all(b"\n").await.unwrap();
-
-        let err = read_json_line_with_limit::<_, serde_json::Value>(&mut br, 32)
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    async fn line_limit_counts_newline_and_accepts_a_final_value_at_eof() {
+        for capacity in [1, 8] {
+            let mut reader = BufReader::with_capacity(capacity, &b"1\n22"[..]);
+            for value in [Some(1), Some(22), None] {
+                assert_eq!(
+                    read_json_line_with_limit::<_, u8>(&mut reader, 2)
+                        .await
+                        .unwrap(),
+                    value
+                );
+            }
+            let mut reader = BufReader::with_capacity(capacity, &b"22\n"[..]);
+            let err = read_json_line_with_limit::<_, u8>(&mut reader, 2)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
     }
 
     #[tokio::test]

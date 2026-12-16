@@ -1,18 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import ts from "typescript";
+import { testTypes } from "./typecheck";
 import { stringifyStoreSnapshot } from "../src/stores/json";
 import { defineStore } from "../src/stores/define";
 import { setChannelSocketPublisher } from "../src/channels";
 
-test("Store client inference describes serialized JSON rather than backend instances", () => {
-  const sdkRoot = resolve(import.meta.dir, "..");
-  const directory = mkdtempSync(join(sdkRoot, ".tmp-store-json-"));
-  const filename = join(directory, "types.ts");
-  writeFileSync(
-    filename,
-    `
+testTypes(
+  "Store client inference describes serialized JSON values",
+  `
     import type { Jsonify, StoreJsonValue } from "../src/stores/json";
     import { defineStore, type InferStore } from "../src/index";
     type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
@@ -43,33 +37,7 @@ test("Store client inference describes serialized JSON rather than backend insta
     export const untyped = defineStore("untyped", { load:():unknown => null });
     export type Untyped = Assert<Equal<InferStore<typeof untyped>["data"], StoreJsonValue>>;
   `,
-  );
-  try {
-    const configPath = ts.findConfigFile(sdkRoot, ts.sys.fileExists, "tsconfig.json");
-    if (!configPath) throw new Error("Missing SDK tsconfig");
-    const config = ts.readConfigFile(configPath, ts.sys.readFile);
-    if (config.error)
-      throw new Error(ts.flattenDiagnosticMessageText(config.error.messageText, "\n"));
-    const parsed = ts.parseJsonConfigFileContent(
-      config.config,
-      ts.sys,
-      sdkRoot,
-      { noEmit: true },
-      configPath,
-    );
-    const program = ts.createProgram([filename], parsed.options);
-    const diagnostics = ts.getPreEmitDiagnostics(program);
-    expect(
-      ts.formatDiagnosticsWithColorAndContext(diagnostics, {
-        getCanonicalFileName: (file) => file,
-        getCurrentDirectory: () => sdkRoot,
-        getNewLine: () => "\n",
-      }),
-    ).toBe("");
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
+);
 
 test("Store snapshots follow native JSON dates, omission, array nulls, and toJSON semantics", () => {
   let calls = 0;

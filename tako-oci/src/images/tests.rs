@@ -206,29 +206,47 @@ async fn tako_run_lifecycle() {
         allocated_bytes: 0,
         _lease: Arc::new(File::open(lower).unwrap()),
     };
-    let flags = [
-        "--name=fixture",
-        "--hostname=managed",
-        "--label=sh.tako.compose.project=app",
-        "--mount=type=volume,source=app_cache,target=/cache",
-        "--tmpfs=/run:rw,noexec,mode=755,size=1m",
-        "--secret=resource0,type=mount,target=/run/tako-bootstrap.json,mode=0400",
-        "--memory=128m",
-        "--memory-swap=128m",
-        "--memory-reservation=1m",
-        "--cpus=1",
-        "--pids-limit=32",
-        "--ulimit=nofile=1024:1024",
-        "--read-only",
-        "--",
-        "fixture",
-    ]
-    .map(str::to_string);
-    let spec = spec::parse(
-        &flags,
-        &[("__TAKO_OCI_SECRET_resource0".into(), "token".into())],
-    )
-    .unwrap();
+    use crate::service::{Limits, Mount, Secret, Service};
+    let mut service = Service::new("fixture", Some("fixture"));
+    service.hostname = Some("managed".into());
+    service
+        .labels
+        .push(("sh.tako.compose.project".into(), "app".into()));
+    service.mounts = vec![
+        Mount::Volume {
+            source: "app_cache".into(),
+            target: "/cache".into(),
+            read_only: false,
+            nocopy: false,
+        },
+        Mount::Tmpfs {
+            target: "/run".into(),
+            size: Some("1m".into()),
+            mode: Some(0o755),
+            noexec: true,
+            read_only: false,
+            uid: None,
+            gid: None,
+        },
+    ];
+    service.secrets.push(Secret {
+        target: "/run/tako-bootstrap.json".into(),
+        value: "token".into(),
+        uid: 0,
+        gid: 0,
+        mode: 0o400,
+    });
+    service.limits = Limits {
+        memory: Some("128m".into()),
+        swap: Some("128m".into()),
+        memory_reservation: Some("1m".into()),
+        cpus: Some("1".into()),
+        pids: Some("32".into()),
+        nofile: Some(1024),
+        ..Default::default()
+    };
+    service.read_only = true;
+    let spec = spec::Spec::try_from(service).unwrap();
     spec::prepare(&spec, &id, &bundle, &image, &network).unwrap();
     let task = Task::new(bundle.clone(), id.clone(), false, None).unwrap();
     let data = crate::volume_root().join("app_cache/_data");

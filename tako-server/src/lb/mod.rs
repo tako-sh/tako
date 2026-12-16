@@ -381,8 +381,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn perf_smoke_get_backend_hot_path() {
-        use std::time::{Duration, Instant};
+    #[ignore = "serial load balancer benchmark, see BENCHMARKS.md"]
+    async fn benchmark_get_backend() {
+        use std::time::Instant;
 
         let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
         let lb = LoadBalancer::new(manager.clone());
@@ -398,16 +399,17 @@ mod tests {
             app.set_instance_state(&instance, InstanceState::Healthy);
         }
 
+        const LOOKUPS: u32 = 1_000_000;
         let start = Instant::now();
-        for _ in 0..5_000 {
-            let _backend = lb.get_backend("test-app").expect("backend should exist");
+        for _ in 0..LOOKUPS {
+            std::hint::black_box(lb.get_backend("test-app").expect("backend should exist"));
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "get_backend perf smoke threshold exceeded: {:?}",
-            start.elapsed()
+        eprintln!(
+            "mean lookup time for 8 healthy backends: {:?}",
+            start.elapsed() / LOOKUPS
         );
     }
+
     #[test]
     fn compose_app_pools_never_mix_services_or_fall_back_to_a_sibling() {
         let dir = tempfile::tempdir().unwrap();

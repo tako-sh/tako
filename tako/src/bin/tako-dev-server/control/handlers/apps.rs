@@ -501,7 +501,6 @@ async fn ensure_workflow_runtime(
         log_sink,
         isolation: None,
         external: false,
-        container: false,
     };
     if let Err(e) = workflows.ensure(&app, workflow_retention_ms, spec).await {
         tracing::warn!(

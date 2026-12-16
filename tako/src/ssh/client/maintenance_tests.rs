@@ -2,8 +2,8 @@ use super::tako::INSTALL_SERVER_SCRIPT;
 
 fn helper_body(name: &str) -> &str {
     INSTALL_SERVER_SCRIPT
-        .split_once(&format!("cat > \"$helper_dir/{name}\" <<'EOF'\n"))
-        .unwrap()
+        .split_once(&format!("cat > \"$helper_dir/{name}.new\" <<'EOF'\n"))
+        .unwrap_or_else(|| panic!("missing staged {name} helper"))
         .1
         .split_once("\nEOF")
         .unwrap()
@@ -195,7 +195,7 @@ fn check_configure_helper(
 fn refresh_helper_binds_download_to_verified_hash_before_installing() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let settings = root.join("settings");
+    let settings = root.join("install-settings");
     std::fs::write(
         &settings,
         "custom-user\n/srv/custom-tako\n/run/custom-tako/server.sock\n",
@@ -205,6 +205,13 @@ fn refresh_helper_binds_download_to_verified_hash_before_installing() {
     std::fs::write(&vpn_provider, "native\n").unwrap();
     let binary = root.join("tako-server");
     std::fs::write(&binary, "old binary").unwrap();
+    let backups = [
+        root.join("upgrade.prev.tar"),
+        root.join("upgrade.prev.tar.active"),
+    ];
+    for backup in &backups {
+        std::fs::write(backup, "previous upgrade").unwrap();
+    }
     let archive = root.join("payload");
     let installer = root.join("installer");
     let installed = root.join("installed");
@@ -225,14 +232,7 @@ fn refresh_helper_binds_download_to_verified_hash_before_installing() {
         ),
     );
     let command = helper_body("refresh")
-        .replace(
-            "/usr/local/libexec/tako/vpn-provider",
-            vpn_provider.to_str().unwrap(),
-        )
-        .replace(
-            "/usr/local/libexec/tako/install-settings",
-            settings.to_str().unwrap(),
-        )
+        .replace("/usr/local/libexec/tako", root.to_str().unwrap())
         .replace("/usr/local/bin/tako-server", binary.to_str().unwrap());
     let path = std::env::join_paths(
         std::iter::once(root.to_owned())
@@ -265,6 +265,9 @@ fn refresh_helper_binds_download_to_verified_hash_before_installing() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(installed.exists(), succeeds);
+        for backup in &backups {
+            assert_eq!(backup.exists(), !succeeds, "{}", backup.display());
+        }
     }
     assert_eq!(std::fs::read(binary).unwrap(), payload);
     assert!(

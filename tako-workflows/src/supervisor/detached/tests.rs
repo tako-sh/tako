@@ -7,16 +7,14 @@ use tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV;
 fn spec(token: &str, secret: &str) -> WorkerSpec {
     let mut spec = WorkerSpec::external("shop/prod", "v1");
     spec.external = false;
-    spec.container = true;
-    spec.command = [
-        "--label=sh.tako.managed=true",
-        "--",
-        "example/image:1",
-        "./worker",
-    ]
-    .into_iter()
-    .map(OsString::from)
-    .collect();
+    let mut service = Service::new("example/image:1", None);
+    service.program.command.push("./worker".into());
+    spec.lanes = vec![WorkerLane {
+        name: "default".into(),
+        workers: 1,
+        concurrency: spec.concurrency,
+        command: Some(WorkerCommand::Container(Arc::new(service))),
+    }];
     spec.workers = 1;
     spec.env.insert(
         TAKO_BOOTSTRAP_DATA_ENV.into(),
@@ -49,7 +47,13 @@ fn replica_identity_tracks_generation_and_bindings_but_not_the_launch_token() {
         original,
         Generation::new(&old, Path::new("/other"), Some(1)).labels("default", 0)
     );
-    fresh.command.push("--other".into());
+    let Some(WorkerCommand::Container(service)) = &mut fresh.lanes[0].command else {
+        unreachable!()
+    };
+    Arc::make_mut(service)
+        .program
+        .command
+        .push("--other".into());
     assert_ne!(original, identity(&fresh, 1));
     let rendered = serde_json::to_string(&original).unwrap();
     assert!(!rendered.contains("secret") && !rendered.contains("token"));

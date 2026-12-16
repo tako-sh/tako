@@ -98,8 +98,12 @@ pub(super) fn resources(spec: &Spec) -> Result<Value, String> {
     Ok(resources)
 }
 
+pub(super) fn oom_score(spec: &Spec) -> Result<Option<i64>, String> {
+    number(spec, "oom-score-adj", -1000, 1000)
+}
+
 pub(super) fn apply(process: &mut Value, spec: &Spec) -> Result<(), String> {
-    if let Some(score) = number(spec, "oom-score-adj", -1000, 1000)? {
+    if let Some(score) = oom_score(spec)? {
         process["oomScoreAdj"] = score.into()
     }
     if let Some(nofile) = spec.option("ulimit") {

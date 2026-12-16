@@ -5,21 +5,21 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-async-trait = "0.1"
+async-trait.workspace = true
 getrandom = "0.4"
 base64 = "0.23"
 bytes = "1"
 sha1 = "0.11"
-sha2 = "0.11"
+sha2.workspace = true
 subtle = "2.6"
-pingora-core = { version = "0.9", default-features = false, features = ["openssl"] }
-pingora-proxy = { version = "0.9", default-features = false, features = ["openssl"] }
-pingora-http = "0.9"
+pingora-core.workspace = true
+pingora-proxy.workspace = true
+pingora-http.workspace = true
 jsonschema = { version = "0.63.0", default-features = false }
 parking_lot = "0.13"
 percent-encoding = "2.3"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "blocking"] }
-serde = { version = "1.0", features = ["derive"] }
+serde.workspace = true
 # Publish params arrive as JSON numbers and subscribe params as query text;
 # both must parse to the same f64 or they select different streams.
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
@@ -27,10 +27,10 @@ tako-core = { path = "../tako-core" }
 tako-db = { path = "../tako-db", features = ["client"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
-tracing = "0.1"
+tracing.workspace = true
 
 [dev-dependencies]
 tako-db = { path = "../tako-db", features = ["testing"] }
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
-tempfile = "=3.27.0"
+tempfile.workspace = true

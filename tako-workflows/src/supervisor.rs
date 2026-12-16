@@ -35,6 +35,12 @@ const UNHEALTHY_COOLDOWN: Duration = Duration::from_secs(5);
 /// [`WorkerSpec::log_sink`] is set. `is_stderr` is `true` for stderr.
 pub type WorkerLogSink = Arc<dyn Fn(&str, bool) + Send + Sync>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerCommand {
+    Process(Vec<OsString>),
+    Container(Arc<tako_compose::Service>),
+}
+
 /// One named worker group. Empty `WorkerSpec.lanes` means a single
 /// `"default"` lane that uses `workers` / `concurrency`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +48,7 @@ pub struct WorkerLane {
     pub name: String,
     pub workers: u32,
     pub concurrency: u32,
-    pub command: Option<Vec<OsString>>,
+    pub command: Option<WorkerCommand>,
 }
 
 /// Static configuration for a single app's workers.
@@ -88,11 +94,15 @@ pub struct WorkerSpec {
     /// Workers run outside Tako, such as always-on Compose services. The
     /// supervisor never spawns them; they claim work through the socket.
     pub external: bool,
-    /// Run detached workers with release-scoped identities under OCI runtime.
-    pub container: bool,
 }
 
 impl WorkerSpec {
+    fn detached(&self) -> bool {
+        self.lanes
+            .iter()
+            .any(|lane| matches!(lane.command, Some(WorkerCommand::Container(_))))
+    }
+
     /// A runtime whose workers Tako never spawns. `build` is the release the
     /// workers run, which alone may register schedules.
     pub fn external(app: &str, build: &str) -> Self {
@@ -113,7 +123,6 @@ impl WorkerSpec {
             isolation: None,
             lanes: Vec::new(),
             external: true,
-            container: false,
         }
     }
 
@@ -548,19 +557,22 @@ impl WorkerSupervisor {
         state: &mut State,
         lane: &WorkerLane,
     ) -> Result<(), SupervisorError> {
-        let command = lane.command.as_ref().unwrap_or(&self.spec.command);
-        if self.spec.container {
-            let slot = (0..lane.workers.max(1)).find(|replica| {
-                !state
-                    .children
-                    .iter()
-                    .any(|child| child.lane == lane.name && child.replica == *replica)
-            });
-            if let Some(replica) = slot {
-                self.monitor_worker(state, lane, replica, None)?;
+        let command = match &lane.command {
+            Some(WorkerCommand::Process(command)) => command,
+            None => &self.spec.command,
+            Some(WorkerCommand::Container(_)) => {
+                let slot = (0..lane.workers.max(1)).find(|replica| {
+                    !state
+                        .children
+                        .iter()
+                        .any(|child| child.lane == lane.name && child.replica == *replica)
+                });
+                if let Some(replica) = slot {
+                    self.monitor_worker(state, lane, replica, None)?;
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
+        };
         let (program, args) = command.split_first().ok_or(SupervisorError::EmptyCommand)?;
         let mut cmd = {
             let mut cmd = Command::new(program);

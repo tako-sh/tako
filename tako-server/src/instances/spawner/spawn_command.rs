@@ -57,19 +57,6 @@ pub(super) fn build_container_env(
     env
 }
 
-#[cfg(test)]
-pub(super) fn app_child_parent_death_signal() -> Option<i32> {
-    #[cfg(target_os = "linux")]
-    {
-        Some(libc::SIGTERM)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
 /// Create the bootstrap pipe on fd 3: the child reads a JSON envelope
 /// `{"token": ..., "secrets": {...}, "storages": {...}, "databases": {...}}`
 /// and closes the fd.

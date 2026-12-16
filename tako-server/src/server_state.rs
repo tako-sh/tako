@@ -7,7 +7,7 @@ pub(crate) use certificates::ssl_binding_needs_cloudflare_token;
 pub(crate) use startup::native_channel_client;
 pub(crate) use workflows::WorkflowBindings;
 
-use crate::container_runtime::{build_container_role_args, build_container_run_env, release_image};
+use crate::container_runtime::{build_container_run_env, release_image, role_service};
 use crate::instances::{AppManager, clamp_instances_to_limit};
 use crate::lb::LoadBalancer;
 use crate::release::{apply_release_runtime_to_config, release_app_path};

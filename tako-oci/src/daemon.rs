@@ -237,16 +237,10 @@ impl Runtime {
         Ok(())
     }
 
-    async fn create(
-        &self,
-        args: Vec<String>,
-        env: Vec<(String, String)>,
-        job: bool,
-    ) -> Result<String> {
-        let spec = spec::parse(&args, &env)?;
-        if spec.name.is_empty()
-            || spec.labels.get("sh.tako.managed").map(String::as_str) != Some("true")
-        {
+    async fn create(&self, service: crate::service::Service) -> Result<String> {
+        let job = service.job;
+        let spec = spec::Spec::try_from(service)?;
+        if spec.labels.get("sh.tako.managed").map(String::as_str) != Some("true") {
             return Err("Unmanaged container request".into());
         }
         let image = images::resolve(&spec.image)?;
@@ -412,9 +406,9 @@ impl Runtime {
             }
         }
         match request {
-            Request::Check => (),
-            Request::Create { args, env, job } => {
-                return self.create(args, env, job).await.map(Value::String);
+            Request::CheckService => (),
+            Request::Create(service) => {
+                return self.create(*service).await.map(Value::String);
             }
             Request::Start(id) => self.task(&id)?.start().await?,
             Request::Wait(id) => return self.task(&id)?.task.wait().await.map(Value::from),

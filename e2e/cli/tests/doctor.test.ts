@@ -7,7 +7,7 @@
  */
 
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import { TakoTerminal, run } from "../helpers/terminal";
+import { run } from "../helpers/terminal";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -60,83 +60,20 @@ describe("tako doctor", () => {
     expect(screen).toContain("not running");
   });
 
-  test("section headings are bold", async () => {
+  test("styles headings, hints and warning statuses", async () => {
     const { term } = await run(["doctor"], {
       cwd: tempDir,
       env: { HOME: tempDir, TAKO_HOME: takoHome },
     });
 
-    const pathsRow = findRowContaining(term, "Paths");
-    expect(pathsRow).not.toBeNull();
-
-    if (pathsRow !== null) {
-      const col = findCharInRow(term, pathsRow, "P");
-      if (col !== null) {
-        const cell = term.cell(pathsRow, col);
-        expect(cell).not.toBeNull();
-        expect(cell!.isBold).toBe(true);
-      }
-    }
-  });
-
-  test("hint lines are dimmed", async () => {
-    const { term } = await run(["doctor"], {
-      cwd: tempDir,
-      env: { HOME: tempDir, TAKO_HOME: takoHome },
-    });
-
-    // Hints under Config/Data like "Directory where Tako stores..."
-    const hintRow = findRowContaining(term, "Directory where Tako stores");
-
-    if (hintRow !== null) {
-      const col = findNonSpaceCol(term, hintRow);
-      if (col !== null) {
-        const cell = term.cell(hintRow, col);
-        expect(cell).not.toBeNull();
-        expect(cell!.isDim).toBe(true);
-      }
-    }
-  });
-
-  test("status 'not created' has warning color", async () => {
-    const { term } = await run(["doctor"], {
-      cwd: tempDir,
-      env: { HOME: tempDir, TAKO_HOME: takoHome },
-    });
-
-    const row = findRowContaining(term, "not created");
-    expect(row).not.toBeNull();
-
-    if (row !== null) {
-      const col = findSubstringCol(term, row, "not");
-      if (col !== null) {
-        const rgb = term.fgRgb(row, col);
-        expect(rgb).not.toBeNull();
-        // BRAND_AMBER = (234, 211, 156)
-        expect(rgb![0]).toBeGreaterThan(200); // R
-        expect(rgb![1]).toBeGreaterThan(180); // G
-        expect(rgb![2]).toBeGreaterThan(120); // B
-      }
-    }
-  });
-
-  test("status 'not running' has warning color", async () => {
-    const { term } = await run(["doctor"], {
-      cwd: tempDir,
-      env: { HOME: tempDir, TAKO_HOME: takoHome },
-    });
-
-    const row = findRowContaining(term, "not running");
-    expect(row).not.toBeNull();
-
-    if (row !== null) {
-      const col = findSubstringCol(term, row, "not");
-      if (col !== null) {
-        const rgb = term.fgRgb(row, col);
-        expect(rgb).not.toBeNull();
-        // BRAND_AMBER
-        expect(rgb![0]).toBeGreaterThan(200);
-      }
+    expect(term.cell(...term.locate("Paths"))?.isBold).toBe(true);
+    expect(term.cell(...term.locate("Directory where Tako stores"))?.isDim).toBe(true);
+    for (const status of ["not created", "not running"]) {
+      const rgb = term.fgRgb(...term.locate(status));
+      expect(rgb).not.toBeNull();
+      expect(rgb![0]).toBeGreaterThan(200);
+      expect(rgb![1]).toBeGreaterThan(180);
+      expect(rgb![2]).toBeGreaterThan(120);
     }
   });
 });
@@ -201,35 +138,3 @@ describe("tako doctor --ci", () => {
     expect(raw).not.toMatch(/\x1b\[38;2;\d+;\d+;\d+m/);
   });
 });
-
-// ── Helpers ─────────────────────────────────────────────────────────
-
-function findRowContaining(term: TakoTerminal, text: string): number | null {
-  const totalRows = term.terminal.buffer.active.length;
-  for (let y = 0; y < totalRows; y++) {
-    if (term.row(y).includes(text)) return y;
-  }
-  return null;
-}
-
-function findCharInRow(term: TakoTerminal, row: number, char: string): number | null {
-  for (let x = 0; x < 80; x++) {
-    const c = term.cell(row, x);
-    if (c && c.char === char) return x;
-  }
-  return null;
-}
-
-function findNonSpaceCol(term: TakoTerminal, row: number): number | null {
-  for (let x = 0; x < 80; x++) {
-    const c = term.cell(row, x);
-    if (c && c.char.trim() !== "") return x;
-  }
-  return null;
-}
-
-function findSubstringCol(term: TakoTerminal, row: number, text: string): number | null {
-  const rowText = term.row(row, false);
-  const idx = rowText.indexOf(text);
-  return idx >= 0 ? idx : null;
-}

@@ -189,9 +189,15 @@ server.serve_forever()
         predecessor.id
     );
     assert_eq!(app.version(), "v1");
+    let expected =
+        tako_core::compute_secrets_hash(&HashMap::from([("secret".into(), "v1".into())]));
+    let saved = state
+        .handle_command(Command::GetSecretsHash { app: app_id.into() })
+        .await;
     assert_eq!(
-        state.state_store.get_secrets(app_id).unwrap()["secret"],
-        "v1"
+        saved.data().unwrap()["hash"],
+        expected,
+        "failed deploy must keep the previous secrets"
     );
 
     assert_eq!(

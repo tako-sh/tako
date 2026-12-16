@@ -1,6 +1,7 @@
 use super::{Mount, Secret, Spec, limits};
 use crate::network::{Network, PublishedPort};
-use std::{collections::BTreeMap, path::Path};
+use crate::service;
+use std::path::Path;
 
 pub(super) fn identifier(value: &str) -> bool {
     !value.is_empty()
@@ -11,129 +12,11 @@ pub(super) fn identifier(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
 }
 
-fn fields(value: &str) -> Result<BTreeMap<&str, &str>, String> {
-    let mut map = BTreeMap::new();
-    for pair in value.split(',') {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if key.is_empty() || map.insert(key, value).is_some() {
-            return Err("Invalid mount field".into());
-        }
-    }
-    Ok(map)
-}
-
 pub(super) fn octal(v: &str, max: u32) -> Result<u32, String> {
     u32::from_str_radix(v, 8)
         .ok()
         .filter(|n| *n <= max)
         .ok_or_else(|| "Invalid octal mode".into())
-}
-
-fn secret(value: &str, values: &mut BTreeMap<String, String>) -> Result<Secret, String> {
-    let (name, flags) = value.split_once(',').ok_or("Missing secret options")?;
-    let mut opts = fields(flags)?;
-    if !identifier(name) || opts.remove("type") != Some("mount") {
-        return Err("Invalid secret reference".into());
-    }
-    let secret = Secret {
-        name: name.to_owned(),
-        target: opts
-            .remove("target")
-            .ok_or("Missing secret target")?
-            .to_owned(),
-        uid: opts
-            .remove("uid")
-            .unwrap_or("0")
-            .parse()
-            .map_err(|_| "Invalid secret uid")?,
-        gid: opts
-            .remove("gid")
-            .unwrap_or("0")
-            .parse()
-            .map_err(|_| "Invalid secret gid")?,
-        mode: octal(opts.remove("mode").unwrap_or("0444"), 0o777)?,
-        value: values.remove(name).ok_or("Missing secret payload")?,
-    };
-    // (uid_t)-1 and (gid_t)-1 mean "leave unchanged" to fchown.
-    if secret.uid == u32::MAX || secret.gid == u32::MAX {
-        return Err("Invalid secret owner".into());
-    }
-    if !opts.is_empty() {
-        return Err("Unknown secret option".into());
-    }
-    Ok(secret)
-}
-
-fn tmpfs_option(mount: &mut Mount, key: &str, value: &str) -> Result<(), String> {
-    match (key, value) {
-        ("ro", "") => mount.read_only = true,
-        ("rw" | "nosuid" | "nodev", "") => (),
-        ("noexec", "") => mount.tmpfs.push("noexec".into()),
-        ("mode", _) => mount
-            .tmpfs
-            .push(format!("mode={:o}", octal(value, 0o1777)?)),
-        ("size", _) => mount.tmpfs.push(format!("size={}", limits::bytes(value)?)),
-        ("uid" | "gid", _) => mount.tmpfs.push(format!(
-            "{key}={}",
-            value.parse::<u32>().map_err(|_| "Invalid tmpfs owner")?
-        )),
-        _ => return Err("Unsupported tmpfs option".into()),
-    }
-    Ok(())
-}
-
-fn mount(flag: &str, value: &str) -> Result<Mount, String> {
-    if flag == "tmpfs" {
-        let (target, flags) = value.split_once(':').unwrap_or((value, ""));
-        let mut mount = Mount {
-            kind: "tmpfs".into(),
-            target: target.into(),
-            ..Default::default()
-        };
-        if !flags.is_empty() {
-            for (key, value) in fields(flags)? {
-                tmpfs_option(&mut mount, key, value)?
-            }
-        }
-        return Ok(mount);
-    }
-    let mut opts = fields(value)?;
-    for key in ["ro", "volume-nocopy"] {
-        if opts.get(key).is_some_and(|value| !value.is_empty()) {
-            return Err("Unexpected value on boolean mount option".into());
-        }
-    }
-    let mut mount = Mount {
-        kind: opts.remove("type").ok_or("Missing mount type")?.into(),
-        target: opts.remove("target").ok_or("Missing mount target")?.into(),
-        read_only: opts.remove("ro") == Some(""),
-        ..Default::default()
-    };
-    match mount.kind.as_str() {
-        "bind" | "volume" => {
-            mount.source = opts.remove("source").ok_or("Missing mount source")?.into();
-            if mount.kind == "volume" {
-                mount.nocopy = opts.remove("volume-nocopy") == Some("");
-                if !identifier(&mount.source) {
-                    return Err("Unsafe volume name".into());
-                }
-            }
-            if !opts.is_empty() {
-                return Err("Unknown mount option".into());
-            }
-        }
-        "tmpfs" => {
-            for (key, value) in opts {
-                tmpfs_option(
-                    &mut mount,
-                    key.strip_prefix("tmpfs-").ok_or("Invalid tmpfs option")?,
-                    value,
-                )?;
-            }
-        }
-        _ => return Err("Unknown mount type".into()),
-    }
-    Ok(mount)
 }
 
 fn check_targets(spec: &Spec) -> Result<(), String> {
@@ -145,7 +28,8 @@ fn check_targets(spec: &Spec) -> Result<(), String> {
         .chain(spec.secrets.iter().map(|s| (s.target.as_str(), false)))
     {
         let path = Path::new(target);
-        if !path.is_absolute()
+        if target.contains('\0')
+            || !path.is_absolute()
             || target[1..].split('/').any(|s| matches!(s, "" | "." | ".."))
             || [
                 "/proc",
@@ -174,216 +58,316 @@ fn check_targets(spec: &Spec) -> Result<(), String> {
     Ok(())
 }
 
-fn network(value: &str) -> Result<Network, String> {
-    let (name, flags) = value.split_once(':').unwrap_or((value, ""));
-    if !identifier(name) {
-        return Err("Invalid network name".into());
-    }
-    let mut net = Network {
-        name: name.into(),
-        dns: !name.starts_with("tako-app-"),
-        ..Default::default()
-    };
-    if !flags.is_empty() {
-        for option in flags.split(',') {
-            match option.split_once('=') {
-                Some(("alias", alias)) if identifier(alias) => net.aliases.push(alias.into()),
-                Some(("internal", "true")) => net.internal = true,
-                Some(("ipv6", "true")) => net.ipv6 = true,
-                _ => return Err("Invalid network option".into()),
-            }
-        }
-    }
-    Ok(net)
-}
+impl TryFrom<service::Mount> for Mount {
+    type Error = String;
 
-fn port(value: &str) -> Result<PublishedPort, String> {
-    let (host, target) = value
-        .strip_prefix("127.0.0.1:")
-        .and_then(|s| s.strip_suffix("/tcp"))
-        .and_then(|s| s.split_once(':'))
-        .ok_or("Only loopback TCP ports can be published")?;
-    let number = |v: &str| {
-        v.parse::<u16>()
-            .ok()
-            .filter(|n| *n != 0)
-            .ok_or("Invalid published port")
-    };
-    Ok(PublishedPort {
-        host: if host.is_empty() { 0 } else { number(host)? },
-        target: number(target)?,
-    })
-}
-
-pub fn parse(args: &[String], env: &[(String, String)]) -> Result<Spec, String> {
-    let split = args
-        .iter()
-        .position(|v| v == "--")
-        .ok_or("Missing OCI image delimiter")?;
-    let (image, command) = args[split + 1..].split_first().ok_or("Missing OCI image")?;
-    if image.is_empty() || args.iter().any(|s| s.contains('\0')) {
-        return Err("Invalid runtime arguments".into());
-    }
-    let mut spec = Spec {
-        image: image.clone(),
-        command: command.to_vec(),
-        ..Default::default()
-    };
-    let mut values = BTreeMap::new();
-    for (key, value) in env {
-        if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
-            return Err("Invalid environment".into());
-        }
-        let duplicate = if let Some(name) = key.strip_prefix("__TAKO_OCI_SECRET_") {
-            values.insert(name.into(), value.clone())
-        } else {
-            spec.env.insert(key.clone(), value.clone())
-        };
-        if duplicate.is_some() {
-            return Err("Duplicate environment variable".into());
-        }
-    }
-    for arg in &args[..split] {
-        let Some(option) = arg.strip_prefix("--") else {
-            return Err("Invalid runtime flag".into());
-        };
-        let (key, value) = match option.split_once('=') {
-            Some(pair) => pair,
-            None if matches!(option, "read-only" | "no-healthcheck") => (option, "true"),
-            None => return Err("Missing runtime option value".into()),
-        };
-        match key {
-            "read-only" | "no-healthcheck" if value == "true" => {}
-            "pull" if value == "never" => continue,
-            "image-volume" if value == "ignore" => continue,
-            "http-proxy" if value == "false" => continue,
-            "security-opt" if value == "no-new-privileges" => continue,
-            "group-add" if value == "keep-groups" => {}
-            "name" if identifier(value) && spec.name.is_empty() => {
-                spec.name = value.to_owned();
-                continue;
-            }
-            "label" => {
-                let (k, v) = value.split_once('=').ok_or("Invalid runtime label")?;
-                if spec.labels.insert(k.into(), v.into()).is_some() {
-                    return Err("Duplicate runtime label".into());
+    fn try_from(request: service::Mount) -> Result<Self, String> {
+        Ok(match request {
+            service::Mount::Bind {
+                source,
+                target,
+                read_only,
+            } => {
+                // The actual source is also opened under the managed root
+                // without following symlinks when constructing the bundle.
+                if !Path::new(&source).is_absolute()
+                    || source.chars().any(|c| c == ',' || c.is_control())
+                {
+                    return Err("Invalid bind source".into());
                 }
-                continue;
+                Self {
+                    kind: "bind".into(),
+                    source,
+                    target,
+                    read_only,
+                    ..Default::default()
+                }
             }
-            "network" => {
-                spec.network.networks.push(network(value)?);
-                continue;
+            service::Mount::Volume {
+                source,
+                target,
+                read_only,
+                nocopy,
+            } => {
+                if !identifier(&source) {
+                    return Err("Unsafe volume name".into());
+                }
+                Self {
+                    kind: "volume".into(),
+                    source,
+                    target,
+                    read_only,
+                    nocopy,
+                    ..Default::default()
+                }
             }
-            "publish" => {
-                spec.network.ports.push(port(value)?);
-                continue;
+            service::Mount::Tmpfs {
+                target,
+                read_only,
+                size,
+                mode,
+                noexec,
+                uid,
+                gid,
+            } => {
+                let mut tmpfs = Vec::new();
+                if noexec {
+                    tmpfs.push("noexec".into());
+                }
+                if let Some(mode) = mode {
+                    if mode > 0o1777 {
+                        return Err("Invalid tmpfs mode".into());
+                    }
+                    tmpfs.push(format!("mode={mode:o}"));
+                }
+                if let Some(size) = size {
+                    tmpfs.push(format!("size={}", limits::bytes(&size)?));
+                }
+                for (key, owner) in [("uid", uid), ("gid", gid)] {
+                    if let Some(id) = owner {
+                        tmpfs.push(format!("{key}={id}"));
+                    }
+                }
+                Self {
+                    kind: "tmpfs".into(),
+                    target,
+                    read_only,
+                    tmpfs,
+                    ..Default::default()
+                }
             }
-            "dns" => {
-                spec.network.dns.push(value.into());
-                continue;
-            }
-            "dns-option" => {
-                spec.network.dns_options.push(value.into());
-                continue;
-            }
-            "dns-search" => {
-                spec.network.dns_search.push(value.into());
-                continue;
-            }
-            "add-host" => {
-                spec.network.extra_hosts.push(value.into());
-                continue;
-            }
-            "hostname" if identifier(value) => spec.network.hostname = Some(value.to_owned()),
-            "secret" => {
-                spec.secrets.push(secret(value, &mut values)?);
-                continue;
-            }
-            "mount" | "tmpfs" => {
-                spec.mounts.push(mount(key, value)?);
-                continue;
-            }
-            "cap-drop" if identifier(value) => {
-                spec.cap_drop.push(super::process::drop_capability(value)?);
-                continue;
-            }
-            "entrypoint" if spec.entrypoint.is_none() => {
-                spec.entrypoint =
-                    Some(serde_json::from_str(value).map_err(|_| "Invalid entrypoint")?);
-                continue;
-            }
-            "user"
-            | "umask"
-            | "workdir"
-            | "cpus"
-            | "memory"
-            | "memory-swap"
-            | "pids-limit"
-            | "ulimit"
-            | "log-driver"
-            | "log-opt"
-            | "restart"
-            | "stop-signal"
-            | "stop-timeout"
-            | "cpuset-cpus"
-            | "cpu-period"
-            | "cpu-quota"
-            | "cpu-shares"
-            | "memory-reservation"
-            | "shm-size"
-            | "oom-score-adj"
-            | "health-cmd"
-            | "health-interval"
-            | "health-timeout"
-            | "health-retries"
-            | "health-start-period" => {}
-            _ => return Err(format!("Unsupported or unsafe OCI service flag --{key}")),
-        }
-        if let Some(old) = spec.options.insert(key.into(), value.into())
-            && old != value
+        })
+    }
+}
+
+// Keep the on-disk spec independent of the create message. Only this
+// conversion can set runtime options and derived network/group privileges.
+impl TryFrom<service::Service> for Spec {
+    type Error = String;
+
+    fn try_from(service: service::Service) -> Result<Self, String> {
+        let name = service
+            .name
+            .filter(|n| identifier(n))
+            .ok_or("Missing or invalid task name")?;
+        if service.image.is_empty()
+            || service.image.contains('\0')
+            || service
+                .program
+                .entrypoint
+                .iter()
+                .flatten()
+                .chain(&service.program.command)
+                .any(|s| s.contains('\0'))
         {
-            return Err(format!("Conflicting --{key} values"));
+            return Err("Invalid runtime program".into());
         }
-    }
-    if spec.name.is_empty() {
-        return Err("Missing task name".into());
-    }
-    if !values.is_empty() {
-        return Err("Unreferenced secret payload".into());
-    }
-    for network in &mut spec.network.networks {
-        if let Some(suffix) = network.name.strip_prefix("tako-svc-") {
-            let id = spec
+        let mut spec = Spec {
+            name,
+            image: service.image,
+            entrypoint: service.program.entrypoint,
+            command: service.program.command,
+            mounts: service
+                .mounts
+                .into_iter()
+                .map(Mount::try_from)
+                .collect::<Result<_, _>>()?,
+            ..Default::default()
+        };
+        for (index, secret) in service.secrets.into_iter().enumerate() {
+            // -1 means "leave unchanged" to fchown.
+            if secret.uid == u32::MAX
+                || secret.gid == u32::MAX
+                || secret.mode > 0o777
+                || secret.value.contains('\0')
+            {
+                return Err("Invalid secret mount".into());
+            }
+            // Existing task records require a name, including on rollback.
+            // The payload travels with the mount, never via an env lookup.
+            spec.secrets.push(Secret {
+                name: format!("resource{index}"),
+                target: secret.target,
+                uid: secret.uid,
+                gid: secret.gid,
+                mode: secret.mode,
+                value: secret.value,
+            });
+        }
+        for (key, value) in service.env {
+            if key.is_empty()
+                || key.contains(['=', '\0'])
+                || value.contains('\0')
+                || spec.env.insert(key, value).is_some()
+            {
+                return Err("Invalid or duplicate environment variable".into());
+            }
+        }
+        for (key, value) in service.labels {
+            if key.is_empty()
+                || key.contains(['=', '\0'])
+                || value.contains('\0')
+                || spec.labels.insert(key, value).is_some()
+            {
+                return Err("Invalid or duplicate runtime label".into());
+            }
+        }
+        for port in service.ports {
+            if port.host == Some(0) || port.target == 0 {
+                return Err("Invalid published port".into());
+            }
+            spec.network.ports.push(PublishedPort {
+                host: port.host.unwrap_or(0),
+                target: port.target,
+            });
+        }
+        if service.hostname.as_ref().is_some_and(|s| !identifier(s))
+            || service
+                .dns
+                .iter()
+                .chain(&service.dns_search)
+                .chain(&service.dns_options)
+                .chain(&service.extra_hosts)
+                .any(|s| s.contains('\0'))
+        {
+            return Err("Invalid network settings".into());
+        }
+        spec.network.hostname = service.hostname;
+        spec.network.dns = service.dns;
+        spec.network.dns_search = service.dns_search;
+        spec.network.dns_options = service.dns_options;
+        spec.network.extra_hosts = service.extra_hosts;
+        for n in service.networks {
+            if !identifier(&n.name) || !n.aliases.iter().all(|s| identifier(s)) {
+                return Err("Invalid network name or alias".into());
+            }
+            let mut network = Network {
+                dns: !n.name.starts_with("tako-app-"),
+                name: n.name,
+                aliases: n.aliases,
+                internal: n.internal,
+                ipv6: n.ipv6,
+                native_id: None,
+            };
+            if let Some(suffix) = network.name.strip_prefix("tako-svc-") {
+                let id = spec
+                    .labels
+                    .get("sh.tako.network")
+                    .ok_or("Missing native network ID")?;
+                crate::network::native_gateway(id)?;
+                if suffix != &id[..12] {
+                    return Err("Native network ID mismatch".into());
+                }
+                network.native_id = Some(id.clone());
+                network.internal = true;
+                network.dns = false;
+            }
+
+            spec.network.networks.push(network);
+        }
+        for cap in service.cap_drop {
+            if !identifier(&cap) {
+                return Err("Invalid capability".into());
+            }
+            spec.cap_drop.push(super::process::drop_capability(&cap)?);
+        }
+        let limits = service.limits;
+        let health = service.health;
+        // Check launch settings while Compose can still reject the whole plan
+        // before stopping any of its current services.
+        if service.umask.is_some_and(|v| v > 0o777)
+            || service
+                .log_bytes
+                .is_some_and(|n| n == 0 || n > i64::MAX as u64)
+        {
+            return Err("Invalid umask or log size".into());
+        }
+        if let Some(signal) = &service.stop_signal {
+            crate::task::stop_signal(signal).map_err(|e| e.to_string())?;
+        }
+        if service
+            .workdir
+            .as_ref()
+            .is_some_and(|dir| !dir.is_empty() && !dir.starts_with('/'))
+        {
+            return Err("Invalid container working directory".into());
+        }
+        if let Some(size) = &limits.shm_size {
+            limits::bytes(size)?;
+        }
+        if let Some(command) = &health.command
+            && (command.is_empty() || command.iter().any(|v| v.contains('\0')))
+        {
+            return Err("Invalid health command".into());
+        }
+        for (key, value) in [
+            ("user", service.user),
+            ("workdir", service.workdir),
+            ("umask", service.umask.map(|v| format!("{v:04o}"))),
+            ("cpus", limits.cpus),
+            ("memory", limits.memory),
+            ("memory-swap", limits.swap),
+            ("pids-limit", limits.pids),
+            ("ulimit", limits.nofile.map(|n| format!("nofile={n}:{n}"))),
+            ("cpuset-cpus", limits.cpuset),
+            ("cpu-period", limits.cpu_period),
+            ("cpu-quota", limits.cpu_quota),
+            ("cpu-shares", limits.cpu_shares),
+            ("memory-reservation", limits.memory_reservation),
+            ("shm-size", limits.shm_size),
+            ("oom-score-adj", limits.oom_score_adj),
+            ("restart", service.restart),
+            ("stop-signal", service.stop_signal),
+            ("stop-timeout", service.stop_timeout.map(|s| s.to_string())),
+            (
+                "log-opt",
+                service.log_bytes.map(|n| format!("max-size={n}")),
+            ),
+            ("log-driver", service.disable_logs.then(|| "none".into())),
+            ("read-only", service.read_only.then(|| "true".into())),
+            (
+                "group-add",
+                spec.mounts
+                    .iter()
+                    .any(|m| m.kind == "bind")
+                    .then(|| "keep-groups".into()),
+            ),
+            ("no-healthcheck", health.disabled.then(|| "true".into())),
+            (
+                "health-cmd",
+                health
+                    .command
+                    .map(|v| serde_json::to_string(&v).expect("string array")),
+            ),
+            ("health-interval", health.interval),
+            ("health-timeout", health.timeout),
+            ("health-start-period", health.start_period),
+            ("health-retries", health.retries),
+        ] {
+            if let Some(value) = value {
+                if value.contains('\0') {
+                    return Err("Invalid runtime setting".into());
+                }
+                spec.options.insert(key.into(), value);
+            }
+        }
+        for volume in spec.mounts.iter().filter(|m| m.kind == "volume") {
+            let project = spec
                 .labels
-                .get("sh.tako.network")
-                .ok_or("Missing native network ID")?;
-            crate::network::native_gateway(id)?;
-            if suffix != &id[..12] {
-                return Err("Native network ID mismatch".into());
+                .get("sh.tako.compose.project")
+                .ok_or("Missing volume project")?;
+            if !identifier(project)
+                || !volume
+                    .source
+                    .strip_prefix(&format!("{project}_"))
+                    .is_some_and(identifier)
+            {
+                return Err("Named volume is outside the service project".into());
             }
-            network.native_id = Some(id.clone());
-            network.internal = true;
-            network.dns = false;
         }
+        check_targets(&spec)?;
+        limits::oom_score(&spec)?;
+        limits::resources(&spec)?;
+        Ok(spec)
     }
-    if spec.option("group-add").is_some() && !spec.mounts.iter().any(|m| m.kind == "bind") {
-        return Err("Supplementary groups require managed data".into());
-    }
-    for volume in spec.mounts.iter().filter(|m| m.kind == "volume") {
-        let project = spec
-            .labels
-            .get("sh.tako.compose.project")
-            .ok_or("Missing volume project")?;
-        if !identifier(project)
-            || !volume
-                .source
-                .strip_prefix(&format!("{project}_"))
-                .is_some_and(identifier)
-        {
-            return Err("Named volume is outside the service project".into());
-        }
-    }
-    check_targets(&spec)?;
-    limits::resources(&spec)?;
-    Ok(spec)
 }

@@ -17,8 +17,6 @@ mod seccomp;
 #[cfg(test)]
 mod tests;
 
-pub use parse::parse;
-
 pub(crate) fn seccomp_profile() -> Value {
     seccomp::profile()
 }

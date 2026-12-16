@@ -13,7 +13,10 @@ use std::{
     process::Command,
     time::{Duration, Instant},
 };
-use tako_oci::{client, run_dir};
+use tako_oci::{
+    client, run_dir,
+    service::{Limits, Network, PublishedPort, Secret, Service},
+};
 
 fn request(port: u16, token: Option<&str>) -> io::Result<String> {
     let mut tcp =
@@ -90,8 +93,7 @@ fn start_ticks(pid: u64) -> u64 {
 
 struct Fixture {
     token: String,
-    args: Vec<String>,
-    env: Vec<(String, String)>,
+    service: Service,
 }
 
 fn fixture(image: &str, name: &str) -> Fixture {
@@ -101,49 +103,46 @@ fn fixture(image: &str, name: &str) -> Fixture {
         .read_exact(&mut entropy)
         .unwrap();
     let token = hex::encode(entropy);
-    let flag = format!("--name={name}");
-    let args = [
-        flag.as_str(),
-        "--label=sh.tako.managed=true",
-        "--label=sh.tako.kind=http",
-        "--network=tako-app-bench",
-        "--publish=127.0.0.1::3000/tcp",
-        "--memory=128m",
-        "--cpus=1",
-        "--pids-limit=64",
-        "--read-only",
-        "--cap-drop=ALL",
-        "--secret=probe,type=mount,target=/run/tako-bootstrap.json,mode=0400",
-        "--",
-        image,
+    let mut service = Service::new(image, Some(name));
+    service.labels.push(("sh.tako.kind".into(), "http".into()));
+    service
+        .networks
+        .push(Network::named("tako-app-bench".into()));
+    service.ports.push(PublishedPort {
+        host: None,
+        target: 3000,
+    });
+    service.limits = Limits {
+        memory: Some("128m".into()),
+        cpus: Some("1".into()),
+        pids: Some("64".into()),
+        ..Default::default()
+    };
+    service.read_only = true;
+    service.cap_drop.push("ALL".into());
+    service.secrets.push(Secret {
+        target: "/run/tako-bootstrap.json".into(),
+        value: json!({"token":token}).to_string(),
+        uid: 0,
+        gid: 0,
+        mode: 0o400,
+    });
+    service.env = [
+        ("HOST", "0.0.0.0"),
+        ("PORT", "3000"),
+        ("GOMAXPROCS", "1"),
+        ("TAKO_APP_NAME", "bench"),
+        ("TAKO_BOOTSTRAP_DATA", "file:/run/tako-bootstrap.json"),
     ]
-    .map(str::to_owned);
-    let env = [
-        ("HOST", "0.0.0.0".to_string()),
-        ("PORT", "3000".into()),
-        ("GOMAXPROCS", "1".into()),
-        ("TAKO_APP_NAME", "bench".into()),
-        (
-            "TAKO_BOOTSTRAP_DATA",
-            "file:/run/tako-bootstrap.json".into(),
-        ),
-        (
-            "__TAKO_OCI_SECRET_probe",
-            json!({"token":token}).to_string(),
-        ),
-    ]
-    .map(|(k, v)| (k.to_owned(), v));
-    Fixture {
-        token,
-        args: args.into(),
-        env: env.into(),
-    }
+    .map(|(k, v)| (k.into(), v.into()))
+    .into();
+    Fixture { token, service }
 }
 
 async fn sample(image: &str, engine: &str, adopt: bool) -> Value {
-    let Fixture { token, args, env } = fixture(image, "bench-sdk");
+    let Fixture { token, service } = fixture(image, "bench-sdk");
     let wake = Instant::now();
-    let id = client::create(&args, &env, false).await.unwrap();
+    let id = client::create(service).await.unwrap();
     let created = Instant::now();
     let info = client::inspect(&id).await.unwrap();
     let port = u16::try_from(info["ports"][0]["host"].as_u64().unwrap()).unwrap();
@@ -259,8 +258,8 @@ struct Canary {
 
 impl Canary {
     async fn launch(image: &str, name: &str, engine: &str) -> Self {
-        let Fixture { token, args, env } = fixture(image, name);
-        let id = client::create(&args, &env, false).await.unwrap();
+        let Fixture { token, service } = fixture(image, name);
+        let id = client::create(service).await.unwrap();
         let bundle = run_dir().join("tasks").join(&id);
         assert_eq!(bundle.join("run.json").exists(), engine == "tako-run");
         assert_eq!(bundle.join("config.json").exists(), engine == "crun");
@@ -341,17 +340,11 @@ async fn proc_policy(dir: &Path, engine: &str) {
     let image = client::import_archive(&dir.join("proc-tako.tar"), digest.trim())
         .await
         .unwrap();
-    let args = [
-        "--name=bench-proc",
-        "--label=sh.tako.managed=true",
-        "--read-only",
-        "--cap-drop=ALL",
-        "--",
-        &image,
-        "proc-policy",
-    ]
-    .map(str::to_string);
-    let id = client::create(&args, &[], false).await.unwrap();
+    let mut service = Service::new(&image, Some("bench-proc"));
+    service.read_only = true;
+    service.cap_drop.push("ALL".into());
+    service.program.command.push("proc-policy".into());
+    let id = client::create(service).await.unwrap();
     let bundle = run_dir().join("tasks").join(&id);
     assert_eq!(bundle.join("run.json").exists(), engine == "tako-run");
     assert_eq!(bundle.join("config.json").exists(), engine == "crun");

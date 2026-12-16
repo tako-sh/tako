@@ -1,4 +1,4 @@
-import { afterAll, afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, jest, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { createElement, StrictMode, useLayoutEffect } from "react";
@@ -58,7 +58,10 @@ class Backend {
   }) as typeof fetch;
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  jest.useRealTimers();
+});
 
 test("useStore clears old scope synchronously during render and ignores late old responses", async () => {
   const backend = new Backend();
@@ -261,6 +264,7 @@ test("useStore retains valid cached data quietly and uses the latest recovery ca
 });
 
 test("useStore exposes an unavailable snapshot after its offline lease expires", async () => {
+  jest.useFakeTimers();
   const backend = new Backend();
   const { result, unmount } = renderHook(() =>
     useStore<string>("messages", {
@@ -275,7 +279,7 @@ test("useStore exposes an unavailable snapshot after its offline lease expires",
   expect(result.current.data).toBe("cached");
   expect(result.current.error).toBeNull();
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    jest.advanceTimersByTime(100);
   });
   expect(result.current.data).toBeUndefined();
   expect(result.current.error).not.toBeNull();

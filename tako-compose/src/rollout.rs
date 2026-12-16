@@ -204,7 +204,13 @@ impl ComposeRuntime {
         // Render every service before changing running containers.
         for service in &plan.services {
             let model = plan.container_model(service, 0, &runtime)?;
-            crate::service_plan::Create::new(&runtime, &model, &service.generation(0))?;
+            let request =
+                crate::service_plan::create_request(&runtime, &model, &service.generation(0))?;
+            // Validate every service before a stop-first rollout touches live containers.
+            #[cfg(target_os = "linux")]
+            tako_oci::spec::Spec::try_from(request)?;
+            #[cfg(not(target_os = "linux"))]
+            drop(request);
         }
         crate::service_plan::validate_resources(&plan.model)?;
         let before = self.containers().await?;

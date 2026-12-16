@@ -520,11 +520,13 @@ async fn operator_workflow_commands_inspect_retry_and_cancel_runs() {
 
     for command in [list(None), get("r1"), retry("r1"), cancel("r1")] {
         assert!(
-            crate::operations::command_is_read_only(&command)
-                == matches!(
-                    command,
-                    Command::ListWorkflowRuns { .. } | Command::GetWorkflowRun { .. }
-                )
+            matches!(
+                crate::operations::command_policy(&command),
+                (crate::operations::ManagementLock::Skip, _)
+            ) == matches!(
+                command,
+                Command::ListWorkflowRuns { .. } | Command::GetWorkflowRun { .. }
+            )
         );
     }
     assert_eq!(

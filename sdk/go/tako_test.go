@@ -70,18 +70,27 @@ func TestMetadataEmptyInDevMode(t *testing.T) {
 	}
 }
 
-func TestChannelExportsCompile(t *testing.T) {
+func TestChannelAuthorization(t *testing.T) {
 	t.Parallel()
-
-	var _ ChannelDefinition = ChannelDefinition{}
-	var _ VerifyInput = VerifyInput{}
-	var _ ChannelAuthScheme = ChannelAuthScheme{}
-	var _ ChannelHeaderValue = ParseChannelHeaderValue("Bearer token")
-	var _ = AllowChannel(ChannelGrant{})
-	var _ = RejectChannel()
-
 	registry := internal.NewChannelRegistry()
-	registry.Register("test", ChannelDefinition{})
+	registry.Register("chat", ChannelDefinition{
+		Auth: &ChannelAuthScheme{HeaderName: "Authorization"},
+		Verify: func(input VerifyInput) ChannelAuthDecision {
+			if input.Header == nil || input.Header.Scheme != "Bearer" || input.Header.Value != "token" {
+				return RejectChannel()
+			}
+			return AllowChannel(ChannelGrant{Subject: "alice"})
+		},
+	})
+	request := ChannelAuthorizeInput{Channel: "chat", Operation: ChannelOperationSubscribe, Params: json.RawMessage(`{}`)}
+	if _, defined, allowed := registry.Authorize(request); !defined || allowed {
+		t.Fatal("anonymous request must be denied")
+	}
+	var header ChannelHeaderValue = ParseChannelHeaderValue("Bearer token")
+	request.Header = &header
+	if reply, _, allowed := registry.Authorize(request); !allowed || reply.Subject != "alice" {
+		t.Fatalf("expected alice's grant, got %+v", reply)
+	}
 }
 
 func TestListenerTCP(t *testing.T) {

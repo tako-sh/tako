@@ -9,11 +9,11 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-hex = "0.4"
+hex.workspace = true
 base64 = "0.22"
 flate2.workspace = true
-zstd = "0.14"
-sha2 = "0.11"
+zstd.workspace = true
+sha2.workspace = true
 tar = { version = "0.4.46", default-features = false }
 tempfile = "3"
 libc = "0.2"
