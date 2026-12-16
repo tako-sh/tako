@@ -6,6 +6,9 @@ on:
     paths:
       - benchmarks/runtime/**
       - tako-run/**
+      - scripts/ci-runtime.sh
+      - scripts/build-tako-run.sh
+      - scripts/server-installer/75-runtime.sh
       - tako-oci/src/**
       - tako-oci/tests/**
       - .github/workflows/runtime-benchmark.yml
@@ -49,27 +52,23 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=5 update -qq
-          sudo apt-get install -y --no-install-recommends nasm libseccomp-dev python3-z3
-          (
-            cd tako-run
-            cargo test --release --locked --all-features
-            cargo build --release --locked --message-format=json | /usr/bin/python3 -B filter_equivalence.py
-          )
+          sudo apt-get install -y --no-install-recommends nasm libseccomp-dev python3-z3 gperf
+          cargo test --manifest-path tako-run/Cargo.toml --release --locked --all-features
+          sh scripts/build-tako-run.sh --message-format=json | /usr/bin/python3 -B tako-run/filter_equivalence.py
           if [[ '${{ matrix.profile }}' == release ]]; then
             cargo build --locked --release -p tako-server --bin tako-server
           else
             cargo build --locked -p tako-server --bin tako-server
           fi
-      - name: Install the opt-in runtime on a fresh deployment
+      - name: Verify the default runtime on fresh and upgraded hosts
         run: |
           set -euo pipefail
           export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"
           export TAKO_DATA_DIR="$TAKO_TEST_RUNTIME_DATA"
           mkdir -m 700 "$TAKO_DATA_DIR"
-          sudo install -m 0755 tako-run/target/release/tako-run /usr/local/bin/
-          sudo install -Dm644 tako-run/systemd/anchor.conf /etc/systemd/user/tako-runtime-anchor.service.d/tako-run.conf
-          sudo install -Dm644 tako-run/systemd/runtime.conf /etc/systemd/user/tako-runtime.service.d/tako-run.conf
-          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/${{ matrix.profile }}/tako-server" "$TAKO_DATA_DIR"
+          setup=fresh
+          if [[ '${{ matrix.profile }}' == debug ]]; then setup=legacy-anchor; fi
+          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/${{ matrix.profile }}/tako-server" "$TAKO_DATA_DIR" "$PWD/tako-run/target/release/tako-run" "$setup"
           export PATH="/usr/local/libexec/tako/userns:$PATH"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
@@ -78,7 +77,7 @@ jobs:
             echo "$name=${!name}" >> "$GITHUB_ENV"
           done
           tako-server runtime-ctl check
-          systemctl --user show tako-runtime.service -p Environment --value | grep -qw 'TAKO_OCI_RUNTIME=tako-run'
+          test "$(tako-server runtime-ctl backend)" = tako-run
       - name: Compare installed launch and authenticated SDK readiness
         if: matrix.profile == 'release'
         run: |

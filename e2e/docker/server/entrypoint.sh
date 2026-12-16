@@ -11,7 +11,7 @@ fi
 test "$(cat /proc/1/cgroup)" = "0::/"
 
 # The AlmaLinux container image masks logind. Use a regular host's user
-# manager so rootless crun can create systemd scopes for containers.
+# manager so the runtime can create delegated task cgroups.
 if [ "$(readlink /etc/systemd/system/systemd-logind.service || true)" = /dev/null ]; then
   systemctl --root=/ unmask systemd-logind.service
 fi
@@ -45,7 +45,7 @@ chmod 0640 /etc/tako-e2e.env
 mkdir -p /etc/systemd/user/tako-runtime.service.d
 printf '[Service]\nEnvironmentFile=/etc/tako-e2e.env\n' >/etc/systemd/user/tako-runtime.service.d/e2e.conf
 
-# A server fixture must exercise the local rootless crun store only.
+# A server fixture must exercise the local rootless image store only.
 for command in docker dockerd docker-compose podman podman-compose; do
   if command -v "$command" >/dev/null; then
     echo "unexpected server dependency: $command" >&2
@@ -67,7 +67,7 @@ chown -R tako:tako /home/tako/.ssh /var/run/tako /opt/tako || true
 
 # Install the exact tested build on the host using the normal image handoff.
 archive=/opt/e2e-tako-server.tar.zst
-tar -cf - -C /opt/e2e/bin/glibc tako-server tako-network-helper | zstd -f -o "$archive"
+tar -cf - -C /opt/e2e/bin/glibc tako-server tako-network-helper tako-run | zstd -f -o "$archive"
 sha256sum "$archive" | awk '{print $1}' > "$archive.sha256"
 
 # The host-recovery fixture needs an administrator. Keep the tako account restricted

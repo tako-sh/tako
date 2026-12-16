@@ -1,4 +1,4 @@
-//! Construct crun bundles from Tako's typed subset of the service renderer.
+//! Construct private task bundles from Tako's typed subset of the service renderer.
 //! No option, annotation, hook or host path passes through to crun verbatim.
 use crate::{
     images::Image,

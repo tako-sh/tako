@@ -55,6 +55,12 @@ fn pin(path: &CStr) -> Result<OwnedFd> {
     )
 }
 
+// Exercise the kernel mount API on a detached tree. No visible mount
+// or change to the anchor's /dev/null survives this check.
+pub(crate) fn preflight() -> Result<()> {
+    restrict(&pin(c"/dev/null")?, MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID)
+}
+
 fn attach(tree: OwnedFd, path: &CStr) -> Result<()> {
     mount::move_mount(tree, c"", CWD, path, Move::MOVE_MOUNT_F_EMPTY_PATH)
 }

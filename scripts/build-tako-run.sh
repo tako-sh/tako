@@ -1,0 +1,20 @@
+#!/bin/sh
+# Build natively for the server architecture. The glibc 2.31 builder's
+# libseccomp predates syscalls in our allowlist. Link a pinned version
+# into the build script only, leaving no runtime library dependency.
+set -eu
+cd "$(dirname "$0")/.."
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+(
+  cd "$scratch"
+  curl -fsSL --retry 3 -o src.tar.gz https://github.com/seccomp/libseccomp/releases/download/v2.6.0/libseccomp-2.6.0.tar.gz
+  echo '83b6085232d1588c379dc9b9cae47bb37407cf262e6e74993c61ba72d2a784dc  src.tar.gz' | sha256sum -c -
+  tar -xzf src.tar.gz
+  cd libseccomp-2.6.0
+  ./configure --prefix="$scratch" --disable-shared --enable-static
+  make -j4
+  make install
+) >&2
+export LIBSECCOMP_LIB_PATH="$scratch/lib" LIBSECCOMP_LINK_TYPE=static
+cargo build --manifest-path tako-run/Cargo.toml --release --locked "$@"

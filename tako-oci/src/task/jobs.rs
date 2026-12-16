@@ -1,5 +1,5 @@
 //! Migrations cannot be retried just because the supervisor lost parenthood.
-//! A transient user service reaps foreground crun and publishes its outcome
+//! A transient user service reaps the foreground launcher and publishes its outcome
 //! independently of the daemon. A durable claim precedes any dispatch.
 
 use super::{DEADLINE, valid_id};

@@ -22,7 +22,44 @@ fn network(id: &str) -> PathBuf {
     Path::new("../../networks").join(id).join("netns")
 }
 
+// daemon-reload preserves the running namespace owner. On the first upgrade
+// from crun it is still at the unit root, where cgroup v2 cannot enable
+// controllers. Move only the verified, sole owner, without restarting the
+// anchor, its network or any pre-existing systemd scopes.
+fn prepare_parent(owner: &str, owner_fd: &std::os::fd::OwnedFd) -> Result<()> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let unit = crate::cgroup(owner)?;
+    if !unit.ends_with("tako-runtime-anchor.service") {
+        return Ok(());
+    }
+    if fs::read_to_string(unit.join("cgroup.procs"))?.trim() != owner
+        || fs::metadata(&unit)?.uid() != 0
+    {
+        return Err(Error::other(
+            "expected a dedicated delegated namespace anchor",
+        ));
+    }
+    let driver = unit.join("driver");
+    match fs::create_dir(&driver) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e),
+    }
+    if poll(
+        &mut [PollFd::new(owner_fd, PollFlags::IN)],
+        Some(&Timespec::default()),
+    )? != 0
+    {
+        return Err(Error::other("namespace anchor exited during upgrade"));
+    }
+    fs::write(driver.join("cgroup.procs"), owner)
+}
+
 fn anchor() -> Result<Anchor> {
+    open_anchor(false)
+}
+
+fn open_anchor(preflight: bool) -> Result<Anchor> {
     let path = env::current_dir()?;
     if !path.ends_with("tako-oci/tasks") {
         return Err(Error::other("not the private task store"));
@@ -37,9 +74,15 @@ fn anchor() -> Result<Anchor> {
         .trim()
         .parse::<u32>()
         .map_err(Error::other)?;
-    if owner <= 1 {
+    if owner <= 1 || owner > i32::MAX as u32 {
         return Err(Error::other("invalid namespace anchor"));
     }
+    let owner_fd = if preflight {
+        let pid = process::Pid::from_raw(owner as i32).ok_or(Error::other("invalid owner"))?;
+        Some(process::pidfd_open(pid, process::PidfdFlags::empty())?)
+    } else {
+        None
+    };
     for ns in ["user", "mnt", "net"] {
         if fs::metadata(format!("/proc/{owner}/ns/{ns}"))?.ino()
             != fs::metadata(format!("/proc/self/ns/{ns}"))?.ino()
@@ -47,7 +90,14 @@ fn anchor() -> Result<Anchor> {
             return Err(Error::other("wrong namespace anchor"));
         }
     }
-    let parent = delegated_parent(&owner.to_string())?;
+    let owner = owner.to_string();
+    if let Some(fd) = owner_fd {
+        // Reject a host-root invocation before touching delegation.
+        crate::IdMap::parse(&fs::read_to_string("/proc/self/uid_map")?)?;
+        crate::IdMap::parse(&fs::read_to_string("/proc/self/gid_map")?)?;
+        prepare_parent(&owner, &fd)?;
+    }
+    let parent = delegated_parent(&owner)?;
     let anchor = Anchor::with_parent(COMPACT, parent)?;
     let controllers = fs::read_to_string(anchor.parent.join("cgroup.controllers"))?;
     let cpuset = controllers.split_whitespace().any(|c| c == "cpuset");
@@ -61,6 +111,47 @@ fn anchor() -> Result<Anchor> {
         .open(anchor.parent.join("cgroup.subtree_control"))?
         .write_all(enable.as_bytes())?;
     Ok(anchor)
+}
+
+// Run before the control socket is published. This catches hosts whose
+// cgroup files look usable but whose kernel or outer sandbox rejects
+// clone3 into a leaf. No image, command, network or task state is needed.
+fn check_launch(anchor: &Anchor) -> Result<()> {
+    use rustix::thread::{UnshareFlags, unshare_unsafe};
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    if !anchor.gids.contains(5) {
+        return Err(Error::other("devpts GID 5 is outside the anchor mapping"));
+    }
+    crate::mounts::preflight()?;
+    let check = anchor.parent.join("launch-check");
+    // The supervisor holds its exclusive service lock during preflight.
+    // A previous interrupted check can only have left an empty leaf.
+    remove_empty(&check)?;
+    fs::create_dir(&check)?;
+    let result = (|| {
+        if !check.join("cgroup.kill").try_exists()? {
+            return Err(Error::other("cgroup v2 subtree kill is unavailable"));
+        }
+        let group = File::open(&check)?;
+        let mut pidfd = -1;
+        // SAFETY: single-threaded helper, and the child exits immediately.
+        if unsafe { crate::clone_into(&group, false, true, &mut pidfd)? } == 0 {
+            // SAFETY: only the disposable child changes cgroup namespace.
+            unsafe {
+                let ok = unshare_unsafe(UnshareFlags::NEWCGROUP).is_ok();
+                libc::_exit(if ok { 0 } else { 1 });
+            }
+        }
+        // SAFETY: successful CLONE_PIDFD returned a fresh descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+        if lifecycle::wait(&fd)? != 0 {
+            return Err(Error::other("cannot isolate the task cgroup namespace"));
+        }
+        Ok(())
+    })();
+    remove_empty(&check)?;
+    result
 }
 
 fn enter(anchor: &Anchor, id: &str) -> Result<(File, PathBuf)> {
@@ -277,10 +368,8 @@ fn delete(id: &str) -> Result<()> {
 pub fn dispatch() -> Result<()> {
     match env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [cmd] if cmd == "task-check" => {
-            let anchor = anchor()?;
-            if !anchor.parent.join("cgroup.kill").try_exists()? {
-                return Err(Error::other("cgroup v2 subtree kill is unavailable"));
-            }
+            let anchor = open_anchor(true)?;
+            check_launch(&anchor)?;
             println!(
                 "{}",
                 include_str!(concat!(env!("OUT_DIR"), "/seccomp.json"))

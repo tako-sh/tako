@@ -2,7 +2,7 @@ install_systemd_runtime_units() {
   tako_uid="$(id -u "$TAKO_USER")"
   user_dropin="/etc/systemd/system/user@$tako_uid.service.d"
   install -d -m 0755 "$user_dropin" /etc/systemd/user
-  printf '[Service]\nDelegate=cpu memory pids\n' > "$user_dropin/60-tako-runtime.conf"
+  printf '[Service]\nDelegate=cpu memory pids cpuset\n' > "$user_dropin/60-tako-runtime.conf"
   chmod 0644 "$user_dropin/60-tako-runtime.conf"
   systemctl daemon-reload
   # Keep the user manager active across logout. Undo only our own change.
@@ -85,6 +85,10 @@ ConditionUser=$TAKO_USER
 
 [Service]
 Type=exec
+# Task leaves survive runtime and network restarts. The supervisor also
+# moves a pre-upgrade anchor into driver during its first preflight.
+Delegate=cpu memory pids cpuset
+DelegateSubgroup=driver
 # newuidmap and newgidmap require their packaged set-ID privileges.
 NoNewPrivileges=no
 Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -123,6 +127,7 @@ Type=exec
 # Keep future task launches and completion recorders on the stable installed
 # path, even when an upgrade replaces the running daemon's executable.
 Environment=TAKO_RUNTIME_BINARY=/usr/local/bin/tako-server
+Environment=TAKO_OCI_RUNTIME=tako-run
 Environment=TAKO_DATA_DIR=$TAKO_HOME
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus

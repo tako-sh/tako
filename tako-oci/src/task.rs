@@ -128,6 +128,12 @@ impl Task {
         self
     }
 
+    pub(crate) fn backend(&self) -> Option<&'static str> {
+        runtime::native(&self.inner.bundle)
+            .ok()
+            .map(|native| if native { "tako-run" } else { "crun" })
+    }
+
     pub fn inspect(&self) -> Status {
         self.inner.state.lock().unwrap().status.clone()
     }

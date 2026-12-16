@@ -13,6 +13,7 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
   && apt-get -o Acquire::Check-Valid-Until=false update \
   && apt-get install -y --no-install-recommends \
     cmake \
+    gperf \
     libssl-dev \
     nasm \
     pkg-config \

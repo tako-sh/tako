@@ -71,22 +71,63 @@ fn valid_name(name: &str) -> bool {
         .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn delegated_parent(pid: &str) -> io::Result<PathBuf> {
+fn cgroup(pid: &str) -> io::Result<PathBuf> {
     let current = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
-    let parent = current
+    let relative = current
         .trim_end()
         .strip_prefix("0::/")
-        .and_then(|p| p.strip_suffix("/driver"))
-        .ok_or_else(|| io::Error::other("missing delegated cgroup"))?;
-    if parent.is_empty() || parent.split('/').any(|p| matches!(p, "" | "." | "..")) {
+        .ok_or_else(|| io::Error::other("missing unified cgroup"))?;
+    if relative.split('/').any(|p| matches!(p, "" | "." | "..")) {
         return Err(io::Error::other("invalid cgroup parent"));
     }
-    Ok(Path::new("/sys/fs/cgroup").join(parent))
+    Ok(Path::new("/sys/fs/cgroup").join(relative))
+}
+
+fn delegated_parent(pid: &str) -> io::Result<PathBuf> {
+    let mut path = cgroup(pid)?;
+    if !path.ends_with("driver") || !path.pop() || path == Path::new("/sys/fs/cgroup") {
+        return Err(io::Error::other("missing delegated cgroup"));
+    }
+    Ok(path)
 }
 
 const COMPACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/filter.bpf"));
 #[cfg(feature = "fixtures")]
 const ORIGINAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/original.bpf"));
+
+// SAFETY: call only in a single-threaded process. The child must exec or
+// _exit without unwinding into the parent's Rust frames.
+unsafe fn clone_into(
+    group: &File,
+    detached: bool,
+    isolate: bool,
+    pidfd: &mut i32,
+) -> io::Result<i32> {
+    let mut flags = libc::CLONE_PIDFD;
+    if isolate {
+        flags |= libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWPID | libc::CLONE_NEWUTS;
+    }
+    // The supervisor directly reaps detached tasks, including when
+    // this launcher is reused. Foreground hooks and exec stay waitable.
+    if detached {
+        flags |= libc::CLONE_PARENT;
+    }
+    let args = clone_args {
+        flags: CLONE_INTO_CGROUP | flags as u64,
+        exit_signal: if detached { 0 } else { libc::SIGCHLD as u64 },
+        cgroup: group.as_raw_fd() as u64,
+        pidfd: pidfd as *mut i32 as u64,
+        // SAFETY: the remaining optional clone arguments are zero-valued integers.
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: fork semantics (no shared VM, stack, or fd table). The
+    // caller guarantees the child contract. Both kernel pointers stay live.
+    let pid = unsafe { libc::syscall(libc::SYS_clone3, &args, size_of::<clone_args>()) };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pid as i32)
+}
 
 struct Anchor {
     filter: &'static [u8],
@@ -170,30 +211,15 @@ impl Anchor {
         let managed_init = plan.service.is_some() && matches!(setup, init::Context::Init(_));
         receiver.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
         let mut pidfd = -1i32;
-        let mut flags = libc::CLONE_PIDFD;
-        if matches!(setup, init::Context::Init(_)) {
-            flags |=
-                libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWPID | libc::CLONE_NEWUTS;
-        }
-        // The supervisor directly reaps detached tasks, including when
-        // this launcher is reused. Foreground hooks and exec stay waitable.
-        if detached {
-            flags |= libc::CLONE_PARENT;
-        }
-        let args = clone_args {
-            flags: CLONE_INTO_CGROUP | flags as u64,
-            exit_signal: if detached { 0 } else { libc::SIGCHLD as u64 },
-            cgroup: group.as_raw_fd() as u64,
-            pidfd: (&raw mut pidfd) as u64,
-            // SAFETY: the remaining optional clone arguments are zero-valued integers.
-            ..unsafe { std::mem::zeroed() }
+        // SAFETY: the single-threaded child's only exits are execve and _exit.
+        let pid = unsafe {
+            clone_into(
+                group,
+                detached,
+                matches!(setup, init::Context::Init(_)),
+                &mut pidfd,
+            )?
         };
-        // SAFETY: fork semantics (no shared VM, stack, or fd table). The sole
-        // child path ends in execve or _exit. Both kernel pointers stay live.
-        let pid = unsafe { libc::syscall(libc::SYS_clone3, &args, size_of::<clone_args>()) };
-        if pid < 0 {
-            return Err(io::Error::last_os_error());
-        }
         if pid == 0 {
             drop(receiver);
             // The child cannot start application code before its recovery
@@ -217,13 +243,12 @@ impl Anchor {
             // SAFETY: no parent destructors or stdio flushes in the child.
             unsafe { libc::_exit(127) }
         }
-        self.spawned.set(pid as i32);
+        self.spawned.set(pid);
         // SAFETY: successful CLONE_PIDFD transferred a fresh descriptor to us.
         let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
         drop(sender);
         if managed_init
-            && let Err(error) =
-                lifecycle::publish(pid as i32).and_then(|()| receiver.write_all(&[1]))
+            && let Err(error) = lifecycle::publish(pid).and_then(|()| receiver.write_all(&[1]))
         {
             let _ = process::pidfd_send_signal(&pidfd, process::Signal::KILL);
             return Err(error);
@@ -242,7 +267,7 @@ impl Anchor {
                 {
                     return Err(io::Error::other("init exited before handoff"));
                 }
-                Ok(pid as i32)
+                Ok(pid)
             }
             Ok(4) => Err(io::Error::from_raw_os_error(i32::from_ne_bytes(errno))),
             Ok(_) => Err(io::Error::other("short init error")),

@@ -48,6 +48,8 @@ def workload(kind):
         role = record["labels"].get(label)
         if not record["running"] or not role:
             continue
+        if record.get("runtime") != "tako-run":
+            raise RuntimeError(f"Expected the installed tako-run backend for {role}")
         cid = record["id"]
         if role in rows or role not in expected or not re.fullmatch("[A-Za-z0-9][A-Za-z0-9_-]*", cid):
             raise RuntimeError(f"Unexpected or duplicate {kind} container {role} ({cid})")

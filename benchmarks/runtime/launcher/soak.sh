@@ -16,6 +16,6 @@ sha256sum "$runtime/tako-run" "$scratch/probe" "$test_bin"
 systemd-run --user --scope --collect --quiet -p Delegate=yes \
   --unit="tako-launch-test-$$-$RANDOM.scope" -- "$bench/run.sh" \
   env HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/run" \
-  TAKO_OCI_RUNTIME=tako-run TAKO_RUNTIME_BINARY="$runtime/tako-server" \
+  TAKO_RUNTIME_BINARY="$runtime/tako-server" \
   TAKO_TEST_PROBE="$scratch/probe" TAKO_TEST_CYCLES="$cycles" \
   "$test_bin" --ignored --exact images::tests::tako_run_lifecycle --nocapture

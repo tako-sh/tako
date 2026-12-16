@@ -172,6 +172,7 @@ async fn sample(image: &str, engine: &str, adopt: bool) -> Value {
     let bundle = run_dir().join("tasks").join(&id);
     assert_eq!(bundle.join("run.json").exists(), engine == "tako-run");
     assert_eq!(bundle.join("config.json").exists(), engine == "crun");
+    assert_eq!(info["runtime"], engine);
     assert!(
         request(port, Some("wrong"))
             .unwrap()
@@ -317,7 +318,7 @@ fn systemctl(args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-fn select(engine: &str) {
+async fn select(engine: &str) {
     let path = run_dir()
         .parent()
         .unwrap()
@@ -332,6 +333,7 @@ fn select(engine: &str) {
     drop(file);
     systemctl(&["daemon-reload"]);
     systemctl(&["restart", "tako-runtime.service"]);
+    assert_eq!(client::runtime_backend().await.unwrap(), engine);
 }
 
 // Run exactly the same kernel-facing assertions on both backends.
@@ -367,10 +369,10 @@ async fn installed_recovery() {
     let image = client::import_archive(&dir.join("sdk-tako.tar"), image.trim())
         .await
         .unwrap();
-    select("tako-run");
+    select("tako-run").await;
     proc_policy(dir, "tako-run").await;
     let native = Canary::launch(&image, "bench-native", "tako-run").await;
-    select("crun");
+    select("crun").await;
     native.verify().await;
     proc_policy(dir, "crun").await;
     let original = Canary::launch(&image, "bench-original", "crun").await;
@@ -397,7 +399,7 @@ async fn installed_recovery() {
     for item in [&native, &original] {
         item.verify().await;
     }
-    select("tako-run");
+    select("tako-run").await;
     for item in [original, native] {
         item.verify().await;
         item.retire().await;

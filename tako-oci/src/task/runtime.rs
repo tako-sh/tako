@@ -16,12 +16,30 @@ use tokio::{
     time::timeout,
 };
 
-pub(crate) fn use_tako_run() -> std::result::Result<bool, String> {
-    match env::var("TAKO_OCI_RUNTIME").as_deref() {
-        Err(env::VarError::NotPresent) | Ok("crun") => Ok(false),
-        Ok("tako-run") => Ok(true),
+fn configured(
+    runtime: std::result::Result<&str, &env::VarError>,
+) -> std::result::Result<bool, String> {
+    match runtime {
+        Err(env::VarError::NotPresent) | Ok("tako-run") => Ok(true),
+        Ok("crun") => Ok(false),
         _ => Err("Expected TAKO_OCI_RUNTIME=crun or tako-run".into()),
     }
+}
+
+// Only the root-owned installer can open this window. The previous
+// release cannot adopt a run.json, so keep new bundles readable by it
+// until the upgrade commits. Always preflight the destination runtime.
+fn select(native: bool, legacy_upgrade: &Path) -> Result<bool> {
+    Ok(native && !legacy_upgrade.try_exists()?)
+}
+
+pub(crate) fn use_tako_run() -> std::result::Result<bool, String> {
+    let native = configured(env::var("TAKO_OCI_RUNTIME").as_deref())?;
+    select(
+        native,
+        Path::new("/usr/local/libexec/tako/upgrade.prev.crun"),
+    )
+    .map_err(|e| format!("Checking runtime upgrade: {e}"))
 }
 
 pub(super) fn native(bundle: &Path) -> Result<bool> {
@@ -96,7 +114,7 @@ async fn check(configured: bool) -> Result<()> {
 }
 
 pub(crate) async fn preflight() -> std::result::Result<(), String> {
-    check(use_tako_run()?)
+    check(configured(env::var("TAKO_OCI_RUNTIME").as_deref())?)
         .await
         .map_err(|error| format!("tako-run preflight failed: {error}"))
 }
@@ -258,6 +276,23 @@ pub(super) async fn delete(bundle: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_tasks_switch_after_a_legacy_upgrade_commits() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("upgrade.prev.crun");
+        let default = configured(Err(&env::VarError::NotPresent)).unwrap();
+        assert!(default && configured(Ok("tako-run")).unwrap());
+        assert!(!configured(Ok("crun")).unwrap());
+        assert!(configured(Ok("")).is_err());
+        assert!(configured(Ok("typo")).is_err());
+        assert!(select(default, &marker).unwrap());
+        std::fs::write(&marker, b"").unwrap();
+        assert!(!select(default, &marker).unwrap());
+        std::fs::remove_file(&marker).unwrap();
+        assert!(select(default, &marker).unwrap());
+        assert!(!select(false, &marker).unwrap());
+    }
+
     #[test]
     fn rollback_requires_helper_only_for_native_tasks() {
         let root = tempfile::tempdir().unwrap();
