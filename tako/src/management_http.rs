@@ -389,6 +389,7 @@ fn management_rpc_timeout_for_command(command: &Command) -> Duration {
         | Command::Stop { .. }
         | Command::Delete { .. }
         | Command::Rollback { .. }
+        | Command::StageRollback { .. }
         // A server waits for a pinned secret snapshot to replicate to it.
         | Command::SecretsDigest { .. }
         // Snapshots, restores, transfers, and queries can outlast a probe.

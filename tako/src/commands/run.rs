@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
-use crate::build::{BuildAdapter, PresetGroup};
+use crate::build::{BuildAdapter, PresetGroup, resolve_local_build_adapter};
 use crate::config::{SecretsStore, TakoToml};
 
 const DEFAULT_RUN_ENV: &str = "development";
@@ -28,7 +28,7 @@ pub fn run(
         Some(&context.project_dir),
     )?;
 
-    let runtime = resolve_run_build_adapter(&config, &context.project_dir);
+    let runtime = resolve_local_build_adapter(&context.project_dir, &config)?;
     let mut child_env = build_command_env(&config, env, runtime);
     inject_run_data_dir(&context.project_dir, &mut child_env)?;
     // Served for as long as the command runs. Only development has local
@@ -189,16 +189,6 @@ fn runtime_env_name(env: &str) -> &str {
     } else {
         "production"
     }
-}
-
-fn resolve_run_build_adapter(config: &TakoToml, project_dir: &Path) -> BuildAdapter {
-    config
-        .runtime
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .and_then(BuildAdapter::from_id)
-        .unwrap_or_else(|| crate::build::detect_build_adapter(project_dir))
 }
 
 #[derive(Debug)]
@@ -411,7 +401,7 @@ API_URL = "https://preview.example.com"
         std::fs::write(temp.path().join("bun.lockb"), "").unwrap();
         let config = TakoToml::parse("name = \"demo\"\n").unwrap();
 
-        let runtime = resolve_run_build_adapter(&config, temp.path());
+        let runtime = resolve_local_build_adapter(temp.path(), &config).unwrap();
         let env = build_command_env(&config, "development", runtime);
 
         assert_eq!(env.get("NODE_ENV").map(String::as_str), Some("development"));
@@ -447,12 +437,27 @@ API_URL = "https://preview.example.com"
     }
 
     #[test]
+    fn node_run_and_eval_use_native_typescript() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = TakoToml::parse(r#"runtime = "node""#).unwrap();
+        let adapter = resolve_local_build_adapter(temp.path(), &config).unwrap();
+        let def = runtime_def(adapter);
+        let script = vec!["scripts/task.ts".into(), "arg".into()];
+        let command = resolve_run_command(adapter, Some(&def), None, &script, temp.path()).unwrap();
+        assert_eq!(command.command, ["node", "scripts/task.ts", "arg"]);
+        let inline =
+            resolve_run_command(adapter, Some(&def), Some("export {}"), &[], temp.path()).unwrap();
+        assert_eq!(inline.command[0], "node");
+        assert!(inline.command[1].ends_with(".mts"));
+    }
+
+    #[test]
     fn docker_node_project_requires_explicit_script_runner() {
         let temp = tempfile::TempDir::new().unwrap();
         std::fs::write(temp.path().join(".git"), "").unwrap();
         std::fs::write(temp.path().join("package.json"), "{}").unwrap();
         let config = TakoToml::parse(r#"container = "Dockerfile""#).unwrap();
-        let adapter = resolve_run_build_adapter(&config, temp.path());
+        let adapter = resolve_local_build_adapter(temp.path(), &config).unwrap();
         assert_eq!(adapter, BuildAdapter::Unknown);
         let command = vec!["node".to_string(), "scripts/foo.mjs".to_string()];
         let error =

@@ -96,9 +96,11 @@ tako network server list
 
 Tako resolves `main` from `tako.toml`, then the runtime manifest field such as `package.json` `main`, then the preset. If none resolve, deploy and dev fail with guidance.
 
-Check the framework build output. TanStack Start should emit `dist/server/tako-entry.mjs` before Bun compiles the app. For [Next.js](/nextjs/), check that the Dockerfile builds and serves `.next/tako-entry.mjs` through the Node.js SDK entrypoint. Remove `runtime = "node"` and `preset = "nextjs"` from older configs and set `container = "Dockerfile"` and a local `dev` command.
+Check the framework build output. TanStack Start should emit `dist/server/tako-entry.mjs`. For [Next.js](/nextjs/), check for `.next/tako-entry.mjs` and `.next/standalone/server.js`. Select `runtime = "node"` with `preset = "nextjs"` and wrap the Next config with `withTako()`.
 
-A generated Bun image has no Bun CLI or dependency tree. For missing files, check `[build].include` and the paths your app reads under `/app`. If startup requires a package script or a runtime flag, supply a [Dockerfile](/dockerfile/).
+For source images, check that `tako.sh` and all runtime imports are production dependencies. Confirm the lockfile matches `package.json` and the target can reach the package registry. Check both [install settings](/tako-toml/#production-install) if you override the defaults.
+
+A compiled Bun image has no Bun CLI or dependency tree. Check `[build].include` and the paths your app reads under `/app`. Remove `compile = true` if startup requires a package script or runtime flag.
 
 ## Container Release Does Not Start
 

@@ -207,12 +207,17 @@ pub(super) fn resolve_build_adapter(
         .filter(|value| !value.is_empty())
     {
         return BuildAdapter::from_id(adapter_override).ok_or_else(|| {
-            if adapter_override == "node" {
-                format!("Invalid runtime 'node'. {}", crate::build::NODE_DOCKER_HINT)
-            } else {
-                format!("Invalid runtime '{adapter_override}'. Expected bun, go or rust.")
-            }
+            format!("Invalid runtime '{adapter_override}'. Expected bun, node, go or rust.")
         });
+    }
+
+    // A Next.js project can use Bun to install while running on Node.
+    if tako_config
+        .preset
+        .as_deref()
+        .is_some_and(crate::build::is_nextjs_preset)
+    {
+        return Ok(BuildAdapter::Node);
     }
 
     // A workspace-level frontend lockfile must not select Bun for a compiled service.
@@ -248,16 +253,14 @@ pub(super) fn resolve_effective_build_adapter(
     preset_ref: &str,
 ) -> Result<BuildAdapter, String> {
     let configured_or_detected = resolve_build_adapter(project_dir, tako_config)?;
-    if configured_or_detected != BuildAdapter::Unknown {
-        return Ok(configured_or_detected);
+    let runtime = match configured_or_detected {
+        BuildAdapter::Unknown => infer_adapter_from_preset_reference(preset_ref),
+        other => other,
+    };
+    if tako_config.compile && runtime != BuildAdapter::Bun {
+        return Err("compile = true requires the Bun runtime".into());
     }
-
-    let inferred = infer_adapter_from_preset_reference(preset_ref);
-    if inferred != BuildAdapter::Unknown {
-        return Ok(inferred);
-    }
-
-    Ok(configured_or_detected)
+    Ok(runtime)
 }
 
 pub(super) fn resolve_build_preset_ref(

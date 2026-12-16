@@ -113,6 +113,14 @@ pub struct Secret {
     pub mode: u32,
 }
 
+/// An installer creates a private layer. Other roles use the completed layer.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub enum Installation {
+    Install { cache: String },
+    Prepared { key: String },
+}
+
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Service {
@@ -143,6 +151,7 @@ pub struct Service {
     pub env: Vec<(String, String)>,
     pub secrets: Vec<Secret>,
     pub job: bool,
+    pub installation: Option<Installation>,
 }
 
 // Never expose application credentials or command arguments to diagnostics.

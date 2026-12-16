@@ -33,7 +33,10 @@ pub(super) fn normalize_group_preset_definitions(
     let mut normalized = Vec::new();
     for preset in preset_definitions {
         let trimmed = preset.name.trim();
-        if trimmed.is_empty() || trimmed == base {
+        if trimmed.is_empty()
+            || trimmed == base
+            || (crate::build::is_nextjs_preset(trimmed) && adapter != BuildAdapter::Node)
+        {
             continue;
         }
         if normalized
@@ -51,7 +54,7 @@ pub(super) fn normalize_group_preset_definitions(
 }
 
 pub(super) fn build_preset_selection_options(
-    _adapter: BuildAdapter,
+    adapter: BuildAdapter,
     group_presets: &[String],
 ) -> Option<Vec<(String, Option<String>)>> {
     if group_presets.is_empty() {
@@ -59,6 +62,9 @@ pub(super) fn build_preset_selection_options(
     }
 
     let mut options: Vec<(String, Option<String>)> = Vec::with_capacity(group_presets.len() + 1);
+    if adapter == BuildAdapter::Node {
+        options.push(("node".into(), Some("node".into())));
+    }
     for preset in group_presets {
         options.push((preset.clone(), Some(preset.clone())));
     }

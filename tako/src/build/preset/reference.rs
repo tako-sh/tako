@@ -44,9 +44,6 @@ pub fn parse_preset_reference(value: &str) -> Result<PresetReference, String> {
     };
 
     validate_official_alias(trimmed, &name)?;
-    if super::is_node_preset(&name) {
-        return Err(crate::build::NODE_DOCKER_HINT.into());
-    }
     Ok(PresetReference::OfficialAlias { name, commit })
 }
 
@@ -190,6 +187,9 @@ pub fn infer_adapter_from_preset_reference(preset_ref: &str) -> BuildAdapter {
 }
 
 fn infer_adapter_from_official_alias_name(alias: &str) -> BuildAdapter {
+    if super::is_nextjs_preset(alias) {
+        return BuildAdapter::Node;
+    }
     let group_or_name = alias.split('/').next().unwrap_or(alias);
     BuildAdapter::from_id(group_or_name).unwrap_or(BuildAdapter::Unknown)
 }
@@ -302,7 +302,11 @@ mod tests {
         );
         assert_eq!(
             infer_adapter_from_preset_reference("node"),
-            BuildAdapter::Unknown
+            BuildAdapter::Node
+        );
+        assert_eq!(
+            infer_adapter_from_preset_reference("javascript/nextjs@abc1234"),
+            BuildAdapter::Node
         );
         assert_eq!(
             infer_adapter_from_preset_reference("python"),

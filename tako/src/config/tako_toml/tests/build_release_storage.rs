@@ -69,7 +69,10 @@ include = ["dist/**"]
 "#;
     let config = TakoToml::parse(toml).unwrap();
     assert_eq!(config.build.run, Some("vinxi build".to_string()));
-    assert_eq!(config.build.install, Some("bun install".to_string()));
+    assert_eq!(
+        config.build.install,
+        Some(Install::Command("bun install".to_string()))
+    );
     assert_eq!(config.build.cwd, Some(".".to_string()));
     assert_eq!(config.build.include, vec!["dist/**".to_string()]);
 }

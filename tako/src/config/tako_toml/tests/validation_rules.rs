@@ -282,28 +282,67 @@ runtime = "python"
     let err = TakoToml::parse(unknown).unwrap_err();
     assert!(
         err.to_string()
-            .contains("runtime must be one of: bun, go, rust")
+            .contains("Set runtime to bun, node, go, or rust")
     );
 
-    for runtime in ["bun@1.4.4", "go@1.26", "bun@"] {
+    for runtime in [
+        "bun@",
+        "go@1..26",
+        "node@24@25",
+        "rust@1.2.3.4",
+        "node@24\nFROM scratch",
+        "bun@1-alpine",
+    ] {
         let err = TakoToml::parse(&format!("runtime = {runtime:?}")).unwrap_err();
-        assert!(err.to_string().contains("without a version suffix"));
+        assert!(err.to_string().contains("numeric runtime version"));
     }
 }
 
 #[test]
-fn node_and_nextjs_require_a_dockerfile() {
-    for config in [
-        r#"runtime = "node""#,
-        r#"runtime = "node@26""#,
-        r#"preset = "node""#,
-        r#"preset = "nextjs""#,
-        r#"preset = "nextjs@0123456""#,
-    ] {
-        let error = TakoToml::parse(config).unwrap_err().to_string();
-        assert!(error.contains("container = \"Dockerfile\""), "{error}");
+fn node_and_nextjs_support_generated_images() {
+    TakoToml::parse("runtime = 'node'").unwrap();
+    for preset in ["nextjs", "nextjs@0123456"] {
+        TakoToml::parse(&format!("runtime = 'node'\npreset = '{preset}'")).unwrap();
+        assert!(TakoToml::parse(&format!("runtime = 'bun'\npreset = '{preset}'")).is_err());
     }
-    TakoToml::parse(r#"container = "Dockerfile""#).unwrap();
+}
+
+#[test]
+fn invalid_image_and_install_settings_are_rejected() {
+    for config in [
+        "compile = 'true'",
+        "runtime = 'node'\ncompile = true",
+        "compile = true\ncontainer = 'Dockerfile'",
+        "preset = 'nextjs'\ncompile = true",
+        "install = true",
+        "install = []",
+        "install = [' ', 'install']",
+        "install = ['pnpm', 123]",
+        "install = 'npm ci'",
+        "on_deploy = ['npm', 'ci']",
+        "[deploy]\ninstall = 'npm ci'",
+        "install = false\n[compose]\nfile = 'compose.yaml'",
+        "[build]\ninstall = true",
+        "[build]\ninstall = ''",
+        "[build]\ninstall = false\n[[build_stages]]\nrun = 'npm run build'",
+        "runtime = 'node'\n[build]\ncwd = 'frontend'\n[[build_stages]]\nrun = 'npm run build'",
+        "[[build_stages]]\nrun = 'npm run build'\ninstall = true",
+        "[[build_stages]]\nrun = 'npm run build'\ninstall = '  '",
+        "[build]\nbuilder_image = '--platform=linux/amd64'",
+        "[build]\nbuilder_image = 'node AS builder'",
+        "[build]\nruntime_image = 'BUILD'",
+        "[build]\nruntime_image = '$SNEAKY'",
+        "[build]\nruntime_image = \"node\\nRUN exit 1\"",
+        "[build]\nruntime_setup = ' '",
+        "container = 'Dockerfile'\n[build]\nruntime_image = 'node:24'",
+        "image = 'registry/app:prod'\n[build]\nbuilder_setup = 'npm i -g pnpm'",
+    ] {
+        assert!(TakoToml::parse(config).is_err(), "{config}");
+    }
+    TakoToml::parse("container = 'Dockerfile'\ninstall = ['npm', 'ci']").unwrap();
+    TakoToml::parse("image = 'registry/app:prod'\ninstall = ['npm', 'ci']").unwrap();
+    TakoToml::parse("runtime = 'go'\n[build]\ncwd = 'api'\n[[build_stages]]\nrun = 'go build'")
+        .unwrap();
 }
 
 #[test]

@@ -4,6 +4,7 @@ use std::process::Command as ProcessCommand;
 use std::sync::OnceLock;
 
 use clap::Subcommand;
+use futures_util::future::join_all;
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::app::require_app_name_from_config_path;
@@ -11,7 +12,7 @@ use crate::commands::project_context;
 use crate::config::{ServerEntry, ServerInventory, TakoToml};
 use crate::management_http::ManagementClient;
 use crate::output;
-use tako_core::{Command, ListReleasesResponse, ReleaseInfo, Response};
+use tako_core::{Command, ListReleasesResponse, ReleaseInfo, Response, RollbackPhase};
 use tracing::Instrument;
 
 static LOCAL_OFFSET: OnceLock<UtcOffset> = OnceLock::new();
@@ -256,49 +257,25 @@ async fn rollback_release(
         output::strong(release)
     ));
 
-    let mut tasks = Vec::new();
-    for server_name in server_names {
-        let Some(server) = servers.get(server_name) else {
-            continue;
-        };
-        let server_name = server_name.clone();
-        let server = server.clone();
-        let remote_app_name = remote_app_name.clone();
-        let release = release.to_string();
-        let span = output::scope(&server_name);
-        tasks.push(tokio::spawn(
-            async move {
-                let result = rollback_server_release(&server, &remote_app_name, &release).await;
-                (server_name, server, result)
-            }
-            .instrument(span),
-        ));
-    }
-
-    let mut success_count = 0usize;
-    let mut errors = Vec::new();
     let rollback_results = output::with_spinner_async_simple(
         &format!("Rolling back on {} server(s)", server_names.len()),
-        async {
-            let mut results = Vec::new();
-            for task in tasks {
-                results.push(task.await);
-            }
-            results
-        },
+        rollback_targets(server_names, &remote_app_name, release, |name, command| {
+            rollback_server_release(servers, name, command).instrument(output::scope(name))
+        }),
     )
-    .await;
-    for task in rollback_results {
-        let (server_name, _server, result) = task?;
+    .await?;
+    let mut success_count = 0usize;
+    let mut errors = Vec::new();
+    for (server_name, result) in rollback_results {
         match result {
             Ok(()) => {
-                output::bullet(&format!("{} rolled back", output::strong(&server_name)));
+                output::bullet(&format!("{} rolled back", output::strong(server_name)));
                 success_count += 1;
             }
             Err(error) => {
                 output::error(&format!(
                     "{} rollback failed: {}",
-                    output::strong(&server_name),
+                    output::strong(server_name),
                     error
                 ));
                 errors.push(format!("{}: {}", server_name, error));
@@ -356,27 +333,101 @@ async fn fetch_releases_for_server(
     result
 }
 
+// Every target must prepare its own archive and installation before any
+// target switches traffic. Keep the preparation token paired with its server.
+async fn rollback_targets<'a, Fut>(
+    names: &'a [String],
+    app: &str,
+    version: &str,
+    send: impl Fn(&'a str, Command) -> Fut,
+) -> Result<Vec<(&'a str, Result<(), String>)>, String>
+where
+    Fut: Future<Output = Result<Response, String>>,
+{
+    if names.is_empty() {
+        return Err("No servers selected for rollback".into());
+    }
+    if let [name] = names {
+        let result = send(
+            name,
+            Command::Rollback {
+                app: app.into(),
+                version: version.into(),
+            },
+        )
+        .await
+        .and_then(parse_ok_response);
+        return Ok(vec![(name, result)]);
+    }
+
+    let stage = |phase| Command::StageRollback {
+        app: app.into(),
+        version: version.into(),
+        phase,
+    };
+    let responses = join_all(
+        names
+            .iter()
+            .map(|name| send(name, stage(RollbackPhase::Prepare))),
+    )
+    .await;
+    let mut prepared = Vec::new();
+    let mut errors = Vec::new();
+    for (name, response) in names.iter().zip(responses) {
+        match response.and_then(parse_rollback_prepare) {
+            Ok(token) => prepared.push((name.as_str(), token)),
+            Err(error) => errors.push(format!("{name} failed to prepare rollback ({error})")),
+        }
+    }
+
+    let cancel = !errors.is_empty();
+    let results = join_all(prepared.into_iter().map(|(name, token)| {
+        let phase = if cancel {
+            RollbackPhase::Cancel { token }
+        } else {
+            RollbackPhase::Activate { token }
+        };
+        let response = send(name, stage(phase));
+        async move { (name, response.await.and_then(parse_ok_response)) }
+    }))
+    .await;
+    if cancel {
+        for (name, result) in results {
+            if let Err(error) = result {
+                errors.push(format!("{name} failed to cancel rollback ({error})"));
+            }
+        }
+        return Err(format!(
+            "No servers were rolled back. {}",
+            errors.join(". ")
+        ));
+    }
+    Ok(results)
+}
+
+fn parse_rollback_prepare(response: Response) -> Result<String, String> {
+    match response {
+        Response::Ok { data } => match data.get("token") {
+            Some(serde_json::Value::String(key)) if !key.is_empty() => Ok(key.clone()),
+            _ => Err("Invalid rollback preparation response".into()),
+        },
+        Response::Error { message, .. } => Err(message),
+    }
+}
+
 async fn rollback_server_release(
-    server: &ServerEntry,
-    app_name: &str,
-    release: &str,
-) -> Result<(), String> {
-    let _t = output::timed(&format!("Rollback {app_name} to {release}"));
+    servers: &ServerInventory,
+    name: &str,
+    command: Command,
+) -> Result<Response, String> {
+    let _t = output::timed(&format!("Rollback on {name}"));
+    let server = servers
+        .get(name)
+        .ok_or_else(|| format!("Unknown server '{name}'"))?;
     let mut client = ManagementClient::for_server(server)
         .await
         .map_err(|e| e.to_string())?;
-    let response = client
-        .send(&Command::Rollback {
-            app: app_name.to_string(),
-            version: release.to_string(),
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    let result = parse_ok_response(response);
-    if result.is_ok() {
-        tracing::debug!("Rollback succeeded");
-    }
-    result
+    client.send(&command).await.map_err(|e| e.to_string())
 }
 
 fn parse_release_list_response(response: Response) -> Result<Vec<ReleaseInfo>, String> {
@@ -558,6 +609,80 @@ mod tests {
         assert_eq!(max_unix_secs(Some(20), None), Some(20));
         assert_eq!(max_unix_secs(None, Some(10)), Some(10));
         assert_eq!(max_unix_secs(None, None), None);
+    }
+
+    #[tokio::test]
+    async fn rollback_prepares_every_server_before_using_its_own_token() {
+        let names = ["east".to_string(), "west".to_string()];
+        let prepared = std::cell::Cell::new(0);
+        let results = rollback_targets(&names, "app/production", "abc", |name, command| {
+            let prepared = &prepared;
+            async move {
+                let Command::StageRollback { phase, .. } = command else {
+                    panic!("expected a staged rollback")
+                };
+                let key = format!("{name}-token");
+                match phase {
+                    RollbackPhase::Prepare => {
+                        if name == "east" {
+                            tokio::task::yield_now().await;
+                        }
+                        prepared.set(prepared.get() + 1);
+                        Ok(Response::ok(serde_json::json!({ "token": key })))
+                    }
+                    RollbackPhase::Activate { token } => {
+                        assert_eq!(prepared.get(), 2);
+                        assert_eq!(token, key);
+                        Ok(Response::ok(()))
+                    }
+                    _ => panic!("unexpected cancellation"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(results, [("east", Ok(())), ("west", Ok(()))]);
+    }
+
+    #[tokio::test]
+    async fn rollback_preparation_failure_cancels_only_successful_targets() {
+        let names = ["east".to_string(), "west".to_string()];
+        let cancelled = std::cell::Cell::new(false);
+        let error = rollback_targets(&names, "app/production", "abc", |name, command| {
+            let Command::StageRollback { phase, .. } = command else {
+                panic!("expected a staged rollback")
+            };
+            let response = match (name, phase) {
+                ("east", RollbackPhase::Prepare) => Response::error("install failed"),
+                ("west", RollbackPhase::Prepare) => {
+                    Response::ok(serde_json::json!({"token":"west-token"}))
+                }
+                ("west", RollbackPhase::Cancel { token }) => {
+                    assert_eq!(token, "west-token");
+                    cancelled.set(true);
+                    Response::ok(())
+                }
+                _ => panic!("must not activate or cancel a failed target"),
+            };
+            std::future::ready(Ok(response))
+        })
+        .await
+        .unwrap_err();
+        assert!(error.contains("install failed"));
+        assert!(cancelled.get());
+        assert!(parse_rollback_prepare(Response::ok(serde_json::json!({}))).is_err());
+    }
+
+    #[tokio::test]
+    async fn one_server_rolls_back_in_one_request() {
+        let names = ["east".to_string()];
+        let results = rollback_targets(&names, "app/production", "abc", |_, command| {
+            assert!(matches!(command, Command::Rollback { .. }));
+            std::future::ready(Ok(Response::ok(())))
+        })
+        .await
+        .unwrap();
+        assert_eq!(results, [("east", Ok(()))]);
     }
 
     #[test]

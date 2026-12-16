@@ -20,7 +20,7 @@ route = "container.example.com"
 servers = ["prod"]
 ```
 
-Choose a [server](/servers/), configure [secrets](/secrets/) and bindings, and place all runtime files in the image. Use a [Dockerfile](/dockerfile/) for [Node.js](/fetch-handler/), [Next.js](/nextjs/) or custom builds. Tako can [generate an image](/deployment/#generated-images) for Bun, Go or Rust.
+Choose a [server](/servers/), configure [secrets](/secrets/) and bindings, and place all runtime files in the image. Use a [Dockerfile](/dockerfile/) for custom builds. Tako can [generate an image](/deployment/#generated-images) for Bun, [Node.js](/fetch-handler/), [Next.js](/nextjs/), Go or Rust.
 
 ```bash
 tako deploy --env production

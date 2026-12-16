@@ -169,6 +169,15 @@ pub fn deployment_app_id_filename(app_id: &str) -> String {
     app_id.replace(DEPLOYMENT_APP_ID_SEPARATOR, "%2F")
 }
 
+/// Multi-server rollback prepares all targets before switching any of them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RollbackPhase {
+    Prepare,
+    Activate { token: String },
+    Cancel { token: String },
+}
+
 /// Commands that can be sent to the server
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -483,6 +492,14 @@ pub enum Command {
 
     /// Roll back an app to a previously deployed release/build
     Rollback { app: String, version: String },
+
+    /// A separate command prevents a preparation request from being
+    /// interpreted as an immediate rollback by another server build.
+    StageRollback {
+        app: String,
+        version: String,
+        phase: RollbackPhase,
+    },
 
     /// List all configured routes (all apps)
     Routes,
@@ -847,6 +864,7 @@ impl Command {
             | Command::Status { app }
             | Command::ListReleases { app }
             | Command::Rollback { app, .. }
+            | Command::StageRollback { app, .. }
             | Command::SecretsDigest { app, .. }
             | Command::GetSecretsHash { app }
             | Command::ListWorkflowRuns { app, .. }

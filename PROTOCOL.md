@@ -36,8 +36,8 @@ including SSH to the `tako` account and WireGuard peering. Deploy clients may
 only release to their scopes using `prepare_release`, `prepare_image_upload`,
 `prepare_deploy`, `deploy`, `run_release`, `finalize_release`,
 `cleanup_prepared_deploy`, `cleanup_release`, `snapshot_database` and
-`migrate_database` for their app, `secrets_digest`, `status`, `list_releases` and
-`rollback`. Every other management command and log reads need full access. A
+`migrate_database` for their app, `secrets_digest`, `status`, `list_releases`,
+`rollback` and `stage_rollback`. Every other management command and log reads need full access. A
 deploy client may make an environment's first deploy and change its routes, SSL
 provider and plain storage bindings; creating a database or changing
 an app SQL or channel replay grant needs full access. Servers reject a deploy or rollback route that another app environment
@@ -69,9 +69,9 @@ image references. The runtime model rejects build directives, bind mounts,
 external environment files and file-based configs or secrets. The server runs
 the supported service model through the [Tako OCI service](RUNTIME.md).
 The service pins each task to the runtime that prepared it. The private
-`RuntimeBackend` request reports the selection for new tasks. The installer
-uses it to detect a controller that predates tako-run and restart only that
-controller. Existing crun bundles continue to use crun. All builds run on the
+`CheckRuntime` request reports the selection for new tasks. The installer
+uses it to detect a controller that predates native tasks or production
+dependency installation and restart only that controller. Existing crun bundles continue to use crun. All builds run on the
 client or in CI. No container engine or build toolchain is needed on the server.
 
 The local control protocol uses one length-prefixed JSON request per Unix
@@ -133,9 +133,22 @@ an image reads only the links in that release and verifies the reconstructed
 archive before importing it into the runtime. A collector can unlink a store entry when only
 its own link remains. The store and archives must share a filesystem.
 
-`prepare_release` prepares the images
-before activation. Public assets in a declared `public_dir` come from the
-image. Incompatible releases must be rebuilt on the client or in CI.
+`prepare_release` prepares the images before activation. A standalone
+manifest can supply `install` as a literal argument array. An empty array
+skips installation. When the field is absent, the server reads the JSON
+argument array in the image label `sh.tako.install`, if present. Each server
+runs the command inside the image without app bindings. The CLI waits for
+all targets before invoking the leader's release hook or activating any
+target. Public assets in a declared `public_dir` come from the image.
+Incompatible releases must be rebuilt on the client or in CI.
+
+A single target accepts `rollback`. With multiple targets the CLI sends
+`stage_rollback` with `app`, `version` and phase `"prepare"` to each server.
+Each response carries a fresh `token` bound to that server's preparation,
+even for an image that skips installation. If all targets succeed, the CLI
+sends each its own `{"activate":{"token":"…"}}` phase. On preparation failure
+it sends `{"cancel":{"token":"…"}}` to the targets that succeeded. A stale
+token cannot activate or cancel a later attempt. Rollback skips the deploy hook.
 
 The optional `sdk` record carries `language`, `name` and `version` detected
 from the application's dependency files. The server reports it in

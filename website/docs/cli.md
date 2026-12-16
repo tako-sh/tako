@@ -50,6 +50,8 @@ tako init
 
 Creates `tako.toml`, updates `.gitignore` so `.tako/` stays ignored, detects runtime and preset, and asks for the app name and production route. Install project dependencies, including the SDK, separately. If the production route is a wildcard route, init can collect and encrypt the Cloudflare credential required for Let's Encrypt DNS-01. Interactive init then offers coding agent setup with a default of yes; non-interactive init leaves agent settings alone.
 
+For generated images, `tako init` checks the runtime version in the directory that will contain `tako.toml`. This also applies when you pass `-c apps/web/tako.toml`. It checks mise first, then the runtime on `PATH` if mise cannot locate it. It records a value such as `runtime = "bun@1.4.5"`. If the tool is missing or returns an unsupported version, init uses Tako’s stable version. Reinitializing the same runtime preserves an existing version pin.
+
 ```bash
 tako generate
 tako gen

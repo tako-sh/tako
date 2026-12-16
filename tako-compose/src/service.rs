@@ -27,6 +27,11 @@ pub enum ServiceRole<'a> {
     Worker {
         command: &'a [String],
     },
+    Install {
+        name: &'a str,
+        command: &'a [String],
+        cache: &'a str,
+    },
 }
 
 use tako_oci::service::{Limits, Mount, Network, Program, PublishedPort, Service};
@@ -53,6 +58,10 @@ pub fn single_service(
     umask: u32,
 ) -> Result<Service, String> {
     options.validate()?;
+    let installer = match &role {
+        ServiceRole::Install { cache, .. } => Some(*cache),
+        _ => None,
+    };
     let (name, kind, program, port) = match role {
         ServiceRole::Http {
             name,
@@ -73,11 +82,14 @@ pub fn single_service(
         ServiceRole::Hook { name, command } => {
             (Some(name), "hook", override_command(command)?, None)
         }
+        ServiceRole::Install { name, command, .. } => {
+            (Some(name), "install", override_command(command)?, None)
+        }
         // The supervisor assigns a fresh name to each worker at spawn.
         ServiceRole::Worker { command } => (None, "worker", override_command(command)?, None),
     };
     let mut service = Service::new(image, name);
-    if kind == "hook" {
+    if kind == "hook" || installer.is_some() {
         service.job = true;
         service.log_bytes = None;
     }
@@ -97,6 +109,13 @@ pub fn single_service(
         ..Default::default()
     };
     service.labels.push(("sh.tako.kind".into(), kind.into()));
+    if let Some(cache) = installer {
+        service.health.disabled = true;
+        service.installation = Some(tako_oci::service::Installation::Install {
+            cache: cache.to_owned(),
+        });
+        return Ok(service);
+    }
     let data = env.get(TAKO_APP_DATA_DIR_ENV);
     if let Some(path) = data {
         service

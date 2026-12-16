@@ -26,13 +26,18 @@ fn init_defaults_empty_project_to_bun() {
 }
 
 #[test]
-fn init_uses_a_dockerfile_for_javascript_without_a_bun_runtime() {
+fn init_selects_node_or_an_existing_dockerfile() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
     std::fs::write(root.join(".git"), "").unwrap();
     std::fs::write(root.join("package.json"), r#"{"name":"node-app"}"#).unwrap();
-    let error = init_adapter(root, None).unwrap_err();
-    assert!(error.contains("Dockerfile"), "{error}");
+    let node = init_adapter(root, None).unwrap();
+    assert_eq!(node, BuildAdapter::Node);
+    let node_path = root.join("node.toml");
+    run_non_interactive(root, &node_path, node, None).unwrap();
+    let config = TakoToml::load_from_file(&node_path).unwrap();
+    assert_eq!(config.runtime.as_deref(), Some("node"));
+    assert!(config.main.is_none());
     std::fs::write(root.join("Dockerfile"), "FROM node:24\n").unwrap();
     let config_path = root.join("tako.toml");
     let adapter = init_adapter(root, None).unwrap();
@@ -41,5 +46,21 @@ fn init_uses_a_dockerfile_for_javascript_without_a_bun_runtime() {
     assert_eq!(config.container.as_deref(), Some("Dockerfile"));
     assert!(config.runtime.is_none());
     assert!(config.preset.is_none());
+    assert!(config.main.is_none());
+}
+
+#[test]
+fn init_uses_the_nextjs_adapter_even_in_a_bun_workspace() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    std::fs::write(root.join("bun.lock"), "").unwrap();
+    std::fs::write(root.join("package.json"), r#"{"name":"next-app"}"#).unwrap();
+    std::fs::write(root.join("next.config.mjs"), "export default {};").unwrap();
+    let config_path = root.join("tako.toml");
+    let adapter = init_adapter(root, None).unwrap();
+    run_non_interactive(root, &config_path, adapter, None).unwrap();
+    let config = TakoToml::load_from_file(&config_path).unwrap();
+    assert_eq!(config.runtime.as_deref(), Some("node"));
+    assert_eq!(config.preset.as_deref(), Some("nextjs"));
     assert!(config.main.is_none());
 }

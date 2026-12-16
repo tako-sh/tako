@@ -4,6 +4,43 @@ use serde::{Deserialize, Serialize};
 
 pub const TAKO_RELEASE_ROLE: &str = "TAKO_RELEASE_ROLE";
 
+/// These stores are mounted for the installer alone. The application and
+/// the SDK never need the cache to read the installed files.
+pub const INSTALL_CACHE_ENV: [(&str, &str); 3] = [
+    ("BUN_INSTALL_CACHE_DIR", "/tako/cache/bun"),
+    ("npm_config_cache", "/tako/cache/npm"),
+    ("npm_config_store_dir", "/tako/cache/pnpm"),
+];
+
+/// Keep the working directory and manager selection bound to the image
+/// digest when promoting a previously published build.
+pub fn image_install(inspect: &serde_json::Value) -> Result<Vec<String>, String> {
+    let Some(label) = inspect.pointer("/Config/Labels/sh.tako.install") else {
+        return Ok(vec![]);
+    };
+    let argv: Vec<String> = serde_json::from_str(label.as_str().unwrap_or_default())
+        .map_err(|_| "Expected a JSON argument array in image label sh.tako.install")?;
+    if argv.first().is_some_and(|s| s.trim().is_empty()) || argv.iter().any(|s| s.contains('\0')) {
+        return Err("Invalid install command in image label sh.tako.install".into());
+    }
+    Ok(argv)
+}
+
+#[test]
+fn image_install_keeps_literal_arguments_and_rejects_invalid_labels() {
+    use serde_json::json;
+    let image = |label: &str| json!({"Config":{"Labels":{"sh.tako.install":label}}});
+    assert!(image_install(&json!({"Config":{}})).unwrap().is_empty());
+    assert!(image_install(&image("[]")).unwrap().is_empty());
+    assert_eq!(
+        image_install(&image(r#"["npm","ci","a $b"]"#)).unwrap(),
+        ["npm", "ci", "a $b"]
+    );
+    for invalid in ["npm ci", r#"[""]"#, r#"["cmd","a\u0000b"]"#, "null"] {
+        assert!(image_install(&image(invalid)).is_err());
+    }
+}
+
 /// Worker group launched with an entrypoint override in the release image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

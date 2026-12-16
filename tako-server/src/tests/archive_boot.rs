@@ -1165,3 +1165,243 @@ fn server_name_refuses_malformed_oversized_and_unsafe_config() {
     assert!(path.is_symlink());
     assert_eq!(fs::read_to_string(target).unwrap(), "{}");
 }
+
+#[tokio::test]
+async fn installs_once_per_activation_and_keeps_current_on_failed_rollback() {
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Isolate the control socket from parallel tests. Talk to the real client
+    // and inspect the command, mounts, and environment at the RPC boundary.
+    const CHILD: &str = "TAKO_TEST_INSTALL_RUNTIME";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = TempDir::new().unwrap();
+        let status = StdCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::archive_boot::installs_once_per_activation_and_keeps_current_on_failed_rollback", "--nocapture"])
+            .env(CHILD, "1").env("XDG_RUNTIME_DIR", dir.path()).status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let temp = crate::isolation::fixture::TestDataDir::new().unwrap();
+    let state = ServerState::new(
+        temp.path().to_owned(),
+        Arc::new(CertManager::new(CertManagerConfig {
+            cert_dir: temp.path().join("certs"),
+            ..Default::default()
+        })),
+        None,
+        empty_challenge_tokens(),
+    )
+    .unwrap();
+    let app = "my-app/production";
+    let upload = temp.path().join("upload");
+    write_test_release_images(&upload);
+    let release = state
+        .store_uploaded_release_images(app, "v1", &upload)
+        .unwrap();
+    let root = Path::new(&release.path);
+    let manifest = crate::app_command::load_release_manifest(root).unwrap();
+    let image = crate::container_runtime::release_image(&manifest).unwrap();
+    let cache = tako_oci::install_scope(
+        &crate::release::app_runtime_data_paths(temp.path(), app)
+            .app
+            .to_string_lossy(),
+    );
+    let dir = tako_oci::run_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = tokio::net::UnixListener::bind(dir.join("control.sock")).unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let jobs = count.clone();
+    let runtime = tokio::spawn(async move {
+        let mut active = String::new();
+        while let Ok((mut io, _)) = listener.accept().await {
+            let mut bytes = vec![0; io.read_u32().await.unwrap() as usize];
+            io.read_exact(&mut bytes).await.unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let value = if req == "CheckRuntime" {
+                json!("tako-run")
+            } else if req.get("Image").is_some() {
+                json!({"Config":{"Labels":{"sh.tako.install":r#"["npm","ci","--omit=dev"]"#}}})
+            } else if let Some(create) = req.get("Create") {
+                assert_eq!(create["job"], true);
+                assert_eq!(create["installation"], json!({"Install": {"cache": cache}}));
+                assert_eq!(create["health"]["disabled"], true);
+                for field in ["mounts", "networks", "ports", "secrets"] {
+                    assert_eq!(create[field], json!([]), "installer has {field}");
+                }
+                assert_eq!(create["program"]["entrypoint"], json!(["npm"]));
+                assert_eq!(create["program"]["command"], json!(["ci", "--omit=dev"]));
+                assert_eq!(
+                    create["env"],
+                    json!(tako_core::container::INSTALL_CACHE_ENV)
+                );
+                json!(format!("{:064x}", jobs.fetch_add(1, Ordering::SeqCst) + 1))
+            } else if let Some(query) = req.get("HasInstall") {
+                assert_eq!(query["scope"], cache);
+                json!(query["key"] == active)
+            } else if req.get("Wait").is_some() {
+                json!(0)
+            } else if let Some(key) = req.get("CommitInstall") {
+                active = key.as_str().unwrap().to_owned();
+                json!(null)
+            } else {
+                json!(null)
+            };
+            let reply = if req.get("Start").is_some() && jobs.load(Ordering::SeqCst) == 3 {
+                json!({"Err":"installer failed"})
+            } else {
+                json!({"Ok":value})
+            }
+            .to_string();
+            io.write_u32(reply.len() as u32).await.unwrap();
+            io.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let secrets = HashMap::from([("TOKEN".into(), "private".into())]);
+    let prepare = || state.prepare_release(app, &release.path, secrets.clone(), false);
+    let result = prepare().await;
+    assert!(result.is_ok(), "{result:?}");
+    let start =
+        || crate::container_runtime::ensure_release_image(temp.path(), app, "v1", &image, None);
+    let key = start().await.unwrap().unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    // A lost record is repaired once, even when multiple replicas wake up.
+    std::fs::remove_file(root.join(crate::container_runtime::install::MARKER)).unwrap();
+    state.app_manager.register_app(AppConfig {
+        name: "my-app".into(),
+        environment: "production".into(),
+        version: "v1".into(),
+        install_key: Some(key.clone()),
+        ..Default::default()
+    });
+    let Response::Ok { data } = state.prepare_release_upload(app, "v1").await else {
+        panic!("expected a redeploy plan");
+    };
+    let plan: tako_core::ReleaseUploadPlan = serde_json::from_value(data).unwrap();
+    assert!(!plan.upload_required && plan.preparation_required);
+    let (a, b) = tokio::join!(start(), start());
+    let repaired = a.unwrap().unwrap();
+    assert_ne!(repaired, key);
+    assert_eq!(b.unwrap().unwrap(), repaired);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    state.app_manager.register_app(AppConfig {
+        name: "my-app".into(),
+        environment: "production".into(),
+        version: "v2".into(),
+        ..Default::default()
+    });
+    state
+        .routes
+        .write()
+        .set_app_routes(app.into(), vec!["my-app.localhost".into()]);
+    let response = state.rollback_app(app, "v1").await;
+    assert!(
+        response
+            .error_message()
+            .unwrap()
+            .contains("installer failed"),
+        "{response:?}"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert_eq!(state.app_manager.get_app(app).unwrap().version(), "v2");
+    assert_eq!(
+        crate::container_runtime::install::read_key(root)
+            .unwrap()
+            .unwrap(),
+        repaired
+    );
+    // Other servers may still be installing. Only the matching activation
+    // can use this preparation, and cancellation keeps v2 serving.
+    use tako_core::RollbackPhase;
+    let stage = |phase| {
+        state.handle_command(Command::StageRollback {
+            app: app.into(),
+            version: "v1".into(),
+            phase,
+        })
+    };
+    let response = stage(RollbackPhase::Prepare).await;
+    let Response::Ok { data } = response else {
+        panic!("unexpected rollback preparation response: {response:?}");
+    };
+    let prepared = data["token"].as_str().unwrap().to_owned();
+    assert_eq!(prepared.len(), 32);
+    assert_eq!(count.load(Ordering::SeqCst), 4);
+    assert_eq!(state.app_manager.get_app(app).unwrap().version(), "v2");
+    assert!(
+        !stage(RollbackPhase::Activate {
+            token: "x".repeat(32)
+        })
+        .await
+        .is_ok()
+    );
+    assert!(
+        stage(RollbackPhase::Cancel {
+            token: prepared.clone()
+        })
+        .await
+        .is_ok()
+    );
+    assert!(
+        !stage(RollbackPhase::Activate { token: prepared })
+            .await
+            .is_ok()
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 4);
+    assert_eq!(state.app_manager.get_app(app).unwrap().version(), "v2");
+
+    // A cancelled installation cannot replace the committed generation
+    // when its original layer is lost. Repairs have their own record.
+    let cancelled = crate::container_runtime::install::read_key(root)
+        .unwrap()
+        .unwrap();
+    let repair = || {
+        crate::container_runtime::ensure_release_image(temp.path(), app, "v1", &image, Some(&key))
+    };
+    let restored = repair().await.unwrap().unwrap();
+    assert_ne!(restored, cancelled);
+    assert_eq!(repair().await.unwrap().unwrap(), restored);
+    assert_eq!(count.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        crate::container_runtime::install::read_key(root)
+            .unwrap()
+            .unwrap(),
+        cancelled
+    );
+
+    // A member can already be on the target version after a partial
+    // rollout. Even without an install, each attempt has its own token.
+    let record = root.join("app.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    metadata["install"] = json!([]);
+    std::fs::write(&record, metadata.to_string()).unwrap();
+    std::fs::remove_file(root.join(crate::container_runtime::install::MARKER)).unwrap();
+    let Response::Ok { data } = state.prepare_release_upload(app, "v1").await else {
+        panic!("expected a plan for the inactive release");
+    };
+    let plan: tako_core::ReleaseUploadPlan = serde_json::from_value(data).unwrap();
+    assert!(!plan.upload_required && plan.preparation_required);
+    state.app_manager.register_app(AppConfig {
+        name: "my-app".into(),
+        environment: "production".into(),
+        version: "v1".into(),
+        ..Default::default()
+    });
+    assert!(state.finalize_release(app, "v1").await.is_ok());
+    let attempt = || async {
+        let Response::Ok { data } = stage(RollbackPhase::Prepare).await else {
+            panic!("expected a prepared rollback");
+        };
+        data["token"].as_str().unwrap().to_owned()
+    };
+    let first = attempt().await;
+    let second = attempt().await;
+    assert_ne!(first, second);
+    state.compact_app_releases(app).await.unwrap();
+    assert!(!stage(RollbackPhase::Cancel { token: first }).await.is_ok());
+    assert!(stage(RollbackPhase::Cancel { token: second }).await.is_ok());
+    assert_eq!(count.load(Ordering::SeqCst), 5);
+    runtime.abort();
+}

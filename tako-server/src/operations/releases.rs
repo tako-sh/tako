@@ -6,7 +6,7 @@ use crate::release::{
 };
 use crate::socket::Response;
 use std::collections::HashMap;
-use tako_core::{ListReleasesResponse, ReleaseInfo};
+use tako_core::{ListReleasesResponse, ReleaseInfo, RollbackPhase};
 
 impl crate::ServerState {
     pub(crate) async fn prepare_deploy(
@@ -204,19 +204,23 @@ impl crate::ServerState {
             Ok(image) => image,
             Err(error) => return Response::error(error),
         };
-        if let Err(error) = crate::process_output::during_preparation(
+        let install = match crate::process_output::during_preparation(
             self.drain_flag(),
             crate::container_runtime::ensure_release_image(
                 &self.runtime.data_dir,
                 app_name,
                 version,
                 &image,
+                None,
             ),
         )
         .await
         {
-            return Response::error(format!("Release hook image is unavailable: {error}"));
-        }
+            Ok(key) => key,
+            Err(error) => {
+                return Response::error(format!("Release hook image is unavailable: {error}"));
+            }
+        };
         let socket_dir = if manifest.container_options.sdk {
             match self.prepare_sdk_socket(app_name) {
                 Ok(path) => Some(path),
@@ -287,6 +291,7 @@ impl crate::ServerState {
                 socket_dir.as_deref(),
                 &manifest.container_options,
                 Some(&name),
+                install.as_deref(),
             )?;
             let runtime = crate::container_runtime::build_container_run_env(
                 &env,
@@ -398,7 +403,7 @@ impl crate::ServerState {
 
     #[cfg(test)]
     pub(crate) async fn rollback_app(&self, app_name: &str, version: &str) -> Response {
-        self.rollback_app_as(app_name, version, super::Caller::Full)
+        self.rollback_app_as(app_name, version, super::Caller::Full, None)
             .await
     }
 
@@ -407,24 +412,61 @@ impl crate::ServerState {
         app_name: &str,
         version: &str,
         caller: super::Caller,
+        phase: Option<RollbackPhase>,
     ) -> Response {
+        if let Err(message) = crate::release::validate_app_name(app_name)
+            .and_then(|_| crate::release::validate_release_version(version))
+        {
+            return Response::error(message);
+        }
+        if let Some(response) = self.reject_mutating_when_upgrading("rollback").await {
+            return response;
+        }
         let lock = self.get_deploy_lock(app_name).await;
         let _guard = match self.lock_deploy_for_operator(app_name, &lock).await {
             Ok(guard) => guard,
             Err(error) => return Response::error(error),
         };
-        let release_preexisted =
-            app_release_root(&self.runtime.data_dir, app_name, version).is_dir();
-        let pending_preexisted = self
-            .runtime
-            .data_dir
-            .join("apps")
-            .join(app_name)
-            .join("archives")
-            .join(version)
-            .join("pending")
-            .exists();
-        let response = self.rollback_app_locked(app_name, version, caller).await;
+        let candidate = app_release_root(&self.runtime.data_dir, app_name, version);
+        let release_preexisted = candidate.is_dir();
+        let pending = match self.pending_release_marker(app_name, version) {
+            Ok(marker) => marker,
+            Err(error) => return Response::error(error),
+        };
+        let pending_preexisted = pending.exists();
+        if let Some(RollbackPhase::Activate { token } | RollbackPhase::Cancel { token }) = &phase {
+            let key = match crate::container_runtime::install::read_key(&candidate) {
+                Ok(key) => key,
+                Err(error) => return Response::error(error),
+            };
+            // Bind the token to both this attempt and the installation. Even
+            // two consecutive rollbacks of a self-contained image must differ.
+            let expected = serde_json::json!([token, key]).to_string();
+            if !release_preexisted
+                || token.len() != 32
+                || !pending
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == expected.len() as u64)
+                || std::fs::read_to_string(&pending).as_ref().ok() != Some(&expected)
+            {
+                return Response::error("Rollback preparation changed or expired");
+            }
+            if matches!(phase, Some(RollbackPhase::Cancel { .. })) {
+                // Keep the expanded tree until any old tasks have drained.
+                // Compaction will collect it with other inactive releases.
+                return match self
+                    .discard_restored_release(app_name, version, true, false)
+                    .await
+                {
+                    Ok(()) => Response::ok(serde_json::json!({"status":"cancelled"})),
+                    Err(error) => Response::error(error),
+                };
+            }
+        }
+        let staged = matches!(phase, Some(RollbackPhase::Activate { .. }));
+        let response = self
+            .rollback_app_locked(app_name, version, caller, phase, &pending)
+            .await;
         if !response.is_ok()
             && !self
                 .app_manager
@@ -433,7 +475,12 @@ impl crate::ServerState {
         {
             // Keep the immutable archive when preparation or readiness fails.
             if let Err(error) = self
-                .discard_restored_release(app_name, version, release_preexisted, pending_preexisted)
+                .discard_restored_release(
+                    app_name,
+                    version,
+                    release_preexisted,
+                    pending_preexisted && !staged,
+                )
                 .await
             {
                 tracing::warn!(app = app_name, version, %error, "Could not clean up failed rollback");
@@ -447,6 +494,8 @@ impl crate::ServerState {
         app_name: &str,
         version: &str,
         caller: super::Caller,
+        phase: Option<RollbackPhase>,
+        pending: &std::path::Path,
     ) -> Response {
         let environment = match self.app_manager.get_app(app_name) {
             Some(app) => app.config.read().environment.clone(),
@@ -509,24 +558,57 @@ impl crate::ServerState {
                     .unwrap_or_default()
             });
 
-        let target_path = target_path.to_string_lossy();
-        if needs_preparation && target.release_kind != ReleaseKind::Container {
-            let secrets = match self.state_store.get_secrets(app_name) {
-                Ok(secrets) => secrets,
-                Err(error) => return Response::error(format!("Failed to read secrets: {error}")),
+        // Reinstall even if an earlier generation of this version is
+        // draining. A rollback never invokes the leader's migration hook.
+        let activate = matches!(phase, Some(RollbackPhase::Activate { .. }));
+        let path = target_path.to_string_lossy();
+        if !activate && (needs_preparation || target.release_kind == ReleaseKind::Container) {
+            let secrets = if target.release_kind == ReleaseKind::Compose {
+                match self.state_store.get_secrets(app_name) {
+                    Ok(secrets) => secrets,
+                    Err(error) => {
+                        return Response::error(format!("Failed to read secrets: {error}"));
+                    }
+                }
+            } else {
+                HashMap::new()
             };
-            let prepared = self
-                .prepare_release(app_name, &target_path, secrets, false)
-                .await;
+            let prepared = self.prepare_release(app_name, &path, secrets, false).await;
             if !prepared.is_ok() {
                 return prepared;
+            }
+        }
+        let key = match crate::container_runtime::install::read_key(&target_path) {
+            Ok(key) => key,
+            Err(error) => return Response::error(error),
+        };
+        if matches!(phase, Some(RollbackPhase::Prepare)) {
+            let token = nanoid::nanoid!(32);
+            let contents = serde_json::json!([token, key]).to_string();
+            if let Err(error) = std::fs::write(pending, contents) {
+                return Response::error(format!("Record rollback preparation: {error}"));
+            }
+            return Response::ok(serde_json::json!({"token":token}));
+        }
+        if activate && let Some(key) = key {
+            let image = match crate::container_runtime::release_image(&target) {
+                Ok(image) => image,
+                Err(error) => return Response::error(error),
+            };
+            let data = crate::release::app_runtime_data_paths(&self.runtime.data_dir, app_name);
+            let scope = tako_oci::install_scope(&data.app.to_string_lossy());
+            if !matches!(
+                tako_oci::client::has_install(&key, &image, &scope).await,
+                Ok(true)
+            ) {
+                return Response::error("Rollback installation is no longer available");
             }
         }
         let response = self
             .deploy_app_locked(super::deploy::DeployRequest {
                 app_name,
                 version,
-                path: &target_path,
+                path: &path,
                 routes,
                 source_ip,
                 secrets: None,

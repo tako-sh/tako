@@ -9,6 +9,7 @@ mod runtime;
 pub(crate) use runtime::interrupt_publication;
 pub(crate) use runtime::{preflight, use_tako_run};
 
+use crate::valid_id;
 use process::Process;
 pub(crate) use process::stop_signal;
 use rustix::process::Signal;
@@ -65,13 +66,6 @@ struct State {
 struct Live {
     process: Arc<Process>,
     result: watch::Receiver<Option<Response<i32>>>,
-}
-
-fn valid_id(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 fn message(e: Error) -> String {

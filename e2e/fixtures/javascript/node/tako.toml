@@ -1,6 +1,18 @@
 name = "node-e2e"
-container = "Dockerfile"
-dev = ["node", "node_modules/tako.sh/dist/entrypoints/node-dev.mjs", "index.ts"]
+runtime = "node@24.24.0"
+install = [
+  "npm",
+  "ci",
+  "--install-links",
+  "--omit=dev",
+  "--no-audit",
+  "--no-fund",
+  "--prefer-offline",
+]
+
+[build]
+runtime_image = "debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
+runtime_setup = 'test "$(node --version)" = v24.24.0 && npm --version'
 
 [envs.production]
 route = "node-e2e.example.com"

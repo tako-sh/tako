@@ -16,6 +16,14 @@
       "additionalProperties": false,
       "description": "Build configuration from [build].",
       "properties": {
+        "builder_image": {
+          "description": "Base image for the generated build stage.",
+          "type": "string"
+        },
+        "builder_setup": {
+          "description": "Shell command to prepare the builder image before installing dependencies.",
+          "type": "string"
+        },
         "cwd": {
           "description": "Working directory for build commands, relative to the project root.",
           "type": "string"
@@ -37,11 +45,19 @@
           "type": "array"
         },
         "install": {
-          "description": "Optional pre-build install command (e.g. \"bun install\").",
-          "type": "string"
+          "$ref": "#/$defs/Install",
+          "description": "Shell command that installs build dependencies. Set to false to skip installation."
         },
         "run": {
           "description": "Build command (e.g. \"vinxi build\", \"bun run build\").",
+          "type": "string"
+        },
+        "runtime_image": {
+          "description": "Base image for the generated production stage.",
+          "type": "string"
+        },
+        "runtime_setup": {
+          "description": "Shell command to prepare the production image during the build.",
           "type": "string"
         }
       },
@@ -64,8 +80,8 @@
           "type": "array"
         },
         "install": {
-          "description": "Optional preparatory command run before `run`.",
-          "type": "string"
+          "$ref": "#/$defs/Install",
+          "description": "Shell command that installs dependencies before `run`. Set to false to skip it."
         },
         "name": {
           "description": "Optional display label.",
@@ -334,6 +350,17 @@
       },
       "type": "object"
     },
+    "Install": {
+      "anyOf": [
+        {
+          "const": false
+        },
+        {
+          "type": "string"
+        }
+      ],
+      "description": "Omit the field to use the runtime default. An explicit `false` disables it."
+    },
     "OutputFormat": {
       "enum": ["avif", "webp"],
       "type": "string"
@@ -551,7 +578,7 @@
     },
     "build": {
       "$ref": "#/$defs/BuildConfig",
-      "description": "Generated image build settings. Use `include` with either build mode. When using `[[build_stages]]`, set `run` and `exclude` on the individual stages."
+      "description": "Generated image build settings. Use `include` with either build mode. When using `[[build_stages]]`, set `install`, `run` and `exclude` on the individual stages."
     },
     "build_stages": {
       "description": "Multi-stage build, run in order. Use `[build].include` to add private runtime files to the image.",
@@ -559,6 +586,11 @@
         "$ref": "#/$defs/BuildStage"
       },
       "type": "array"
+    },
+    "compile": {
+      "default": false,
+      "description": "Compile a Bun app to a standalone executable. By default Bun images ship source.",
+      "type": "boolean"
     },
     "compose": {
       "$ref": "#/$defs/ComposeConfig",
@@ -610,6 +642,27 @@
       "$ref": "#/$defs/ImagesConfig",
       "description": "Public image optimizer allowlists. Each array replaces its default and must be non-empty."
     },
+    "install": {
+      "anyOf": [
+        {
+          "const": false
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "prefixItems": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            }
+          ],
+          "type": "array"
+        }
+      ],
+      "description": "Command and literal arguments to install production dependencies inside the image on each server before the release hook. Omit to use the runtime default or set to false to skip."
+    },
     "kv": {
       "additionalProperties": {
         "$ref": "#/$defs/DatabaseResourceConfig"
@@ -632,21 +685,18 @@
     },
     "preset": {
       "description": "Runtime-local preset alias such as `vite` or `tanstack-start`. Provides `main` and `assets` defaults.",
-      "examples": ["vite", "tanstack-start"],
-      "not": {
-        "pattern": "^\\s*(node|nextjs)\\s*(@.*)?$"
-      },
+      "examples": ["vite", "tanstack-start", "nextjs"],
       "pattern": "^[^:/]*\\S[^:/]*$",
       "type": "string"
     },
     "release": {
-      "description": "One-shot release hook run on the leader before activation. Use an image executable or a Bun hook module, followed by arguments. Can be overridden per environment.",
+      "description": "One-shot release hook run on the leader before activation. Use an image executable or a JavaScript or TypeScript hook module, followed by arguments. Can be overridden per environment.",
       "type": "string"
     },
     "runtime": {
-      "description": "Production image runtime. Use `bun`, `go`, or `rust` without a version suffix. For Node.js, set `container` to a Dockerfile path instead.",
-      "examples": ["bun", "go", "rust"],
-      "pattern": "^\\s*(bun|go|rust)\\s*$",
+      "description": "Runtime for local development and generated images. An optional numeric @version selects the toolchain for generated images independently of custom base images.",
+      "examples": ["bun@1.4.5", "node@24", "go", "rust"],
+      "pattern": "^\\s*(bun|node|go|rust)\\s*(@\\s*[0-9]{1,10}(\\.[0-9]{1,10}){0,2}\\s*)?$",
       "type": "string"
     },
     "schemas": {

@@ -109,6 +109,24 @@ fn tako_toml_json_schema_accepts_reference_examples_the_parser_accepts() {
 }
 
 #[test]
+fn runtime_pins_preserve_adapter_and_preset_selection() {
+    for (runtime, version, extra) in [
+        ("bun", "1.4.5", "compile = true"),
+        ("node", "24", "preset = 'nextjs'"),
+        ("go", "1.27", ""),
+        ("rust", "1.100.0", ""),
+    ] {
+        let content = format!(
+            "runtime = '{runtime}@{version}'\n{extra}\n[envs.production]\nroute = 'app.example.com'"
+        );
+        let config = TakoToml::parse(&content).unwrap();
+        assert_eq!(config.runtime.as_deref(), Some(runtime));
+        assert_eq!(config.runtime_version_pin.as_deref(), Some(version));
+        assert!(schema_errors(&content).is_empty());
+    }
+}
+
+#[test]
 fn tako_toml_json_schema_rejects_common_mistakes_the_parser_rejects() {
     let route = "[envs.production]\nroute = \"app.example.com\"\n";
     for (mistake, content) in [
@@ -120,25 +138,25 @@ fn tako_toml_json_schema_rejects_common_mistakes_the_parser_rejects() {
         ("wrong type", format!("name = 1\n{route}")),
         ("invalid app name", format!("name = \"My App\"\n{route}")),
         ("unknown runtime", format!("runtime = \"python\"\n{route}")),
+        ("nonboolean compile", format!("compile = 'yes'\n{route}")),
+        ("true install", format!("install = true\n{route}")),
+        ("shell install", format!("install = 'npm ci'\n{route}")),
+        ("blank install", format!("install = [' ']\n{route}")),
         (
-            "removed Node runtime",
-            format!("runtime = \"node\"\n{route}"),
+            "true build install",
+            format!("[build]\ninstall = true\n{route}"),
         ),
         (
-            "removed Next.js preset",
-            format!("preset = \"nextjs\"\n{route}"),
-        ),
-        (
-            "pinned Next.js preset",
-            format!("preset = \"nextjs@abcdef0\"\n{route}"),
+            "argv build install",
+            format!("[build]\ninstall = ['npm', 'ci']\n{route}"),
         ),
         (
             "removed package manager key",
             format!("package_manager = \"bun\"\n{route}"),
         ),
         (
-            "version-qualified runtime",
-            format!("runtime = \"bun@1.4.4\"\n{route}"),
+            "invalid runtime version",
+            format!("runtime = \"bun@1.4.4-alpine\"\n{route}"),
         ),
         (
             "both route and routes",

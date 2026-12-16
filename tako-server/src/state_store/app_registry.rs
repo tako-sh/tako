@@ -17,6 +17,8 @@ struct AppRecord {
     version: String,
     #[serde(default)]
     http_generation: String,
+    #[serde(default)]
+    install_key: Option<String>,
     min_instances: u32,
     max_instances: u32,
     source_ip: SourceIpMode,
@@ -89,6 +91,7 @@ impl StateStore {
                     environment: environment.into(),
                     version: row.version,
                     http_generation: row.http_generation,
+                    install_key: row.install_key,
                     min_instances: row.min_instances,
                     max_instances: row.max_instances,
                     source_ip: row.source_ip,
@@ -138,6 +141,7 @@ pub(super) fn upsert_app_on(
     let row = AppRecord {
         version: config.version.clone(),
         http_generation: config.http_generation.clone(),
+        install_key: config.install_key.clone(),
         min_instances: config.min_instances,
         max_instances: config.max_instances,
         source_ip: config.source_ip,

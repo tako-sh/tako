@@ -315,6 +315,7 @@ async fn deploys_of_workflow_releases_refuse_an_environment_without_a_workflow_d
             app_id,
             &release,
             crate::server_state::WorkflowBindings {
+                install_key: None,
                 secrets: &secrets,
                 storages: &storages,
                 databases: &databases,
@@ -372,6 +373,7 @@ async fn a_restored_release_outranks_the_failed_candidates_schedules() {
             app_id,
             &release,
             crate::server_state::WorkflowBindings {
+                install_key: None,
                 secrets: &secrets,
                 storages: &storages,
                 databases: &databases,
@@ -455,6 +457,7 @@ async fn a_workflows_directory_without_definitions_runs_no_workflows() {
             app_id,
             &release,
             crate::server_state::WorkflowBindings {
+                install_key: None,
                 secrets: &secrets,
                 storages: &storages,
                 databases: &databases,

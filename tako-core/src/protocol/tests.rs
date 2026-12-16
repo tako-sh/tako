@@ -475,6 +475,32 @@ fn release_info_reports_the_recorded_sdk() {
 }
 
 #[test]
+fn staged_rollback_commands_round_trip_separately_from_single_server_rollback() {
+    for phase in [
+        RollbackPhase::Prepare,
+        RollbackPhase::Activate {
+            token: "abc".into(),
+        },
+        RollbackPhase::Cancel {
+            token: "abc".into(),
+        },
+    ] {
+        let wire = serde_json::to_value(Command::StageRollback {
+            app: "my-app/production".into(),
+            version: "abc1234".into(),
+            phase: phase.clone(),
+        })
+        .unwrap();
+        assert_eq!(wire["command"], "stage_rollback");
+        let Command::StageRollback { phase: decoded, .. } = serde_json::from_value(wire).unwrap()
+        else {
+            panic!("unexpected rollback command")
+        };
+        assert_eq!(decoded, phase);
+    }
+}
+
+#[test]
 fn test_response_ok() {
     let response = Response::ok(serde_json::json!({"name": "test"}));
     assert!(response.is_ok());

@@ -1,3 +1,5 @@
+pub(crate) mod install;
+
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -24,41 +26,60 @@ pub(crate) async fn release_image_exists(image: &str) -> bool {
     client::inspect_image(image).await.is_ok()
 }
 
-/// Ensure a committed standalone release can start after its local image was pruned.
+/// Resolve the installation for a hook, worker or HTTP instance. Rebuild
+/// missing derived state on a cold start, even if the image itself survived.
 pub(crate) async fn ensure_release_image(
     data_dir: &Path,
     app: &str,
     version: &str,
     image: &str,
-) -> Result<(), String> {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    use tokio::sync::Mutex;
-
+    committed: Option<&str>,
+) -> Result<Option<String>, String> {
     #[cfg(test)]
     if image == TEST_IMAGE {
-        return Ok(());
+        return Ok(None);
     }
+    let data = crate::release::app_runtime_data_paths(data_dir, app);
+    let path = data.app.to_string_lossy();
     if let Some(network) = crate::compose_runtime::native_network(app)? {
-        let data = crate::release::app_runtime_data_paths(data_dir, app);
-        network
-            .ensure_standalone(&data.app.to_string_lossy())
-            .await?;
+        network.ensure_standalone(&path).await?;
     }
-    if release_image_exists(image).await {
-        return Ok(());
+    let root = crate::release::app_release_root(data_dir, app, version);
+    let manifest = crate::app_command::load_release_manifest(&root)?;
+    if release_image(&manifest)? != image {
+        return Err("Container image differs from the retained release".into());
     }
-    // Several cold HTTP requests or a worker may need the image together.
-    // Bound the lock table and keep unrelated warm images off the lock path.
+    let inspect = match client::inspect_image(image).await {
+        Ok(info) => info,
+        Err(_) => restore_image(data_dir, app, version, image).await?,
+    };
+    let marker = match committed {
+        Some(key) => {
+            if client::has_install(key, image, &tako_oci::install_scope(&path)).await? {
+                return Ok(Some(key.to_owned()));
+            }
+            install::repair_marker(&root, key)?
+        }
+        None => root.join(install::MARKER),
+    };
+    install::ensure(&marker, &manifest, image, &inspect, &path, false).await
+}
+
+async fn restore_image(
+    data_dir: &Path,
+    app: &str,
+    version: &str,
+    image: &str,
+) -> Result<serde_json::Value, String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use tokio::sync::Mutex;
     static IMPORTS: [Mutex<()>; 32] = [const { Mutex::const_new(()) }; 32];
     let mut hash = DefaultHasher::new();
     image.hash(&mut hash);
-    let _import = IMPORTS[(hash.finish() % IMPORTS.len() as u64) as usize]
-        .lock()
-        .await;
-    if release_image_exists(image).await {
-        return Ok(());
+    let _import = IMPORTS[hash.finish() as usize % IMPORTS.len()].lock().await;
+    if let Ok(info) = client::inspect_image(image).await {
+        return Ok(info);
     }
-
     crate::release::validate_app_name(app)?;
     crate::release::validate_release_version(version)?;
     let archive_root = crate::release::app_root(data_dir, app)
@@ -68,7 +89,31 @@ pub(crate) async fn ensure_release_image(
     if release_image(&manifest)? != image {
         return Err("Container image differs from the retained release".into());
     }
-    prepare_release_image(&archive_root, &manifest, false).await
+    prepare_release_image(&archive_root, &manifest, false).await?;
+    client::inspect_image(image).await
+}
+
+pub(crate) async fn install_release(
+    root: &Path,
+    manifest: &ReleaseManifest,
+    data_path: &str,
+) -> Result<(), String> {
+    let image = release_image(manifest)?;
+    #[cfg(test)]
+    if image == TEST_IMAGE {
+        return Ok(());
+    }
+    let inspect = client::inspect_image(&image).await?;
+    install::ensure(
+        &root.join(install::MARKER),
+        manifest,
+        &image,
+        &inspect,
+        data_path,
+        true,
+    )
+    .await?;
+    Ok(())
 }
 
 pub(crate) async fn prepare_release_image(
@@ -139,6 +184,7 @@ pub(crate) fn release_image(manifest: &ReleaseManifest) -> Result<String, String
 pub(crate) struct ContainerRunConfig<'a> {
     pub(crate) name: &'a str,
     pub(crate) image: &'a str,
+    pub(crate) install: Option<&'a str>,
     pub(crate) host_port: u16,
     pub(crate) container_port: u16,
     pub(crate) env: &'a HashMap<String, String>,
@@ -151,6 +197,7 @@ pub(crate) fn http_service(config: ContainerRunConfig<'_>) -> Result<Service, St
     let ContainerRunConfig {
         name,
         image,
+        install,
         host_port,
         container_port,
         env,
@@ -174,6 +221,7 @@ pub(crate) fn http_service(config: ContainerRunConfig<'_>) -> Result<Service, St
         options,
         env,
         socket_dir,
+        install,
     )
 }
 
@@ -185,12 +233,13 @@ pub(crate) fn role_service(
     socket_dir: Option<&Path>,
     options: &ContainerOptions,
     hook_name: Option<&str>,
+    install: Option<&str>,
 ) -> Result<Service, String> {
     let role = match hook_name {
         Some(name) => ServiceRole::Hook { name, command: run },
         None => ServiceRole::Worker { command: run },
     };
-    single_service(image, role, options, env, socket_dir)
+    single_service(image, role, options, env, socket_dir, install)
 }
 
 fn single_service(
@@ -199,8 +248,9 @@ fn single_service(
     options: &ContainerOptions,
     env: &HashMap<String, String>,
     socket_dir: Option<&Path>,
+    install: Option<&str>,
 ) -> Result<Service, String> {
-    tako_compose::single_service(
+    let mut service = tako_compose::single_service(
         image,
         role,
         options,
@@ -213,7 +263,11 @@ fn single_service(
         )?
         .as_ref(),
         tako_spawn::APP_DATA_UMASK,
-    )
+    )?;
+    service.installation = install.map(|key| tako_oci::service::Installation::Prepared {
+        key: key.to_owned(),
+    });
+    Ok(service)
 }
 
 pub(crate) fn build_container_run_env(
@@ -364,6 +418,7 @@ mod tests {
             app_name: "my-app".to_string(),
             environment: "production".to_string(),
             version: "v1.2.3".to_string(),
+            install: None,
             hook: None,
             workers: Default::default(),
             server_workers: Default::default(),
@@ -430,6 +485,7 @@ mod tests {
         let http = http_service(ContainerRunConfig {
             name: "tako-my-app-abc",
             image: "test:v1",
+            install: Some("ready"),
             host_port: 49152,
             container_port: 3000,
             env: &env,
@@ -442,8 +498,18 @@ mod tests {
         assert_eq!(http.ports[0].target, 3000);
         assert!(!http.job);
         let command = vec!["./task".into(), "$HOME; with spaces".into(), "".into()];
-        let run =
-            |name| role_service("test:v1", &env, &command, socket_dir, &options, name).unwrap();
+        let run = |name| {
+            role_service(
+                "test:v1",
+                &env,
+                &command,
+                socket_dir,
+                &options,
+                name,
+                Some("ready"),
+            )
+            .unwrap()
+        };
         let worker = run(None);
         let hook = run(Some("tako-hook-test"));
         assert_eq!(hook.name.as_deref(), Some("tako-hook-test"));
@@ -453,6 +519,9 @@ mod tests {
         }
         for service in [http, worker, hook] {
             use tako_oci::service::Mount;
+            assert!(
+                matches!(&service.installation, Some(tako_oci::service::Installation::Prepared { key }) if key == "ready")
+            );
             assert_eq!(service.umask, Some(0o007));
             assert_eq!(service.limits.pids.as_deref(), Some("512"));
             assert!(
@@ -523,6 +592,7 @@ mod tests {
         let service = http_service(ContainerRunConfig {
             name: "plain",
             image: "plain:v1",
+            install: None,
             host_port: 40000,
             container_port: 8080,
             env: &env,

@@ -9,13 +9,42 @@ use super::DeployConfig;
 use super::format::{format_deploy_step_failure, format_size};
 use super::task_tree::DeployTaskTreeController;
 
-type ReleaseCommandResult = Option<Result<(), String>>;
-type ReleaseCommandSender = tokio::sync::watch::Sender<ReleaseCommandResult>;
-type ReleaseCommandReceiver = tokio::sync::watch::Receiver<ReleaseCommandResult>;
+type StartPermission = tokio::sync::oneshot::Sender<Result<(), String>>;
 
 pub(super) enum ReleasePreparation {
-    Leader(tokio::sync::mpsc::UnboundedReceiver<()>),
-    Follower(tokio::sync::mpsc::UnboundedSender<()>),
+    Leader(tokio::sync::mpsc::Receiver<StartPermission>),
+    Follower(tokio::sync::mpsc::Sender<StartPermission>),
+}
+
+impl ReleasePreparation {
+    // Dropping either side on an upload or install error must unblock its
+    // peers without letting them activate a partially prepared deployment.
+    async fn synchronize(
+        self,
+        server_count: usize,
+        release: impl Future<Output = Result<(), String>>,
+    ) -> Result<(), String> {
+        const CANCELLED: &str = "Deployment cancelled before all servers were ready";
+        match self {
+            Self::Leader(mut prepared) => {
+                let mut followers = Vec::new();
+                for _ in 1..server_count {
+                    followers.push(prepared.recv().await.ok_or(CANCELLED)?);
+                }
+                let result = release.await;
+                for follower in followers {
+                    let _ = follower.send(result.clone());
+                }
+                result
+            }
+            Self::Follower(prepared) => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                prepared.send(tx).await.map_err(|_| CANCELLED)?;
+                drop(prepared);
+                rx.await.map_err(|_| CANCELLED)?
+            }
+        }
+    }
 }
 
 pub(super) fn parse_existing_routes_response(
@@ -345,83 +374,40 @@ async fn prepare_uploaded_release(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_release_command_step(
+async fn finish_preparation(
     config: &DeployConfig,
     client: &mut ManagementClient,
     server_name: &str,
     release_dir: &str,
     task_tree: Option<&DeployTaskTreeController>,
-    release_tx: Option<&ReleaseCommandSender>,
-    release_rx: Option<ReleaseCommandReceiver>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if config.release_command.is_none() {
-        return Ok(());
+    preparation: ReleasePreparation,
+) -> Result<(), String> {
+    let is_leader = matches!(preparation, ReleasePreparation::Leader(_));
+    let task_tree = task_tree.filter(|_| config.release_command.is_some());
+    if let Some(tree) = task_tree {
+        tree.add_release_step(server_name, is_leader);
     }
-
-    let is_leader = server_name == config.leader_server;
-
-    if let Some(task_tree) = task_tree {
-        task_tree.add_release_step(server_name, is_leader);
-    }
-
-    if is_leader {
-        if let Some(task_tree) = task_tree {
-            task_tree.mark_release_step_running(server_name);
+    let release = async {
+        let Some(command) = config.release_command_payload(release_dir) else {
+            return Ok(());
+        };
+        if let Some(tree) = task_tree {
+            tree.mark_release_step_running(server_name);
         }
-        let cmd = config
-            .release_command_payload(release_dir)
-            .expect("release command is present");
-        let response = client
-            .send(&cmd)
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-
-        if let Err(msg) = release_response_result(response) {
-            if let Some(sender) = release_tx {
-                let _ = sender.send(Some(Err(msg.clone())));
-            }
-            if let Some(task_tree) = task_tree {
-                task_tree.fail_release_step(server_name, msg.clone());
-            }
-            return Err(format_deploy_step_failure("Release command", &msg).into());
-        }
-
-        if let Some(task_tree) = task_tree {
-            task_tree.succeed_release_step(server_name, None);
-        }
-        if let Some(sender) = release_tx {
-            let _ = sender.send(Some(Ok(())));
-        }
-        return Ok(());
-    }
-
-    let mut rx = release_rx.expect("followers must hold a receiver");
-    loop {
-        let current = rx.borrow().clone();
-        if let Some(result) = current {
-            match result {
-                Ok(()) => {
-                    if let Some(task_tree) = task_tree {
-                        task_tree.succeed_release_step(server_name, None);
-                    }
-                    return Ok(());
-                }
-                Err(msg) => {
-                    if let Some(task_tree) = task_tree {
-                        task_tree.cancel_release_step(server_name, "leader failed");
-                    }
-                    return Err(format_deploy_step_failure("Release command (leader)", &msg).into());
-                }
-            }
-        }
-        if rx.changed().await.is_err() {
-            if let Some(task_tree) = task_tree {
-                task_tree.cancel_release_step(server_name, "release cancelled");
-            }
-            return Err("Release command cancelled".into());
+        let response = client.send(&command).await.map_err(|e| e.to_string())?;
+        release_response_result(response)
+            .map(|_| ())
+            .map_err(|message| format_deploy_step_failure("Release command", &message))
+    };
+    let result = preparation.synchronize(config.server_count, release).await;
+    if let Some(tree) = task_tree {
+        match &result {
+            Ok(()) => tree.succeed_release_step(server_name, None),
+            Err(message) if is_leader => tree.fail_release_step(server_name, message.clone()),
+            Err(_) => tree.cancel_release_step(server_name, "release cancelled"),
         }
     }
+    result
 }
 
 async fn send_deploy_command(
@@ -526,9 +512,6 @@ fn should_cleanup_prepared_deploy_after_error(release_start_attempted: bool) -> 
 }
 
 /// Deploy to a single server over signed HTTP management.
-///
-/// `release_tx` is `Some` only for the leader server when a release command is
-/// configured. `release_rx` is `Some` only for follower servers in that case.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn deploy_to_server(
     config: &DeployConfig,
@@ -538,9 +521,7 @@ pub(super) async fn deploy_to_server(
     target_label: &str,
     use_spinner: bool,
     task_tree: Option<DeployTaskTreeController>,
-    release_tx: Option<ReleaseCommandSender>,
-    release_rx: Option<ReleaseCommandReceiver>,
-    preparation: Option<ReleasePreparation>,
+    preparation: ReleasePreparation,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _server_deploy_timer =
         output::timed(&format!("Server deploy ({target_label}:{})", server.host));
@@ -578,33 +559,13 @@ pub(super) async fn deploy_to_server(
         )
         .await?;
 
-        match preparation {
-            Some(ReleasePreparation::Leader(mut prepared)) => {
-                let mut count = 1;
-                while prepared.recv().await.is_some() {
-                    count += 1;
-                }
-                if count != config.server_count {
-                    return Err(
-                        "Release hook was skipped because a server could not prepare the release"
-                            .into(),
-                    );
-                }
-            }
-            Some(ReleasePreparation::Follower(prepared)) => {
-                let _ = prepared.send(());
-            }
-            None => {}
-        }
-
-        run_release_command_step(
+        finish_preparation(
             config,
             &mut client,
             server_name,
             &release_dir,
             task_tree.as_ref(),
-            release_tx.as_ref(),
-            release_rx,
+            preparation,
         )
         .await?;
 

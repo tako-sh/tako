@@ -1,5 +1,5 @@
 use super::schema::*;
-use crate::build::{BuildAdapter, NODE_DOCKER_HINT};
+use crate::build::{BuildAdapter, is_nextjs_preset};
 use crate::config::error::{ConfigError, Result};
 use std::path::{Component, Path};
 
@@ -46,10 +46,16 @@ impl TakoToml {
         }
         if let Some(preset) = &self.preset {
             let trimmed = preset.trim();
-            if crate::build::is_node_preset(trimmed) {
-                return Err(ConfigError::Validation(format!(
-                    "Unsupported preset '{trimmed}'. {NODE_DOCKER_HINT}"
-                )));
+            if is_nextjs_preset(trimmed)
+                && (self.compile
+                    || self
+                        .runtime
+                        .as_deref()
+                        .is_some_and(|runtime| runtime != "node"))
+            {
+                return Err(ConfigError::Validation(
+                    "The Next.js preset requires runtime = \"node\"".into(),
+                ));
             }
             if trimmed.starts_with("github:") {
                 return Err(ConfigError::Validation(
@@ -76,16 +82,24 @@ impl TakoToml {
                     "runtime cannot be empty".to_string(),
                 ));
             }
-            if trimmed == "node" || trimmed.starts_with("node@") {
-                return Err(ConfigError::Validation(format!(
-                    "Unsupported runtime '{trimmed}'. {NODE_DOCKER_HINT}"
-                )));
-            }
             if BuildAdapter::from_id(trimmed).is_none() {
                 return Err(ConfigError::Validation(
-                    "runtime must be one of: bun, go, rust (without a version suffix)".to_string(),
+                    "Set runtime to bun, node, go, or rust with an optional @version".into(),
                 ));
             }
+            if self.compile && trimmed != "bun" {
+                return Err(ConfigError::Validation(
+                    "compile = true requires the Bun runtime".into(),
+                ));
+            }
+        }
+        if let Some(Install::Command(argv)) = &self.install
+            && (argv.first().is_none_or(|arg| arg.trim().is_empty())
+                || argv.iter().any(|arg| arg.contains('\0')))
+        {
+            return Err(ConfigError::Validation(
+                "'install' must start with an executable and contain no null bytes".into(),
+            ));
         }
         if let Some(compose) = &self.compose {
             compose.validate().map_err(ConfigError::Validation)?;
@@ -98,6 +112,11 @@ impl TakoToml {
                 ));
             }
             validate_container_release_config(self)?;
+            if self.install.is_some() {
+                return Err(ConfigError::Validation(
+                    "Compose releases cannot set a standalone install command".into(),
+                ));
+            }
             if self.release.is_some() || self.envs.values().any(|env| env.release.is_some()) {
                 return Err(ConfigError::Validation(
                     "Compose releases cannot set a standalone release hook".into(),
@@ -168,6 +187,34 @@ impl TakoToml {
         })?;
         if let Some(cwd) = &self.build.cwd {
             validate_relative_dir(cwd, "build.cwd")?;
+            // Native code generation still uses build.cwd in staged builds.
+            if !self.build_stages.is_empty()
+                && matches!(self.runtime.as_deref(), Some("bun" | "node"))
+            {
+                return Err(ConfigError::Validation(
+                    "With [[build_stages]], set cwd on the relevant stage instead of [build]."
+                        .into(),
+                ));
+            }
+        }
+        for (field, value) in [
+            ("build.builder_image", &self.build.builder_image),
+            ("build.runtime_image", &self.build.runtime_image),
+        ] {
+            if let Some(image) = value {
+                validate_base_image(image, field)?;
+            }
+        }
+        for (field, value) in [
+            ("build.builder_setup", &self.build.builder_setup),
+            ("build.runtime_setup", &self.build.runtime_setup),
+        ] {
+            if let Some(script) = value {
+                validate_build_script(script, field)?;
+            }
+        }
+        if let Some(Install::Command(script)) = &self.build.install {
+            validate_build_script(script, "build.install")?;
         }
         for include in &self.build.include {
             validate_build_glob(include, "build.include")?;
@@ -191,6 +238,12 @@ impl TakoToml {
             return Err(ConfigError::Validation(
                 "Cannot use [build].exclude with [[build_stages]]. Set exclude on the relevant stages."
                     .to_string(),
+            ));
+        }
+        if !self.build_stages.is_empty() && self.build.install.is_some() {
+            return Err(ConfigError::Validation(
+                "With [[build_stages]], set install on the relevant stage instead of [build]."
+                    .into(),
             ));
         }
         for (index, stage) in self.build_stages.iter().enumerate() {
@@ -481,12 +534,14 @@ pub(super) const TOP_LEVEL_KEYS: &[&str] = &[
     "name",
     "schemas",
     "runtime",
+    "compile",
     "container",
     "image",
     "compose",
     "container_options",
     "preset",
     "dev",
+    "install",
     "start",
     "app_root",
     "main",
@@ -575,6 +630,11 @@ fn validate_relative_file(value: &str, field: &str) -> Result<()> {
 }
 
 fn validate_container_release_config(config: &TakoToml) -> Result<()> {
+    if config.compile {
+        return Err(ConfigError::Validation(
+            "compile = true requires a generated Bun image".into(),
+        ));
+    }
     if !config.build.include.is_empty() {
         return Err(ConfigError::Validation(
             "build.include requires a generated image. Copy runtime files into your Dockerfile or supply bindings.".into(),
@@ -600,25 +660,9 @@ fn validate_container_release_config(config: &TakoToml) -> Result<()> {
             "container releases cannot set start; the image command starts the app".to_string(),
         ));
     }
-    if config
-        .build
-        .run
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty())
-        || config
-            .build
-            .install
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-        || config
-            .build
-            .cwd
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-        || !config.build.exclude.is_empty()
-    {
+    if config.build != BuildConfig::default() {
         return Err(ConfigError::Validation(
-            "container releases cannot use [build] commands or exclusions. Configure the Dockerfile instead.".to_string(),
+            "container releases cannot use [build]. Configure the Dockerfile instead.".to_string(),
         ));
     }
     if !config.build_stages.is_empty() {
@@ -626,6 +670,34 @@ fn validate_container_release_config(config: &TakoToml) -> Result<()> {
             "container releases cannot use [[build_stages]]; the Dockerfile owns production build steps"
                 .to_string(),
         ));
+    }
+    Ok(())
+}
+
+fn validate_base_image(image: &str, field: &str) -> Result<()> {
+    // FROM takes an unquoted token. Block flags, build arguments, line
+    // continuations and the generated builder stage as a runtime base.
+    if tako_core::container::validate_registry_image(image).is_err()
+        || image.contains("://")
+        || ["build", "tako-bun-tools", "tako-node-tools"]
+            .iter()
+            .any(|stage| image.eq_ignore_ascii_case(stage))
+        || !image
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:@[]".contains(&b))
+    {
+        return Err(ConfigError::Validation(format!(
+            "'{field}' must be a literal Docker image reference"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_build_script(script: &str, field: &str) -> Result<()> {
+    if script.trim().is_empty() || script.contains('\0') {
+        return Err(ConfigError::Validation(format!(
+            "'{field}' must be a nonempty shell command without null bytes"
+        )));
     }
     Ok(())
 }
@@ -690,6 +762,9 @@ fn validate_asset_path(asset_path: &str) -> Result<()> {
 fn validate_build_stage(stage: &BuildStage, index: usize) -> Result<()> {
     if let Some(cwd) = &stage.cwd {
         validate_build_stage_cwd(cwd, index)?;
+    }
+    if let Some(Install::Command(script)) = &stage.install {
+        validate_build_script(script, &format!("build_stages[{index}].install"))?;
     }
     if stage.run.trim().is_empty() {
         return Err(ConfigError::Validation(format!(

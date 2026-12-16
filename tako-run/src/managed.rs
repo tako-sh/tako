@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn task_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 64
         && id
             .bytes()
@@ -155,7 +155,7 @@ fn check_launch(anchor: &Anchor) -> Result<()> {
 }
 
 fn enter(anchor: &Anchor, id: &str) -> Result<(File, PathBuf)> {
-    if !task_id(id) {
+    if !valid_id(id) {
         return Err(Error::other("invalid task ID"));
     }
     anchor.chdir(id)?;
@@ -194,7 +194,7 @@ fn launch(anchor: &Anchor, id: &str, detached: bool, logs: bool) -> Result<i32> 
     } else {
         fs::create_dir(state)?;
     }
-    let plan = service::read(id, None)?;
+    let plan = service::read(id, None, !detached)?;
     let net = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -289,7 +289,7 @@ fn exec(anchor: &Anchor, id: &str, pid: &str, dir: &str) -> Result<()> {
     if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o077 != 0 {
         return Err(Error::other("unsafe exec directory"));
     }
-    let plan = service::read(id, Some(dir))?;
+    let plan = service::read(id, Some(dir), false)?;
     let init = lifecycle::join(&group, pid.parse().map_err(Error::other)?, &network(id))?;
     let owner = process::pidfd_open(process::getpid(), process::PidfdFlags::empty())?;
     // The bundle lock serializes exec with recovery. Keep the whole

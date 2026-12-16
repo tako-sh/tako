@@ -231,7 +231,7 @@ pub(crate) fn authorize_command(
             validate_version_path(context.data_dir, &releases, version)?;
             validate_version_path(context.data_dir, &archives, version)?;
         }
-        Command::Rollback { version, .. } => {
+        Command::Rollback { version, .. } | Command::StageRollback { version, .. } => {
             validate_version_path(context.data_dir, &releases, version)?;
             validate_version_path(context.data_dir, &archives, version)?;
             let path = context.data_dir.join(&releases).join(version);
@@ -340,6 +340,7 @@ fn deploy_client_command(command: &Command) -> bool {
             | Command::Status { .. }
             | Command::ListReleases { .. }
             | Command::Rollback { .. }
+            | Command::StageRollback { .. }
     )
 }
 
@@ -506,6 +507,9 @@ mod tests {
             object.entry("payload").or_insert(json!({}));
             object.entry("name").or_insert(json!("job"));
             object.entry("event_name").or_insert(json!("event"));
+            if object["command"] == "stage_rollback" {
+                object.entry("phase").or_insert(json!("prepare"));
+            }
             object.entry("id").or_insert(json!("run-1"));
             serde_json::from_value(value).unwrap()
         }
@@ -536,6 +540,7 @@ mod tests {
         "status",
         "list_releases",
         "rollback",
+        "stage_rollback",
         "secrets_digest",
         "get_secrets_hash",
         "enqueue_run",
@@ -770,6 +775,7 @@ mod tests {
         "status",
         "list_releases",
         "rollback",
+        "stage_rollback",
         "secrets_digest",
     ];
 
@@ -1032,6 +1038,7 @@ mod tests {
             "run_release",
             "deploy",
             "rollback",
+            "stage_rollback",
         ] {
             for version in [
                 "../production",
@@ -1105,6 +1112,7 @@ mod tests {
             "cleanup_release",
             "finalize_release",
             "rollback",
+            "stage_rollback",
         ] {
             assert!(
                 f.authorize(&f.decode_command(json!({"command":name,"version":"escape"})))

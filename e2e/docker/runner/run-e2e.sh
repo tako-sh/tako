@@ -836,12 +836,14 @@ PYTHON
 }
 
 run_pruned_container_cold_start_check() {
-  local host=$1 route=$2 release_dir image status
+  local host=$1 route=$2 release_dir image status install
   release_dir=$(resolve_current_release_link "$host")
   image=$(ssh_exec "$host" "cat '$release_dir/app.json'" | jq -er '.container_image_id')
   [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
 
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 0 --env production
+  install=$(ssh_exec "$host" "cat '$release_dir/.tako-install'")
+  [[ "$install" =~ ^[0-9a-f]{64}$ ]]
   # Remove exactly the inactive fixture image and check it really is absent.
   ssh_exec "$host" "/usr/local/bin/tako-server runtime-ctl image-remove '$image' && ! /usr/local/bin/tako-server runtime-ctl image '$image' >/dev/null 2>&1 && /usr/local/bin/tako-server runtime-ctl check"
   for _ in $(seq 1 10); do
@@ -849,6 +851,7 @@ run_pruned_container_cold_start_check() {
     if [[ "$status" == 200 ]]; then
       require_file_contains "$TMP_ROOT/pruned-container-body" '<h1>Tako app</h1>' 'cold-started container response'
       ssh_exec "$host" "/usr/local/bin/tako-server runtime-ctl image '$image' >/dev/null"
+      [[ "$(ssh_exec "$host" "cat '$release_dir/.tako-install'")" == "$install" ]]
       return
     fi
     sleep 0.5
@@ -1646,7 +1649,7 @@ JS
 
   SDK_SRC="$JS_WORKSPACE_DIR/sdk/javascript"
   if [[ -f "$PROJECT_DIR/package-lock.json" ]]; then
-    # The Dockerfiles run npm ci against a locked local file dependency.
+    # The generated images run npm ci against a locked local file dependency.
     # Only the SDK is built in the runner. Next builds in the image.
     mkdir -p "$PROJECT_DIR/tako-sdk"
     cp -R "$SDK_SRC/package.json" "$SDK_SRC/dist" "$PROJECT_DIR/tako-sdk/"
@@ -1799,6 +1802,22 @@ if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" && "${#SERVERS[@]}" -gt 1 
     if [[ "$(cat "$TMP_ROOT/multi-body")" == multi ]]; then hook_runs=$((hook_runs + 1)); fi
   done
   [[ "$hook_runs" == 1 ]]
+
+  echo "Checking multi-server rollback without repeating the release hook"
+  multi_version=$(basename "$(resolve_current_release_link "${multi_servers[0]}")")
+  printf '%s\n' after-multi > "$PROJECT_DIR/migrations/input.txt"
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  for server in "${multi_servers[@]}"; do
+    assert_release_response "$server" "$ROUTE_HOST" after-multi
+    status=$(fetch_route_path "$server" "$ROUTE_HOST" /hook-check "$TMP_ROOT/multi-headers" "$TMP_ROOT/hook-before-$server")
+    [[ "$status" == 200 ]]
+  done
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$multi_version" --env production --yes
+  for server in "${multi_servers[@]}"; do
+    assert_release_response "$server" "$ROUTE_HOST" multi
+    status=$(fetch_route_path "$server" "$ROUTE_HOST" /hook-check "$TMP_ROOT/multi-headers" "$TMP_ROOT/multi-body")
+    [[ "$status" == 200 && "$(cat "$TMP_ROOT/multi-body")" == "$(cat "$TMP_ROOT/hook-before-$server")" ]]
+  done
 fi
 
 if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then

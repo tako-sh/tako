@@ -27,12 +27,12 @@ export async function generateStoreTypes(
 }
 
 if (import.meta.main) {
-  const storesDir = Bun.argv[2];
+  const storesDir = process.argv[2];
   if (!storesDir) {
     console.error("usage: tako-gen-store-types <stores-dir> [declaration-dir]");
     process.exit(2);
   }
-  const declarationDir = Bun.argv[3];
+  const declarationDir = process.argv[3];
   process.stdout.write(
     await generateStoreTypes(
       resolve(storesDir),

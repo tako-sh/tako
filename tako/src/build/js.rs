@@ -445,7 +445,7 @@ pub fn write_tako_declarations_with_config(
         project_dir,
         adapter,
         config.js_app_root(),
-        &bun_codegen_command,
+        &|| js_codegen_command(adapter),
         Some(config),
         environment,
         false,
@@ -459,12 +459,9 @@ pub fn write_tako_declarations_for_adapter_and_app_root(
     adapter: BuildAdapter,
     app_root: &str,
 ) -> std::io::Result<bool> {
-    write_tako_declarations_with_codegen_command(
-        project_dir,
-        adapter,
-        app_root,
-        &bun_codegen_command,
-    )
+    write_tako_declarations_with_codegen_command(project_dir, adapter, app_root, &|| {
+        js_codegen_command(adapter)
+    })
     .map(|result| result.wrote_declarations || result.wrote_contracts)
 }
 
@@ -500,7 +497,9 @@ fn write_tako_declarations_with_network_options(
         Some(names) => names.to_vec(),
         None => super::secret_names(project_dir, config, environment)?,
     };
-    let use_locked_sdk = packaged_secret_names.is_some();
+    // Node uses the installed SDK's bundled generators. The repository
+    // scripts are TypeScript sources with Bun-specific module resolution.
+    let use_locked_sdk = adapter == BuildAdapter::Node || packaged_secret_names.is_some();
     let storage_names = read_storage_names(project_dir, config);
     let database_names = read_database_names(project_dir, config);
     let kv_names = read_kv_names(project_dir, config);
@@ -679,7 +678,10 @@ fn generate_channel_types_with_command(
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-fn bun_codegen_command() -> Command {
+fn js_codegen_command(adapter: BuildAdapter) -> Command {
+    if adapter == BuildAdapter::Node {
+        return Command::new("node");
+    }
     let mut command = Command::new("bun");
     command.arg("--no-install");
     command
@@ -796,12 +798,10 @@ pub fn write_generated_files_for_adapter_and_app_root(
     app_root: &str,
 ) -> std::io::Result<JsGeneratedFilesResult> {
     let wrote_scaffolds = ensure_js_definition_scaffolds(project_dir, app_root)?;
-    let mut result = write_tako_declarations_with_codegen_command(
-        project_dir,
-        adapter,
-        app_root,
-        &bun_codegen_command,
-    )?;
+    let mut result =
+        write_tako_declarations_with_codegen_command(project_dir, adapter, app_root, &|| {
+            js_codegen_command(adapter)
+        })?;
     result.wrote_scaffolds = wrote_scaffolds;
     Ok(result)
 }
@@ -818,7 +818,7 @@ pub fn write_generated_files_with_schemas(
         project_dir,
         adapter,
         config.js_app_root(),
-        &bun_codegen_command,
+        &|| js_codegen_command(adapter),
         Some(config),
         environment,
         update,

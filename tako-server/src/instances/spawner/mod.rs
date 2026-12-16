@@ -215,11 +215,12 @@ impl Spawner {
             return Err(readiness_cancelled());
         }
         let app_name = config.deployment_id();
-        crate::container_runtime::ensure_release_image(
+        let install = crate::container_runtime::ensure_release_image(
             &self.data_dir,
             &app_name,
             &config.version,
             &image,
+            config.install_key.as_deref(),
         )
         .await
         .map_err(|error| InstanceError::SpawnError(std::io::Error::other(error)))?;
@@ -232,10 +233,17 @@ impl Spawner {
             "http".into(),
         );
         instance.set_sdk_health(config.container_options.sdk);
-        let container =
-            spawn_container_process(config, &image, container_port, host_port, &env, &instance)
-                .await
-                .map_err(|error| InstanceError::SpawnError(std::io::Error::other(error)))?;
+        let container = spawn_container_process(
+            config,
+            &image,
+            container_port,
+            host_port,
+            &env,
+            &instance,
+            install.as_deref(),
+        )
+        .await
+        .map_err(|error| InstanceError::SpawnError(std::io::Error::other(error)))?;
 
         Self::attach_http(app, &instance, &container, true).await;
 

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
 mod files;
+pub(crate) mod install;
 pub(crate) mod limits;
 mod parse;
 mod process;
@@ -65,7 +66,7 @@ pub struct Secret {
 }
 
 impl Spec {
-    fn option(&self, key: &str) -> Option<&str> {
+    pub(crate) fn option(&self, key: &str) -> Option<&str> {
         self.options.get(key).map(String::as_str)
     }
 }
@@ -85,7 +86,7 @@ fn config(
         .map(limits::bytes)
         .transpose()?
         .unwrap_or(64 * 1024 * 1024);
-    let custom = files::mounts(spec, bundle, image, network, hostname)?;
+    let custom = files::mounts(spec, bundle, image, network, hostname, &process["user"])?;
     let resources = limits::resources(spec)?;
     let readonly = spec.options.contains_key("read-only");
     let keep_groups = spec.option("group-add") == Some("keep-groups");
@@ -141,7 +142,9 @@ pub fn prepare(
 ) -> Result<(), String> {
     files::check_bundle(bundle, id)?;
     let native = crate::task::use_tako_run()?;
-    files::overlay(bundle, id, &image.rootfs)?;
+    let root = crate::data_dir();
+    let prepared = install::lower(&root, spec, &image.id)?;
+    files::overlay(&root, bundle, id, &image.rootfs, prepared.as_deref())?;
     let result = config(spec, id, bundle, image, network, native).and_then(|config| {
         files::write(
             bundle,

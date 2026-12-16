@@ -16,6 +16,9 @@ pub struct AppConfig {
     /// Random identity committed with each standalone deployment, including
     /// same-version redeploys with different credentials.
     pub http_generation: String,
+    /// The installation committed with this deployment. An in-flight
+    /// redeploy of the same version can have a different prepared layer.
+    pub install_key: Option<String>,
     /// Standby attachments can observe an existing replica but cannot replace it.
     pub observe_http: bool,
     /// Derived path to the active app directory
@@ -112,6 +115,7 @@ impl Default for AppConfig {
             environment: String::new(),
             version: String::new(),
             http_generation: String::new(),
+            install_key: None,
             observe_http: false,
             path: PathBuf::new(),
             #[cfg(test)]

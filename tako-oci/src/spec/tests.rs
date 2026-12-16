@@ -334,3 +334,64 @@ fn secret_files_never_overwrite_an_existing_path() {
     assert!(write("secret-1").is_err());
     assert_eq!(fs::read(original).unwrap(), b"private");
 }
+
+#[test]
+fn installer_requires_a_private_cache_and_no_data_mounts() {
+    use service::Installation::{Install, Prepared};
+    let key = "a".repeat(64);
+    let mut installer = request();
+    installer.installation = Some(Install { cache: key.clone() });
+    assert!(Spec::try_from(installer.clone()).is_err());
+    installer.job = true;
+    assert_eq!(
+        Spec::try_from(installer.clone())
+            .unwrap()
+            .option("tako-install-cache"),
+        Some(key.as_str())
+    );
+    let mut app = request();
+    app.installation = Some(Prepared { key: key.clone() });
+    assert_eq!(
+        Spec::try_from(app).unwrap().option("tako-prepared"),
+        Some(key.as_str())
+    );
+    for invalid in [
+        Install {
+            cache: "../other".into(),
+        },
+        Prepared {
+            key: "deadbeef".into(),
+        },
+        Prepared {
+            key: key.to_uppercase(),
+        },
+    ] {
+        let mut bad = installer.clone();
+        bad.installation = Some(invalid);
+        assert!(Spec::try_from(bad).is_err());
+    }
+    let mut mounted = installer.clone();
+    mounted.mounts.push(
+        service::Mount::bind("/opt/tako/apps/app/prod/data/app", "/tako/data", false).unwrap(),
+    );
+    assert!(Spec::try_from(mounted).is_err());
+    let mut published = installer.clone();
+    published.ports.push(service::PublishedPort {
+        host: None,
+        target: 80,
+    });
+    assert!(Spec::try_from(published).is_err());
+    let mut connected = installer.clone();
+    connected
+        .networks
+        .push(service::Network::named("private".into()));
+    assert!(Spec::try_from(connected).is_err());
+    installer.secrets.push(service::Secret {
+        target: "/key".into(),
+        value: "secret".into(),
+        uid: 0,
+        gid: 0,
+        mode: 0o400,
+    });
+    assert!(Spec::try_from(installer).is_err());
+}

@@ -514,6 +514,9 @@ mod tests {
             ]}}
         }});
         lease.verify_setup(status.to_string().as_bytes()).unwrap();
+        let mut wrong = status.clone();
+        wrong["frontend"]["interfaces"]["eth0"]["mac_address"] = json!("02:00:00:00:00:00");
+        assert!(lease.verify_setup(wrong.to_string().as_bytes()).is_err());
         for pointer in [
             "/frontend/dns_server_ips",
             "/frontend/interfaces/eth0/mac_address",

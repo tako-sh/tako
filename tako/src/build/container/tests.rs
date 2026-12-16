@@ -128,6 +128,7 @@ fn stages_and_commands_preserve_argument_boundaries_without_dockerfile_injection
     fs::create_dir_all(&app).unwrap();
     let mut config = TakoToml::parse(
         r#"
+compile = true
 start = ["bun", "entry file.ts", "$VAR"]
 [[build_stages]]
 install = "prepare"
@@ -189,7 +190,8 @@ fn bun_uses_builder_only_for_dependencies_and_compilation() {
         r#"{"scripts":{"build":"build"}} "#,
     )
     .unwrap();
-    let config = TakoToml::parse("[build]\ninclude=['migrations/input.txt']").unwrap();
+    let config =
+        TakoToml::parse("compile=true\n[build]\ninclude=['migrations/input.txt']").unwrap();
     let mut recipe = recipe(BuildAdapter::Bun, "dist/server.mjs");
     recipe.bun_hook = Some("migrations/run.ts".into());
     recipe.assets.push("public".into());
@@ -228,7 +230,11 @@ fn bun_preserves_dependency_cache_without_skipping_implicit_native_builds() {
     fs::write(root.path().join("bun.lock"), "").unwrap();
     let render = || {
         recipe(BuildAdapter::Bun, "index.ts")
-            .render(root.path(), Path::new(""), &TakoToml::default())
+            .render(
+                root.path(),
+                Path::new(""),
+                &TakoToml::parse("compile=true").unwrap(),
+            )
             .unwrap()
     };
     let plain = render();
@@ -248,7 +254,7 @@ fn custom_bun_http_scripts_keep_their_main_and_separate_sdk_hook() {
     let mut recipe = recipe(BuildAdapter::Bun, "");
     recipe.bun_hook = Some("release.ts".into());
     let render = |start: &str| {
-        let config = TakoToml::parse(&format!("start={start}")).unwrap();
+        let config = TakoToml::parse(&format!("compile=true\nstart={start}")).unwrap();
         recipe.render(root.path(), Path::new(""), &config)
     };
     let file = render("['bun','run','http.ts','two words']").unwrap();
@@ -284,7 +290,7 @@ fn bun_compiler_generates_static_lazy_imports_for_every_sdk_role() {
     let unusual = "quoted\"<>\u{2028}\u{2029}.ts";
     fs::write(root.path().join("server/channels").join(unusual), "").unwrap();
     fs::write(root.path().join("index.ts"), "").unwrap();
-    let config = TakoToml::parse("app_root='server'").unwrap();
+    let config = TakoToml::parse("compile=true\napp_root='server'").unwrap();
     let mut recipe = recipe(BuildAdapter::Bun, "index.ts");
     recipe.bun_hook = Some("migrate.ts".into());
     let file = recipe.render(root.path(), Path::new(""), &config).unwrap();
@@ -383,4 +389,535 @@ fn rust_binary_output_path_is_a_positional_argument() {
     assert_eq!(&args[4..], &[output, "--bin", "web"]);
     assert!(!args[2].contains(output));
     assert!(args[2].contains(r#""/out/$entry""#));
+}
+
+fn image_install(file: &str) -> Vec<String> {
+    let label = file
+        .lines()
+        .find_map(|line| line.strip_prefix("LABEL sh.tako.install='"))
+        .unwrap()
+        .strip_suffix('\'')
+        .unwrap();
+    assert!(!label.contains('\''));
+    tako_core::container::image_install(
+        &serde_json::json!({"Config":{"Labels":{"sh.tako.install":label}}}),
+    )
+    .unwrap()
+}
+
+#[test]
+fn source_apps_install_only_at_activation_by_default() {
+    for (runtime, lock, install) in [
+        (
+            BuildAdapter::Bun,
+            "bun.lock",
+            vec!["bun", "install", "--production", "--frozen-lockfile"],
+        ),
+        (
+            BuildAdapter::Node,
+            "package-lock.json",
+            vec![
+                "npm",
+                "ci",
+                "--omit=dev",
+                "--no-audit",
+                "--no-fund",
+                "--prefer-offline",
+                "--prefix",
+                ".",
+            ],
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        let project = root.path().join("services/api");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("package.json"), "{}").unwrap();
+        let config = TakoToml::default();
+        let recipe = recipe(runtime, "main.ts");
+        let render = || recipe.render(root.path(), Path::new("services/api"), &config);
+        assert!(render().unwrap_err().contains("lockfile"));
+        fs::write(project.join(lock), "").unwrap();
+        let file = render().unwrap();
+        assert_eq!(image_install(&file), install);
+        let (build, release) = file.split_once(" AS runtime\n").unwrap();
+        assert!(!build.contains("--compile"));
+        assert!(!build.contains("--frozen-lockfile"));
+        assert!(!build.contains(r#""npm ci "#));
+        assert!(build.contains(r#""/app/services/api","/out/services/api""#));
+        assert!(release.contains("WORKDIR /app/services/api"));
+        assert!(!build.contains("apt-get"));
+        let expected = if runtime == BuildAdapter::Bun {
+            vec!["bun", "--no-install", JS_ENTRY]
+        } else {
+            vec!["node", JS_ENTRY]
+        };
+        assert!(release.ends_with(&format!(
+            "CMD {}\n",
+            serde_json::to_string(&expected).unwrap()
+        )));
+    }
+}
+
+#[test]
+fn pnpm_preserves_workspace_install_and_service_directory() {
+    let root = TempDir::new().unwrap();
+    let app = root.path().join("apps/web");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("package.json"), r#"{"scripts":{"build":"build"}}"#).unwrap();
+    fs::write(root.path().join("pnpm-lock.yaml"), "").unwrap();
+    let recipe = recipe(BuildAdapter::Node, "server.mjs");
+    let render = || recipe.render(root.path(), Path::new("apps/web"), &TakoToml::default());
+    assert!(render().unwrap_err().contains("packageManager"));
+    fs::write(
+        root.path().join("package.json"),
+        r#"{"packageManager":"pnpm@10.34.10+sha512.abcd"}"#,
+    )
+    .unwrap();
+    let file = render().unwrap();
+    assert_eq!(file.matches("pnpm@10.34.10").count(), 2);
+    assert!(file.contains("npm_config_store_dir=/tako/cache/pnpm"));
+    assert!(file.contains(r#""stage","/app","pnpm install --frozen-lockfile""#));
+    assert!(file.contains(r#"["pnpm","run","build"]"#));
+    assert!(file.contains("type=cache,target=/tako/cache"));
+    assert!(file.contains(r#""/app","/out""#));
+    assert!(file.contains("WORKDIR /app/apps/web"));
+    assert_eq!(
+        image_install(&file)[4..],
+        ["/app", "pnpm", "install", "--prod", "--frozen-lockfile"]
+    );
+}
+
+#[test]
+fn nested_source_images_keep_declared_patch_files_from_workspace_configuration() {
+    let root = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let app = root.path().join("apps/web");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("package.json"), "{}").unwrap();
+    fs::write(root.path().join("pnpm-lock.yaml"), "").unwrap();
+    fs::write(
+        root.path().join("package.json"),
+        r#"{
+            "packageManager": "pnpm@10.34.10",
+            "patchedDependencies": {"a@1": "fixes/bun.patch"},
+            "pnpm": {"patchedDependencies": {"b@1": "./fixes/legacy.patch"}}
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("pnpm-workspace.yaml"),
+        r#"patchedDependencies: { "foo@1.0.0": "fixes/custom patch.diff" }"#,
+    )
+    .unwrap();
+    let patches = [
+        "fixes/bun.patch",
+        "fixes/legacy.patch",
+        "fixes/custom patch.diff",
+    ];
+    fs::create_dir(root.path().join("fixes")).unwrap();
+    for path in patches.into_iter().chain(["fixes/unrelated.patch"]) {
+        fs::write(root.path().join(path), path).unwrap();
+    }
+    let file = recipe(BuildAdapter::Node, "server.mjs")
+        .render(root.path(), Path::new("apps/web"), &TakoToml::default())
+        .unwrap();
+    let args = file
+        .lines()
+        .filter_map(|line| line.strip_prefix("RUN "))
+        .filter(|line| line.starts_with('['))
+        .map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
+        .find(|args| {
+            args.get(2)
+                .is_some_and(|s| s == include_str!("workspace.mjs"))
+        })
+        .unwrap();
+    assert_eq!(
+        &args[5..],
+        [
+            "fixes/bun.patch",
+            "./fixes/legacy.patch",
+            "fixes/custom patch.diff"
+        ]
+    );
+    let result = std::process::Command::new(&args[0])
+        .args(&args[1..3])
+        .arg(root.path())
+        .arg(out.path())
+        .args(&args[5..])
+        .current_dir(&app)
+        .output();
+    if matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return;
+    }
+    let result = result.unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for path in patches {
+        assert_eq!(fs::read_to_string(out.path().join(path)).unwrap(), path);
+    }
+    assert!(!out.path().join("fixes/unrelated.patch").exists());
+}
+
+#[test]
+fn install_overrides_and_setup_keep_literals_inside_their_stages() {
+    let root = TempDir::new().unwrap();
+    let config = TakoToml::parse(
+        r#"
+runtime = "node"
+install = ["npm", "ci", "a 'quote' and $USER\nFROM scratch"]
+[build]
+builder_image = "build-base:24"
+builder_setup = "echo builder"
+runtime_image = "run-base:24"
+runtime_setup = "echo runtime"
+install = false
+run = "echo building"
+"#,
+    )
+    .unwrap();
+    let file = recipe(BuildAdapter::Node, "main.js")
+        .render(root.path(), Path::new(""), &config)
+        .unwrap();
+    let (build, release) = file.split_once("FROM run-base:24 AS runtime").unwrap();
+    assert!(build.contains("FROM build-base:24 AS build"));
+    assert!(build.find("echo builder").unwrap() < build.find("echo building").unwrap());
+    assert!(!build.contains("echo runtime"));
+    assert!(release.contains("echo runtime"));
+    assert!(!build.contains(r#""npm ci "#));
+    assert_eq!(
+        file.lines()
+            .filter(|line| line.starts_with("FROM "))
+            .count(),
+        3
+    );
+    assert_eq!(
+        image_install(&file),
+        ["npm", "ci", "a 'quote' and $USER\nFROM scratch"]
+    );
+    let disabled =
+        TakoToml::parse("install=false\n[[build_stages]]\ninstall=false\nrun='echo hello'")
+            .unwrap();
+    let file = recipe(BuildAdapter::Bun, "main.ts")
+        .render(root.path(), Path::new(""), &disabled)
+        .unwrap();
+    assert!(image_install(&file).is_empty());
+}
+
+#[test]
+fn npm_build_stays_with_the_app_lockfile_inside_a_bun_workspace() {
+    let root = TempDir::new().unwrap();
+    let app = root.path().join("examples/web");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(root.path().join("bun.lock"), "").unwrap();
+    fs::write(
+        root.path().join("package.json"),
+        r#"{"private":true,"workspaces":["examples/*"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("package.json"),
+        r#"{"name":"web","scripts":{"build":"next build"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("package-lock.json"),
+        r#"{"name":"web","lockfileVersion":3,"packages":{"":{"name":"web"}}}"#,
+    )
+    .unwrap();
+    let config = TakoToml::parse("runtime='node'\npreset='nextjs'").unwrap();
+    let file = recipe(BuildAdapter::Node, ".next/tako-entry.mjs")
+        .render(root.path(), Path::new("examples/web"), &config)
+        .unwrap();
+    let args = file
+        .lines()
+        .filter_map(|line| line.strip_prefix(javascript::CACHE_RUN))
+        .map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
+        .find(|args| args.last().is_some_and(|arg| arg.starts_with("npm ci ")))
+        .unwrap();
+    assert_eq!(args[4], "/app/examples/web");
+    assert!(args[5].contains("--prefix ."));
+    // Run the generated command against a real npm when available. This
+    // fixture has no dependencies and must never contact the registry.
+    let output = std::process::Command::new("npm")
+        .args(args[5].split_whitespace().skip(1))
+        .arg("--offline")
+        .env("npm_config_cache", root.path().join(".npm"))
+        .current_dir(&app)
+        .output();
+    match output {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        other => {
+            let output = other.unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn next_build_traces_sdk_alongside_standalone_server() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join("package-lock.json"), "").unwrap();
+    fs::write(
+        root.path().join("package.json"),
+        r#"{"scripts":{"build":"next build"}}"#,
+    )
+    .unwrap();
+    let config = TakoToml::parse("runtime='node'\npreset='nextjs'").unwrap();
+    let file = recipe(BuildAdapter::Node, ".next/tako-entry.mjs")
+        .render(root.path(), Path::new(""), &config)
+        .unwrap();
+    assert!(image_install(&file).is_empty());
+    assert!(file.contains("npm ci --include=dev"));
+    assert!(file.find(r#"["npm","run","build"]"#).unwrap() < file.find("nodeFileTrace").unwrap());
+    assert!(file.contains(r#""/app","/out",".next/tako-entry.mjs"]"#));
+    assert!(file.contains("node-server.mjs"));
+    assert!(!file.contains("find . -name node_modules"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn source_staging_prunes_generated_dependencies_at_every_depth() {
+    let root = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    fs::write(root.path().join("bun.lock"), "").unwrap();
+    let recipe = recipe(BuildAdapter::Bun, "server.ts");
+    let file = recipe
+        .render(root.path(), Path::new(""), &TakoToml::default())
+        .unwrap();
+    let args = file
+        .lines()
+        .filter_map(|line| line.strip_prefix("RUN "))
+        .map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
+        .find(|args| {
+            args.get(2)
+                .is_some_and(|arg| arg.contains("Tako.generated.Dockerfile"))
+        })
+        .unwrap();
+    for dir in ["node_modules", "packages/ui/node_modules", "dist"] {
+        fs::create_dir_all(root.path().join(dir)).unwrap();
+        fs::write(root.path().join(dir).join("generated.js"), "").unwrap();
+    }
+    let result = std::process::Command::new(&args[0])
+        .args(&args[1..3])
+        .arg(root.path())
+        .arg(out.path())
+        .current_dir(root.path())
+        .status();
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        result => assert!(result.unwrap().success()),
+    }
+    assert!(!out.path().join("node_modules").exists());
+    assert!(!out.path().join("packages/ui/node_modules").exists());
+    assert!(out.path().join("dist/generated.js").exists());
+    assert!(out.path().join("bun.lock").exists());
+}
+
+#[test]
+fn ambiguous_workspace_requires_explicit_package_manager() {
+    let root = TempDir::new().unwrap();
+    for lock in ["bun.lock", "package-lock.json"] {
+        fs::write(root.path().join(lock), "").unwrap();
+    }
+    let recipe = recipe(BuildAdapter::Node, "index.js");
+    let render = || recipe.render(root.path(), Path::new(""), &TakoToml::default());
+    assert!(
+        render()
+            .unwrap_err()
+            .contains("Multiple JavaScript lockfiles")
+    );
+    fs::write(
+        root.path().join("package.json"),
+        r#"{"packageManager":"npm@11.9.0"}"#,
+    )
+    .unwrap();
+    assert_eq!(image_install(&render().unwrap())[0], "npm");
+}
+
+#[test]
+fn nonroot_installer_can_write_the_workspace_root_as_well_as_its_contents() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join("package-lock.json"), "").unwrap();
+    fs::create_dir_all(root.path().join("apps/web")).unwrap();
+    let config =
+        TakoToml::parse("runtime='node'\n[container_options]\nuser={uid=1000,gid=1001}").unwrap();
+    let file = recipe(BuildAdapter::Node, "main.js")
+        .render(root.path(), Path::new("apps/web"), &config)
+        .unwrap();
+    let (_, runtime) = file.split_once(" AS runtime\n").unwrap();
+    assert!(runtime.contains(r#"RUN ["chown","1000:1001","/app"]"#));
+    assert!(runtime.contains(
+        "COPY --from=build --chown=1000:1001 /out/ /app/\nUSER 1000:1001\nWORKDIR /app/apps/web"
+    ));
+}
+
+#[test]
+fn next_workspace_respects_custom_dist_dir_and_tracing_root() {
+    let root = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let project = "ui/apps/web";
+    let app = root.path().join(project);
+    for file in [
+        "build/standalone/apps/web/server.js",
+        "build/tako-entry.mjs",
+        "build/static/chunk.js",
+        "public/logo.png",
+        "node_modules/tako.sh/index.mjs",
+    ] {
+        let path = app.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, file).unwrap();
+    }
+    // Keep this fixture independent of Next's own dependency tracing.
+    let tracer = app.join("node_modules/next/dist/compiled/@vercel/nft.js");
+    fs::create_dir_all(tracer.parent().unwrap()).unwrap();
+    fs::write(
+        tracer,
+        "exports.nodeFileTrace = async () => ({ fileList: [] });",
+    )
+    .unwrap();
+    fs::write(
+        app.join("node_modules/tako.sh/package.json"),
+        r#"{"main":"index.mjs"}"#,
+    )
+    .unwrap();
+    let run = |relative: &str| {
+        fs::write(
+            app.join("build/required-server-files.json"),
+            serde_json::json!({"relativeAppDir":relative}).to_string(),
+        )
+        .unwrap();
+        std::process::Command::new("node")
+            .args([
+                "--input-type=module",
+                "-e",
+                include_str!("nextjs.mjs"),
+                JS_ENTRY,
+            ])
+            .arg(root.path())
+            .arg(out.path())
+            .arg("build/tako-entry.mjs")
+            .current_dir(&app)
+            .output()
+    };
+    match run("apps/web") {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        result => {
+            let output = result.unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    let standalone = out.path().join(project).join("build/standalone");
+    assert!(standalone.join("server.js").is_file());
+    assert!(standalone.join("apps/web/public/logo.png").is_file());
+    assert!(standalone.join("apps/web/build/static/chunk.js").is_file());
+    assert!(!run("../escape").unwrap().status.success());
+}
+
+#[test]
+fn selected_runtime_is_available_before_setup_in_both_custom_stages() {
+    let root = TempDir::new().unwrap();
+    for (runtime, pin, provider, extra) in [
+        (BuildAdapter::Bun, "1.3.9", "oven/bun:1.3.9", ""),
+        (
+            BuildAdapter::Node,
+            "22.14.0",
+            "node:22.14.0-bookworm-slim",
+            "preset='nextjs'",
+        ),
+    ] {
+        let config = TakoToml::parse(&format!(
+            r#"
+runtime = "{}@{pin}"
+{extra}
+install = false
+[build]
+install = false
+builder_image = "company/builder:1"
+runtime_image = "company/release:2"
+builder_setup = "echo builder"
+runtime_setup = "echo release"
+"#,
+            runtime.id()
+        ))
+        .unwrap();
+        let file = recipe(runtime, "index.js")
+            .render(root.path(), Path::new(""), &config)
+            .unwrap();
+        let (build, release) = file
+            .split_once("FROM company/release:2 AS runtime")
+            .unwrap();
+        assert!(build.contains("FROM company/builder:1 AS build"));
+        assert_eq!(
+            file.matches(&format!("FROM {provider} AS tako-{}-tools", runtime.id()))
+                .count(),
+            1
+        );
+        for (stage, setup) in [(build, "echo builder"), (release, "echo release")] {
+            assert!(stage.contains(&format!("COPY --from=tako-{}-tools ", runtime.id())));
+            let path = format!("ENV PATH=/opt/tako/{}/bin:", runtime.id());
+            assert!(stage.find(&path).unwrap() < stage.find(setup).unwrap());
+        }
+        assert!(image_install(&file).is_empty());
+    }
+}
+
+#[test]
+fn compiler_pins_do_not_install_tools_in_final_images() {
+    let root = TempDir::new().unwrap();
+    for (runtime, pin, provider, extra) in [
+        (BuildAdapter::Bun, "1.3.9", "oven/bun:1.3.9", "compile=true"),
+        (BuildAdapter::Go, "1.25", "golang:1.25-bookworm", ""),
+        (BuildAdapter::Rust, "1.92", "rust:1.92-bookworm", ""),
+    ] {
+        let config = TakoToml::parse(&format!(
+            r#"
+runtime = "{}@{pin}"
+{extra}
+[build]
+install = false
+run = "echo compiling"
+builder_image = "build-base:1"
+runtime_image = "run-base:1"
+"#,
+            runtime.id()
+        ))
+        .unwrap();
+        let file = recipe(runtime, "app")
+            .render(root.path(), Path::new(""), &config)
+            .unwrap();
+        let (build, release) = file.split_once("FROM run-base:1 AS runtime").unwrap();
+        assert!(build.contains(provider));
+        assert!(!release.contains(provider));
+        assert!(!release.contains("/opt/tako/"));
+    }
+}
+
+#[test]
+fn node_version_is_independent_of_bun_lockfile_and_base_image() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join("bun.lock"), "").unwrap();
+    let config =
+        TakoToml::parse("runtime='node@22'\n[build]\nruntime_image='company/app:3'").unwrap();
+    let file = recipe(BuildAdapter::Node, "server.js")
+        .render(root.path(), Path::new(""), &config)
+        .unwrap();
+    assert!(file.contains("FROM node:22-bookworm-slim AS build"));
+    let (_, release) = file.split_once("FROM company/app:3 AS runtime").unwrap();
+    assert!(file.contains("FROM node:22-bookworm-slim AS tako-node-tools"));
+    assert!(release.contains("COPY --from=tako-node-tools "));
+    assert!(file.contains("FROM oven/bun:1.4.5@sha256:"));
+    assert!(release.contains("COPY --from=tako-bun-tools "));
+    assert_eq!(image_install(&file)[0], "bun");
 }

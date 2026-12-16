@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path};
 
-use crate::build::BuildAdapter;
+use crate::build::{BuildAdapter, PresetGroup};
 use crate::config::TakoToml;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -13,6 +13,9 @@ pub(super) struct ImageReleaseManifest {
     pub(super) version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) hook: Option<Vec<String>>,
+    /// Explicit images can override the image's install label. An empty argv opts out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) install: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) workers: BTreeMap<String, tako_core::container::ContainerWorker>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -145,7 +148,7 @@ fn resolve_js_preset_main_for_project(
     runtime_adapter: BuildAdapter,
     preset_main: &str,
 ) -> Option<String> {
-    if runtime_adapter != BuildAdapter::Bun {
+    if runtime_adapter.preset_group() != PresetGroup::Js {
         return None;
     }
 
@@ -184,7 +187,7 @@ pub(crate) fn resolve_deploy_main(
         return Ok(normalized);
     }
 
-    if runtime_adapter == BuildAdapter::Bun
+    if runtime_adapter.preset_group() == PresetGroup::Js
         && project_dir
             .join(tako_config.js_app_root())
             .join("workflows")
@@ -221,6 +224,7 @@ pub(super) fn build_image_manifest(
         environment: environment.to_string(),
         version: version.to_string(),
         hook: None,
+        install: None,
         workers: BTreeMap::new(),
         server_workers: BTreeMap::new(),
         public_dir: None,
