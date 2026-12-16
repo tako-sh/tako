@@ -247,6 +247,7 @@ fn request_context_skips_metric_timers_when_metrics_are_disabled() {
         compose_service: None,
         request_timer: None,
         client_ip: None,
+        rate_limit_key: None,
         body_bytes_received: 0,
         upstream_start: None,
         compression: super::compression::ResponseCompression::new(),

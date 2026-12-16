@@ -4,20 +4,23 @@ use crate::socket::{AppStatus, InstanceStatus, Response};
 fn service_urls(
     config: &crate::instances::AppConfig,
     hostname: impl Fn(&tako_network::ServiceTarget) -> String,
-) -> std::collections::BTreeMap<String, String> {
+) -> Result<std::collections::BTreeMap<String, String>, String> {
     use tako_network::ServiceTarget;
     let mut urls = std::collections::BTreeMap::new();
-    let Ok(scope) = crate::native_channel_client::app_scope(&config.deployment_id()) else {
-        return urls;
-    };
+    let scope = crate::native_channel_client::app_scope(&config.deployment_id())
+        .map_err(|error| format!("Invalid service scope: {error}"))?;
     if let Some(group) = &config.compose {
+        // Old persisted releases may predate this validation; report the
+        // unsupported name instead of silently omitting its URL.
+        group
+            .validate()
+            .map_err(|error| format!("Invalid Compose service configuration: {error}"))?;
         for (service, settings) in &group.services {
             if !settings.is_http() && settings.tcp_port.is_none() {
                 continue;
             }
-            let Ok(target) = ServiceTarget::named(&scope, service, settings.tcp_port) else {
-                continue;
-            };
+            let target = ServiceTarget::named(&scope, service, settings.tcp_port)
+                .map_err(|error| format!("Compose service '{service}': {error}"))?;
             let host = hostname(&target);
             let url = match settings.tcp_port {
                 Some(port) => format!("tcp://{host}:{port}"),
@@ -28,14 +31,14 @@ fn service_urls(
     } else {
         let name = scope.as_str().split_once('/').unwrap().0.to_owned();
         if let Some(port) = config.container_options.tcp_port {
-            if let Ok(target) = ServiceTarget::tcp(&scope, port) {
-                urls.insert(name, format!("tcp://{}:{port}", hostname(&target)));
-            }
+            let target = ServiceTarget::tcp(&scope, port)
+                .map_err(|error| format!("Private TCP service: {error}"))?;
+            urls.insert(name, format!("tcp://{}:{port}", hostname(&target)));
         } else {
             urls.insert(name, format!("http://{}", hostname(&scope.into())));
         }
     }
-    urls
+    Ok(urls)
 }
 
 impl crate::ServerState {
@@ -146,12 +149,20 @@ impl crate::ServerState {
             })
             .unwrap_or_default();
 
-        let service_urls = self
+        let (service_urls, service_urls_error) = match self
             .native_services
             .get()
             .and_then(std::sync::Weak::upgrade)
-            .map(|proxy| service_urls(&config, |target| proxy.hostname(target)))
-            .unwrap_or_default();
+        {
+            Some(proxy) => match service_urls(&config, |target| proxy.hostname(target)) {
+                Ok(urls) => (urls, None),
+                Err(error) => (Default::default(), Some(error)),
+            },
+            None => (Default::default(), None),
+        };
+        // Prefer the runtime status error when present; otherwise surface a
+        // service naming/scope error instead of silently dropping URLs.
+        let services_error = services_error.or(service_urls_error);
         let status = AppStatus {
             service_urls,
             kind,
@@ -270,6 +281,32 @@ fn worker_running<'a>(
 mod tests {
     use super::worker_running;
     use tako_core::ComposeServiceStatus;
+
+    #[test]
+    fn invalid_compose_private_service_names_are_reported_instead_of_omitted() {
+        use tako_core::compose::{ComposeConfig, ComposeServiceConfig};
+        let mut config = crate::instances::AppConfig {
+            name: "data".into(),
+            environment: "production".into(),
+            ..Default::default()
+        };
+        config.compose = Some(ComposeConfig {
+            file: "compose.yaml".into(),
+            services: [(
+                "Web".into(),
+                ComposeServiceConfig {
+                    http: true,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        });
+        let error = super::service_urls(&config, |_| "host".into()).unwrap_err();
+        assert!(
+            error.contains("Web") && error.contains("lowercase DNS label"),
+            "{error}"
+        );
+    }
 
     fn container(state: &str, health: &str, exit_code: i64) -> ComposeServiceStatus {
         ComposeServiceStatus {

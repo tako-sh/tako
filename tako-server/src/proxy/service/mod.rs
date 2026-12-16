@@ -26,6 +26,7 @@ use super::request::{
 };
 use crate::lb::Backend;
 use crate::metrics::RequestTimer;
+use crate::proxy::limits::RateLimitKey;
 use async_trait::async_trait;
 use bytes::Bytes;
 use pingora_cache::{CacheKey, CacheMeta, ForcedFreshness, HitHandler, RespCacheable};
@@ -70,8 +71,10 @@ pub struct RequestCtx {
     pub(super) matched_route_path: Option<Arc<str>>,
     pub(super) compose_service: Option<Arc<str>>,
     pub(super) request_timer: Option<RequestTimer>,
-    /// Client IP for per-IP rate limit tracking (released in logging phase)
+    /// Client IP for forwarding headers and metrics.
     pub(super) client_ip: Option<IpAddr>,
+    /// Budget key for concurrent request limiting (released in logging phase).
+    pub(super) rate_limit_key: Option<RateLimitKey>,
     /// Accumulated request body bytes (for chunked transfer size enforcement)
     pub(super) body_bytes_received: u64,
     /// Set when the upstream request is sent; observed when response headers arrive.
@@ -176,6 +179,7 @@ impl ProxyHttp for TakoProxy {
             compose_service: None,
             request_timer: None,
             client_ip: None,
+            rate_limit_key: None,
             body_bytes_received: 0,
             upstream_start: None,
             compression: ResponseCompression::new(),
@@ -476,8 +480,8 @@ impl ProxyHttp for TakoProxy {
     }
 
     async fn logging(&self, session: &mut Session, _e: Option<&Error>, ctx: &mut Self::CTX) {
-        if let Some(ip) = ctx.client_ip.take() {
-            self.ip_tracker.release(ip);
+        if let Some(key) = ctx.rate_limit_key.take() {
+            self.ip_tracker.release_key(key);
         }
 
         ctx.finish_backend_request();

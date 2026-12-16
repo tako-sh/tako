@@ -23,6 +23,9 @@ use tokio::{
 pub(super) const PORT: u16 = 9849;
 const LIMIT: usize = 512;
 const HANDSHAKE: Duration = Duration::from_secs(4);
+const RELAY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_FAILOVER_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub(super) async fn serve(
     proxy: Arc<NativeProxy>,
@@ -108,13 +111,17 @@ impl NativeProxy {
         if self.export_replaced.load(Ordering::Acquire) || target.tcp_port().is_some() {
             return PrivateRoute::Unavailable;
         }
-        let Some(address) = self.directory.read().destination(target, peer, now()) else {
+        let destinations = self.directory.read().destinations(target, peer, now());
+        let Some(&address) = destinations.first() else {
             return PrivateRoute::Unavailable;
         };
         if address != self.address {
             return PrivateRoute::Remote(HttpRelay {
                 source: self.address,
-                destination: SocketAddrV6::new(address, self.service_port, 0, 0),
+                destinations: destinations
+                    .into_iter()
+                    .map(|address| SocketAddrV6::new(address, self.service_port, 0, 0))
+                    .collect(),
                 target: target.clone().into(),
             });
         }
@@ -142,20 +149,57 @@ async fn connect_service(
     .await?
 }
 
+/// Try healthy placements in order. This only fails over before the placement
+/// handshake completes, before any request or application bytes are sent.
+async fn connect_any(
+    source: Ipv6Addr,
+    destinations: &[SocketAddrV6],
+    target: &str,
+) -> io::Result<tokio::net::TcpStream> {
+    let deadline = std::time::Instant::now() + CONNECT_FAILOVER_TIMEOUT;
+    let mut last_error = None;
+    for destination in destinations {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match timeout(remaining, connect_service(source, *destination, target)).await {
+            Ok(Ok(upstream)) => return Ok(upstream),
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    %error,
+                    %destination,
+                    %target,
+                    "Private service placement unavailable; trying another"
+                );
+                last_error = Some(error);
+            }
+            Err(_) => {
+                last_error = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "private service placement connect timed out",
+                ));
+                break;
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| io::Error::other("no private service placement")))
+}
+
 /// Pingora owns the HTTP request on the forwarding server as well as the
 /// destination. The peer handshake is sent once, before the first request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HttpRelay {
     source: Ipv6Addr,
-    destination: SocketAddrV6,
+    destinations: Vec<SocketAddrV6>,
     target: String,
 }
 
 impl HttpRelay {
     pub(crate) fn peer(self) -> Box<pingora_core::upstreams::peer::HttpPeer> {
         use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut peer =
-            pingora_core::upstreams::peer::HttpPeer::new(self.destination, false, String::new());
+        let primary = self.destinations[0];
+        let mut peer = pingora_core::upstreams::peer::HttpPeer::new(primary, false, String::new());
         // One mesh endpoint serves multiple apps and environments. Never
         // reuse a connection whose first frame selected another target.
         let mut key = DefaultHasher::new();
@@ -163,7 +207,8 @@ impl HttpRelay {
         peer.group_key = key.finish();
         peer.options.custom_l4 = Some(Arc::new(self));
         peer.options.connection_timeout = Some(HANDSHAKE);
-        peer.options.write_timeout = Some(Duration::from_secs(30));
+        peer.options.read_timeout = Some(RELAY_READ_TIMEOUT);
+        peer.options.write_timeout = Some(RELAY_WRITE_TIMEOUT);
         Box::new(peer)
     }
 }
@@ -174,7 +219,7 @@ impl pingora_core::connectors::l4::Connect for HttpRelay {
         &self,
         _addr: &pingora_core::protocols::l4::socket::SocketAddr,
     ) -> pingora_core::Result<pingora_core::protocols::l4::stream::Stream> {
-        connect_service(self.source, self.destination, &self.target)
+        connect_any(self.source, &self.destinations, &self.target)
             .await
             .map(Into::into)
             .map_err(|error| {
@@ -227,10 +272,11 @@ async fn handle(
     if proxy.export_replaced.load(Ordering::Acquire) || state.is_draining() {
         return Ok(());
     }
-    let Some(address) = proxy.directory.read().destination(&target, peer, now()) else {
-        return Ok(());
-    };
     if target.tcp_port().is_none() {
+        let available = proxy.directory.read().has_destination(&target, peer, now());
+        if !available {
+            return Ok(());
+        }
         // From here Pingora owns admission and drain accounting per request,
         // including upgrades, streaming responses and keep-alive reuse.
         drop(guard);
@@ -239,6 +285,10 @@ async fn handle(
             .await
             .map_err(io::Error::other);
     }
+    let destinations = proxy.directory.read().destinations(&target, peer, now());
+    let Some(&address) = destinations.first() else {
+        return Ok(());
+    };
     guard.mark_long_lived();
     let (mut upstream, _active) = if address == proxy.address {
         let app = target.app().as_str();
@@ -268,12 +318,12 @@ async fn handle(
             Some(active),
         )
     } else {
-        let upstream = connect_service(
-            proxy.address,
-            SocketAddrV6::new(address, proxy.service_port, 0, 0),
-            &String::from(target),
-        )
-        .await?;
+        let destinations = destinations
+            .into_iter()
+            .map(|address| SocketAddrV6::new(address, proxy.service_port, 0, 0))
+            .collect::<Vec<_>>();
+        let target_frame = String::from(target);
+        let upstream = connect_any(proxy.address, &destinations, &target_frame).await?;
         (upstream, None)
     };
     tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
@@ -595,5 +645,48 @@ mod tests {
         .await
         .unwrap();
         result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_relay_peer_sets_bounded_upstream_timeouts() {
+        let relay = HttpRelay {
+            source: Ipv6Addr::LOCALHOST,
+            destinations: vec![SocketAddrV6::new(Ipv6Addr::LOCALHOST, 9849, 0, 0)],
+            target: "data/production/web".into(),
+        };
+        let peer = relay.peer();
+        assert_eq!(peer.options.connection_timeout, Some(HANDSHAKE));
+        assert_eq!(peer.options.read_timeout, Some(RELAY_READ_TIMEOUT));
+        assert_eq!(peer.options.write_timeout, Some(RELAY_WRITE_TIMEOUT));
+    }
+
+    #[tokio::test]
+    async fn private_relay_connect_fails_over_before_sending_request_data() {
+        let dead = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let live = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let live_port = live.local_addr().unwrap().port();
+        let target = "data/production/web";
+        let accept = tokio::spawn(async move {
+            let (mut socket, _) = live.accept().await.unwrap();
+            assert_eq!(
+                read_target(&mut socket).await.unwrap(),
+                target.parse().unwrap()
+            );
+        });
+        let destinations = [
+            SocketAddrV6::new(Ipv6Addr::LOCALHOST, dead_port, 0, 0),
+            SocketAddrV6::new(Ipv6Addr::LOCALHOST, live_port, 0, 0),
+        ];
+        let upstream = timeout(
+            Duration::from_secs(5),
+            connect_any(Ipv6Addr::LOCALHOST, &destinations, target),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(upstream);
+        accept.await.unwrap();
     }
 }

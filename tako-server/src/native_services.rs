@@ -16,6 +16,7 @@ use tako_network::services::{MAX_LEASE_SECONDS, ServiceHost, ServiceLease, class
 use tako_network::{AppEnv, DeviceId, MemberKind, NetworkId, RegistrySnapshot, ServiceTarget};
 
 const MAX_SERVERS: usize = 256;
+const MAX_PRIVATE_SERVICES_PER_ENV: usize = 127;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placement {
@@ -79,6 +80,8 @@ pub struct ServiceDirectory {
     latest: BTreeMap<DeviceId, (ServiceLease, Instant)>,
     envelope: Option<(u64, Instant)>,
     clock_floor: u64,
+    /// Per-service round-robin cursor across remote placements.
+    selection: parking_lot::Mutex<BTreeMap<ServiceTarget, usize>>,
 }
 
 impl ServiceDirectory {
@@ -90,6 +93,7 @@ impl ServiceDirectory {
             latest: BTreeMap::new(),
             envelope: None,
             clock_floor: 0,
+            selection: Default::default(),
         }
     }
 
@@ -286,15 +290,14 @@ impl ServiceDirectory {
             .filter(|v| now >= v.observed_at && now < v.valid_until && Instant::now() < v.deadline)
     }
 
-    /// A request from a mesh peer can terminate only on this server.
-    pub(crate) fn destination(
+    fn placement_state(
         &self,
         target: &ServiceTarget,
         peer: Option<IpAddr>,
         now: u64,
-    ) -> Option<Ipv6Addr> {
+    ) -> Option<(Ipv6Addr, bool, Vec<Placement>)> {
         let view = self.current(now)?;
-        if peer.is_some_and(|ip| !self.is_server_address(ip, now))
+        if peer.is_some_and(|ip| !view.servers.values().any(|(address, _)| *address == ip))
             || view
                 .names
                 .get(&(target.environment().to_owned(), target.hostname(true)))
@@ -303,13 +306,75 @@ impl ServiceDirectory {
             return None;
         }
         let placements = self.service_placements(target, now);
-        if placements.iter().any(|p| p.server_id == self.local_server) {
-            Some(view.address)
-        } else if peer.is_none() {
-            placements.first().map(|p| p.address)
-        } else {
-            None
+        if placements.is_empty() {
+            return None;
         }
+        let local = placements.iter().any(|p| p.server_id == self.local_server);
+        if peer.is_some() && !local {
+            return None;
+        }
+        Some((view.address, local, placements))
+    }
+
+    fn rotate_placements(&self, target: &ServiceTarget, placements: &mut [Placement]) {
+        if placements.len() <= 1 {
+            return;
+        }
+        let start = {
+            let mut cursor = self.selection.lock();
+            let next = cursor.entry(target.clone()).or_insert(0);
+            let start = *next % placements.len();
+            *next = next.wrapping_add(1);
+            start
+        };
+        placements.rotate_left(start);
+    }
+
+    /// Whether this server can reach the target, without advancing selection.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn has_destination(
+        &self,
+        target: &ServiceTarget,
+        peer: Option<IpAddr>,
+        now: u64,
+    ) -> bool {
+        self.placement_state(target, peer, now).is_some()
+    }
+
+    /// Remote placement candidates in round-robin order for this request.
+    pub(crate) fn destinations(
+        &self,
+        target: &ServiceTarget,
+        peer: Option<IpAddr>,
+        now: u64,
+    ) -> Vec<Ipv6Addr> {
+        let Some((local_address, local, mut placements)) = self.placement_state(target, peer, now)
+        else {
+            return Vec::new();
+        };
+        if local {
+            return vec![local_address];
+        }
+        self.rotate_placements(target, &mut placements);
+        placements.into_iter().map(|p| p.address).collect()
+    }
+
+    /// A request from a mesh peer can terminate only on this server.
+    pub(crate) fn destination(
+        &self,
+        target: &ServiceTarget,
+        peer: Option<IpAddr>,
+        now: u64,
+    ) -> Option<Ipv6Addr> {
+        self.destinations(target, peer, now).into_iter().next()
+    }
+
+    /// Pick a placement for a server-attested invocation, rotating per target.
+    pub(crate) fn select_placement(&self, app: &AppEnv, now: u64) -> Option<Placement> {
+        let target: ServiceTarget = app.clone().into();
+        let mut placements = self.service_placements(&target, now);
+        self.rotate_placements(&target, &mut placements);
+        placements.into_iter().next()
     }
 
     pub(crate) fn hostname(&self, target: &ServiceTarget, now: u64) -> String {
@@ -334,6 +399,9 @@ impl ServiceDirectory {
     ) -> Result<(), String> {
         let slots = crate::compose_runtime::read_slots(files)?;
         let view = self.view.as_mut().ok_or("missing private service view")?;
+        let mut updates = Vec::new();
+        let mut hosts = BTreeMap::new();
+        let mut slot_envs = Vec::new();
         for (env, slot) in slots {
             let filename = format!("service-addresses-{slot}.json");
             let mut book: Vec<(String, u16)> = if files
@@ -351,7 +419,7 @@ impl ServiceDirectory {
                 let target = name
                     .parse::<ServiceTarget>()
                     .map_err(|_| "invalid service allocation")?;
-                if i >= 127
+                if i >= MAX_PRIVATE_SERVICES_PER_ENV
                     || target.environment() != env
                     || target.tcp_port().unwrap_or(80) != *port
                     || index.insert(target, 128 + i as u8).is_some()
@@ -359,29 +427,45 @@ impl ServiceDirectory {
                     return Err("invalid private address book".into());
                 }
             }
-            for target in view.placements.keys().filter(|t| t.environment() == env) {
-                let host = if let Some(host) = index.get(target) {
+            let env_targets: Vec<ServiceTarget> = view
+                .placements
+                .keys()
+                .filter(|target| target.environment() == env)
+                .cloned()
+                .collect();
+            let new_targets = env_targets
+                .iter()
+                .filter(|target| !index.contains_key(*target))
+                .count();
+            if book.len() + new_targets > MAX_PRIVATE_SERVICES_PER_ENV {
+                return Err(format!(
+                    "private service address space for environment '{env}' is full (maximum {MAX_PRIVATE_SERVICES_PER_ENV} services)"
+                ));
+            }
+            for target in env_targets {
+                let host = if let Some(host) = index.get(&target) {
                     *host
                 } else {
-                    if book.len() >= 127 {
-                        tracing::warn!(%env, "Private service subnet is full");
-                        continue;
-                    }
                     book.push((target.clone().into(), target.tcp_port().unwrap_or(80)));
                     127 + book.len() as u8
                 };
-                view.hosts.insert(target.clone(), host);
+                hosts.insert(target, host);
             }
             if book.len() != old {
-                files
-                    .write(
-                        &filename,
-                        &serde_json::to_vec(&book).map_err(|e| e.to_string())?,
-                    )
-                    .map_err(|e| e.to_string())?;
+                updates.push((
+                    filename,
+                    serde_json::to_vec(&book).map_err(|e| e.to_string())?,
+                ));
             }
+            slot_envs.push((slot, env));
+        }
+        for (filename, bytes) in updates {
+            files.write(&filename, &bytes).map_err(|e| e.to_string())?;
+        }
+        for (slot, env) in slot_envs {
             view.slots.insert(slot, env);
         }
+        view.hosts.extend(hosts);
         Ok(())
     }
 

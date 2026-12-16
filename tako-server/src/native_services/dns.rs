@@ -1,4 +1,5 @@
 use super::ServiceDirectory;
+use crate::unix::AcceptBackoff;
 use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
     rr::{
@@ -317,13 +318,36 @@ pub async fn serve_compose_dns(
     let listener = tokio::net::UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     let mut jobs = JoinSet::new();
-    while !*shutdown.borrow() {
+    let mut accept_backoff = AcceptBackoff::new();
+    let result: io::Result<()> = loop {
+        if *shutdown.borrow() {
+            break Ok(());
+        }
         tokio::select! {
-            changed = shutdown.changed() => { if changed.is_err() { break; } }
+            changed = shutdown.changed() => { if changed.is_err() { break Ok(()); } }
             _ = retry.tick(), if needs_upstreams(&view) => { view = read_view()?; }
             _ = jobs.join_next(), if !jobs.is_empty() => {}
-            result = listener.accept(), if jobs.len() < CONNECTIONS => {
-                let (mut stream, _) = result?;
+            _ = tokio::time::sleep_until(accept_backoff.deadline()), if accept_backoff.waiting() => accept_backoff.expired(),
+            result = listener.accept(), if !accept_backoff.waiting() && jobs.len() < CONNECTIONS => {
+                let (mut stream, _) = match result {
+                    Ok(accepted) => {
+                        accept_backoff.reset();
+                        accepted
+                    }
+                    Err(error) => {
+                        if let Some(delay) = accept_backoff.record_error(&error) {
+                            tracing::warn!(
+                                %error,
+                                failures = accept_backoff.failures(),
+                                ?delay,
+                                "Compose DNS listener accept failed; backing off"
+                            );
+                            continue;
+                        }
+                        tracing::error!(%error, "Compose DNS listener accept failed permanently");
+                        break Err(error);
+                    }
+                };
                 if !stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) { continue; }
                 let (directory, mut view) = (directory.clone(), view.clone());
                 jobs.spawn(async move {
@@ -351,9 +375,10 @@ pub async fn serve_compose_dns(
                 });
             }
         }
-    }
+    };
     jobs.shutdown().await;
-    std::fs::remove_file(path)
+    let removed = std::fs::remove_file(path);
+    result.and(removed)
 }
 
 pub async fn serve_dns(
@@ -375,15 +400,37 @@ pub async fn serve_dns(
     let udp = Arc::new(UdpSocket::bind(bind).await?);
     let mut jobs = JoinSet::new();
     let mut buffer = vec![0; MAX_QUERY + 1];
-    loop {
+    let mut udp_backoff = AcceptBackoff::new();
+    let mut tcp_backoff = AcceptBackoff::new();
+    let result: io::Result<()> = loop {
         if *shutdown.borrow() {
-            break;
+            break Ok(());
         }
         tokio::select! {
-            changed = shutdown.changed() => { if changed.is_err() { break; } }
+            changed = shutdown.changed() => { if changed.is_err() { break Ok(()); } }
             _ = jobs.join_next(), if !jobs.is_empty() => {}
-            result = udp.recv_from(&mut buffer) => {
-                let (length, peer) = result?;
+            _ = tokio::time::sleep_until(udp_backoff.deadline()), if udp_backoff.waiting() => udp_backoff.expired(),
+            _ = tokio::time::sleep_until(tcp_backoff.deadline()), if tcp_backoff.waiting() => tcp_backoff.expired(),
+            result = udp.recv_from(&mut buffer), if !udp_backoff.waiting() => {
+                let (length, peer) = match result {
+                    Ok(received) => {
+                        udp_backoff.reset();
+                        received
+                    }
+                    Err(error) => {
+                        if let Some(delay) = udp_backoff.record_error(&error) {
+                            tracing::warn!(
+                                %error,
+                                failures = udp_backoff.failures(),
+                                ?delay,
+                                "DNS UDP receive failed; backing off"
+                            );
+                            continue;
+                        }
+                        tracing::error!(%error, "DNS UDP receive failed permanently");
+                        break Err(error);
+                    }
+                };
                 if length > MAX_QUERY || jobs.len() >= CONNECTIONS
                     || !directory.read().admits(bind.ip(), peer.ip(), now()) { continue; }
                 let query = buffer[..length].to_vec();
@@ -393,8 +440,26 @@ pub async fn serve_dns(
                         && directory.read().admits(bind.ip(), peer.ip(), now()) { let _ = udp.send_to(&reply, peer).await; }
                 });
             }
-            result = tcp.accept(), if jobs.len() < CONNECTIONS => {
-                let (mut stream, peer) = result?;
+            result = tcp.accept(), if !tcp_backoff.waiting() && jobs.len() < CONNECTIONS => {
+                let (mut stream, peer) = match result {
+                    Ok(accepted) => {
+                        tcp_backoff.reset();
+                        accepted
+                    }
+                    Err(error) => {
+                        if let Some(delay) = tcp_backoff.record_error(&error) {
+                            tracing::warn!(
+                                %error,
+                                failures = tcp_backoff.failures(),
+                                ?delay,
+                                "DNS TCP listener accept failed; backing off"
+                            );
+                            continue;
+                        }
+                        tracing::error!(%error, "DNS TCP listener accept failed permanently");
+                        break Err(error);
+                    }
+                };
                 if !directory.read().admits(bind.ip(), peer.ip(), now()) { continue; }
                 let (directory, view) = (directory.clone(), view.clone());
                 jobs.spawn(async move {
@@ -411,10 +476,10 @@ pub async fn serve_dns(
                 });
             }
         }
-    }
+    };
     jobs.abort_all();
     while jobs.join_next().await.is_some() {}
-    Ok(())
+    result
 }
 
 #[cfg(test)]

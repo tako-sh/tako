@@ -123,12 +123,7 @@ impl NativeProxy {
                         Ok(scope) => scope,
                         Err(_) => return tako_core::Response::error("invalid caller app"),
                     };
-                    let placement = router
-                        .directory
-                        .read()
-                        .placements(&scope, now())
-                        .into_iter()
-                        .next();
+                    let placement = router.directory.read().select_placement(&scope, now());
                     let Some(placement) = placement else {
                         return tako_core::Response::coded_error(
                             tako_core::ErrorCode::Unavailable,
@@ -370,13 +365,24 @@ fn local_services(
                             && app
                                 .healthy_service_backend_for_request(0, Some(&service))
                                 .is_some()
-                            && let Ok(target) = tako_network::ServiceTarget::named(
+                        {
+                            match tako_network::ServiceTarget::named(
                                 &scope,
                                 &service,
                                 settings.tcp_port,
-                            )
-                        {
-                            apps.insert(target);
+                            ) {
+                                Ok(target) => {
+                                    apps.insert(target);
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        app = %name,
+                                        %service,
+                                        %error,
+                                        "Skipping private service with an unsupported name"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
