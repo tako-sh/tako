@@ -68,7 +68,10 @@ the mount allowlist, capability restrictions, seccomp and network policy.
 Do not treat the service account as a tenant login.
 
 Netavark configures private bridges and nftables rules. Aardvark provides
-service discovery. Published ports bind to host loopback. The slirp4netns
+service discovery. Each leased IPv4 address determines a locally administered
+unicast MAC address. Replacements that reuse the IP keep the same MAC so
+cached ARP and IPv6 neighbor entries still reach the replacement while other
+replicas keep the bridge alive. Published ports bind to host loopback. The slirp4netns
 uplink disables host-loopback access and provides IPv4 egress. Bridge IPv6
 does not provide external IPv6 connectivity. The private service relay
 retains the existing application authorization checks. Only selected data
