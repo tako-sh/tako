@@ -61,8 +61,11 @@ test("the source image keeps workspace resolution without unrelated apps or inst
     write("packages/util/package.json", { name: "util", dependencies: { ui: "workspace:*" } });
     write("packages/util/index.js");
 
-    const result = Bun.spawnSync([process.execPath, "-e", collect, root, output], {
-      cwd: join(root, "apps/web"),
+    // macOS temporary directories can be reached through a symlink.
+    const alias = join(directory, "linked-root");
+    symlinkSync("root", alias, "dir");
+    const result = Bun.spawnSync([process.execPath, "-e", collect, alias, output], {
+      cwd: join(alias, "apps/web"),
     });
     expect(result.exitCode, result.stderr.toString()).toBe(0);
     for (const file of [
