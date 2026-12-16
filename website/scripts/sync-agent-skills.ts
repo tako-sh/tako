@@ -5,7 +5,7 @@
 // Runs before astro build so the generated files are picked up as static assets.
 
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parseFrontmatter } from "@astrojs/markdown-remark";
 import { fileURLToPath } from "node:url";
@@ -26,21 +26,32 @@ async function main() {
     sha256: string;
   }> = [];
 
-  await mkdir(DEST_DIR, { recursive: true });
+  const destinations = [
+    DEST_DIR,
+    path.join(REPO_ROOT, "skills"),
+    path.join(REPO_ROOT, ".agents/skills"),
+  ];
+  const canonical = entries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+  const canonicalSet = new Set(canonical);
+  for (const directory of destinations) {
+    await mkdir(directory, { recursive: true });
+    for (const existing of await readdir(directory, { withFileTypes: true })) {
+      if (existing.isDirectory() && !canonicalSet.has(existing.name)) {
+        await rm(path.join(directory, existing.name), { recursive: true, force: true });
+      }
+    }
+  }
 
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const slug = entry.name;
+  for (const slug of canonical) {
     const srcPath = path.join(SRC_SKILLS, slug, "SKILL.md");
     const content = await readFile(srcPath, "utf8");
     const { frontmatter } = parseFrontmatter(content);
     const description: unknown = frontmatter["description"];
     const type: unknown = frontmatter["type"];
-    for (const directory of [
-      DEST_DIR,
-      path.join(REPO_ROOT, "skills"),
-      path.join(REPO_ROOT, ".agents/skills"),
-    ]) {
+    for (const directory of destinations) {
       const destDir = path.join(directory, slug);
       await mkdir(destDir, { recursive: true });
       await writeFile(path.join(destDir, "SKILL.md"), content);
