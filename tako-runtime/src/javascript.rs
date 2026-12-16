@@ -139,6 +139,7 @@ pub(crate) fn bun(project_dir: Option<&Path>) -> RuntimeDef {
             watch: vec![],
             build: Some("bun run --no-install --if-present build".to_string()),
         },
+        presets: true,
         envs,
         local_run: js_local_run("bun"),
     }
@@ -163,6 +164,7 @@ pub(crate) fn node(project_dir: Option<&Path>) -> RuntimeDef {
             watch: vec![],
             build: None,
         },
+        presets: true,
         envs: js_production_envs(),
         local_run: js_local_run("node"),
     }
@@ -171,6 +173,12 @@ pub(crate) fn node(project_dir: Option<&Path>) -> RuntimeDef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bun_and_node_support_presets() {
+        assert!(bun(None).presets);
+        assert!(node(None).presets);
+    }
 
     #[test]
     fn bun_defines_local_script_and_eval_rules() {

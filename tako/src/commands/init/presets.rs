@@ -1,6 +1,4 @@
-use crate::build::{
-    BuildAdapter, PresetDefinition, PresetGroup, load_available_group_preset_definitions,
-};
+use crate::build::{BuildAdapter, PresetDefinition, load_available_group_preset_definitions};
 use crate::output;
 
 pub(super) fn fetch_group_presets_for_adapter(
@@ -10,10 +8,10 @@ pub(super) fn fetch_group_presets_for_adapter(
         return Ok(Vec::new());
     }
 
-    let group = adapter.preset_group();
-    if group == PresetGroup::Unknown {
+    if !adapter.supports_presets() {
         return Ok(Vec::new());
     }
+    let group = adapter.preset_group();
 
     let runtime = tokio::runtime::Runtime::new().map_err(|e| {
         std::io::Error::other(format!("Failed to initialize preset fetch runtime: {e}"))

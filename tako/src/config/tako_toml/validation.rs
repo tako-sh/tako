@@ -74,6 +74,26 @@ impl TakoToml {
                     "preset must not include runtime namespace; set top-level `runtime` and use a local preset name (for example `preset = \"tanstack-start\"`).".to_string(),
                 ));
             }
+            if let Some(runtime) = self
+                .runtime
+                .as_deref()
+                .and_then(|runtime| BuildAdapter::from_id(runtime.trim()))
+                && !runtime.supports_presets()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "Runtime '{}' does not support build presets. Remove `preset`.",
+                    runtime.id()
+                )));
+            }
+            if let Some(adapter) = BuildAdapter::from_id(trimmed)
+                && !adapter.supports_presets()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "'{}' is a runtime, not a preset. Set top-level `runtime = \"{}\"` instead.",
+                    adapter.id(),
+                    adapter.id()
+                )));
+            }
         }
         if let Some(runtime) = &self.runtime {
             let trimmed = runtime.trim();

@@ -372,6 +372,23 @@ preset = "github:owner/repo/presets/custom.toml"
 }
 
 #[test]
+fn test_validate_preset_rejects_go_and_rust_runtime_catalogs() {
+    for config in [
+        "runtime = \"go\"\npreset = \"vite\"",
+        "runtime = \"rust\"\npreset = \"vite\"",
+        "preset = \"go\"",
+        "preset = \"rust\"",
+    ] {
+        let err = TakoToml::parse(config).unwrap_err();
+        assert!(
+            err.to_string().contains("does not support build presets")
+                || err.to_string().contains("is a runtime, not a preset"),
+            "{config}: {err}"
+        );
+    }
+}
+
+#[test]
 fn test_validate_preset_rejects_colon_references() {
     let raw = r#"
 preset = "custom:tanstack-start"

@@ -352,7 +352,7 @@ pub(super) fn resolve_dev_preset_ref(project_dir: &Path, cfg: &TakoToml) -> Resu
     {
         return qualify_runtime_local_preset_ref(runtime, preset_ref);
     }
-    if matches!(runtime, BuildAdapter::Unknown | BuildAdapter::Rust) {
+    if runtime == BuildAdapter::Unknown {
         if project_dir.join("package.json").is_file() {
             return Err("Set `dev` in tako.toml or pass an explicit command such as `tako dev -- node server.js`.".to_string());
         }
@@ -475,10 +475,7 @@ pub(super) fn uses_explicit_command_without_runtime_preset(
     if cfg.container.is_some() || cfg.image.is_some() {
         return Ok(true);
     }
-    Ok(matches!(
-        resolve_local_build_adapter(project_dir, cfg)?,
-        BuildAdapter::Unknown | BuildAdapter::Rust
-    ))
+    Ok(resolve_local_build_adapter(project_dir, cfg)? == BuildAdapter::Unknown)
 }
 
 /// Resolve the entrypoint used by `{main}` in an explicit dev command. A

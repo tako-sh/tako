@@ -172,8 +172,7 @@ pub(super) fn prompt_interactive_config(
                         let js_runtime = adapter.preset_group() == PresetGroup::Js;
                         wizard.set_visible("App root", js_runtime);
                         step_history.push(1);
-                        let skip_preset =
-                            matches!(adapter, BuildAdapter::Unknown | BuildAdapter::Rust);
+                        let skip_preset = adapter == BuildAdapter::Unknown;
                         wizard.set_visible("Build preset", !skip_preset);
                         if skip_preset {
                             selected_preset = None;

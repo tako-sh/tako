@@ -17,6 +17,24 @@ fn init_uses_existing_config_runtime() {
 }
 
 #[test]
+fn init_detects_cargo_project_as_rust() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"users\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let adapter = init_adapter(root, None).unwrap();
+    assert_eq!(adapter, BuildAdapter::Rust);
+    let config_path = root.join("tako.toml");
+    run_non_interactive(root, &config_path, adapter, None).unwrap();
+    let config = TakoToml::load_from_file(&config_path).unwrap();
+    assert_eq!(config.runtime.as_deref(), Some("rust"));
+    assert_eq!(config.main.as_deref(), Some("users"));
+}
+
+#[test]
 fn init_defaults_empty_project_to_bun() {
     let project = tempfile::tempdir().unwrap();
     assert_eq!(

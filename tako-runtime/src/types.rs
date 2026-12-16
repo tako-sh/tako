@@ -5,6 +5,9 @@ pub struct RuntimeDef {
 
     pub preset: PresetDef,
 
+    /// Whether this runtime supports framework presets from the preset catalog.
+    pub presets: bool,
+
     pub envs: EnvsDef,
 
     pub local_run: LocalRunDef,

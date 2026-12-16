@@ -9,15 +9,36 @@ fn rust_project_ignores_an_ancestor_bun_workspace() {
     std::fs::create_dir_all(&app).unwrap();
     std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"users\"\n").unwrap();
 
+    let cfg = TakoToml::default();
     assert_eq!(
-        resolve_local_build_adapter(&app, &TakoToml::default()).unwrap(),
+        resolve_local_build_adapter(&app, &cfg).unwrap(),
         BuildAdapter::Rust
     );
+    assert_eq!(resolve_dev_preset_ref(&app, &cfg).unwrap(), "rust");
     let command = vec!["cargo".to_string(), "run".to_string()];
-    assert!(
-        uses_explicit_command_without_runtime_preset(&app, &TakoToml::default(), Some(&command))
-            .unwrap()
-    );
+    assert!(!uses_explicit_command_without_runtime_preset(&app, &cfg, Some(&command)).unwrap());
+    let resolved = resolve_dev_run_command(
+        &cfg,
+        &crate::build::BuildPreset::default(),
+        "app",
+        BuildAdapter::Rust,
+        false,
+        &app,
+        Some(&command),
+    )
+    .unwrap();
+    assert_eq!(resolved, command);
+    let default = resolve_dev_run_command(
+        &cfg,
+        &crate::build::BuildPreset::default(),
+        "app",
+        BuildAdapter::Rust,
+        false,
+        &app,
+        None,
+    )
+    .unwrap();
+    assert_eq!(default, vec!["cargo", "run"]);
 }
 
 #[test]
@@ -63,8 +84,9 @@ fn a_rust_exporter_keeps_rust_startup_for_a_mixed_project() {
         resolve_local_build_adapter(temp.path(), &cfg).unwrap(),
         BuildAdapter::Rust
     );
+    assert_eq!(resolve_dev_preset_ref(temp.path(), &cfg).unwrap(), "rust");
     assert!(
-        uses_explicit_command_without_runtime_preset(temp.path(), &cfg, Some(&command)).unwrap()
+        !uses_explicit_command_without_runtime_preset(temp.path(), &cfg, Some(&command)).unwrap()
     );
 }
 

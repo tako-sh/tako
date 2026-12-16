@@ -1,5 +1,6 @@
 mod go;
 mod javascript;
+mod rust;
 mod sdk;
 mod types;
 
@@ -30,12 +31,13 @@ pub fn runtime_def_for(id: &str, project_dir: Option<&std::path::Path>) -> Optio
         "bun" => Some(javascript::bun(project_dir)),
         "node" => Some(javascript::node(project_dir)),
         "go" => Some(go::runtime(project_dir)),
+        "rust" => Some(rust::runtime(project_dir)),
         _ => None,
     }
 }
 
 /// Known runtime IDs.
-pub const KNOWN_RUNTIME_IDS: &[&str] = &["bun", "node", "go"];
+pub const KNOWN_RUNTIME_IDS: &[&str] = &["bun", "node", "go", "rust"];
 
 #[cfg(test)]
 mod tests {

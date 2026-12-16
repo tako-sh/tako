@@ -8,16 +8,14 @@ use crate::build::infer_adapter_from_preset_reference;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresetGroup {
     Js,
-    Go,
-    Unknown,
+    None,
 }
 
 impl PresetGroup {
     pub fn id(self) -> &'static str {
         match self {
             PresetGroup::Js => "javascript",
-            PresetGroup::Go => "go",
-            PresetGroup::Unknown => "unknown",
+            PresetGroup::None => "none",
         }
     }
 }
@@ -56,11 +54,16 @@ impl BuildAdapter {
         self.id()
     }
 
+    /// Whether this runtime participates in the remote framework preset catalog.
+    pub fn supports_presets(self) -> bool {
+        self.runtime_def().is_some_and(|def| def.presets)
+    }
+
     pub fn preset_group(self) -> PresetGroup {
-        match self {
-            BuildAdapter::Bun | BuildAdapter::Node => PresetGroup::Js,
-            BuildAdapter::Go => PresetGroup::Go,
-            BuildAdapter::Rust | BuildAdapter::Unknown => PresetGroup::Unknown,
+        if self.supports_presets() {
+            PresetGroup::Js
+        } else {
+            PresetGroup::None
         }
     }
 
@@ -79,8 +82,13 @@ pub fn infer_main_entrypoint_from_def(def: &RuntimeDef, project_dir: &Path) -> O
     if let Some(ref manifest) = def.entrypoint.manifest
         && let Some(main) = infer_manifest_main(project_dir, &manifest.file, &manifest.field)
     {
-        // Only use manifest main if it looks like a file path (not a module specifier)
-        if project_dir.join(&main).is_file() || main.starts_with('.') {
+        // JSON package main can be a bare module specifier; only use it when
+        // it resolves to a project file. TOML runtime manifests (Cargo.toml)
+        // name the binary directly.
+        if manifest.file.ends_with(".toml")
+            || project_dir.join(&main).is_file()
+            || main.starts_with('.')
+        {
             return Some(main);
         }
     }
@@ -182,15 +190,20 @@ pub(crate) fn resolve_local_build_adapter(
 }
 
 pub fn detect_build_adapter(project_dir: &Path) -> BuildAdapter {
+    // A local native manifest owns the project even inside a JavaScript
+    // workspace. A local package.json keeps mixed projects on JavaScript.
+    if project_dir.join("Cargo.toml").is_file() && !project_dir.join("package.json").is_file() {
+        return BuildAdapter::Rust;
+    }
+    if project_dir.join("go.mod").is_file() {
+        return BuildAdapter::Go;
+    }
+
     // A nested npm, Yarn or pnpm project owns its own dependencies, even if
     // the surrounding workspace uses Bun.
     let js_root = tako_runtime::find_js_project_root(project_dir);
     if js_root.join("bun.lock").is_file() || js_root.join("bun.lockb").is_file() {
         return BuildAdapter::Bun;
-    }
-
-    if project_dir.join("go.mod").is_file() {
-        return BuildAdapter::Go;
     }
 
     if let Ok(contents) = std::fs::read_to_string(project_dir.join("package.json"))
@@ -222,18 +235,26 @@ fn infer_manifest_main(project_dir: &Path, file: &str, field: &str) -> Option<St
     }
 
     let raw = fs::read_to_string(manifest_path).ok()?;
-    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-
-    let mut value = &parsed;
-    for segment in field.split('.') {
-        value = value.get(segment)?;
-    }
-    let main = value.as_str()?.trim();
+    let main = if file.ends_with(".toml") {
+        let parsed: toml::Value = toml::from_str(&raw).ok()?;
+        let mut value = &parsed;
+        for segment in field.split('.') {
+            value = value.get(segment)?;
+        }
+        value.as_str()?.trim().to_string()
+    } else {
+        let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let mut value = &parsed;
+        for segment in field.split('.') {
+            value = value.get(segment)?;
+        }
+        value.as_str()?.trim().to_string()
+    };
     if main.is_empty() {
         return None;
     }
 
-    Some(main.to_string())
+    Some(main)
 }
 
 #[cfg(test)]
@@ -378,7 +399,11 @@ mod tests {
                 .contains("main = \"index.js\"")
         );
         assert!(go.contains("main = \"app\""));
-        assert!(builtin_base_preset_content_for_alias("rust").is_none());
+        assert!(
+            builtin_base_preset_content_for_alias("rust")
+                .unwrap()
+                .contains("main = \"app\"")
+        );
     }
 
     #[test]
@@ -394,10 +419,25 @@ mod tests {
     fn build_adapter_maps_to_preset_group() {
         assert_eq!(BuildAdapter::Bun.preset_group(), PresetGroup::Js);
         assert_eq!(BuildAdapter::Node.preset_group(), PresetGroup::Js);
-        assert_eq!(BuildAdapter::Go.preset_group(), PresetGroup::Go);
-        assert_eq!(BuildAdapter::Unknown.preset_group(), PresetGroup::Unknown);
+        assert_eq!(BuildAdapter::Go.preset_group(), PresetGroup::None);
+        assert_eq!(BuildAdapter::Rust.preset_group(), PresetGroup::None);
+        assert_eq!(BuildAdapter::Unknown.preset_group(), PresetGroup::None);
         assert_eq!(PresetGroup::Js.id(), "javascript");
-        assert_eq!(PresetGroup::Go.id(), "go");
+        assert_eq!(PresetGroup::None.id(), "none");
+    }
+
+    #[test]
+    fn rust_infers_the_cargo_package_binary_name() {
+        let temp = TempDir::new().unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname = \"users\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            BuildAdapter::Rust.infer_main_entrypoint(temp.path()),
+            Some("users".to_string())
+        );
     }
 
     #[test]
@@ -467,19 +507,28 @@ mod tests {
     }
 
     #[test]
-    fn detect_build_adapter_ignores_cargo_toml() {
+    fn detect_build_adapter_uses_cargo_toml_for_rust() {
         let temp = TempDir::new().unwrap();
         std::fs::write(
             temp.path().join("Cargo.toml"),
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"",
         )
         .unwrap();
-        assert_eq!(detect_build_adapter(temp.path()), BuildAdapter::Unknown);
+        assert_eq!(detect_build_adapter(temp.path()), BuildAdapter::Rust);
+        std::fs::write(temp.path().join("bun.lock"), "").unwrap();
+        let app = temp.path().join("apps").join("rust");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"rust\"\nversion = \"0.1.0\"",
+        )
+        .unwrap();
+        assert_eq!(detect_build_adapter(&app), BuildAdapter::Rust);
     }
 
     #[test]
     fn builtin_base_preset_content_parses_as_valid_preset() {
-        for alias in &["bun", "node", "go"] {
+        for alias in &["bun", "node", "go", "rust"] {
             let content = builtin_base_preset_content_for_alias(alias).unwrap();
             let parsed: toml::Value = toml::from_str(&content).unwrap_or_else(|e| {
                 panic!("failed to parse generated preset for {alias}: {e}\n---\n{content}")

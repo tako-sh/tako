@@ -76,16 +76,13 @@ pub(super) fn preset_default_main(
     adapter: BuildAdapter,
     group_presets: &[PresetDefinition],
 ) -> Option<String> {
-    match preset_ref {
-        "bun" | "node" => {
-            let def = adapter.runtime_def()?;
-            def.preset.main
-        }
-        _ => group_presets
-            .iter()
-            .find(|preset| preset.name == preset_ref)
-            .and_then(|preset| preset.main.clone()),
+    if preset_ref == adapter.default_preset() {
+        return adapter.runtime_def().and_then(|def| def.preset.main);
     }
+    group_presets
+        .iter()
+        .find(|preset| preset.name == preset_ref)
+        .and_then(|preset| preset.main.clone())
 }
 
 pub(super) struct TemplateParams<'a> {

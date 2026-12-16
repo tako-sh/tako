@@ -1,4 +1,4 @@
-use crate::build::adapter::{BuildAdapter, PresetGroup};
+use crate::build::adapter::BuildAdapter;
 
 use super::{FALLBACK_OFFICIAL_PRESET_REPO, PACKAGE_REPOSITORY_URL};
 
@@ -62,13 +62,19 @@ pub fn qualify_runtime_local_preset_ref(
         );
     }
 
-    let preset_group = runtime.preset_group();
-    if preset_group == PresetGroup::Unknown {
+    if runtime == BuildAdapter::Unknown {
         return Err(format!(
             "Cannot resolve preset '{}' without a known runtime. Set top-level `runtime` explicitly.",
             trimmed
         ));
     }
+    if !runtime.supports_presets() {
+        return Err(format!(
+            "Runtime '{}' does not support build presets. Remove `preset` or choose a runtime with presets.",
+            runtime.id()
+        ));
+    }
+    let preset_group = runtime.preset_group();
 
     let (name, commit) = match trimmed.rsplit_once('@') {
         Some((name, commit)) if !name.trim().is_empty() && !commit.trim().is_empty() => {
@@ -288,6 +294,14 @@ mod tests {
         assert!(parse_preset_reference("bun@").is_err());
         assert!(parse_preset_reference("js/tanstack-start@").is_err());
         assert!(parse_preset_reference("Bun").is_err());
+    }
+
+    #[test]
+    fn runtime_local_presets_require_a_runtime_with_presets() {
+        let err = qualify_runtime_local_preset_ref(BuildAdapter::Rust, "vite").unwrap_err();
+        assert!(err.contains("does not support build presets"), "{err}");
+        let err = qualify_runtime_local_preset_ref(BuildAdapter::Go, "vite").unwrap_err();
+        assert!(err.contains("does not support build presets"), "{err}");
     }
 
     #[test]
