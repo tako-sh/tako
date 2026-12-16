@@ -58,7 +58,9 @@ fn test_validate_route_pattern_empty() {
 #[test]
 fn test_validate_route_pattern_invalid_wildcard() {
     assert!(validate_route_pattern("api*.example.com").is_err());
-    assert!(validate_route_pattern("example.com/api*").is_err());
+    assert!(validate_route_pattern("*.foo*.example.com").is_err());
+    assert!(validate_route_pattern("example.com/api/*/more").is_err());
+    assert!(validate_route_pattern("example.com/api*").is_ok());
 }
 
 #[test]

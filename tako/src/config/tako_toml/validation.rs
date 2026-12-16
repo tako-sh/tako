@@ -893,51 +893,9 @@ fn validate_workflow_worker_name(name: &str) -> Result<()> {
     })
 }
 
-/// Validate route pattern format
+/// Validate route pattern format using the canonical parser shared with the
+/// server and routing tables.
 pub(super) fn validate_route_pattern(pattern: &str) -> Result<()> {
-    if pattern.is_empty() {
-        return Err(ConfigError::InvalidRoutePattern(
-            "Route pattern cannot be empty".to_string(),
-        ));
-    }
-
-    // Basic validation - routes can be:
-    // - Exact hostname: api.example.com
-    // - Wildcard subdomain: *.example.com
-    // - Path-based: example.com/api/*
-    // - Combined: *.example.com/admin/*
-
-    // Check for invalid characters
-    for c in pattern.chars() {
-        if !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '*' && c != '/' {
-            return Err(ConfigError::InvalidRoutePattern(format!(
-                "Invalid character in route pattern: '{}'",
-                c
-            )));
-        }
-    }
-
-    // Wildcard must be at start of a segment
-    if pattern.contains('*') {
-        let parts: Vec<&str> = pattern.split('/').collect();
-        let hostname = parts[0];
-
-        // Check hostname wildcards
-        if hostname.contains('*') && !hostname.starts_with("*.") {
-            return Err(ConfigError::InvalidRoutePattern(
-                "Wildcard in hostname must be at the start (e.g., *.example.com)".to_string(),
-            ));
-        }
-
-        // Check path wildcards
-        for part in parts.iter().skip(1) {
-            if part.contains('*') && *part != "*" {
-                return Err(ConfigError::InvalidRoutePattern(
-                    "Wildcard in path must be a complete segment (e.g., /api/*)".to_string(),
-                ));
-            }
-        }
-    }
-
-    Ok(())
+    tako_core::routes::validate_route(pattern)
+        .map_err(|error| ConfigError::InvalidRoutePattern(error.to_string()))
 }

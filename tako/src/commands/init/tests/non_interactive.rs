@@ -55,7 +55,7 @@ fn init_uses_the_nextjs_adapter_even_in_a_bun_workspace() {
     let root = project.path();
     std::fs::write(root.join("bun.lock"), "").unwrap();
     std::fs::write(root.join("package.json"), r#"{"name":"next-app"}"#).unwrap();
-    std::fs::write(root.join("next.config.mjs"), "export default {};").unwrap();
+    std::fs::write(root.join("next.config.ts"), "export default {};").unwrap();
     let config_path = root.join("tako.toml");
     let adapter = init_adapter(root, None).unwrap();
     run_non_interactive(root, &config_path, adapter, None).unwrap();

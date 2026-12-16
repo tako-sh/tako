@@ -528,7 +528,7 @@ fn nested_source_images_keep_declared_patch_files_from_workspace_configuration()
         .map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
         .find(|args| {
             args.get(2)
-                .is_some_and(|s| s == include_str!("workspace.mjs"))
+                .is_some_and(|s| s == include_str!("workspace.ts"))
         })
         .unwrap();
     assert_eq!(
@@ -798,7 +798,7 @@ fn next_workspace_respects_custom_dist_dir_and_tracing_root() {
             .args([
                 "--input-type=module",
                 "-e",
-                include_str!("nextjs.mjs"),
+                include_str!("nextjs.ts"),
                 JS_ENTRY,
             ])
             .arg(root.path())

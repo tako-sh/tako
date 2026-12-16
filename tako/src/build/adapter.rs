@@ -3,6 +3,8 @@ use std::path::Path;
 
 use tako_runtime::RuntimeDef;
 
+use crate::build::infer_adapter_from_preset_reference;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresetGroup {
     Js,
@@ -106,7 +108,9 @@ pub fn builtin_base_preset_content_for_alias(alias: &str) -> Option<String> {
     Some(out)
 }
 
-pub(crate) fn resolve_local_build_adapter(
+/// Canonical build-adapter resolution shared by deploy, dev, run, codegen and
+/// config helpers. Callers must not keep their own precedence rules.
+pub(crate) fn resolve_build_adapter(
     project_dir: &Path,
     cfg: &crate::config::TakoToml,
 ) -> Result<BuildAdapter, String> {
@@ -121,6 +125,7 @@ pub(crate) fn resolve_local_build_adapter(
         });
     }
 
+    // A Next.js project can use Bun to install while running on Node.
     if cfg
         .preset
         .as_deref()
@@ -130,13 +135,35 @@ pub(crate) fn resolve_local_build_adapter(
     }
 
     // A Cargo project owns its runtime even inside a Bun workspace. Otherwise
-    // an ancestor `bun.lock` would cause JavaScript code generation
-    // and delete the Rust app's schema. A local JavaScript manifest still wins
-    // for mixed projects such as a Bun app with a native addon.
+    // an ancestor `bun.lock` would cause JavaScript code generation and delete
+    // the Rust app's schema. A local JavaScript manifest still wins for mixed
+    // projects such as a Bun app with a native addon, unless the project ships
+    // the explicit Rust schema exporter.
     if crate::build::schemas::has_rust_schema_exporter(project_dir, cfg)
         || crate::build::schemas::is_rust_native_project(project_dir, cfg)
     {
-        return Ok(BuildAdapter::Unknown);
+        return Ok(BuildAdapter::Rust);
+    }
+    // A compiled Go service is never selected by a workspace frontend lock.
+    if project_dir.join("go.mod").is_file() {
+        return Ok(BuildAdapter::Go);
+    }
+
+    if !cfg.start.is_empty() {
+        // Require an explicit runtime or preset for an arbitrary command with
+        // only frontend tooling; its lockfile must not choose the runtime.
+        let Some(preset) = cfg
+            .preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(BuildAdapter::Unknown);
+        };
+        let inferred = infer_adapter_from_preset_reference(preset);
+        if inferred != BuildAdapter::Unknown {
+            return Ok(inferred);
+        }
     }
 
     let adapter = detect_build_adapter(project_dir);
@@ -145,6 +172,13 @@ pub(crate) fn resolve_local_build_adapter(
         return Ok(BuildAdapter::Unknown);
     }
     Ok(adapter)
+}
+
+pub(crate) fn resolve_local_build_adapter(
+    project_dir: &Path,
+    cfg: &crate::config::TakoToml,
+) -> Result<BuildAdapter, String> {
+    resolve_build_adapter(project_dir, cfg)
 }
 
 pub fn detect_build_adapter(project_dir: &Path) -> BuildAdapter {
@@ -371,6 +405,65 @@ mod tests {
         let temp = TempDir::new().unwrap();
         std::fs::write(temp.path().join("go.mod"), "module example.com/app").unwrap();
         assert_eq!(detect_build_adapter(temp.path()), BuildAdapter::Go);
+    }
+
+    #[test]
+    fn resolve_build_adapter_handles_compiled_and_mixed_projects() {
+        let temp = TempDir::new().unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let config = crate::config::TakoToml::default();
+        assert_eq!(
+            super::resolve_local_build_adapter(temp.path(), &config).unwrap(),
+            BuildAdapter::Rust
+        );
+        // A local JS manifest keeps a mixed-ecosystem project on its JS runtime.
+        std::fs::write(temp.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
+        std::fs::write(temp.path().join("bun.lock"), "").unwrap();
+        assert_eq!(
+            super::resolve_local_build_adapter(temp.path(), &config).unwrap(),
+            BuildAdapter::Bun
+        );
+        // The explicit Rust exporter still owns schema/runtime selection.
+        std::fs::create_dir_all(temp.path().join("examples")).unwrap();
+        std::fs::write(
+            temp.path().join("examples/tako_schema.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::resolve_local_build_adapter(temp.path(), &config).unwrap(),
+            BuildAdapter::Rust
+        );
+    }
+
+    #[test]
+    fn resolve_build_adapter_keeps_arbitrary_start_commands_runtime_neutral() {
+        let temp = TempDir::new().unwrap();
+        std::fs::write(temp.path().join("bun.lock"), "").unwrap();
+        let nested = temp.path().join("apps").join("native");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("package.json"), r#"{"name":"tooling"}"#).unwrap();
+        let config = crate::config::TakoToml {
+            start: vec!["bin/app".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::resolve_local_build_adapter(&nested, &config).unwrap(),
+            BuildAdapter::Unknown
+        );
+        let configured = crate::config::TakoToml {
+            start: vec!["bin/app".into()],
+            preset: Some("bun".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::resolve_local_build_adapter(&nested, &configured).unwrap(),
+            BuildAdapter::Bun
+        );
     }
 
     #[test]

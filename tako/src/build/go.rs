@@ -138,14 +138,7 @@ pub fn write_secret_accessors_with_secrets(
     let package_name = detect_package_name(project_dir);
     let path = project_dir.join("tako_secrets.go");
     let content = build_gen_go(&package_name, secret_names);
-    if path.is_file() {
-        let existing = fs::read_to_string(&path)?;
-        if existing == content {
-            return Ok(false);
-        }
-    }
-    fs::write(&path, &content)?;
-    Ok(true)
+    super::safe_write::write_generated_in(project_dir, &path, &content)
 }
 
 #[cfg(test)]

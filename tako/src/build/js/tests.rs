@@ -863,3 +863,51 @@ fn node_codegen_uses_the_installed_sdk_with_node() {
         fs::canonicalize(script).unwrap()
     );
 }
+
+#[test]
+fn generated_declarations_reject_symlinks_and_preserve_modes() {
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
+    let victim_dir = TempDir::new().unwrap();
+    let victim = victim_dir.path().join("victim.txt");
+    fs::write(&victim, "keep").unwrap();
+    #[cfg(unix)]
+    symlink(&victim, dir.path().join("tako.d.ts")).unwrap();
+    assert!(write_tako_declarations(dir.path()).is_err());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+    #[cfg(unix)]
+    fs::remove_file(dir.path().join("tako.d.ts")).unwrap();
+
+    #[cfg(unix)]
+    {
+        fs::write(dir.path().join("tako.d.ts"), "old").unwrap();
+        fs::set_permissions(
+            dir.path().join("tako.d.ts"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        write_tako_declarations(dir.path()).unwrap();
+        assert_eq!(
+            fs::metadata(dir.path().join("tako.d.ts"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let outside = TempDir::new().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        fs::remove_dir(dir.path().join("src")).unwrap();
+        symlink(outside.path(), dir.path().join("src")).unwrap();
+        fs::write(outside.path().join("tako.d.ts"), "outside generated").unwrap();
+        assert!(write_tako_declarations(dir.path()).is_err());
+        assert_eq!(
+            fs::read_to_string(outside.path().join("tako.d.ts")).unwrap(),
+            "outside generated"
+        );
+    }
+}

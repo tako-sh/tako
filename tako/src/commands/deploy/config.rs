@@ -2,6 +2,7 @@ use std::path::Path;
 
 use crate::build::{
     BuildAdapter, infer_adapter_from_preset_reference, qualify_runtime_local_preset_ref,
+    resolve_build_adapter as resolve_canonical_build_adapter,
 };
 use crate::commands::server;
 use crate::config::{SecretsStore, ServerInventory, TakoToml};
@@ -162,9 +163,10 @@ pub(super) async fn resolve_image_platforms(
         let server = servers
             .get(name)
             .ok_or_else(|| format!("Unknown server '{name}'"))?;
-        let target = server.management_target();
+        let target = server.native_target();
         let name = name.clone();
         tasks.spawn(async move {
+            let target = target.map_err(|error| format!("{name}: {error}"))?;
             let mut client = crate::management_http::ManagementClient::for_target(&target)
                 .await
                 .map_err(|error| format!("{name}: {error}"))?;
@@ -200,51 +202,7 @@ pub(super) fn resolve_build_adapter(
     project_dir: &Path,
     tako_config: &TakoToml,
 ) -> Result<BuildAdapter, String> {
-    if let Some(adapter_override) = tako_config
-        .runtime
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return BuildAdapter::from_id(adapter_override).ok_or_else(|| {
-            format!("Invalid runtime '{adapter_override}'. Expected bun, node, go or rust.")
-        });
-    }
-
-    // A Next.js project can use Bun to install while running on Node.
-    if tako_config
-        .preset
-        .as_deref()
-        .is_some_and(crate::build::is_nextjs_preset)
-    {
-        return Ok(BuildAdapter::Node);
-    }
-
-    // A workspace-level frontend lockfile must not select Bun for a compiled service.
-    if project_dir.join("Cargo.toml").is_file() {
-        return Ok(BuildAdapter::Rust);
-    }
-    if project_dir.join("go.mod").is_file() {
-        return Ok(BuildAdapter::Go);
-    }
-
-    if !tako_config.start.is_empty() {
-        // Require an explicit runtime for an arbitrary command with only frontend tooling.
-        let Some(preset) = tako_config
-            .preset
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        else {
-            return Ok(BuildAdapter::Unknown);
-        };
-        let inferred = infer_adapter_from_preset_reference(preset);
-        if inferred != BuildAdapter::Unknown {
-            return Ok(inferred);
-        }
-    }
-
-    Ok(crate::build::detect_build_adapter(project_dir))
+    resolve_canonical_build_adapter(project_dir, tako_config)
 }
 
 pub(super) fn resolve_effective_build_adapter(

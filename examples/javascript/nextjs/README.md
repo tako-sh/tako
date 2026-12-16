@@ -1,6 +1,6 @@
 # Next.js on Tako
 
-This example uses Node.js 24 and the Tako CLI. The [Next.js config](next.config.mjs) wraps the app with `withTako()` from `tako.sh/nextjs`. The [Tako config](tako.toml) selects the generated image and dev server.
+This example uses Node.js 24 and the Tako CLI. The [Next.js config](next.config.ts) wraps the app with `withTako()` from `tako.sh/nextjs`. The [Tako config](tako.toml) selects the generated image and dev server.
 
 ```toml
 name = "nextjs-example"

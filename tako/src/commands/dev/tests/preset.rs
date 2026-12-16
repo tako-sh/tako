@@ -11,7 +11,7 @@ fn rust_project_ignores_an_ancestor_bun_workspace() {
 
     assert_eq!(
         resolve_local_build_adapter(&app, &TakoToml::default()).unwrap(),
-        BuildAdapter::Unknown
+        BuildAdapter::Rust
     );
     let command = vec!["cargo".to_string(), "run".to_string()];
     assert!(
@@ -61,7 +61,7 @@ fn a_rust_exporter_keeps_rust_startup_for_a_mixed_project() {
 
     assert_eq!(
         resolve_local_build_adapter(temp.path(), &cfg).unwrap(),
-        BuildAdapter::Unknown
+        BuildAdapter::Rust
     );
     assert!(
         uses_explicit_command_without_runtime_preset(temp.path(), &cfg, Some(&command)).unwrap()

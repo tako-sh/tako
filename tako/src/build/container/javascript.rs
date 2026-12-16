@@ -344,7 +344,7 @@ impl Plan {
                 "node",
                 "--input-type=module",
                 "-e",
-                include_str!("nextjs.mjs"),
+                include_str!("nextjs.ts"),
                 JS_ENTRY,
                 "/app",
                 "/out",
@@ -355,7 +355,7 @@ impl Plan {
             let mut args = vec![
                 recipe.runtime.id(),
                 "-e",
-                include_str!("workspace.mjs"),
+                include_str!("workspace.ts"),
                 &self.root,
                 &output,
             ];
@@ -461,6 +461,6 @@ pub(super) fn entry(
         args.push("--input-type=module");
     }
     let settings = settings.to_string();
-    args.extend(["-e", include_str!("entry.mjs"), &settings]);
+    args.extend(["-e", include_str!("entry.ts"), &settings]);
     file.run(&args);
 }

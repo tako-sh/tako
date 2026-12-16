@@ -8,6 +8,7 @@ mod inputs;
 pub mod js;
 mod preset;
 pub(crate) mod preset_cache;
+mod safe_write;
 pub mod schemas;
 mod workdir;
 

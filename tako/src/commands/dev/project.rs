@@ -352,7 +352,7 @@ pub(super) fn resolve_dev_preset_ref(project_dir: &Path, cfg: &TakoToml) -> Resu
     {
         return qualify_runtime_local_preset_ref(runtime, preset_ref);
     }
-    if runtime == BuildAdapter::Unknown {
+    if matches!(runtime, BuildAdapter::Unknown | BuildAdapter::Rust) {
         if project_dir.join("package.json").is_file() {
             return Err("Set `dev` in tako.toml or pass an explicit command such as `tako dev -- node server.js`.".to_string());
         }
@@ -475,7 +475,10 @@ pub(super) fn uses_explicit_command_without_runtime_preset(
     if cfg.container.is_some() || cfg.image.is_some() {
         return Ok(true);
     }
-    Ok(resolve_local_build_adapter(project_dir, cfg)? == BuildAdapter::Unknown)
+    Ok(matches!(
+        resolve_local_build_adapter(project_dir, cfg)?,
+        BuildAdapter::Unknown | BuildAdapter::Rust
+    ))
 }
 
 /// Resolve the entrypoint used by `{main}` in an explicit dev command. A
@@ -503,8 +506,8 @@ pub(super) fn resolve_explicit_dev_main(
 // Next's own dev server doesn't speak the SDK readiness protocol. Give
 // the SDK a fetch handler that manages it, just like the production adapter.
 fn nextjs_dev_entry(project_dir: &Path) -> std::io::Result<String> {
-    let path = project_dir.join(".tako/nextjs-dev.mjs");
-    crate::build::schemas::write_generated(&path, include_str!("nextjs-dev.mjs"))?;
+    let path = project_dir.join(".tako/nextjs-dev.ts");
+    crate::build::schemas::write_generated_in(project_dir, &path, include_str!("nextjs-dev.ts"))?;
     Ok(path.to_string_lossy().into_owned())
 }
 
