@@ -376,8 +376,7 @@ impl HostedChannelStore {
                 format!(
                     "WITH b AS ({}) SELECT epoch, m.id, m.data_json FROM b
                      LEFT JOIN tako_replay_messages m ON m.app = ?1 AND m.id = b.marker
-                         AND m.channel = ?2 AND m.type = '{CLOSE_MESSAGE_TYPE}' AND m.id > b.floor
-                     WHERE b.marker = b.head",
+                         AND m.channel = ?2 AND m.type = '{CLOSE_MESSAGE_TYPE}' AND m.id > b.floor",
                     bounds()
                 ),
                 self.key(channel),
