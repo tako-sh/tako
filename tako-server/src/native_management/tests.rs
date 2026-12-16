@@ -402,7 +402,6 @@ fn deploy_clients_make_first_deploys_and_failed_state_reads_deny() {
         secrets_digest: None,
         storages: None,
         databases: None,
-        force: false,
     };
     let check = || authorize_command(&state, &scoped(), Some(&scope), &command);
     // CI alone can run an app: a deploy client may make the first deploy.

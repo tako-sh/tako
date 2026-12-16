@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 use crate::config::TakoToml;
 
 pub(super) async fn query_global_server_status(
-    target: &crate::management_http::ManagementTarget,
+    target: &crate::management_http::NativeTarget,
 ) -> GlobalServerStatusResult {
     let _t = output::timed("Query status");
     let mut client = match ManagementClient::for_target(target).await {
@@ -141,7 +141,7 @@ pub(super) async fn query_global_server_status(
     }
 }
 
-fn status_error(message: String) -> GlobalServerStatusResult {
+pub(super) fn status_error(message: String) -> GlobalServerStatusResult {
     GlobalServerStatusResult {
         service_status: "unknown".to_string(),
         server_version: None,

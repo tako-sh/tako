@@ -1002,27 +1002,23 @@ mod tests {
     }
 
     #[test]
-    fn every_explicit_path_command_rejects_cross_app_and_traversal_even_with_force() {
+    fn every_explicit_path_command_rejects_cross_app_and_traversal() {
         let f = Fixture::new();
         for name in ["prepare_release", "prepare_deploy", "run_release", "deploy"] {
-            for force in [false, true] {
-                for path in [
-                    f.release("demo/production"),
-                    f.release("other/staging"),
-                    format!("{}/../v1", f.release(f.scope.as_str())),
-                    format!("{}/apps/demo/staging/releases", f.dir.path().display()),
-                    "apps/demo/staging/releases/v1".into(),
-                    "/etc".into(),
-                    format!("{}/missing", f.release(f.scope.as_str())),
-                ] {
-                    let command =
-                        f.decode_command(json!({"command":name,"path":path,"force":force}));
-                    assert_eq!(f.authorize(&command), Err(PATH_DENIED), "{name}: {path}");
-                }
-                let command =
-                    f.decode_command(json!({"command":name,"app":"demo/production","force":force}));
-                assert_eq!(f.authorize(&command), Err(SCOPE_MISMATCH));
+            for path in [
+                f.release("demo/production"),
+                f.release("other/staging"),
+                format!("{}/../v1", f.release(f.scope.as_str())),
+                format!("{}/apps/demo/staging/releases", f.dir.path().display()),
+                "apps/demo/staging/releases/v1".into(),
+                "/etc".into(),
+                format!("{}/missing", f.release(f.scope.as_str())),
+            ] {
+                let command = f.decode_command(json!({"command":name,"path":path}));
+                assert_eq!(f.authorize(&command), Err(PATH_DENIED), "{name}: {path}");
             }
+            let command = f.decode_command(json!({"command":name,"app":"demo/production"}));
+            assert_eq!(f.authorize(&command), Err(SCOPE_MISMATCH));
         }
     }
 
@@ -1101,9 +1097,7 @@ mod tests {
         let releases = f.dir.path().join("apps/demo/staging/releases");
         symlink(f.release("other/staging"), releases.join("escape")).unwrap();
         for name in ["prepare_release", "prepare_deploy", "run_release", "deploy"] {
-            let command = f.decode_command(
-                json!({"command":name,"path":releases.join("escape"),"force":true}),
-            );
+            let command = f.decode_command(json!({"command":name,"path":releases.join("escape")}));
             assert!(f.authorize(&command).is_err(), "{name}");
         }
         for name in [
@@ -1189,9 +1183,8 @@ mod tests {
         ] {
             let mut binding = storage();
             binding.path = Some(path.into());
-            let command = f.decode_command(
-                json!({"command":"deploy","storages":{"files":binding},"force":true}),
-            );
+            let command =
+                f.decode_command(json!({"command":"deploy","storages":{"files":binding}}));
             let error = f.authorize(&command).unwrap_err();
             assert!(error.to_string().starts_with("Local storage"), "{path}");
         }
@@ -1223,9 +1216,9 @@ mod tests {
             "storages":{"files":storage()}}));
         assert_eq!(f.authorize(&command), Ok(()));
         assert_eq!(
-            f.authorize(&f.decode_command(
-                json!({"command":"deploy","path":f.release("other/staging"),"force":true})
-            )),
+            f.authorize(
+                &f.decode_command(json!({"command":"deploy","path":f.release("other/staging")}))
+            ),
             Err(PATH_DENIED)
         );
     }

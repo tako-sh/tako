@@ -151,8 +151,8 @@ fn installed_proxy() {
 
     let dir = PathBuf::from(env::var_os("TAKO_MEASURE_DIR").unwrap());
     let data = PathBuf::from(env::var_os("TAKO_TEST_RUNTIME_DATA").unwrap());
-    let engine = env::var("TAKO_MEASURE_ENGINE").unwrap();
-    assert!(matches!(engine.as_str(), "crun" | "tako-run"));
+    let engine = env::var("TAKO_MEASURE_ENGINE").unwrap_or_else(|_| "tako-run".into());
+    assert_eq!(engine, "tako-run");
     let offset: usize = env::var("TAKO_MEASURE_OFFSET").unwrap().parse().unwrap();
     let count: usize = env::var("TAKO_MEASURE_COUNT").unwrap().parse().unwrap();
     assert!((1..=1000).contains(&count));
@@ -284,8 +284,8 @@ fn installed_proxy() {
             let bundle = tako_oci::run_dir()
                 .join("tasks")
                 .join(tasks[0]["id"].as_str().unwrap());
-            assert_eq!(bundle.join("run.json").exists(), engine == "tako-run");
-            assert_eq!(bundle.join("config.json").exists(), engine == "crun");
+            assert!(bundle.join("run.json").exists());
+            assert!(!bundle.join("config.json").exists());
             manager.stop_app("bench").await.unwrap();
             assert!(client::list(&labels).await.unwrap().is_empty());
             if index >= 2 {

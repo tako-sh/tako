@@ -111,6 +111,7 @@ mod tests {
                 .routes
                 .is_empty()
         );
+        store.fail_app_commits(false);
         store.delete_app("demo", "production").unwrap();
         assert!(
             store

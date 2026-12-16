@@ -862,7 +862,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires an isolated WireGuard echo server; see e2e/cli/rootless-ssh.py"]
+    #[ignore = "requires an isolated WireGuard echo server; see e2e/cli/rootless-ssh.ts"]
     async fn rootless_tcp_roundtrip() {
         assert_ne!(
             unsafe { libc::geteuid() },

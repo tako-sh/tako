@@ -12,7 +12,7 @@ use std::time::Instant;
 use tako_core::AppStatus;
 use tracing::Instrument;
 
-use remote::query_global_server_status;
+use remote::{query_global_server_status, status_error};
 use render::render_global_status;
 
 #[cfg(test)]
@@ -286,11 +286,14 @@ async fn collect_global_status_results(
         };
 
         let name = server_name.clone();
-        let target = entry.management_target();
+        let target = entry.native_target();
         let span = output::scope(&name);
         join_set.spawn(
             async move {
-                let status = query_global_server_status(&target).await;
+                let status = match target {
+                    Ok(target) => query_global_server_status(&target).await,
+                    Err(error) => status_error(error.to_string()),
+                };
                 (name, status)
             }
             .instrument(span),

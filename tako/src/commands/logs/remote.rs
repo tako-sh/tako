@@ -11,12 +11,12 @@ const LOG_TAIL_BACKLOG_BYTES: usize = 64 * 1024;
 const LOG_TAIL_BACKLOG_LINES: usize = 10;
 
 pub(super) async fn stream_remote_logs(
-    target: &crate::management_http::ManagementTarget,
+    target: &crate::management_http::NativeTarget,
     app: &str,
     sink: SharedLogSink,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut client = ManagementClient::for_target(target).await?;
-    let metadata_limit = usize::from(client.is_native());
+    let metadata_limit = 1;
     let metadata = client
         .fetch_log_bytes(app, LogCursor::default(), None, metadata_limit)
         .await?;
@@ -60,7 +60,7 @@ pub(super) async fn stream_remote_logs(
 }
 
 pub(super) async fn collect_remote_log_bytes(
-    target: &crate::management_http::ManagementTarget,
+    target: &crate::management_http::NativeTarget,
     app: &str,
     days: u32,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {

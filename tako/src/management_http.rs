@@ -1,4 +1,3 @@
-use std::net::IpAddr;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -6,13 +5,10 @@ use sha2::{Digest, Sha256};
 use tako_core::HelloResponse;
 use tako_core::{Command, Response};
 
-mod auth;
 mod native;
 
-use reqwest::header::HeaderMap;
 use tako_network::api::ManagementAction;
 
-pub(crate) const MANAGEMENT_PORT: u16 = 9844;
 const MANAGEMENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MANAGEMENT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const MANAGEMENT_DEPLOY_RPC_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -37,12 +33,6 @@ pub(crate) enum ManagementError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ManagementTarget {
-    Legacy { host: String },
-    Native(NativeTarget),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NativeTarget {
     pub(crate) network: crate::config::LocalNetwork,
     pub(crate) server_id: tako_network::DeviceId,
@@ -52,16 +42,8 @@ pub(crate) struct NativeTarget {
 pub(crate) struct ManagementClient {
     http: reqwest::Client,
     deploy_http: reqwest::Client,
-    signer: ManagementAuth,
+    identity: native::Identity,
     preflight_scope: Option<tako_network::AppEnv>,
-}
-
-enum ManagementAuth {
-    Legacy {
-        host: String,
-        signer: auth::ManagementSigner,
-    },
-    Native(native::Identity),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -83,155 +65,71 @@ impl ManagementClient {
     pub(crate) async fn for_server(
         server: &crate::config::ServerEntry,
     ) -> Result<Self, ManagementError> {
-        Self::for_target(&server.management_target()).await
+        let target = server.native.as_ref().ok_or_else(|| {
+            ManagementError::Message("Server is not an active native network member".into())
+        })?;
+        Self::for_target(target).await
     }
 
-    pub(crate) async fn for_target(target: &ManagementTarget) -> Result<Self, ManagementError> {
-        match target {
-            ManagementTarget::Legacy { host } => Ok(Self {
-                http: http_client(MANAGEMENT_RPC_TIMEOUT)?,
-                deploy_http: http_client(MANAGEMENT_DEPLOY_RPC_TIMEOUT)?,
-                signer: ManagementAuth::Legacy {
-                    host: host.clone(),
-                    signer: auth::ManagementSigner::load().await?,
-                },
-                preflight_scope: None,
-            }),
-            ManagementTarget::Native(target) => {
-                let identity = native::Identity::load(target)?;
-                Ok(Self {
-                    http: identity.client(MANAGEMENT_RPC_TIMEOUT)?,
-                    deploy_http: identity.client(MANAGEMENT_DEPLOY_RPC_TIMEOUT)?,
-                    signer: ManagementAuth::Native(identity),
-                    preflight_scope: None,
-                })
-            }
-        }
+    pub(crate) async fn for_target(target: &NativeTarget) -> Result<Self, ManagementError> {
+        let identity = native::Identity::load(target)?;
+        Ok(Self {
+            http: identity.client(MANAGEMENT_RPC_TIMEOUT)?,
+            deploy_http: identity.client(MANAGEMENT_DEPLOY_RPC_TIMEOUT)?,
+            identity,
+            preflight_scope: None,
+        })
     }
 
     pub(crate) fn set_preflight_scope(&mut self, app: &str) -> Result<(), ManagementError> {
-        if self.is_native() {
-            self.preflight_scope = Some(native::scope(app)?);
-        }
+        self.preflight_scope = Some(native::scope(app)?);
         Ok(())
     }
 
-    pub(crate) fn is_native(&self) -> bool {
-        matches!(self.signer, ManagementAuth::Native(_))
-    }
-
     pub(crate) fn can_manage_server(&self) -> bool {
-        match &self.signer {
-            ManagementAuth::Native(identity) => identity.permissions.is_full(),
-            ManagementAuth::Legacy { .. } => true,
-        }
+        self.identity.permissions.is_full()
     }
 
     pub(crate) fn scoped_apps(&self) -> Option<Vec<String>> {
-        match &self.signer {
-            ManagementAuth::Native(identity) => identity
-                .permissions
-                .deploy_scopes()
-                .map(|scopes| scopes.iter().map(ToString::to_string).collect()),
-            _ => None,
-        }
-    }
-
-    fn url(&self, endpoint: &str) -> String {
-        match &self.signer {
-            ManagementAuth::Native(identity) => identity.url(endpoint),
-            ManagementAuth::Legacy { host, .. } => management_url(host, endpoint),
-        }
+        self.identity
+            .permissions
+            .deploy_scopes()
+            .map(|scopes| scopes.iter().map(ToString::to_string).collect())
     }
 
     fn request(
         &self,
         http: &reqwest::Client,
         endpoint: &str,
-        headers: HeaderMap,
+        headers: reqwest::header::HeaderMap,
     ) -> reqwest::RequestBuilder {
-        http.post(self.url(endpoint)).headers(headers)
+        http.post(self.identity.url(endpoint)).headers(headers)
     }
 
     pub(crate) fn log_fetch_limit(&self, requested: usize) -> usize {
-        if self.is_native() {
-            requested.min(native::MAX_LOG_BYTES)
-        } else {
-            requested
-        }
-    }
-
-    async fn signed_headers(
-        &self,
-        body: &[u8],
-        action: impl FnOnce() -> Result<ManagementAction, ManagementError>,
-    ) -> Result<Vec<HeaderMap>, ManagementError> {
-        match &self.signer {
-            ManagementAuth::Native(identity) => Ok(vec![identity.headers(action()?)?]),
-            ManagementAuth::Legacy { signer, .. } => signer
-                .sign_headers(body)
-                .await?
-                .into_iter()
-                .map(|signed| {
-                    let mut headers = HeaderMap::new();
-                    for (name, value) in [
-                        (auth::HEADER_KEY_FINGERPRINT, signed.key_fingerprint),
-                        (auth::HEADER_TIMESTAMP, signed.timestamp),
-                        (auth::HEADER_NONCE, signed.nonce),
-                        (auth::HEADER_SIGNATURE, signed.signature),
-                    ] {
-                        headers.insert(
-                            name,
-                            value.parse().map_err(
-                                |error: reqwest::header::InvalidHeaderValue| {
-                                    ManagementError::Message(error.to_string())
-                                },
-                            )?,
-                        );
-                    }
-                    Ok(headers)
-                })
-                .collect(),
-        }
+        requested.min(native::MAX_LOG_BYTES)
     }
 
     pub(crate) async fn send(&mut self, command: &Command) -> Result<Response, ManagementError> {
         let body = serde_json::to_vec(command)
             .map_err(|error| ManagementError::Message(error.to_string()))?;
-        let signed_headers = self
-            .signed_headers(&body, || {
-                native::rpc_action(command, &body, self.preflight_scope.as_ref())
-            })
-            .await?;
-        let mut last_auth_error = None;
+        let action = native::rpc_action(command, &body, self.preflight_scope.as_ref())?;
+        let headers = self.identity.headers(action)?;
         let timeout = management_rpc_timeout_for_command(command);
         let http = if timeout == MANAGEMENT_DEPLOY_RPC_TIMEOUT {
             &self.deploy_http
         } else {
             &self.http
         };
-
-        for headers in signed_headers {
-            let response = self
-                .request(http, "rpc", headers)
-                .timeout(timeout)
-                .header("content-type", "application/json")
-                .body(body.clone())
-                .send()
-                .await
-                .map_err(|error| ManagementError::Message(error.to_string()))?;
-
-            let parsed = parse_response(response).await?;
-            if is_auth_error(&parsed) {
-                last_auth_error = parsed.error_message().map(str::to_string);
-                continue;
-            }
-            return Ok(parsed);
-        }
-
-        Err(ManagementError::Message(
-            last_auth_error.unwrap_or_else(|| "management auth failed".to_string()),
-        ))
+        let response = self
+            .request(http, "rpc", headers)
+            .timeout(timeout)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| ManagementError::Message(error.to_string()))?;
+        parse_response(response).await
     }
 
     pub(crate) async fn upload_release_images(
@@ -242,11 +140,6 @@ impl ManagementClient {
     ) -> Result<Response, ManagementError> {
         use futures_util::{StreamExt, stream};
         use tokio_util::io::ReaderStream;
-        let ManagementAuth::Native(identity) = &self.signer else {
-            return Err(ManagementError::Message(
-                "Image deployment requires a pinned Tako network connection".into(),
-            ));
-        };
         let (upload, sha256) = tokio::task::spawn_blocking(move || {
             let sha256 = upload.sha256().map_err(|e| e.to_string())?;
             Ok::<_, String>((upload, sha256))
@@ -262,7 +155,7 @@ impl ManagementClient {
             upload.expanded_size,
             &sha256,
         );
-        let headers = identity.headers(ManagementAction::ReleaseImages {
+        let headers = self.identity.headers(ManagementAction::ReleaseImages {
             scope: Some(native::scope(app)?),
             sha256: hex::encode(Sha256::digest(&auth_body)),
         })?;
@@ -304,66 +197,24 @@ impl ManagementClient {
             since_unix_secs,
             max_bytes,
         );
-        let signed_headers = self
-            .signed_headers(&auth_body, || {
-                Ok(ManagementAction::Logs {
-                    scope: Some(native::scope(app)?),
-                    sha256: hex::encode(Sha256::digest(&auth_body)),
-                })
-            })
-            .await?;
-        let mut last_auth_error = None;
-
-        for headers in signed_headers {
-            let mut request = self
-                .request(&self.http, "logs", headers)
-                .header(HEADER_LOG_APP, app)
-                .header(HEADER_LOG_PREVIOUS_OFFSET, cursor.previous.to_string())
-                .header(HEADER_LOG_CURRENT_OFFSET, cursor.current.to_string())
-                .header(HEADER_LOG_MAX_BYTES, max_bytes.to_string());
-            if let Some(since_unix_secs) = since_unix_secs {
-                request = request.header(HEADER_LOG_SINCE_UNIX_SECS, since_unix_secs.to_string());
-            }
-
-            let response = request
-                .send()
-                .await
-                .map_err(|error| ManagementError::Message(error.to_string()))?;
-            match parse_log_fetch(response).await {
-                Ok(fetch) => return Ok(fetch),
-                Err(LogFetchError::Auth(message)) => {
-                    last_auth_error = Some(message);
-                    continue;
-                }
-                Err(LogFetchError::Other(error)) => return Err(error),
-            }
+        let headers = self.identity.headers(ManagementAction::Logs {
+            scope: Some(native::scope(app)?),
+            sha256: hex::encode(Sha256::digest(&auth_body)),
+        })?;
+        let mut request = self
+            .request(&self.http, "logs", headers)
+            .header(HEADER_LOG_APP, app)
+            .header(HEADER_LOG_PREVIOUS_OFFSET, cursor.previous.to_string())
+            .header(HEADER_LOG_CURRENT_OFFSET, cursor.current.to_string())
+            .header(HEADER_LOG_MAX_BYTES, max_bytes.to_string());
+        if let Some(since_unix_secs) = since_unix_secs {
+            request = request.header(HEADER_LOG_SINCE_UNIX_SECS, since_unix_secs.to_string());
         }
-
-        Err(ManagementError::Message(
-            last_auth_error.unwrap_or_else(|| "management auth failed".to_string()),
-        ))
-    }
-}
-
-#[cfg(test)]
-fn rpc_url(host: &str) -> String {
-    management_url(host, "rpc")
-}
-
-fn management_url(host: &str, path: &str) -> String {
-    let trimmed = host.trim();
-    let literal = trimmed
-        .strip_prefix('[')
-        .and_then(|value| value.strip_suffix(']'))
-        .unwrap_or(trimmed);
-
-    if literal
-        .parse::<IpAddr>()
-        .is_ok_and(|ip| matches!(ip, IpAddr::V6(_)))
-    {
-        format!("http://[{literal}]:{MANAGEMENT_PORT}/{path}")
-    } else {
-        format!("http://{trimmed}:{MANAGEMENT_PORT}/{path}")
+        let response = request
+            .send()
+            .await
+            .map_err(|error| ManagementError::Message(error.to_string()))?;
+        parse_log_fetch(response).await
     }
 }
 
@@ -446,14 +297,6 @@ fn management_rpc_timeout_for_command(command: &Command) -> Duration {
     }
 }
 
-fn http_client(timeout: Duration) -> Result<reqwest::Client, ManagementError> {
-    reqwest::Client::builder()
-        .connect_timeout(MANAGEMENT_CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .build()
-        .map_err(|error| ManagementError::Message(error.to_string()))
-}
-
 async fn parse_response(response: reqwest::Response) -> Result<Response, ManagementError> {
     let body = response
         .bytes()
@@ -465,39 +308,26 @@ async fn parse_response(response: reqwest::Response) -> Result<Response, Managem
     })
 }
 
-enum LogFetchError {
-    Auth(String),
-    Other(ManagementError),
-}
-
-async fn parse_log_fetch(response: reqwest::Response) -> Result<LogFetch, LogFetchError> {
+async fn parse_log_fetch(response: reqwest::Response) -> Result<LogFetch, ManagementError> {
     let status = response.status();
     let headers = response.headers().clone();
     let body = response
         .bytes()
         .await
-        .map_err(|error| LogFetchError::Other(ManagementError::Message(error.to_string())))?;
+        .map_err(|error| ManagementError::Message(error.to_string()))?;
 
     if !status.is_success() {
         let parsed = serde_json::from_slice::<Response>(&body).map_err(|error| {
-            LogFetchError::Other(ManagementError::Message(format!(
+            ManagementError::Message(format!(
                 "Remote management returned invalid error JSON: {error}"
-            )))
+            ))
         })?;
-        if is_auth_error(&parsed) {
-            return Err(LogFetchError::Auth(
-                parsed
-                    .error_message()
-                    .unwrap_or("management auth failed")
-                    .to_string(),
-            ));
-        }
-        return Err(LogFetchError::Other(ManagementError::Message(
+        return Err(ManagementError::Message(
             parsed
                 .error_message()
                 .unwrap_or("remote log request failed")
                 .to_string(),
-        )));
+        ));
     }
 
     Ok(LogFetch {
@@ -515,50 +345,31 @@ async fn parse_log_fetch(response: reqwest::Response) -> Result<LogFetch, LogFet
 fn response_u64_header(
     headers: &reqwest::header::HeaderMap,
     name: &'static str,
-) -> Result<u64, LogFetchError> {
-    let value = headers.get(name).ok_or_else(|| {
-        LogFetchError::Other(ManagementError::Message(format!(
-            "Remote log response missing {name}"
-        )))
-    })?;
-    let value = value.to_str().map_err(|_| {
-        LogFetchError::Other(ManagementError::Message(format!(
-            "Remote log response has invalid {name}"
-        )))
-    })?;
-    value.parse::<u64>().map_err(|_| {
-        LogFetchError::Other(ManagementError::Message(format!(
-            "Remote log response has invalid {name}"
-        )))
-    })
+) -> Result<u64, ManagementError> {
+    let value = headers
+        .get(name)
+        .ok_or_else(|| ManagementError::Message(format!("Remote log response missing {name}")))?;
+    let value = value
+        .to_str()
+        .map_err(|_| ManagementError::Message(format!("Remote log response has invalid {name}")))?;
+    value
+        .parse::<u64>()
+        .map_err(|_| ManagementError::Message(format!("Remote log response has invalid {name}")))
 }
 
 fn response_bool_header(
     headers: &reqwest::header::HeaderMap,
     name: &'static str,
-) -> Result<bool, LogFetchError> {
-    let value = headers.get(name).ok_or_else(|| {
-        LogFetchError::Other(ManagementError::Message(format!(
-            "Remote log response missing {name}"
-        )))
-    })?;
-    let value = value.to_str().map_err(|_| {
-        LogFetchError::Other(ManagementError::Message(format!(
-            "Remote log response has invalid {name}"
-        )))
-    })?;
-    value.parse::<bool>().map_err(|_| {
-        LogFetchError::Other(ManagementError::Message(format!(
-            "Remote log response has invalid {name}"
-        )))
-    })
-}
-
-fn is_auth_error(response: &Response) -> bool {
-    matches!(
-        response.error_message(),
-        Some("management auth required" | "management auth failed")
-    )
+) -> Result<bool, ManagementError> {
+    let value = headers
+        .get(name)
+        .ok_or_else(|| ManagementError::Message(format!("Remote log response missing {name}")))?;
+    let value = value
+        .to_str()
+        .map_err(|_| ManagementError::Message(format!("Remote log response has invalid {name}")))?;
+    value
+        .parse::<bool>()
+        .map_err(|_| ManagementError::Message(format!("Remote log response has invalid {name}")))
 }
 
 pub(crate) fn parse_ok_data<T>(response: Response, context: &str) -> Result<T, ManagementError>
@@ -578,16 +389,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rpc_url_brackets_ipv6_literals() {
-        assert_eq!(rpc_url("prod.internal"), "http://prod.internal:9844/rpc");
-        assert_eq!(rpc_url("100.64.0.10"), "http://100.64.0.10:9844/rpc");
-        assert_eq!(
-            rpc_url("fd7a:115c:a1e0::1"),
-            "http://[fd7a:115c:a1e0::1]:9844/rpc"
-        );
-    }
 
     #[test]
     fn release_lifecycle_commands_use_long_rpc_timeout() {
@@ -619,7 +420,6 @@ mod tests {
                 app: "demo".to_string(),
                 path: "/opt/tako/apps/demo/production/releases/v1".to_string(),
                 secrets_digest: None,
-                force: false,
             }),
             MANAGEMENT_DEPLOY_RPC_TIMEOUT
         );
@@ -634,7 +434,6 @@ mod tests {
                 storages: None,
                 databases: None,
                 ssl: tako_core::SslBinding::default(),
-                force: false,
             }),
             MANAGEMENT_DEPLOY_RPC_TIMEOUT
         );
@@ -695,5 +494,11 @@ mod tests {
                 .unwrap_err();
 
         assert!(err.to_string().contains("management auth required"));
+    }
+
+    #[tokio::test]
+    async fn for_server_requires_native_membership() {
+        let server = crate::config::ServerEntry::default();
+        assert!(ManagementClient::for_server(&server).await.is_err());
     }
 }

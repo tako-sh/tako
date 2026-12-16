@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use crate::config::ServerInventory;
-use crate::management_http::{self, ManagementClient};
+use crate::management_http::{self, ManagementClient, NativeTarget};
 use crate::output;
 use crate::validation::validate_no_route_conflicts;
 use tako_core::Command;
@@ -16,7 +16,6 @@ pub(super) async fn run_server_preflight_checks(
     servers: ServerInventory,
     deploy_app_name: String,
     routes: Vec<String>,
-    force: bool,
     task_tree: Option<DeployTaskTreeController>,
 ) -> Result<PreflightPhaseResult, String> {
     let start = Instant::now();
@@ -32,8 +31,9 @@ pub(super) async fn run_server_preflight_checks(
         let name = server_name.clone();
         let task_tree_for_task = task_tree.clone();
         let check_name = name.clone();
-        let host = server.host.clone();
-        let target = server.management_target();
+        let target = server
+            .native_target()
+            .map_err(|error| format!("Server '{server_name}' cannot be managed: {error}"))?;
         let check_deploy_app_name = deploy_app_name.clone();
         let check_routes = routes.clone();
         let span = output::scope(&name);
@@ -50,29 +50,24 @@ pub(super) async fn run_server_preflight_checks(
 
                     let mut client = map_preflight_management_result(
                         &target,
-                        &host,
                         ManagementClient::for_target(&target).await,
                     )?;
                     client.set_preflight_scope(&check_deploy_app_name)?;
-                    if !force {
-                        let hello = map_preflight_management_result(
-                            &target,
-                            &host,
-                            client
-                                .send(&Command::Hello {
-                                    protocol_version: tako_core::PROTOCOL_VERSION,
-                                })
-                                .await,
-                        )?;
-                        if let Some(message) = hello.error_message() {
-                            return Err(management_http::ManagementError::Message(
-                                message.to_string(),
-                            ));
-                        }
+                    let hello = map_preflight_management_result(
+                        &target,
+                        client
+                            .send(&Command::Hello {
+                                protocol_version: tako_core::PROTOCOL_VERSION,
+                            })
+                            .await,
+                    )?;
+                    if let Some(message) = hello.error_message() {
+                        return Err(management_http::ManagementError::Message(
+                            message.to_string(),
+                        ));
                     }
                     let info = map_preflight_management_result(
                         &target,
-                        &host,
                         client.send(&Command::ServerInfo).await,
                     )?;
                     let info = management_http::parse_ok_data::<tako_core::ServerRuntimeInfo>(
@@ -84,7 +79,6 @@ pub(super) async fn run_server_preflight_checks(
                     // Disk space check
                     let disk = map_preflight_management_result(
                         &target,
-                        &host,
                         client
                             .send(&Command::CheckDeploySpace {
                                 min_free_bytes: DEPLOY_MIN_FREE_DISK_BYTES,
@@ -101,7 +95,6 @@ pub(super) async fn run_server_preflight_checks(
                         // Route conflict check
                         let routes_response = map_preflight_management_result(
                             &target,
-                            &host,
                             client.send(&Command::Routes).await,
                         )?;
                         let existing = parse_existing_routes_response(routes_response)
@@ -163,65 +156,33 @@ pub(super) async fn run_server_preflight_checks(
 const DEPLOY_MIN_FREE_DISK_BYTES: u64 = 256 * 1024 * 1024;
 
 fn map_preflight_management_result<T>(
-    target: &management_http::ManagementTarget,
-    host: &str,
+    target: &NativeTarget,
     result: Result<T, management_http::ManagementError>,
 ) -> Result<T, management_http::ManagementError> {
-    result.map_err(|error| match target {
-        management_http::ManagementTarget::Native(native) => {
-            management_http::ManagementError::Message(format!(
-                "Native management failed for {}/{}: {error}",
-                native.network.name, native.server_id
-            ))
-        }
-        management_http::ManagementTarget::Legacy { .. } => {
-            management_http::ManagementError::Message(format_preflight_management_error(
-                host, &error,
-            ))
-        }
+    result.map_err(|error| {
+        management_http::ManagementError::Message(format!(
+            "Native management failed for {}/{}: {error}",
+            target.network.name, target.server_id
+        ))
     })
-}
-
-fn format_preflight_management_error(
-    host: &str,
-    error: &management_http::ManagementError,
-) -> String {
-    let message = error.to_string();
-    if looks_like_management_auth_error(&message) {
-        return format!(
-            "Management auth failed for {host}. Check this workstation’s membership with `tako network status`."
-        );
-    }
-    if looks_like_management_connection_error(&message) {
-        return format!(
-            "tako-server is not reachable at {host}:{}. Check the server service and its advertised endpoint, then try again.",
-            management_http::MANAGEMENT_PORT
-        );
-    }
-    message
-}
-
-fn looks_like_management_auth_error(message: &str) -> bool {
-    message.contains("management auth failed")
-        || message.contains("management auth required")
-        || message.contains("key not found")
-}
-
-fn looks_like_management_connection_error(message: &str) -> bool {
-    message.contains("error trying to connect")
-        || message.contains("Connection refused")
-        || message.contains("connection refused")
-        || message.contains("connection reset")
-        || message.contains("connection closed")
-        || message.contains("dns error")
-        || message.contains("failed to lookup address")
-        || message.contains("operation timed out")
-        || message.contains("timed out")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn target() -> NativeTarget {
+        NativeTarget {
+            network: crate::config::LocalNetwork {
+                alias: "fleet".into(),
+                name: "fleet".into(),
+                id: "a".repeat(32),
+                device: "1".repeat(64),
+            },
+            server_id: "2".repeat(64).parse().unwrap(),
+            server_name: "prod".parse().unwrap(),
+        }
+    }
 
     #[test]
     fn deploy_min_free_disk_is_256mb() {
@@ -229,29 +190,15 @@ mod tests {
     }
 
     #[test]
-    fn preflight_connection_error_points_to_service_and_endpoint() {
+    fn preflight_errors_identify_the_native_network_and_server() {
         let error = management_http::ManagementError::Message(
             "error trying to connect: tcp connect error: Connection refused".to_string(),
         );
-
-        let message = format_preflight_management_error("prod.example.com", &error);
-
-        assert_eq!(
-            message,
-            "tako-server is not reachable at prod.example.com:9844. Check the server service and its advertised endpoint, then try again."
-        );
-    }
-
-    #[test]
-    fn preflight_auth_error_points_to_network_status() {
-        let error = management_http::ManagementError::Message("management auth failed".to_string());
-
-        let message = format_preflight_management_error("prod.example.com", &error);
-
-        assert_eq!(
-            message,
-            "Management auth failed for prod.example.com. Check this workstation’s membership with `tako network status`."
-        );
+        let message = map_preflight_management_result::<()>(&target(), Err(error))
+            .unwrap_err()
+            .to_string();
+        assert!(message.starts_with("Native management failed for fleet/"));
+        assert!(message.contains("Connection refused"));
     }
 
     #[test]
@@ -259,9 +206,9 @@ mod tests {
         let error = management_http::ManagementError::Message(
             "Server has less than 256 MB free disk space".to_string(),
         );
-
-        let message = format_preflight_management_error("prod.example.com", &error);
-
-        assert_eq!(message, "Server has less than 256 MB free disk space");
+        let message = map_preflight_management_result::<()>(&target(), Err(error))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("Server has less than 256 MB free disk space"));
     }
 }

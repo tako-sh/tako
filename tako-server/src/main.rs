@@ -19,8 +19,7 @@ mod image_worker;
 mod instances;
 mod isolation;
 mod lb;
-mod management_auth;
-mod management_http;
+mod management_rpc;
 mod metrics;
 mod native_agent;
 mod native_channel_client;
@@ -43,7 +42,6 @@ mod operations;
 mod pairing;
 mod paths;
 mod process_output;
-mod protocol_compatibility;
 mod proxy;
 mod release;
 mod release_command;
@@ -290,43 +288,9 @@ pub struct Args {
     #[arg(long, default_value_t = 9898)]
     pub metrics_port: u16,
 
-    /// Private host/IP to bind remote management HTTP on (port 9844).
-    #[arg(long)]
-    pub management_host: Option<String>,
-
     /// Run the isolated image transform worker protocol on stdin/stdout.
     #[arg(long, hide = true)]
     pub image_worker: bool,
-
-    /// Validate active app releases against this server's protocol and exit.
-    #[arg(long, hide = true)]
-    pub check_protocol_compatibility: bool,
-
-    /// Protocol version expected by the invoking Tako CLI.
-    #[arg(long, hide = true)]
-    pub expected_protocol_version: Option<u32>,
-
-    /// Allow the compatibility check to continue after a protocol mismatch.
-    #[arg(long, hide = true)]
-    pub allow_incompatible_protocol: bool,
-}
-
-fn run_protocol_compatibility_mode(args: &Args) -> Result<(), String> {
-    let data_dir = args
-        .data_dir
-        .as_deref()
-        .ok_or_else(|| "Protocol compatibility mode requires --data-dir <path>".to_string())?;
-    let expected_protocol_version = args.expected_protocol_version.ok_or_else(|| {
-        "Protocol compatibility mode requires --expected-protocol-version <version>".to_string()
-    })?;
-    protocol_compatibility::validate_expected_server_protocol(
-        expected_protocol_version,
-        args.allow_incompatible_protocol,
-    )?;
-    protocol_compatibility::validate_active_release_protocols(
-        Path::new(data_dir),
-        args.allow_incompatible_protocol,
-    )
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -444,10 +408,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    if args.check_protocol_compatibility {
-        run_protocol_compatibility_mode(&args)?;
-        return Ok(());
-    }
     if args.network_agent {
         #[cfg(not(target_os = "linux"))]
         return Err("The native network agent requires a Linux server".into());

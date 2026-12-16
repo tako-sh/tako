@@ -84,10 +84,6 @@ pub enum ServerCommands {
         /// Server name or network/server selector (omit to upgrade every server in the network)
         name: Option<String>,
 
-        /// Attempt upgrade despite a protocol version mismatch
-        #[arg(long)]
-        force: bool,
-
         #[command(flatten)]
         ssh: MaintenanceSsh,
     },
@@ -148,9 +144,8 @@ async fn run_async(cmd: ServerCommands) -> Result<(), Box<dyn std::error::Error>
         ServerCommands::Reload { name, force, ssh } => {
             crud::restart_server(&name, crate::network::network_flag(), force, &ssh).await
         }
-        ServerCommands::Upgrade { name, force, ssh } => {
-            upgrade::upgrade_servers(name.as_deref(), crate::network::network_flag(), force, &ssh)
-                .await
+        ServerCommands::Upgrade { name, ssh } => {
+            upgrade::upgrade_servers(name.as_deref(), crate::network::network_flag(), &ssh).await
         }
     }
 }

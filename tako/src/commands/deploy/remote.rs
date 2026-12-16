@@ -227,7 +227,6 @@ async fn prepare_deploy_metadata(
             routes: config.routes.clone(),
             ssl: ssl_binding_for_start_command(&config.ssl),
             secrets_digest: config.secrets_digest.clone(),
-            force: config.force,
         })
         .await?;
     release_response_result(response).map_err(management_http::ManagementError::Message)?;
@@ -325,7 +324,6 @@ async fn prepare_release(
             app: config.app_name.clone(),
             path: release_dir.to_string(),
             secrets_digest: config.secrets_digest.clone(),
-            force: config.force,
         })
         .await?;
     release_response_result(response).map_err(management_http::ManagementError::Message)?;
@@ -428,7 +426,6 @@ async fn send_deploy_command(
             // Database bindings need grants, which only full clients make.
             databases: config.deploy_databases(server_admin),
             ssl: ssl_binding_for_start_command(&config.ssl),
-            force: config.force,
         })
         .await?;
     release_response_result(response).map_err(management_http::ManagementError::Message)?;

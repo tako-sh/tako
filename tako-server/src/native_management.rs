@@ -14,7 +14,7 @@ use tako_network::api::{ManagementAction, RpcRequest, RpcResponse, SignedRequest
 use tako_network::{AppEnv, Permissions};
 
 use crate::ServerState;
-use crate::management_http::{json_response, log_bytes_response};
+use crate::management_rpc::{json_response, log_bytes_response};
 use crate::native_management_policy::{self as policy, PolicyContext, ProvisionedApp};
 
 mod logs;
@@ -197,7 +197,7 @@ where
                         state.drain_server_before_management(*timeout_seconds).await,
                     );
                 }
-                let guard = crate::management_http::management_guard(&state, &command).await;
+                let guard = crate::management_rpc::management_guard(&state, &command).await;
                 // Authorize after any lock wait. Even a busy response requires current authority.
                 let permissions = match permissions_for(&signed, authorize(wire).await) {
                     Ok(permissions) => permissions,

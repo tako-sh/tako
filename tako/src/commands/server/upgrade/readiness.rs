@@ -9,7 +9,6 @@ pub(crate) async fn wait_for_primary_ready(
     timeout: Duration,
     old_pid: u32,
     server_name: &str,
-    allow_incompatible: bool,
 ) -> Result<ServerRuntimeInfo, String> {
     let start = std::time::Instant::now();
     let mut last_err = String::new();
@@ -18,10 +17,7 @@ pub(crate) async fn wait_for_primary_ready(
     while start.elapsed() < timeout {
         ssh.clear_tako_hello_cache();
         poll_count += 1;
-        match ssh
-            .tako_server_info_allow_incompatible(allow_incompatible)
-            .await
-        {
+        match ssh.tako_server_info().await {
             Ok(info) if info.pid != old_pid => {
                 tracing::debug!(
                     server = server_name,

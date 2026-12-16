@@ -45,20 +45,7 @@ fn executable(path: &std::path::Path, contents: &str) {
 #[cfg(unix)]
 #[test]
 fn configure_helper_updates_ports_enables_and_restarts_existing_service() {
-    check_configure_helper(" --management-host fd00::2", "fd00::2", "native", true);
-}
-
-#[cfg(unix)]
-#[test]
-fn configure_helper_recovers_management_binding_after_native_connects() {
-    check_configure_helper("", "fd00::2", "native", true);
-}
-
-#[cfg(unix)]
-#[test]
-fn configure_helper_rejects_non_native_management_address() {
-    check_configure_helper("", "8.8.8.8", "native", false);
-    check_configure_helper("", "fd00::1/128", "native", false);
+    check_configure_helper("native", true);
 }
 
 #[test]
@@ -105,32 +92,23 @@ fn service_maintenance_fails_without_restarting_when_boot_startup_cannot_be_enab
 
 #[cfg(unix)]
 #[test]
-fn configure_helper_refreshes_stale_address_and_rejects_removed_providers() {
-    check_configure_helper(" --management-host fd00::1", "fd00::2", "native", true);
-    check_configure_helper("", "fd00::2", "tailscale", false);
+fn configure_helper_rejects_removed_providers() {
+    check_configure_helper("tailscale", false);
 }
 
 #[cfg(unix)]
-fn check_configure_helper(
-    management_argument: &str,
-    detected_address: &str,
-    vpn: &str,
-    succeeds: bool,
-) {
+fn check_configure_helper(vpn: &str, succeeds: bool) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let service = root.join("service");
     std::fs::write(
         &service,
-        format!("ExecStart=tako-server --http-port 80 --https-port 443{management_argument}\n"),
+        "ExecStart=tako-server --http-port 80 --https-port 443\n",
     )
     .unwrap();
     let log = root.join("calls");
     let native_address = root.join("native-address");
-    executable(
-        &native_address,
-        &format!("#!/bin/sh\necho {detected_address}\n"),
-    );
+    executable(&native_address, "#!/bin/sh\necho fd00::2\n");
     executable(
         &root.join("systemctl"),
         &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display()),
@@ -180,9 +158,7 @@ fn check_configure_helper(
     }
     assert_eq!(
         std::fs::read_to_string(service).unwrap(),
-        format!(
-            "ExecStart=tako-server --http-port 8080 --https-port 8443 --management-host {detected_address}\n"
-        )
+        "ExecStart=tako-server --http-port 8080 --https-port 8443\n"
     );
     assert_eq!(
         std::fs::read_to_string(log).unwrap(),

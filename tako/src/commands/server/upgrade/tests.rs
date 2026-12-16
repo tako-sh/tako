@@ -147,24 +147,6 @@ fn verify_signed_server_checksum_manifest_rejects_tampering() {
 }
 
 #[test]
-fn protocol_compatibility_command_checks_cli_and_active_releases() {
-    let command = remote_protocol_compatibility_command("/opt/tako data", false);
-
-    assert!(command.contains("--check-protocol-compatibility"));
-    assert!(command.contains("--data-dir"));
-    assert!(command.contains("/opt/tako data"));
-    assert!(command.contains("--expected-protocol-version 0"));
-    assert!(!command.contains("--allow-incompatible-protocol"));
-}
-
-#[test]
-fn forced_protocol_compatibility_command_passes_override() {
-    let command = remote_protocol_compatibility_command("/opt/tako", true);
-
-    assert!(command.contains("--allow-incompatible-protocol"));
-}
-
-#[test]
 fn upgrade_reload_handoff_commands_write_and_remove_owner_marker() {
     let prepare = remote_prepare_upgrade_reload_command("/opt/tako data", "controller-a");
     let cleanup = remote_cleanup_upgrade_reload_command("/opt/tako data");

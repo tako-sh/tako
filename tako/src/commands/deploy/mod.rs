@@ -83,7 +83,6 @@ struct DeployConfig {
     channel_database: Option<tako_core::DatabaseBinding>,
     /// The `@workflows` binding of the app's workflow database.
     workflows_database: Option<tako_core::DatabaseBinding>,
-    force: bool,
     main: String,
 
     /// Configured release command, used to schedule the leader hook.
@@ -179,7 +178,6 @@ impl DeployConfig {
             secrets_digest: self.secrets_digest.clone(),
             storages: self.configure_bindings.then(|| self.storages.clone()),
             databases: self.databases.clone(),
-            force: self.force,
         })
     }
 }
@@ -188,26 +186,17 @@ pub fn run(
     images: ImageOverrides,
     env: Option<&str>,
     assume_yes: bool,
-    force: bool,
     description: Option<&str>,
     config_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_async(
-        images,
-        env,
-        assume_yes,
-        force,
-        description,
-        config_path,
-    ))
+    rt.block_on(run_async(images, env, assume_yes, description, config_path))
 }
 
 async fn run_async(
     images: ImageOverrides,
     requested_env: Option<&str>,
     assume_yes: bool,
-    force: bool,
     description: Option<&str>,
     config_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -535,7 +524,6 @@ async fn run_async(
         servers.clone(),
         preflight_deploy_app_name,
         routes.clone(),
-        force,
         deploy_task_tree.clone(),
     ));
     let build = prepare_build_phase(
@@ -763,7 +751,6 @@ async fn run_async(
             .workflows
             .binding
             .map(|workflows| workflows.binding),
-        force,
         main: manifest_main,
         release_command,
         configure_bindings,
