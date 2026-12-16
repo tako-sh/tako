@@ -49,7 +49,11 @@ impl Lease {
         let status: Value = serde_json::from_slice(output).map_err(|_| "Invalid network status")?;
         for (index, link) in self.links.iter().enumerate() {
             let network = &status[&link.bridge.name];
-            let subnets = &network["interfaces"][format!("eth{index}")]["subnets"];
+            let interface = &network["interfaces"][format!("eth{index}")];
+            if interface["mac_address"] != mac_address(link.ip) {
+                return Err(format!("Unexpected MAC address on {}", link.bridge.name));
+            }
+            let subnets = &interface["subnets"];
             let has = |cidr: String| {
                 subnets
                     .as_array()
@@ -87,6 +91,14 @@ fn token(name: &str) -> bool {
 fn address(gateway: Ipv4Addr, host: u8) -> Ipv4Addr {
     let [a, b, c, _] = gateway.octets();
     Ipv4Addr::new(a, b, c, host)
+}
+
+// A rolling update keeps the bridge alive. Its neighbors can retain the
+// drained task's MAC longer than the readiness deadline. Give each leased
+// IP a stable, locally administered unicast MAC across task replacements.
+fn mac_address(ip: Ipv4Addr) -> String {
+    let [a, b, c, d] = ip.octets();
+    format!("02:42:{a:02x}:{b:02x}:{c:02x}:{d:02x}")
 }
 
 fn ula(ip: Ipv4Addr) -> Ipv6Addr {
@@ -211,8 +223,12 @@ pub(super) fn build(
             ips.push(ula(link.ip).to_string());
             subnets.push(json!({"subnet":format!("{}/64",ula(address(b.gateway,0))),"gateway":ula(b.gateway)}));
         }
-        networks[&b.name] =
-            json!({"interface_name":format!("eth{idx}"),"static_ips":ips,"aliases":net.aliases});
+        networks[&b.name] = json!({
+            "interface_name":format!("eth{idx}"),
+            "static_ips":ips,
+            "static_mac":mac_address(link.ip),
+            "aliases":net.aliases
+        });
         info[&b.name] = json!({
             "id":hex::encode(Sha256::digest(b.name.as_bytes())),"name":b.name,
             "network_interface":b.interface,"driver":"bridge","internal":b.internal,
@@ -331,6 +347,32 @@ mod tests {
     }
 
     #[test]
+    fn rollback_keeps_the_same_mac_when_reusing_an_ip_on_a_live_bridge() {
+        let spec = NetworkSpec {
+            networks: vec![project("app")],
+            ..Default::default()
+        };
+        let first = plan(1, &spec, &HashMap::new()).unwrap();
+        let second = plan(2, &spec, &HashMap::from([("first".into(), first.clone())])).unwrap();
+        let rollback = plan(
+            3,
+            &spec,
+            &HashMap::from([("second".into(), second.clone())]),
+        )
+        .unwrap();
+
+        let mac = |lease: &Lease| lease.request["networks"]["app"]["static_mac"].clone();
+        assert_eq!(
+            mac_address(Ipv4Addr::new(10, 128, 33, 2)),
+            "02:42:0a:80:21:02"
+        );
+        assert_eq!(mac(&first), mac_address(first.state.ip));
+        assert_ne!(mac(&first), mac(&second));
+        assert_eq!(first.state.ip, rollback.state.ip);
+        assert_eq!(mac(&first), mac(&rollback));
+    }
+
+    #[test]
     fn leases_isolate_projects_and_share_replica_aliases_without_reusing_live_ips() {
         let mut leases = HashMap::new();
         let mut spec = NetworkSpec {
@@ -429,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn helper_must_return_both_families_and_service_dns() {
+    fn helper_must_return_the_assigned_mac_both_ip_families_and_service_dns() {
         let mut net = project("frontend");
         net.ipv6 = true;
         let spec = NetworkSpec {
@@ -440,13 +482,18 @@ mod tests {
         let ip = lease.state.ip;
         let status = json!({"frontend":{
             "dns_server_ips":[lease.links[0].bridge.gateway],
-            "interfaces":{"eth0":{"subnets":[
-                {"ipnet":format!("{ip}/24")},{"ipnet":format!("{}/64",ula(ip))}
-            ]}}
+            "interfaces":{"eth0":{
+                "mac_address":mac_address(ip),
+                "subnets":[{"ipnet":format!("{ip}/24")},{"ipnet":format!("{}/64",ula(ip))}]
+            }}
         }});
         lease.verify_setup(status.to_string().as_bytes()).unwrap();
+        let mut wrong = status.clone();
+        wrong["frontend"]["interfaces"]["eth0"]["mac_address"] = json!("02:00:00:00:00:00");
+        assert!(lease.verify_setup(wrong.to_string().as_bytes()).is_err());
         for pointer in [
             "/frontend/dns_server_ips",
+            "/frontend/interfaces/eth0/mac_address",
             "/frontend/interfaces/eth0/subnets/1",
             "/frontend/interfaces/eth0",
         ] {
