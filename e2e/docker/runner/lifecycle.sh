@@ -151,6 +151,5 @@ run_lifecycle_checks() {
   ssh_admin "$host" sudo -n timeout 90 systemctl start tako-server.service
   lifecycle_check_sdk "$host" "$route" "$kind"
   after=$(lifecycle_host "$host" snapshot "$kind")
-  jq -e --argjson before "$before" \
-    'to_entries | all(.value.started != $before[.key].started)' <<<"$after" >/dev/null
+  jq -e --argjson before "$before" -f "$WORKSPACE/e2e/verify-recovery.jq" <<<"$after" >/dev/null
 }

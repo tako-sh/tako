@@ -39,7 +39,12 @@ services:
           route: nginx.compose-sdk.example.com
   redis:
     image: docker.io/library/redis:7-alpine
-    command: [redis-server, --appendonly, "yes"]
+    # Every process that reaches the writer entrypoint leaves a durable record,
+    # including a short-lived duplicate between two runtime snapshots.
+    command:
+      - sh
+      - -ec
+      - head -c 16 /dev/urandom | base64 >> /data/starts && exec docker-entrypoint.sh redis-server --appendonly yes
     volumes:
       - redis-data:/data
     healthcheck:

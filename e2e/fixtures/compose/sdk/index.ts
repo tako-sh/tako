@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tako } from "tako.sh";
 import broadcast from "./src/workflows/broadcast";
@@ -15,7 +15,10 @@ export default async function fetch(request: Request): Promise<Response> {
 
   if (url.pathname === "/secret" && request.method === "GET") {
     const secret = tako.secrets.SDK_FIXTURE_SECRET;
-    return Response.json({ has_secret: typeof secret === "string" && secret.length > 0 });
+    return Response.json({
+      has_secret: typeof secret === "string" && secret.length > 0,
+      has_peer_secret: !!tako.secrets.PEER_FIXTURE_SECRET,
+    });
   }
 
   if (url.pathname === "/data" && request.method === "POST") {
@@ -27,7 +30,8 @@ export default async function fetch(request: Request): Promise<Response> {
 
   if (url.pathname === "/data" && request.method === "GET") {
     try {
-      return Response.json({ value: readFileSync(marker(), "utf8") });
+      const { uid, gid } = statSync(marker());
+      return Response.json({ value: readFileSync(marker(), "utf8"), uid, gid });
     } catch {
       return Response.json({ value: null });
     }

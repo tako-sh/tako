@@ -65,14 +65,17 @@ The Bun + Redis example checks first deployment, service status, logs, code upda
 
 ### Proxy and workload lifecycle
 
-The `javascript/channels-workflows` and `compose/sdk` fixtures run three checks on Ubuntu and AlmaLinux. Each records live Podman container IDs, PIDs, start timestamps and loopback ports for the HTTP and workflow processes. The Compose check also covers nginx and Redis. Each transition must preserve those values, complete a new SDK workflow, and deliver events to a new channel subscription.
+The `javascript/channels-workflows` and `compose/sdk` fixtures exercise the installed rootless `tako-run` backend on Ubuntu and AlmaLinux. Each records live container IDs, PIDs, start timestamps and loopback ports for the HTTP and workflow processes. The Compose check also covers nginx and Redis. Each transition must preserve those values, complete a new SDK workflow, and deliver events to a new channel subscription.
 
 - **Graceful upgrade** uses the server upgrade lock, the real installer with `TAKO_RESTART_SERVICE=0`, the reload marker, the installed reload helper and the companion refresh. The test uses the same verified local build for both processes. It checks that systemd keeps the same service invocation while the primary PID changes and the predecessor exits. Every fresh HTTP connection must return the expected response during the installer refresh and handover.
 - **Failed upgrade** forces the network agent to fail during a restart on each disposable systemd host. Rollback must restore the agent unit, start the agent again and preserve the standby state. The test checks container IDs, HTTP forwarding, channels and workflow delivery after recovery.
 - **Service restart** runs the installed restart helper. The proxy may be briefly unavailable while systemd starts its replacement.
 - **Proxy crash** sends SIGKILL to the primary PID alone and waits for systemd to recover it. The runner never manually starts a replacement during this check.
+- **Runtime recovery** restarts the supervisor, then crashes the supervisor and network broker separately. The Bun + Redis example also interrupts a pending rollout by killing the proxy and restarting the supervisor. Only the committed generation should remain, with the original Redis process and increasing counter.
 
-Ubuntu also tests recovery after losing an individual `rootlessport` listener while the proxy is stopped. Healthy peers must survive. Hosts using pasta’s own port forwarding skip this fault. A separate cold start stops every fixture container with the proxy offline, then checks that all processes start again and serve new work. The Docker hosts share the outer kernel, so neither check exercises a machine reboot.
+The Compose SDK fixture records each Redis start on its named volume. Warm recovery and release rollback must preserve this history and its numeric owner. On Ubuntu a cold start stops all fixture containers with the proxy offline. Expect exactly one new Redis start and the original history. The SDK also checks its own file contents and UID/GID through redeploy and rollback.
+
+A second Compose app uses the same service and volume names. Each web service must reach its own Redis and fail to connect to the other app’s Redis addresses. Both apps check distinct secret keys and write independent files. Run `just test e2e e2e/fixtures/compose/sdk` and `just test e2e examples/compose/bun-redis` to repeat these checks. The Docker hosts share the outer kernel, so cold recovery cannot establish reboot behavior.
 
 ### Disposable VM reboot
 
@@ -80,13 +83,15 @@ Use a dedicated Linux VM with the installed service, its default `tako` account 
 
 ```bash
 e2e/verify-host-reboot.sh standalone admin@disposable-vm https://cw.example.com
+# On a VM with the Compose SDK fixture
+e2e/verify-host-reboot.sh compose admin@disposable-vm https://compose-sdk.example.com
 ```
 
-After the baseline succeeds, reboot the VM from its console. The script observes the host for five minutes. It requires a changed kernel boot ID, an active systemd service, fresh container start times, and a result from a newly enqueued workflow via HTTPS. A proxy restart alone cannot pass this check.
+After the baseline succeeds, reboot the VM from its console. The script observes the host for five minutes. It requires a changed kernel boot ID, an active systemd service, fresh container start times, and a result from a newly enqueued workflow via HTTPS. For Compose it overwrites the disposable fixture’s SDK marker before reboot. It checks the marker and Redis volume history, unchanged UID/GID and exactly one new writer. A proxy restart alone cannot pass this check.
 
 ### Production integration tests
 
-Production Compose tests use rootless Podman on Linux. Local development tests use Docker Compose 2.24.4 or newer.
+Production Compose tests use the rootless Tako runtime on Linux. Local development tests use Docker Compose 2.24.4 or newer.
 
 ```bash
 cargo test -p tako-compose -- --ignored --test-threads=1

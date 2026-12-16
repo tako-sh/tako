@@ -1,5 +1,6 @@
 """Observe the Tako runtime as the service account. Fault injection is Docker-fixture-only."""
 
+from ipaddress import IPv4Address, IPv4Network
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,46 @@ def primary():
     return pid
 
 
+def inside(cid, *args):
+    return run("/usr/local/bin/tako-server", "runtime-ctl", "exec", cid, *args)
+
+
+def writer_state(cid):
+    if inside(cid, "redis-cli", "ping") != "PONG":
+        raise RuntimeError("Redis did not answer PING")
+    owner, *starts = inside(cid, "sh", "-ec", "stat -c '%u:%g' /data/starts && cat /data/starts").splitlines()
+    if not starts or not all(re.fullmatch(r"[A-Za-z0-9+/]{22}==", entry) for entry in starts):
+        raise RuntimeError("Missing or corrupt Redis writer history")
+    return dict(owner=owner, starts=starts)
+
+
+def check_isolation():
+    projects = {}
+    for record in json.loads(run("/usr/local/bin/tako-server", "runtime-ctl", "list")):
+        labels = record["labels"]
+        role = labels.get("sh.tako.compose.service")
+        if not record["running"] or role not in ("redis", "web"):
+            continue
+        services = projects.setdefault(labels["sh.tako.compose.project"], {})
+        if role in services:
+            raise RuntimeError(f"Duplicate {role} in isolation fixture")
+        services[role] = record["id"]
+    first, second = projects.values()
+    for project in (first, second):
+        redis = project["redis"]
+        project["starts"] = writer_state(redis)["starts"]
+        addresses = inside(redis, "ip", "-o", "-4", "addr", "show", "scope", "global")
+        # A native service bridge can coexist with the private project
+        # bridge. Only the latter permits direct connections within an app.
+        project["ips"] = re.findall(r"inet ([0-9.]+)/", addresses)
+        project["private"], = (ip for ip in project["ips"]
+                               if IPv4Address(ip) in IPv4Network("10.128.0.0/9"))
+    if set(first["ips"]) & set(second["ips"]) or set(first["starts"]) & set(second["starts"]):
+        raise RuntimeError("Independent apps shared a private address or Redis data")
+    for own, other in ((first, second), (second, first)):
+        inside(own["web"], "bun", "/app/isolation.ts", own["private"], *other["ips"])
+
+
 def workload(kind):
     # Avoid writing inspect data containing application secrets to the runner.
     label = "sh.tako.compose.service" if kind == "compose" else "sh.tako.kind"
@@ -62,8 +103,8 @@ def workload(kind):
         rows[role] = dict(id=cid, pid=int(pid), started=start, ports=ports)
     if rows.keys() != expected:
         raise RuntimeError(f"Expected {expected}, got {list(rows)}")
-    if kind == "compose" and run("/usr/local/bin/tako-server", "runtime-ctl", "exec", rows["redis"]["id"], "redis-cli", "ping") != "PONG":
-        raise RuntimeError("Redis did not answer PING")
+    if kind == "compose":
+        rows["redis"]["volume"] = writer_state(rows["redis"]["id"])
     return rows
 
 
@@ -146,7 +187,9 @@ def main(action, *args):
     if (not Path("/.dockerenv").is_file() or socket.gethostname() not in {"server-ubuntu", "server-alma"}
             or os.getuid() != pwd.getpwnam("tako").pw_uid):
         raise RuntimeError("Proxy fault injection requires the disposable Tako Docker fixture")
-    if action == "enter":
+    if action == "isolation":
+        check_isolation()
+    elif action == "enter":
         pid = primary()
         control("enter_upgrading", owner=OWNER)
         print(pid)
@@ -161,9 +204,11 @@ def main(action, *args):
         subprocess.run(["sudo", "-n", "/usr/local/bin/tako-server-service", "restart"],
                        check=True, timeout=90)
         print(f"Restarted primary {old} -> {wait_for_successor(old)}")
-    elif action == "crash":
+    elif action in {"crash", "interrupt-rollout"}:
         old = primary()
         os.kill(old, signal.SIGKILL)
+        if action == "interrupt-rollout":
+            restart_runtime("tako-runtime.service", False)
         print(f"systemd recovered primary {old} -> {wait_for_successor(old)}")
     elif action in {"runtime-restart", "runtime-crash"}:
         restart_runtime("tako-runtime.service", action == "runtime-crash")
