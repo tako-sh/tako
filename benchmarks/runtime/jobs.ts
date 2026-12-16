@@ -64,11 +64,7 @@ function lines(text: string): string[] {
   return result;
 }
 
-async function exercise(
-  layout: string,
-  runtime: string,
-  code: number,
-): Promise<void> {
+async function exercise(layout: string, runtime: string, code: number): Promise<void> {
   const work = mkdtempSync(join(homedir(), "tako-job-"));
   const name = "tb" + randomBytes(5).toString("hex");
   const owner = `${name}-supervisor`;
@@ -79,8 +75,7 @@ async function exercise(
   let waiter: Bun.Subprocess | null = null;
 
   const gone = async (unit: string): Promise<boolean> =>
-    (await launch.run([...ctl, "show", unit, "--property=LoadState", "--value"])) ===
-    "not-found";
+    (await launch.run([...ctl, "show", unit, "--property=LoadState", "--value"])) === "not-found";
 
   try {
     for (const folder of ["states", "rootfs", "endpoint"]) {
@@ -88,12 +83,7 @@ async function exercise(
     }
     writeFileSync(join(work, "name"), name);
     launch.prepare(layout, join(work, "rootfs"), "release-job");
-    const config = launch.bundle(
-      join(work, "rootfs"),
-      endpoint,
-      "release-job",
-      name,
-    );
+    const config = launch.bundle(join(work, "rootfs"), endpoint, "release-job", name);
     config.process.args.push(String(code));
     writeFileSync(join(work, "config.json"), JSON.stringify(config));
     await launch.run([
@@ -114,13 +104,7 @@ async function exercise(
     units.push(attempt);
     const starts = join(endpoint, "attempts");
     await wait_for(() => readFileSync(starts, "utf8").trim());
-    await launch.run([
-      ...ctl,
-      "kill",
-      "--signal=KILL",
-      "--kill-whom=main",
-      owner,
-    ]);
+    await launch.run([...ctl, "kill", "--signal=KILL", "--kill-whom=main", owner]);
     await wait_for(async () => await gone(owner));
     verify(!(await gone(attempt)), "supervisor loss killed the release hook");
     const result = join(work, "job.result");
@@ -147,9 +131,7 @@ async function exercise(
         stderr: "inherit",
       });
     }
-    const stdoutPromise = new Response(
-      waiter.stdout as ReadableStream,
-    ).text();
+    const stdoutPromise = new Response(waiter.stdout as ReadableStream).text();
     const exitCode = await withTimeout(waiter.exited, 30_000, () => {
       waiter!.kill("SIGKILL");
       throw new Error("job supervisor wait timed out");
@@ -165,8 +147,7 @@ async function exercise(
     );
     const repeated = await rawCommand(command, work, 10_000);
     verify(
-      repeated.exitCode === code &&
-        Bun.deepEquals(JSON.parse(repeated.stdout), receipt),
+      repeated.exitCode === code && Bun.deepEquals(JSON.parse(repeated.stdout), receipt),
       "recovery did not return the same result",
     );
     // Simulate loss of the outcome after dispatch. Missing information
@@ -178,14 +159,10 @@ async function exercise(
       `unknown outcome was not rejected: ${JSON.stringify(unknown)}`,
     );
     verify(
-      JSON.stringify(lines(readFileSync(starts, "utf8"))) ===
-        JSON.stringify([String(code)]),
+      JSON.stringify(lines(readFileSync(starts, "utf8"))) === JSON.stringify([String(code)]),
       "hook replayed",
     );
-    verify(
-      !existsSync(join(work, "states", name)),
-      "runtime state leaked",
-    );
+    verify(!existsSync(join(work, "states", name)), "runtime state leaked");
     console.log(
       JSON.stringify({
         exit_code: code,

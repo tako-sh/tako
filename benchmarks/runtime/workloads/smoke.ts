@@ -1,10 +1,7 @@
 #!/usr/bin/env bun
 /// Check semantics outside timed runs. Run with one or more Linux executables.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import {
-  mkdtempSync,
-  rmSync,
-} from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -44,7 +41,10 @@ class LineReader {
     if (this.lines.length > 0) return Promise.resolve(this.lines.shift()!);
     if (this.closed) return Promise.resolve(null);
     return new Promise((resolvePromise) => {
-      const waiter: { resolve: (line: string | null) => void; timer?: ReturnType<typeof setTimeout> } = {
+      const waiter: {
+        resolve: (line: string | null) => void;
+        timer?: ReturnType<typeof setTimeout>;
+      } = {
         resolve: (line) => resolvePromise(line),
       };
       if (timeoutMs !== undefined) {
@@ -111,14 +111,9 @@ function rawHttp(
       }
       resolvePromise({ status: Number(match[1]), body });
     };
-    const timer = setTimeout(
-      () => finish(new Error("HTTP timeout")),
-      timeoutMs,
-    );
+    const timer = setTimeout(() => finish(new Error("HTTP timeout")), timeoutMs);
     socket.on("connect", () => {
-      socket.write(
-        `${method} / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`,
-      );
+      socket.write(`${method} / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`);
     });
     socket.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
     socket.on("end", () => finish());
@@ -126,10 +121,7 @@ function rawHttp(
   });
 }
 
-async function waitExit(
-  child: ChildProcessWithoutNullStreams,
-  timeoutMs: number,
-): Promise<number> {
+async function waitExit(child: ChildProcessWithoutNullStreams, timeoutMs: number): Promise<number> {
   if (child.exitCode !== null) return child.exitCode;
   return await new Promise<number>((resolvePromise, reject) => {
     const timer = setTimeout(() => {
@@ -174,10 +166,7 @@ async function check(program: string, unix: boolean): Promise<void> {
       }
       let afterHead = 0n;
       for (const method of ["HEAD", "GET", "GET"]) {
-        const response = await rawHttp(
-          unix ? { path } : { host: "127.0.0.1", port },
-          method,
-        );
+        const response = await rawHttp(unix ? { path } : { host: "127.0.0.1", port }, method);
         if (response.status !== 200) {
           throw new Error(`unexpected status ${response.status}`);
         }

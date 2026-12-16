@@ -65,11 +65,7 @@ function header(member: TarMember): Buffer {
   // devmajor/devminor are empty NUL-filled strings for non-device members.
   let checksum = 0;
   for (const byte of block) checksum += byte;
-  block.write(
-    checksum.toString(8).padStart(6, "0") + "\0 ",
-    148,
-    "ascii",
-  );
+  block.write(checksum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii");
   return block;
 }
 
@@ -108,9 +104,7 @@ export function parseTar(input: Buffer): ParsedMember[] {
     const readString = (start: number, length: number): string => {
       const field = block.subarray(start, start + length);
       const end = field.indexOf(0);
-      return field
-        .subarray(0, end < 0 ? field.length : end)
-        .toString("utf8");
+      return field.subarray(0, end < 0 ? field.length : end).toString("utf8");
     };
     let name = readString(0, 100);
     const prefix = readString(345, 155);

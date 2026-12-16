@@ -1,12 +1,5 @@
 /// Observe the Tako runtime as the service account. Fault injection is Docker-fixture-only.
-import {
-  chmodSync,
-  existsSync,
-  openSync,
-  readFileSync,
-  writeSync,
-  closeSync,
-} from "node:fs";
+import { chmodSync, existsSync, openSync, readFileSync, writeSync, closeSync } from "node:fs";
 import { hostname } from "node:os";
 import { createConnection } from "node:net";
 
@@ -14,10 +7,7 @@ const UNIT = "tako-server.service";
 const OWNER = "e2e-upgrade";
 const MARKER = "/opt/tako/.upgrade-reload";
 
-async function run(
-  args: string[],
-  options: { timeout?: number } = {},
-): Promise<string> {
+async function run(args: string[], options: { timeout?: number } = {}): Promise<string> {
   const proc = Bun.spawn(args, {
     stdin: "ignore",
     stdout: "pipe",
@@ -36,10 +26,7 @@ async function run(
   return stdout.trim();
 }
 
-function control(
-  command: string,
-  params: Record<string, unknown> = {},
-): Promise<any> {
+function control(command: string, params: Record<string, unknown> = {}): Promise<any> {
   return new Promise((resolve, reject) => {
     const socket = createConnection("/run/tako/tako.sock");
     let settled = false;
@@ -79,9 +66,7 @@ function control(
 
 async function primary(): Promise<number> {
   const info = await control("server_info");
-  const pid = Number(
-    await run(["systemctl", "show", "-p", "MainPID", "--value", UNIT]),
-  );
+  const pid = Number(await run(["systemctl", "show", "-p", "MainPID", "--value", UNIT]));
   if (pid <= 1 || info.pid !== pid || info.standby) {
     throw new Error(`systemd PID ${pid} disagrees with primary ${info.pid}`);
   }
@@ -97,19 +82,11 @@ async function writerState(cid: string): Promise<{ owner: string; starts: string
     throw new Error("Redis did not answer PING");
   }
   const lines = (
-    await inside(
-      cid,
-      "sh",
-      "-ec",
-      "stat -c '%u:%g' /data/starts && cat /data/starts",
-    )
+    await inside(cid, "sh", "-ec", "stat -c '%u:%g' /data/starts && cat /data/starts")
   ).split(/\r?\n/);
   const owner = lines[0] ?? "";
   const starts = lines.slice(1);
-  if (
-    starts.length === 0 ||
-    !starts.every((entry) => /^[A-Za-z0-9+/]{22}==$/.test(entry))
-  ) {
+  if (starts.length === 0 || !starts.every((entry) => /^[A-Za-z0-9+/]{22}==$/.test(entry))) {
     throw new Error("Missing or corrupt Redis writer history");
   }
   return { owner, starts };
@@ -141,38 +118,20 @@ async function checkIsolation(): Promise<void> {
   for (const project of [first, second]) {
     const redis = project.redis;
     project.starts = (await writerState(redis)).starts;
-    const addresses = await inside(
-      redis,
-      "ip",
-      "-o",
-      "-4",
-      "addr",
-      "show",
-      "scope",
-      "global",
-    );
+    const addresses = await inside(redis, "ip", "-o", "-4", "addr", "show", "scope", "global");
     // A native service bridge can coexist with the private project
     // bridge. Only the latter permits direct connections within an app.
-    project.ips = [...addresses.matchAll(/inet ([0-9.]+)\//g)].map(
-      (match) => match[1],
-    );
+    project.ips = [...addresses.matchAll(/inet ([0-9.]+)\//g)].map((match) => match[1]);
     const privateIps = project.ips.filter((ip: string) => {
       const parts = ip.split(".").map(Number);
       if (
         parts.length !== 4 ||
-        !parts.every(
-          (part: number) => Number.isInteger(part) && part >= 0 && part <= 255,
-        )
+        !parts.every((part: number) => Number.isInteger(part) && part >= 0 && part <= 255)
       ) {
         return false;
       }
-      const address =
-        ((parts[0]! << 24) |
-          (parts[1]! << 16) |
-          (parts[2]! << 8) |
-          parts[3]!) >>>
-        0;
-      return ((address & 0xff800000) >>> 0) === 0x0a800000;
+      const address = ((parts[0]! << 24) | (parts[1]! << 16) | (parts[2]! << 8) | parts[3]!) >>> 0;
+      return (address & 0xff800000) >>> 0 === 0x0a800000;
     });
     if (privateIps.length !== 1) {
       throw new Error("Expected one private project address");
@@ -193,13 +152,7 @@ async function checkIsolation(): Promise<void> {
     [first, second],
     [second, first],
   ] as const) {
-    await inside(
-      own.web,
-      "bun",
-      "/app/isolation.ts",
-      own.private,
-      ...other.ips,
-    );
+    await inside(own.web, "bun", "/app/isolation.ts", own.private, ...other.ips);
   }
 }
 
@@ -207,9 +160,7 @@ async function workload(kind: string): Promise<Record<string, any>> {
   // Avoid writing inspect data containing application secrets to the runner.
   const label = kind === "compose" ? "sh.tako.compose.service" : "sh.tako.kind";
   const expected = new Set(
-    kind === "compose"
-      ? ["web", "worker", "nginx", "redis"]
-      : ["http", "worker"],
+    kind === "compose" ? ["web", "worker", "nginx", "redis"] : ["http", "worker"],
   );
   const rows: Record<string, any> = {};
   for (const record of JSON.parse(
@@ -237,10 +188,7 @@ async function workload(kind: string): Promise<Record<string, any>> {
     const ports = (record.ports ?? [])
       .map((binding: { host: string | number }) => Number(binding.host))
       .sort((a: number, b: number) => a - b);
-    if (
-      ["web", "http", "nginx"].includes(role) &&
-      ports.length !== 1
-    ) {
+    if (["web", "http", "nginx"].includes(role) && ports.length !== 1) {
       throw new Error(`Missing or ambiguous loopback port for ${role}: ${ports}`);
     }
     rows[role] = { id: cid, pid, started: start, ports };
@@ -287,10 +235,7 @@ async function waitForSuccessor(old: number, timeout = 75): Promise<number> {
 }
 
 async function reloadProxy(old: number): Promise<void> {
-  if (
-    (await primary()) !== old ||
-    (await control("server_info")).mode !== "upgrading"
-  ) {
+  if ((await primary()) !== old || (await control("server_info")).mode !== "upgrading") {
     throw new Error("Installer restarted the proxy or cleared the upgrade lock");
   }
   // An automatic systemd restart can also change MainPID. Verify that the
@@ -318,10 +263,9 @@ async function reloadProxy(old: number): Promise<void> {
   if ((await control("server_info")).mode !== "upgrading") {
     throw new Error("Upgrade lock did not survive handover");
   }
-  await run(
-    ["sudo", "-n", "/usr/local/bin/tako-server-service", "upgrade-companions"],
-    { timeout: 45_000 },
-  );
+  await run(["sudo", "-n", "/usr/local/bin/tako-server-service", "upgrade-companions"], {
+    timeout: 45_000,
+  });
   await control("exit_upgrading", { owner: OWNER });
   if ((await primary()) !== successor || (await control("server_info")).mode !== "normal") {
     throw new Error("Successor did not exit upgrade mode");
@@ -331,28 +275,11 @@ async function reloadProxy(old: number): Promise<void> {
 
 async function restartRuntime(service: string, crash: boolean): Promise<void> {
   const pid = async () =>
-    Number(
-      await run([
-        "systemctl",
-        "--user",
-        "show",
-        "-p",
-        "MainPID",
-        "--value",
-        service,
-      ]),
-    );
+    Number(await run(["systemctl", "--user", "show", "-p", "MainPID", "--value", service]));
   const old = await pid();
   if (old <= 1) throw new Error("Expected an active runtime");
   if (crash) {
-    await run([
-      "systemctl",
-      "--user",
-      "kill",
-      "--signal=KILL",
-      "--kill-whom=main",
-      service,
-    ]);
+    await run(["systemctl", "--user", "kill", "--signal=KILL", "--kill-whom=main", service]);
   } else {
     await run(["systemctl", "--user", "restart", service]);
   }
@@ -362,15 +289,8 @@ async function restartRuntime(service: string, crash: boolean): Promise<void> {
     if (
       current > 1 &&
       current !== old &&
-      (await run([
-        "systemctl",
-        "--user",
-        "show",
-        "-p",
-        "SubState",
-        "--value",
-        service,
-      ])) === "running"
+      (await run(["systemctl", "--user", "show", "-p", "SubState", "--value", service])) ===
+        "running"
     ) {
       try {
         await run(["/usr/local/bin/tako-server", "runtime-ctl", "check"]);
@@ -397,9 +317,7 @@ async function main(action: string, ...args: string[]): Promise<void> {
   if (action === "warm") {
     const status = await control("status", { app: args[0] });
     if (status.state !== "running" || status.instances.length !== 1) {
-      throw new Error(
-        `Expected one warm instance for ${args[0]} immediately after deploy`,
-      );
+      throw new Error(`Expected one warm instance for ${args[0]} immediately after deploy`);
     }
     return;
   }
@@ -445,19 +363,14 @@ async function main(action: string, ...args: string[]): Promise<void> {
   } else if (action === "broker-crash") {
     await restartRuntime("tako-runtime-network.service", true);
   } else if (action === "cold") {
-    if (
-      (await run(["systemctl", "show", "-p", "ActiveState", "--value", UNIT])) !==
-      "inactive"
-    ) {
+    if ((await run(["systemctl", "show", "-p", "ActiveState", "--value", UNIT])) !== "inactive") {
       throw new Error("Expected an inactive proxy before stopping containers");
     }
     const ids = Object.values(await workload(args[0]!)).map((row: any) => row.id);
     for (const id of ids) {
       await run(["/usr/local/bin/tako-server", "runtime-ctl", "stop", id]);
     }
-    const records = JSON.parse(
-      await run(["/usr/local/bin/tako-server", "runtime-ctl", "list"]),
-    );
+    const records = JSON.parse(await run(["/usr/local/bin/tako-server", "runtime-ctl", "list"]));
     if (records.some((record: any) => record.running && ids.includes(record.id))) {
       throw new Error("Expected all fixture containers stopped");
     }

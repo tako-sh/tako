@@ -51,17 +51,9 @@ export async function run(
   return await runChecked(args, { ...options, timeout: options.timeout ?? 60_000 });
 }
 
-function readDescriptor(
-  layout: string,
-  desc: { digest: string; size: number },
-): Buffer {
+function readDescriptor(layout: string, desc: { digest: string; size: number }): Buffer {
   const [algo, digest] = desc.digest.split(":");
-  if (
-    algo !== "sha256" ||
-    !digest ||
-    digest.length !== 64 ||
-    !/^[0-9a-f]+$/.test(digest)
-  ) {
+  if (algo !== "sha256" || !digest || digest.length !== 64 || !/^[0-9a-f]+$/.test(digest)) {
     throw new Error("unexpected fixture digest");
   }
   const data = readFileSync(join(layout, "blobs", algo, digest));
@@ -71,11 +63,7 @@ function readDescriptor(
   return data;
 }
 
-export function prepare(
-  layout: string,
-  root: string,
-  program: string,
-): [string, string] {
+export function prepare(layout: string, root: string, program: string): [string, string] {
   const index = JSON.parse(readFileSync(join(layout, "index.json"), "utf8"));
   if (!Array.isArray(index.manifests) || index.manifests.length !== 1) {
     throw new Error("expected one manifest");
@@ -108,10 +96,7 @@ export function prepare(
     throw new Error("expected one benchmark executable");
   }
   const member = members[0]!;
-  if (
-    !["0", "\0"].includes(member.type) ||
-    member.name !== program
-  ) {
+  if (!["0", "\0"].includes(member.type) || member.name !== program) {
     throw new Error("expected one benchmark executable");
   }
   const binary = join(root, program);
@@ -126,7 +111,8 @@ export const PROFILE = {
   syscalls: [
     {
       action: "SCMP_ACT_ALLOW",
-      names: `access faccessat faccessat2 stat lstat accept accept4 arch_prctl bind brk chdir clock_gettime clock_nanosleep
+      names:
+        `access faccessat faccessat2 stat lstat accept accept4 arch_prctl bind brk chdir clock_gettime clock_nanosleep
     clone close connect dup dup2 dup3 epoll_create1 epoll_ctl epoll_pwait epoll_wait
     eventfd2 execve exit exit_group fcntl fstat futex getcwd getdents64 getegid geteuid
     getgid getpeername getpid getppid getrandom getsockname getsockopt gettid getuid
@@ -135,23 +121,16 @@ export const PROFILE = {
     restart_syscall rseq rt_sigaction rt_sigprocmask rt_sigreturn sched_getaffinity
     sched_yield sendmsg sendto set_robust_list set_tid_address setsockopt shutdown
     sigaltstack socket socketpair statx tgkill umask uname unlink unlinkat write writev`.split(
-        /\s+/,
-      ),
+          /\s+/,
+        ),
     },
   ],
 };
 export const LIMIT = 128 * 1024 ** 2;
 export const SOCKET = "/run/bench/http.sock";
 
-export function bundle(
-  root: string,
-  endpoint: string,
-  program: string,
-  name: string,
-): any {
-  const mapping = (ident: number) => [
-    { hostID: ident, containerID: 0, size: 1 },
-  ];
+export function bundle(root: string, endpoint: string, program: string, name: string): any {
+  const mapping = (ident: number) => [{ hostID: ident, containerID: 0, size: 1 }];
   return {
     ociVersion: "1.0.2",
     hostname: "bench",
@@ -191,9 +170,9 @@ export function bundle(
       },
     ],
     linux: {
-      namespaces: ["pid", "network", "ipc", "uts", "mount", "user", "cgroup"].map(
-        (type) => ({ type }),
-      ),
+      namespaces: ["pid", "network", "ipc", "uts", "mount", "user", "cgroup"].map((type) => ({
+        type,
+      })),
       uidMappings: mapping(process.getuid()),
       gidMappings: mapping(process.getgid()),
       seccomp: PROFILE,
@@ -211,11 +190,7 @@ export function request(path: string, pid: number): void {
   const fd = connectUnix(path);
   try {
     const credentials = peerCreds(fd);
-    if (
-      pid <= 1 ||
-      credentials.pid !== pid ||
-      credentials.uid !== process.geteuid()
-    ) {
+    if (pid <= 1 || credentials.pid !== pid || credentials.uid !== process.geteuid()) {
       throw new Error("fixture socket does not belong to the tracked workload");
     }
     writeAll(fd, Buffer.from("GET / HTTP/1.0\r\nHost: localhost\r\n\r\n"));
@@ -282,10 +257,7 @@ export function crunOverride(): string | null {
   if (!path) return path ?? null;
   let valid = false;
   try {
-    valid =
-      isAbsolute(path) &&
-      statSync(path).isFile() &&
-      (accessSync(path, constants.X_OK), true);
+    valid = isAbsolute(path) && statSync(path).isFile() && (accessSync(path, constants.X_OK), true);
   } catch {
     valid = false;
   }
@@ -296,9 +268,7 @@ export function crunOverride(): string | null {
 }
 
 export function ociCommand(engine: string, work: string): string[] {
-  let program = engine.endsWith("-split")
-    ? engine.slice(0, -"-split".length)
-    : engine;
+  let program = engine.endsWith("-split") ? engine.slice(0, -"-split".length) : engine;
   if (program === "crun") program = crunOverride() || "crun";
   return [program, "--root", join(work, "states"), "--systemd-cgroup"];
 }
@@ -308,9 +278,7 @@ export function podmanCommand(): string[] {
   return runtime ? ["podman", `--runtime=${runtime}`] : ["podman"];
 }
 
-export async function removePodman(
-  cidfiles: Map<string, string | null>,
-): Promise<void> {
+export async function removePodman(cidfiles: Map<string, string | null>): Promise<void> {
   const ids: string[] = [];
   for (const [path, cid] of cidfiles) {
     if (cid || existsSync(path)) {
@@ -482,19 +450,10 @@ export async function sample(
           cid,
         ]);
         const pid = Number(
-          await phase("inspect", [
-            "podman",
-            "inspect",
-            "--format",
-            "{{.State.Pid}}",
-            cid,
-          ]),
+          await phase("inspect", ["podman", "inspect", "--format", "{{.State.Pid}}", cid]),
         );
         row._pid = pid;
-        for (const cmd of [
-          ["wait"],
-          ["logs", "--follow"],
-        ]) {
+        for (const cmd of [["wait"], ["logs", "--follow"]]) {
           const handle = Bun.spawn(["podman", ...cmd, cid], {
             stdin: "ignore",
             stdout: "ignore",
@@ -504,14 +463,7 @@ export async function sample(
           resourceCallbacks.push(() => reap(handle));
         }
       } else {
-        cid = await phase("run", [
-          ...command,
-          "run",
-          "-d",
-          "--pidfile",
-          pidfile,
-          ...args,
-        ]);
+        cid = await phase("run", [...command, "run", "-d", "--pidfile", pidfile, ...args]);
         cidfiles.set(cidfile, cid);
         row._pid = Number(readFileSync(pidfile, "utf8").trim());
       }
@@ -579,16 +531,11 @@ export async function sample(
         request(path, pid);
         break;
       } catch (error) {
-        if (
-          error instanceof SystemError &&
-          (error.errno === 2 || error.errno === 111)
-        ) {
+        if (error instanceof SystemError && (error.errno === 2 || error.errno === 111)) {
           if (Number(now() - start) > 60e9) {
             throw new Error(`Timeout: ${path}`);
           }
-          await Bun.sleep(
-            Math.min(0.001 * 2 ** Math.min(retries, 5), 0.032) * 1000,
-          );
+          await Bun.sleep(Math.min(0.001 * 2 ** Math.min(retries, 5), 0.032) * 1000);
           retries += 1;
           continue;
         }
@@ -774,14 +721,7 @@ async function main(): Promise<void> {
           const line = await readStdinLine();
           if (line.trim() !== "START") throw new Error("expected START");
         }
-        const row = await sample(
-          engine,
-          work,
-          root,
-          binary,
-          imageId,
-          sampleIndex,
-        );
+        const row = await sample(engine, work, root, binary, imageId, sampleIndex);
         console.log(JSON.stringify(row));
       }
     }

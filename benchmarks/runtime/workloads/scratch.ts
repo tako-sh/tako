@@ -2,12 +2,7 @@
 /// Package one trusted, static benchmark program identically for OCI and Podman.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import {
-  archive,
-  encoded,
-  parseTar,
-  sha256Hex,
-} from "../archive.ts";
+import { archive, encoded, parseTar, sha256Hex } from "../archive.ts";
 
 function store(
   objects: string,
@@ -46,29 +41,17 @@ export function build(out: string, name: string, arch: string): void {
     config: store(objects, "config.v1+json", config),
     layers: [desc],
   });
-  const entry: Record<string, any> = store(
-    objects,
-    "manifest.v1+json",
-    manifest,
-  );
+  const entry: Record<string, any> = store(objects, "manifest.v1+json", manifest);
   entry.platform = platform;
   entry.annotations = { "org.opencontainers.image.ref.name": "latest" };
-  writeFileSync(
-    join(layout, "oci-layout"),
-    encoded({ imageLayoutVersion: "1.0.0" }),
-  );
+  writeFileSync(join(layout, "oci-layout"), encoded({ imageLayoutVersion: "1.0.0" }));
   const indexPath = join(layout, "index.json");
-  writeFileSync(
-    indexPath,
-    encoded({ schemaVersion: 2, manifests: [entry] }),
-  );
+  writeFileSync(indexPath, encoded({ schemaVersion: 2, manifests: [entry] }));
 
   const docker = join(out, `${name}-image.tar`);
   const configName = `${sha256Hex(config)}.json`;
   const layerName = `${sha256Hex(layer)}/layer.tar`;
-  const dockerManifest = [
-    { Config: configName, Layers: [layerName], RepoTags: [tag] },
-  ];
+  const dockerManifest = [{ Config: configName, Layers: [layerName], RepoTags: [tag] }];
   writeFileSync(
     docker,
     archive([
@@ -94,9 +77,7 @@ export function build(out: string, name: string, arch: string): void {
   if (name === "sdk" || name === "proc") {
     // Tako's import format has a fixed member order, independent of
     // Docker-save names. It shares the exact same config and layer.
-    const transport = [
-      { Config: "config.json", RepoTags: [], Layers: ["layers/0.tar"] },
-    ];
+    const transport = [{ Config: "config.json", RepoTags: [], Layers: ["layers/0.tar"] }];
     writeFileSync(
       join(out, `${name}-tako.tar`),
       archive([
@@ -125,21 +106,12 @@ export function build(out: string, name: string, arch: string): void {
     throw new Error("OCI layer mismatch");
   }
   const dockerMembers = parseTar(readFileSync(docker));
-  const dockerManifestMember = dockerMembers.find(
-    (member) => member.name === "manifest.json",
-  );
+  const dockerManifestMember = dockerMembers.find((member) => member.name === "manifest.json");
   if (!dockerManifestMember) throw new Error("Docker manifest missing");
   const dockerInfo = JSON.parse(dockerManifestMember.content.toString())[0];
-  const dockerConfig = dockerMembers.find(
-    (member) => member.name === dockerInfo.Config,
-  );
-  const dockerLayer = dockerMembers.find(
-    (member) => member.name === dockerInfo.Layers[0],
-  );
-  if (
-    !dockerConfig?.content.equals(metadata) ||
-    !dockerLayer?.content.equals(stored)
-  ) {
+  const dockerConfig = dockerMembers.find((member) => member.name === dockerInfo.Config);
+  const dockerLayer = dockerMembers.find((member) => member.name === dockerInfo.Layers[0]);
+  if (!dockerConfig?.content.equals(metadata) || !dockerLayer?.content.equals(stored)) {
     throw new Error("Docker and OCI images differ");
   }
   const storedMembers = parseTar(stored);

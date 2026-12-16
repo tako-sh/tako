@@ -44,9 +44,7 @@ async function withTimeout<T>(
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      Promise.resolve()
-        .then(onTimeout)
-        .then(resolvePromise, reject);
+      Promise.resolve().then(onTimeout).then(resolvePromise, reject);
     }, timeoutMs);
     promise.then(
       (value) => {
@@ -132,9 +130,7 @@ async function stopSubprocess(proc: Bun.Subprocess, timeoutMs = 5000): Promise<v
   });
 }
 
-async function readFirstLine(
-  stream: ReadableStream<Uint8Array>,
-): Promise<string> {
+async function readFirstLine(stream: ReadableStream<Uint8Array>): Promise<string> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -261,15 +257,7 @@ async function main(): Promise<void> {
 
     const scriptPath = fileURLToPath(import.meta.url);
     const dns = Bun.spawn(
-      [
-        "ip",
-        "netns",
-        "exec",
-        "peer",
-        process.execPath,
-        scriptPath,
-        "--dns-server",
-      ],
+      ["ip", "netns", "exec", "peer", process.execPath, scriptPath, "--dns-server"],
       { stdout: "pipe", stderr: "inherit" },
     );
     try {
@@ -307,11 +295,7 @@ async function main(): Promise<void> {
         }
         // Resolving through the tunnel completed a handshake and received traffic.
         const report = String(helper("handshakes").public_key).split(/\s+/);
-        if (
-          report[0] !== key(PUBLIC_A) ||
-          !(Number(report[1]) > 0) ||
-          !(Number(report[2]) > 0)
-        ) {
+        if (report[0] !== key(PUBLIC_A) || !(Number(report[1]) > 0) || !(Number(report[2]) > 0)) {
           fail(`unexpected handshake report: ${report.join(" ")}`);
         }
         helper("sync", true, request);
@@ -327,10 +311,7 @@ async function main(): Promise<void> {
         const managedHosts = readFileSync("/etc/hosts", "utf8");
         writeFileSync(
           "/etc/hosts",
-          managedHosts.replace(
-            `# END TAKO NETWORK ${NETWORK}`,
-            "# damaged end marker",
-          ),
+          managedHosts.replace(`# END TAKO NETWORK ${NETWORK}`, "# damaged end marker"),
         );
         helper("stop", false, { public_key: key(PUBLIC_B) });
         if (commandStatus(["ip", "link", "show", INTERFACE]) === 0) {
@@ -353,7 +334,9 @@ async function main(): Promise<void> {
         }
         await stopSubprocess(dns);
         writeFileSync("/etc/resolv.conf", resolverConfig);
-        if (commandStatus(["ip", "netns", "exec", "peer", "ip", "link", "delete", "wg-peer"]) !== 0) {
+        if (
+          commandStatus(["ip", "netns", "exec", "peer", "ip", "link", "delete", "wg-peer"]) !== 0
+        ) {
           // Peer deletion during teardown is best-effort when setup failed early.
         }
         if (commandStatus(["ip", "netns", "delete", "peer"]) !== 0) {

@@ -5,22 +5,11 @@
 /// tracked processes. Signed host and cgroup deltas also include page cache and
 /// background activity, and can remain nonzero after all processes have exited.
 import { randomBytes } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { machine, release as kernelRelease } from "node:os";
 import { dirname, join } from "node:path";
 import * as launch from "./launch.ts";
-import {
-  fdClose,
-  pidfdOpen,
-  pidfdSendSignal,
-  pollReadable,
-  SystemError,
-} from "./linux.ts";
+import { fdClose, pidfdOpen, pidfdSendSignal, pollReadable, SystemError } from "./linux.ts";
 
 const ENGINES = ["native", "crun", "youki", "podman-run", "podman-cli"];
 const ROLES = ["app", "conmon", "observer"];
@@ -29,9 +18,7 @@ export const SETTLE = 1.0;
 type ProcessEntry = { role: string; pid: number; cid: string | null };
 
 export function cgroup(pid: number): string {
-  const relative = readFileSync(`/proc/${pid}/cgroup`, "utf8")
-    .trim()
-    .split("::")[1]!;
+  const relative = readFileSync(`/proc/${pid}/cgroup`, "utf8").trim().split("::")[1]!;
   if (!relative.startsWith("/") || relative.split("/").includes("..")) {
     throw new Error("run from the host cgroup namespace");
   }
@@ -44,9 +31,7 @@ export function accounting(scope: string): {
 } {
   // Keep the accounting boundary fixed across all three readings. Under
   // systemd, the user slice includes sibling container and conmon scopes.
-  const current = Number(
-    readFileSync(join(scope, "memory.current"), "utf8").trim(),
-  );
+  const current = Number(readFileSync(join(scope, "memory.current"), "utf8").trim());
   let available = 0;
   for (const line of readFileSync("/proc/meminfo", "utf8").split("\n")) {
     if (line.startsWith("MemAvailable:")) {
@@ -60,10 +45,7 @@ export function accounting(scope: string): {
 function isRelativeTo(child: string, parent: string): boolean {
   const normalizedChild = child.endsWith("/") ? child.slice(0, -1) : child;
   const normalizedParent = parent.endsWith("/") ? parent.slice(0, -1) : parent;
-  return (
-    normalizedChild === normalizedParent ||
-    normalizedChild.startsWith(`${normalizedParent}/`)
-  );
+  return normalizedChild === normalizedParent || normalizedChild.startsWith(`${normalizedParent}/`);
 }
 
 export function measure(
@@ -129,10 +111,7 @@ export function waitExit(fds: Iterable<number>, timeoutSeconds: number): Set<num
   const pending = new Set(fds);
   const deadline = performance.now() + timeoutSeconds * 1000;
   while (pending.size > 0) {
-    const ready = pollReadable(
-      [...pending],
-      Math.max(0, Math.ceil(deadline - performance.now())),
-    );
+    const ready = pollReadable([...pending], Math.max(0, Math.ceil(deadline - performance.now())));
     if (ready.length === 0) break;
     for (const fd of ready) pending.delete(fd);
   }
@@ -213,27 +192,12 @@ async function start(
       ]);
       pid = track(
         "app",
-        Number(
-          await launch.run([
-            "podman",
-            "inspect",
-            "--format",
-            "{{.State.Pid}}",
-            cid,
-          ]),
-        ),
+        Number(await launch.run(["podman", "inspect", "--format", "{{.State.Pid}}", cid])),
       );
       spawn("observer", ["podman", "wait", cid]);
       spawn("observer", ["podman", "logs", "--follow", cid]);
     } else {
-      cid = await launch.run([
-        ...command,
-        "run",
-        "-d",
-        "--pidfile",
-        pidfile,
-        ...args,
-      ]);
+      cid = await launch.run([...command, "run", "-d", "--pidfile", pidfile, ...args]);
       cidfiles.set(cidfile, cid);
       pid = track("app", Number(readFileSync(pidfile, "utf8").trim()));
     }
@@ -245,16 +209,13 @@ async function start(
       JSON.stringify(launch.bundle(root, endpoint, program, name)),
     );
     containers.push(() => launch.run([...cmd, "delete", "--force", name]));
-    const child = Bun.spawn(
-      [...cmd, "run", "-d", "--pid-file", pidfile, "-b", task, name],
-      {
-        stdin: "ignore",
-        stdout: "ignore",
-        stderr: "inherit",
-        timeout: 60_000,
-        killSignal: "SIGKILL",
-      },
-    );
+    const child = Bun.spawn([...cmd, "run", "-d", "--pid-file", pidfile, "-b", task, name], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "inherit",
+      timeout: 60_000,
+      killSignal: "SIGKILL",
+    });
     if ((await child.exited) !== 0) throw new Error("container run failed");
     pid = track("app", Number(readFileSync(pidfile, "utf8").trim()));
   }
@@ -265,10 +226,7 @@ async function start(
       launch.request(path, pid);
       return;
     } catch (error) {
-      if (
-        error instanceof SystemError &&
-        (error.errno === 2 || error.errno === 111)
-      ) {
+      if (error instanceof SystemError && (error.errno === 2 || error.errno === 111)) {
         if (performance.now() >= deadline) {
           throw new Error("Timeout waiting for fixture readiness");
         }
@@ -314,16 +272,7 @@ export async function sample(
   try {
     try {
       for (let index = 0; index < count; index += 1) {
-        await start(
-          engine,
-          work,
-          program,
-          tag,
-          processes,
-          resources,
-          containers,
-          cidfiles,
-        );
+        await start(engine, work, program, tag, processes, resources, containers, cidfiles);
       }
       await Bun.sleep(SETTLE * 1000);
       row = measure(processes, engine, scope, groups);
@@ -339,9 +288,7 @@ export async function sample(
       await closeContainers();
       const pending = waitExit(processes.keys(), 10);
       row.stop_cleanup_ms = Number(launch.now() - ts) / 1e6;
-      row.remaining_processes = [...pending].map(
-        (fd) => processes.get(fd)!.role,
-      );
+      row.remaining_processes = [...pending].map((fd) => processes.get(fd)!.role);
     } finally {
       await closeContainers();
       await closeResources();
@@ -374,10 +321,8 @@ export async function sample(
     cgroup_scope: scope === harness ? "harness" : "user_slice",
     idle_cgroup_delta_bytes: idle!.cgroup_bytes - before.cgroup_bytes,
     post_cgroup_delta_bytes: after.cgroup_bytes - before.cgroup_bytes,
-    idle_host_delta_kib:
-      before.mem_available_kib - idle!.mem_available_kib,
-    post_host_delta_kib:
-      before.mem_available_kib - after.mem_available_kib,
+    idle_host_delta_kib: before.mem_available_kib - idle!.mem_available_kib,
+    post_host_delta_kib: before.mem_available_kib - after.mem_available_kib,
     remaining_cgroups: remaining.length,
     populated_cgroups: remaining.filter(Boolean).length,
   });
@@ -460,19 +405,9 @@ async function main(): Promise<void> {
     for (let sampleIndex = 0; sampleIndex < samples; sampleIndex += 1) {
       for (const count of counts) {
         for (const engine of engines) {
-          const row = await sample(
-            engine,
-            count,
-            work,
-            program,
-            imageId,
-            sampleIndex,
-          );
+          const row = await sample(engine, count, work, program, imageId, sampleIndex);
           console.log(JSON.stringify(row));
-          if (
-            row.remaining_processes.length > 0 ||
-            row.populated_cgroups > 0
-          ) {
+          if (row.remaining_processes.length > 0 || row.populated_cgroups > 0) {
             throw new Error("benchmark processes did not stop");
           }
         }

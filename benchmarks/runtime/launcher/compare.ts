@@ -60,18 +60,8 @@ export function require(ok: unknown, message: string): asserts ok {
   if (!ok) throw new Error(message);
 }
 
-export function config(
-  task: string,
-  group: string,
-  profile: unknown,
-  useSdk: boolean,
-): any {
-  const spec = launch.bundle(
-    join(task, "rootfs"),
-    join(task, "endpoint"),
-    "app",
-    basename(task),
-  );
+export function config(task: string, group: string, profile: unknown, useSdk: boolean): any {
+  const spec = launch.bundle(join(task, "rootfs"), join(task, "endpoint"), "app", basename(task));
   const linux = spec.linux;
   delete linux.uidMappings;
   delete linux.gidMappings;
@@ -95,10 +85,7 @@ export function config(
   return spec;
 }
 
-export function write_plan(
-  task: string,
-  settings: Record<string, unknown> = {},
-): void {
+export function write_plan(task: string, settings: Record<string, unknown> = {}): void {
   const plan: Record<string, unknown> = {
     version: 0,
     args: ["/app"],
@@ -137,27 +124,17 @@ function sameFile(left: string, right: string): boolean {
   return a.dev === b.dev && a.ino === b.ino;
 }
 
-export function verify(
-  pid: number,
-  task: string,
-  group: string,
-  useSdk = false,
-): void {
+export function verify(pid: number, task: string, group: string, useSdk = false): void {
   const proc = `/proc/${pid}`;
   const driver = "/proc/self";
   for (const namespace of ["mnt", "ipc", "pid", "uts", "cgroup", "net", "user"]) {
     const path = `ns/${namespace}`;
-    require(
-      sameFile(join(proc, path), join(driver, path)) === (namespace === "user"),
-      `wrong ${namespace} namespace`,
-    );
+    require(sameFile(join(proc, path), join(driver, path)) ===
+      (namespace === "user"), `wrong ${namespace} namespace`);
   }
   require(sameFile(join(proc, "ns/net"), join(task, "net")), "wrong endpoint network");
-  require(
-    readFileSync(join(proc, "cgroup"), "utf8").trim() ===
-      `0::/${relative(CGROUP, group)}`,
-    "wrong cgroup",
-  );
+  require(readFileSync(join(proc, "cgroup"), "utf8").trim() ===
+    `0::/${relative(CGROUP, group)}`, "wrong cgroup");
   for (const [key, expected] of [
     ["cpu.max", "100000 100000"],
     ["memory.max", "134217728"],
@@ -166,12 +143,10 @@ export function verify(
     require(readFileSync(join(group, key), "utf8").trim() === expected, key);
   }
   const fields = status(proc);
-  require(
-    fields.NoNewPrivs!.trim() === "1" &&
-      fields.Seccomp!.trim() === "2" &&
-      Number(fields.Seccomp_filters) > Number(status(driver).Seccomp_filters),
-    "missing NNP or seccomp",
-  );
+  require(fields.NoNewPrivs!.trim() === "1" &&
+    fields.Seccomp!.trim() === "2" &&
+    Number(fields.Seccomp_filters) >
+      Number(status(driver).Seccomp_filters), "missing NNP or seccomp");
   require(!fields.Groups!.trim(), "supplementary groups");
   for (const name of ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]) {
     require(parseInt(fields[name]!, 16) === 0, name);
@@ -180,10 +155,7 @@ export function verify(
   for (const row of readFileSync(join(proc, "mountinfo"), "utf8").split(/\r?\n/)) {
     const fieldsRow = row.split(/\s+/);
     if (fieldsRow.length < 6) continue;
-    mounts.set(
-      fieldsRow[4]!,
-      new Set(fieldsRow[5]!.split(",").filter(Boolean)),
-    );
+    mounts.set(fieldsRow[4]!, new Set(fieldsRow[5]!.split(",").filter(Boolean)));
   }
   const locked = ["nosuid", "nodev", "noexec"];
   const has = (point: string, options: string[]) => {
@@ -195,10 +167,7 @@ export function verify(
   require(has("/run/bench", [...locked, "rw"]), "unsafe socket mount");
   require(has("/dev", ["nosuid", "noexec"]), "unsafe dev");
   if (useSdk) {
-    require(
-      has(sdk.BOOTSTRAP, [...locked, "ro"]),
-      "unsafe SDK bootstrap",
-    );
+    require(has(sdk.BOOTSTRAP, [...locked, "ro"]), "unsafe SDK bootstrap");
   }
   for (const path of MASKS) {
     if (existsSync(path)) require(mounts.has(path), `unmasked ${path}`);
@@ -220,10 +189,7 @@ export async function cleanup(
     const result = waitPid(-1, 1);
     if (result === null) break;
     if (result.pid === 0) {
-      if (
-        !existsSync(group) ||
-        readFileSync(join(group, "cgroup.procs"), "utf8").trim() === ""
-      ) {
+      if (!existsSync(group) || readFileSync(join(group, "cgroup.procs"), "utf8").trim() === "") {
         break;
       }
       require(now() < deadline, "unreaped task");
@@ -266,9 +232,7 @@ export async function invoke(
     killSignal: "SIGKILL",
   });
   const stdoutPromise =
-    log === "pipe"
-      ? new Response(child.stdout as ReadableStream).text()
-      : Promise.resolve("");
+    log === "pipe" ? new Response(child.stdout as ReadableStream).text() : Promise.resolve("");
   require((await child.exited) === 0, "launch failed");
   if (log === "pipe") {
     const line = (await stdoutPromise).split(/\r?\n/)[0] ?? "";
@@ -311,7 +275,10 @@ class LineReader {
     if (this.lines.length > 0) return Promise.resolve(this.lines.shift()!);
     if (this.closed) return Promise.resolve(null);
     return new Promise((resolvePromise) => {
-      const waiter: { resolve: (line: string | null) => void; timer?: ReturnType<typeof setTimeout> } = {
+      const waiter: {
+        resolve: (line: string | null) => void;
+        timer?: ReturnType<typeof setTimeout>;
+      } = {
         resolve: (line) => resolvePromise(line),
       };
       if (timeoutMs !== undefined) {
@@ -345,10 +312,7 @@ export class Resident {
   async launch(name: string): Promise<number> {
     this.proc.stdin.write(`${name}\n`);
     const response = await this.reader.next(10_000);
-    require(
-      response !== null && /^\d+$/.test(response.trim()),
-      "resident launch failed",
-    );
+    require(response !== null && /^\d+$/.test(response.trim()), "resident launch failed");
     return Number(response);
   }
   async stop(): Promise<void> {
@@ -364,8 +328,7 @@ export class Resident {
 }
 
 function openReaderFds(task: string): { stdout: number; stderr: number } {
-  const flags =
-    constants.O_RDWR | constants.O_NONBLOCK | constants.O_NOFOLLOW;
+  const flags = constants.O_RDWR | constants.O_NONBLOCK | constants.O_NOFOLLOW;
   const stdout = openSync(join(task, "stdout.pipe"), flags);
   try {
     const stderr = openSync(join(task, "stderr.pipe"), flags);
@@ -390,9 +353,7 @@ export async function withReaders<T>(
       const buffer = Buffer.alloc(4096);
       const count = readSync(fds.stderr, buffer, 0, buffer.length, null);
       if (count > 0) {
-        process.stderr.write(
-          `task stderr: ${buffer.subarray(0, count).toString()}\n`,
-        );
+        process.stderr.write(`task stderr: ${buffer.subarray(0, count).toString()}\n`);
       }
     } catch {
       // No diagnostics available.
@@ -456,12 +417,7 @@ export async function withBundle<T>(
     mkdirSync(join(task, name));
   }
   for (const name of ["stdout", "stderr"]) {
-    const fifo = Bun.spawnSync([
-      "mkfifo",
-      "-m",
-      "600",
-      join(task, `${name}.pipe`),
-    ]);
+    const fifo = Bun.spawnSync(["mkfifo", "-m", "600", join(task, `${name}.pipe`)]);
     require(fifo.exitCode === 0, "mkfifo failed");
   }
   const net = join(task, "net");
@@ -487,9 +443,7 @@ export async function withBundle<T>(
     const options = `lowerdir=${work}/lower,upperdir=${task}/upper,workdir=${task}/work,userxattr`;
     mount("overlay", target, "overlay", 6, options);
     mountedRoot = true;
-    const result = await withReaders(task, async (stdoutFd) =>
-      await body(task, stdoutFd),
-    );
+    const result = await withReaders(task, async (stdoutFd) => await body(task, stdoutFd));
     succeeded = true;
     return result;
   } finally {
@@ -500,11 +454,7 @@ export async function withBundle<T>(
   }
 }
 
-async function readAvailableLines(
-  fd: number,
-  count: number,
-  timeoutMs: number,
-): Promise<string[]> {
+async function readAvailableLines(fd: number, count: number, timeoutMs: number): Promise<string[]> {
   let data = "";
   const deadline = performance.now() + timeoutMs;
   while (performance.now() < deadline) {
@@ -529,10 +479,7 @@ async function readAvailableLines(
   return data.split(/\r?\n/).filter((line) => line.length > 0);
 }
 
-function matchBigInt(
-  line: string,
-  key: string,
-): bigint | null {
+function matchBigInt(line: string, key: string): bigint | null {
   const match = line.match(new RegExp(`"${key}"\\s*:\\s*(\\d+)`));
   return match ? BigInt(match[1]!) : null;
 }
@@ -612,22 +559,14 @@ export async function sample(
         let first: bigint;
         let elapsed: bigint;
         if (useSdk) {
-          [elapsed, first] = await sdk.probe(
-            task,
-            pidfd,
-            token!,
-            start,
-          );
+          [elapsed, first] = await sdk.probe(task, pidfd, token!, start);
         } else {
           while (true) {
             try {
               launch.request(join(task, "endpoint", "http.sock"), pid);
               break;
             } catch (error) {
-              if (
-                error instanceof SystemError &&
-                (error.errno === 2 || error.errno === 111)
-              ) {
+              if (error instanceof SystemError && (error.errno === 2 || error.errno === 111)) {
                 require(now() - start < 5_000_000_000n, "HTTP timeout");
                 require(!pollOne(pidfd, 0), "premature exit");
                 continue;
@@ -643,30 +582,21 @@ export async function sample(
           const readyNs = matchBigInt(readyLine, "ready_ns");
           const requestNs = matchBigInt(requestLine, "first_request_ns");
           const pidMatch = readyLine.match(/"pid"\s*:\s*(\d+)/);
-          require(
-            readyNs !== null &&
-              requestNs !== null &&
-              pidMatch !== null &&
-              Number(pidMatch[1]) === 1,
-            "invalid application timestamps",
-          );
+          require(readyNs !== null &&
+            requestNs !== null &&
+            pidMatch !== null &&
+            Number(pidMatch[1]) === 1, "invalid application timestamps");
           elapsed = readyNs! - wall;
-          require(
-            elapsed > 0n &&
-              elapsed <= requestNs! - wall &&
-              requestNs! - wall <= first - start,
-            "invalid application timestamps",
-          );
+          require(elapsed > 0n &&
+            elapsed <= requestNs! - wall &&
+            requestNs! - wall <= first - start, "invalid application timestamps");
         }
         verify(pid, task, group, useSdk);
         const stop = now();
         pidfdSendSignal(pidfd, 15);
         require(pollOne(pidfd, 5000), "stop timeout");
         const waited = waitPid(pid, 0);
-        require(
-          waited !== null && waitStatusToExitcode(waited.status) === 0,
-          "unclean exit",
-        );
+        require(waited !== null && waitStatusToExitcode(waited.status) === 0, "unclean exit");
         return {
           engine,
           launch_ms: Number(launched - start) / 1e6,
@@ -694,20 +624,14 @@ export async function sample(
 
 export function setup(): string {
   process.umask(0o022);
-  require(
-    process.geteuid() === 0 &&
-      Number(
-        readFileSync("/proc/self/uid_map", "utf8").trim().split(/\s+/)[1],
-      ) > 0,
-    "run inside the rootless anchor",
-  );
+  require(process.geteuid() === 0 &&
+    Number(readFileSync("/proc/self/uid_map", "utf8").trim().split(/\s+/)[1]) >
+      0, "run inside the rootless anchor");
   const current = readFileSync("/proc/self/cgroup", "utf8")
     .trim()
     .replace(/^0::\//, "");
-  require(
-    basename(current) === "driver" && !current.split("/").includes(".."),
-    "need dedicated driver cgroup",
-  );
+  require(basename(current) === "driver" &&
+    !current.split("/").includes(".."), "need dedicated driver cgroup");
   const parent = join(CGROUP, dirname(current));
   require(prctl(36, 1) === 0, "PR_SET_CHILD_SUBREAPER");
   process.on("SIGTERM", () => process.exit(143));
@@ -794,14 +718,7 @@ async function main(): Promise<void> {
           const order = i % 2 !== 0 ? rotated.reverse() : rotated;
           for (const engine of order) {
             const launcher = engine === "tako-original" ? original : server;
-            const row = await sample(
-              engine,
-              work,
-              parent,
-              profile,
-              launcher,
-              useSdk,
-            );
+            const row = await sample(engine, work, parent, profile, launcher, useSdk);
             if (i >= 0) {
               console.log(JSON.stringify({ ...row, sample: i }));
             }
@@ -810,14 +727,11 @@ async function main(): Promise<void> {
       } finally {
         await original.stop();
       }
-      require(
-        readdirSync(parent).filter((name) => name.startsWith("task-")).length === 0,
-        "task cgroups after scale to zero",
-      );
-      require(
-        !readFileSync("/proc/self/mountinfo", "utf8").includes(work),
-        "leaked generation mount",
-      );
+      require(readdirSync(parent).filter((name) => name.startsWith("task-")).length ===
+        0, "task cgroups after scale to zero");
+      require(!readFileSync("/proc/self/mountinfo", "utf8").includes(
+        work,
+      ), "leaked generation mount");
       console.log(
         JSON.stringify({
           idle_launcher_pss_kib: launch.memory(server.proc.pid!).app_pss_kib,

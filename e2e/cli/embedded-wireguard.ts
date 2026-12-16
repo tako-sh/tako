@@ -152,7 +152,10 @@ function command(...args: string[]): string {
 
 async function waitRemoved(interfaceName: string): Promise<void> {
   const deadline = performance.now() + 10_000;
-  while (invoke(["ip", "-n", NAMESPACE[interfaceName]!, "link", "show", "dev", interfaceName]).exitCode === 0) {
+  while (
+    invoke(["ip", "-n", NAMESPACE[interfaceName]!, "link", "show", "dev", interfaceName])
+      .exitCode === 0
+  ) {
     if (performance.now() >= deadline) fail(`interface leaked: ${interfaceName}`);
     await Bun.sleep(50);
   }
@@ -240,7 +243,19 @@ try {
       [INTERFACE_A, "fd42::2"],
       [INTERFACE_B, "fd42::1"],
     ] as const) {
-      command("ip", "netns", "exec", NAMESPACE[interfaceName]!, "ping", "-6", "-c", "2", "-w", "10", address);
+      command(
+        "ip",
+        "netns",
+        "exec",
+        NAMESPACE[interfaceName]!,
+        "ping",
+        "-6",
+        "-c",
+        "2",
+        "-w",
+        "10",
+        address,
+      );
     }
     const a = await status(INTERFACE_A);
     const b = await status(INTERFACE_B);

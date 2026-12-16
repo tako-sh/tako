@@ -16,13 +16,7 @@ import { constants as osConstants, homedir } from "node:os";
 import { createConnection } from "node:net";
 import { join, resolve } from "node:path";
 import * as launch from "./launch.ts";
-import {
-  fdClose,
-  monotonicNs,
-  pidfdOpen,
-  pidfdSendSignal,
-  SystemError,
-} from "./linux.ts";
+import { fdClose, monotonicNs, pidfdOpen, pidfdSendSignal, SystemError } from "./linux.ts";
 
 const now = monotonicNs;
 
@@ -53,30 +47,16 @@ export async function wait_for(
   throw new Error(`Timeout: ${String(check)}${lastError ? ` (${lastError})` : ""}`);
 }
 
-export async function setup(
-  work: string,
-  layout: string,
-  runtime: string,
-): Promise<string> {
+export async function setup(work: string, layout: string, runtime: string): Promise<string> {
   const start = now();
   const name = "tb" + randomBytes(5).toString("hex");
   writeFileSync(join(work, "name"), name);
   for (const part of ["states", "endpoint"]) mkdirSync(join(work, part));
   // Bootstrap from our own trusted build. Production must get this digest
   // from the signed release, never from an untrusted index alone.
-  const manifest = JSON.parse(
-    readFileSync(join(layout, "index.json"), "utf8"),
-  ).manifests[0].digest;
-  await launch.run(
-    [resolve(runtime), "prepare", resolve(layout), manifest],
-    { cwd: work },
-  );
-  const spec = launch.bundle(
-    join(work, "rootfs"),
-    join(work, "endpoint"),
-    "go-http",
-    name,
-  );
+  const manifest = JSON.parse(readFileSync(join(layout, "index.json"), "utf8")).manifests[0].digest;
+  await launch.run([resolve(runtime), "prepare", resolve(layout), manifest], { cwd: work });
+  const spec = launch.bundle(join(work, "rootfs"), join(work, "endpoint"), "go-http", name);
   writeFileSync(join(work, "config.json"), JSON.stringify(spec));
   console.log(
     JSON.stringify({
@@ -94,10 +74,7 @@ function errnoName(code: number): string {
   return "waitable";
 }
 
-function sameIdentity(
-  a: [number, string],
-  b: [number, string],
-): boolean {
+function sameIdentity(a: [number, string], b: [number, string]): boolean {
   return a[0] === b[0] && a[1] === b[1];
 }
 
@@ -227,11 +204,7 @@ async function main(args: ReturnType<typeof parseArgs>): Promise<void> {
   const service = `${name}-runtime`;
   const proxy = `${name}-proxy`;
   const run = launch.run;
-  const start = async (
-    unit: string,
-    program: string,
-    ...argv: string[]
-  ): Promise<void> => {
+  const start = async (unit: string, program: string, ...argv: string[]): Promise<void> => {
     await run([
       "systemd-run",
       "--quiet",
@@ -242,9 +215,7 @@ async function main(args: ReturnType<typeof parseArgs>): Promise<void> {
       unit,
       "--working-directory",
       work,
-      `--setenv=TAKO_BENCH_BACKEND_PORT=${
-        unit === service && args.proxy ? "0" : "18081"
-      }`,
+      `--setenv=TAKO_BENCH_BACKEND_PORT=${unit === service && args.proxy ? "0" : "18081"}`,
       "--setenv=TAKO_BENCH_PROXY_PORT=18080",
       `--setenv=PATH=${process.env.PATH ?? ""}`,
       resolve(program),
@@ -282,13 +253,14 @@ async function main(args: ReturnType<typeof parseArgs>): Promise<void> {
     if (pid < 2) throw new Error("missing workload");
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     const close = stat.lastIndexOf(")");
-    const fields = stat.slice(close + 2).trim().split(/\s+/);
+    const fields = stat
+      .slice(close + 2)
+      .trim()
+      .split(/\s+/);
     return [pid, fields[19]!];
   };
   const pss = async (): Promise<number | null> => {
-    const pid = Number(
-      await run([...ctl, "show", service, "--property=MainPID", "--value"]),
-    );
+    const pid = Number(await run([...ctl, "show", service, "--property=MainPID", "--value"]));
     return launch.memory(pid).app_pss_kib;
   };
   const verify = (condition: unknown, reason: string): void => {
@@ -316,16 +288,11 @@ async function main(args: ReturnType<typeof parseArgs>): Promise<void> {
         ...launch.memory(pid),
       };
       const startStop = now();
-      verify(
-        (await control("S")) === 0 && !existsSync(`/proc/${pid}`),
-        "scale to zero failed",
-      );
+      verify((await control("S")) === 0 && !existsSync(`/proc/${pid}`), "scale to zero failed");
       row.stop_cleanup_ms = Number(now() - startStop) / 1e6;
       console.log(JSON.stringify(row));
     }
-    const together = await Promise.all(
-      Array.from({ length: 8 }, () => request()),
-    );
+    const together = await Promise.all(Array.from({ length: 8 }, () => request()));
     const pid = await control();
     const before = identity(pid);
     const starts = readFileSync(join(work, "app.log"), "utf8")
@@ -340,19 +307,13 @@ async function main(args: ReturnType<typeof parseArgs>): Promise<void> {
       verify(sameIdentity(identity(await control()), before), "proxy restart replaced workload");
     }
     await run([...ctl, "stop", service]);
-    verify(
-      sameIdentity(identity(pid), before),
-      "stopping supervisor stopped application",
-    );
+    verify(sameIdentity(identity(pid), before), "stopping supervisor stopped application");
     let ts = now();
     await start(service, args.runtime);
     await wait_for(async () => (await control()) === pid);
     const adoption = Number(now() - ts) / 1e6;
     await request();
-    verify(
-      sameIdentity(identity(await control()), before),
-      "runtime restart replaced workload",
-    );
+    verify(sameIdentity(identity(await control()), before), "runtime restart replaced workload");
     console.log(
       JSON.stringify({
         adoption_ms: adoption,
@@ -363,31 +324,18 @@ async function main(args: ReturnType<typeof parseArgs>): Promise<void> {
 
     // Also exercise ungraceful loss. Wait for systemd to collect the old
     // unit before reusing its name. Neither path signals the application.
-    await run([
-      ...ctl,
-      "kill",
-      "--signal=KILL",
-      "--kill-whom=main",
-      service,
-    ]);
+    await run([...ctl, "kill", "--signal=KILL", "--kill-whom=main", service]);
     await wait_for(
       async () =>
-        (await run([...ctl, "show", service, "--property=LoadState", "--value"])) ===
-        "not-found",
+        (await run([...ctl, "show", service, "--property=LoadState", "--value"])) === "not-found",
     );
-    verify(
-      sameIdentity(identity(pid), before),
-      "supervisor crash stopped application",
-    );
+    verify(sameIdentity(identity(pid), before), "supervisor crash stopped application");
     ts = now();
     await start(service, args.runtime);
     await wait_for(async () => (await control()) === pid);
     const crashAdoption = Number(now() - ts) / 1e6;
     await request();
-    verify(
-      sameIdentity(identity(await control()), before),
-      "supervisor crash replaced workload",
-    );
+    verify(sameIdentity(identity(await control()), before), "supervisor crash replaced workload");
     console.log(
       JSON.stringify({
         crash_adoption_ms: crashAdoption,
@@ -398,8 +346,7 @@ async function main(args: ReturnType<typeof parseArgs>): Promise<void> {
     const pidfd = pidfdOpen(pid);
     try {
       verify(
-        sameIdentity(identity(await control()), before) &&
-          sameIdentity(identity(pid), before),
+        sameIdentity(identity(await control()), before) && sameIdentity(identity(pid), before),
         "task changed before crash test",
       );
       pidfdSendSignal(pidfd, 9);
@@ -408,24 +355,18 @@ async function main(args: ReturnType<typeof parseArgs>): Promise<void> {
       fdClose(pidfd);
     }
     await request();
-    verify(
-      !sameIdentity(identity(await control()), before),
-      "dead application was not replaced",
-    );
+    verify(!sameIdentity(identity(await control()), before), "dead application was not replaced");
     const replacement = await control();
-    const group = readFileSync(`/proc/${replacement}/cgroup`, "utf8")
-      .split("::")[1]!
-      .trim();
+    const group = readFileSync(`/proc/${replacement}/cgroup`, "utf8").split("::")[1]!.trim();
     const cg = join("/sys/fs/cgroup", group.replace(/^\/+/, ""));
     verify((await control("S")) === 0, "scale to zero failed after crash");
     await wait_for(() => !existsSync(cg), 10);
     // crun keeps runtime-wide caches outside its per-task directories.
     const leftover = readdirSync(join(work, "states")).filter(
-      (entry) => !['.cache', '.empty-directory'].includes(entry),
+      (entry) => ![".cache", ".empty-directory"].includes(entry),
     );
     verify(
-      leftover.length === 0 &&
-        !existsSync(join(work, "endpoint", "http.sock")),
+      leftover.length === 0 && !existsSync(join(work, "endpoint", "http.sock")),
       "leaked task state",
     );
     process.stderr.write(
@@ -452,8 +393,7 @@ async function main(args: ReturnType<typeof parseArgs>): Promise<void> {
     for (const unit of [proxy, service]) {
       try {
         if (
-          (await run([...ctl, "show", unit, "--property=LoadState", "--value"])) !==
-          "not-found"
+          (await run([...ctl, "show", unit, "--property=LoadState", "--value"])) !== "not-found"
         ) {
           await run([...ctl, "stop", unit]);
         }

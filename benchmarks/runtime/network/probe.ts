@@ -16,12 +16,7 @@ import { createConnection, createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sha256Hex } from "../archive.ts";
-import {
-  CLONE_NEWNET,
-  monotonicNs,
-  setns,
-  unshare,
-} from "../linux.ts";
+import { CLONE_NEWNET, monotonicNs, setns, unshare } from "../linux.ts";
 
 const SELF = fileURLToPath(import.meta.url);
 
@@ -145,11 +140,7 @@ async function withEndpoint<T>(
   }
 }
 
-async function resolveAlias(
-  ns: number,
-  network: number,
-  owner: number,
-): Promise<void> {
+async function resolveAlias(ns: number, network: number, owner: number): Promise<void> {
   setns(ns, 0);
   try {
     const dns = createSocket("udp4");
@@ -159,10 +150,7 @@ async function resolveAlias(
         dns.connect(53, `10.120.${network}.1`, () => resolvePromise());
       });
       dns.on("error", () => {});
-      const query = Buffer.from(
-        "123401000001000000000000037765620000010001",
-        "hex",
-      ); // web A
+      const query = Buffer.from("123401000001000000000000037765620000010001", "hex"); // web A
       const deadline = performance.now() + 5000;
       const wanted = Buffer.from([10, 120, network, 2]);
       while (performance.now() < deadline) {
@@ -217,12 +205,7 @@ function tcpConnect(host: string, port: number, timeoutMs: number): Promise<bool
   });
 }
 
-async function check(
-  web: number,
-  peer: number,
-  other: number,
-  owner: number,
-): Promise<void> {
+async function check(web: number, peer: number, other: number, owner: number): Promise<void> {
   await resolveAlias(peer, 1, owner);
   await resolveAlias(other, 2, owner);
   let listener: Server | null = null;
@@ -301,10 +284,7 @@ async function main(): Promise<void> {
       "inner",
     ]);
   }
-  if (
-    process.argv.slice(2).length !== 1 ||
-    process.argv[2] !== "inner"
-  ) {
+  if (process.argv.slice(2).length !== 1 || process.argv[2] !== "inner") {
     throw new Error("Run as a non-root user without arguments");
   }
   await withNetworks(async () => {});

@@ -51,21 +51,13 @@ class SymbolicAction {
 
   private bvAnd(left: number, value: number): number {
     const k = value >>> 0;
-    return this.addNode(
-      "bv",
-      `(bvand ${this.name(left)} (_ bv${k} 32))`,
-      `and:${left}:${k}`,
-    );
+    return this.addNode("bv", `(bvand ${this.name(left)} (_ bv${k} 32))`, `and:${left}:${k}`);
   }
 
   private compare(kind: "eq" | "ugt" | "uge", left: number, value: number): number {
     const k = value >>> 0;
     if (kind === "eq") {
-      return this.addNode(
-        "bool",
-        `(= ${this.name(left)} (_ bv${k} 32))`,
-        `eq:${left}:${k}`,
-      );
+      return this.addNode("bool", `(= ${this.name(left)} (_ bv${k} 32))`, `eq:${left}:${k}`);
     }
     return this.addNode(
       "bool",
@@ -153,8 +145,7 @@ function verify(directory: string): void {
   const builtOptimized = optimized.build();
   const declarations = Array.from(
     { length: 16 },
-    (_, index) =>
-      `(declare-const data_${index * 4} (_ BitVec 32))`,
+    (_, index) => `(declare-const data_${index * 4} (_ BitVec 32))`,
   ).join("\n");
   const script = [
     "(set-logic QF_BV)",
@@ -185,9 +176,7 @@ function verify(directory: string): void {
   if (result !== "unsat") {
     throw new Error(`inconclusive seccomp check: ${lines.slice(1).join("\n") || result}`);
   }
-  console.log(
-    "Identical seccomp actions for all inputs under the modeled cBPF instructions",
-  );
+  console.log("Identical seccomp actions for all inputs under the modeled cBPF instructions");
 }
 
 if (import.meta.main) {
@@ -198,10 +187,7 @@ if (import.meta.main) {
   for (const line of input.split(/\r?\n/)) {
     if (!line.trim()) continue;
     const row = JSON.parse(line);
-    if (
-      row.reason === "build-script-executed" &&
-      existsSync(join(row.out_dir, "original.bpf"))
-    ) {
+    if (row.reason === "build-script-executed" && existsSync(join(row.out_dir, "original.bpf"))) {
       directories.push(row.out_dir);
     }
   }

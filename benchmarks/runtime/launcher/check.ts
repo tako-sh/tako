@@ -21,22 +21,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createServer, type Server, type Socket } from "node:net";
 import { basename, join } from "node:path";
 import * as launch from "../launch.ts";
-import {
-  BINARY,
-  cleanup,
-  require,
-  setup,
-  verify,
-  withBundle,
-  write_plan,
-} from "./compare.ts";
-import {
-  fdClose,
-  pidfdOpen,
-  pollOne,
-  waitPid,
-  waitStatusToExitcode,
-} from "../linux.ts";
+import { BINARY, cleanup, require, setup, verify, withBundle, write_plan } from "./compare.ts";
+import { fdClose, pidfdOpen, pollOne, waitPid, waitStatusToExitcode } from "../linux.ts";
 
 async function command(
   work: string,
@@ -140,9 +126,7 @@ function waitLine(stream: NodeJS.ReadableStream, timeoutMs: number): Promise<str
 function waitExit(proc: ChildProcessWithoutNullStreams): Promise<number> {
   if (proc.exitCode !== null) return Promise.resolve(proc.exitCode);
   return new Promise((resolvePromise) => {
-    proc.once("exit", (code, signal) =>
-      resolvePromise(code ?? (signal ? -1 : -1)),
-    );
+    proc.once("exit", (code, signal) => resolvePromise(code ?? (signal ? -1 : -1)));
   });
 }
 
@@ -152,19 +136,14 @@ async function hook(work: string, parent: string): Promise<void> {
       write_plan(task, { args: ["/release-job", String(code)] });
       touch(join(task, "endpoint/release"));
       await command(work, ["job", basename(task)], { expected: code });
-      require(
-        readFileSync(join(task, "job.result"), "utf8").trim() === String(code),
-        "wrong receipt",
-      );
+      require(readFileSync(join(task, "job.result"), "utf8").trim() ===
+        String(code), "wrong receipt");
       await cleanup("tako-launch", join(parent, basename(task)), null, basename(task));
       // Losing the receipt is ambiguous even after the leaf was removed.
       unlinkSync(join(task, "job.result"));
       await command(work, ["job", basename(task)], { expected: 1 });
       await command(work, ["run", basename(task)], { expected: 1 });
-      require(
-        readFileSync(join(task, "endpoint/attempts"), "utf8") === `${code}\n`,
-        "hook replay",
-      );
+      require(readFileSync(join(task, "endpoint/attempts"), "utf8") === `${code}\n`, "hook replay");
     });
   }
 }
@@ -235,21 +214,16 @@ async function replicas(work: string, parent: string): Promise<void> {
           }
           require(pollOne(fd, 5000), "replica stop timeout");
           const waited = waitPid(pid, 0);
-          require(
-            waited !== null &&
-              waitStatusToExitcode(waited.status) === (attempt === 0 ? -9 : 0),
-            "incorrect replica exit",
-          );
+          require(waited !== null &&
+            waitStatusToExitcode(waited.status) ===
+              (attempt === 0 ? -9 : 0), "incorrect replica exit");
         } finally {
           fdClose(fd);
         }
         await command(work, ["state", basename(task)], { expected: 1 });
         renameSync(join(task, "data"), data);
-        require(
-          Number((await command(work, ["state", basename(peer)])).toString()) ===
-            peerPid,
-          "peer was restarted",
-        );
+        require(Number((await command(work, ["state", basename(peer)])).toString()) ===
+          peerPid, "peer was restarted");
         require(readFileSync(join(peer, "data/id"), "utf8") === "peer", "peer data changed");
       });
     }
@@ -258,10 +232,7 @@ async function replicas(work: string, parent: string): Promise<void> {
     try {
       require(pollOne(fd, 5000), "peer stop timeout");
       const waited = waitPid(peerPid, 0);
-      require(
-        waited !== null && waitStatusToExitcode(waited.status) === 0,
-        "incorrect peer exit",
-      );
+      require(waited !== null && waitStatusToExitcode(waited.status) === 0, "incorrect peer exit");
     } finally {
       fdClose(fd);
     }
@@ -303,9 +274,7 @@ async function workers(work: string, parent: string): Promise<void> {
         mounts: ["sdk", "secret", "data", "endpoint"],
       });
       write_plan(other, { args: ["/release-job", "0"] });
-      const second = Number(
-        (await command(work, ["run", basename(other)])).toString(),
-      );
+      const second = Number((await command(work, ["run", basename(other)])).toString());
       process.env.SENTINEL = "must not be inherited";
       const sentinel = openSync("/dev/null", "r");
       const server = spawn(BINARY, ["serve"], {
@@ -329,10 +298,7 @@ async function workers(work: string, parent: string): Promise<void> {
       }
       const peer = await connectionPromise;
       const handshake = await new Promise<Buffer>((resolvePromise, reject) => {
-        const timer = setTimeout(
-          () => reject(new Error("SDK handshake timeout")),
-          5000,
-        );
+        const timer = setTimeout(() => reject(new Error("SDK handshake timeout")), 5000);
         peer.once("data", (chunk) => {
           clearTimeout(timer);
           resolvePromise(Buffer.from(chunk));
@@ -341,14 +307,9 @@ async function workers(work: string, parent: string): Promise<void> {
       });
       peer.destroy();
       require(handshake.equals(Buffer.from("ready")), "SDK handshake");
-      require(
-        readOnce(output, 5000).equals(Buffer.from("started\n")),
-        "lost worker log",
-      );
-      require(
-        Number((await command(work, ["state", basename(task)])).toString()) === first,
-        "lost task identity",
-      );
+      require(readOnce(output, 5000).equals(Buffer.from("started\n")), "lost worker log");
+      require(Number((await command(work, ["state", basename(task)])).toString()) ===
+        first, "lost task identity");
       const record = readFileSync(join(task, "init"));
       writeFileSync(join(task, "init"), `${first} 0`);
       await command(work, ["state", basename(task)], { expected: 1 });
@@ -371,10 +332,7 @@ async function workers(work: string, parent: string): Promise<void> {
       try {
         const line = await waitLine(helper.stdout, 5000);
         require(line === "blocking", "missing exec");
-        const members = readFileSync(
-          join(parent, basename(task), "cgroup.procs"),
-          "utf8",
-        )
+        const members = readFileSync(join(parent, basename(task), "cgroup.procs"), "utf8")
           .split(/\r?\n/)
           .filter(Boolean)
           .map(Number);
@@ -385,10 +343,8 @@ async function workers(work: string, parent: string): Promise<void> {
           helper.kill("SIGKILL");
           require(pollOne(fd, 5000), "orphaned exec");
           const waited = waitPid(child!, 0);
-          require(
-            waited !== null && waitStatusToExitcode(waited.status) === -9,
-            "cancelled exec was not killed",
-          );
+          require(waited !== null &&
+            waitStatusToExitcode(waited.status) === -9, "cancelled exec was not killed");
         } finally {
           fdClose(fd);
         }
@@ -406,10 +362,7 @@ async function workers(work: string, parent: string): Promise<void> {
         try {
           require(pollOne(fd, 5000), "exit timeout");
           const waited = waitPid(pid, 0);
-          require(
-            waited !== null && waitStatusToExitcode(waited.status) === expected,
-            "lost exit",
-          );
+          require(waited !== null && waitStatusToExitcode(waited.status) === expected, "lost exit");
         } finally {
           fdClose(fd);
         }
@@ -431,10 +384,7 @@ async function nonroot(work: string, parent: string): Promise<void> {
     touch(join(task, "endpoint/release"));
     await command(work, ["job", basename(task)]);
     const marker = statSync(join(task, "endpoint/attempts"), { bigint: true });
-    require(
-      marker.uid === 1000n && marker.gid === 1001n,
-      "incorrect mapped identity",
-    );
+    require(marker.uid === 1000n && marker.gid === 1001n, "incorrect mapped identity");
   });
 }
 

@@ -102,20 +102,13 @@ try {
     fail("exported profile differs from saved profile");
   }
   const exportedText = readFileSync(exported, "utf8");
-  for (const field of [
-    "wg_private_key",
-    "ssh_private_key",
-    "encryption_private_key",
-  ]) {
+  for (const field of ["wg_private_key", "ssh_private_key", "encryption_private_key"]) {
     if (exportedText.includes(field)) fail(`export leaked ${field}`);
     if (exportedText.includes(keys[field])) fail(`export leaked ${field} value`);
   }
   run("network", "import", exported);
   const listed = run("network", "list");
-  if (
-    !listed.includes("office") ||
-    !listed.includes(profile.snapshot.network.id)
-  ) {
+  if (!listed.includes("office") || !listed.includes(profile.snapshot.network.id)) {
     fail("imported network missing from list");
   }
   const foreign = join(root, "foreign");
@@ -144,17 +137,10 @@ try {
   }
   run("network", "request", "--name", "laptop", "--output", request);
   const publicRequest = JSON.parse(readFileSync(request, "utf8"));
-  const requestKeys = join(
-    home,
-    "network-keys",
-    `${publicRequest.request_id}.json`,
-  );
+  const requestKeys = join(home, "network-keys", `${publicRequest.request_id}.json`);
   if (!existsSync(requestKeys)) fail("request keys missing");
   const requestText = readFileSync(request, "utf8");
-  if (
-    requestText.includes("PRIVATE KEY") ||
-    requestText.includes("wg_private_key")
-  ) {
+  if (requestText.includes("PRIVATE KEY") || requestText.includes("wg_private_key")) {
     fail("request leaked private keys");
   }
   before = tree();
@@ -164,10 +150,7 @@ try {
   }
   runIn(home, false, "network", "export", "office", "--output", exported);
   for (const hard of [false, true]) {
-    const linkedProfile = join(
-      root,
-      hard ? "hard-profile.json" : "symlink-profile.json",
-    );
+    const linkedProfile = join(root, hard ? "hard-profile.json" : "symlink-profile.json");
     if (hard) {
       linkSync(exported, linkedProfile);
     } else {
@@ -202,15 +185,7 @@ try {
     } else {
       linkSync(other, keyPath);
     }
-    runIn(
-      home,
-      false,
-      "network",
-      "export",
-      "office",
-      "--output",
-      join(root, `${link}.json`),
-    );
+    runIn(home, false, "network", "export", "office", "--output", join(root, `${link}.json`));
     if (!readFileSync(other).equals(originalKeys)) {
       fail(`${link} key target changed`);
     }
@@ -222,14 +197,7 @@ try {
   writeFileSync(badProject, "not valid toml [");
   for (const args of [["connect"], ["ssh", "edge"]]) {
     runIn(home, false, "--dry-run", ...args);
-    runIn(
-      home,
-      false,
-      "--dry-run",
-      "--config",
-      join(root, "missing.toml"),
-      ...args,
-    );
+    runIn(home, false, "--dry-run", "--config", join(root, "missing.toml"), ...args);
   }
   unlinkSync(badProject);
   const config = join(home, "networks", "identities.json");

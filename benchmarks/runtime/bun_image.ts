@@ -1,12 +1,7 @@
 #!/usr/bin/env bun
 /// Build the two trusted Bun comparison fixtures on a pinned amd64 Debian layout.
 
-import {
-  copyFileSync,
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
@@ -27,9 +22,7 @@ function build(base: string, executable: string, output: string): void {
     return data;
   };
   const store = (kind: string, input: Buffer | object): any => {
-    const data = Buffer.isBuffer(input)
-      ? input
-      : Buffer.from(JSON.stringify(input));
+    const data = Buffer.isBuffer(input) ? input : Buffer.from(JSON.stringify(input));
     const pin = sha256Hex(data);
     writeFileSync(join(objects, pin), data);
     return {
@@ -176,12 +169,7 @@ if (import.meta.main) {
     if (positionals.length !== 4) {
       throw new Error("usage: bun_image.ts measure WORK PIN WORKLOAD RUNTIME");
     }
-    const [work, pin, workload, runtime] = positionals as [
-      string,
-      string,
-      string,
-      string,
-    ];
+    const [work, pin, workload, runtime] = positionals as [string, string, string, string];
     if (workload !== "minimal" && workload !== "framework") {
       throw new Error("invalid workload");
     }

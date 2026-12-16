@@ -37,9 +37,7 @@ async function withTimeout<T>(
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      Promise.resolve()
-        .then(onTimeout)
-        .then(resolvePromise, reject);
+      Promise.resolve().then(onTimeout).then(resolvePromise, reject);
     }, timeoutMs);
     promise.then(
       (value) => {
@@ -129,11 +127,7 @@ async function stopSubprocess(proc: Bun.Subprocess, timeoutMs = 5000): Promise<v
 
 const testBinary = process.argv[2]!;
 
-if (
-  process.platform !== "linux" ||
-  process.geteuid() !== 0 ||
-  !existsSync("/.dockerenv")
-) {
+if (process.platform !== "linux" || process.geteuid() !== 0 || !existsSync("/.dockerenv")) {
   fail("run as root in a disposable Linux container");
 }
 writeFileSync("/proc/sys/net/ipv6/ip_nonlocal_bind", "1\n");
@@ -155,13 +149,7 @@ const keyDir = mkdtempSync(join("/etc/wireguard", "tako-test-"));
 const uid = statSync(testBinary).uid || 65534;
 const sshRoot = mkdtempSync(join(tmpdir(), "tako ssh % test-"));
 
-const unprivilegedPrefix = [
-  "setpriv",
-  `--reuid=${uid}`,
-  `--regid=${uid}`,
-  "--clear-groups",
-  "--",
-];
+const unprivilegedPrefix = ["setpriv", `--reuid=${uid}`, `--regid=${uid}`, "--clear-groups", "--"];
 
 let listener: ReturnType<typeof createServer> | null = null;
 try {
@@ -213,9 +201,7 @@ try {
     });
     await new Promise<void>((resolve, reject) => {
       listener!.once("error", reject);
-      listener!.listen({ host: "fd42::1", port: 2222, ipv6Only: true }, () =>
-        resolve(),
-      );
+      listener!.listen({ host: "fd42::1", port: 2222, ipv6Only: true }, () => resolve());
     });
 
     // Only the reference server owns a link; the client cannot open TUN.
@@ -273,10 +259,7 @@ try {
       for (const path of [clientKey, hostKey]) {
         await command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", path);
       }
-      writeFileSync(
-        knownHosts,
-        `[127.0.0.1]:2223 ${readFileSync(`${hostKey}.pub`, "utf8")}`,
-      );
+      writeFileSync(knownHosts, `[127.0.0.1]:2223 ${readFileSync(`${hostKey}.pub`, "utf8")}`);
       for (const entry of readdirSync(sshRoot)) {
         chownSync(join(sshRoot, entry), uid, uid);
       }

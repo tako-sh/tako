@@ -67,24 +67,14 @@ function prepareApps(work: string, count: number): string[] {
     mkdirSync(join(task, "states"), { mode: 0o700 });
     mkdirSync(join(task, "endpoint"), { mode: 0o700 });
     writeFileSync(join(task, "name"), name);
-    const spec = launch.bundle(
-      join(work, "rootfs"),
-      join(task, "endpoint"),
-      "go-http",
-      name,
-    );
+    const spec = launch.bundle(join(work, "rootfs"), join(task, "endpoint"), "go-http", name);
     writeFileSync(join(task, "config.json"), JSON.stringify(spec));
     tasks.push(task);
   }
   return tasks;
 }
 
-function control(
-  work: string,
-  supervisor: number,
-  task: string,
-  op = "?",
-): number | null {
+function control(work: string, supervisor: number, task: string, op = "?"): number | null {
   const fd = connectUnix(join(work, "control"));
   try {
     const credentials = peerCreds(fd);
@@ -100,10 +90,7 @@ function control(
       return null;
     }
     const line = readLineFd(fd, 30_000, 32);
-    check(
-      line.endsWith("\n") && /^\d+$/.test(line.slice(0, -1)),
-      "invalid task status",
-    );
+    check(line.endsWith("\n") && /^\d+$/.test(line.slice(0, -1)), "invalid task status");
     return Number(line.slice(0, -1));
   } finally {
     fdClose(fd);
@@ -138,14 +125,13 @@ async function measure(
   groups: Set<string>,
   scope: string | null,
 ): Promise<Record<string, any>> {
-  const query = (task: string, op = "?"): number | null =>
-    control(work, supervisor, task, op);
+  const query = (task: string, op = "?"): number | null => control(work, supervisor, task, op);
 
   const sleeping = async (): Promise<Record<string, any>> => {
     for (const task of tasks) {
       check(query(task) === 0, `${basename(task)} still running`);
       const leftover = readdirSync(join(task, "states")).filter(
-        (name) => !['.cache', '.empty-directory'].includes(name),
+        (name) => ![".cache", ".empty-directory"].includes(name),
       );
       check(
         leftover.length === 0 &&
@@ -177,10 +163,7 @@ async function measure(
       // Both the payload cgroup and its dedicated scope must disappear.
       const parent = join(group, "..");
       const parentName = basename(resolve(parent));
-      if (
-        parentName.endsWith(".scope") &&
-        parentName.includes(basename(task))
-      ) {
+      if (parentName.endsWith(".scope") && parentName.includes(basename(task))) {
         groups.add(resolve(parent));
       }
       check(
@@ -192,39 +175,24 @@ async function measure(
 
     const running = await snapshot(work, supervisor, scope);
     // Reuse density's controller, distinct cgroup and pidfd liveness checks.
-    const stats = density.measure(
-      fds,
-      "fleet",
-      scope ?? "/sys/fs/cgroup",
-      groups,
-    );
+    const stats = density.measure(fds, "fleet", scope ?? "/sys/fs/cgroup", groups);
     if (scope) {
       check(!stats.outside_cgroup_scope, "application outside the user slice");
     }
-    check(
-      !groups.has(density.cgroup(supervisor)),
-      "app shares supervisor cgroup",
-    );
+    check(!groups.has(density.cgroup(supervisor)), "app shares supervisor cgroup");
     const pss = running.supervisor_pss_kib as number | null;
     const appPss = stats.pss_kib.app as number | null;
     Object.assign(running, {
       app_pss_kib: appPss,
       app_cgroup_bytes: stats.app_cgroup_bytes,
-      total_pss_kib:
-        pss === null || appPss === null ? null : pss + appPss,
+      total_pss_kib: pss === null || appPss === null ? null : pss + appPss,
     });
     const start = launch.now();
     for (const task of tasks) {
-      check(
-        (await query(task, "S")) === 0,
-        `stop failed for ${basename(task)}`,
-      );
+      check((await query(task, "S")) === 0, `stop failed for ${basename(task)}`);
     }
     check(density.waitExit(fds.keys(), 10).size === 0, "workloads did not exit");
-    await wait_for(
-      () => ![...groups].some((group) => existsSync(group)),
-      15,
-    );
+    await wait_for(() => ![...groups].some((group) => existsSync(group)), 15);
     const stopMs = Number(launch.now() - start) / 1e6;
     const after = await sleeping();
     return {
@@ -251,8 +219,7 @@ async function cleanup(
   // directory on incomplete cleanup so a failed run can be recovered.
   const ctl = ["systemctl", "--user"];
   if (
-    (await launch.run([...ctl, "show", unit, "--property=LoadState", "--value"])) !==
-    "not-found"
+    (await launch.run([...ctl, "show", unit, "--property=LoadState", "--value"])) !== "not-found"
   ) {
     await launch.run([...ctl, "stop", unit]);
   }
@@ -278,10 +245,7 @@ async function cleanup(
   if (failures.length > 0) {
     throw new Error(`cleanup incomplete, inspect ${work}`);
   }
-  await wait_for(
-    () => ![...groups].some((group) => existsSync(group)),
-    15,
-  );
+  await wait_for(() => ![...groups].some((group) => existsSync(group)), 15);
   try {
     unlinkSync(join(work, "control"));
   } catch (error) {
@@ -290,11 +254,7 @@ async function cleanup(
   rmSync(join(work, "apps"), { recursive: true, force: true });
 }
 
-async function sample(
-  work: string,
-  runtime: string,
-  count: number,
-): Promise<void> {
+async function sample(work: string, runtime: string, count: number): Promise<void> {
   const tasks = prepareApps(work, count);
   const unit = `tako-fleet-${randomBytes(6).toString("hex")}.service`;
   // User journal access varies across hosted runners. Capture both the
@@ -327,14 +287,7 @@ async function sample(
         "fleet",
       ]);
       pid = Number(
-        await launch.run([
-          "systemctl",
-          "--user",
-          "show",
-          unit,
-          "--property=MainPID",
-          "--value",
-        ]),
+        await launch.run(["systemctl", "--user", "show", unit, "--property=MainPID", "--value"]),
       );
       check(pid > 1, "missing fleet supervisor");
       await wait_for(async () => (await control(work, pid, tasks[0]!)) === 0);
@@ -422,9 +375,8 @@ if (import.meta.main) {
   const work = mkdtempSync(join(homedir(), "tbf-"));
   try {
     const start = launch.now();
-    const manifest = JSON.parse(
-      readFileSync(join(layoutPath, "index.json"), "utf8"),
-    ).manifests[0].digest;
+    const manifest = JSON.parse(readFileSync(join(layoutPath, "index.json"), "utf8")).manifests[0]
+      .digest;
     await launch.run([runtimePath, "prepare", layoutPath, manifest], {
       cwd: work,
     });

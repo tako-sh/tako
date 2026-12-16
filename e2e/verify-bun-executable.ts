@@ -38,9 +38,7 @@ async function withTimeout<T>(
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      Promise.resolve()
-        .then(onTimeout)
-        .then(resolvePromise, reject);
+      Promise.resolve().then(onTimeout).then(resolvePromise, reject);
     }, timeoutMs);
     promise.then(
       (value) => {
@@ -97,10 +95,7 @@ function http(
   });
 }
 
-async function stopProcess(
-  proc: Bun.Subprocess,
-  timeoutMs = 15_000,
-): Promise<void> {
+async function stopProcess(proc: Bun.Subprocess, timeoutMs = 15_000): Promise<void> {
   if (proc.exitCode !== null) return;
   proc.kill();
   await withTimeout(proc.exited, timeoutMs, async () => {
@@ -195,10 +190,7 @@ function readReadyPort(
         } else resolvePromise(port);
       }
     };
-    const timer = setTimeout(
-      () => finish(new Error("readiness timeout")),
-      timeoutMs,
-    );
+    const timer = setTimeout(() => finish(new Error("readiness timeout")), timeoutMs);
     stream.on("data", (chunk) => {
       data += chunk.toString();
     });
@@ -267,9 +259,7 @@ await startBunRelease({
 
   const started = performance.now();
   const target =
-    machine() === "aarch64" || arch() === "arm64"
-      ? "bun-linux-arm64"
-      : "bun-linux-x64-baseline";
+    machine() === "aarch64" || arch() === "arm64" ? "bun-linux-arm64" : "bun-linux-x64-baseline";
   const compile = Bun.spawn(
     [
       "bun",
@@ -421,9 +411,7 @@ await startBunRelease({
     if (existsSync(sockPath)) rmSync(sockPath, { force: true });
   }
 
-  const { child: hook, readyFd: hookReadyFd } = spawnChild("hook", {}, [
-    "a b; $literal",
-  ]);
+  const { child: hook, readyFd: hookReadyFd } = spawnChild("hook", {}, ["a b; $literal"]);
   closeSync(hookReadyFd);
   const hookCode = await withTimeout(hook.exited, 15_000, () => {
     hook.kill("SIGKILL");

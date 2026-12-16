@@ -2,13 +2,7 @@
 import { closeSync, openSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
-import {
-  bringUpLoopback,
-  CLONE_NEWNET,
-  monotonicNs,
-  pollOne,
-  setns,
-} from "../linux.ts";
+import { bringUpLoopback, CLONE_NEWNET, monotonicNs, pollOne, setns } from "../linux.ts";
 
 export const BOOTSTRAP = "/run/tako-bootstrap.json";
 export const ENV = [
@@ -54,8 +48,7 @@ export function request(
           const echoed = response.headers["x-tako-internal-token"];
           resolvePromise({
             status: response.statusCode ?? 0,
-            echoed:
-              typeof echoed === "string" ? echoed : echoed?.[0] ?? null,
+            echoed: typeof echoed === "string" ? echoed : (echoed?.[0] ?? null),
             data: Buffer.concat(chunks),
           });
         });
@@ -92,10 +85,7 @@ export async function probe(
         const code = (error as NodeJS.ErrnoException).code;
         const errno = (error as any).errno;
         if (code === "ECONNREFUSED" || errno === 111) {
-          if (
-            monotonicNs() - start >= 5_000_000_000n ||
-            pollOne(pidfd, 0)
-          ) {
+          if (monotonicNs() - start >= 5_000_000_000n || pollOne(pidfd, 0)) {
             throw new Error("SDK readiness timeout or premature exit");
           }
           await Bun.sleep(1);
@@ -105,12 +95,7 @@ export async function probe(
       }
     }
     const payload = JSON.parse(data.toString());
-    if (
-      status !== 200 ||
-      echoed !== token ||
-      payload.status !== "healthy" ||
-      payload.pid !== 1
-    ) {
+    if (status !== 200 || echoed !== token || payload.status !== "healthy" || payload.pid !== 1) {
       throw new Error("failed authenticated SDK readiness");
     }
     const ready = monotonicNs();

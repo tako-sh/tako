@@ -32,9 +32,7 @@ function layout(image: string, app: string | null): string {
   const objects = join(image, "blobs", "sha256");
   mkdirSync(objects, { recursive: true });
   const store = (kind: string, input: Buffer | object): any => {
-    const data = Buffer.isBuffer(input)
-      ? input
-      : Buffer.from(JSON.stringify(input));
+    const data = Buffer.isBuffer(input) ? input : Buffer.from(JSON.stringify(input));
     const pin = digest(data);
     writeFileSync(join(objects, pin.slice(7)), data);
     return {
@@ -93,10 +91,7 @@ function layout(image: string, app: string | null): string {
     schemaVersion: 2,
     mediaType: "application/vnd.oci.image.manifest.v1+json",
     config,
-    layers: [
-      store("layer.v1.tar", first),
-      store("layer.v1.tar+gzip", gzipSync(second)),
-    ],
+    layers: [store("layer.v1.tar", first), store("layer.v1.tar+gzip", gzipSync(second))],
   });
   writeFileSync(
     join(image, "index.json"),
@@ -112,10 +107,7 @@ function verify(root: string): void {
     for (const name of ["go-http", "dev", "proc", "run"]) expected.add(name);
   }
   const names = new Set(readdirSync(root));
-  if (
-    names.size !== expected.size ||
-    [...names].some((name) => !expected.has(name))
-  ) {
+  if (names.size !== expected.size || [...names].some((name) => !expected.has(name))) {
     throw new Error(`unexpected root entries: ${[...names].join(", ")}`);
   }
   if (readFileSync(join(root, "keep"), "utf8") !== "base") {
@@ -147,10 +139,7 @@ async function replica(name: string): Promise<void> {
     }
     await Bun.sleep(10);
   }
-  if (
-    readFileSync(join(root, "keep"), "utf8") !== name ||
-    existsSync(join(root, "replace"))
-  ) {
+  if (readFileSync(join(root, "keep"), "utf8") !== name || existsSync(join(root, "replace"))) {
     throw new Error("replica view mismatch");
   }
   verify(join(process.cwd(), "prepared/rootfs"));
@@ -163,12 +152,7 @@ async function serve(work: string, bun: boolean): Promise<void> {
   mkdirSync(endpoint);
   mkdirSync(join(work, "states"));
   const name = "layer-fixture";
-  const spec = launch.bundle(
-    root,
-    endpoint,
-    bun ? "bun-http" : "go-http",
-    name,
-  );
+  const spec = launch.bundle(root, endpoint, bun ? "bun-http" : "go-http", name);
   if (bun) {
     // The compiled fixture uses newer epoll, thread and file operations.
     const policy = spec.linux.seccomp.syscalls[0].names as string[];
@@ -193,10 +177,11 @@ async function serve(work: string, bun: boolean): Promise<void> {
   const pidfile = join(work, "pid");
   try {
     const start = monotonicNs();
-    const child = Bun.spawn(
-      [...runtime, "run", "-d", "--pid-file", pidfile, "-b", work, name],
-      { stdin: "ignore", stdout: "inherit", stderr: "inherit" },
-    );
+    const child = Bun.spawn([...runtime, "run", "-d", "--pid-file", pidfile, "-b", work, name], {
+      stdin: "ignore",
+      stdout: "inherit",
+      stderr: "inherit",
+    });
     const childPidfd = pidfdOpen(child.pid);
     try {
       if (!pollOne(childPidfd, 30_000)) {
@@ -217,10 +202,7 @@ async function serve(work: string, bun: boolean): Promise<void> {
           launch.request(join(endpoint, "http.sock"), pid);
           break;
         } catch (error) {
-          if (
-            error instanceof SystemError &&
-            (error.errno === 2 || error.errno === 111)
-          ) {
+          if (error instanceof SystemError && (error.errno === 2 || error.errno === 111)) {
             if (performance.now() >= deadline || pollOne(pidfd, 10)) {
               throw error;
             }
@@ -260,9 +242,7 @@ async function serve(work: string, bun: boolean): Promise<void> {
       await launch.run([...runtime, "delete", "--force", name]);
     }
   }
-  console.log(
-    "Verified HTTP through crun on the prepared overlay with enforced cgroup limits",
-  );
+  console.log("Verified HTTP through crun on the prepared overlay with enforced cgroup limits");
 }
 
 async function exercise(binary: string, app?: string): Promise<void> {
@@ -296,24 +276,12 @@ async function exercise(binary: string, app?: string): Promise<void> {
     try {
       for (const name of ["a", "b"]) {
         processes.push(
-          Bun.spawn(
-            [
-              ...cmd,
-              "overlay",
-              pin,
-              "--",
-              process.execPath,
-              SELF,
-              "--replica",
-              name,
-            ],
-            {
-              cwd: work,
-              stdin: "ignore",
-              stdout: "inherit",
-              stderr: "inherit",
-            },
-          ),
+          Bun.spawn([...cmd, "overlay", pin, "--", process.execPath, SELF, "--replica", name], {
+            cwd: work,
+            stdin: "ignore",
+            stdout: "inherit",
+            stderr: "inherit",
+          }),
         );
       }
       statuses = await Promise.all(

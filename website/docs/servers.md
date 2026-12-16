@@ -21,7 +21,6 @@ The signed server archive includes the `tako-run` launcher. It needs delegated c
 
 Run `tako-server runtime-ctl check` as the service account to verify the `tako-run` runtime is ready for new tasks.
 
-
 Run the installer on the server.
 
 ```bash

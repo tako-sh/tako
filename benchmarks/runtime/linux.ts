@@ -7,72 +7,60 @@ let libcInstance: any = null;
 function libc(): any {
   if (libcInstance === null) {
     libcInstance = dlopen("libc.so.6", {
-  clock_gettime: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
-  __errno_location: { args: [], returns: FFIType.ptr },
-  syscall: {
-    args: [
-      FFIType.i64,
-      FFIType.i64,
-      FFIType.i64,
-      FFIType.i64,
-      FFIType.i64,
-      FFIType.i64,
-      FFIType.i64,
-    ],
-    returns: FFIType.i64,
-  },
-  poll: { args: [FFIType.ptr, FFIType.u64, FFIType.i32], returns: FFIType.i32 },
-  waitpid: {
-    args: [FFIType.i32, FFIType.ptr, FFIType.i32],
-    returns: FFIType.i32,
-  },
-  getrusage: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
-  setns: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-  unshare: { args: [FFIType.i32], returns: FFIType.i32 },
-  mount: {
-    args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.ptr],
-    returns: FFIType.i32,
-  },
-  umount: { args: [FFIType.ptr], returns: FFIType.i32 },
-  prctl: {
-    args: [
-      FFIType.i32,
-      FFIType.u64,
-      FFIType.u64,
-      FFIType.u64,
-      FFIType.u64,
-    ],
-    returns: FFIType.i32,
-  },
-  socket: {
-    args: [FFIType.i32, FFIType.i32, FFIType.i32],
-    returns: FFIType.i32,
-  },
-  connect: {
-    args: [FFIType.i32, FFIType.ptr, FFIType.u32],
-    returns: FFIType.i32,
-  },
-  getsockopt: {
-    args: [
-      FFIType.i32,
-      FFIType.i32,
-      FFIType.i32,
-      FFIType.ptr,
-      FFIType.ptr,
-    ],
-    returns: FFIType.i32,
-  },
-  send: {
-    args: [FFIType.i32, FFIType.ptr, FFIType.u64, FFIType.i32],
-    returns: FFIType.i64,
-  },
-  recv: {
-    args: [FFIType.i32, FFIType.ptr, FFIType.u64, FFIType.i32],
-    returns: FFIType.i64,
-  },
-  close: { args: [FFIType.i32], returns: FFIType.i32 },
-  ioctl: { args: [FFIType.i32, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
-  getpid: { args: [], returns: FFIType.i32 },
+      clock_gettime: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
+      __errno_location: { args: [], returns: FFIType.ptr },
+      syscall: {
+        args: [
+          FFIType.i64,
+          FFIType.i64,
+          FFIType.i64,
+          FFIType.i64,
+          FFIType.i64,
+          FFIType.i64,
+          FFIType.i64,
+        ],
+        returns: FFIType.i64,
+      },
+      poll: { args: [FFIType.ptr, FFIType.u64, FFIType.i32], returns: FFIType.i32 },
+      waitpid: {
+        args: [FFIType.i32, FFIType.ptr, FFIType.i32],
+        returns: FFIType.i32,
+      },
+      getrusage: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
+      setns: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+      unshare: { args: [FFIType.i32], returns: FFIType.i32 },
+      mount: {
+        args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.ptr],
+        returns: FFIType.i32,
+      },
+      umount: { args: [FFIType.ptr], returns: FFIType.i32 },
+      prctl: {
+        args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64],
+        returns: FFIType.i32,
+      },
+      socket: {
+        args: [FFIType.i32, FFIType.i32, FFIType.i32],
+        returns: FFIType.i32,
+      },
+      connect: {
+        args: [FFIType.i32, FFIType.ptr, FFIType.u32],
+        returns: FFIType.i32,
+      },
+      getsockopt: {
+        args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.ptr],
+        returns: FFIType.i32,
+      },
+      send: {
+        args: [FFIType.i32, FFIType.ptr, FFIType.u64, FFIType.i32],
+        returns: FFIType.i64,
+      },
+      recv: {
+        args: [FFIType.i32, FFIType.ptr, FFIType.u64, FFIType.i32],
+        returns: FFIType.i64,
+      },
+      close: { args: [FFIType.i32], returns: FFIType.i32 },
+      ioctl: { args: [FFIType.i32, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+      getpid: { args: [], returns: FFIType.i32 },
     });
   }
   return libcInstance;
@@ -124,10 +112,7 @@ export function childrenCpuMs(): number {
   const utimeUsec = usage.readBigInt64LE(8);
   const stimeSec = usage.readBigInt64LE(16);
   const stimeUsec = usage.readBigInt64LE(24);
-  return (
-    Number(utimeSec + stimeSec) * 1000 +
-    Number(utimeUsec + stimeUsec) / 1000
-  );
+  return Number(utimeSec + stimeSec) * 1000 + Number(utimeUsec + stimeUsec) / 1000;
 }
 
 export function pidfdOpen(pid: number): number {
@@ -171,10 +156,7 @@ export function pollOne(fd: number, timeoutMs: number): boolean {
   return pollReadable([fd], timeoutMs).length > 0;
 }
 
-export function waitPid(
-  pid: number,
-  options = 0,
-): { pid: number; status: number } | null {
+export function waitPid(pid: number, options = 0): { pid: number; status: number } | null {
   const status = Buffer.alloc(4);
   while (true) {
     const result = libc().symbols.waitpid(pid, status, options);
@@ -229,13 +211,7 @@ export function umount(target: string): void {
 }
 
 export function prctl(option: number, arg2 = 0): number {
-  return libc().symbols.prctl(
-    option,
-    BigInt(arg2),
-    0n,
-    0n,
-    0n,
-  );
+  return libc().symbols.prctl(option, BigInt(arg2), 0n, 0n, 0n);
 }
 
 export function connectUnix(path: string): number {
@@ -287,11 +263,7 @@ export function writeAll(fd: number, data: Uint8Array): void {
   }
 }
 
-export function recvSome(
-  fd: number,
-  timeoutMs: number,
-  maxBytes = 4096,
-): Buffer {
+export function recvSome(fd: number, timeoutMs: number, maxBytes = 4096): Buffer {
   if (!pollOne(fd, timeoutMs)) return Buffer.alloc(0);
   const buffer = Buffer.alloc(maxBytes);
   while (true) {
@@ -364,9 +336,7 @@ export async function withTimeout<T>(
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      Promise.resolve()
-        .then(onTimeout)
-        .then(resolvePromise, reject);
+      Promise.resolve().then(onTimeout).then(resolvePromise, reject);
     }, timeoutMs);
     promise.then(
       (value) => {

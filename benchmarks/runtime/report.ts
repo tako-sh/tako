@@ -44,7 +44,10 @@ function isClose(a: number, b: number): boolean {
 }
 
 function proxy(path: string, bursts: number): void {
-  const groups = new Map<string, { engine: string; size: number; samples: Map<number, number[]> }>();
+  const groups = new Map<
+    string,
+    { engine: string; size: number; samples: Map<number, number[]> }
+  >();
   for (const row of readLines(path)) {
     const engine = row.engine as string;
     const size = row.concurrency as number;
@@ -69,10 +72,7 @@ function proxy(path: string, bursts: number): void {
       [1, 10, 100, 1000].map((size) => `${engine}\0${size}`),
     ),
   );
-  if (
-    groups.size !== expected.size ||
-    [...groups.keys()].some((key) => !expected.has(key))
-  ) {
+  if (groups.size !== expected.size || [...groups.keys()].some((key) => !expected.has(key))) {
     throw new Error("incomplete proxy series");
   }
   console.log("engine,metric,samples,p50_ms,p95_ms,p99_ms,p99.9_ms");
@@ -110,10 +110,7 @@ function summarize(path: string): void {
   let completed = false;
   for (const row of readLines(path)) {
     if (completed) throw new Error("unexpected rows after launch teardown");
-    if (
-      Object.hasOwn(row, "idle_launcher_pss_kib") ||
-      row.service_teardown === true
-    ) {
+    if (Object.hasOwn(row, "idle_launcher_pss_kib") || row.service_teardown === true) {
       completed = true;
     }
     if (Object.hasOwn(row, "engines") && Object.hasOwn(row, "samples")) {
@@ -144,12 +141,7 @@ function summarize(path: string): void {
     ];
     for (const rows of groups.values()) {
       for (const row of rows) {
-        if (
-          !fields.every(
-            (field) =>
-              Number.isFinite(row[field]) && Number(row[field]) > 0,
-          )
-        ) {
+        if (!fields.every((field) => Number.isFinite(row[field]) && Number(row[field]) > 0)) {
           throw new Error("invalid launch measurement");
         }
         if (expected.workload === "installed-sdk") {
@@ -196,16 +188,10 @@ function summarize(path: string): void {
   console.log("engine,metric,samples,p50_ms,p95_ms,p99_ms,p99.9_ms");
   for (const [engine, rows] of groups) {
     const fields = [
-      ...new Set(
-        rows.flatMap((row) =>
-          Object.keys(row).filter((key) => key.endsWith("_ms")),
-        ),
-      ),
+      ...new Set(rows.flatMap((row) => Object.keys(row).filter((key) => key.endsWith("_ms")))),
     ].sort();
     for (const key of fields) {
-      const values = rows
-        .filter((row) => Object.hasOwn(row, key))
-        .map((row) => row[key] as number);
+      const values = rows.filter((row) => Object.hasOwn(row, key)).map((row) => row[key] as number);
       printStats(engine, key, values);
     }
   }
@@ -218,16 +204,16 @@ function summarize(path: string): void {
             percentile(
               rows.map((row) => row[field] as number),
               p,
-            ) - percentile(groups.get("native")!.map((row) => row[field] as number), p),
+            ) -
+            percentile(
+              groups.get("native")!.map((row) => row[field] as number),
+              p,
+            ),
         );
         console.log(
-          [
-            engine,
-            `difference_of_quantiles_${field}`,
-            rows.length,
-            ...delta.map(round3),
-            "",
-          ].join(","),
+          [engine, `difference_of_quantiles_${field}`, rows.length, ...delta.map(round3), ""].join(
+            ",",
+          ),
         );
       }
     }

@@ -105,9 +105,7 @@ await run(["systemctl", "start", "tako-network-helper.socket"]);
 try {
   for (const action of ["apply", "apply", "isolate"]) {
     const payload =
-      action === "apply"
-        ? readFileSync(join(network, "desired.json"), "utf8")
-        : undefined;
+      action === "apply" ? readFileSync(join(network, "desired.json"), "utf8") : undefined;
     const reply = JSON.parse(await run([helper, ident, action], { input: payload }));
     assert(reply.ok, "native helper rejected operation");
     assert(
@@ -118,19 +116,19 @@ try {
       (await run(["wg", "show", dev, "listen-port"])) === "51820",
       "WireGuard port was not applied",
     );
-    const interfaces = JSON.parse(
-      await run(["ip", "-j", "-6", "address", "show", "dev", dev]),
-    );
+    const interfaces = JSON.parse(await run(["ip", "-j", "-6", "address", "show", "dev", dev]));
     assert(
       interfaces.some((iface: any) =>
         (iface.addr_info ?? []).some(
-          (addr: any) =>
-            addr.local === "fd12:7461:6b6f::1" && addr.prefixlen === 128,
+          (addr: any) => addr.local === "fd12:7461:6b6f::1" && addr.prefixlen === 128,
         ),
       ),
       "IPv6 address missing",
     );
-    assert(readdirSync(configDir).length === 0, "temporary WireGuard configuration was not removed");
+    assert(
+      readdirSync(configDir).length === 0,
+      "temporary WireGuard configuration was not removed",
+    );
   }
 
   // A real peer in a separate namespace, with its UDP socket born in this
@@ -144,9 +142,29 @@ try {
   });
   await run(["ip", "link", "set", "pq-peer", "netns", "pq-peer"]);
   await run(["ip", "-n", "pq-peer", "link", "set", "lo", "up"]);
-  await run(["ip", "-n", "pq-peer", "-6", "addr", "add", "fd12:7461:6b6f::2/128", "dev", "pq-peer"]);
+  await run([
+    "ip",
+    "-n",
+    "pq-peer",
+    "-6",
+    "addr",
+    "add",
+    "fd12:7461:6b6f::2/128",
+    "dev",
+    "pq-peer",
+  ]);
   await run(["ip", "-n", "pq-peer", "link", "set", "pq-peer", "up"]);
-  await run(["ip", "-n", "pq-peer", "-6", "route", "add", "fd12:7461:6b6f::1/128", "dev", "pq-peer"]);
+  await run([
+    "ip",
+    "-n",
+    "pq-peer",
+    "-6",
+    "route",
+    "add",
+    "fd12:7461:6b6f::1/128",
+    "dev",
+    "pq-peer",
+  ]);
   const config = JSON.parse(readFileSync(join(network, "desired.json"), "utf8"));
   const psk = Buffer.alloc(32, 91).toString("base64");
   const peer = {
@@ -188,16 +206,7 @@ try {
       "remove",
     ]);
     const keyed = key ? `PresharedKey = ${key}\n` : "";
-    await run([
-      "ip",
-      "netns",
-      "exec",
-      "pq-peer",
-      "wg",
-      "setconf",
-      "pq-peer",
-      "/dev/stdin",
-    ], {
+    await run(["ip", "netns", "exec", "pq-peer", "wg", "setconf", "pq-peer", "/dev/stdin"], {
       input:
         `[Interface]\nPrivateKey = ${peerPrivate}\n[Peer]\nPublicKey = ${publicKey}\n` +
         `${keyed}AllowedIPs = fd12:7461:6b6f::1/128\nEndpoint = 127.0.0.1:51820\n`,
@@ -220,16 +229,13 @@ socket.on("message", (data) => finish(Buffer.compare(Buffer.from(data), payload)
 socket.send(payload, 53, "fd12:7461:6b6f::1", (error) => { if (error) finish(false); });
 setTimeout(() => finish(false), 1000);
 `;
-    const proc = Bun.spawn(
-      ["ip", "netns", "exec", "pq-peer", process.execPath, "-e", code],
-      {
-        stdin: "ignore",
-        stdout: "ignore",
-        stderr: "ignore",
-        timeout: 3000,
-        killSignal: "SIGKILL",
-      },
-    );
+    const proc = Bun.spawn(["ip", "netns", "exec", "pq-peer", process.execPath, "-e", code], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+      timeout: 3000,
+      killSignal: "SIGKILL",
+    });
     return (await proc.exited) === 0;
   };
 
@@ -242,9 +248,7 @@ setTimeout(() => finish(false), 1000);
     // generation, even when its wall-clock expiry happens to be unchanged.
     peer.preshared_key = Buffer.alloc(32, 92).toString("base64");
     assert(
-      JSON.parse(
-        await run([helper, ident, "apply"], { input: JSON.stringify(config) }),
-      ).ok,
+      JSON.parse(await run([helper, ident, "apply"], { input: JSON.stringify(config) })).ok,
       "native helper rejected recovered key",
     );
     assert(!(await reaches()), "recovered key preserved the old WireGuard session");
@@ -254,20 +258,13 @@ setTimeout(() => finish(false), 1000);
     peer.key_generation = "78".repeat(16);
     peer.key_expires_at = Math.floor(Date.now() / 1000) + 8;
     assert(
-      JSON.parse(
-        await run([helper, ident, "apply"], { input: JSON.stringify(config) }),
-      ).ok,
+      JSON.parse(await run([helper, ident, "apply"], { input: JSON.stringify(config) })).ok,
       "native helper rejected rotated key",
     );
     assert(!(await reaches()), "rotation preserved the old WireGuard session");
     await setPeer(peer.preshared_key);
     assert(await reaches(), "rotated peer could not exchange encrypted data");
-    await run([
-      "systemctl",
-      "stop",
-      "tako-network-helper.socket",
-      "tako-network-helper.service",
-    ]);
+    await run(["systemctl", "stop", "tako-network-helper.socket", "tako-network-helper.service"]);
     while (Date.now() / 1000 <= peer.key_expires_at + 0.2) {
       await Bun.sleep(100);
     }
@@ -281,10 +278,7 @@ setTimeout(() => finish(false), 1000);
     await run(["ip", "netns", "delete", "pq-peer"]);
     await run(["systemctl", "start", "tako-network-helper.socket"]);
   }
-  assert(
-    JSON.parse(await run([helper, ident, "remove"])).ok,
-    "native helper removal failed",
-  );
+  assert(JSON.parse(await run([helper, ident, "remove"])).ok, "native helper removal failed");
   assert(
     !(await run(["wg", "show", "interfaces"])).split(/\s+/).includes(dev),
     "WireGuard interface was not removed",

@@ -1,10 +1,6 @@
 #!/usr/bin/env bun
 /// Stage or verify a reboot on a dedicated disposable guest. Never reboot it here.
-import {
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -55,10 +51,7 @@ function getRoot(): Promise<{ status: number; body: Buffer }> {
   });
 }
 
-async function main(args: {
-  phase: string;
-  layout?: string;
-}): Promise<void> {
+async function main(args: { phase: string; layout?: string }): Promise<void> {
   if (process.getuid() === 0) {
     throw new Error("Use a dedicated unprivileged service account");
   }

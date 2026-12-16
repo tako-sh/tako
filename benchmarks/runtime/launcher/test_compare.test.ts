@@ -1,10 +1,5 @@
 /// Check descriptor ownership without requiring user namespaces or cgroups.
-import {
-  afterEach,
-  beforeEach,
-  expect,
-  test,
-} from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   closeSync,
   constants,

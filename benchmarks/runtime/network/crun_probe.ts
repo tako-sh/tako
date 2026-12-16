@@ -97,12 +97,7 @@ async function withTask<T>(
   const spec = launch.bundle(root, directory, "go-http", name);
   spec.mounts = spec.mounts.filter((mount: any) => mount.type !== "bind");
   const processSpec = spec.process;
-  processSpec.env = [
-    "HOST=0.0.0.0",
-    "PORT=3000",
-    "GOMAXPROCS=1",
-    "GODEBUG=netdns=go",
-  ];
+  processSpec.env = ["HOST=0.0.0.0", "PORT=3000", "GOMAXPROCS=1", "GODEBUG=netdns=go"];
   if (upstream) processSpec.env.push(`UPSTREAM_URL=http://${upstream}:3000/`);
   processSpec.user = { uid: 1000, gid: 1000 };
   const linux = spec.linux;
@@ -183,33 +178,24 @@ async function main(): Promise<void> {
       await withTask(work, web, 1, "10.120.1.1", null, async () => {
         await request("10.120.1.2");
         await withTask(work, peer, 2, "10.120.1.1", "web", async () =>
-          withTask(
-            work,
-            other,
-            3,
-            "10.120.2.1",
-            "10.120.1.2",
-            async () => {
-              await request("10.120.1.3");
-              const denial = await request("10.120.2.2", 502);
-              if (
-                !denial.toString().includes("10.120.1.2:3000") ||
-                !["timeout", "deadline exceeded", "connection refused"].some(
-                  (reason) => denial.toString().includes(reason),
-                )
-              ) {
-                throw new Error(
-                  `unexpected failure: ${JSON.stringify(denial.toString())}`,
-                );
-              }
-              await request("10.120.1.3");
-            },
-          ),
+          withTask(work, other, 3, "10.120.2.1", "10.120.1.2", async () => {
+            await request("10.120.1.3");
+            const denial = await request("10.120.2.2", 502);
+            if (
+              !denial.toString().includes("10.120.1.2:3000") ||
+              !["timeout", "deadline exceeded", "connection refused"].some((reason) =>
+                denial.toString().includes(reason),
+              )
+            ) {
+              throw new Error(`unexpected failure: ${JSON.stringify(denial.toString())}`);
+            }
+            await request("10.120.1.3");
+          }),
         );
       });
       // crun retains these runtime-wide caches across task deletion.
       const leftover = readdirSync(join(work, "states")).filter(
-        (name) => !['.cache', '.empty-directory'].includes(name),
+        (name) => ![".cache", ".empty-directory"].includes(name),
       );
       if (leftover.length > 0) {
         throw new Error(`Leaked crun state: ${JSON.stringify(leftover.sort())}`);
