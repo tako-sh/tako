@@ -1,6 +1,7 @@
 //! A client identity: a joined device's keys and network profile in one
 //! string, for machines that keep no state between runs, such as CI.
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -82,15 +83,172 @@ fn z85_decode(value: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+const PACKED_BASE64_MARKER: u8 = 0x01;
+
+/// JSON text contains large base64 signature and key strings. General-purpose
+/// compression sees their 6-bit alphabet as mostly random bytes, so pack
+/// canonical runs into raw bytes first and restore them after decompression.
+fn pack_base64(json: &[u8]) -> Vec<u8> {
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut packed = Vec::with_capacity(json.len());
+    let mut index = 0;
+    while index < json.len() {
+        if !json[index].is_ascii_alphanumeric() && !matches!(json[index], b'+' | b'/' | b'=') {
+            packed.push(json[index]);
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < json.len()
+            && (json[index].is_ascii_alphanumeric() || matches!(json[index], b'+' | b'/' | b'='))
+        {
+            index += 1;
+        }
+        let run = &json[start..index];
+        let packed_ok = run.len() >= 32
+            && engine
+                .decode(run)
+                .ok()
+                .filter(|bytes| engine.encode(bytes).as_bytes() == run)
+                .inspect(|bytes| {
+                    packed.push(PACKED_BASE64_MARKER);
+                    let mut length = bytes.len();
+                    while length >= 0x80 {
+                        packed.push((length as u8 & 0x7f) | 0x80);
+                        length >>= 7;
+                    }
+                    packed.push(length as u8);
+                    packed.extend_from_slice(bytes);
+                })
+                .is_some();
+        if !packed_ok {
+            packed.extend_from_slice(run);
+        }
+    }
+    packed
+}
+
+fn unpack_base64(packed: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut json = Vec::with_capacity(packed.len() * 4 / 3);
+    let mut index = 0;
+    while index < packed.len() {
+        if packed[index] != PACKED_BASE64_MARKER {
+            json.push(packed[index]);
+            index += 1;
+            if json.len() > limit {
+                return None;
+            }
+            continue;
+        }
+        index += 1;
+        let mut length = 0usize;
+        let mut shift = 0u32;
+        loop {
+            let byte = *packed.get(index)?;
+            index += 1;
+            length = length.checked_add(((byte & 0x7f) as usize) << shift)?;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift = shift.checked_add(7)?;
+            if shift >= usize::BITS {
+                return None;
+            }
+        }
+        let bytes = packed.get(index..index.checked_add(length)?)?;
+        index += length;
+        let encoded = engine.encode(bytes);
+        if json.len().saturating_add(encoded.len()) > limit {
+            return None;
+        }
+        json.extend_from_slice(encoded.as_bytes());
+    }
+    Some(json)
+}
+
+/// Drop revoked members that no remaining record depends on, along with their
+/// revocations, so a profile with admission history still fits a CI secret.
+fn trim_revoked_leaves(profile: &mut Profile) {
+    let Profile::Active { profile } = profile else {
+        return;
+    };
+    let mut snapshot = profile.snapshot.clone();
+    let current = profile.request.device_id_for(&snapshot.network.id).ok();
+    let server_keys: std::collections::BTreeSet<_> =
+        profile.trusted_servers.keys().cloned().collect();
+    loop {
+        let mut referenced = server_keys.clone();
+        if let Some(current) = &current {
+            referenced.insert(current.clone());
+        }
+        for member in &snapshot.members {
+            referenced.insert(member.signed_by.clone());
+            if let Some(approver) = &member.approved_by {
+                referenced.insert(approver.clone());
+            }
+        }
+        for revocation in &snapshot.revocations {
+            referenced.insert(revocation.signed_by.clone());
+            referenced.insert(revocation.by.clone());
+        }
+        for ack in &snapshot.acks {
+            referenced.insert(ack.server.clone());
+        }
+        let revoked: std::collections::BTreeSet<_> = snapshot
+            .members
+            .iter()
+            .filter(|member| !referenced.contains(&member.device_id))
+            .filter(|member| {
+                snapshot.revocations.iter().any(|revocation| {
+                    revocation.target == member.device_id
+                        || revocation.wg_fingerprint == member.request.wg_public_key.fingerprint()
+                        || member
+                            .request
+                            .ssh_public_key
+                            .fingerprint()
+                            .is_ok_and(|fingerprint| revocation.ssh_fingerprint == fingerprint)
+                })
+            })
+            .map(|member| member.device_id.clone())
+            .collect();
+        if revoked.is_empty() {
+            break;
+        }
+        snapshot
+            .members
+            .retain(|member| !revoked.contains(&member.device_id));
+        snapshot
+            .revocations
+            .retain(|revocation| !revoked.contains(&revocation.target));
+        let ids: std::collections::BTreeSet<_> = snapshot
+            .revocations
+            .iter()
+            .map(|revocation| revocation.id.clone())
+            .collect();
+        snapshot.acks.retain(|ack| ids.contains(&ack.revocation));
+    }
+    if snapshot.members.len() < profile.snapshot.members.len() && snapshot.validate().is_ok() {
+        profile.snapshot = snapshot;
+    }
+}
+
 fn encode_contents(contents: &Contents) -> Result<Zeroizing<String>> {
-    let json = Zeroizing::new(serde_json::to_vec(contents)?);
+    let mut profile = contents.profile.clone();
+    trim_revoked_leaves(&mut profile);
+    let contents = Contents {
+        profile,
+        keys: contents.keys.clone(),
+    };
+    let json = Zeroizing::new(serde_json::to_vec(&contents)?);
     if json.len() > MAX_JSON_BYTES {
         return Err("Client identity is too large".into());
     }
     // A profile repeats enrollment records and server pins. Compression preserves
     // all validation material while keeping PQ identities usable as CI secrets.
     // This is an encoding, not encryption: the entire identity remains secret.
-    let compressed = Zeroizing::new(zstd::bulk::compress(&json, 19)?);
+    let packed = Zeroizing::new(pack_base64(&json));
+    let compressed = Zeroizing::new(zstd::stream::encode_all(&packed[..], 22)?);
     let identity = Zeroizing::new(format!("{PREFIX}{}", z85_encode(&compressed)));
     if identity.len() > MAX_BYTES {
         return Err(format!(
@@ -122,9 +280,13 @@ fn decode(value: &str) -> Result<Contents> {
         .strip_prefix(PREFIX)
         .ok_or("Unsupported Tako client identity format")?;
     let compressed = Zeroizing::new(z85_decode(encoded).ok_or("Client identity is malformed")?);
-    let json = Zeroizing::new(
+    let packed = Zeroizing::new(
         zstd::bulk::decompress(&compressed, MAX_JSON_BYTES)
             .map_err(|_| "Client identity is malformed or expands beyond its limit")?,
+    );
+    let json = Zeroizing::new(
+        unpack_base64(&packed, MAX_JSON_BYTES)
+            .ok_or("Client identity is malformed or expands beyond its limit")?,
     );
     Ok(serde_json::from_slice(&json).map_err(|_| "Client identity is malformed")?)
 }
