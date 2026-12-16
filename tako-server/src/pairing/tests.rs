@@ -129,6 +129,23 @@ fn expired_and_rotated_tokens_cannot_claim_and_committed_hosts_do_not_reopen() {
 }
 
 #[test]
+fn first_admission_cannot_outlive_the_claim_window() {
+    let f = Fixture::new();
+    let resume = InvitationToken::random().unwrap();
+    f.exchange(f.claim(&f.token), &resume, 100).unwrap();
+    let directory = Directory::open(f.temp.path(), true).unwrap();
+    let mut stored = grant(&directory).unwrap();
+    stored.claim.as_mut().unwrap().admission = Admission::First;
+    persist(&directory, &stored).unwrap();
+    f.exchange(PairingAction::Resume, &resume, 699).unwrap();
+    assert_eq!(
+        f.exchange(PairingAction::Resume, &resume, 701),
+        Err(StatusCode::FORBIDDEN)
+    );
+    assert!(issue_grant(&directory, &f.token, stored.host, 701).is_ok());
+}
+
+#[test]
 fn simultaneous_claims_bind_one_workstation_and_one_issuer() {
     let f = Fixture::new();
     let resumes = [
