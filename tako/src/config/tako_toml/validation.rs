@@ -85,7 +85,11 @@ impl TakoToml {
                     runtime.id()
                 )));
             }
-            if let Some(adapter) = BuildAdapter::from_id(trimmed)
+            let preset_name = trimmed
+                .split_once('@')
+                .map_or(trimmed, |(name, _)| name)
+                .trim();
+            if let Some(adapter) = BuildAdapter::from_id(preset_name)
                 && !adapter.supports_presets()
             {
                 return Err(ConfigError::Validation(format!(

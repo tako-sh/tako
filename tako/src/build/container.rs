@@ -383,7 +383,7 @@ impl ImageRecipe {
                 executable = "app".into();
             }
             validate_executable(&executable)?;
-            cargo_bins.push(rust::binary(context, app, &self.main)?);
+            cargo_bins.push(super::cargo::binary(context, app, &self.main)?);
         } else {
             validate_executable(&executable)?;
             if default_build {
@@ -414,7 +414,7 @@ impl ImageRecipe {
                 && !path.contains('/')
                 && !app.join(path).exists()
             {
-                cargo_bins.push(rust::binary(context, app, path)?);
+                cargo_bins.push(super::cargo::binary(context, app, path)?);
                 continue;
             }
             if default_build

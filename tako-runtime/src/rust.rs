@@ -1,18 +1,14 @@
 use std::path::Path;
 
-use crate::types::{EntrypointDef, EnvsDef, LocalRunDef, ManifestMainDef, PresetDef, RuntimeDef};
+use crate::types::{EntrypointDef, EnvsDef, LocalRunDef, PresetDef, RuntimeDef};
 
-/// Built-in Rust defaults. Cargo owns binary discovery; generated images
-/// resolve the package binary when `main` is omitted, while local dev runs the
-/// package's default binary through `cargo run`. Rust has no preset catalog.
+/// Built-in Rust defaults. Cargo owns binary discovery through the build
+/// adapter and generated images; Rust has no preset catalog.
 pub(crate) fn runtime(_project_dir: Option<&Path>) -> RuntimeDef {
     RuntimeDef {
         entrypoint: EntrypointDef {
             candidates: Vec::new(),
-            manifest: Some(ManifestMainDef {
-                file: "Cargo.toml".to_string(),
-                field: "package.name".to_string(),
-            }),
+            manifest: None,
         },
         preset: PresetDef {
             main: Some("app".to_string()),
@@ -49,15 +45,10 @@ mod tests {
     }
 
     #[test]
-    fn rust_reads_the_cargo_binary_name() {
+    fn rust_defers_entrypoints_to_cargo_targets() {
         let def = runtime(None);
-        assert_eq!(
-            def.entrypoint.manifest,
-            Some(ManifestMainDef {
-                file: "Cargo.toml".to_string(),
-                field: "package.name".to_string(),
-            })
-        );
+        assert!(def.entrypoint.manifest.is_none());
+        assert!(def.entrypoint.candidates.is_empty());
     }
 
     #[test]

@@ -20,6 +20,8 @@ fn init_uses_existing_config_runtime() {
 fn init_detects_cargo_project_as_rust() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
     std::fs::write(
         root.join("Cargo.toml"),
         "[package]\nname = \"users\"\nversion = \"0.1.0\"\n",
@@ -32,6 +34,22 @@ fn init_detects_cargo_project_as_rust() {
     let config = TakoToml::load_from_file(&config_path).unwrap();
     assert_eq!(config.runtime.as_deref(), Some("rust"));
     assert_eq!(config.main.as_deref(), Some("users"));
+}
+
+#[test]
+fn init_uses_the_canonical_rust_exporter_resolution_for_mixed_projects() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    std::fs::create_dir_all(root.join("examples")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"users\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("package.json"), r#"{"name":"users"}"#).unwrap();
+    std::fs::write(root.join("bun.lock"), "").unwrap();
+    std::fs::write(root.join("examples/tako_schema.rs"), "fn main() {}\n").unwrap();
+    assert_eq!(init_adapter(root, None).unwrap(), BuildAdapter::Rust);
 }
 
 #[test]

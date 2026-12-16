@@ -326,7 +326,7 @@ fn init_template_can_leave_preset_unset() {
         excludes: &[],
     });
     assert!(rendered.contains("runtime = \"go\""));
-    assert!(rendered.contains("# preset = \"my-preset\""));
+    assert!(!rendered.contains("preset ="));
 }
 
 #[test]

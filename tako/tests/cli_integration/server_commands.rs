@@ -224,7 +224,7 @@ fn network_commands_use_explicit_or_sole_network_without_a_saved_default() {
 
 #[test]
 fn bare_server_names_resolve_in_the_selected_network() {
-    let fixture = super::native_management::Fixture::with_servers(&["edge"]);
+    let fixture = super::native_management::Fixture::with_servers(&["edge", "backup"]);
     let run = |args: &[&str]| {
         run_tako_with_env(
             args,
@@ -318,6 +318,7 @@ fn server_revoke_refuses_the_last_server_even_with_yes() {
     for args in [
         &["network", "server", "revoke", "fleet/edge"][..],
         &["network", "server", "revoke", "fleet/edge", "--yes"][..],
+        &["--dry-run", "network", "server", "revoke", "fleet/edge"][..],
     ] {
         let last = run_tako_with_env(
             args,

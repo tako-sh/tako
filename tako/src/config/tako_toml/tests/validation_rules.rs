@@ -378,6 +378,8 @@ fn test_validate_preset_rejects_go_and_rust_runtime_catalogs() {
         "runtime = \"rust\"\npreset = \"vite\"",
         "preset = \"go\"",
         "preset = \"rust\"",
+        "preset = \"go@abc1234\"",
+        "preset = \"rust@abc1234\"",
     ] {
         let err = TakoToml::parse(config).unwrap_err();
         assert!(

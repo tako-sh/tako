@@ -72,6 +72,9 @@ impl BuildAdapter {
     }
 
     pub fn infer_main_entrypoint(self, project_dir: &Path) -> Option<String> {
+        if self == BuildAdapter::Rust {
+            return crate::build::cargo::inferred_binary(project_dir);
+        }
         let def = self.runtime_def()?;
         infer_main_entrypoint_from_def(&def, project_dir)
     }
@@ -429,6 +432,8 @@ mod tests {
     #[test]
     fn rust_infers_the_cargo_package_binary_name() {
         let temp = TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join("src")).unwrap();
+        std::fs::write(temp.path().join("src/main.rs"), "fn main() {}\n").unwrap();
         std::fs::write(
             temp.path().join("Cargo.toml"),
             "[package]\nname = \"users\"\nversion = \"0.1.0\"\n",
@@ -437,6 +442,64 @@ mod tests {
         assert_eq!(
             BuildAdapter::Rust.infer_main_entrypoint(temp.path()),
             Some("users".to_string())
+        );
+    }
+
+    #[test]
+    fn rust_infers_the_named_binary_target_not_the_package_name() {
+        let temp = TempDir::new().unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname = \"users\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"server\"\npath = \"src/server.rs\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            BuildAdapter::Rust.infer_main_entrypoint(temp.path()),
+            Some("server".to_string())
+        );
+    }
+
+    #[test]
+    fn rust_prefers_default_run_and_leaves_ambiguous_targets_unset() {
+        let temp = TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join("src/bin")).unwrap();
+        std::fs::write(temp.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(temp.path().join("src/bin/admin.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname = \"users\"\nversion = \"0.1.0\"\ndefault-run = \"admin\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            BuildAdapter::Rust.infer_main_entrypoint(temp.path()),
+            Some("admin".to_string())
+        );
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname = \"users\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(BuildAdapter::Rust.infer_main_entrypoint(temp.path()), None);
+    }
+
+    #[test]
+    fn rust_infers_the_only_binary_in_a_virtual_workspace() {
+        let temp = TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join("apps/api/src")).unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"apps/*\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("apps/api/Cargo.toml"),
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("apps/api/src/main.rs"), "fn main() {}\n").unwrap();
+        assert_eq!(
+            BuildAdapter::Rust.infer_main_entrypoint(temp.path()),
+            Some("api".to_string())
         );
     }
 

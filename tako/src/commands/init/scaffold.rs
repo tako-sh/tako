@@ -148,18 +148,28 @@ app_root = "{}"
             .to_string()
     };
     let runtime_line = format!("runtime = \"{runtime}\"");
-    let preset_example = match runtime.split_once('@').map_or(*runtime, |(id, _)| id) {
+    let runtime_id = runtime.split_once('@').map_or(*runtime, |(id, _)| id);
+    let supports_presets =
+        BuildAdapter::from_id(runtime_id).is_some_and(BuildAdapter::supports_presets);
+    let preset_example = match runtime_id {
         "bun" => "tanstack-start",
         "node" => "nextjs",
         _ => "my-preset",
     };
-    let preset_line = if *preset_ref == Some("nextjs") {
+    let preset_line = if !supports_presets {
+        String::new()
+    } else if *preset_ref == Some("nextjs") {
         "# Wrap your Next.js config with withTako() from tako.sh/nextjs.\npreset = \"nextjs\""
             .to_string()
     } else if let Some(preset_ref) = preset_ref {
         format!("preset = \"{}\"", preset_ref)
     } else {
         format!("# preset = \"{}\"", preset_example)
+    };
+    let preset_block = if supports_presets {
+        format!("# App preset (provides main + assets defaults).\n{preset_line}\n")
+    } else {
+        String::new()
     };
     let assets_line = if assets.is_empty() {
         "# assets = [\"public\", \".output/public\"]".to_string()
@@ -199,9 +209,7 @@ name = "{app_name}"
 # The version selects the toolchain in generated images. Local dev uses your installed runtime.
 {runtime_line}
 
-# App preset (provides main + assets defaults).
-{preset_line}
-{assets_line}
+{preset_block}{assets_line}
 
 # Build configuration.
 {build_header}
@@ -258,7 +266,7 @@ route = "{production_route}"
         app_name = app_name,
         main_line = main_line,
         runtime_line = runtime_line,
-        preset_line = preset_line,
+        preset_block = preset_block,
         production_route = production_route
     )
 }

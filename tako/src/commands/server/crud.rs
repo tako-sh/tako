@@ -44,6 +44,7 @@ pub(super) async fn revoke_server(
         let name =
             &crate::commands::helpers::resolve_server_selector(&networks, &servers, name, network)?;
 
+        refuse_last_server(name, servers.get(name).unwrap(), &servers)?;
         if output::is_dry_run() {
             output::dry_run_skip(&format!(
                 "Revoke network membership for {}",
@@ -51,8 +52,6 @@ pub(super) async fn revoke_server(
             ));
             return Ok(());
         }
-
-        refuse_last_server(name, servers.get(name).unwrap(), &servers)?;
         if !assume_yes
             && !output::confirm(&revocation_prompt(name, servers.get(name).unwrap()), false)?
         {
