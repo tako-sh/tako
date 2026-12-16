@@ -43,6 +43,95 @@ The earlier controlled buffer-lifetime validation remains separate evidence for
 keeping the merged memory fix. Local unaccepted allocator/TLS/body prototypes
 are not used in this full-suite dataset.
 
+## Release image builds and transfer
+
+Keep the 512 MiB release limit. The largest sample here was a two-image Compose
+release with a shared 192 MiB asset. The first upload needed 196 MiB on the
+wire and 391 MiB after reconstruction. The server reserves twice the reconstructed
+size for staging and a potential store miss, with up to four concurrent uploads.
+At the current limit that can already require 4 GiB of free space.
+
+### Reproduce
+
+Use a disposable native Linux builder with Docker API 1.48 or newer, Buildx
+and the Compose plugin. Allow room for three toolchains. For a cold run,
+start each language with an empty BuildKit cache on the same builder.
+Keep the cache throughout that language's three builds.
+
+```sh
+docker version
+docker buildx inspect --bootstrap
+docker compose version
+TAKO_BENCH_CASES=go cargo test --locked -p tako-cli --bin tako benchmark_release_images -- --ignored --nocapture
+```
+
+Repeat with `bun`, `rust`, `large` and `compose`. Omit `TAKO_BENCH_CASES` to
+run all five with a shared builder cache. Each case starts with an empty
+server inventory. Rebuilds use the preceding release's inventory. The last
+build changes one string in the entrypoint. The Go fixture imports `net/http`,
+Bun compiles a locked dependency and Rust builds a small Cargo binary.
+The large Go case adds 192 MiB of random bytes to model compressed assets.
+Compose copies that much data into a common layer in two distinct images.
+The bytes stay fixed across all three phases of each case.
+
+### Measurements
+
+Linux amd64, four CPUs, Docker 28.4.0 with the VFS image store, Buildx 0.31.0,
+BuildKit 0.35.2 with OverlayFS and Compose 2.40.3. Each `release-bench` line
+gives the case, phase, elapsed milliseconds and the three byte counts below.
+Timing covers staging, build, export, compression and release preparation.
+Archive bytes sum the compressed image tars. Reconstructed bytes include the
+control header. Sent bytes count the exact upload body streamed to a local
+sink, excluding HTTP overhead. No deployment server is involved.
+
+| Case     | Phase     | Build + package (s) | Archives (bytes) | Reconstructed (bytes) | Sent (bytes) |
+| -------- | --------- | ------------------: | ---------------: | --------------------: | -----------: |
+| Go       | first     |               63.61 |       27,195,904 |            27,196,709 |   27,196,709 |
+| Go       | unchanged |               18.51 |       27,195,904 |            27,197,386 |       11,351 |
+| Go       | edit      |               21.53 |       27,195,904 |            27,197,270 |    3,158,737 |
+| Bun      | first     |               69.97 |       74,156,032 |            74,156,906 |   74,156,906 |
+| Bun      | unchanged |               30.67 |       74,156,032 |            74,157,584 |       11,348 |
+| Bun      | edit      |               37.02 |       74,156,032 |            74,157,467 |   50,118,929 |
+| Rust     | first     |               61.40 |       24,244,736 |            24,245,541 |   24,245,541 |
+| Rust     | unchanged |               16.92 |       24,244,736 |            24,246,217 |       11,402 |
+| Rust     | edit      |               17.68 |       24,244,736 |            24,246,102 |      207,566 |
+| Large Go | first     |               63.41 |      228,528,128 |           228,528,934 |  228,528,934 |
+| Large Go | unchanged |               84.62 |      228,528,128 |           228,529,618 |       11,361 |
+| Large Go | edit      |               59.48 |      228,528,128 |           228,529,501 |    3,158,746 |
+| Compose  | first     |               45.35 |      410,198,016 |           410,199,225 |  205,107,108 |
+| Compose  | unchanged |               35.08 |      410,198,016 |           410,199,679 |       15,239 |
+| Compose  | edit      |               55.01 |      410,198,016 |           410,199,566 |       15,230 |
+
+Go, Bun and Rust started with empty builder caches. The two stress cases used
+an existing builder cache. The Bun install used the environment's proxy CA
+through a BuildKit secret. Other checks shared the machine, so the elapsed
+times from these single runs are estimates.
+
+### Changes measured
+
+BuildKit reused Go's module download and Bun's locked install on source edits.
+Cargo ran again on the Rust edit. Bun's compiled binary still accounted for
+about 48 MiB of new data. The unchanged rebuilds sent less than 16 KiB each,
+even though exporting and compressing the full local images took seconds.
+
+- **Go compilation.** On three matched edits the `go build` step took 34.0,
+  26.6 and 27.8 seconds without a compiler cache mount. With a warm mount
+  it took 0.9, 0.7 and 1.0 seconds. This isolates compiler work. Export and
+  compression still run on every build. To compare, use the same generated Go
+  context, change the printed string between pairs and build each edit with
+  and without `--mount=type=cache,target=/root/.cache/go-build`. Read the
+  step duration from `docker buildx build --progress=plain --target build --output type=cacheonly -f Tako.generated.Dockerfile .`.
+- **Public assets.** Copying public files after the executable caused a
+  source edit to invalidate the unchanged 192 MiB layer. Moving the public
+  copy earlier cut the edit upload from 204,490,974 to 3,158,746 bytes.
+  The compressed archive remained 228,528,128 bytes. BuildKit still exports
+  the complete image locally.
+- **Runtime checks.** For each generated language, load the edited image
+  with Buildx and run it with networking disabled. The three programs printed
+  `edited`, `/tako-public/marker` contained `runtime asset`, the file at
+  `$SSL_CERT_FILE` contained PEM certificates, and `ldd` reported no missing
+  libraries.
+
 ## Hosted database protocol
 
 Measure loopback HTTP latency against the Limebase host using
