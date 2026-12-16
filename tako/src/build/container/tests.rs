@@ -592,7 +592,7 @@ fn next_build_traces_sdk_alongside_standalone_server() {
     assert!(image_install(&file).is_empty());
     assert!(file.contains("npm ci --include=dev"));
     assert!(file.find(r#"["npm","run","build"]"#).unwrap() < file.find("nodeFileTrace").unwrap());
-    assert!(file.contains(".next/standalone"));
+    assert!(file.contains(r#""/app","/out",".next/tako-entry.mjs"]"#));
     assert!(file.contains("node-server.mjs"));
     assert!(!file.contains("find . -name node_modules"));
 }
@@ -675,15 +675,15 @@ fn nonroot_installer_can_write_the_workspace_root_as_well_as_its_contents() {
 }
 
 #[test]
-fn next_workspace_respects_its_tracing_root() {
+fn next_workspace_respects_custom_dist_dir_and_tracing_root() {
     let root = TempDir::new().unwrap();
     let out = TempDir::new().unwrap();
     let project = "ui/apps/web";
     let app = root.path().join(project);
     for file in [
-        ".next/standalone/apps/web/server.js",
-        ".next/tako-entry.mjs",
-        ".next/static/chunk.js",
+        "build/standalone/apps/web/server.js",
+        "build/tako-entry.mjs",
+        "build/static/chunk.js",
         "public/logo.png",
         "node_modules/tako.sh/index.mjs",
     ] {
@@ -706,7 +706,7 @@ fn next_workspace_respects_its_tracing_root() {
     .unwrap();
     let run = |relative: &str| {
         fs::write(
-            app.join(".next/required-server-files.json"),
+            app.join("build/required-server-files.json"),
             serde_json::json!({"relativeAppDir":relative}).to_string(),
         )
         .unwrap();
@@ -719,6 +719,7 @@ fn next_workspace_respects_its_tracing_root() {
             ])
             .arg(root.path())
             .arg(out.path())
+            .arg("build/tako-entry.mjs")
             .current_dir(&app)
             .output()
     };
@@ -733,9 +734,9 @@ fn next_workspace_respects_its_tracing_root() {
             );
         }
     }
-    let standalone = out.path().join(project).join(".next/standalone");
+    let standalone = out.path().join(project).join("build/standalone");
     assert!(standalone.join("server.js").is_file());
     assert!(standalone.join("apps/web/public/logo.png").is_file());
-    assert!(standalone.join("apps/web/.next/static/chunk.js").is_file());
+    assert!(standalone.join("apps/web/build/static/chunk.js").is_file());
     assert!(!run("../escape").unwrap().status.success());
 }

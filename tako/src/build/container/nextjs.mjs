@@ -6,17 +6,17 @@ import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const [entry, base, output] = process.argv.slice(1);
+const [entry, base, output, adapter] = process.argv.slice(1);
 const project = relative(base, process.cwd());
-const standalone = ".next/standalone";
-const adapter = ".next/tako-entry.mjs";
+const dist = dirname(adapter);
+const standalone = join(dist, "standalone");
 if (!existsSync(adapter) || !existsSync(standalone)) {
   throw new Error("Next.js must produce standalone output with withTako() from tako.sh/nextjs");
 }
 
 // Next resolves paths relative to outputFileTracingRoot. The Docker
 // context can contain that whole workspace in a nested directory.
-const manifest = ".next/required-server-files.json";
+const manifest = join(dist, "required-server-files.json");
 const traced = existsSync(manifest)
   ? JSON.parse(readFileSync(manifest, "utf8")).relativeAppDir
   : undefined;
@@ -36,7 +36,7 @@ if (!existsSync(join(serverRoot, "server.js"))) {
 if (app) symlinkSync(join(app, "server.js"), join(standalone, "server.js"));
 // Some Next versions finish materializing standalone after the adapter's
 // onBuildComplete hook. Ensure static files reached the final output.
-for (const directory of ["public", ".next/static"]) {
+for (const directory of ["public", join(dist, "static")]) {
   if (existsSync(directory)) {
     cpSync(directory, join(serverRoot, directory), { recursive: true });
   }
@@ -51,7 +51,7 @@ const { fileList } = await nodeFileTrace(
     fileURLToPath(new URL("./entrypoints/node-server.mjs", sdk)),
     fileURLToPath(new URL("./entrypoints/node-worker.mjs", sdk)),
   ],
-  { base, ignore: ["**/.next/standalone/**", "**/node_modules/next/**"] },
+  { base, ignore: [`**/${standalone}/**`, "**/node_modules/next/**"] },
 );
 const copy = { recursive: true, verbatimSymlinks: true };
 for (const file of fileList) {

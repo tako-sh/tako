@@ -356,6 +356,7 @@ impl Plan {
                 JS_ENTRY,
                 "/app",
                 "/out",
+                &recipe.main,
             ]);
         } else {
             file.run(&[

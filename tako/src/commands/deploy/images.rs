@@ -81,7 +81,10 @@ async fn generated_recipe(
         BuildAdapter::Go => {
             normalize_main_path(tako_config.main.as_deref().unwrap_or("app"), "tako.toml")?
         }
-        _ if !tako_config.start.is_empty() => String::new(),
+        // Next.js still needs the adapter path to find its standalone output.
+        _ if !tako_config.start.is_empty() && !crate::build::is_nextjs_preset(preset_ref) => {
+            String::new()
+        }
         _ if tako_config.preset.is_some()
             && tako_config.main.is_none()
             && preset.main.is_some() =>

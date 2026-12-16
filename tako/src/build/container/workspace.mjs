@@ -107,10 +107,10 @@ cpSync(root, output, {
   },
 });
 
-// npm ci also runs lifecycle scripts in unrelated workspaces. Their source
-// was omitted, so keep only their package metadata for lockfile validation.
+// npm ci runs lifecycle scripts at the workspace root and in sibling
+// packages. Keep scripts only where we also ship the package's source.
 for (const [dir, pkg] of packages) {
-  if (dir === root || selected(dir) || !pkg.scripts) continue;
+  if (selected(dir) || !pkg.scripts) continue;
   delete pkg.scripts;
   writeFileSync(join(output, relative(root, dir), "package.json"), JSON.stringify(pkg));
 }

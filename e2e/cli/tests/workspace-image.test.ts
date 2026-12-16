@@ -18,11 +18,19 @@ test("the source image keeps workspace resolution without unrelated apps or inst
       mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, JSON.stringify(content));
     };
-    write("package.json", { private: true, workspaces: ["apps/*", "packages/*"] });
+    const workspace = { private: true, workspaces: ["apps/*", "packages/*"] };
+    write("package.json", { ...workspace, scripts: { postinstall: "node scripts/setup.js" } });
+    write("scripts/setup.js");
     write("bun.lock");
     write("secret.txt");
     write("node_modules/host.js");
-    write("apps/web/package.json", { name: "web", dependencies: { ui: "workspace:*" } });
+    const service = {
+      name: "web",
+      dependencies: { ui: "workspace:*" },
+      scripts: { postinstall: "node setup.js" },
+    };
+    write("apps/web/package.json", service);
+    write("apps/web/setup.js");
     write("apps/web/server.ts");
     write("apps/web/node_modules/host.js");
     write("apps/admin/package.json", {
@@ -45,6 +53,7 @@ test("the source image keeps workspace resolution without unrelated apps or inst
       "bun.lock",
       "package.json",
       "apps/web/server.ts",
+      "apps/web/setup.js",
       "packages/ui/index.js",
       "packages/util/index.js",
     ]) {
@@ -56,10 +65,15 @@ test("the source image keeps workspace resolution without unrelated apps or inst
       "packages/ui/node_modules",
       "packages/ui/.npmrc",
       "secret.txt",
+      "scripts/setup.js",
       "apps/admin/private.js",
     ]) {
       expect(existsSync(join(output, file)), file).toBe(false);
     }
+    expect(JSON.parse(readFileSync(join(output, "package.json"), "utf8"))).toEqual(workspace);
+    expect(JSON.parse(readFileSync(join(output, "apps/web/package.json"), "utf8"))).toEqual(
+      service,
+    );
     expect(JSON.parse(readFileSync(join(output, "apps/admin/package.json"), "utf8"))).toEqual({
       name: "admin",
     });

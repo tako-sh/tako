@@ -50,6 +50,8 @@ Commit the package manager lockfile and keep a `build` script that runs `next bu
 
 The builder installs dependencies, runs the build, and packages `.next/tako-entry.mjs`, the standalone server, its traced dependencies and the SDK. Next.js needs the traced files in `.next/standalone/node_modules`. Keep that directory when customizing the build. The standalone tree also contains `.next/static` and the app’s `public` files.
 
+If you set `distDir: "build"` in Next.js, set `main = "build/tako-entry.mjs"` beside `preset = "nextjs"` in `tako.toml`. Tako looks for the standalone server and static assets in the same build directory as the adapter.
+
 The SDK loads the adapter’s wrapper, starts the standalone server and handles authenticated health requests. This image skips [production installation](/deployment/#installing-production-dependencies) by default. If the build fails, check that `withTako()` runs and that the standalone directory contains `server.js`. In a monorepo, look under the app’s relative path.
 
 ## Develop and verify

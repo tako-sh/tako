@@ -106,7 +106,7 @@ Each retained release keeps its own image index and hard links to its layers. Ro
 
 ### Generated images
 
-For JavaScript SDK apps, commit the lockfile for your package manager and put `tako.sh` in `dependencies`. A Bun or Node.js source image contains the filtered workspace, including build output, without the workspace’s `node_modules` directories. When the lockfile is above the app, Tako keeps workspace package manifests, package manager files, patches, and source for the app and its local runtime dependencies. Keep files needed at runtime inside the app or a referenced package. Unrelated sibling app source and arbitrary files at the workspace root stay out of the image.
+For JavaScript SDK apps, commit the lockfile for your package manager and put `tako.sh` in `dependencies`. A Bun or Node.js source image contains the filtered workspace, including build output, without the workspace’s `node_modules` directories. When the lockfile is above the app, Tako keeps workspace package manifests, package manager files, patches, and source for the app and its local runtime dependencies. Keep files needed at runtime inside the app or a referenced package. Unrelated sibling app source and arbitrary files at the workspace root stay out of the image. When deploying a nested app, Tako also removes scripts from the workspace root manifest and other packages whose source it omits. Put any required production install scripts in the app or a local dependency that ships with it.
 
 Use `assets` for public files, which Tako collects under `/tako-public`.
 
