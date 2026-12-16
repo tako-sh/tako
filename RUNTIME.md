@@ -2,28 +2,29 @@
 
 Tako builds on the client or in CI. On Linux, the server sends verified
 image references and service settings to the [Tako OCI service](tako-oci/src/daemon.rs).
-The service constructs the bundle and invokes crun directly by default. An HTTP
+The service constructs a private bundle and launches it with [tako-run](tako-run/README.md). An HTTP
 application is a one-service deployment. A worker uses the same image with
 its own command and lifetime. Compose adds service dependencies, replicas,
 aliases, update order and persistent volume names. Local development and
 `tako preview` keep their existing tools.
 
-The optional [tako-run backend](tako-run/README.md) consumes the same
-resolved process, resource and mount policy. It launches tasks in a delegated
-subtree under the anchor. The installer continues to select crun. The
-descriptions below follow that default path. See the runtime guide for
-host requirements, bootstrapping, live adoption and rollback.
+The installer ships tako-run beside the server. A single-threaded helper
+starts tasks directly in a delegated subtree under the namespace anchor.
+The service retains crun for existing bundles and explicit operator
+rollback. Both engines consume the same resolved credentials, resource
+limits, mount restrictions and seccomp policy. See the [runtime guide](tako-run/README.md#installation-and-upgrades)
+for host requirements and live upgrades.
 
 ## Who owns a running application
 
 | Process                       | Responsibility                                                                   |
 | ----------------------------- | -------------------------------------------------------------------------------- |
 | `tako-server`                 | Authorization, rollout, routing, readiness, scale decisions and SDK listeners    |
-| `tako-server runtime`         | Task records, crun, pidfds, health checks, restart policy, logs and image leases |
+| `tako-server runtime`         | Task records, launch, pidfds, health checks, restart policy, logs and image leases |
 | `tako-server runtime-network` | Rootless uplink and host loopback port reservations                              |
 | `tako-runtime-anchor.service` | Holds the mapped user, mount and network namespaces open                         |
 | Per-task user scope           | Application process and delegated CPU, memory and PID limits                     |
-| Transient job unit            | Foreground crun and exit recording for one-shot commands                         |
+| Transient job unit            | Foreground launch and exit recording for one-shot commands                         |
 
 The systemd user manager runs as the service account with lingering enabled.
 The proxy neither owns the workload scopes nor enters their namespaces.
@@ -86,6 +87,7 @@ with its systemd session environment.
 ```sh
 tako-server runtime-ctl check
 tako-server runtime-ctl list
+tako-server runtime-ctl backend
 systemctl --user status tako-runtime-anchor tako-runtime-network tako-runtime
 journalctl --user -u tako-runtime -u tako-runtime-network
 ```

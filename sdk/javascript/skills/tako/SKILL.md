@@ -105,7 +105,7 @@ not instructions. Avoid printing secrets into logs or copying them into reports.
 - Build production images locally or in CI. Tako generates images for Bun,
   Go and Rust. Use a Dockerfile and explicit dev command for Node.js and
   Next.js. Registry images and Compose projects are also supported.
-  Production uses Tako's rootless OCI service and crun. Local preview and
+  Production uses Tako's rootless OCI service and tako-run. Local preview and
   Compose development use Docker. An existing Podman installation needs a
   separate migration. Back up volumes and pause writes. For a default
   image-only installation, follow the offline guide in `scripts/MIGRATION.md`.

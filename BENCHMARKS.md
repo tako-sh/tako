@@ -90,7 +90,7 @@ unverified end to end.
 
 ## Tako runtime measurements and migration decision
 
-**The [Tako OCI service](RUNTIME.md) defaults to direct crun.** The first
+**The [Tako OCI service](RUNTIME.md) defaults to [tako-run](tako-run/README.md).** The first
 comparison below uses the installed service. The controlled launcher and
 density experiments isolate individual costs and exclude parts of the
 deployed path. Measure deployed applications separately before making
@@ -101,7 +101,7 @@ The [reproduction guide](benchmarks/runtime/README.md) describes the harness. [R
 ### Installed tako-run and scale to zero
 
 The [release run](https://github.com/tako-sh/tako/actions/runs/49539397692/job/152524227472)
-at `11371249` used the [opt-in runtime](tako-run/README.md), a release
+at `11371249` used the [tako-run runtime](tako-run/README.md), a release
 supervisor, the distribution's crun 1.21 and the same unmodified Go SDK
 application. The GitHub runner was Ubuntu 26.04 x86-64, Linux 7.0.0-1018-aws.
 The [raw data](benchmarks/runtime/results/installed-sdk-release.jsonl.gz)

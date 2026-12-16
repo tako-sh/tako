@@ -1,9 +1,10 @@
 # tako-run
 
-Tako's opt-in Linux container runtime starts a task from a private bundle
-prepared by [tako-oci](../tako-oci/src/spec.rs). **crun remains the installed
-default.** The same service controls HTTP applications, workers, Compose
-replicas, hooks, health checks and exec sessions with either backend.
+Tako's default Linux container runtime starts a task from a private bundle
+prepared by [tako-oci](../tako-oci/src/spec.rs). The installer also retains
+crun for existing bundles and operator rollback. The same service controls
+HTTP applications, workers, Compose replicas, hooks, health checks and exec
+sessions with either backend.
 
 [Installed benchmarks](../BENCHMARKS.md#installed-tako-run-and-scale-to-zero)
 separate the start RPC, authenticated readiness and the complete task
@@ -71,63 +72,77 @@ differs from the one compiled into the binary. Build the server and runtime
 from the same revision. There is no support for arbitrary OCI bundles,
 runtime hooks, host namespace switches or user-supplied filters.
 
-## Opt in on a fresh or drained host
+## Installation and upgrades
 
-Use a Linux host meeting [Tako's requirements](../RUNTIME.md), with systemd
-254 or later for `DelegateSubgroup`, unified cgroup v2, CPU, memory and PID
-controller delegation, rootless OverlayFS, clone3 into cgroups, pidfds,
-openat2, close_range and mount_setattr. CPU pinning also requires cpuset
-delegation through the user manager. Exec cleanup requires cgroup v2
-`cgroup.kill`. Keep crun installed. Use a native Rust toolchain, libseccomp
-development files and Python with Z3. Verify the build on each target
-architecture.
+The signed Linux archive contains matching `tako-server` and `tako-run`
+executables for AMD64 or ARM64. The [installer](../scripts/install-tako-server.sh)
+checks both before replacing either. The helper runs without file capabilities.
+It requires a dedicated service account, a unified cgroup v2 hierarchy with
+CPU, memory and PID controllers, rootless OverlayFS, clone3 into cgroups,
+pidfds, openat2, close_range, mount_setattr and cgroup.kill. CPU pinning
+requires cpuset delegation. The installer delegates the namespace anchor to
+the service account. On systemd 254 and later, `DelegateSubgroup=driver`
+places the namespace owner in its own child cgroup at boot.
 
-From the repository root, build and verify the release binary in Bash.
+On upgrade, the user manager reloads the unit definitions. An incompatible
+controller fails the new runtime probe. Only that controller is restarted.
+Preflight can move a live, verified namespace owner into the driver subgroup
+without restarting it. Existing applications and the network owner remain
+alive. The first upgrade from a crun-only release keeps creating crun bundles
+until the CLI completes the handoff and removes the rollback marker. The
+previous server can therefore recover every task during rollback. Investigate
+a failed upgrade before retrying it. Never remove the marker manually.
 
-```bash
-set -euo pipefail
-(
-  cd tako-run
-  cargo test --locked --release --all-features
-  cargo build --locked --release --message-format=json | python3 -B filter_equivalence.py
-)
-sudo install -m 0755 tako-run/target/release/tako-run /usr/local/bin/
-sudo install -Dm644 tako-run/systemd/anchor.conf /etc/systemd/user/tako-runtime-anchor.service.d/tako-run.conf
-sudo install -Dm644 tako-run/systemd/runtime.conf /etc/systemd/user/tako-runtime.service.d/tako-run.conf
-```
-
-The binary must be a sibling of the installed `tako-server`. The runtime
-drop-in sets `TAKO_OCI_RUNTIME=tako-run` for the service. Application
-environment values cannot select the runtime. Replacing the anchor ends
-the lifetime of its workloads. **Drain the host first**, then run as the
-service account.
+Before accepting requests, a supervisor configured for tako-run or holding
+any Rust bundles checks the sibling helper, delegation, subtree kill support
+and compiled seccomp policy. It also restricts a detached mount and clones
+a disposable child directly into a temporary cgroup to check kernel support. Failure stops startup. No automatic backend
+fallback takes place. Application environment variables cannot select the
+runtime. Run these commands as the service account.
 
 ```bash
-systemctl --user daemon-reload
-systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service
-systemctl --user start tako-runtime.service
 tako-server runtime-ctl check
+tako-server runtime-ctl backend
+tako-server runtime-ctl list
 systemctl --user show tako-runtime-anchor.service -p Delegate -p ControlGroup
 ```
 
-Before listening, the service checks the runtime selection. If tako-run is
-selected or any private Rust bundle remains, it starts the sibling helper,
-checks the anchor, controller delegation and subtree kill support, and
-compares the helper's compiled policy input with the server policy.
-A successful check does not launch an image. Before admitting traffic,
-verify authenticated readiness, exec and restart using a canary app.
-A missing binary, controller, namespace or unsupported plan fails the
-operation. No automatic fallback takes place.
+The backend command reports the selection for **new** tasks. The `runtime`
+field in list and inspect reports each task's pinned backend. A healthy
+controller alone cannot establish workload readiness. Verify an authenticated
+request, exec and a service restart on the target host.
 
-To revert new bundles, remove the runtime service drop-in or set its value
-to `crun`. Reload the user manager and restart only `tako-runtime.service`.
-Existing bundles retain their original backend. Keep the matching helper,
-anchor delegation and server until every `run.json` bundle has been retired.
-Drain again before removing delegation or downgrading to an older server.
+### Building from source
+
+Release builders compile natively with Cargo, a C toolchain, gperf, make and
+curl. The [build script](../scripts/build-tako-run.sh) verifies a pinned
+libseccomp source archive for the build-time policy compiler. The installed
+launcher has no libseccomp dependency. To verify filter equivalence with
+Python and Z3, run from the repository root in Bash.
+
+```bash
+set -euo pipefail
+sh scripts/build-tako-run.sh --message-format=json | python3 -B tako-run/filter_equivalence.py
+```
 
 ## Canary and rollback
 
-Use a dedicated host with a matching server and helper. The selection applies
+To put new tasks on crun, install a systemd user unit drop-in such as
+`/etc/systemd/user/tako-runtime.service.d/90-backend.conf` as an administrator.
+
+```ini
+[Service]
+Environment=TAKO_OCI_RUNTIME=crun
+```
+
+As the service account, run `systemctl --user daemon-reload` and
+`systemctl --user restart tako-runtime.service`, then verify
+`tako-server runtime-ctl backend`. Remove the override and repeat these
+steps to return to tako-run. Keep both executables, the anchor and its
+delegation until all Rust bundles retire. Drain before downgrading to a
+server without tako-run support. Stopping the anchor ends its workloads.
+
+For a staged rollout use a dedicated host. The selection applies
 to **all new tasks on that host**, including one-shot hooks. Record both
 binary hashes and keep the same release available for rollback. Compare
 against a crun host with the same kernel, image, limits and traffic mix.
@@ -150,8 +165,8 @@ against a crun host with the same kernel, image, limits and traffic mix.
 ## Verification
 
 The [runtime workflow](../.github/workflows/runtime-benchmark.yml) runs
-the installed Compose and server suites with the opt-in backend. Normal CI
-exercises the default. The [installed SDK test](../tako-oci/tests/installed.rs)
+the installed Compose and server suites with the default backend. Normal CI
+checks the packaged binaries on Ubuntu and AlmaLinux. The [installed SDK test](../tako-oci/tests/installed.rs)
 uses the service socket, a freshly published port, an authenticated readiness
 response and a verified page body. It checks a supervisor restart during
 warmup. It also switches backends with tasks alive, kills the supervisor,
