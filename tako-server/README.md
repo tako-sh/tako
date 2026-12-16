@@ -70,7 +70,7 @@ The image optimizer uses Heifer to decode AVIF, ravif to encode AVIF, and static
 
 From the repository root:
 
-Build a Linux release for one architecture with `just build::tako-server x86_64` or `just build::tako-server aarch64`. Use `just build::tako-server-all` for both. These builds target glibc and require cargo-zigbuild and Zig.
+Build a Linux release for one architecture with `mise run build:tako-server x86_64` or `mise run build:tako-server aarch64`. Use `mise run build:tako-server-all` for both. These builds target glibc and require cargo-zigbuild and Zig.
 
 ```bash
 cargo test -p tako-images

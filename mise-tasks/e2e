@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+#MISE description="Run the E2E harness against one fixture"
+set -euo pipefail
+
+fixture="${1:-e2e/fixtures/javascript/tanstack-start}"
+exec mise run test:e2e "$fixture"

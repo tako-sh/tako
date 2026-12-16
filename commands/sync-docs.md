@@ -18,7 +18,7 @@ Read [website/README.md](../website/README.md) for the Astro/Blume architecture 
 6. **Verify the result.** Run the checks below and compile or exercise changed examples where practical. When rendering, tabs, navigation, or branding changes, inspect the combined site in desktop/mobile browsers and test relevant interactions. Review the diff and leave unrelated generated artifacts out. Report the topics changed, checks performed, and any real SDK or verification gaps.
 
 ```bash
-just check website
+mise run check:website
 bun run --filter website verify
 git diff --check
 ```

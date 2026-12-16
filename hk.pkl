@@ -57,19 +57,19 @@ hooks {
                 steps = new Mapping<String, Step> {
                     ["unit-rust"] = new Step {
                         glob = List("*.rs", "*.toml", "Cargo.lock")
-                        check = "just test unit-rust"
+                        check = "mise run test:unit-rust"
                     }
                     ["unit-js"] = new Step {
                         glob = List("sdk/javascript/**/*")
-                        check = "just test unit-js"
+                        check = "mise run test:unit-js"
                     }
                     ["unit-go"] = new Step {
                         glob = List("sdk/go/**/*", "examples/go/**/*")
-                        check = "just test unit-go"
+                        check = "mise run test:unit-go"
                     }
                     ["website"] = new Step {
                         glob = List("website/**/*")
-                        check = "just check::website"
+                        check = "mise run check:website"
                     }
                 }
             }

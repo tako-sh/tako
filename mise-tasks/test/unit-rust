@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+#MISE description="Run fast Rust unit tests"
+set -euo pipefail
+# Git fixtures must discover their own repository when run from a commit hook.
+unset $(git rev-parse --local-env-vars)
+# Private state rejects symlink ancestors, including macOS's /var alias.
+TMPDIR=$(cd "${TMPDIR:-/tmp}" && pwd -P)
+export TMPDIR
+cargo test --workspace --lib --bins
+cargo test -p tako-cli --test cli_integration

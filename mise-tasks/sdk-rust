@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+#MISE description="Bump the published Rust SDK crate version"
+set -euo pipefail
+
+if [ "$#" -ne 1 ]; then
+    echo "usage: mise run sdk-rust patch|minor|major" >&2
+    exit 1
+fi
+
+exec bun scripts/bump-rust-sdk-version.ts "$1"

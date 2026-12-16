@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+#MISE hide=true
+set -euo pipefail
+
+if ! command -v cargo-zigbuild >/dev/null 2>&1; then
+    echo "error: cargo-zigbuild is required (install: cargo install cargo-zigbuild)" >&2
+    echo "       also install zig: brew install zig (macOS) or pip3 install ziglang" >&2
+    exit 1
+fi

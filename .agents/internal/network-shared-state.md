@@ -149,7 +149,7 @@ publication is verified.
    failed publication retries.
 4. Update native enrollment/deployment fixtures, documentation, canonical agent
    skills and generated discovery/schema outputs. Run affected Rust tests,
-   `just test cli`, `just test e2e`, website checks and verification, and inspect
+   `mise run test:cli`, `mise run test:e2e`, website checks and verification, and inspect
    the final diff. Record any real environment blockers in the PR.
 
 The PR remains a draft until implementation and required verification are

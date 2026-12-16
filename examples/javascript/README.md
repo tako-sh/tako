@@ -13,7 +13,7 @@ JavaScript runtime examples for Tako.
 From repository root:
 
 ```bash
-just tako examples/javascript/demo dev
+mise run tako examples/javascript/demo dev
 ```
 
 Build demo for deploy:

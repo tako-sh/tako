@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+#MISE description="Build the server, rootless runtime, and privileged network helper (arch: x86_64 | aarch64)"
+#MISE depends=["build:_require-zigbuild"]
+set -euo pipefail
+
+artifacts_dir="dist"
+arch="${1:-}"
+if [ -z "$arch" ]; then
+    echo "usage: mise run build:tako-server <x86_64|aarch64>" >&2
+    exit 1
+fi
+case "$arch" in
+    x86_64|aarch64) ;;
+    *)
+        echo "Invalid arch '$arch' (expected: x86_64 or aarch64)" >&2
+        exit 1
+        ;;
+esac
+mkdir -p "$artifacts_dir"
+target="${arch}-unknown-linux-gnu"
+rustup target add "$target" 2>/dev/null || true
+cargo zigbuild -p tako-server -p tako-network-helper --release --target "$target"
+# The seccomp compiler must execute on the target Linux architecture.
+if [[ "$(uname -s)-$(uname -m)" == "Linux-${arch}" ]]; then
+    sh scripts/build-tako-run.sh --target-dir "target/$target"
+else
+    case "$arch" in
+        x86_64) platform=linux/amd64 ;;
+        aarch64) platform=linux/arm64 ;;
+    esac
+    builder="tako-run-builder-${arch}"
+    docker build --platform "$platform" -f e2e/docker/builder/glibc.Dockerfile -t "$builder" .
+    docker run --rm --platform "$platform" -v "$PWD:/workspace:ro" -v "$PWD/target/$target:/out" \
+        "$builder" sh scripts/build-tako-run.sh --target-dir /out
+fi
+cp "target/$target/release/tako-server" "$artifacts_dir/tako-server-linux-${arch}-glibc"
+name="tako-server-linux-${arch}-glibc.tar.zst"
+tar -cf - -C "target/$target/release" tako-server tako-network-helper tako-run | zstd -f -o "$artifacts_dir/$name"
+cd "$artifacts_dir"
+if command -v sha256sum >/dev/null; then
+    sha256sum "$name" > "$name.sha256"
+else
+    shasum -a 256 "$name" > "$name.sha256"
+fi
+echo "Built server archive $artifacts_dir/$name"

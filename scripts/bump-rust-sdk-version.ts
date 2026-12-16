@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 const part = process.argv[2];
 if (!part || !["patch", "minor", "major"].includes(part)) {
-  console.error("usage: just sdk-rust patch|minor|major");
+  console.error("usage: mise run sdk-rust patch|minor|major");
   process.exit(1);
 }
 const bump = part as "patch" | "minor" | "major";

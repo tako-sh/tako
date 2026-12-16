@@ -70,8 +70,8 @@ window further without workload-specific evidence.
 - Relay: 48 tests; `cargo fmt` and Clippy across all targets/features pass.
 - Dev server: 171 tests; formatting and targeted Clippy pass. The manual benchmark
   is ignored by the normal test suite.
-- CLI: `just test cli` passes 61 tests, with seven platform-specific skips.
-- `just test e2e` is blocked before tests by Debian bullseye-security package
+- CLI: `mise run test:cli` passes 61 tests, with seven platform-specific skips.
+- `mise run test:e2e` is blocked before tests by Debian bullseye-security package
   downloads returning 404 in the existing builder image.
 - Website check is blocked by the existing `website/scripts/verify.ts:206`
   TypeScript TS7022 error; rendered verification has no built `dist/index.html`.

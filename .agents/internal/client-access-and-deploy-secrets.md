@@ -260,8 +260,8 @@ check.
 ## Implementation steps
 
 Each step updates the docs and skills it changes (`commands/sync-docs.md`,
-`commands/sync-agents.md`), runs affected tests, `just test cli` and
-`just test e2e`, and lands as its own commits.
+`commands/sync-agents.md`), runs affected tests, `mise run test:cli` and
+`mise run test:e2e`, and lands as its own commits.
 
 1. **Access model and naming.**
    `tako-network/src/registry.rs` (access type, `validate`, `can_delegate`,

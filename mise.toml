@@ -2,7 +2,6 @@
 rust = "1.100"
 bun = "1.4.5"
 go = "1.27.4"
-just = "1"
 hk = "2.14.0"
 zig = "0.16.0"
 "cargo:cargo-zigbuild" = "0.24.1"
@@ -22,6 +21,101 @@ zig = "0.16.0"
 [tasks.bootstrap]
 description = "Install repository dependencies"
 run = ["bun install --frozen-lockfile", "cargo fetch --locked", "cd sdk/go && go mod download"]
+
+[tasks.fmt]
+description = "Format Rust, JavaScript, and Go code"
+run = ["cargo fmt", "bun run fmt", "gofmt -w sdk/go examples/go/"]
+
+[tasks.lint]
+description = "Fix and lint Rust, JavaScript, and Go code"
+run = [
+  "cargo clippy --fix --allow-dirty --workspace --all-targets",
+  "bun run lint",
+  "bun run --filter '*' typecheck",
+  "(cd sdk/go && go vet ./...)",
+  'for dir in examples/go/*/; do (cd "$dir" && go vet ./...); done',
+]
+
+[tasks.ci]
+description = "Format, lint, and run all tests"
+run = ["mise run fmt", "mise run lint", "mise run test:all"]
+
+[tasks."blog:og"]
+description = "Build the website and emit blog OG endpoint images in dist/"
+run = "cd website && bun run build"
+
+[tasks."check:website"]
+description = "Typecheck and build the complete website, then check all local links"
+run = [
+  "bun run --filter website check",
+  "bun run --filter website build",
+  "lychee --offline --root-dir website/dist 'website/dist/**/*.html'",
+]
+
+[tasks."build:tako"]
+description = "Build the release tako binary"
+run = "cargo build -p tako --bin tako --release"
+
+[tasks."build:tako-server-all"]
+description = "Build the Linux server archive for x86_64 and aarch64"
+run = ["mise run build:tako-server x86_64", "mise run build:tako-server aarch64"]
+
+[tasks."test:default"]
+description = "Run all tests"
+run = "mise run test:all"
+
+[tasks."test:all"]
+description = "Run workspace, SDK, CLI, and E2E tests"
+run = [
+  "mise run test:workspace",
+  "mise run test:sdk",
+  "mise run test:sdk-go",
+  "mise run test:cli",
+  "mise run test:e2e",
+]
+
+[tasks."test:unit"]
+description = "Fast unit tests only (no heavy integration tests) — suitable for pre-commit"
+run = ["mise run test:unit-rust", "mise run test:unit-js", "mise run test:unit-go"]
+
+[tasks."test:unit-js"]
+description = "Run JavaScript SDK unit tests"
+run = ["bun run --filter 'tako.sh' build", "bun test --cwd sdk/javascript"]
+
+[tasks."test:unit-go"]
+description = "Run Go SDK unit tests"
+run = "cd sdk/go && go test ./..."
+
+[tasks."test:workspace"]
+description = "Run workspace tests"
+run = "cargo test --workspace"
+
+[tasks."test:database"]
+description = "Hosted database engine, protocol, and HTTP tests"
+run = "cargo test --locked -p tako-db"
+
+[tasks."test:sdk"]
+description = "Build, typecheck, and test the JavaScript SDK"
+run = [
+  "bun run --filter 'tako.sh' build",
+  "bun run --filter 'tako.sh' typecheck",
+  "bun test --cwd sdk/javascript",
+]
+
+[tasks."test:sdk-go"]
+description = "Test the Go SDK and build Go examples"
+run = [
+  "cd sdk/go && go test ./...",
+  'for dir in examples/go/*/; do echo "Building $dir..." && (cd "$dir" && go build -o /dev/null .); done',
+]
+
+[tasks."test:cli"]
+description = "Run CLI integration tests"
+run = [
+  "cargo build -p tako-network --example cli-fixture",
+  "cargo build -p tako-cli --bin tako",
+  'TAKO_BIN="$(pwd)/target/debug/tako" bun test --cwd e2e/cli',
+]
 
 [hooks]
 # Install/refresh git hooks whenever tools are installed

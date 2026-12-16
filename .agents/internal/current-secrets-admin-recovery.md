@@ -42,6 +42,6 @@ Cover overwrite convergence, stale snapshots and deletions, concurrent key
 grants, lost responses, expired retries, journal recovery, repeated updates
 beyond the previous history limit, backup key preservation, root-only recovery,
 single-use claims, and recovery followed by revoking the original administrator.
-Run affected Rust tests plus `just test cli` and `just test e2e`. Synchronize
+Run affected Rust tests plus `mise run test:cli` and `mise run test:e2e`. Synchronize
 docs and agent guidance using the repository commands, build and verify the
 website. Commit and push incrementally to one new pull request.

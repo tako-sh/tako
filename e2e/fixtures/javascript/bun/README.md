@@ -3,7 +3,7 @@
 Run from the repository root.
 
 ```bash
-just e2e e2e/fixtures/javascript/bun
+mise run e2e e2e/fixtures/javascript/bun
 ```
 
 The generated image compiles HTTP and release-hook code into `/usr/local/bin/tako-app`. The hook receives an argument containing spaces, reads `migrations/input.txt` from `build.include` and writes to the app's persistent data directory.

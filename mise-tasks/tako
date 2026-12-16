@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+#MISE description="Build the release CLI and run it with arguments"
+set -euo pipefail
+
+cargo build -p tako-cli --release
+TAKO_HOME="$(pwd)/local-dev/.tako" ./target/release/tako "$@"
