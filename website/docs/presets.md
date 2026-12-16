@@ -16,7 +16,7 @@ runtime = "bun"
 preset = "tanstack-start"
 ```
 
-The JavaScript presets provide these defaults.
+Only Bun and Node.js support the preset catalog. Go and Rust use their built-in runtime defaults and reject `preset`. The JavaScript presets provide these defaults.
 
 | Preset           | Defaults                                                                                    |
 | ---------------- | ------------------------------------------------------------------------------------------- |
@@ -24,7 +24,7 @@ The JavaScript presets provide these defaults.
 | `tanstack-start` | `main = "dist/server/tako-entry.mjs"`, `assets = ["dist/client"]`, `dev = ["vite", "dev"]`  |
 | `nextjs`         | Node.js only. `main = ".next/tako-entry.mjs"`, standalone image and SDK-managed `next dev`. |
 
-Select `runtime = "node"` for [Next.js](/nextjs/) and wrap the Next.js config with `withTako()`. Plain Bun and Node.js [fetch handlers](/fetch-handler/), Go apps and Rust apps need no framework preset.
+Select `runtime = "node"` for [Next.js](/nextjs/) and wrap the Next.js config with `withTako()`. Plain Bun and Node.js [fetch handlers](/fetch-handler/), Go apps and Rust apps need no framework preset; Go and Rust always use their runtime defaults.
 
 Do not use namespaced aliases such as `js/tanstack-start` in `tako.toml`. Choose the runtime with the top-level `runtime` field and keep `preset` runtime-local. `github:` preset references are not supported in project config.
 

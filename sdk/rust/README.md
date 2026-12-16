@@ -29,14 +29,13 @@ error exits unsuccessfully before the SDK binds a listener or reports
 readiness. The generated entry point starts Tokio, awaits your function, and
 passes the router to `tako::axum::serve`.
 
-Rust has no default dev preset. Run the app with an explicit command so Tako
-supplies `HOST`, `PORT`, bootstrap, and readiness pipes:
+Rust has no framework preset catalog. `tako dev` runs `cargo run` by default
+and supplies `HOST`, `PORT`, bootstrap, and readiness pipes. To choose a Cargo
+binary or use another command, pass it explicitly or set `dev` in `tako.toml`:
 
 ```bash
-tako dev -- cargo run
+tako dev -- cargo run --bin my-app
 ```
-
-Set `dev = ["cargo", "run"]` in `tako.toml` to use plain `tako dev`.
 
 `tako::axum::serve` binds the listener, reports readiness when Tako provides
 fd 4, and handles Tako's internal `/status` probe.

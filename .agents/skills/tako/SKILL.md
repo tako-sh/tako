@@ -221,8 +221,7 @@ ID. A bare server name needs `--network` when the machine has several networks.
 To retire a server or move it to another network, `network server remove <server>`
 revokes it, then deletes every app, its data and backups on it, and its network
 identity, keeping Tako installed for the installer to issue a fresh pairing token; `--uninstall` also
-removes Tako. It refuses the network's last server without `--yes`; confirm with
-the user before removing one.
+removes Tako. It refuses to remove or revoke the network's last server; add another server first.
 
 Recover a missing local draft key with `secret key import`. Import validates
 the local ciphertext before installing the key. Database backups cover app
