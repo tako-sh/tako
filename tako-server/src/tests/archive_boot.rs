@@ -1219,7 +1219,9 @@ async fn installs_once_per_activation_and_keeps_current_on_failed_rollback() {
             let mut bytes = vec![0; io.read_u32().await.unwrap() as usize];
             io.read_exact(&mut bytes).await.unwrap();
             let req: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            let value = if req.get("Image").is_some() {
+            let value = if req == "CheckRuntime" {
+                json!("tako-run")
+            } else if req.get("Image").is_some() {
                 json!({"Config":{"Labels":{"sh.tako.install":r#"["npm","ci","--omit=dev"]"#}}})
             } else if let Some(create) = req.get("Create") {
                 assert_eq!(create["job"], true);
