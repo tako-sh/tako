@@ -85,7 +85,7 @@ bun run --cwd website preview
 ## Checks and Deployment
 
 ```bash
-just check website
+mise run check:website
 bun run --cwd website verify
 ```
 

@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+#MISE description="Install tako-server in the temporary Docker testbed server container"
+set -euo pipefail
+
+container_name="tako-testbed"
+docker_ssh_port="2222"
+artifacts_dir="dist"
+server_archive="tako-server-linux-aarch64-glibc.tar.zst"
+docker_ssh_key_file="local-dev/tmp/docker_ssh_key"
+
+if [ ! -f "$docker_ssh_key_file" ]; then
+    echo "Missing $docker_ssh_key_file. Run 'mise run testbed:create' first." >&2
+    exit 1
+fi
+
+docker cp "$artifacts_dir/$server_archive" "$container_name:/root/tako-server.tar.zst"
+docker cp "$artifacts_dir/$server_archive.sha256" "$container_name:/root/tako-server.tar.zst.sha256"
+
+ssh_args=(
+    -F /dev/null
+    -o StrictHostKeyChecking=no
+    -o UserKnownHostsFile=/dev/null
+    -o GlobalKnownHostsFile=/dev/null
+    -o IdentitiesOnly=yes
+    -i "$(cat "$docker_ssh_key_file")"
+    -p "$docker_ssh_port"
+)
+
+ssh "${ssh_args[@]}" root@localhost \
+    'TAKO_RESTART_SERVICE=0 TAKO_SERVER_URL=file:///root/tako-server.tar.zst TAKO_SSH_PUBKEY="$(cat /root/.ssh/authorized_keys)" sh -s' \
+    < ./scripts/install-tako-server.sh
+
+ssh "${ssh_args[@]}" root@localhost 'sh -eu' <<'REMOTE'
+list_tako_pids() {
+    if command -v pidof >/dev/null 2>&1; then
+        pidof tako-server 2>/dev/null || true
+        return
+    fi
+    if command -v pgrep >/dev/null 2>&1; then
+        pgrep -f "/usr/local/bin/tako-server" 2>/dev/null || true
+        return
+    fi
+    for proc in /proc/[0-9]*; do
+        [ -r "$proc/cmdline" ] || continue
+        cmd="$(tr "\\000" " " < "$proc/cmdline" 2>/dev/null || true)"
+        case "$cmd" in
+            *"/usr/local/bin/tako-server"*) printf "%s " "${proc##*/}" ;;
+        esac
+    done
+}
+pids="$(list_tako_pids)"
+if [ -n "$pids" ]; then
+    for pid in $pids; do kill "$pid" >/dev/null 2>&1 || true; done
+    sleep 1
+    for pid in $(list_tako_pids); do kill -9 "$pid" >/dev/null 2>&1 || true; done
+fi
+if id -u tako >/dev/null 2>&1; then
+    if command -v usermod >/dev/null 2>&1; then usermod -U tako >/dev/null 2>&1 || true; fi
+    if command -v passwd >/dev/null 2>&1; then passwd -u tako >/dev/null 2>&1 || true; passwd -d tako >/dev/null 2>&1 || true; fi
+fi
+if id -u tako >/dev/null 2>&1; then
+    su -s /bin/sh -c "nohup /usr/local/bin/tako-server --socket /var/run/tako/tako.sock --data-dir /opt/tako >/opt/tako/tako-server.log 2>&1 &" tako
+else
+    nohup /usr/local/bin/tako-server --socket /var/run/tako/tako.sock --data-dir /opt/tako >/opt/tako/tako-server.log 2>&1 &
+fi
+REMOTE

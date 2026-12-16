@@ -20,7 +20,7 @@ Implemented
 Final checks
 PASS cargo check --offline -p tako-cli -p tako-server --all-targets.
      Existing unrelated unused TcpListener import warning in tako-dev-proxy remains.
-PASS just test cli: 73 passed, 7 existing skips, normal test timeouts. Repeated
+PASS mise run test:cli: 73 passed, 7 existing skips, normal test timeouts. Repeated
      after final source changes with the same result.
 PASS cargo test --offline -p tako-cli --bin tako network:: -- --test-threads=1:
      31 passed, 1477 unrelated cases filtered out.
@@ -66,7 +66,7 @@ membership snapshots. Recovery does not extend admission deadlines. Pending
 profiles prune expired historical server pins while requiring a current issuer.
 
 Outstanding verification
-- Required Docker E2E was attempted with E2E_USE_PREBUILT=1 just test e2e;
+- Required Docker E2E was attempted with E2E_USE_PREBUILT=1 mise run test:e2e;
   Docker Unix socket access returned EPERM.
 - Live WireGuard/nftables/systemd/private DNS, pinned TLS, multi-host deployment,
   real reload/promotion, PostgreSQL integration and Go checks are unverified.

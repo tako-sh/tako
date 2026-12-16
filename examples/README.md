@@ -21,8 +21,8 @@ Sample applications for running Tako end-to-end.
 From repository root:
 
 ```bash
-just tako examples/javascript/demo dev
-just tako examples/go/basic dev
+mise run tako examples/javascript/demo dev
+mise run tako examples/go/basic dev
 ```
 
 Then open the URL shown by `tako dev`.

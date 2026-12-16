@@ -8,7 +8,7 @@
 ## Run
 
 ```bash
-just tako examples/go/basic dev
+mise run tako examples/go/basic dev
 ```
 
 Or directly:

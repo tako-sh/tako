@@ -15,6 +15,6 @@ Internal Docker tooling for debugging Tako.
 From repository root:
 
 ```bash
-just testbed::create
-just testbed::install
+mise run testbed:create
+mise run testbed:install
 ```

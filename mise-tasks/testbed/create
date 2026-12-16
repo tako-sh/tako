@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+#MISE description="Create a Docker testbed container with sshd for VPS-like installer behavior"
+set -euo pipefail
+
+container_name="tako-testbed"
+image_name="tako-testbed:local"
+docker_ssh_port="2222"
+docker_platform="linux/arm64"
+testbed_tmp_dir="local-dev/tmp"
+docker_ssh_key_file="local-dev/tmp/docker_ssh_key"
+
+docker rm -f "$container_name" 2>/dev/null || true
+docker build --platform "$docker_platform" -f docker/testbed.Dockerfile -t "$image_name" .
+mkdir -p "$testbed_tmp_dir"
+pubkey_file="${SSH_PUBKEY_FILE:-}"
+if [ -z "$pubkey_file" ]; then
+    for f in "$HOME/.ssh/id_ed25519.pub" "$HOME/.ssh/id_rsa.pub" "$HOME/.ssh/id_ecdsa.pub" "$HOME/.ssh/id_dsa.pub"; do
+        if [ -f "$f" ]; then pubkey_file="$f"; break; fi
+    done
+fi
+if [ -z "$pubkey_file" ]; then
+    echo "No SSH public key found. Set SSH_PUBKEY_FILE=/path/to/key.pub" >&2
+    exit 1
+fi
+key_file="${SSH_PRIVATE_KEY_FILE:-${pubkey_file%.pub}}"
+if [ ! -f "$key_file" ]; then
+    echo "No matching private key found: $key_file (set SSH_PRIVATE_KEY_FILE=/path/to/key)" >&2
+    exit 1
+fi
+printf "%s\n" "$key_file" > "$docker_ssh_key_file"
+docker run -d \
+    --name "$container_name" \
+    -p "$docker_ssh_port":22 \
+    -v "$pubkey_file:/run/authorized_keys:ro" \
+    --platform "$docker_platform" \
+    "$image_name" sh -lc '/usr/local/bin/install-authorized-key && exec /usr/sbin/sshd -D -e'
+mkdir -p "$HOME/.ssh"
+touch "$HOME/.ssh/known_hosts"
+ssh-keygen -R "[localhost]:$docker_ssh_port" >/dev/null 2>&1 || true
+# Wait for sshd to be ready, then pin the host key for strict SSH verification.
+for _ in 1 2 3 4 5; do
+    ssh-keyscan -p "$docker_ssh_port" localhost >> "$HOME/.ssh/known_hosts" 2>/dev/null && break
+    sleep 1
+done

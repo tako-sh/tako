@@ -3,8 +3,8 @@
 Run the built-in seed corpus, or reproduce one workload:
 
 ```sh
-just test histories
-just test histories 42
+mise run test:histories
+mise run test:histories 42
 ```
 
 Channel and workflow stores run against an in-process hosted database server

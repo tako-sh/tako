@@ -48,7 +48,7 @@ commits a row, then invalidates only that chat's Store subscription. The deploym
 smoke test checks authorization, subscription readiness, invalidation, and the
 refreshed read. Store loaders are never called during type generation.
 
-`just e2e e2e/fixtures/javascript/channels-workflows` deploys `cw-e2e/production`
+`mise run e2e e2e/fixtures/javascript/channels-workflows` deploys `cw-e2e/production`
 first to Ubuntu, then to AlmaLinux in the same two-member network. The full client
 creates `channel-replay` and `workflow-runs` on Ubuntu once (`tako db create <name> --server server-ubuntu`).
 `[envs.production.channels].db` and `[envs.production.workflows].db` select them

@@ -5,7 +5,7 @@
 PTY-based tests that verify rendered terminal output (colors, formatting, spinners) by spawning the `tako` binary in a real pseudo-terminal via Bun's native PTY and parsing the screen with `@xterm/headless`.
 
 ```bash
-just test::cli
+mise run test:cli
 ```
 
 Requires the `tako` binary to be built first (`cargo build -p tako-cli`).
@@ -37,14 +37,14 @@ Deploy E2E builds Linux binaries inside a pinned glibc builder image, so their g
 From repo root:
 
 ```bash
-just e2e e2e/fixtures/javascript/bun
-just e2e e2e/fixtures/javascript/channels-workflows
-just e2e e2e/fixtures/compose/sdk
-just e2e e2e/fixtures/javascript/node
-just e2e e2e/fixtures/javascript/nextjs
-just e2e e2e/fixtures/javascript/tanstack-start
-just e2e examples/go/basic
-just e2e examples/compose/bun-redis
+mise run e2e e2e/fixtures/javascript/bun
+mise run e2e e2e/fixtures/javascript/channels-workflows
+mise run e2e e2e/fixtures/compose/sdk
+mise run e2e e2e/fixtures/javascript/node
+mise run e2e e2e/fixtures/javascript/nextjs
+mise run e2e e2e/fixtures/javascript/tanstack-start
+mise run e2e examples/go/basic
+mise run e2e examples/compose/bun-redis
 ```
 
 This runs the global e2e harness in `e2e/run.sh` against the fixture path.
@@ -61,7 +61,7 @@ The runner uses its proxy and CA settings to install JavaScript build dependenci
 
 The AlmaLinux image freezes DNF metadata after installing system dependencies. Enrollment runs the real installer against those packages. Container fixtures still use the network to obtain their images and in-container dependencies.
 
-The Bun + Redis example checks first deployment, service status, logs, code updates, server restart, explicit rollback, and recovery after a failed HTTP health check. The Redis counter must increase across every transition. `just test e2e` includes this example after the generated-image fixtures.
+The Bun + Redis example checks first deployment, service status, logs, code updates, server restart, explicit rollback, and recovery after a failed HTTP health check. The Redis counter must increase across every transition. `mise run test:e2e` includes this example after the generated-image fixtures.
 
 ### Proxy and workload lifecycle
 
@@ -75,7 +75,7 @@ The `javascript/channels-workflows` and `compose/sdk` fixtures exercise the inst
 
 The Compose SDK fixture records each Redis start on its named volume. Warm recovery and release rollback must preserve this history and its numeric owner. On Ubuntu a cold start stops all fixture containers with the proxy offline. Expect exactly one new Redis start and the original history. The SDK also checks its own file contents and UID/GID through redeploy and rollback.
 
-A second Compose app uses the same service and volume names. Each web service must reach its own Redis and fail to connect to the other app’s Redis addresses. Both apps check distinct secret keys and write independent files. Run `just test e2e e2e/fixtures/compose/sdk` and `just test e2e examples/compose/bun-redis` to repeat these checks. The Docker hosts share the outer kernel, so cold recovery cannot establish reboot behavior.
+A second Compose app uses the same service and volume names. Each web service must reach its own Redis and fail to connect to the other app’s Redis addresses. Both apps check distinct secret keys and write independent files. Run `mise run test:e2e e2e/fixtures/compose/sdk` and `mise run test:e2e examples/compose/bun-redis` to repeat these checks. The Docker hosts share the outer kernel, so cold recovery cannot establish reboot behavior.
 
 ### Disposable VM reboot
 

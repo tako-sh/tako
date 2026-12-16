@@ -378,7 +378,7 @@ jobs:
           done
 
           cargo publish -p tako || {
-            echo "::error::cargo publish failed. If this version already exists, run: just sdk-rust patch"
+            echo "::error::cargo publish failed. If this version already exists, run: mise run sdk-rust patch"
             exit 1
           }
 
