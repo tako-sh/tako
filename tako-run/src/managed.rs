@@ -22,8 +22,8 @@ fn network(id: &str) -> PathBuf {
     Path::new("../../networks").join(id).join("netns")
 }
 
-// daemon-reload preserves the running namespace owner. On the first upgrade
-// from crun it is still at the unit root, where cgroup v2 cannot enable
+// daemon-reload preserves the running namespace owner. A pre-existing
+// anchor may still be at the unit root, where cgroup v2 cannot enable
 // controllers. Move only the verified, sole owner, without restarting the
 // anchor, its network or any pre-existing systemd scopes.
 fn prepare_parent(owner: &str, owner_fd: &std::os::fd::OwnedFd) -> Result<()> {
@@ -348,6 +348,21 @@ fn remove_empty(group: &Path) -> Result<()> {
     Ok(())
 }
 
+fn kill_exec(id: &str) -> Result<()> {
+    if !valid_id(id) {
+        return Err(Error::other("invalid task ID"));
+    }
+    let anchor = anchor()?;
+    let subtree = anchor.parent.join(format!("tako-{id}.scope")).join("exec");
+    if !subtree.try_exists()? {
+        return Ok(());
+    }
+    if populated(&subtree)? {
+        fs::write(subtree.join("cgroup.kill"), "1")?;
+    }
+    Ok(())
+}
+
 fn delete(id: &str) -> Result<()> {
     let (_guard, group) = enter(&anchor()?, id)?;
     cleanup_exec(&group.join("exec"))?;
@@ -390,6 +405,7 @@ pub fn dispatch() -> Result<()> {
         }
         [cmd, id] if cmd == "task-delete" => delete(id),
         [cmd, id, pid, dir] if cmd == "task-exec" => exec(&anchor()?, id, pid, dir),
+        [cmd, id] if cmd == "task-exec-kill" => kill_exec(id),
         [cmd, path, mode] if cmd == "task-job" && matches!(mode.as_str(), "logs" | "quiet") => {
             let bundle = Path::new(path);
             let id = bundle

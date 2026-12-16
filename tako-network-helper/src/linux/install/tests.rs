@@ -7,15 +7,11 @@ use tempfile::tempdir;
 fn enrollment_is_idempotent_and_preserves_existing_keys_and_neighbors() {
     let tmp = tempdir().unwrap();
     let dir = Directory::fixture(tmp.path());
-    let management = tmp.path().join("management-authorized-keys");
     let ssh = tmp.path().join(".ssh");
     let auth = ssh.join("authorized_keys");
-    let enroll = |key: &[u8]| append_key(&dir, &dir, Uid::effective(), key);
+    let enroll = |key: &[u8]| append_key(&dir, Uid::effective(), key);
     enroll(b"ssh-ed25519 first").unwrap();
-    assert_eq!(fs::read(&auth).unwrap(), fs::read(&management).unwrap());
     assert_eq!(fs::metadata(&ssh).unwrap().mode() & 0o777, 0o700);
-    fs::write(&management, "existing management").unwrap();
-    symlink(&management, ssh.join("unrelated")).unwrap();
     for _ in 0..2 {
         enroll(b"ssh-ed25519 next").unwrap();
     }
@@ -23,14 +19,13 @@ fn enrollment_is_idempotent_and_preserves_existing_keys_and_neighbors() {
         fs::read_to_string(&auth).unwrap(),
         "ssh-ed25519 first\nssh-ed25519 next\n"
     );
-    assert_eq!(
-        fs::read_to_string(&management).unwrap(),
-        "existing management\nssh-ed25519 next\n"
-    );
-    for path in [&auth, &management] {
-        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
-    }
-    assert!(ssh.join("unrelated").is_symlink());
+    assert_eq!(auth.metadata().unwrap().mode() & 0o777, 0o600);
+    let mut entries: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, [std::ffi::OsString::from(".ssh")]);
     assert!(enroll(b"ssh-ed25519 foo\ninjected").is_err());
     fs::set_permissions(&ssh, Permissions::from_mode(0o777)).unwrap();
     assert!(enroll(b"key").is_err());
@@ -41,34 +36,28 @@ fn enrollment_rejects_symlinks_hardlinks_fifos_and_oversized_files() {
     let tmp = tempdir().unwrap();
     let dir = Directory::fixture(tmp.path());
     let uid = Uid::effective();
-    let management = tmp.path().join("management-authorized-keys");
     let ssh = tmp.path().join(".ssh");
     let auth = ssh.join("authorized_keys");
     let victim = tmp.path().join("victim");
     fs::write(&victim, "untouched").unwrap();
-    let enroll = || append_key(&dir, &dir, uid, b"new key");
+    let enroll = || append_key(&dir, uid, b"new key");
     symlink(tmp.path(), &ssh).unwrap();
     assert!(enroll().is_err());
     fs::remove_file(&ssh).unwrap();
     fs::create_dir(&ssh).unwrap();
-    for (path, other) in [(&management, &auth), (&auth, &management)] {
-        fs::write(other, "existing").unwrap();
-        for kind in ["symlink", "hardlink", "fifo", "oversized"] {
-            match kind {
-                "symlink" => symlink(&victim, path).unwrap(),
-                "hardlink" => fs::hard_link(&victim, path).unwrap(),
-                "fifo" => mkfifo(path, Mode::S_IRWXU).unwrap(),
-                _ => File::create(path)
-                    .unwrap()
-                    .set_len(MAX_BYTES as u64 + 1)
-                    .unwrap(),
-            }
-            assert!(enroll().is_err());
-            assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
-            assert_eq!(fs::read_to_string(other).unwrap(), "existing");
-            fs::remove_file(path).unwrap();
+    for kind in ["symlink", "hardlink", "fifo", "oversized"] {
+        match kind {
+            "symlink" => symlink(&victim, &auth).unwrap(),
+            "hardlink" => fs::hard_link(&victim, &auth).unwrap(),
+            "fifo" => mkfifo(&auth, Mode::S_IRWXU).unwrap(),
+            _ => File::create(&auth)
+                .unwrap()
+                .set_len(MAX_BYTES as u64 + 1)
+                .unwrap(),
         }
-        fs::remove_file(other).unwrap();
+        assert!(enroll().is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        fs::remove_file(&auth).unwrap();
     }
 }
 

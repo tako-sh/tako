@@ -250,18 +250,6 @@ fn bind(source: &Path, target: &str, read_only: bool, noexec: bool) -> Value {
     json!({"destination":target,"source":source,"type":"bind","options":options})
 }
 
-pub(super) fn system_mounts(shm: i64) -> Vec<Value> {
-    vec![
-        json!({"destination":"/proc","source":"proc","type":"proc","options":["nosuid","nodev","noexec"]}),
-        json!({"destination":"/dev","source":"tmpfs","type":"tmpfs","options":["nosuid","strictatime","mode=755","size=65536k"]}),
-        json!({"destination":"/dev/pts","source":"devpts","type":"devpts","options":["nosuid","noexec","newinstance","ptmxmode=0666","mode=0620","gid=5"]}),
-        json!({"destination":"/dev/shm","source":"shm","type":"tmpfs","options":["nosuid","nodev","noexec","mode=1777",format!("size={shm}")]}),
-        json!({"destination":"/dev/mqueue","source":"mqueue","type":"mqueue","options":["nosuid","nodev","noexec"]}),
-        json!({"destination":"/sys","source":"sysfs","type":"sysfs","options":["nosuid","nodev","noexec","ro"]}),
-        json!({"destination":"/sys/fs/cgroup","source":"cgroup","type":"cgroup","options":["nosuid","nodev","noexec","ro"]}),
-    ]
-}
-
 pub(super) fn mounts(
     spec: &Spec,
     bundle: &Path,

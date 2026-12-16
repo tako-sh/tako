@@ -210,6 +210,7 @@ impl Instance {
             tokio::spawn(async move {
                 let _guard = item.control.lock().await;
                 if item.monitor.lock().unwrap().generation == generation {
+                    item.bump_lifecycle();
                     let grace = item
                         .record
                         .spec
@@ -279,6 +280,7 @@ impl Instance {
                     }
                     // Reserve the attempt before dispatch. Losing the daemon
                     // during launch must not grant another bounded retry.
+                    item.bump_lifecycle();
                     intent.restarts = intent.restarts.saturating_add(1);
                     intent.attempts = intent.attempts.saturating_add(1);
                     if let Err(e) = intent.save(&item.bundle) {

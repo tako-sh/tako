@@ -55,7 +55,7 @@ pub async fn check_runtime() -> Result<(), String> {
 pub async fn runtime_backend() -> Result<String, String> {
     let backend: String = call(Request::CheckRuntimeWithTcp).await?;
     match backend.as_str() {
-        "tako-run" | "crun" => Ok(backend),
+        "tako-run" => Ok(backend),
         _ => Err("Unknown runtime backend".into()),
     }
 }

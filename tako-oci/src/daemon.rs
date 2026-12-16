@@ -26,7 +26,7 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     net::{UnixListener, UnixStream},
-    sync::{Mutex as Gate, RwLock},
+    sync::{Mutex as Gate, RwLock, watch},
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -66,6 +66,7 @@ struct Instance {
     ports: Vec<PublishedPort>,
     task: Task,
     control: Gate<()>,
+    lifecycle: watch::Sender<u64>,
     monitor: Mutex<monitor::State>,
 }
 
@@ -90,6 +91,11 @@ async fn probe_published_port(
 }
 
 impl Instance {
+    pub(super) fn bump_lifecycle(&self) {
+        self.lifecycle
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
     fn new(
         id: String,
         bundle: PathBuf,
@@ -121,6 +127,7 @@ impl Instance {
         {
             task = task.with_stop_signal(signal)?;
         }
+        let (lifecycle, _) = watch::channel(0);
         Ok(Arc::new(Self {
             id,
             bundle,
@@ -130,6 +137,7 @@ impl Instance {
             ports: network.ports.clone(),
             task,
             control: Gate::new(()),
+            lifecycle,
             monitor: Mutex::default(),
         }))
     }
@@ -164,11 +172,13 @@ impl Instance {
         if !self.bundle.join("record.json").is_file() {
             return Err("Task is being removed".into());
         }
+        self.bump_lifecycle();
         self.start_monitored().await
     }
 
     async fn stop(&self, grace: u64) -> Result<()> {
         let _control = self.control.lock().await;
+        self.bump_lifecycle();
         self.cancel_monitor()?;
         self.task.stop(Duration::from_secs(grace)).await
     }
@@ -237,6 +247,23 @@ impl Runtime {
         fs::remove_dir_all(bundle).map_err(error)
     }
 
+    fn release_name(inv: &mut Inventory, name: &str, id: &str) {
+        if inv.names.get(name).is_some_and(|owner| owner == id) {
+            inv.names.remove(name);
+        }
+    }
+
+    fn quarantine(&self, id: &str, bundle: &Path, name: Option<&str>) {
+        let mut inv = self.inventory.lock().unwrap();
+        let name = name
+            .map(str::to_owned)
+            .or_else(|| fs::read_to_string(bundle.join("name")).ok());
+        if let Some(name) = name {
+            inv.names.entry(name).or_insert_with(|| id.to_owned());
+        }
+        inv.quarantine.insert(id.to_owned());
+    }
+
     async fn remove(&self, id: &str) -> Result<()> {
         let Some(item) = self.find(id) else {
             return Ok(());
@@ -245,16 +272,21 @@ impl Runtime {
         if self.find(id).is_none() {
             return Ok(());
         }
+        item.bump_lifecycle();
         item.cancel_monitor()?;
         item.task.remove().await?;
         let record = item.bundle.join("record.json");
         if record.exists() {
             fs::remove_file(record).map_err(error)?;
         }
-        self.clean(id, &item.bundle).await?;
+        if let Err(error) = self.clean(id, &item.bundle).await {
+            self.quarantine(id, &item.bundle, Some(&item.record.spec.name));
+            return Err(error);
+        }
         let mut inv = self.inventory.lock().unwrap();
         inv.tasks.remove(id);
-        inv.names.remove(&item.record.spec.name);
+        Self::release_name(&mut inv, &item.record.spec.name, id);
+        inv.quarantine.remove(id);
         Ok(())
     }
 
@@ -270,6 +302,7 @@ impl Runtime {
         if !item.record.job || status.running || status.exit_code != Some(0) {
             return Err("Installation did not finish successfully".into());
         }
+        item.bump_lifecycle();
         item.cancel_monitor()?;
         item.task.remove().await?;
         // After this point recovery can discard the bundle, never restart it.
@@ -327,7 +360,7 @@ impl Runtime {
             return Err("Unmanaged container request".into());
         }
         let installer = spec.option("tako-install-cache").is_some();
-        let mut mount_guard = None;
+        let mut _mount_guard = None;
         let image = images::resolve(&spec.image)?;
         let mut entropy = [0; 32];
         io::Read::read_exact(
@@ -355,7 +388,7 @@ impl Runtime {
             fs::write(bundle.join("name"), &name).map_err(error)?;
             let network = self.network.setup(&id, &spec.network).await?;
             if installer || spec.option("tako-prepared").is_some() {
-                mount_guard = Some(self.installs.read().await);
+                _mount_guard = Some(self.installs.read().await);
             }
             let record = Record {
                 spec,
@@ -385,13 +418,16 @@ impl Runtime {
         }
         .await;
         if result.is_err() {
-            if let Err(e) = self.clean(&id, &bundle).await {
-                tracing::error!(%id,%e,"Incomplete OCI rollback");
-                if mount_guard.is_some() {
-                    self.inventory.lock().unwrap().quarantine.insert(id.clone());
+            match self.clean(&id, &bundle).await {
+                Ok(()) => {
+                    let mut inv = self.inventory.lock().unwrap();
+                    Self::release_name(&mut inv, &name, &id);
+                }
+                Err(e) => {
+                    tracing::error!(%id,%e,"Incomplete OCI rollback");
+                    self.quarantine(&id, &bundle, Some(&name));
                 }
             }
-            self.inventory.lock().unwrap().names.remove(&name);
         }
         result
     }
@@ -446,11 +482,7 @@ impl Runtime {
             let bundle = dir.path();
             if let Err(err) = self.recover_task(&id, &bundle).await {
                 tracing::error!(%id,%err,"Quarantined task. Inspect its state before retrying recovery");
-                let mut inv = self.inventory.lock().unwrap();
-                if let Ok(name) = fs::read_to_string(bundle.join("name")) {
-                    inv.names.entry(name).or_insert_with(|| id.clone());
-                }
-                inv.quarantine.insert(id);
+                self.quarantine(&id, &bundle, None);
             }
         }
         // XDG_RUNTIME_DIR disappears on host reboot. Never sweep persistent volumes.
@@ -487,12 +519,7 @@ impl Runtime {
         }
         match request {
             Request::CheckRuntimeWithTcp => {
-                let backend = if crate::task::use_tako_run()? {
-                    "tako-run"
-                } else {
-                    "crun"
-                };
-                return Ok(Value::String(backend.into()));
+                return Ok(Value::String("tako-run".into()));
             }
             Request::Create(service) => {
                 return self.create(*service).await.map(Value::String);
@@ -511,13 +538,44 @@ impl Runtime {
             }
             Request::ProbeTcp { id, host_port } => {
                 let item = self.task(&id)?;
-                // Removal holds the same lock until the IP has been released.
-                let _control = item.control.lock().await;
-                if !item.task.inspect().running {
+                let (ip, ports, pid, mut lifecycle) = {
+                    let _control = item.control.lock().await;
+                    if !self
+                        .find(&id)
+                        .is_some_and(|current| Arc::ptr_eq(&current, &item))
+                    {
+                        return Ok(Value::Bool(false));
+                    }
+                    let status = item.task.inspect();
+                    if !status.running {
+                        return Ok(Value::Bool(false));
+                    }
+                    (
+                        item.ip,
+                        item.ports.clone(),
+                        status.pid,
+                        item.lifecycle.subscribe(),
+                    )
+                };
+                let version = *lifecycle.borrow();
+                let ready = tokio::select! {
+                    ready = probe_published_port(ip, &ports, host_port) => ready,
+                    _ = lifecycle.changed() => false,
+                };
+                if !ready {
                     return Ok(Value::Bool(false));
                 }
-                let ready = probe_published_port(item.ip, &item.ports, host_port).await;
-                return Ok(Value::Bool(ready && item.task.inspect().running));
+                let _control = item.control.lock().await;
+                let current = self
+                    .find(&id)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &item));
+                let status = item.task.inspect();
+                return Ok(Value::Bool(
+                    current
+                        && *lifecycle.borrow() == version
+                        && status.running
+                        && status.pid == pid,
+                ));
             }
             Request::List(labels) => {
                 return Ok(Value::Array(

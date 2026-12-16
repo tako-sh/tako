@@ -395,3 +395,102 @@ fn installer_requires_a_private_cache_and_no_data_mounts() {
     });
     assert!(Spec::try_from(installer).is_err());
 }
+
+#[test]
+fn mount_and_port_counts_are_bounded() {
+    use super::parse::{MAX_MOUNTS, MAX_PORTS};
+    let tmpfs = |target: String| service::Mount::Tmpfs {
+        target,
+        read_only: false,
+        noexec: false,
+        uid: None,
+        gid: None,
+        size: None,
+        mode: None,
+    };
+    let mut app = request();
+    for index in 0..MAX_MOUNTS {
+        app.mounts.push(tmpfs(format!("/m{index}")));
+    }
+    assert!(Spec::try_from(app).is_ok());
+
+    let mut oversized = request();
+    for index in 0..=MAX_MOUNTS {
+        oversized.mounts.push(tmpfs(format!("/m{index}")));
+    }
+    assert!(Spec::try_from(oversized).is_err());
+
+    let mut combined = request();
+    for index in 0..MAX_MOUNTS {
+        combined.mounts.push(tmpfs(format!("/m{index}")));
+    }
+    combined.secrets.push(service::Secret {
+        target: "/run/secret".into(),
+        value: "secret".into(),
+        uid: 0,
+        gid: 0,
+        mode: 0o400,
+    });
+    assert!(Spec::try_from(combined).is_err());
+
+    let mut ports = request();
+    for target in 1..=MAX_PORTS as u16 {
+        ports
+            .ports
+            .push(service::PublishedPort { host: None, target });
+    }
+    assert!(Spec::try_from(ports).is_ok());
+    let mut oversized = request();
+    for target in 1..=MAX_PORTS as u16 {
+        oversized
+            .ports
+            .push(service::PublishedPort { host: None, target });
+    }
+    oversized.ports.push(service::PublishedPort {
+        host: None,
+        target: MAX_PORTS as u16 + 1,
+    });
+    assert!(Spec::try_from(oversized).is_err());
+
+    let mut duplicate_host = request();
+    for _ in 0..2 {
+        duplicate_host.ports.push(service::PublishedPort {
+            host: Some(8080),
+            target: 80,
+        });
+    }
+    assert!(Spec::try_from(duplicate_host).is_err());
+}
+
+#[test]
+fn mount_target_overlap_respects_component_boundaries() {
+    let bind =
+        |target: &str| service::Mount::bind("/opt/tako/shared/data/app", target, false).unwrap();
+    let tmpfs = |target: &str| service::Mount::Tmpfs {
+        target: target.into(),
+        read_only: false,
+        noexec: false,
+        uid: None,
+        gid: None,
+        size: None,
+        mode: None,
+    };
+    let mut cases = vec![
+        (vec![bind("/data"), bind("/database")], true),
+        (vec![bind("/data"), bind("/data/sub")], false),
+        (vec![bind("/data/sub"), bind("/data")], false),
+        (vec![tmpfs("/data"), bind("/data/sub")], true),
+        (vec![bind("/data/sub"), tmpfs("/data")], true),
+        (vec![tmpfs("/data"), tmpfs("/data/sub")], true),
+        (vec![bind("/data"), bind("/data")], false),
+        (
+            vec![tmpfs("/data"), bind("/data/sub"), tmpfs("/data/sub/nested")],
+            false,
+        ),
+    ];
+    for (mounts, allowed) in cases.drain(..) {
+        let mut app = request();
+        app.mounts = mounts;
+        assert_eq!(Spec::try_from(app).is_ok(), allowed);
+    }
+}

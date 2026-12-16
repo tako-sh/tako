@@ -1,6 +1,5 @@
-//! The service account opts in for new bundles only. The private input
-//! filename pins the backend for subsequent starts, adoption and cleanup.
-//! Never replay a possibly successful launch with another runtime.
+//! Private bundles contain a single versioned run.json plan. Never replay a
+//! possibly successful launch with another runtime.
 use super::{DEADLINE, process::Process};
 use std::{
     env,
@@ -16,40 +15,13 @@ use tokio::{
     time::timeout,
 };
 
-fn configured(
-    runtime: std::result::Result<&str, &env::VarError>,
-) -> std::result::Result<bool, String> {
-    match runtime {
-        Err(env::VarError::NotPresent) | Ok("tako-run") => Ok(true),
-        Ok("crun") => Ok(false),
-        _ => Err("Expected TAKO_OCI_RUNTIME=crun or tako-run".into()),
-    }
-}
-
-// Only the root-owned installer can open this window. The previous
-// release cannot adopt a run.json, so keep new bundles readable by it
-// until the upgrade commits. Always preflight the destination runtime.
-fn select(native: bool, legacy_upgrade: &Path) -> Result<bool> {
-    Ok(native && !legacy_upgrade.try_exists()?)
-}
-
-pub(crate) fn use_tako_run() -> std::result::Result<bool, String> {
-    let native = configured(env::var("TAKO_OCI_RUNTIME").as_deref())?;
-    select(
-        native,
-        Path::new("/usr/local/libexec/tako/upgrade.prev.crun"),
-    )
-    .map_err(|e| format!("Checking runtime upgrade: {e}"))
-}
-
-pub(super) fn native(bundle: &Path) -> Result<bool> {
-    match (
-        bundle.join("run.json").try_exists()?,
-        bundle.join("config.json").try_exists()?,
-    ) {
-        (true, false) => Ok(true),
-        (false, true) => Ok(false),
-        _ => Err(Error::other("missing or ambiguous runtime bundle")),
+pub(super) fn verify(bundle: &Path) -> Result<()> {
+    if bundle.join("run.json").try_exists()? && !bundle.join("config.json").try_exists()? {
+        Ok(())
+    } else {
+        Err(Error::other(
+            "missing runtime bundle or unsupported legacy OCI config",
+        ))
     }
 }
 
@@ -74,25 +46,7 @@ pub(super) fn command() -> Result<Command> {
     Ok(cmd)
 }
 
-// Even after rolling back to crun the supervisor must be able to
-// recover and remove bundles pinned to the previous runtime.
-fn pinned(tasks: &Path) -> Result<bool> {
-    for entry in std::fs::read_dir(tasks)? {
-        let task = entry?;
-        if task.file_name().to_str().is_some_and(super::valid_id)
-            && task.file_type()?.is_dir()
-            && task.path().join("run.json").try_exists()?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-async fn check(configured: bool) -> Result<()> {
-    if !configured && !pinned(&crate::run_dir().join("tasks"))? {
-        return Ok(());
-    }
+async fn check() -> Result<()> {
     let output = timeout(
         Duration::from_secs(5),
         command()?.arg("task-check").output(),
@@ -114,7 +68,7 @@ async fn check(configured: bool) -> Result<()> {
 }
 
 pub(crate) async fn preflight() -> std::result::Result<(), String> {
-    check(configured(env::var("TAKO_OCI_RUNTIME").as_deref())?)
+    check()
         .await
         .map_err(|error| format!("tako-run preflight failed: {error}"))
 }
@@ -273,49 +227,33 @@ pub(super) async fn delete(bundle: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn kill_exec(id: &str) -> Result<()> {
+    if !crate::valid_id(id) {
+        return Ok(());
+    }
+    if !timeout(DEADLINE, command()?.arg("task-exec-kill").arg(id).status())
+        .await??
+        .success()
+    {
+        return Err(Error::other("tako-run refused to cancel task exec"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn new_tasks_switch_after_a_legacy_upgrade_commits() {
-        let root = tempfile::tempdir().unwrap();
-        let marker = root.path().join("upgrade.prev.crun");
-        let default = configured(Err(&env::VarError::NotPresent)).unwrap();
-        assert!(default && configured(Ok("tako-run")).unwrap());
-        assert!(!configured(Ok("crun")).unwrap());
-        assert!(configured(Ok("")).is_err());
-        assert!(configured(Ok("typo")).is_err());
-        assert!(select(default, &marker).unwrap());
-        std::fs::write(&marker, b"").unwrap();
-        assert!(!select(default, &marker).unwrap());
-        std::fs::remove_file(&marker).unwrap();
-        assert!(select(default, &marker).unwrap());
-        assert!(!select(false, &marker).unwrap());
-    }
 
     #[test]
-    fn rollback_requires_helper_only_for_native_tasks() {
-        let root = tempfile::tempdir().unwrap();
-        let tasks = root.path();
-        let bundle = tasks.join("a".repeat(64));
-        std::fs::create_dir(&bundle).unwrap();
-        std::fs::write(tasks.join("b".repeat(64)), b"").unwrap();
-        std::fs::write(bundle.join("config.json"), b"{}").unwrap();
-        assert!(!pinned(tasks).unwrap());
-        std::fs::write(bundle.join("run.json"), b"{}").unwrap();
-        assert!(pinned(tasks).unwrap());
-    }
-
-    #[test]
-    fn backend_is_pinned_and_ambiguous_state_fails_closed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let bundle = tmp.path();
-        assert!(native(bundle).is_err());
+    fn runtime_bundle_requires_run_json_and_rejects_legacy_config() {
+        let bundle = tempfile::tempdir().unwrap();
+        let bundle = bundle.path();
+        assert!(verify(bundle).is_err());
         std::fs::write(bundle.join("config.json"), "{}").unwrap();
-        assert!(!native(bundle).unwrap());
+        assert!(verify(bundle).is_err());
         std::fs::write(bundle.join("run.json"), "{}").unwrap();
-        assert!(native(bundle).is_err());
+        assert!(verify(bundle).is_err());
         std::fs::remove_file(bundle.join("config.json")).unwrap();
-        assert!(native(bundle).unwrap());
+        assert!(verify(bundle).is_ok());
     }
 }

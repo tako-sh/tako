@@ -1,6 +1,6 @@
 //! Installer-only operations. None are reachable through the helper socket.
 use super::{
-    DATA, MAX_BYTES, Result, SSH, STATE, WIREGUARD,
+    MAX_BYTES, Result, SSH, STATE, WIREGUARD,
     files::{Directory, bounded, text},
     require, root, service_user,
 };
@@ -93,17 +93,16 @@ pub fn enroll() -> Result<()> {
     root()?;
     let user = service_user()?;
     let owners = &[0, user.uid.as_raw()];
-    let data = Directory::open(DATA.as_ref(), owners, false)?;
     let home = Directory::open(&user.dir, owners, false)?;
     let key = bounded(io::stdin(), 16384)?;
     as_service(&user)?;
-    append_key(&data, &home, user.uid, &key).map_err(|_| {
+    append_key(&home, user.uid, &key).map_err(|_| {
         "unsafe or unavailable SSH enrollment files; existing files must belong to the service user"
             .into()
     })
 }
 
-fn append_key(data: &Directory, home: &Directory, uid: Uid, key: &[u8]) -> Result<()> {
+fn append_key(home: &Directory, uid: Uid, key: &[u8]) -> Result<()> {
     require(
         !key.is_empty()
             && key.len() <= 16384
@@ -111,19 +110,13 @@ fn append_key(data: &Directory, home: &Directory, uid: Uid, key: &[u8]) -> Resul
         "enrollment requires one public key line",
     )?;
     let ssh = home.ssh(uid)?;
-    // Validate and lock both destinations before changing either one.
-    let management = data.locked("management-authorized-keys", uid.as_raw(), false)?;
     let authorized = ssh.locked("authorized_keys", uid.as_raw(), false)?;
-    let pending = [
-        pending_key(&management, key)?,
-        pending_key(&authorized, key)?,
-    ];
-    for (mut file, suffix) in [management, authorized].into_iter().zip(pending) {
-        fchown(&file, None, Some(Gid::effective()))?;
-        file.set_permissions(Permissions::from_mode(0o600))?;
-        file.write_all(&suffix)?;
-        file.sync_all()?;
-    }
+    let suffix = pending_key(&authorized, key)?;
+    let mut authorized = authorized;
+    fchown(&authorized, None, Some(Gid::effective()))?;
+    authorized.set_permissions(Permissions::from_mode(0o600))?;
+    authorized.write_all(&suffix)?;
+    authorized.sync_all()?;
     ssh.set_owner_mode(uid, Gid::effective(), 0o700)
 }
 

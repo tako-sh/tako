@@ -10,7 +10,6 @@ use std::{
         DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, lchown,
     },
     path::Path,
-    process::Stdio,
     sync::Arc,
     time::Duration,
 };
@@ -18,10 +17,6 @@ use tokio::{
     io::unix::AsyncFd,
     sync::{mpsc, oneshot},
 };
-
-// Static shell text with no app input. The service manager supplies only
-// runtime-controlled crun arguments as positional arguments.
-pub(super) const JOB_REDIRECT: &str = r#"cd "$1"; shift; test -p stdout.pipe && test -p stderr.pipe || exit 125; exec "$@" 1<>stdout.pipe 2<>stderr.pipe"#;
 
 type Flush = oneshot::Sender<()>;
 pub(super) struct Output {
@@ -66,14 +61,6 @@ fn pipe(bundle: &Path, name: &str, reader: bool) -> Result<File> {
         return Err(Error::other("Unsafe task output pipe"));
     }
     Ok(file)
-}
-
-pub(super) fn stdio(bundle: &Path, name: &str, enabled: bool) -> Result<Stdio> {
-    if enabled {
-        Ok(pipe(bundle, name, false)?.into())
-    } else {
-        Ok(Stdio::null())
-    }
 }
 
 impl Output {
@@ -213,16 +200,9 @@ mod tests {
         let dir = temp.path().join("logs");
         let output = Output::open(&dir, temp.path(), None).unwrap();
         let status = tokio::process::Command::new("/bin/sh")
-            .current_dir("/")
-            .args([
-                "-ec",
-                JOB_REDIRECT,
-                "tako-job",
-                temp.path().to_str().unwrap(),
-                "/bin/sh",
-                "-c",
-                "echo done; echo warning >&2",
-            ])
+            .args(["-c", "echo done; echo warning >&2"])
+            .stdout(pipe(temp.path(), "stdout", false).unwrap())
+            .stderr(pipe(temp.path(), "stderr", false).unwrap())
             .status()
             .await
             .unwrap();
@@ -239,8 +219,8 @@ mod tests {
         let output = Output::open(&dir, temp.path(), None).unwrap();
         let status = tokio::process::Command::new("/bin/sh")
             .args(["-c", "echo output; echo error >&2"])
-            .stdout(stdio(temp.path(), "stdout", false).unwrap())
-            .stderr(stdio(temp.path(), "stderr", false).unwrap())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .await
             .unwrap();

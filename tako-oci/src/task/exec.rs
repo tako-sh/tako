@@ -57,7 +57,7 @@ impl Task {
         }
         // The health observer may be aborted at any await point. Keep the
         // operation lock and temporary PID file alive until the in-container
-        // process and its crun client have been stopped and collected.
+        // process and its tako-run helper have been stopped and collected.
         let task = self.clone();
         let args = args.to_owned();
         let (mut reply, receiver) = oneshot::channel();
@@ -100,35 +100,19 @@ impl Task {
             .create_new(true)
             .mode(0o600)
             .open(&process)?;
-        let mut command = if super::runtime::native(&task.bundle)? {
-            serde_json::to_writer(&mut file, args)?;
-            let mut cmd = super::runtime::command()?;
-            cmd.arg("task-exec")
-                .arg(&task.id)
-                .arg(live.process.pid.to_string())
-                .arg(
-                    dir.path()
-                        .file_name()
-                        .ok_or(Error::other("invalid exec path"))?,
-                );
-            cmd
-        } else {
-            let mut config: serde_json::Value =
-                serde_json::from_slice(&fs::read(task.bundle.join("config.json"))?)?;
-            let spec = config["process"]
-                .as_object_mut()
-                .ok_or(Error::other("missing task process"))?;
-            spec.insert("args".into(), serde_json::to_value(args)?);
-            serde_json::to_writer(&mut file, spec)?;
-            let mut cmd = task.runtime();
-            cmd.args(["exec", "--pid-file"])
-                .arg(&pid)
-                .arg("--process")
-                .arg(process)
-                .arg(&task.id);
-            cmd
-        };
+        super::runtime::verify(&task.bundle)?;
+        serde_json::to_writer(&mut file, args)?;
         drop(file);
+        let mut command = super::runtime::command()?;
+        command
+            .arg("task-exec")
+            .arg(&task.id)
+            .arg(live.process.pid.to_string())
+            .arg(
+                dir.path()
+                    .file_name()
+                    .ok_or(Error::other("invalid exec path"))?,
+            );
         let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -180,8 +164,9 @@ async fn supervise(
         output = timeout(deadline, run) => output.unwrap_or_else(|_| Err(Error::new(ErrorKind::TimedOut, "task exec timed out"))),
     };
     if result.is_err() {
-        // Cancellation can arrive before crun has created the PID file.
-        // Give it a bounded window, checking both scope and liveness.
+        // Cancellation can arrive before tako-run has written the PID file.
+        // Give it a bounded window, then kill the exact in-container exec
+        // process and the whole per-exec cgroup subtree.
         for ms in [1, 2, 4, 8, 16, 32, 64, 128] {
             if !matches!(child.try_wait(), Ok(None)) {
                 break;
@@ -195,8 +180,13 @@ async fn supervise(
             }
             sleep(Duration::from_millis(ms)).await;
         }
-        if timeout(Duration::from_secs(1), child.wait()).await.is_err() {
+        let _ = super::runtime::kill_exec(id).await;
+        // The helper removes the exec cgroup after its child exits. Await
+        // that cleanup before falling back to killing the helper itself.
+        if timeout(Duration::from_secs(3), child.wait()).await.is_err() {
             let _ = child.kill().await;
+            let _ = super::runtime::kill_exec(id).await;
+            let _ = timeout(Duration::from_secs(1), child.wait()).await;
         }
     }
     result
@@ -236,6 +226,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
+        assert!(!Path::new(&child_path).exists());
+    }
+
+    #[tokio::test]
+    async fn timeout_reaps_an_in_flight_exec_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let child_path = format!("/proc/{}", child.id().unwrap());
+        let (mut reply, _receiver) = oneshot::channel();
+        let pid = dir.path().join("pid");
+        let exec = supervise(
+            child,
+            Vec::new(),
+            Duration::from_millis(50),
+            &mut reply,
+            &pid,
+            "a",
+            1,
+        );
+        let result = timeout(Duration::from_secs(8), exec).await.unwrap();
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
         assert!(!Path::new(&child_path).exists());
     }
 

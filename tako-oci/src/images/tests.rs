@@ -141,7 +141,6 @@ async fn tako_run_lifecycle() {
     use crate::{data_dir, network::NetworkState, run_dir, spec, task::Task};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     use std::time::Duration;
-    assert!(crate::task::use_tako_run().unwrap());
     let probe = std::env::var_os("TAKO_TEST_PROBE").unwrap();
     let id = "a".repeat(64);
     let bundle = run_dir().join("tasks").join(&id);

@@ -359,11 +359,6 @@ impl Manager {
             rustix::mount::unmount(ns, rustix::mount::UnmountFlags::empty())
                 .map_err(|e| e.to_string())?;
         }
-        // This runs under the network lock, after the old veth is gone and
-        // before its IP can be reused. New leases never need this process.
-        for ip in lease.legacy_addresses() {
-            command(Command::new("ip").args(["neigh", "flush", "to", &ip.to_string()]))?;
-        }
         let dir = self.root.join("networks").join(id);
         fs::remove_dir_all(&dir).map_err(err)?;
         self.leases.remove(id);

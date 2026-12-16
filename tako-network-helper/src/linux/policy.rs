@@ -101,7 +101,7 @@ fn firewall(state: &State) -> Result<String> {
         let local = config.address.0;
         let lo = format!("iifname \"lo\" ip6 saddr {local} ip6 daddr {local}");
         rules.extend([
-            format!("{lo} tcp dport {{ 53, 80, 443, 9844 }} accept"),
+            format!("{lo} tcp dport {{ 53, 80, 443 }} accept"),
             format!("{lo} udp dport 53 accept"),
             format!("{lo} ct state established ct direction reply accept"),
             format!("ip6 daddr {local} iifname != \"{dev}\" drop"),
@@ -126,7 +126,7 @@ fn firewall(state: &State) -> Result<String> {
             if p.ssh_public_key.is_some() {
                 rules.push(format!("{from} tcp dport {} accept", config.ssh_port));
             }
-            rules.push(format!("{from} tcp dport {{ 53, 80, 443, 9844 }} accept"));
+            rules.push(format!("{from} tcp dport {{ 53, 80, 443 }} accept"));
             rules.push(format!("{from} udp dport 53 accept"));
             // Minimal hosts can lack /etc/protocols, which nft consults for ipv6-icmp.
             rules.push(format!(
