@@ -19,10 +19,13 @@ const include = new Set([service]);
 const packages = new Map();
 
 function selected(path) {
-  for (let dir = path; dir.startsWith(root); dir = dirname(dir)) {
+  // A dependency on the root package doesn't select every sibling package.
+  let rootSource = include.has(root);
+  for (let dir = path; dir.startsWith(root + "/"); dir = dirname(dir)) {
     if (include.has(dir)) return true;
+    if (packages.has(dir)) rootSource = false;
   }
-  return false;
+  return rootSource;
 }
 
 if (service !== root) {
@@ -81,13 +84,21 @@ if (service !== root) {
     })) {
       if (typeof spec !== "string") continue;
       let dependency = byName.get(name);
-      if (/^(file|link):/.test(spec)) {
-        dependency = resolve(dir, spec.slice(5));
+      const local = spec.replace(/^(file|link|workspace):/, "");
+      const isPath = /^(file|link):/.test(spec) || /^\.{1,2}(\/|$)/.test(local);
+      if (isPath) {
+        dependency = resolve(dir, local);
       } else if (spec.startsWith("workspace:")) {
-        const alias = spec.slice(10).replace(/@[^@]+$/, "");
+        const alias = local.replace(/@[^@]+$/, "");
         dependency = byName.get(alias) ?? dependency;
       }
-      if (!dependency || dependency === root || !dependency.startsWith(root + "/")) continue;
+      if (dependency === root) {
+        // A registry package can share the root's name. Only local references
+        // from another package require the root's files and lifecycle scripts.
+        if (dir !== root && (isPath || spec.startsWith("workspace:"))) include.add(root);
+        continue;
+      }
+      if (!dependency?.startsWith(root + "/")) continue;
       include.add(dependency);
       queue.add(dependency);
     }
