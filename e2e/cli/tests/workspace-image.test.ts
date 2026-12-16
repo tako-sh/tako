@@ -42,6 +42,14 @@ test("the source image keeps workspace resolution without unrelated apps or inst
     write("packages/ui/node_modules/host.js");
     write("packages/ui/.npmrc", "private");
     write("packages/ui/index.js");
+    write("packages/ui/tsconfig.json", {
+      extends: ["../../config/ui", "../../node_modules/hidden.json"],
+    });
+    write("config/ui.json", { extends: "./cycle" });
+    write("config/cycle.json", { extends: "./ui" });
+    write("node_modules/hidden.json", {});
+    write("apps/admin/tsconfig.json", { extends: "../../config/private.json" });
+    write("config/private.json", {});
     write("packages/util/package.json", { name: "util", dependencies: { ui: "workspace:*" } });
     write("packages/util/index.js");
 
@@ -55,6 +63,8 @@ test("the source image keeps workspace resolution without unrelated apps or inst
       "apps/web/server.ts",
       "apps/web/setup.js",
       "packages/ui/index.js",
+      "config/ui.json",
+      "config/cycle.json",
       "packages/util/index.js",
     ]) {
       expect(existsSync(join(output, file)), file).toBe(true);
@@ -67,6 +77,7 @@ test("the source image keeps workspace resolution without unrelated apps or inst
       "secret.txt",
       "scripts/setup.js",
       "apps/admin/private.js",
+      "config/private.json",
     ]) {
       expect(existsSync(join(output, file)), file).toBe(false);
     }
@@ -77,6 +88,43 @@ test("the source image keeps workspace resolution without unrelated apps or inst
     expect(JSON.parse(readFileSync(join(output, "apps/admin/package.json"), "utf8"))).toEqual({
       name: "admin",
     });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a staged Bun service can resolve aliases from transitive workspace tsconfigs", () => {
+  const directory = mkdtempSync(join(tmpdir(), "tako-tsconfig-"));
+  try {
+    const root = join(directory, "root");
+    const output = join(directory, "out");
+    const service = join(root, "apps/web");
+    mkdirSync(service, { recursive: true });
+    writeFileSync(join(root, "tsconfig.json"), '{ "extends": "./tsconfig.base.json" }');
+    writeFileSync(
+      join(root, "tsconfig.base.json"),
+      `{
+        // Shared runtime imports
+        "compilerOptions": { "baseUrl": ".", "paths": { "@app/*": ["apps/web/*"] } },
+      }`,
+    );
+    writeFileSync(join(root, "tsconfig.other.json"), "{}");
+    writeFileSync(join(service, "tsconfig.json"), '{ "extends": "../../tsconfig.json" }');
+    writeFileSync(join(service, "value.ts"), 'export const value = "resolved";');
+    writeFileSync(
+      join(service, "main.ts"),
+      'import { value } from "@app/value"; console.log(value);',
+    );
+    const run = (cwd: string) => {
+      const result = Bun.spawnSync([process.execPath, "--no-install", "main.ts"], { cwd });
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      expect(result.stdout.toString().trim()).toBe("resolved");
+    };
+    run(service);
+    const staged = Bun.spawnSync([process.execPath, "-e", collect, root, output], { cwd: service });
+    expect(staged.exitCode, staged.stderr.toString()).toBe(0);
+    expect(existsSync(join(output, "tsconfig.other.json"))).toBe(false);
+    run(join(output, "apps/web"));
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

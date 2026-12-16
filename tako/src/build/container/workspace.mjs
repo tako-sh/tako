@@ -40,6 +40,7 @@ if (service !== root) {
   ]) {
     include.add(join(root, name));
   }
+  const jsonFiles = new Set();
   const byName = new Map();
   const directories = [root];
   for (const dir of directories) {
@@ -47,7 +48,9 @@ if (service !== root) {
       const path = join(dir, entry.name);
       if (!allowed(path)) continue;
       if (entry.isDirectory()) directories.push(path);
-      if (!entry.isFile() || entry.name !== "package.json") continue;
+      if (!entry.isFile() || !/\.jsonc?$/.test(entry.name)) continue;
+      jsonFiles.add(path);
+      if (entry.name !== "package.json") continue;
       const text = readFileSync(path, "utf8");
       let pkg;
       try {
@@ -87,6 +90,30 @@ if (service !== root) {
       if (!dependency || dependency === root || !dependency.startsWith(root + "/")) continue;
       include.add(dependency);
       queue.add(dependency);
+    }
+  }
+
+  // Bun resolves path aliases at runtime. Follow local extends chains from
+  // retained configs, using only regular files seen in the filtered tree.
+  const configs = new Set();
+  for (const path of jsonFiles) {
+    if (basename(path) === "tsconfig.json" && selected(path)) configs.add(path);
+  }
+  for (const path of configs) {
+    let config;
+    try {
+      config = (globalThis.Bun?.JSONC ?? JSON).parse(readFileSync(path, "utf8"));
+    } catch {
+      continue;
+    }
+    for (const ref of [config?.extends].flat()) {
+      if (typeof ref !== "string" || !/^\.{1,2}\//.test(ref)) continue;
+      const base = resolve(dirname(path), ref);
+      const file = jsonFiles.has(base) ? base : base + ".json";
+      if (jsonFiles.has(file)) {
+        include.add(file);
+        configs.add(file);
+      }
     }
   }
 }
