@@ -43,13 +43,29 @@ pub(super) struct Lease {
 }
 
 impl Lease {
+    // A lease adopted from a crun-only release can still have a random MAC.
+    // Clear only those old addresses when handing them back to the allocator.
+    pub(super) fn legacy_addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.links
+            .iter()
+            .filter(|link| self.request["networks"][&link.bridge.name]["static_mac"].is_null())
+            .flat_map(|link| {
+                std::iter::once(IpAddr::V4(link.ip))
+                    .chain(link.bridge.ipv6.then(|| IpAddr::V6(ula(link.ip))))
+            })
+    }
+
     /// Accept only a complete status map. A helper silently omitting a link
     /// or an address would otherwise leave an unreachable task marked ready.
     pub(super) fn verify_setup(&self, output: &[u8]) -> Result<(), String> {
         let status: Value = serde_json::from_slice(output).map_err(|_| "Invalid network status")?;
         for (index, link) in self.links.iter().enumerate() {
             let network = &status[&link.bridge.name];
-            let subnets = &network["interfaces"][format!("eth{index}")]["subnets"];
+            let interface = &network["interfaces"][format!("eth{index}")];
+            if interface["mac_address"] != mac(link.ip) {
+                return Err(format!("Unexpected MAC address on {}", link.bridge.name));
+            }
+            let subnets = &interface["subnets"];
             let has = |cidr: String| {
                 subnets
                     .as_array()
@@ -87,6 +103,15 @@ fn token(name: &str) -> bool {
 fn address(gateway: Ipv4Addr, host: u8) -> Ipv4Addr {
     let [a, b, c, _] = gateway.octets();
     Ipv4Addr::new(a, b, c, host)
+}
+
+// A bridge can outlive hundreds of replacements. Linux and peer containers
+// may still consider the previous occupant reachable when we reuse its IP.
+// Keep the Ethernet address stable for the slot, including its IPv6 alias.
+// 02 is locally administered and unicast. Allocation excludes all live IPs.
+fn mac(ip: Ipv4Addr) -> String {
+    let [a, b, c, d] = ip.octets();
+    format!("02:74:{a:02x}:{b:02x}:{c:02x}:{d:02x}")
 }
 
 fn ula(ip: Ipv4Addr) -> Ipv6Addr {
@@ -211,8 +236,10 @@ pub(super) fn build(
             ips.push(ula(link.ip).to_string());
             subnets.push(json!({"subnet":format!("{}/64",ula(address(b.gateway,0))),"gateway":ula(b.gateway)}));
         }
-        networks[&b.name] =
-            json!({"interface_name":format!("eth{idx}"),"static_ips":ips,"aliases":net.aliases});
+        networks[&b.name] = json!({
+            "interface_name":format!("eth{idx}"), "static_ips":ips,
+            "static_mac":mac(link.ip), "aliases":net.aliases
+        });
         info[&b.name] = json!({
             "id":hex::encode(Sha256::digest(b.name.as_bytes())),"name":b.name,
             "network_interface":b.interface,"driver":"bridge","internal":b.internal,
@@ -429,6 +456,46 @@ mod tests {
     }
 
     #[test]
+    fn bridge_reuses_the_mac_with_the_ip_while_a_peer_stays_live() {
+        let mut net = project("frontend");
+        net.ipv6 = true;
+        let spec = NetworkSpec {
+            networks: vec![net, project("backend")],
+            ..Default::default()
+        };
+        let mut leases = HashMap::new();
+        let old = plan(1, &spec, &leases).unwrap();
+        leases.insert("old".into(), old.clone());
+        let peer = plan(2, &spec, &leases).unwrap();
+        leases.insert("peer".into(), peer.clone());
+        leases.remove("old");
+        let replacement = plan(3, &spec, &leases).unwrap();
+        let mut seen = HashSet::new();
+        for link in &old.links {
+            let name = &link.bridge.name;
+            let address = &old.request["networks"][name]["static_mac"];
+            assert_eq!(*address, mac(link.ip));
+            assert!(seen.insert(address));
+            assert_ne!(*address, peer.request["networks"][name]["static_mac"]);
+            assert_eq!(
+                old.request["networks"][name],
+                replacement.request["networks"][name]
+            );
+        }
+        assert_eq!(mac(Ipv4Addr::new(10, 128, 1, 254)), "02:74:0a:80:01:fe");
+        assert!(old.legacy_addresses().next().is_none());
+        let mut legacy = old.clone();
+        legacy.request["networks"]["frontend"]
+            .as_object_mut()
+            .unwrap()
+            .remove("static_mac");
+        assert_eq!(
+            legacy.legacy_addresses().collect::<Vec<_>>(),
+            [IpAddr::V4(old.state.ip), IpAddr::V6(ula(old.state.ip))]
+        );
+    }
+
+    #[test]
     fn helper_must_return_both_families_and_service_dns() {
         let mut net = project("frontend");
         net.ipv6 = true;
@@ -440,13 +507,14 @@ mod tests {
         let ip = lease.state.ip;
         let status = json!({"frontend":{
             "dns_server_ips":[lease.links[0].bridge.gateway],
-            "interfaces":{"eth0":{"subnets":[
+            "interfaces":{"eth0":{"mac_address":mac(ip),"subnets":[
                 {"ipnet":format!("{ip}/24")},{"ipnet":format!("{}/64",ula(ip))}
             ]}}
         }});
         lease.verify_setup(status.to_string().as_bytes()).unwrap();
         for pointer in [
             "/frontend/dns_server_ips",
+            "/frontend/interfaces/eth0/mac_address",
             "/frontend/interfaces/eth0/subnets/1",
             "/frontend/interfaces/eth0",
         ] {
