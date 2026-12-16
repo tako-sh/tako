@@ -2,7 +2,7 @@
 // manifests, but only the service and its local dependencies need source.
 const { cpSync, readdirSync, readFileSync, writeFileSync } = require("node:fs");
 const { basename, dirname, join, relative, resolve } = require("node:path");
-const [root, output] = process.argv.slice(1);
+const [root, output, ...patchPaths] = process.argv.slice(1);
 const service = process.cwd();
 const skip = new Set([
   "node_modules",
@@ -43,6 +43,9 @@ if (service !== root) {
   ]) {
     include.add(join(root, name));
   }
+  // Only match regular files encountered in the filtered workspace. A patch
+  // path cannot select an entire directory or bypass the cache exclusions.
+  const patches = new Set(patchPaths.map((path) => resolve(root, path)));
   const jsonFiles = new Set();
   const byName = new Map();
   const directories = [root];
@@ -51,7 +54,9 @@ if (service !== root) {
       const path = join(dir, entry.name);
       if (!allowed(path)) continue;
       if (entry.isDirectory()) directories.push(path);
-      if (!entry.isFile() || !/\.jsonc?$/.test(entry.name)) continue;
+      if (!entry.isFile()) continue;
+      if (patches.has(path)) include.add(path);
+      if (!/\.jsonc?$/.test(entry.name)) continue;
       jsonFiles.add(path);
       if (entry.name !== "package.json") continue;
       const text = readFileSync(path, "utf8");

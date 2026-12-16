@@ -488,6 +488,80 @@ fn pnpm_preserves_workspace_install_and_service_directory() {
 }
 
 #[test]
+fn nested_source_images_keep_declared_patch_files_from_workspace_configuration() {
+    let root = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let app = root.path().join("apps/web");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("package.json"), "{}").unwrap();
+    fs::write(root.path().join("pnpm-lock.yaml"), "").unwrap();
+    fs::write(
+        root.path().join("package.json"),
+        r#"{
+            "packageManager": "pnpm@10.34.10",
+            "patchedDependencies": {"a@1": "fixes/bun.patch"},
+            "pnpm": {"patchedDependencies": {"b@1": "./fixes/legacy.patch"}}
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("pnpm-workspace.yaml"),
+        r#"patchedDependencies: { "foo@1.0.0": "fixes/custom patch.diff" }"#,
+    )
+    .unwrap();
+    let patches = [
+        "fixes/bun.patch",
+        "fixes/legacy.patch",
+        "fixes/custom patch.diff",
+    ];
+    fs::create_dir(root.path().join("fixes")).unwrap();
+    for path in patches.into_iter().chain(["fixes/unrelated.patch"]) {
+        fs::write(root.path().join(path), path).unwrap();
+    }
+    let file = recipe(BuildAdapter::Node, "server.mjs")
+        .render(root.path(), Path::new("apps/web"), &TakoToml::default())
+        .unwrap();
+    let args = file
+        .lines()
+        .filter_map(|line| line.strip_prefix("RUN "))
+        .filter(|line| line.starts_with('['))
+        .map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
+        .find(|args| {
+            args.get(2)
+                .is_some_and(|s| s == include_str!("workspace.mjs"))
+        })
+        .unwrap();
+    assert_eq!(
+        &args[5..],
+        [
+            "fixes/bun.patch",
+            "./fixes/legacy.patch",
+            "fixes/custom patch.diff"
+        ]
+    );
+    let result = std::process::Command::new(&args[0])
+        .args(&args[1..3])
+        .arg(root.path())
+        .arg(out.path())
+        .args(&args[5..])
+        .current_dir(&app)
+        .output();
+    if matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return;
+    }
+    let result = result.unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for path in patches {
+        assert_eq!(fs::read_to_string(out.path().join(path)).unwrap(), path);
+    }
+    assert!(!out.path().join("fixes/unrelated.patch").exists());
+}
+
+#[test]
 fn install_overrides_and_setup_keep_literals_inside_their_stages() {
     let root = TempDir::new().unwrap();
     let config = TakoToml::parse(

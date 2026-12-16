@@ -77,6 +77,7 @@ pub(super) struct Plan {
     // The package manager and the source tree share a root. The service
     // still starts in the project directory, which may be several levels down.
     root: String,
+    patches: Vec<String>,
     manager: Option<Manager>,
     pnpm: Option<String>,
     auto_install: bool,
@@ -150,8 +151,14 @@ impl Plan {
                 );
             }
         }
+        let patches = if app != root && !config.compile && !next {
+            workspace_patches(root, metadata.as_ref(), manager)?
+        } else {
+            vec![]
+        };
         Ok(Self {
             root: workdir(root.strip_prefix(context).unwrap(), None)?,
+            patches,
             manager,
             pnpm,
             auto_install,
@@ -344,15 +351,56 @@ impl Plan {
                 &recipe.main,
             ]);
         } else {
-            file.run(&[
+            let output = super::stage_path(&self.root);
+            let mut args = vec![
                 recipe.runtime.id(),
                 "-e",
                 include_str!("workspace.mjs"),
                 &self.root,
-                &super::stage_path(&self.root),
-            ]);
+                &output,
+            ];
+            args.extend(self.patches.iter().map(String::as_str));
+            file.run(&args);
         }
     }
+}
+
+// Bun and older pnpm versions record patches in package.json. pnpm also
+// supports a workspace YAML mapping, which Node cannot parse on its own.
+fn workspace_patches(
+    root: &Path,
+    package: Option<&serde_json::Value>,
+    manager: Option<Manager>,
+) -> Result<Vec<String>, String> {
+    let mut patches = Vec::new();
+    if let Some(package) = package {
+        for source in [package, &package["pnpm"]] {
+            if let Some(entries) = source["patchedDependencies"].as_object() {
+                patches.extend(
+                    entries
+                        .values()
+                        .filter_map(|v| v.as_str().map(str::to_owned)),
+                );
+            }
+        }
+    }
+    let path = root.join("pnpm-workspace.yaml");
+    if manager == Some(Manager::Pnpm) && path.is_file() {
+        let bytes = std::fs::read(path).map_err(|e| format!("Read pnpm-workspace.yaml: {e}"))?;
+        let mut workspace: serde_yaml_ng::Value =
+            serde_yaml_ng::from_slice(&bytes).map_err(|_| "Invalid pnpm-workspace.yaml")?;
+        workspace
+            .apply_merge()
+            .map_err(|_| "Invalid pnpm-workspace.yaml merge")?;
+        if let Some(entries) = workspace["patchedDependencies"].as_mapping() {
+            patches.extend(
+                entries
+                    .values()
+                    .filter_map(|v| v.as_str().map(str::to_owned)),
+            );
+        }
+    }
+    Ok(patches)
 }
 
 fn package(app: &Path) -> Option<serde_json::Value> {
