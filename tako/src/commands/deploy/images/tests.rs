@@ -410,3 +410,5 @@ async fn dockerfile_archives_use_each_target_image_and_omit_the_context() {
         );
     }
 }
+
+mod benchmark;

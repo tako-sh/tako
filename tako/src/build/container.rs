@@ -88,6 +88,23 @@ impl Dockerfile {
         self.exec("RUN", argv);
     }
 
+    fn go_build(&mut self, executable: &str, package: &str) {
+        // COPY invalidates the build step on every edit. Go can still
+        // reuse unchanged packages across HTTP, worker and hook builds.
+        self.exec(
+            "RUN --mount=type=cache,target=/root/.cache/go-build",
+            &[
+                "go",
+                "build",
+                "-trimpath",
+                "-buildvcs=false",
+                "-o",
+                &format!("/out/{executable}"),
+                package,
+            ],
+        );
+    }
+
     fn stage(&mut self, runtime: BuildAdapter, directory: &str, command: &str) {
         // The script is deliberately a shell program, but is always passed as
         // one argument. Newlines cannot inject another Dockerfile instruction.
@@ -315,6 +332,10 @@ impl ImageRecipe {
         if let Some(setup) = &config.build.runtime_setup {
             file.run(&["sh", "-ec", setup]);
         }
+        // Keep unchanged public files independent of the application layer.
+        if !self.assets.is_empty() {
+            file.line("COPY --from=build /tako-public/ /tako-public/");
+        }
         if let Some(js) = source {
             if config.build.runtime_image.is_some() {
                 // Fail the build if the base lacks libraries for this target.
@@ -329,9 +350,6 @@ impl ImageRecipe {
         }
         if js.is_some() {
             file.line("ENV NODE_ENV=production TAKO_RELEASE_ROLE=http");
-        }
-        if !self.assets.is_empty() {
-            file.line("COPY --from=build /tako-public/ /tako-public/");
         }
         let port = config.container_options.port;
         file.line(&format!("ENV HOST=0.0.0.0 PORT={port}\nEXPOSE {port}"));
@@ -369,30 +387,14 @@ impl ImageRecipe {
         } else {
             validate_executable(&executable)?;
             if default_build {
-                file.run(&[
-                    "go",
-                    "build",
-                    "-trimpath",
-                    "-buildvcs=false",
-                    "-o",
-                    &format!("/out/{executable}"),
-                    ".",
-                ]);
+                file.go_build(&executable, ".");
             } else {
                 file.run(&["cp", "--parents", "--", &executable, "/out/"]);
             }
         }
         if self.runtime == BuildAdapter::Go && app.join("cmd/worker/main.go").is_file() {
             if default_build {
-                file.run(&[
-                    "go",
-                    "build",
-                    "-trimpath",
-                    "-buildvcs=false",
-                    "-o",
-                    "/out/worker",
-                    "./cmd/worker",
-                ]);
+                file.go_build("worker", "./cmd/worker");
             } else {
                 file.run(&["cp", "worker", "/out/worker"]);
             }
@@ -419,15 +421,7 @@ impl ImageRecipe {
                 && self.runtime == BuildAdapter::Go
                 && app.join("cmd").join(path).join("main.go").is_file()
             {
-                file.run(&[
-                    "go",
-                    "build",
-                    "-trimpath",
-                    "-buildvcs=false",
-                    "-o",
-                    &format!("/out/{path}"),
-                    &format!("./cmd/{path}"),
-                ]);
+                file.go_build(path, &format!("./cmd/{path}"));
             } else {
                 file.run(&["cp", "--parents", "--", path, "/out/"]);
             }

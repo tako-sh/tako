@@ -279,6 +279,17 @@ impl Canary {
         item
     }
 
+    fn attachment(&self) -> Value {
+        let request = run_dir()
+            .join("networks")
+            .join(&self.id)
+            .join("request.json");
+        let plan: Value = serde_json::from_reader(File::open(request).unwrap()).unwrap();
+        let link = &plan["networks"]["tako-app-bench"];
+        assert!(link["static_mac"].is_string());
+        link.clone()
+    }
+
     async fn verify(&self) {
         let info = client::inspect(&self.id).await.unwrap();
         assert_eq!(info["pid"], self.pid);
@@ -400,10 +411,19 @@ async fn installed_recovery() {
         item.verify().await;
     }
     select("tako-run").await;
-    for item in [original, native] {
-        item.verify().await;
-        item.retire().await;
+    // Keep one task live so the bridge and its neighbor cache survive.
+    // Replace the other one across engines, then repeatedly reuse its IP.
+    let slot = original.attachment();
+    assert_ne!(slot["static_mac"], native.attachment()["static_mac"]);
+    original.verify().await;
+    original.retire().await;
+    for _ in 0..8 {
+        let replacement = Canary::launch(&image, "bench-original", "tako-run").await;
+        assert_eq!(replacement.attachment(), slot);
+        native.verify().await;
+        replacement.retire().await;
     }
+    native.retire().await;
     let anchor = systemctl(&[
         "show",
         "tako-runtime-anchor.service",

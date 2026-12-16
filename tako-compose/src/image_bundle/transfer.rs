@@ -142,13 +142,23 @@ impl Control {
         if self.omitted.len() != self.sizes.len() {
             return Err("Invalid image layer list".into());
         }
-        let mut expanded = 4 + header_len;
+        // Count every archive before subtracting shared or retained layers.
+        // Staging needs room for the entire reconstructed release.
+        let expanded = self.sizes.iter().try_fold(4 + header_len, |total, size| {
+            total.checked_add(*size).ok_or("Invalid image release size")
+        })?;
+        let limit = tako_core::MAX_RELEASE_IMAGES_BYTES;
+        if expanded > limit {
+            return Err(format!(
+                "Reconstructed image release is {expanded} bytes. The limit is {} MiB ({limit} bytes), including cached layers. Reduce the final image contents or use registry references for prebuilt services.",
+                limit / (1024 * 1024)
+            ));
+        }
         let mut saved = 0;
         for (&size, omitted) in self.sizes.iter().zip(&self.omitted) {
-            if size == 0 || size > tako_core::MAX_RELEASE_IMAGES_BYTES - expanded {
-                return Err("Invalid image size or release exceeds the image upload limit".into());
+            if size == 0 {
+                return Err("Invalid image size".into());
             }
-            expanded += size;
             if omitted.len() > super::MAX_IMAGE_LAYERS {
                 return Err("Too many omitted image layers".into());
             }

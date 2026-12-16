@@ -79,7 +79,12 @@ With `TAKO_CLIENT_IDENTITY` set, the command acts as that client and keeps its k
 
 ## Build images
 
-Run `tako deploy --env production` on the build machine. For local builds install Docker with Buildx and platform-specific image export (client and daemon API 1.48 or newer). Compose builds also need the Docker Compose plugin. On macOS, a Linux VM such as Docker Desktop or Colima can supply Docker. On Linux, use a local Docker daemon or a CI runner with Docker. Check available platforms with `docker buildx inspect --bootstrap`. Cross-platform builds need a native builder or emulation for the target architecture.
+Run `tako deploy --env production` on your build machine or CI runner. To build from source, install the Docker CLI, Buildx and an engine that supports platform-specific image export (client and server API 1.48 or newer). Compose builds also need the Docker Compose plugin.
+
+- **Apple Silicon, macOS 15 or later** — Install [Lighter](https://github.com/fieldwork-ai/lighter#install) and the Docker CLI plugins. Run `lighter start`, then check that `docker context show` prints `lighter`. Tako uses that context for builds and local previews. Run `lighter doctor` to check Rosetta if you target x86-64.
+- **Linux** — Docker Engine runs directly on Linux. No VM is required. To keep the engine off your workstation, build in CI or deploy a prebuilt registry image.
+
+Check both API versions with `docker version` and the available target platforms with `docker buildx inspect --bootstrap`. Cross-platform builds need a native builder or emulation for the target architecture. For Compose, also check `docker compose version`.
 
 | Project                                     | How Tako builds the release                                                                                                |
 | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
@@ -96,7 +101,9 @@ Tako asks each server for its current architecture and groups builds by Linux pl
 
 Builds use a temporary context. Keep credentials out of the build tree. The CLI filters symlinks, local environment files, common credential files, and generated dependency directories. Only image layers and launch metadata travel to your servers.
 
-For each server, `tako deploy` checks for matching layers in retained releases of the same app and environment. Each image layer uses Zstandard level 3. The CLI sends missing layers and retries once with a full upload if a cached layer disappears. The server verifies every layer before accepting the release. Both the upload and reconstructed release must fit the 512 MiB limit. Registry references are pulled directly by the server.
+For each server, `tako deploy` checks for matching layers in retained releases of the same app and environment. Each image layer uses Zstandard level 3. The CLI sends missing layers and retries once with a full upload if a cached layer disappears. The server verifies every layer before accepting the release. Both the upload and the reconstructed release must fit the 512 MiB limit.
+
+The CLI counts release metadata and the compressed archives of all distinct images. A shared layer can transfer once and still count toward each image’s archive. If a small update exceeds the limit, remove unnecessary files from the final images or use registry references for prebuilt services. The server pulls those images directly when registry pulls are enabled.
 
 ### Retained image layers
 
