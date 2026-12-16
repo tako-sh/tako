@@ -1,9 +1,11 @@
 // Keep the workspace layout for frozen installs. All workspaces need their
 // manifests, but only the service and its local dependencies need source.
-const { cpSync, readdirSync, readFileSync, writeFileSync } = require("node:fs");
+const { cpSync, readdirSync, readFileSync, realpathSync, writeFileSync } = require("node:fs");
 const { basename, dirname, join, relative, resolve } = require("node:path");
-const [root, output, ...patchPaths] = process.argv.slice(1);
-const service = process.cwd();
+const [workspace, output, ...patchPaths] = process.argv.slice(1);
+// The CLI path and the working directory may use different symlink aliases.
+const root = realpathSync(workspace);
+const service = realpathSync(process.cwd());
 const skip = new Set([
   "node_modules",
   ".pnpm-store",
