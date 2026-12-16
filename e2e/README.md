@@ -12,7 +12,7 @@ Requires the `tako` binary to be built first (`cargo build -p tako-cli`).
 
 Focused native-network tests live in `e2e/cli/`. Run `cargo test -p tako-cli --bin tako network::` for configuration, identity, ownership, resolver cleanup, SSH configuration, and transport unit tests.
 
-The following scripts must run inside disposable privileged Linux containers, with the checkout mounted read-only. They reject execution outside a container. Install Bun, iproute2, ping, wireguard-tools, wireguard-go, OpenSSH client/server, systemd-resolved, and D-Bus in the test image:
+The following scripts must run inside disposable privileged Linux containers, with the checkout mounted read-only. They reject execution outside a container. Install Bun, util-linux, iproute2, ping, wireguard-tools, wireguard-go, OpenSSH client/server, systemd-resolved, and D-Bus in the test image:
 
 ```bash
 bun /checkout/e2e/cli/embedded-wireguard.ts /checkout/target/debug/tako

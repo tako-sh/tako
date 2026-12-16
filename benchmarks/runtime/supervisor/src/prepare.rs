@@ -163,7 +163,7 @@ fn header(size: u64) -> Result<tar::Header> {
     entry.set_gid(0);
     entry.set_mode(0o755);
     entry.set_cksum();
-    // Python tarfile writes six octal digits followed by NUL and space.
+    // The USTAR fixture format writes six octal digits followed by NUL and space.
     let checksum = &mut entry.as_old_mut().cksum;
     checksum.copy_within(1..8, 0);
     checksum[7] = b' ';

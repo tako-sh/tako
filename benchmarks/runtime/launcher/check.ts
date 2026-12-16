@@ -49,6 +49,7 @@ async function command(
   const expected = options.expected ?? 0;
   const proc = Bun.spawn([BINARY, ...args], {
     cwd: work,
+    env: { ...process.env },
     stdin:
       options.stdin !== undefined
         ? typeof options.stdin === "string"
@@ -293,6 +294,7 @@ async function workers(work: string, parent: string): Promise<void> {
         listener.once("error", reject);
         listener.listen(socketPath, () => resolvePromise());
       });
+      listener.unref();
       write_plan(task, {
         args: ["/probe", "worker"],
         env: ["TASK=first"],
@@ -308,6 +310,7 @@ async function workers(work: string, parent: string): Promise<void> {
       const sentinel = openSync("/dev/null", "r");
       const server = spawn(BINARY, ["serve"], {
         cwd: work,
+        env: { ...process.env },
         stdio: ["pipe", "pipe", "inherit", sentinel],
       });
       let first: number;
@@ -362,6 +365,7 @@ async function workers(work: string, parent: string): Promise<void> {
       require(reply.equals(Buffer.from("healthy\n")), "exec I/O");
       const helper = spawn(BINARY, execCommand(task, first, "block"), {
         cwd: work,
+        env: { ...process.env },
         stdio: ["ignore", "pipe", "inherit"],
       });
       try {
@@ -473,7 +477,7 @@ if (import.meta.main) {
     chmodSync(root, 0o755);
     launch.prepare(argv[0]!, root, "release-job");
     copyFileSync(argv[1]!, join(root, "probe"));
-    chmodSync(join(root, "probe"), statSync(argv[1]!).mode);
+    chmodSync(join(root, "probe"), statSync(argv[1]!).mode & 0o777);
     for (const test of [
       ["hook", hook],
       ["interrupted_hook", interrupted_hook],

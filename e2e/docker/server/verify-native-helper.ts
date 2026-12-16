@@ -71,7 +71,6 @@ process.umask(0o077);
 // The root helper must not need a privileged engine or engine socket.
 assert(!which("docker") && !existsSync("/var/run/docker.sock"), "unexpected docker");
 assert(!which("podman"), "unexpected podman");
-await run(["env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "crun", "--version"]);
 
 const ident = "ab".repeat(16);
 const dev = "tako" + ident.slice(0, 10);

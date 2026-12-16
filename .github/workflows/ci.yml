@@ -15,8 +15,8 @@ permissions:
   contents: read
 
 env:
-  BUN_VERSION: 1.4.4
   TAKO_TELEMETRY: "0"
+  BUN_VERSION: 1.4.4
 
 jobs:
   alma-fixture:

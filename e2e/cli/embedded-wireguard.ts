@@ -44,6 +44,7 @@ function invoke(
 ): { exitCode: number; stdout: string; stderr: string } {
   const proc = Bun.spawnSync({
     cmd: args,
+    env: { ...process.env },
     stdin: options.input !== undefined ? new TextEncoder().encode(options.input) : "ignore",
     stdout: "pipe",
     stderr: "pipe",

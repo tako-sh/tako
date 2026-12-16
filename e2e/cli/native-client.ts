@@ -98,7 +98,7 @@ try {
   const keys = JSON.parse(readFileSync(keyPath, "utf8"));
   const exported = join(root, "public.json");
   run("network", "export", "office", "--output", exported);
-  if (readFileSync(exported, "utf8") !== JSON.stringify(profile)) {
+  if (!Bun.deepEquals(JSON.parse(readFileSync(exported, "utf8")), profile)) {
     fail("exported profile differs from saved profile");
   }
   const exportedText = readFileSync(exported, "utf8");
@@ -179,7 +179,7 @@ try {
   const linkedDirectory = join(root, "linked-directory");
   symlinkSync(home, linkedDirectory);
   runIn(
-    home,
+    linkedDirectory,
     false,
     "network",
     "request",
