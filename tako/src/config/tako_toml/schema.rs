@@ -24,6 +24,10 @@ pub struct TakoToml {
     /// Build runtime override used for default preset selection when `preset` is omitted.
     pub runtime: Option<String>,
 
+    /// Numeric suffix of the top-level runtime, e.g. 1.4.5 in bun@1.4.5.
+    #[serde(skip)]
+    pub runtime_version_pin: Option<String>,
+
     /// Compile a Bun app to a standalone executable instead of shipping source.
     #[serde(default)]
     pub compiled: bool,

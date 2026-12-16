@@ -4,6 +4,7 @@ mod presets;
 mod project;
 mod scaffold;
 mod ssl;
+mod version;
 mod wizard;
 
 use std::fs;
@@ -100,7 +101,7 @@ pub fn run(config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
         app_root: app_root_for_toml,
         main: main_entry.as_deref().map(str::trim),
         production_route: &production_route,
-        runtime: (adapter != BuildAdapter::Unknown).then(|| adapter.id()),
+        runtime: version::runtime_spec(&project_dir, adapter, existing.as_ref()).as_deref(),
         preset_ref: selected_preset_for_toml.as_deref(),
         assets: &assets,
         excludes: &excludes,

@@ -13,6 +13,8 @@ sources:
 # Tako SDK (`tako.sh`)
 
 Use `runtime = "bun"` or `runtime = "node"` and set `main` to the fetch handler.
+Keep an existing version suffix such as `node@24.24.0`. It selects the runtime
+for the build and for JavaScript images that run from source or standalone output.
 Install `tako.sh` as a production dependency and commit the lockfile. Source
 images omit `node_modules`. Each server installs production dependencies once
 per rollout. Check registry access and the [install settings](https://tako.sh/docs/tako-toml/#production-install)

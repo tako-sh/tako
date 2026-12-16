@@ -1,9 +1,7 @@
 //! Frozen installs and the files shared by JavaScript release roles.
 use std::path::Path;
 
-use super::{
-    BUN, BuildAdapter, Dockerfile, ImageRecipe, Install, JS_ENTRY, NODE, TakoToml, workdir,
-};
+use super::{BuildAdapter, Dockerfile, ImageRecipe, Install, JS_ENTRY, TakoToml, workdir};
 
 pub(super) const CACHE_RUN: &str = "RUN --mount=type=cache,target=/tako/cache,id=tako-js-${TAKO_PACKAGE_CACHE}-${TARGETARCH},sharing=locked";
 
@@ -169,7 +167,7 @@ impl Plan {
         runtime: BuildAdapter,
         config: &TakoToml,
         stage: Stage,
-    ) {
+    ) -> Result<(), String> {
         if self.next {
             file.line("ENV NEXT_TELEMETRY_DISABLED=1");
         }
@@ -189,7 +187,7 @@ impl Plan {
                     file.line("USER 0:0");
                 }
                 if !installing && config.start.is_empty() && config.build.runtime_setup.is_none() {
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -199,31 +197,17 @@ impl Plan {
             config.name.as_deref().unwrap_or("default")
         ));
         if matches!(stage, Stage::Builder) && !self.builds && config.build.builder_setup.is_none() {
-            return;
+            return Ok(());
         }
         // A Node.js app can use bun.lock and a Bun app can use an npm
         // workspace. Install the manager in the image that will execute it.
         if self.manager == Some(Manager::Bun) && runtime == BuildAdapter::Node {
-            file.line(&format!(
-                "COPY --from={BUN} /usr/local/bin/bun /usr/local/bin/bun"
-            ));
+            BuildAdapter::Bun.toolchain(None)?.install(file);
         }
         if runtime == BuildAdapter::Bun
             && (matches!(self.manager, Some(Manager::Npm | Manager::Pnpm)) || self.pnpm.is_some())
         {
-            // The Bun image can alias node to bun. Do not overwrite the
-            // Bun executable while adding the package manager.
-            file.run(&["rm", "-f", "/usr/local/bin/node"]);
-            file.line(&format!(
-                "COPY --from={NODE} /usr/local/bin/node /usr/local/bin/node"
-            ));
-            file.line(&format!("COPY --from={NODE} /usr/local/lib/node_modules/npm/ /usr/local/lib/node_modules/npm/"));
-            file.run(&[
-                "ln",
-                "-sf",
-                "../lib/node_modules/npm/bin/npm-cli.js",
-                "/usr/local/bin/npm",
-            ]);
+            BuildAdapter::Node.toolchain(None)?.install(file);
         }
         if let Some(version) = &self.pnpm {
             file.exec(
@@ -239,6 +223,7 @@ impl Plan {
                 ],
             );
         }
+        Ok(())
     }
 
     pub fn copy_source(

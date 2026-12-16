@@ -42,7 +42,7 @@ describe("tako init --ci", () => {
     });
     expect(exitCode).toBe(0);
     const toml = await readFile(join(tempDir, "tako.toml"), "utf-8");
-    expect(toml).toMatch(/^runtime = "node"$/m);
+    expect(toml).toMatch(/^runtime = "node@\d+\.\d+\.\d+"$/m);
   });
 
   test("creates tako.toml in non-interactive mode", async () => {
@@ -61,7 +61,7 @@ describe("tako init --ci", () => {
     expect(toml.match(/^#:schema /gm)).toHaveLength(1);
   });
 
-  test("detects Bun from bun.lock without running it or configuring a package manager", async () => {
+  test("records the local Bun version without configuring a package manager", async () => {
     const packagePath = join(tempDir, "package.json");
     const packageJson = JSON.stringify({ name: "bun-app", packageManager: "pnpm@11.0.0" });
     await writeFile(packagePath, packageJson);
@@ -70,7 +70,7 @@ describe("tako init --ci", () => {
     await mkdir(tools);
     await writeFile(
       join(tools, "bun"),
-      '#!/bin/sh\nprintf "%s\n" "$*" > "$TAKO_TEST_BUN_MARKER"\n',
+      '#!/bin/sh\nprintf "%s\n" "$*" > "$TAKO_TEST_BUN_MARKER"\necho 1.3.8\n',
       { mode: 0o755 },
     );
 
@@ -87,9 +87,9 @@ describe("tako init --ci", () => {
 
     expect(exitCode).toBe(0);
     const toml = await readFile(join(tempDir, "tako.toml"), "utf-8");
-    expect(toml).toMatch(/^runtime = "bun"$/m);
+    expect(toml).toMatch(/^runtime = "bun@1\.3\.8"$/m);
     expect(toml).not.toContain("package_manager");
-    expect(await Bun.file(marker).exists()).toBe(false);
+    expect((await readFile(marker, "utf-8")).trim()).toBe("--version");
     expect(await readFile(packagePath, "utf-8")).toBe(packageJson);
   });
 

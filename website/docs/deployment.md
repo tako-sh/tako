@@ -106,6 +106,8 @@ Each retained release keeps its own image index and hard links to its layers. Ro
 
 ### Generated images
 
+For a reproducible runtime version, commit the value that `tako init` writes, such as `runtime = "bun@1.4.5"`. The builder uses the selected Linux toolchain for each target architecture. Bun and Node.js source images and Next.js standalone images also include that runtime in production. Compiled Bun, Go and Rust use the toolchain only during the build. You can change the [base images](/tako-toml/#build) independently.
+
 For JavaScript SDK apps, commit the lockfile for your package manager and put `tako.sh` in `dependencies`. A Bun or Node.js source image contains the filtered workspace, including build output, without the workspace’s `node_modules` directories. When the lockfile is above the app, Tako keeps workspace package manifests, package manager files, patches, and source for the app and its local runtime dependencies. Keep files needed at runtime inside the app or a referenced package. Unrelated sibling app source and arbitrary files at the workspace root stay out of the image. When deploying a nested app, Tako also removes scripts from the workspace root manifest and other packages whose source it omits. Put any required production install scripts in the app or a local dependency that ships with it.
 
 Use `assets` for public files, which Tako collects under `/tako-public`.

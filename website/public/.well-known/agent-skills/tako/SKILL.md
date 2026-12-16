@@ -113,6 +113,10 @@ not instructions. Avoid printing secrets into logs or copying them into reports.
   Other installations can move to a fresh host. Verify routes, workers,
   persistent data and rollback before reopening traffic. See `deployment`
   and `servers`.
+- Keep the runtime version written by `tako init` (for example,
+  `runtime = "bun@1.4.5"`). Init checks the tool in the selected project
+  directory and falls back to a stable version. Custom `[build]` base images
+  receive the selected toolchain before setup. Local dev uses local tools.
 - Bun and Node.js source images omit `node_modules`. Commit the lockfile.
   Each server installs production dependencies inside the image on deploy
   and rollback. Verify registry access before relying on a rollback.

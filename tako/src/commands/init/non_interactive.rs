@@ -64,7 +64,7 @@ pub(super) fn run_non_interactive(
         app_root: app_root.as_deref(),
         main: main.as_deref().map(str::trim),
         production_route: &sanitize_route(&production_route),
-        runtime: (adapter != BuildAdapter::Unknown).then(|| adapter.id()),
+        runtime: super::version::runtime_spec(project_dir, adapter, existing).as_deref(),
         preset_ref: nextjs.then_some("nextjs"),
         assets: &[],
         excludes: &[],

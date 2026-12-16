@@ -498,7 +498,7 @@ run = "echo building"
         .render(root.path(), Path::new(""), &config)
         .unwrap();
     let (build, release) = file.split_once("FROM run-base:24 AS runtime").unwrap();
-    assert!(build.starts_with("FROM build-base:24 AS build"));
+    assert!(build.contains("FROM build-base:24 AS build"));
     assert!(build.find("echo builder").unwrap() < build.find("echo building").unwrap());
     assert!(!build.contains("echo runtime"));
     assert!(release.contains("echo runtime"));
@@ -507,7 +507,7 @@ run = "echo building"
         file.lines()
             .filter(|line| line.starts_with("FROM "))
             .count(),
-        2
+        3
     );
     assert_eq!(
         image_install(&file),
@@ -739,4 +739,106 @@ fn next_workspace_respects_custom_dist_dir_and_tracing_root() {
     assert!(standalone.join("apps/web/public/logo.png").is_file());
     assert!(standalone.join("apps/web/build/static/chunk.js").is_file());
     assert!(!run("../escape").unwrap().status.success());
+}
+
+#[test]
+fn selected_runtime_is_available_before_setup_in_both_custom_stages() {
+    let root = TempDir::new().unwrap();
+    for (runtime, pin, provider, extra) in [
+        (BuildAdapter::Bun, "1.3.9", "oven/bun:1.3.9", ""),
+        (
+            BuildAdapter::Node,
+            "22.14.0",
+            "node:22.14.0-bookworm-slim",
+            "preset='nextjs'",
+        ),
+    ] {
+        let config = TakoToml::parse(&format!(
+            r#"
+runtime = "{}@{pin}"
+{extra}
+install = false
+[build]
+install = false
+builder_image = "company/builder:1"
+runtime_image = "company/release:2"
+builder_setup = "echo builder"
+runtime_setup = "echo release"
+"#,
+            runtime.id()
+        ))
+        .unwrap();
+        let file = recipe(runtime, "index.js")
+            .render(root.path(), Path::new(""), &config)
+            .unwrap();
+        let (build, release) = file
+            .split_once("FROM company/release:2 AS runtime")
+            .unwrap();
+        assert!(build.contains("FROM company/builder:1 AS build"));
+        assert_eq!(
+            file.matches(&format!("FROM {provider} AS tako-{}-tools", runtime.id()))
+                .count(),
+            1
+        );
+        for (stage, setup) in [(build, "echo builder"), (release, "echo release")] {
+            assert!(stage.contains(&format!("COPY --from=tako-{}-tools ", runtime.id())));
+            let path = format!("ENV PATH=/opt/tako/{}/bin:", runtime.id());
+            assert!(stage.find(&path).unwrap() < stage.find(setup).unwrap());
+        }
+        assert!(image_install(&file).is_empty());
+    }
+}
+
+#[test]
+fn compiler_pins_do_not_install_tools_in_final_images() {
+    let root = TempDir::new().unwrap();
+    for (runtime, pin, provider, extra) in [
+        (
+            BuildAdapter::Bun,
+            "1.3.9",
+            "oven/bun:1.3.9",
+            "compiled=true",
+        ),
+        (BuildAdapter::Go, "1.25", "golang:1.25-bookworm", ""),
+        (BuildAdapter::Rust, "1.92", "rust:1.92-bookworm", ""),
+    ] {
+        let config = TakoToml::parse(&format!(
+            r#"
+runtime = "{}@{pin}"
+{extra}
+[build]
+install = false
+run = "echo compiling"
+builder_image = "build-base:1"
+runtime_image = "run-base:1"
+"#,
+            runtime.id()
+        ))
+        .unwrap();
+        let file = recipe(runtime, "app")
+            .render(root.path(), Path::new(""), &config)
+            .unwrap();
+        let (build, release) = file.split_once("FROM run-base:1 AS runtime").unwrap();
+        assert!(build.contains(provider));
+        assert!(!release.contains(provider));
+        assert!(!release.contains("/opt/tako/"));
+    }
+}
+
+#[test]
+fn node_version_is_independent_of_bun_lockfile_and_base_image() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join("bun.lock"), "").unwrap();
+    let config =
+        TakoToml::parse("runtime='node@22'\n[build]\nruntime_image='company/app:3'").unwrap();
+    let file = recipe(BuildAdapter::Node, "server.js")
+        .render(root.path(), Path::new(""), &config)
+        .unwrap();
+    assert!(file.contains("FROM node:22-bookworm-slim AS build"));
+    let (_, release) = file.split_once("FROM company/app:3 AS runtime").unwrap();
+    assert!(file.contains("FROM node:22-bookworm-slim AS tako-node-tools"));
+    assert!(release.contains("COPY --from=tako-node-tools "));
+    assert!(file.contains("FROM oven/bun:1.4.5@sha256:"));
+    assert!(release.contains("COPY --from=tako-bun-tools "));
+    assert_eq!(image_install(&file)[0], "bun");
 }

@@ -285,9 +285,16 @@ runtime = "python"
             .contains("Set runtime to bun, node, go, or rust")
     );
 
-    for runtime in ["bun@1.4.4", "go@1.26", "bun@", "node@26"] {
+    for runtime in [
+        "bun@",
+        "go@1..26",
+        "node@24@25",
+        "rust@1.2.3.4",
+        "node@24\nFROM scratch",
+        "bun@1-alpine",
+    ] {
         let err = TakoToml::parse(&format!("runtime = {runtime:?}")).unwrap_err();
-        assert!(err.to_string().contains("without a version suffix"));
+        assert!(err.to_string().contains("numeric runtime version"));
     }
 }
 

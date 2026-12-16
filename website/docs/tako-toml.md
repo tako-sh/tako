@@ -42,7 +42,7 @@ App names are DNS-compatible. They use lowercase letters, numbers, and hyphens, 
 | Field       | Type           | Purpose                                                                                                                                                                                                                                                                                     |
 | ----------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`      | string         | Stable app identity. Must be DNS-friendly lowercase letters, numbers, and hyphens.                                                                                                                                                                                                          |
-| `runtime`   | string         | Select `bun`, `node`, `go`, or `rust` for a generated production image.                                                                                                                                                                                                                     |
+| `runtime`   | string         | Select `bun`, `node`, `go`, or `rust` with an optional version, such as `bun@1.4.5`.                                                                                                                                                                                                        |
 | `compiled`  | boolean        | Set to `true` to compile a Bun app into a standalone executable. Defaults to `false`.                                                                                                                                                                                                       |
 | `preset`    | string         | Runtime-local preset alias such as `vite`, `tanstack-start`, or `nextjs` for Node.js.                                                                                                                                                                                                       |
 | `install`   | array or false | Run a program with literal arguments in the image on each server before activation. Omit for the image default or set to `false` to skip.                                                                                                                                                   |
@@ -64,6 +64,12 @@ App names are DNS-compatible. They use lowercase letters, numbers, and hyphens, 
 With `container`, `image`, or `[compose]`, the image or Compose service defines the startup command. Include all required files in each image.
 
 For a Bun or Node.js [fetch handler](/fetch-handler/), set `main` and leave `start` unset so the SDK starts the HTTP server. For a script with its own listener, `start` selects a program and its arguments inside the image. With `compiled = true`, `start = ["bun", "server.ts"]` and `start = ["bun", "run", "server.ts"]` compile the script directly. Use source mode when startup needs a package script or runtime flag. For a plain HTTP listener without the SDK, set `container_options.sdk = false` and configure its health check.
+
+## Runtime versions
+
+`tako init` records the installed runtime version from the [project directory](/cli/#project-setup). You can edit it at any time. Use a full version such as `node@24.24.0` to select a specific release. A shorter version such as `node@24` or `go@1.27` follows the corresponding upstream tag. The version must be available for your target architecture in the official Linux image for that runtime.
+
+A bare runtime like `bun` uses the stable version bundled with your Tako CLI. Builds read the selection from `tako.toml` and never depend on the developer’s installed version. `tako dev` uses your local tools. Changing the pin does not install software on your workstation or server host.
 
 ## Production install
 
@@ -188,14 +194,16 @@ With `[[build_stages]]`, set `install` on the stages instead. For JavaScript, pu
 
 The following `[build]` fields apply to generated images. Both setup commands run while building the image, so tools installed by `runtime_setup` are available on every server.
 
-| Field           | Purpose                                                                                   |
-| --------------- | ----------------------------------------------------------------------------------------- |
-| `builder_image` | Base image for installing build dependencies and running build commands.                  |
-| `runtime_image` | Base image for the final image. Supply the runtime and package manager needed by the app. |
-| `builder_setup` | Shell command to install tools in the build stage.                                        |
-| `runtime_setup` | Shell command to install tools or system libraries in the final stage.                    |
+| Field           | Purpose                                                                        |
+| --------------- | ------------------------------------------------------------------------------ |
+| `builder_image` | Base image for installing build dependencies and running build commands.       |
+| `runtime_image` | Base image for the final stage. Source apps and Next.js include their runtime. |
+| `builder_setup` | Shell command to install tools in the build stage.                             |
+| `runtime_setup` | Shell command to install tools or system libraries in the final stage.         |
 
-Choose compatible images for native dependencies and pin base images by digest for reproducible builds. Tako runs each setup command in `/app` before copying project files into that stage. A custom base must supply the tools needed by its stage, including a shell for setup commands.
+Tako installs the selected toolchain into a custom base before the setup command runs. For example, `runtime = "node@24.24.0"` with `runtime_image = "debian:bookworm-slim"` adds Node.js and npm to Debian. The setup command runs in `/app` before Tako copies project files into that stage. For compiled apps the final stage receives only the build output and any assets.
+
+Use a glibc-compatible Linux base with the runtime’s shared libraries, a shell for setup commands, and any required build tools. Keep native dependencies compatible across stages. Pin base images by digest for reproducible builds. For a different ABI such as Alpine’s musl, supply a Dockerfile with matching binaries.
 
 For a source app with a production install, the package manager needs write access to the workspace. If your custom runtime image uses a non-root user, set `container_options.user = { uid = 1000, gid = 1000 }` before `[build]`, replacing the numbers with that user’s IDs. Tako gives this user ownership of `/app` and its files. Without this setting, the image’s default user must already be able to write there.
 

@@ -69,7 +69,29 @@ fn test_init_accepts_config_flag_for_subdirectory() {
     .unwrap();
 
     // Invoke from root_dir, but tell tako which config file to create.
-    let output = run_tako(&["-c", "my-app/tako.toml", "init"], &root_dir);
+    use std::os::unix::fs::PermissionsExt;
+    let bin = root_dir.join("bin");
+    fs::create_dir(&bin).unwrap();
+    for (tool, script) in [
+        ("bun", "echo 1.2.0"),
+        (
+            "mise",
+            r#"[ "$*" = "which bun" ] && [ -f bun.lock ] && echo "$PWD/project-bun""#,
+        ),
+        (
+            "../my-app/project-bun",
+            r#"[ "$1" = --version ] && [ -f bun.lock ] && echo 1.3.9"#,
+        ),
+    ] {
+        let path = bin.join(tool);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let output = run_tako_with_extra_env(
+        &["-c", "my-app/tako.toml", "init"],
+        &root_dir,
+        &[("PATH", bin.to_str().unwrap())],
+    );
 
     assert!(
         output.status.success(),
@@ -77,6 +99,8 @@ fn test_init_accepts_config_flag_for_subdirectory() {
         stderr_str(&output)
     );
 
+    let content = fs::read_to_string(project_dir.join("tako.toml")).unwrap();
+    assert!(content.contains(r#"runtime = "bun@1.3.9""#), "{content}");
     assert!(
         project_dir.join("tako.toml").exists(),
         "tako.toml should be created in target dir"
@@ -204,9 +228,12 @@ fn test_init_with_bun_detection() {
         );
         let config = project_dir.join("tako.toml");
         let content = fs::read_to_string(&config).unwrap();
+        let version = if installed { "1.2.3" } else { "1.4.5" };
         assert!(
-            content.lines().any(|line| line == "runtime = \"bun\""),
-            "expected an unpinned Bun runtime in tako.toml: {content}"
+            content
+                .lines()
+                .any(|line| line == format!("runtime = \"bun@{version}\"")),
+            "expected bun@{version} in tako.toml: {content}"
         );
         fs::remove_file(config).unwrap();
     }

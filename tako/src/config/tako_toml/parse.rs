@@ -78,7 +78,7 @@ impl TakoToml {
         let name = parse_optional_string(&raw, "name")?;
         let schemas = parse_string_array(&raw, "schemas")?.unwrap_or_default();
         let main = parse_optional_string(&raw, "main")?;
-        let runtime = parse_optional_string(&raw, "runtime")?.map(|value| value.trim().to_owned());
+        let (runtime, runtime_version_pin) = parse_runtime_spec(&raw)?;
         let compiled = match raw.get("compiled") {
             Some(toml::Value::Boolean(value)) => *value,
             None => false,
@@ -132,6 +132,7 @@ impl TakoToml {
             schemas,
             main,
             runtime,
+            runtime_version_pin,
             compiled,
             container,
             image,
@@ -470,6 +471,30 @@ fn validate_build_keys(table: &toml::value::Table) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn parse_runtime_spec(raw: &toml::Value) -> Result<(Option<String>, Option<String>)> {
+    let Some(spec) = parse_optional_string(raw, "runtime")? else {
+        return Ok((None, None));
+    };
+    let Some((id, version)) = spec.split_once('@') else {
+        return Ok((Some(spec.trim().into()), None));
+    };
+    let version = version.trim();
+    // The version becomes part of a literal Dockerfile image reference.
+    if !valid_runtime_version(version) {
+        return Err(ConfigError::Validation(
+            "Use a numeric runtime version such as bun@1.4.5 or node@24".into(),
+        ));
+    }
+    Ok((Some(id.trim().into()), Some(version.into())))
+}
+
+pub(crate) fn valid_runtime_version(version: &str) -> bool {
+    version.split('.').count() <= 3
+        && version
+            .split('.')
+            .all(|part| (1..=10).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn parse_optional_string(raw: &toml::Value, key: &str) -> Result<Option<String>> {

@@ -4,7 +4,7 @@ This example uses Node.js 24 and the Tako CLI. The [Next.js config](next.config.
 
 ```toml
 name = "nextjs-example"
-runtime = "node"
+runtime = "node@24.24.0"
 preset = "nextjs"
 ```
 

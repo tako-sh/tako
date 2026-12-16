@@ -151,7 +151,7 @@ app_root = "{}"
             .to_string()
     };
     let runtime_line = format!("runtime = \"{runtime}\"");
-    let preset_example = match *runtime {
+    let preset_example = match runtime.split_once('@').map_or(*runtime, |(id, _)| id) {
         "bun" => "tanstack-start",
         "node" => "nextjs",
         _ => "my-preset",
@@ -199,7 +199,7 @@ name = "{app_name}"
 {app_root_block}
 {main_line}
 
-# Runtime for the generated production image and local development.
+# The version selects the toolchain in generated images. Local dev uses your installed runtime.
 {runtime_line}
 
 # App preset (provides main + assets defaults).

@@ -84,7 +84,7 @@ impl TakoToml {
             }
             if BuildAdapter::from_id(trimmed).is_none() {
                 return Err(ConfigError::Validation(
-                    "Set runtime to bun, node, go, or rust without a version suffix".to_string(),
+                    "Set runtime to bun, node, go, or rust with an optional @version".into(),
                 ));
             }
             if self.compiled && trimmed != "bun" {
@@ -668,7 +668,9 @@ fn validate_base_image(image: &str, field: &str) -> Result<()> {
     // continuations and the generated builder stage as a runtime base.
     if tako_core::container::validate_registry_image(image).is_err()
         || image.contains("://")
-        || image.eq_ignore_ascii_case("build")
+        || ["build", "tako-bun-tools", "tako-node-tools"]
+            .iter()
+            .any(|stage| image.eq_ignore_ascii_case(stage))
         || !image
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_./:@[]".contains(&b))

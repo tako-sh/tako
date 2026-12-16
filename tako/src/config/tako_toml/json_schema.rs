@@ -109,9 +109,9 @@ pub(super) fn generate() -> Value {
         "schemas": merge(string_array("External `tako-schema.json` files or HTTP(S) URLs. File paths are relative to `tako.toml`. `tako gen` compiles them into native types."), json!({ "default": [] })),
         "runtime": {
             "type": "string",
-            "pattern": "^\\s*(bun|node|go|rust)\\s*$",
-            "description": "Production image runtime. Omit the version suffix.",
-            "examples": ["bun", "node", "go", "rust"],
+            "pattern": "^\\s*(bun|node|go|rust)\\s*(@\\s*[0-9]{1,10}(\\.[0-9]{1,10}){0,2}\\s*)?$",
+            "description": "Runtime for local development and generated images. An optional numeric @version selects the toolchain for generated images independently of custom base images.",
+            "examples": ["bun@1.4.5", "node@24", "go", "rust"],
         },
         "compiled": {
             "type": "boolean",

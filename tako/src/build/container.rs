@@ -9,18 +9,10 @@ mod bun;
 mod javascript;
 mod runtime;
 mod rust;
+mod toolchain;
 
-// Multi-platform indexes shared with the documented SDK Dockerfiles and CI.
-const GO: &str =
-    "golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34";
-const RUST: &str =
-    "rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85";
 const SLIM: &str =
     "debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e";
-const NODE: &str =
-    "node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8";
-const BUN: &str =
-    "oven/bun:1@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18";
 
 const JS_ENTRY: &str = ".tako-release.generated.mjs";
 pub(crate) const BUN_APP: &str = "/usr/local/bin/tako-app";
@@ -75,12 +67,16 @@ fn include_rules(patterns: &[String]) -> Result<Vec<String>, String> {
     Ok(rules)
 }
 
-struct Dockerfile(String);
+#[derive(Default)]
+struct Dockerfile {
+    tools: std::collections::BTreeMap<&'static str, String>,
+    body: String,
+}
 
 impl Dockerfile {
     fn line(&mut self, instruction: &str) {
-        self.0.push_str(instruction);
-        self.0.push('\n');
+        self.body.push_str(instruction);
+        self.body.push('\n');
     }
 
     fn exec(&mut self, instruction: &str, argv: &[&str]) {
@@ -148,21 +144,18 @@ impl ImageRecipe {
     ) -> Result<String, String> {
         let app = context.join(relative);
         let directory = workdir(relative, None)?;
-        let base = match self.runtime {
-            BuildAdapter::Go => GO,
-            BuildAdapter::Rust => RUST,
-            BuildAdapter::Bun => BUN,
-            BuildAdapter::Node => NODE,
-            BuildAdapter::Unknown => return Err("Use a Dockerfile for this runtime".into()),
-        };
+        let tools = self
+            .runtime
+            .toolchain(config.runtime_version_pin.as_deref())?;
         let js = matches!(self.runtime, BuildAdapter::Bun | BuildAdapter::Node)
             .then(|| javascript::Plan::resolve(context, &app, config))
             .transpose()?;
         let source = js.as_ref().filter(|_| !config.compiled);
-        let builder = config.build.builder_image.as_deref().unwrap_or(base);
-        let mut file = Dockerfile(format!("FROM {builder} AS build\nWORKDIR /app\n"));
+        let mut file = Dockerfile::default();
+        tools.stage(&mut file, "build", config.build.builder_image.as_deref());
+        file.line("WORKDIR /app");
         if let Some(js) = &js {
-            js.setup(&mut file, self.runtime, config, javascript::Stage::Builder);
+            js.setup(&mut file, self.runtime, config, javascript::Stage::Builder)?;
         }
         if let Some(setup) = &config.build.builder_setup {
             file.stage(self.runtime, "/app", setup);
@@ -295,12 +288,9 @@ impl ImageRecipe {
             vec![]
         };
 
-        if let Some(runtime) = config
-            .build
-            .runtime_image
-            .as_deref()
-            .or(source.map(|_| base))
-        {
+        if source.is_some() {
+            tools.stage(&mut file, "runtime", config.build.runtime_image.as_deref());
+        } else if let Some(runtime) = &config.build.runtime_image {
             file.line(&format!("FROM {runtime} AS runtime"));
         } else {
             runtime::finish(&mut file, self.runtime);
@@ -320,12 +310,16 @@ impl ImageRecipe {
                 javascript::Stage::Runtime {
                     installing: !activation.is_empty(),
                 },
-            );
+            )?;
         }
         if let Some(setup) = &config.build.runtime_setup {
             file.run(&["sh", "-ec", setup]);
         }
         if let Some(js) = source {
+            if config.build.runtime_image.is_some() {
+                // Fail the build if the base lacks libraries for this target.
+                file.run(&[self.runtime.id(), "--version"]);
+            }
             js.copy_source(&mut file, config, &directory, !activation.is_empty());
         } else {
             file.line("COPY --from=build /out/ /app/");
@@ -345,7 +339,12 @@ impl ImageRecipe {
             "CMD",
             &command.iter().map(String::as_str).collect::<Vec<_>>(),
         );
-        Ok(file.0)
+        let mut rendered = String::new();
+        for stage in file.tools.into_values() {
+            rendered.push_str(&stage);
+        }
+        rendered.push_str(&file.body);
+        Ok(rendered)
     }
 
     fn compiled(
