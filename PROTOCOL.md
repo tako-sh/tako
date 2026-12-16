@@ -9,9 +9,11 @@ Ed25519 SSH, X25519 WireGuard, X-Wing encryption, and ML-DSA-65 signing keys.
 Application signatures require both Ed25519 and ML-DSA-65 over a versioned,
 namespace-bound transcript. Secret-key envelopes use version 0 HPKE X-Wing /
 HKDF-SHA256 / AES-256-GCM, with the existing scope context as authenticated data.
-CI identity exports use `tako-identity-v0-` followed by unpadded base64url of
-Zstandard-compressed JSON. The 48 KiB encoded limit and independent decompression
-bound preserve the complete keys/profile without unbounded expansion.
+CI identity exports use `tako-identity-v0-` followed by Z85 of a streaming
+Zstandard-compressed JSON payload whose canonical base64 runs are packed as raw
+bytes. Unreferenced revoked leaf records are omitted before serialization. The
+48 KiB encoded limit and independent decompression bound preserve the keys and
+active profile without unbounded expansion.
 Native management requires pinned ML-DSA-65 certificates and TLS 1.3 with
 X25519MLKEM768 and 256-bit traffic ciphers. Classical-only peers fail closed.
 See [Post-quantum security](POST_QUANTUM.md) for native transport and release verification.
