@@ -98,12 +98,54 @@ impl TakoProxy {
     }
 }
 
+// Cold starts resolve the image and installation from the retained release.
+// Create that release before timing the first request, as a deploy would.
+fn installed_config(data: &std::path::Path, image: String, sdk: std::path::PathBuf) -> AppConfig {
+    let mut config = AppConfig {
+        name: "bench".into(),
+        version: "benchmark".into(),
+        http_generation: "proxybench".into(),
+        min_instances: 0,
+        max_instances: 1,
+        sdk_socket_dir: Some(sdk),
+        env_vars: [("GOMAXPROCS".to_string(), "1".to_string())].into(),
+        ..Default::default()
+    };
+    config.path = crate::release::release_app_path(data, &config);
+    std::fs::create_dir_all(&config.path).unwrap();
+    let manifest = serde_json::json!({
+        "protocol_version": tako_core::PROTOCOL_VERSION,
+        "release_kind": "container",
+        "app_name": config.name,
+        "version": config.version,
+        "container_image_id": image,
+        "idle_timeout": config.idle_timeout.as_secs(),
+    });
+    std::fs::write(config.path.join("app.json"), manifest.to_string()).unwrap();
+    config.launch = crate::instances::AppLaunch::Container { image, port: 3000 };
+    config
+}
+
+#[test]
+fn installed_proxy_retains_the_imported_image_for_cold_starts() {
+    let data = tempfile::tempdir().unwrap();
+    let image = format!("sha256:{}", "a".repeat(64));
+    let config = installed_config(data.path(), image.clone(), data.path().join("sdk"));
+    let root =
+        crate::release::app_release_root(data.path(), &config.deployment_id(), &config.version);
+    let manifest = crate::app_command::load_release_manifest(&root).unwrap();
+    assert_eq!(
+        crate::container_runtime::release_image(&manifest).unwrap(),
+        image
+    );
+}
+
 // A separate process per block lets Pingora own its server threads and
 // signals. Unlike serve(), use the regular TCP upstream and cold-start path.
 #[test]
 #[ignore = "dedicated disposable host with installed rootless services"]
 fn installed_proxy() {
-    use crate::instances::{AppLaunch, InstanceEvent};
+    use crate::instances::InstanceEvent;
     use std::{env, fs, path::PathBuf, sync::OnceLock, time::Instant};
     use tako_oci::client;
 
@@ -136,18 +178,7 @@ fn installed_proxy() {
     let mut events = manager.take_event_receiver().unwrap();
     let app = {
         let _runtime = rt.enter();
-        manager.register_app(AppConfig {
-            name: "bench".into(),
-            version: "benchmark".into(),
-            http_generation: "proxybench".into(),
-            path: data,
-            min_instances: 0,
-            max_instances: 1,
-            launch: AppLaunch::Container { image, port: 3000 },
-            sdk_socket_dir: Some(sdk),
-            env_vars: [("GOMAXPROCS".to_string(), "1".to_string())].into(),
-            ..Default::default()
-        })
+        manager.register_app(installed_config(&data, image, sdk))
     };
     let mut routes = RouteTable::default();
     routes.set_app_routes(app.name(), vec!["bench.localhost".into()]);
