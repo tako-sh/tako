@@ -1136,7 +1136,7 @@ run_compose_lifecycle_checks() {
     sleep 0.25
   done
   if (( candidate_seen != 1 )); then echo "No pending Compose candidate appeared" >&2; return 1; fi
-  lifecycle_host "$server_host" crash
+  lifecycle_host "$server_host" interrupt-rollout
   if wait "$deployment_pid"; then echo "Interrupted deployment unexpectedly succeeded" >&2; return 1; fi
   wait_tako_management_http "$server_host"
   compose_assert_redis_unchanged
@@ -1208,7 +1208,7 @@ run_archive_rollback_checks() {
 run_compose_sdk_checks() {
   local server_host=$1 route_host=$2 first_release=$3
   local body="$TMP_ROOT/compose-sdk-body.json" headers="$TMP_ROOT/compose-sdk-headers"
-  local web_id worker_id redis_id nginx_id marker status
+  local web_id worker_id redis_id nginx_id marker status data volume
   echo "Checking Compose SDK services on $server_host"
   sdk_container_ids() {
     ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl list" | jq -r --arg service "$1" \
@@ -1224,8 +1224,8 @@ run_compose_sdk_checks() {
   }
   sdk_assert_data() {
     sdk_get /data
-    if ! jq -e --arg marker "$marker" '.value == $marker' "$body" >/dev/null; then
-      echo "tako.dataDir did not keep its contents:" >&2
+    if ! jq -e --argjson expected "$data" '. == $expected' "$body" >/dev/null; then
+      echo "tako.dataDir changed contents or ownership" >&2
       cat "$body" >&2
       return 1
     fi
@@ -1272,7 +1272,9 @@ run_compose_sdk_checks() {
 
   marker="data-$(date +%s%N)"
   post_route_json "$server_host" "$route_host" /data "{\"value\":\"$marker\"}" "Data directory write"
-  sdk_assert_data
+  sdk_get /data
+  data=$(jq -ce --arg marker "$marker" 'select(.value == $marker and (.uid|type) == "number" and (.gid|type) == "number")' "$body")
+  volume=$(lifecycle_host "$server_host" snapshot compose | jq -ce '.redis.volume | select(.starts | length == 1)')
 
   # A deploy replaces SDK services and keeps the data directory.
   echo "// redeploy $(date +%s%N)" >> "$PROJECT_DIR/index.ts"
@@ -1280,7 +1282,9 @@ run_compose_sdk_checks() {
   sdk_assert_data
   run_channels_workflows_checks "$server_host" "$route_host"
 
+  [[ $(lifecycle_host "$server_host" snapshot compose | jq -c .redis.volume) == "$volume" ]]
   run_lifecycle_checks "$server_host" "$route_host" compose
+  volume=$(lifecycle_host "$server_host" snapshot compose | jq -ce .redis.volume)
   run_universal_http_checks "$server_host" "$route_host" /opt/tako
   sdk_assert_data
 
@@ -1305,6 +1309,32 @@ run_compose_sdk_checks() {
   jq -e --arg build "$first_release" '.build == $build' "$body" >/dev/null
   sdk_assert_data
   run_channels_workflows_checks "$server_host" "$route_host"
+  [[ $(lifecycle_host "$server_host" snapshot compose | jq -c .redis.volume) == "$volume" ]]
+
+  # Deploy an independent project with the same service and volume names.
+  # Copy only build inputs so no state or credentials travel with it.
+  local peer="$TMP_ROOT/peer-$server_host" peer_route="peer.$route_host"
+  mkdir "$peer"
+  cp -R "$PROJECT_DIR"/{Dockerfile,compose.yaml,index.ts,isolation.ts,nginx,package.json,src,tako-sdk.tgz,tako.toml} "$peer/"
+  sed -i 's/^name = "compose-sdk"$/name = "compose-peer"/' "$peer/tako.toml"
+  sed -i "s/compose-sdk.example.com/$peer_route/g" "$peer/compose.yaml"
+  printf '%s' 'peer-only' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$peer/tako.toml" secret set PEER_FIXTURE_SECRET --env production
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$peer/tako.toml" deploy --env production --yes
+  lifecycle_host "$server_host" isolation
+  sdk_get /secret
+  jq -e '.has_secret and .has_peer_secret == false' "$body" >/dev/null
+  sdk_assert_data
+  route_host=$peer_route
+  sdk_get /secret
+  jq -e '.has_peer_secret and .has_secret == false' "$body" >/dev/null
+  sdk_get /data
+  jq -e 'has("value") and .value == null' "$body" >/dev/null
+  post_route_json "$server_host" "$route_host" /data '{"value":"peer-only"}' "Peer data write"
+  sdk_get /data
+  jq -e '.value == "peer-only"' "$body" >/dev/null
+  route_host=$2
+  sdk_assert_data
+  echo "Verified private endpoints, secrets and volumes across two Compose projects"
 }
 
 run_universal_http_checks() {

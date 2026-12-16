@@ -26,9 +26,20 @@ check_worker() {
     jq -e --arg nonce "$nonce" '.delivered == $nonce' >/dev/null
 }
 
+read_marker() {
+  curl --fail --show-error --silent --max-time 10 "$url/data" |
+    jq -ceS --arg marker "$marker" 'select(.value == $marker and (.uid|type) == "number" and (.gid|type) == "number")'
+}
+
 boot=$(remote cat /proc/sys/kernel/random/boot_id)
 [[ "$boot" =~ ^[0-9a-f-]{36}$ ]]
 check_worker
+if [[ "$kind" == compose ]]; then
+  marker="reboot-$boot"
+  curl --fail --show-error --silent --max-time 10 -H 'Content-Type: application/json' \
+    --data "{\"value\":\"$marker\"}" "$url/data" >/dev/null
+  data=$(read_marker)
+fi
 before=$(snapshot)
 echo "Baseline verified for $boot. Reboot the disposable VM now. Waiting up to five minutes."
 deadline=$((SECONDS + 300))
@@ -39,8 +50,10 @@ while (( SECONDS < deadline )); do
   remote 'systemctl is-active --quiet tako-server.service' || continue
   check_worker || continue
   after=$(snapshot) || continue
-  jq -e --argjson before "$before" 'to_entries | all(.value.started != $before[.key].started)' \
-    <<<"$after" >/dev/null
+  jq -e --argjson before "$before" -f "$root/verify-recovery.jq" <<<"$after" >/dev/null
+  if [[ "$kind" == compose ]]; then
+    [[ $(read_marker) == "$data" ]] || { echo "SDK data or ownership changed" >&2; exit 1; }
+  fi
   echo "Verified new host boot $current, restored $kind processes and completed a fresh workflow."
   exit 0
 done
