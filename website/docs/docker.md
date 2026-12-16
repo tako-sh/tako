@@ -28,7 +28,7 @@ tako logs --env production --days 1 --json
 
 The rootless runtime needs at least 65,536 subordinate UIDs and 65,536 subordinate GIDs in non-overlapping ranges for the `tako` service account. The installer allocates ranges for a newly created account when the host supports it. On a host with an existing account, verify its ranges with `getsubids tako` and `getsubids -g tako`.
 
-The server verifies the bundled image and imports it into its private image store. Tako uses crun to start the default command and probes the app before routing traffic. If the image is pruned while the app is stopped or scaled to zero, the next start restores it from the [retained image layers](/deployment/#retained-image-layers). The server publishes a private loopback port to container port `3000`; Tako's proxy handles public TLS and routing. See [Deployment](/deployment/#rolling-updates) for rollout behavior.
+The server verifies the bundled image and imports it into its private image store. Tako uses tako-run to start the default command and probes the app before routing traffic. If the image is pruned while the app is stopped or scaled to zero, the next start restores it from the [retained image layers](/deployment/#retained-image-layers). The server publishes a private loopback port to container port `3000`; Tako's proxy handles public TLS and routing. See [Deployment](/deployment/#rolling-updates) for rollout behavior.
 
 ## Runtime contract
 
@@ -83,4 +83,4 @@ Pulled images receive a release-specific local tag so rollback uses the prepared
 
 After a deployment, request the real hostname, test an application route, and inspect finite logs. Confirm that the image's SDK handles health checks and private values, and check persistence separately from container lifetime. See [container troubleshooting](/troubleshooting/#container-release-does-not-start).
 
-Shared files use `/tako/shared-data` and `TAKO_SHARED_DATA_DIR`. Tako does not back up this directory. For managed data mounts, crun preserves the service account's supplementary groups. Files must grant group write access when other app identities need to write them.
+Shared files use `/tako/shared-data` and `TAKO_SHARED_DATA_DIR`. Tako does not back up this directory. For managed data mounts, tako-run preserves the service account's supplementary groups. Files must grant group write access when other app identities need to write them.

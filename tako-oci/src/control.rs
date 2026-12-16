@@ -6,6 +6,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     let (command, args) = args.split_first().ok_or("Missing runtime operation")?;
     match (command.as_str(), args) {
         ("check", []) => client::check_runtime().await?,
+        ("backend", []) => println!("{}", client::runtime_backend().await?),
         ("list", []) => println!("{}", serde_json::Value::Array(client::list(&[]).await?)),
         ("inspect", [id]) => {
             let value = client::inspect(id).await?;

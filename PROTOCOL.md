@@ -68,7 +68,10 @@ and `container_image` (a registry reference). A `compose` release carries
 image references. The runtime model rejects build directives, bind mounts,
 external environment files and file-based configs or secrets. The server runs
 the supported service model through the [Tako OCI service](RUNTIME.md).
-The service invokes crun directly for each container. All builds run on the
+The service pins each task to the runtime that prepared it. The private
+`RuntimeBackend` request reports the selection for new tasks. The installer
+uses it to detect a controller that predates tako-run and restart only that
+controller. Existing crun bundles continue to use crun. All builds run on the
 client or in CI. No container engine or build toolchain is needed on the server.
 
 The local control protocol uses one length-prefixed JSON request per Unix

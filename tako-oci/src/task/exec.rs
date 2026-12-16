@@ -88,27 +88,48 @@ impl Task {
         if !live.process.running()? {
             return Err(Error::other("task exited"));
         }
-        let mut config: serde_json::Value =
-            serde_json::from_slice(&fs::read(task.bundle.join("config.json"))?)?;
-        let spec = config["process"]
-            .as_object_mut()
-            .ok_or(Error::other("missing task process"))?;
-        spec.insert("args".into(), serde_json::to_value(args)?);
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let dir = tempfile::Builder::new()
             .prefix(".exec-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(&task.bundle)?;
         let process = dir.path().join("process.json");
         let pid = dir.path().join("pid");
-        let mut file = fs::File::create_new(&process)?;
-        serde_json::to_writer(&mut file, spec)?;
+        let mut file = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&process)?;
+        let mut command = if super::runtime::native(&task.bundle)? {
+            serde_json::to_writer(&mut file, args)?;
+            let mut cmd = super::runtime::command()?;
+            cmd.arg("task-exec")
+                .arg(&task.id)
+                .arg(live.process.pid.to_string())
+                .arg(
+                    dir.path()
+                        .file_name()
+                        .ok_or(Error::other("invalid exec path"))?,
+                );
+            cmd
+        } else {
+            let mut config: serde_json::Value =
+                serde_json::from_slice(&fs::read(task.bundle.join("config.json"))?)?;
+            let spec = config["process"]
+                .as_object_mut()
+                .ok_or(Error::other("missing task process"))?;
+            spec.insert("args".into(), serde_json::to_value(args)?);
+            serde_json::to_writer(&mut file, spec)?;
+            let mut cmd = task.runtime();
+            cmd.args(["exec", "--pid-file"])
+                .arg(&pid)
+                .arg("--process")
+                .arg(process)
+                .arg(&task.id);
+            cmd
+        };
         drop(file);
-        let child = task
-            .runtime()
-            .args(["exec", "--pid-file"])
-            .arg(&pid)
-            .arg("--process")
-            .arg(process)
-            .arg(&task.id)
+        let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

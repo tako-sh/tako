@@ -27,7 +27,7 @@ Repository scripts used by installers, CI checks, and local development workflow
   - Enrolls `TAKO_SSH_PUBKEY` for both `tako` SSH login and signed remote management.
   - Existing operator SSH and management keys are retained. A new key is installed only when explicitly supplied.
   - Installs a systemd unit with `Type=notify`, `ExecReload=/bin/kill -HUP $MAINPID`, high file-descriptor limits, and capability bounding for bind, app-user switching, and app-process stop capabilities.
-  - Installs crun, Netavark, Aardvark DNS, slirp4netns, Bubblewrap, Skopeo and the UID mapping helpers. The release includes the pinned umoci unpacker. The service account's three independent user units maintain the namespaces, network broker and runtime.
+  - Installs crun, Netavark, Aardvark DNS, slirp4netns, Bubblewrap, Skopeo and the UID mapping helpers. The signed release includes the default tako-run launcher and the pinned umoci unpacker. Keep crun installed for existing tasks and rollback. The service account's three independent user units maintain the namespaces, network broker and runtime.
 - `migrate-podman-volumes.py` checks and copies legacy named volumes during an [offline cutover](MIGRATION.md).
 - `check_critical_coverage.sh`: coverage gate for selected critical source files.
 

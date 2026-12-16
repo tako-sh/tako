@@ -4,13 +4,16 @@ Research snapshot for [PR #291](https://github.com/tako-sh/tako/pull/291), 12 De
 Versions below are upstream releases checked on that date. Benchmark results
 and the versions actually tested belong in [BENCHMARKS.md](BENCHMARKS.md).
 
-**Tako uses direct crun for production.** The [service renderer](tako-compose/src/service.rs)
+**The original migration used direct crun.** The [service renderer](tako-compose/src/service.rs)
 and [supervisor](tako-oci/src/daemon.rs) serve standalone applications and
 Compose projects. A single detached invocation avoids the former engine's
 create, start and observer processes. Foreground jobs retain a separate exit
 recorder. See [production operation](RUNTIME.md) for the resulting design.
 
-The following comparison records the alternatives considered before cutover.
+The later [Rust launcher study](benchmarks/runtime/launcher/README.md)
+compares a single-purpose launcher with crun. The resulting
+[tako-run runtime](tako-run/README.md) is now the installed default. The following comparison records
+the alternatives considered before cutover.
 
 ## Options
 

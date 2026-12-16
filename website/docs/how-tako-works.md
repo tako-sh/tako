@@ -38,7 +38,7 @@ Deploys build locally and roll out on every mapped server:
 7. Roll new instances into traffic and drain old instances.
 8. Finalize `current` and prune old or excess releases.
 
-Tako's rootless OCI service starts standalone containers and Compose services through crun. The proxy routes requests through private loopback ports. The runtime and network services run separately from the proxy, so a proxy reload can reconnect to healthy containers.
+Tako's rootless OCI service starts standalone containers and Compose services through tako-run. The proxy routes requests through private loopback ports. The runtime and network services run separately from the proxy, so a proxy reload can reconnect to healthy containers.
 
 ## Runtime Model
 

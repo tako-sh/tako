@@ -8,8 +8,9 @@ use tokio::{
 
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Request {
-    // Readiness must include support for the typed create request.
-    CheckService,
+    // An older controller must fail the installer probe so the new
+    // supervisor can adopt its bundles before admitting native tasks.
+    RuntimeBackend,
     Create(Box<crate::service::Service>),
     Start(String),
     Wait(String),

@@ -1,10 +1,16 @@
-name: Runtime benchmark
+name: Tako runtime
 
 on:
   workflow_dispatch:
   pull_request:
     paths:
       - benchmarks/runtime/**
+      - tako-run/**
+      - scripts/ci-runtime.sh
+      - scripts/build-tako-run.sh
+      - scripts/server-installer/75-runtime.sh
+      - tako-oci/src/**
+      - tako-oci/tests/**
       - .github/workflows/runtime-benchmark.yml
       - tako-server/src/proxy/server/runtime_benchmark.rs
 
@@ -16,6 +22,104 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  service:
+    name: tako-run / ${{ matrix.arch }} / ${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        profile: [debug, release]
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+          - profile: debug
+            suite: service integration
+          - profile: release
+            suite: installed SDK and proxy
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      TAKO_TELEMETRY: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build the service and runtime
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get install -y --no-install-recommends nasm libseccomp-dev python3-z3 gperf
+          cargo test --manifest-path tako-run/Cargo.toml --release --locked --all-features
+          sh scripts/build-tako-run.sh --message-format=json | /usr/bin/python3 -B tako-run/filter_equivalence.py
+          if [[ '${{ matrix.profile }}' == release ]]; then
+            cargo build --locked --release -p tako-server --bin tako-server
+          else
+            cargo build --locked -p tako-server --bin tako-server
+          fi
+      - name: Verify the default runtime on fresh and upgraded hosts
+        run: |
+          set -euo pipefail
+          export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"
+          export TAKO_DATA_DIR="$TAKO_TEST_RUNTIME_DATA"
+          mkdir -m 700 "$TAKO_DATA_DIR"
+          setup=fresh
+          if [[ '${{ matrix.profile }}' == debug ]]; then setup=legacy-anchor; fi
+          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/${{ matrix.profile }}/tako-server" "$TAKO_DATA_DIR" "$PWD/tako-run/target/release/tako-run" "$setup"
+          export PATH="/usr/local/libexec/tako/userns:$PATH"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          echo "/usr/local/libexec/tako/userns" >> "$GITHUB_PATH"
+          for name in TAKO_TEST_RUNTIME_DATA TAKO_DATA_DIR XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; do
+            echo "$name=${!name}" >> "$GITHUB_ENV"
+          done
+          tako-server runtime-ctl check
+          test "$(tako-server runtime-ctl backend)" = tako-run
+      - name: Compare installed launch and authenticated SDK readiness
+        if: matrix.profile == 'release'
+        run: |
+          set -euo pipefail
+          uname -a
+          crun --version
+          go version
+          sha256sum /usr/local/bin/{tako-server,tako-run} "$(command -v crun)"
+          ulimit -Sn 16384
+          benchmarks/runtime/launcher/installed.sh
+      - name: Exercise startup failure, process limits, cancellation and fast exits
+        if: matrix.profile == 'debug'
+        run: benchmarks/runtime/launcher/soak.sh 1000
+      - name: Exercise workers, jobs, services and exec
+        if: matrix.profile == 'debug'
+        run: |
+          set -euo pipefail
+          cargo test -p tako-compose --locked --test detached --test runtime -- --ignored --test-threads=1
+          pgrep -u "$USER" -x tako-run
+          cargo test -p tako-compose --locked --lib -- --ignored --test-threads=1
+          cargo test -p tako-server --locked --bin tako-server compose_runtime::tests -- --ignored --test-threads=1
+          cargo test -p tako-server --locked --bin tako-server tests::compose_scaling -- --ignored --test-threads=1
+          cargo test -p tako-server --locked --bin tako-server tests::compose_sdk -- --ignored --test-threads=1
+          cargo test -p tako-cli --locked --bin tako-dev-server tests::compose -- --ignored --test-threads=1
+      - name: Stop test services
+        if: always()
+        run: |
+          if [[ -n "${TAKO_TEST_RUNTIME_DATA:-}" ]]; then
+            tako-server runtime-ctl reset
+            systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service
+          fi
+      - name: Keep installed service measurements
+        if: always() && matrix.profile == 'release'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: installed-sdk-${{ matrix.arch }}
+          path: ${{ runner.temp }}/installed-sdk/*.jsonl
+          if-no-files-found: warn
+      - name: Show runtime errors
+        if: failure()
+        run: journalctl --user -u tako-runtime -u tako-runtime-anchor -u tako-runtime-network --no-pager -n 100
+
   launch:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -52,6 +156,20 @@ jobs:
           cargo fmt --check
           cargo test --release --locked
           cargo build --release --locked
+      - name: Check tako-run and recorded samples
+        working-directory: tako-run
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y libseccomp-dev python3-z3
+          cargo fmt --check
+          rustfmt --edition 2024 --check ../benchmarks/runtime/launcher/probe.rs
+          cargo test --release --locked --all-features
+          cargo build --release --locked --message-format=json | /usr/bin/python3 -B filter_equivalence.py
+          cd ../benchmarks/runtime/launcher
+          python3 -B -m unittest test_compare
+          python3 -B ../report.py ../results/launcher-*.jsonl.gz ../results/installed-sdk-*.jsonl.gz
+          python3 -B ../report.py --proxy --bursts 1 ../results/installed-proxy-7f499740-*.jsonl.gz
       - name: Check the rootless environment
         run: |
           set -euo pipefail

@@ -224,13 +224,39 @@ runuser() {
                     self.assertFalse(backup.exists())
                     self.assertFalse(active.exists())
 
+    def test_first_runtime_upgrade_keeps_legacy_bundles_until_commit(self):
+        for action in ('rollback', 'cleanup-upgrade'):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                binary = root / 'usr/local/bin/tako-server'
+                binary.parent.mkdir(parents=True)
+                binary.with_suffix('.prev').write_text('old')
+                helper = binary.with_name('tako-run')
+                marker = root / 'usr/local/libexec/tako/upgrade.prev.crun'
+                marker.parent.mkdir(parents=True)
+                (marker.parent / 'enter-runtime').write_text('old')
+                backup = SOURCE[SOURCE.index('# The previous refresh helper'):SOURCE.index('install_umoci "$arch"')]
+                backup = backup.replace('cd /', 'cd ' + tmp).replace('/usr/local/bin/', tmp + '/usr/local/bin/')
+                subprocess.run(['sh', '-eu'], cwd=root, input='systemctl() { return 1; }\n' + backup,
+                               text=True, check=True, env={'SERVICE_MANAGER': 'systemd'})
+                self.assertTrue(marker.exists())
+                binary.write_text('new')
+                helper.write_text('launcher')
+                script = MAINTENANCE.replace('/usr/local/', tmp + '/usr/local/')
+                script = script.replace('tar -C / ', 'tar -C ' + tmp + ' ').replace('/run/user/', tmp + '/run/user/')
+                subprocess.run(['sh', '-s', '--', action], cwd=root, input='systemctl() { :; }\nid() { echo 990; }\n' + script,
+                               text=True, check=True, timeout=5)
+                self.assertFalse(marker.exists())
+                self.assertEqual(helper.exists(), action == 'cleanup-upgrade')
+                self.assertEqual(binary.read_text(), 'old' if action == 'rollback' else 'new')
+
     def test_rollback_restores_matching_companions_and_units(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             binary = root / 'usr/local/bin/tako-server'
             binary.parent.mkdir(parents=True)
             binary.with_suffix('.prev').write_text('old')
-            paths = ['usr/local/libexec/tako/tako-network-helper',
+            paths = ['usr/local/bin/tako-run', 'usr/local/libexec/tako/tako-network-helper',
                      'usr/local/libexec/tako/enter-runtime', 'usr/local/libexec/tako/umoci',
                      'etc/systemd/system/tako-network-agent.service',
                      'etc/systemd/system/tako-server-standby.service',

@@ -22,6 +22,7 @@ use tokio::{
 
 pub(super) const SOCKET: &str = "listeners.sock";
 const TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_FORWARDS: usize = 1024;
 
 type Reservations = HashMap<[u8; 32], HashMap<u16, TcpListener>>;
 
@@ -37,6 +38,12 @@ fn send(
     let socket = match reserved.entry(slot) {
         std::collections::hash_map::Entry::Vacant(entry) => {
             let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+            // The proxy can release an entire cold-start queue at once.
+            // Linux lets listen() resize a bound listener. The standard
+            // 128-entry backlog otherwise forces TCP retransmission even
+            // when the forwarder still has capacity. Keep admission bounded
+            // separately by the existing per-task semaphore.
+            rustix::net::listen(&socket, MAX_FORWARDS as i32)?;
             socket.set_nonblocking(true)?;
             entry.insert(socket)
         }
@@ -156,7 +163,7 @@ pub(super) type Route = (TcpListener, SocketAddrV4);
 /// address can be reused. Existing requests drain at the proxy before removal.
 pub(super) fn forward(routes: Vec<Route>) -> io::Result<JoinSet<()>> {
     let mut listeners = JoinSet::new();
-    let permits = Arc::new(Semaphore::new(1024));
+    let permits = Arc::new(Semaphore::new(MAX_FORWARDS));
     for (listener, target) in routes {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         let permits = permits.clone();
@@ -226,6 +233,38 @@ mod tests {
         stream.read_exact(&mut response).await.unwrap();
         assert_eq!(&response, b"world");
         listeners.shutdown().await;
+        job.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn published_listener_queues_a_wake_burst_before_accept() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let socket = tokio::net::UnixListener::bind(root.join(SOCKET)).unwrap();
+        let job = tokio::spawn(broker(socket));
+        let task = "d".repeat(64);
+        let listener = reserve(root, &task, 0, 0).unwrap();
+        let address = listener.local_addr().unwrap();
+        // Exceed the standard listener's default backlog while keeping
+        // descriptor use modest on small runners. Linux caps listen() at
+        // somaxconn, including in network namespaces with lower limits.
+        let limit = std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            .unwrap()
+            .trim()
+            .parse::<usize>()
+            .unwrap()
+            .min(256);
+        let mut pending = Vec::new();
+        tokio::time::timeout(TIMEOUT, async {
+            for _ in 0..limit {
+                pending.push(tokio::net::TcpStream::connect(address).await.unwrap());
+            }
+        })
+        .await
+        .expect("published listener dropped queued connections");
+        drop(pending);
+        drop(listener);
+        release(root, &task).unwrap();
         job.abort();
     }
 

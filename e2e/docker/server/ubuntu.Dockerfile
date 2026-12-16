@@ -77,7 +77,7 @@ RUN --mount=type=bind,from=tako_bin,target=/binaries \
   fi; \
   printf '#!/bin/sh\nexit 0\n' > /tmp/tako-server; \
   chmod +x /tmp/tako-server; \
-  tar -cf /tmp/release.tar -C /tmp tako-server -C /binaries tako-network-helper; \
+  tar -cf /tmp/release.tar -C /tmp tako-server -C /binaries tako-network-helper tako-run; \
   zstd -q /tmp/release.tar -o /tmp/tako-server.tar.zst; \
   sha256sum /tmp/tako-server.tar.zst | cut -d' ' -f1 > /tmp/tako-server.tar.zst.sha256; \
   TAKO_SERVER_URL=file:///tmp/tako-server.tar.zst TAKO_RESTART_SERVICE=0 TAKO_SERVER_NAME=e2e \

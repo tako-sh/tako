@@ -201,13 +201,19 @@ case "$action" in
           systemctl try-restart "$unit.service" || failed=1
         fi
       done
+      if [ -f "${backup%.tar}.crun" ]; then
+        # Only retire the first helper after the legacy controller has
+        # returned. Preserve the rollback files if recovery needs a retry.
+        [ "$failed" = 0 ] || exit "$failed"
+        rm -f /usr/local/bin/tako-run "${backup%.tar}.crun"
+      fi
       rm -f "$backup" "$backup.active"
       exit "$failed"
     fi
     exit 0
     ;;
   cleanup-upgrade)
-    rm -f /usr/local/bin/tako-server.prev "$backup" "$backup.active"
+    rm -f /usr/local/bin/tako-server.prev "$backup" "$backup.active" "${backup%.tar}.crun"
     exit 0
     ;;
   configure)
@@ -321,7 +327,7 @@ case "$action" in
     rm -f -- "$tako_socket"
     rmdir -- "$(dirname "$tako_socket")" 2>/dev/null || true
     [ "$action" = implode ] || exit 0
-    rm -f /usr/local/bin/tako-server /usr/local/bin/tako-server.prev /usr/local/bin/tako-provision-app /usr/local/bin/tako-server-service /usr/local/bin/tako-server-install-refresh
+    rm -f /usr/local/bin/tako-server /usr/local/bin/tako-server.prev /usr/local/bin/tako-run /usr/local/bin/tako-provision-app /usr/local/bin/tako-server-service /usr/local/bin/tako-server-install-refresh
     rm -f /etc/sudoers.d/tako /etc/tako/isolation.conf
     rm -rf /usr/local/libexec/tako
     exit 0

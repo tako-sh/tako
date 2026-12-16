@@ -1,4 +1,4 @@
-//! Construct crun bundles from Tako's typed subset of the service renderer.
+//! Construct private task bundles from Tako's typed subset of the service renderer.
 //! No option, annotation, hook or host path passes through to crun verbatim.
 use crate::{
     images::Image,
@@ -12,9 +12,14 @@ mod files;
 pub(crate) mod limits;
 mod parse;
 mod process;
+mod procfs;
 mod seccomp;
 #[cfg(test)]
 mod tests;
+
+pub(crate) fn seccomp_profile() -> Value {
+    seccomp::profile()
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Spec {
@@ -71,24 +76,48 @@ fn config(
     bundle: &Path,
     image: &Image,
     network: &NetworkState,
+    native: bool,
 ) -> Result<Value, String> {
     let hostname = spec.network.hostname.as_deref().unwrap_or(&id[..12]);
     let process = process::process(spec, &image.rootfs, &image.config, hostname)?;
+    let shm = spec
+        .option("shm-size")
+        .map(limits::bytes)
+        .transpose()?
+        .unwrap_or(64 * 1024 * 1024);
+    let custom = files::mounts(spec, bundle, image, network, hostname)?;
+    let resources = limits::resources(spec)?;
+    let readonly = spec.options.contains_key("read-only");
+    let keep_groups = spec.option("group-add") == Some("keep-groups");
+    if native {
+        // Same resolved image account, limits, network and approved mounts as
+        // crun. The Rust helper owns the fixed namespace and device setup.
+        if network.namespace != crate::run_dir().join("networks").join(id).join("netns") {
+            return Err("Unexpected task network namespace".into());
+        }
+        return Ok(json!({
+            "version": 0, "id": id, "hostname": hostname, "process": process,
+            "resources": resources, "keep_groups": keep_groups, "readonly": readonly,
+            "shm": shm, "mounts": custom, "seccomp": seccomp::profile()
+        }));
+    }
+    let mut mounts = files::system_mounts(shm);
+    mounts.extend(custom);
     let mut annotations = BTreeMap::new();
-    if spec.option("group-add") == Some("keep-groups") {
+    if keep_groups {
         // Retain the service's supplementary tako-app GID for managed data.
         annotations.insert("run.oci.keep_original_groups", "1");
     }
     Ok(json!({
         "ociVersion":"1.1.0",
-        "root":{"path":"rootfs","readonly":spec.options.contains_key("read-only")},
+        "root":{"path":"rootfs","readonly":readonly},
         "process":process,
         "annotations":annotations,
         "hostname":hostname,
-        "mounts":files::mounts(spec,bundle,image,network,hostname)?,
+        "mounts":mounts,
         "linux":{
             "cgroupsPath":format!("user.slice:tako:{id}"),
-            "resources":limits::resources(spec)?,
+            "resources":resources,
             // crun is already inside the service's subordinate-ID user
             // namespace. The per-task network is pinned by its manager.
             "namespaces":[{"type":"pid"},{"type":"ipc"},{"type":"uts"},{"type":"mount"},
@@ -97,7 +126,7 @@ fn config(
             "maskedPaths":["/proc/acpi","/proc/asound","/proc/interrupts","/proc/kcore",
                "/proc/keys","/proc/latency_stats","/proc/sched_debug","/proc/scsi",
                "/proc/timer_list","/proc/timer_stats","/sys/firmware","/sys/devices/virtual/powercap"],
-            "readonlyPaths":["/proc/bus","/proc/fs","/proc/irq","/proc/sys","/proc/sysrq-trigger"],
+            "readonlyPaths":procfs::READ_ONLY,
             "seccomp":seccomp::profile()
         }
     }))
@@ -111,11 +140,12 @@ pub fn prepare(
     network: &NetworkState,
 ) -> Result<(), String> {
     files::check_bundle(bundle, id)?;
+    let native = crate::task::use_tako_run()?;
     files::overlay(bundle, id, &image.rootfs)?;
-    let result = config(spec, id, bundle, image, network).and_then(|config| {
+    let result = config(spec, id, bundle, image, network, native).and_then(|config| {
         files::write(
             bundle,
-            "config.json",
+            if native { "run.json" } else { "config.json" },
             &serde_json::to_vec(&config).map_err(|e| e.to_string())?,
             0,
             0,
