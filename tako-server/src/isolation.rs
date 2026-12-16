@@ -376,10 +376,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn app_process_allows_group_writable_shared_sidecars() {
+    fn app_process_sets_shared_data_umask_and_parent_death_signal() {
         let temp = fixture::TestDataDir::new().unwrap();
         let isolation = app_process_isolation(temp.path(), "shared/production").unwrap();
         assert_eq!(isolation.umask, Some(tako_spawn::APP_DATA_UMASK));
+        assert_eq!(isolation.parent_death_signal, Some(libc::SIGTERM));
     }
 
     #[test]

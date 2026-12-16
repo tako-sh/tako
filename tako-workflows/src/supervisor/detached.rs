@@ -1,15 +1,15 @@
 //! A worker owns an OCI runtime replica slot, while the server owns only its observer.
 //! Closing the observer channel is a handoff. Only an explicit drain sends a signal.
 use super::{
-    ChildEntry, Process, State, SupervisorError, WorkerLane, WorkerLogSink, WorkerSpec,
-    WorkerSupervisor,
+    ChildEntry, Process, State, SupervisorError, WorkerCommand, WorkerLane, WorkerLogSink,
+    WorkerSpec, WorkerSupervisor,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tako_compose::Service;
 use tako_compose::detached::{self, Container};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{oneshot, watch};
@@ -53,8 +53,10 @@ impl Generation {
         let fingerprints = spec
             .resolved_lanes()
             .into_iter()
-            .map(|lane| {
-                let command = lane.command.as_ref().unwrap_or(&spec.command);
+            .filter_map(|lane| {
+                let Some(WorkerCommand::Container(service)) = &lane.command else {
+                    return None;
+                };
                 let mut env = spec.effective_env(&lane);
                 // The launch token is deliberately fresh at every preparation. The
                 // bindings, including rotated credentials, must still match exactly.
@@ -68,13 +70,9 @@ impl Generation {
                 }
                 let env = env.into_iter().collect::<BTreeMap<_, _>>();
                 let mut digest = Sha256::new();
-                for arg in command {
-                    let bytes = arg.as_encoded_bytes();
-                    digest.update((bytes.len() as u64).to_be_bytes());
-                    digest.update(bytes);
-                }
+                digest.update(serde_json::to_vec(service.as_ref()).expect("serializable service"));
                 digest.update(serde_json::to_vec(&env).expect("string map"));
-                (lane.name, hex::encode(digest.finalize()))
+                Some((lane.name, hex::encode(digest.finalize())))
             })
             .collect();
         Self {
@@ -101,7 +99,7 @@ fn name(labels: &Labels) -> String {
 impl WorkerSupervisor {
     pub(crate) fn managed(spec: WorkerSpec, directory: &Path, revision: Option<i64>) -> Self {
         let generation = spec
-            .container
+            .detached()
             .then(|| Generation::new(&spec, directory, revision));
         let mut supervisor = Self::new(spec);
         supervisor.generation = generation;
@@ -109,7 +107,7 @@ impl WorkerSupervisor {
     }
 
     pub(crate) fn detach(&self) {
-        if self.spec.container {
+        if self.spec.detached() {
             let mut state = self.state.lock();
             state.shutting_down = true;
             state.children.clear();
@@ -123,9 +121,10 @@ impl WorkerSupervisor {
         let mut state = self.state.lock();
         for container in candidates {
             let slot = self.generation.as_ref().and_then(|generation| {
-                let lane = lanes
-                    .iter()
-                    .find(|lane| Some(&lane.name) == container.labels.get(LANE))?;
+                let lane = lanes.iter().find(|lane| {
+                    matches!(lane.command, Some(WorkerCommand::Container(_)))
+                        && Some(&lane.name) == container.labels.get(LANE)
+                })?;
                 let replica = container.labels.get(REPLICA)?.parse::<u32>().ok()?;
                 if replica >= lane.workers.max(1)
                     || state
@@ -153,7 +152,7 @@ impl WorkerSupervisor {
             }
         }
         drop(state);
-        if !self.spec.container {
+        if !self.spec.detached() {
             return;
         }
         let always_on: Vec<_> = lanes.into_iter().filter(|lane| lane.workers > 0).collect();
@@ -185,15 +184,19 @@ impl WorkerSupervisor {
                 "Container workers require a server generation",
             ))
         })?;
-        let command = lane.command.as_ref().unwrap_or(&self.spec.command);
-        if command.is_empty() {
+        let Some(WorkerCommand::Container(service)) = &lane.command else {
             return Err(SupervisorError::EmptyCommand);
-        }
+        };
+        let labels = generation.labels(&lane.name, replica);
+        let env = self.spec.effective_env(lane);
+        let service = service.clone();
         let worker = Worker::observe(
-            adopted,
-            generation.labels(&lane.name, replica),
-            command.clone(),
-            self.spec.effective_env(lane),
+            async move {
+                match adopted {
+                    Some(id) => Ok(id),
+                    None => launch(&labels, service, env).await,
+                }
+            },
             self.spec.log_sink.clone(),
         );
         state.children.push(ChildEntry {
@@ -229,16 +232,13 @@ impl Worker {
     /// Drain a live worker found on takeover when its workflow store has
     /// not yet recovered. No replacement may be started by this observer.
     pub(crate) fn draining(id: String) -> Self {
-        let worker = Self::observe(Some(id), Labels::new(), vec![], Labels::new(), None);
+        let worker = Self::observe(std::future::ready(Ok(id)), None);
         worker.terminate();
         worker
     }
 
     fn observe(
-        adopted: Option<String>,
-        labels: Labels,
-        command: Vec<OsString>,
-        env: Labels,
+        start: impl Future<Output = Result<String, String>> + Send + 'static,
         sink: Option<WorkerLogSink>,
     ) -> Self {
         let (signal, receiver) = watch::channel(Signal::Observe);
@@ -247,16 +247,13 @@ impl Worker {
             if receiver.has_changed().is_err() {
                 return;
             }
-            let id = match adopted {
-                Some(id) => id,
-                None => match launch(&labels, command, env).await {
-                    Ok(id) => id,
-                    Err(error) => {
-                        tracing::warn!(%error, "Could not start workflow worker");
-                        let _ = exited.send(1);
-                        return;
-                    }
-                },
+            let id = match start.await {
+                Ok(id) => id,
+                Err(error) => {
+                    tracing::warn!(%error, "Could not start workflow worker");
+                    let _ = exited.send(1);
+                    return;
+                }
             };
             if let Some(code) = monitor(id, receiver, sink).await {
                 let _ = exited.send(code);
@@ -286,11 +283,8 @@ impl Worker {
     }
 }
 
-async fn launch(labels: &Labels, command: Vec<OsString>, env: Labels) -> Result<String, String> {
-    // Service::single already declares sh.tako.kind=worker in its create arguments.
-    let mut additional = labels.clone();
-    additional.remove("sh.tako.kind");
-    match detached::start(&command, &env, &name(labels), &additional).await {
+async fn launch(labels: &Labels, service: Arc<Service>, env: Labels) -> Result<String, String> {
+    match detached::start((*service).clone(), &env, &name(labels), labels).await {
         Ok(id) => Ok(id),
         Err(error) => {
             // A predecessor can finish creating the same slot after our scan.

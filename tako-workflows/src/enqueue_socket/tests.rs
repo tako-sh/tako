@@ -994,18 +994,23 @@ async fn on_enqueue_fires_for_signal_with_waiters_only() {
     });
     let handle = spawn(&sock, lookup, None, None, None).unwrap();
 
-    // Signal with no waiters → should NOT fire on_enqueue.
-    let stream = UnixStream::connect(&sock).await.unwrap();
-    let (_r, mut w) = stream.into_split();
-    let cmd = Command::Signal {
-        app: "a".into(),
-        event_name: "noop".into(),
-        payload: serde_json::json!({}),
-        run_id: None,
+    // The handler invokes on_enqueue before replying. Wait for that
+    // acknowledgment even when there should be no callback.
+    let (reader, mut writer) = UnixStream::connect(&sock).await.unwrap().into_split();
+    let mut reader = BufReader::new(reader);
+    let mut signal = async |event: &str, expected: usize| {
+        let cmd = Command::Signal {
+            app: "a".into(),
+            event_name: event.into(),
+            payload: serde_json::json!({"x": 1}),
+            run_id: None,
+        };
+        write_json_line(&mut writer, &cmd).await.unwrap();
+        let reply: serde_json::Value = read_json_line(&mut reader).await.unwrap().unwrap();
+        assert_eq!(reply["data"]["woken"], expected, "{reply}");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), expected);
     };
-    write_json_line(&mut w, &cmd).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    signal("noop", 0).await;
 
     // Now seed a waiter and signal again — should fire.
     let r = blocking(|| {
@@ -1015,17 +1020,7 @@ async fn on_enqueue_fires_for_signal_with_waiters_only() {
     let _ = blocking(|| db.claim("w1", &["w".into()], 30_000).unwrap());
     blocking(|| db.wait_for_event(&r.id, "w1", "step", "evt", None).unwrap());
 
-    let stream = UnixStream::connect(&sock).await.unwrap();
-    let (_r, mut w) = stream.into_split();
-    let cmd = Command::Signal {
-        app: "a".into(),
-        event_name: "evt".into(),
-        payload: serde_json::json!({"x": 1}),
-        run_id: None,
-    };
-    write_json_line(&mut w, &cmd).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    signal("evt", 1).await;
 
     handle.shutdown().await;
 }
@@ -1397,10 +1392,9 @@ fn assert_remote_reclaim_recovers_budget(
     assert!(claim().is_none());
 }
 
-/// Operator commands belong to the management path. An app process may not
-/// list, show, retry, or cancel runs, neither its own nor another app's.
+/// Even an authenticated app may not issue management commands.
 #[test]
-fn operator_workflow_commands_are_rejected_on_the_internal_socket() {
+fn management_commands_are_rejected_on_the_internal_socket() {
     let (db, _db_store) = store();
     let id = db
         .enqueue("work", &serde_json::json!({}), &EnqueueOpts::default())
@@ -1415,6 +1409,17 @@ fn operator_workflow_commands_are_rejected_on_the_internal_socket() {
     });
     for app in ["app", "other"] {
         for cmd in [
+            Command::Stop {
+                app: app.into(),
+                service: Some("web".into()),
+            },
+            Command::MigrateDatabase {
+                name: "orders".into(),
+                owner: "shop".into(),
+                migrations: vec![],
+                dry_run: false,
+                app: (app == "app").then(|| app.to_string()),
+            },
             Command::ListWorkflowRuns {
                 app: app.into(),
                 status: None,

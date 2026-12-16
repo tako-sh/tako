@@ -11,7 +11,6 @@ test "$(id -u "$TAKO_USER")" -gt 0
 test -x "$2"
 . scripts/server-installer/50-dependencies.sh
 . scripts/server-installer/75-runtime.sh
-need_cmd() { command -v "$1" >/dev/null 2>&1; }
 apt-get update -qq
 apt-get install -y --no-install-recommends iproute2 nftables
 install_oci_runtime

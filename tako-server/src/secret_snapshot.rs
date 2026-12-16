@@ -257,7 +257,7 @@ async fn read(
     scope: &tako_network::AppEnv,
     published: &[PublishedVersion],
 ) -> Result<ScopeSecrets, String> {
-    #[cfg(any(debug_assertions, test))]
+    #[cfg(test)]
     if let Some(snapshot) = test_file::read(data_dir, scope)? {
         return Ok(snapshot);
     }
@@ -284,10 +284,8 @@ async fn read_native(
     Err("Reading an app environment's secrets requires a Linux server.".to_string())
 }
 
-/// Debug builds only: tests that run without a network agent put an app
-/// environment's values in `<data dir>/test-secrets.json`, keyed by app ID.
-/// Release builds never read this file.
-#[cfg(any(debug_assertions, test))]
+/// In-process test fixture for servers running without a network agent.
+#[cfg(test)]
 pub(crate) mod test_file {
     use super::*;
     use serde::Serialize;
@@ -307,7 +305,6 @@ pub(crate) mod test_file {
     }
 
     /// The digest servers report for `scope` read from the test file.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn digest(scope: &TestScope) -> String {
         use sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(
@@ -316,7 +313,6 @@ pub(crate) mod test_file {
     }
 
     /// Write one app environment's values and return its digest.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn pin(data_dir: &Path, app_id: &str, scope: TestScope) -> String {
         let path = data_dir.join(NAME);
         let mut scopes: BTreeMap<String, TestScope> = std::fs::read(&path)
@@ -329,7 +325,6 @@ pub(crate) mod test_file {
         digest
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn write(data_dir: &Path, scopes: &BTreeMap<String, TestScope>) {
         std::fs::write(
             data_dir.join(NAME),

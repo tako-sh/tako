@@ -7,6 +7,8 @@ import { generateNetworkTypes } from "../../src/network/generate";
 import { discoverChannels } from "../../src/channels/discovery";
 import { discoverWorkflows } from "../../src/workflows/discovery";
 
+// Each contract generation builds a TypeScript program from the fixture.
+const compilerTimeout = 30_000;
 const temps: string[] = [];
 
 test("local-only channel names do not block exports and raw channel definitions retain params", async () => {
@@ -34,7 +36,7 @@ test("local-only channel names do not block exports and raw channel definitions 
     type: "object",
     required: ["jobId"],
   });
-});
+}, compilerTimeout);
 afterEach(async () => {
   for (const dir of temps.splice(0)) await rm(dir, { recursive: true, force: true });
 });
@@ -130,7 +132,7 @@ channel("notifications.progress", { jobId: "j1" }).publish({ type: "update", dat
       .getPreEmitDiagnostics(program)
       .map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")),
   ).toEqual([]);
-}, 30_000);
+}, compilerTimeout);
 
 test("runtime discovery skips declaration files, including consumer-only directories", async () => {
   const dir = await project();
@@ -144,7 +146,7 @@ test("runtime discovery skips declaration files, including consumer-only directo
   expect(
     (await generateNetworkTypes(join(dir, "src"), join(dir, "src"), "web")).contracts,
   ).toContain("export {};");
-});
+}, compilerTimeout);
 
 test("rejects wrong primitive kinds and duplicate external addresses", async () => {
   const dir = await project();
@@ -163,7 +165,7 @@ test("rejects wrong primitive kinds and duplicate external addresses", async () 
   await expect(generateNetworkTypes(join(dir, "src"), join(dir, "src"), "web")).rejects.toThrow(
     "duplicate network address",
   );
-});
+}, compilerTimeout);
 
 test("raw workflow definitions export payloads and results alongside root declarations", async () => {
   const dir = await project();
@@ -176,7 +178,7 @@ test("raw workflow definitions export payloads and results alongside root declar
   expect(generated.contracts).toContain("`user_${string}`");
   expect(generated.contracts).toContain('"ok": boolean');
   expect(generated.declarations).toContain('import("./tako.exports").LookupWorkflow');
-});
+}, compilerTimeout);
 
 test("first generation follows result types through local and imported network calls", async () => {
   const dir = await project();
@@ -196,4 +198,4 @@ test("first generation follows result types through local and imported network c
   expect(generated.contracts).toContain('"messageId": string');
   expect(generated.contracts).not.toContain("result: unknown");
   expect(generated.contracts).toContain("ForwardHandler");
-});
+}, compilerTimeout);

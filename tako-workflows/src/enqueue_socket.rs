@@ -456,9 +456,6 @@ async fn run(
     }
 }
 
-/// Extract the app from any command the internal socket accepts. Returns
-/// None for commands that don't carry an app (none currently — every
-/// supported command carries it).
 fn authorize_peer(
     peer_auth: Option<&PeerAuthFn>,
     peer_uid: Option<u32>,
@@ -471,30 +468,6 @@ fn authorize_peer(
         return Err("missing peer credentials".to_string());
     };
     auth(app, uid)
-}
-
-fn command_app(cmd: &Command) -> Option<&str> {
-    match cmd {
-        Command::EnqueueRun { app, .. }
-        | Command::GetRunResult { app, .. }
-        | Command::RegisterSchedules { app, .. }
-        | Command::ClaimRun { app, .. }
-        | Command::HeartbeatRun { app, .. }
-        | Command::SaveStep { app, .. }
-        | Command::CompleteRun { app, .. }
-        | Command::CancelRun { app, .. }
-        | Command::FailRun { app, .. }
-        | Command::DeferRun { app, .. }
-        | Command::WaitForEvent { app, .. }
-        | Command::WaitForRun { app, .. }
-        | Command::Signal { app, .. }
-        | Command::ChannelPublish { app, .. }
-        | Command::ChannelClose { app, .. }
-        | Command::Cache { app, .. }
-        | Command::Kv { app, .. }
-        | Command::NetworkCall { app, .. } => Some(app),
-        _ => None,
-    }
 }
 
 fn write_channel(
@@ -524,9 +497,20 @@ fn handle_command(
     kv: Option<&KvFn>,
     cmd: Command,
 ) -> Response {
-    let app = match command_app(&cmd) {
-        Some(app) => app.to_string(),
-        None => {
+    use tako_core::CommandClass;
+    let app = match cmd.class() {
+        CommandClass::InternalWorker { app }
+        | CommandClass::Application {
+            app,
+            allow_internal: true,
+        } => app.to_string(),
+        CommandClass::AuthenticatedProbe
+        | CommandClass::DeploymentPreflight
+        | CommandClass::ServerAdmin
+        | CommandClass::Application {
+            allow_internal: false,
+            ..
+        } => {
             return Response::coded_error(
                 ErrorCode::InvalidRequest,
                 format!(
@@ -829,7 +813,7 @@ fn handle_command(
             }
             Err(e) => e.into_socket_error("signal").into(),
         },
-        _ => unreachable!("command_app already filtered"),
+        _ => unreachable!("only internal commands reach worker dispatch"),
     }
 }
 

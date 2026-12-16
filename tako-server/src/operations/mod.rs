@@ -8,7 +8,7 @@ pub(crate) enum Caller {
 mod compose;
 mod deploy;
 mod dispatch;
-pub(crate) use dispatch::command_is_read_only;
+pub(crate) use dispatch::{ManagementLock, command_policy};
 mod drain;
 mod lifecycle;
 pub(crate) mod logs;

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 pub mod client;
 #[cfg(target_os = "linux")]
 mod daemon;
+pub mod service;
 #[cfg(target_os = "linux")]
 pub use daemon::serve;
 #[cfg(target_os = "linux")]

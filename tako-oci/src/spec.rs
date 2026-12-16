@@ -16,8 +16,6 @@ mod seccomp;
 #[cfg(test)]
 mod tests;
 
-pub use parse::parse;
-
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Spec {
     pub name: String,

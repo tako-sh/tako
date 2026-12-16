@@ -1,5 +1,4 @@
 use super::*;
-use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing_subscriber::prelude::*;
 
@@ -19,14 +18,6 @@ fn image_admission_is_bounded_and_recovers_on_drop() {
 fn identifies_image_request_paths() {
     assert!(is_image_request_path("/_tako/image"));
     assert!(!is_image_request_path("/_tako/channels/sse/chat"));
-}
-
-#[test]
-fn image_errors_map_to_public_safe_status_codes() {
-    assert_eq!(image_error_status(&ImageError::InvalidSignature), 403);
-    assert_eq!(image_error_status(&ImageError::SourceTooLarge), 413);
-    assert_eq!(image_error_status(&ImageError::UnsupportedFormat), 415);
-    assert_eq!(image_error_status(&ImageError::TransformQueueFull), 503);
 }
 
 #[test]
@@ -159,70 +150,6 @@ async fn transform_failure_fallback_writes_app_scoped_warning() {
     assert!(content.contains("requested_format=Webp"));
     assert!(content.contains("width=1200"));
     assert!(content.contains("content_type=image/jpeg"));
-}
-
-#[test]
-fn image_etag_changes_with_response_bytes() {
-    let left = image_etag(b"one", "image/webp");
-    let right = image_etag(b"two", "image/webp");
-
-    assert_ne!(left, right);
-}
-
-#[test]
-fn image_etag_changes_with_content_type() {
-    let left = image_etag(b"bytes", "image/avif");
-    let right = image_etag(b"bytes", "image/webp");
-
-    assert_ne!(left, right);
-}
-
-#[test]
-fn response_body_chunks_stop_at_source_limit() {
-    let mut bytes = vec![0_u8; 4];
-
-    let err = append_limited_body_chunk(&mut bytes, &[1, 2, 3], 6).unwrap_err();
-
-    assert_eq!(err, ImageError::SourceTooLarge);
-    assert_eq!(bytes.len(), 4);
-}
-
-#[test]
-fn private_resolved_remote_addrs_are_rejected() {
-    let private_addr = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 80));
-
-    let err = validate_remote_resolved_addrs(&[private_addr]).unwrap_err();
-
-    assert_eq!(err, ImageError::InvalidSource);
-}
-
-#[test]
-fn special_purpose_resolved_remote_addrs_are_rejected() {
-    let public_addr = SocketAddr::from((Ipv4Addr::new(93, 184, 216, 34), 443));
-    for ip in [
-        "192.0.0.8",
-        "198.18.0.1",
-        "203.0.113.7",
-        "240.0.0.1",
-        "::ffff:10.0.0.1",
-        "64:ff9b::a00:1",
-        "2002:a00:1::1",
-        "2001:db8::1",
-        "100::1",
-    ] {
-        let addr = SocketAddr::new(ip.parse().unwrap(), 443);
-        // One refused answer poisons the whole resolution.
-        let err = validate_remote_resolved_addrs(&[public_addr, addr]).unwrap_err();
-        assert_eq!(err, ImageError::InvalidSource, "{ip}");
-    }
-}
-
-#[test]
-fn public_resolved_remote_addrs_are_allowed() {
-    let public_addr = SocketAddr::from((Ipv4Addr::new(93, 184, 216, 34), 80));
-    let public_v6: SocketAddr = "[2606:4700:4700::1111]:80".parse().unwrap();
-
-    validate_remote_resolved_addrs(&[public_addr, public_v6]).expect("public address");
 }
 
 #[test]

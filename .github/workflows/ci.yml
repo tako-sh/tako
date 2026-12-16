@@ -178,6 +178,7 @@ jobs:
       - name: Run workspace tests
         run: |
           cargo test --workspace --locked --lib --bins
+          cargo test -p tako-server --locked --test rolling_update_integration server_ignores_test_secrets
           cargo test -p tako-cli --locked --test cli_integration -- --test-threads=1
           cargo test -p tako-network --locked --test '*'
           cargo test -p tako-compose --locked --test runtime --test detached

@@ -13,6 +13,8 @@ Tako can be installed and run without Python on the server. For hosted downloads
 
 Tako's rootless OCI service uses crun to launch containers. The deploy machine handles builds. The server uses Skopeo to fetch registry images and Netavark, Aardvark DNS and slirp4netns for rootless networking. Docker Engine, a Compose provider and Podman are unnecessary on the server.
 
+On a fresh server that will only run uploaded images, set `TAKO_REGISTRY_PULLS=0` in the installer's environment to skip installing Skopeo. Refreshes preserve this choice. Registry references, including Compose services that pull images, require an executable at `/usr/bin/skopeo`. To enable automatic installation again, rerun the installer with `TAKO_REGISTRY_PULLS=1`. The installer leaves existing packages in place.
+
 The installer checks cgroup v2 and requires at least 65,536 subordinate UIDs and 65,536 subordinate GIDs for the service account. It enables lingering and delegates CPU, memory and process limits to the account's systemd user manager. Keep the user manager running when nobody is logged in.
 
 An older installation with `tako-podman-runtime.service` requires an [offline migration or a fresh host](/deployment/#upgrade-an-existing-application). The installer stops before replacing that installation.

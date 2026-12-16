@@ -83,7 +83,7 @@ The release keeps the service definition and image identities. Move runtime file
 
 If the runtime cache loses a built service image, Tako restores it from retained image files. Tako can also recover a missing registry image from a pinned digest. It refuses to resolve a mutable tag again during rollback. To promote a CI image, pass `--service-image "api=$API_REF"` to `tako deploy` with a full `repository@sha256:digest` reference. Repeat the flag to override multiple services for one deploy.
 
-Tako keeps the unexpanded service template in private release storage. The runtime receives environment values, secrets and configs through a private socket. Restrict access to the service account and its runtime files. Environment keys beginning with `__TAKO_OCI_SECRET_` are reserved for mounted files. Rotating an environment-backed Compose secret or config replaces its consuming services so their mounted files receive the new value.
+Tako keeps the unexpanded service template in private release storage. The runtime receives environment values, secrets and configs through a private socket. Restrict access to the service account and its runtime files. Mounted files travel separately from environment variables. Rotating an environment-backed Compose secret or config replaces its consuming services so their mounted files receive the new value.
 
 Local build contexts and additional `service:` contexts are builder inputs. Build-only secrets stay on the client.
 

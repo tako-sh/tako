@@ -1,11 +1,13 @@
 use super::*;
 use crate::instances::AppConfig;
 use crate::isolation::fixture::TestDataDir as TempDir;
+use crate::operations::{command_policy, dispatch::DuringDrain};
 use crate::tls::{CertManager, CertManagerConfig};
 use crate::{ServerRuntimeConfig, ServerState};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use tako_core::Command;
 
 fn open_state(path: &Path) -> Arc<ServerState> {
     let path = path.to_path_buf();
@@ -296,7 +298,7 @@ async fn drained_dispatch_rejects_new_work_but_allows_inspection_and_cleanup() {
             service: Some("api".into()),
         },
     ] {
-        assert!(blocked_while_draining(&command));
+        assert_eq!(command_policy(&command).1, DuringDrain::Reject);
     }
     for cmd in [
         Command::Stop {
@@ -308,7 +310,7 @@ async fn drained_dispatch_rejects_new_work_but_allows_inspection_and_cleanup() {
         },
         Command::ResumeServer,
     ] {
-        assert!(!blocked_while_draining(&cmd));
+        assert_eq!(command_policy(&cmd).1, DuringDrain::Allow);
     }
 }
 

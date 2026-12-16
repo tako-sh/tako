@@ -761,6 +761,105 @@ pub enum Command {
     CancelWorkflowRun { app: String, id: String },
 }
 
+/// Which transports can accept a command and the app they must authorize.
+/// Shared workflow actions require an app on both management and worker sockets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandClass<'a> {
+    AuthenticatedProbe,
+    DeploymentPreflight,
+    ServerAdmin,
+    InternalWorker { app: &'a str },
+    Application { app: &'a str, allow_internal: bool },
+}
+
+impl Command {
+    /// Classification alone grants nothing. New protocol variants must be reviewed.
+    pub fn class(&self) -> CommandClass<'_> {
+        match self {
+            Command::Hello { .. } | Command::ServerInfo => CommandClass::AuthenticatedProbe,
+            Command::CheckDeploySpace { .. } => CommandClass::DeploymentPreflight,
+            Command::List
+            | Command::Routes
+            | Command::DrainServer { .. }
+            | Command::ResumeServer
+            | Command::EnterUpgrading { .. }
+            | Command::ExitUpgrading { .. }
+            | Command::InjectChallengeToken { .. }
+            | Command::CreateDatabase { .. }
+            | Command::DeleteDatabase { .. }
+            | Command::DatabaseStatus { .. }
+            | Command::ConfigureDatabaseBackup { .. }
+            | Command::GrantDatabases { .. }
+            | Command::SnapshotDatabase { app: None, .. }
+            | Command::ListDatabaseSnapshots { .. }
+            | Command::RestoreDatabase { .. }
+            | Command::QueryDatabase { .. }
+            | Command::QueryKv { .. }
+            | Command::MigrateDatabase { app: None, .. }
+            | Command::ResetDatabase { .. }
+            | Command::BeginDatabaseImport { .. }
+            | Command::DatabaseImportChunk { .. }
+            | Command::FinishDatabaseImport { .. }
+            | Command::BeginDatabaseExport { .. }
+            | Command::DatabaseExportChunk { .. }
+            | Command::FinishDatabaseExport { .. } => CommandClass::ServerAdmin,
+            // Before its release command, a deployer may snapshot a database its
+            // app environment uses; the handler checks that relationship.
+            Command::SnapshotDatabase { app: Some(app), .. }
+            | Command::MigrateDatabase { app: Some(app), .. } => CommandClass::Application {
+                app,
+                allow_internal: false,
+            },
+            Command::RegisterSchedules { app, .. }
+            | Command::ClaimRun { app, .. }
+            | Command::HeartbeatRun { app, .. }
+            | Command::SaveStep { app, .. }
+            | Command::GetRunResult { app, .. }
+            | Command::CompleteRun { app, .. }
+            | Command::CancelRun { app, .. }
+            | Command::FailRun { app, .. }
+            | Command::DeferRun { app, .. }
+            | Command::WaitForEvent { app, .. }
+            | Command::WaitForRun { app, .. }
+            | Command::NetworkCall { app, .. }
+            | Command::ChannelPublish { app, .. }
+            | Command::Cache { app, .. }
+            | Command::Kv { app, .. }
+            | Command::ChannelClose { app, .. } => CommandClass::InternalWorker { app },
+            Command::EnqueueRun { app, .. } | Command::Signal { app, .. } => {
+                CommandClass::Application {
+                    app,
+                    allow_internal: true,
+                }
+            }
+            Command::PrepareRelease { app, .. }
+            | Command::PrepareReleaseUpload { app, .. }
+            | Command::PrepareDeploy { app, .. }
+            | Command::CleanupPreparedDeploy { app, .. }
+            | Command::CleanupRelease { app, .. }
+            | Command::FinalizeRelease { app, .. }
+            | Command::RunRelease { app, .. }
+            | Command::Deploy { app, .. }
+            | Command::Scale { app, .. }
+            | Command::Start { app, .. }
+            | Command::Stop { app, .. }
+            | Command::Delete { app }
+            | Command::Status { app }
+            | Command::ListReleases { app }
+            | Command::Rollback { app, .. }
+            | Command::SecretsDigest { app, .. }
+            | Command::GetSecretsHash { app }
+            | Command::ListWorkflowRuns { app, .. }
+            | Command::GetWorkflowRun { app, .. }
+            | Command::RetryWorkflowRun { app, .. }
+            | Command::CancelWorkflowRun { app, .. } => CommandClass::Application {
+                app,
+                allow_internal: false,
+            },
+        }
+    }
+}
+
 /// A single cron schedule for a workflow.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScheduleSpec {

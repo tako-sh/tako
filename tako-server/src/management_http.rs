@@ -302,20 +302,19 @@ pub(crate) async fn management_guard<'a>(
     state: &'a ServerState,
     command: &Command,
 ) -> Result<Option<tokio::sync::MutexGuard<'a, ()>>, tako_core::Response> {
-    if crate::operations::command_is_read_only(command) {
-        return Ok(None);
-    }
-    // An accepted task outlives its socket. Never queue an upgrade behind a
-    // long release hook that could outlast the caller's deadline. Owner-checked
-    // exits still serialize with mutations, even if the caller disconnects.
-    if matches!(command, Command::EnterUpgrading { .. }) {
-        return state.management_lock.try_lock().map(Some).map_err(|_| {
+    use crate::operations::{ManagementLock, command_policy};
+    let (lock, _) = command_policy(command);
+    match lock {
+        ManagementLock::Skip => Ok(None),
+        ManagementLock::Wait => Ok(Some(state.management_lock.lock().await)),
+        // An accepted task outlives its socket. Never queue upgrade entry
+        // behind a release hook that can outlast the caller's deadline.
+        ManagementLock::Try => state.management_lock.try_lock().map(Some).map_err(|_| {
             tako_core::Response::error(
                 "Server is busy with a management operation. Retry the upgrade later.",
             )
-        });
+        }),
     }
-    Ok(Some(state.management_lock.lock().await))
 }
 
 pub(crate) async fn handle_rpc_command(
@@ -506,19 +505,34 @@ mod tests {
             .expect("inspection must not queue behind lifecycle work");
             assert!(matches!(response, tako_core::Response::Ok { .. }));
         }
-        let blocked = tokio::spawn(handle_rpc_command(
-            state.clone(),
-            Command::Stop {
-                app: "missing/production".into(),
-                service: None,
-            },
-        ));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !blocked.is_finished(),
-            "mutations still serialize on the lock"
-        );
-        blocked.abort();
+    }
+
+    #[tokio::test]
+    async fn database_work_bypasses_the_global_lock_but_stops_serialize() {
+        use futures_util::FutureExt;
+        let state = test_state();
+        let deploying = state.management_lock.lock().await;
+        for app in [None, Some("shop/production".to_owned())] {
+            let migrate = Command::MigrateDatabase {
+                name: "orders".into(),
+                owner: "shop".into(),
+                migrations: vec![],
+                dry_run: false,
+                app,
+            };
+            assert!(matches!(
+                management_guard(&state, &migrate).now_or_never(),
+                Some(Ok(None))
+            ));
+        }
+        for service in [None, Some("web".to_owned())] {
+            let stop = Command::Stop {
+                app: "shop/production".into(),
+                service,
+            };
+            assert!(management_guard(&state, &stop).now_or_never().is_none());
+        }
+        drop(deploying);
     }
 
     #[tokio::test]

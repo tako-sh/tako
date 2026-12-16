@@ -137,8 +137,6 @@ class NativeInstallerTests(unittest.TestCase):
         for prefix in ('/usr/local/', '/etc/', '/var/lib/', '/opt/tako/', '/run/sshd'):
             script = script.replace(prefix, str(root) + prefix)
         result = subprocess.run(['sh', '-eu'], input=IS_ENABLED + '''
-need_cmd() { case "$1" in apt-get|wg|ip|nft) return 0;; *) return 1;; esac; }
-install_pkgs() { printf 'packages %s\\n' "$*"; }
 install() { shift 4; command install "$@"; }
 chown() { :; }
 id() { printf '1001\\n'; }
@@ -159,7 +157,6 @@ systemctl() {
     def test_bootstrap_installs_verified_helper_and_independent_boot_unit(self):
         root, result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('packages wireguard-tools iproute2 nftables openssh-server', result.stdout)
         self.assertTrue((root / 'usr/local/libexec/tako/tako-network-helper').is_file())
         self.assertNotIn('python', SOURCE)
         unit = (root / 'etc/systemd/system/tako-network@.service').read_text()
@@ -233,13 +230,18 @@ systemctl() {
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_server_and_helper_are_required_before_replacing_either(self):
-        check = SOURCE[SOURCE.index('for binary in tako-server'):SOURCE.index('install_umoci "$arch"')]
+        check = SOURCE[SOURCE.index('verify_runtime_libraries() {'):SOURCE.index('detect_libc() {')]
+        check += SOURCE[SOURCE.index('for binary in tako-server'):SOURCE.index('tmp_bin="$tmp_extract/tako-server"')]
         with tempfile.TemporaryDirectory() as tmp:
             server = Path(tmp) / 'tako-server'
             helper = Path(tmp) / 'tako-network-helper'
-            def valid():
-                return subprocess.run(['sh', '-eu'], input=check, text=True, capture_output=True,
-                                      env={**os.environ, 'tmp_extract': tmp}).returncode == 0
+            def valid(missing=''):
+                probe = """
+need_cmd() { return 0; }
+ldd() { if [ "${1##*/}" = "$mock_missing" ]; then echo 'libexample.so => not found'; fi; }
+"""
+                return subprocess.run(['sh', '-eu'], input=probe + check, text=True, capture_output=True,
+                                      env={**os.environ, 'tmp_extract': tmp, 'mock_missing': missing}).returncode == 0
             server.write_text('server')
             self.assertFalse(valid())
             helper.touch()
@@ -250,6 +252,8 @@ systemctl() {
             helper.unlink()
             helper.write_text('helper')
             self.assertTrue(valid())
+            self.assertFalse(valid('tako-server'))
+            self.assertFalse(valid('tako-network-helper'))
 
     def test_unsupported_paths_fail_during_bootstrap(self):
         bootstrap = SOURCE[SOURCE.index('TAKO_USER="'):SOURCE.index('github_auth_header() {')]

@@ -26,6 +26,7 @@ set -eu
 #   TAKO_ADVERTISED_HTTPS_PORT  external HTTPS port when using port forwarding
 #   TAKO_PAIRING_TOKEN_FILE new root-only token file in a trusted directory for unattended installs
 #
+#   TAKO_REGISTRY_PULLS     install Skopeo for registry pulls (default: 1, fresh upload-only host: 0)
 #   TAKO_SERVER_URL         override archive URL (.tar.zst or .tar.gz; optional)
 #   TAKO_DOWNLOAD_BASE_URL  override release download base URL (optional)
 #   TAKO_ALLOW_INSECURE_DOWNLOAD_BASE
@@ -67,8 +68,6 @@ TAKO_NETWORK_UNIT_ARGS=""
 TAKO_PUBLIC_PORT_ARGS=""
 TAKO_SERVER_INSTALL_REFRESH_HELPER="/usr/local/bin/tako-server-install-refresh"
 TAKO_SERVER_SERVICE_HELPER="/usr/local/bin/tako-server-service"
-
-need_cmd() { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
   cat <<EOF
@@ -318,7 +317,7 @@ require_secure_download_override() {
 }
 
 systemd_is_usable() {
-  if ! need_cmd systemctl; then
+  if ! command -v systemctl >/dev/null 2>&1; then
     return 1
   fi
 
@@ -598,15 +597,17 @@ EOF
   printf '%s\n%s\n%s\n' "$TAKO_USER" "$TAKO_HOME" "$TAKO_SOCKET" > "$helper_dir/install-settings"
   chown root:root "$helper_dir/install-settings"
   chmod 0644 "$helper_dir/install-settings"
+  printf '%s\n' "$TAKO_REGISTRY_PULLS" > "$helper_dir/registry-pulls"
   printf '%s\n' "$TAKO_VPN" > "$helper_dir/vpn-provider"
-  chown root:root "$helper_dir/vpn-provider"
-  chmod 0644 "$helper_dir/vpn-provider"
-  cat > "$TAKO_SERVER_INSTALL_REFRESH_HELPER" <<'EOF'
+  chown root:root "$helper_dir/vpn-provider" "$helper_dir/registry-pulls"
+  chmod 0644 "$helper_dir/vpn-provider" "$helper_dir/registry-pulls"
+  cat > "$TAKO_SERVER_INSTALL_REFRESH_HELPER.new" <<'EOF'
 #!/bin/sh
 set -eu
 exec /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/sh /usr/local/libexec/tako/refresh "$@"
 EOF
-  cat > "$helper_dir/refresh" <<'EOF'
+  # The previous refresh script can still be executing this installer.
+  cat > "$helper_dir/refresh.new" <<'EOF'
 #!/bin/sh
 set -eu
 [ "$#" -eq 2 ] || { echo "error: refresh requires an archive name and SHA-256" >&2; exit 1; }
@@ -659,26 +660,26 @@ printf '%s\n' "$expected_sha" > "$archive.sha256"
 zstd -d "$archive" --stdout | tar -xOf - scripts/install-tako-server.sh > "$installer"
 
 
+rm -f /usr/local/libexec/tako/upgrade.prev.tar /usr/local/libexec/tako/upgrade.prev.tar.active
 install -m 0755 /usr/local/bin/tako-server /usr/local/bin/tako-server.prev
 if ! TAKO_SERVER_URL="file://$archive" TAKO_ALLOW_INSECURE_DOWNLOAD_BASE=1 TAKO_RESTART_SERVICE=0 sh "$installer" </dev/null; then
   /usr/local/bin/tako-server-service rollback
   exit 1
 fi
 EOF
-  chmod 0755 "$TAKO_SERVER_INSTALL_REFRESH_HELPER"
 
-  cat > "$TAKO_SERVER_SERVICE_HELPER" <<'EOF'
+  cat > "$TAKO_SERVER_SERVICE_HELPER.new" <<'EOF'
 #!/bin/sh
 set -eu
 exec /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/sh /usr/local/libexec/tako/service "$@"
 EOF
-  cat > "$helper_dir/service" <<'EOF'
+  cat > "$helper_dir/service.new" <<'EOF'
 #!/bin/sh
 set -eu
 
 action="${1:-}"
 case "$action" in
-  reload|restart|upgrade-companions|rollback|cleanup-upgrade|reset|implode)
+  reload|restart|sync-runtime|upgrade-companions|rollback|cleanup-upgrade|reset|implode)
     [ "$#" -eq 1 ] || { echo "error: expected one maintenance action" >&2; exit 1; }
     ;;
   configure)
@@ -708,7 +709,44 @@ if [ -r /usr/local/libexec/tako/vpn-provider ]; then
   IFS= read -r saved_vpn < /usr/local/libexec/tako/vpn-provider
 fi
 
+backup=/usr/local/libexec/tako/upgrade.prev.tar
+was_active() {
+  [ -f "$backup.active" ] && grep -Fxq "$1" "$backup.active"
+}
+
+# Workload scopes, the namespace anchor and networking stay alive. Only
+# replace a running controller if it cannot serve this binary's requests.
+sync_runtime() {
+  uid="$(id -u tako)" || return 1
+  runtime_dir="/run/user/$uid"
+  if ! [ -S "$runtime_dir/bus" ]; then
+    if was_active tako-runtime; then echo 'error: runtime user bus unavailable during rollback' >&2; return 1; fi
+    return 0
+  fi
+  as_tako() {
+    runuser -u tako -- env XDG_RUNTIME_DIR="$runtime_dir" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" "$@" </dev/null
+  }
+  as_tako systemctl --user daemon-reload || return 1
+  if as_tako systemctl --user is-active --quiet tako-runtime.service; then
+    if as_tako /usr/local/bin/tako-server runtime-ctl check >/dev/null 2>&1; then return 0; fi
+    # A failed restart can leave the unit inactive or start-limited. Remember
+    # that it was running so rollback can recover it without starting idle units.
+    if [ -f "$backup" ]; then echo tako-runtime >> "$backup.active" || return 1; fi
+  elif [ "$action" = rollback ] && was_active tako-runtime; then
+    as_tako systemctl --user reset-failed tako-runtime.service || return 1
+  else
+    return 0
+  fi
+  as_tako systemctl --user restart tako-runtime.service || return 1
+  as_tako /usr/local/bin/tako-server runtime-ctl check
+}
+
 case "$action" in
+  sync-runtime)
+    sync_runtime
+    exit 0
+    ;;
   upgrade-companions)
     # These processes execute the same binary as the primary. Refresh them
     # after its successful handoff (and after rollback), while upgrades still
@@ -722,11 +760,31 @@ case "$action" in
     ;;
   rollback)
     [ -f /usr/local/bin/tako-server.prev ] || { echo "error: previous tako-server binary not found" >&2; exit 1; }
-    install -m 0755 /usr/local/bin/tako-server.prev /usr/local/bin/tako-server
+    install -m 0755 /usr/local/bin/tako-server.prev /usr/local/bin/tako-server.new
+    mv -f /usr/local/bin/tako-server.new /usr/local/bin/tako-server
+    if [ -f "$backup" ]; then
+      tar -C / --unlink-first -xf "$backup"
+      systemctl daemon-reload
+      # In a conditional the shell disables errexit inside sync_runtime.
+      # Its individual failures must propagate while other services recover.
+      failed=0
+      sync_runtime || failed=1
+      for unit in tako-network-helper tako-network-agent tako-server-standby; do
+        if was_active "$unit" && ! systemctl is-active --quiet "$unit.service"; then
+          systemctl reset-failed "$unit.service" || failed=1
+          systemctl start "$unit.service" || failed=1
+        elif [ "$unit" = tako-network-helper ] || [ "$failed" = 1 ]; then
+          # The CLI refreshes active companions only after a successful rollback.
+          systemctl try-restart "$unit.service" || failed=1
+        fi
+      done
+      rm -f "$backup" "$backup.active"
+      exit "$failed"
+    fi
     exit 0
     ;;
   cleanup-upgrade)
-    rm -f /usr/local/bin/tako-server.prev
+    rm -f /usr/local/bin/tako-server.prev "$backup" "$backup.active"
     exit 0
     ;;
   configure)
@@ -856,9 +914,13 @@ else
   exit 1
 fi
 EOF
-  chmod 0755 "$TAKO_SERVER_SERVICE_HELPER"
-  chown root:root "$TAKO_SERVER_SERVICE_HELPER" "$TAKO_SERVER_INSTALL_REFRESH_HELPER" "$helper_dir/refresh" "$helper_dir/service"
-  chmod 0644 "$helper_dir/refresh" "$helper_dir/service"
+  chmod 0755 "$TAKO_SERVER_SERVICE_HELPER.new" "$TAKO_SERVER_INSTALL_REFRESH_HELPER.new"
+  chown root:root "$TAKO_SERVER_SERVICE_HELPER.new" "$TAKO_SERVER_INSTALL_REFRESH_HELPER.new" "$helper_dir/refresh.new" "$helper_dir/service.new"
+  chmod 0644 "$helper_dir/refresh.new" "$helper_dir/service.new"
+  mv -f "$helper_dir/service.new" "$helper_dir/service"
+  mv -f "$TAKO_SERVER_SERVICE_HELPER.new" "$TAKO_SERVER_SERVICE_HELPER"
+  mv -f "$helper_dir/refresh.new" "$helper_dir/refresh"
+  mv -f "$TAKO_SERVER_INSTALL_REFRESH_HELPER.new" "$TAKO_SERVER_INSTALL_REFRESH_HELPER"
 
   cat > /etc/sudoers.d/tako <<EOF
 # Managed by Tako install-server.
@@ -955,38 +1017,8 @@ validate_ssh_pubkey() {
 
 }
 
-install_pkgs() {
-  # Avoid arrays for POSIX sh compatibility.
-  if need_cmd apt-get; then
-    apt-get update -y
-    apt-get install -y "$@"
-  elif need_cmd dnf; then
-    dnf install -y "$@"
-  elif need_cmd yum; then
-    yum install -y "$@"
-  elif need_cmd pacman; then
-    pacman -Sy --noconfirm "$@"
-  elif need_cmd zypper; then
-    zypper --non-interactive install "$@"
-  else
-    echo "error: unsupported package manager; install curl + ca-certificates + tar manually" >&2
-    exit 1
-  fi
-}
-
 install_native_network() {
   [ "$TAKO_VPN" = native ] || { echo "error: only native Tako networking is supported" >&2; return 1; }
-  if need_cmd pacman; then
-    install_pkgs wireguard-tools iproute2 nftables openssh
-  elif need_cmd apt-get || need_cmd zypper; then
-    install_pkgs wireguard-tools iproute2 nftables openssh-server
-  else
-    install_pkgs wireguard-tools iproute nftables openssh-server
-  fi
-  for native_command in wg ip nft; do
-    need_cmd "$native_command" || { echo "error: missing $native_command" >&2; exit 1; }
-  done
-
   # The verified server archive supplies both binaries. Use rename so an
   # active socket service can finish with its current executable.
   helper=/usr/local/libexec/tako/tako-network-helper
@@ -1118,13 +1150,40 @@ After=tako-network.target'
   echo 'OK native network agent installed; activation requires native-network.json and service-start mode.'
 }
 
+# Some shells report any existing absolute path as a command.
+need_cmd() {
+  case "$1" in
+    /*) [ -f "$1" ] && [ -x "$1" ] ;;
+    *) command -v "$1" >/dev/null 2>&1 ;;
+  esac
+}
+
 install_oci_runtime() {
-  set --
-  for helper in crun slirp4netns skopeo; do
+  # Do not opt existing deployments or retained releases out of pull support.
+  # A fresh upload-only host keeps its choice across unattended refreshes.
+  registry_setting=/usr/local/libexec/tako/registry-pulls
+  if [ -z "${TAKO_REGISTRY_PULLS:-}" ] && [ -f "$registry_setting" ]; then
+    IFS= read -r TAKO_REGISTRY_PULLS < "$registry_setting"
+  fi
+  case "${TAKO_REGISTRY_PULLS:=1}" in
+    1) ;;
+    0)
+      if [ "$(cat "$registry_setting" 2>/dev/null || true)" != 0 ] &&
+         { [ -e /usr/local/libexec/tako/install-settings ] || [ -e "$TAKO_HOME/apps" ]; }; then
+        echo "error: TAKO_REGISTRY_PULLS=0 requires a fresh upload-only server" >&2
+        exit 1
+      fi
+      ;;
+    *) echo "error: TAKO_REGISTRY_PULLS must be 0 or 1" >&2; exit 1 ;;
+  esac
+  if [ "$TAKO_REGISTRY_PULLS" = 1 ] && ! need_cmd /usr/bin/skopeo; then
+    set -- "$@" skopeo
+  fi
+  for helper in crun slirp4netns; do
     if ! need_cmd "$helper"; then set -- "$@" "$helper"; fi
   done
-  if ! need_cmd bwrap; then set -- "$@" bubblewrap; fi
-  if ! need_cmd unshare || ! need_cmd runuser; then
+  if ! need_cmd /usr/bin/bwrap; then set -- "$@" bubblewrap; fi
+  if ! need_cmd /usr/bin/unshare || ! need_cmd runuser; then
     set -- "$@" util-linux
   fi
   for helper in netavark aardvark-dns; do
@@ -1132,26 +1191,23 @@ install_oci_runtime() {
       set -- "$@" "$helper"
     fi
   done
-  if ! need_cmd newuidmap || ! need_cmd newgidmap; then
-    if need_cmd apt-get; then set -- "$@" uidmap
-    elif need_cmd dnf || need_cmd yum; then set -- "$@" shadow-utils
+  if need_cmd apt-get; then
+    if ! need_cmd newuidmap || ! need_cmd newgidmap; then set -- "$@" uidmap; fi
+    if ! need_cmd useradd || ! need_cmd groupadd || ! need_cmd usermod; then set -- "$@" passwd; fi
+  elif ! need_cmd newuidmap || ! need_cmd newgidmap || ! need_cmd useradd || ! need_cmd groupadd || ! need_cmd usermod; then
+    if need_cmd dnf || need_cmd yum; then set -- "$@" shadow-utils
     else set -- "$@" shadow
     fi
   fi
   if need_cmd apt-get && [ ! -e /usr/lib/systemd/user/dbus.socket ]; then
     set -- "$@" dbus-user-session
   fi
-  if [ "$#" -gt 0 ]; then
-    if need_cmd apt-get; then
-      apt-get update -y
-      apt-get install -y --no-install-recommends "$@"
-    elif need_cmd dnf; then
-      dnf install -y --setopt=install_weak_deps=False "$@"
-    else
-      install_pkgs "$@"
-    fi
+  if [ "$#" -gt 0 ]; then install_pkgs "$@"; fi
+  if [ "$TAKO_REGISTRY_PULLS" = 1 ] && ! need_cmd /usr/bin/skopeo; then
+    echo "error: registry pulls require /usr/bin/skopeo" >&2
+    exit 1
   fi
-  for dependency in crun slirp4netns skopeo bwrap newuidmap newgidmap unshare runuser; do
+  for dependency in crun slirp4netns /usr/bin/bwrap newuidmap newgidmap /usr/bin/unshare runuser; do
     need_cmd "$dependency" || { echo "error: missing rootless runtime dependency: $dependency" >&2; exit 1; }
   done
   # Older helpers lack nftables isolation. Check before replacing the proxy.
@@ -1169,12 +1225,12 @@ install_oci_runtime() {
     echo "error: install Netavark 1.10 or newer for nftables network isolation" >&2
     exit 1
   fi
-  if ! unshare --help | grep -q -- '--map-auto'; then
+  if ! /usr/bin/unshare --help | grep -q -- '--map-auto'; then
     echo "error: install util-linux with unshare --map-auto support" >&2
     exit 1
   fi
   if [ "$SERVICE_MANAGER" = systemd ]; then
-    for dependency in systemd-run loginctl; do
+    for dependency in /usr/bin/systemd-run loginctl; do
       need_cmd "$dependency" || { echo "error: missing $dependency" >&2; exit 1; }
     done
     if [ ! -c /dev/net/tun ] || [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
@@ -1184,11 +1240,60 @@ install_oci_runtime() {
   fi
 }
 
+# The standalone CI runtime uses only the OCI dependencies above. A server
+# install adds host tools to the same package transaction, before replacing files.
+install_server_dependencies() {
+  set --
+  if ! need_cmd curl && ! need_cmd wget; then set -- curl; fi
+  if ! need_cmd sha256sum; then set -- "$@" coreutils; fi
+  for tool in tar sudo zstd; do
+    if ! need_cmd "$tool"; then set -- "$@" "$tool"; fi
+  done
+  case "${TAKO_SERVER_URL:-}" in
+    file://*) ;;
+    *) if ! need_cmd openssl; then set -- "$@" openssl; fi ;;
+  esac
+  if ! need_cmd wg; then set -- "$@" wireguard-tools; fi
+  if ! need_cmd nft; then set -- "$@" nftables; fi
+  if ! need_cmd ip; then
+    if need_cmd dnf || need_cmd yum; then set -- "$@" iproute
+    else set -- "$@" iproute2
+    fi
+  fi
+  if ! need_cmd /usr/sbin/sshd || ! need_cmd ssh-keygen; then
+    if need_cmd pacman; then set -- "$@" openssh
+    else set -- "$@" openssh-server
+    fi
+  fi
+  install_oci_runtime "$@"
+  for tool in tar sudo zstd sha256sum useradd groupadd usermod wg ip nft /usr/sbin/sshd ssh-keygen; do
+    need_cmd "$tool" || { echo "error: missing server dependency: $tool" >&2; exit 1; }
+  done
+}
+
+install_pkgs() {
+  if need_cmd apt-get; then
+    apt-get update -y
+    apt-get install -y --no-install-recommends "$@"
+  elif need_cmd dnf; then
+    dnf install -y --setopt=install_weak_deps=False "$@"
+  elif need_cmd yum; then
+    yum install -y "$@"
+  elif need_cmd pacman; then
+    pacman -Sy --noconfirm "$@"
+  elif need_cmd zypper; then
+    zypper --non-interactive install "$@"
+  else
+    echo "error: unsupported package manager; install these packages manually: $*" >&2
+    exit 1
+  fi
+}
+
 # Search in the same order as the runtime. Some distributions keep both
 # standalone networking programs under a shared package directory.
 oci_network_program() {
   for dir in /usr/lib/podman /usr/libexec/podman /usr/bin /usr/local/bin; do
-    if [ -x "$dir/$1" ]; then printf '%s\n' "$dir/$1"; return 0; fi
+    if need_cmd "$dir/$1"; then printf '%s\n' "$dir/$1"; return 0; fi
   done
   return 1
 }
@@ -1281,30 +1386,14 @@ verify_oci_subids() {
   done
 }
 
-missing_runtime_libraries() {
-  _bin="$1"
-  if ! need_cmd ldd; then
-    return
-  fi
-
-  ldd "$_bin" 2>&1 | awk '
+verify_runtime_libraries() {
+  need_cmd ldd || return 0
+  missing="$(ldd "$1" 2>&1 | awk '
     /not found/ { print $1 }
-    /Error loading shared library/ {
-      lib = $5
-      sub(/:$/, "", lib)
-      print lib
-    }
-  ' || true
-}
-
-verify_tako_server_runtime_deps() {
-  if ! need_cmd ldd; then
-    return
-  fi
-
-  missing="$(missing_runtime_libraries /usr/local/bin/tako-server)"
+    /Error loading shared library/ { sub(/:$/, "", $5); print $5 }
+  ')"
   if [ -n "$missing" ]; then
-    echo "error: tako-server is missing runtime libraries:" >&2
+    echo "error: ${1##*/} is missing runtime libraries:" >&2
     printf '%s\n' "$missing" >&2
     echo "Install the missing packages, then rerun the installer." >&2
     exit 1
@@ -1362,22 +1451,7 @@ case "$arch" in
     ;;
 esac
 
-if ! need_cmd curl && ! need_cmd wget; then
-  install_pkgs curl
-fi
-if ! need_cmd tar; then
-  install_pkgs tar
-fi
-if ! need_cmd sha256sum; then
-  install_pkgs coreutils
-fi
-if ! need_cmd sudo; then
-  install_pkgs sudo
-fi
-if ! need_cmd zstd; then
-  install_pkgs zstd
-fi
-install_oci_runtime
+install_server_dependencies
 
 download_url="${TAKO_SERVER_URL:-}"
 if [ -z "$download_url" ]; then
@@ -1499,7 +1573,6 @@ download_file "$sha_url" "$tmp_extract/checksum"
 case "$download_url" in
   file://*) expected_sha="$(awk 'NR == 1 {print $1}' "$tmp_extract/checksum")" ;;
   *)
-    if ! need_cmd openssl; then install_pkgs openssl; fi
     download_file "$sha_url.sig" "$tmp_extract/checksum.sig"
     download_file "$sha_url.ml-dsa-65.sig" "$tmp_extract/checksum.ml-dsa-65.sig"
     expected_sha="$(verify_release_checksum "$tmp_extract/checksum" "$tmp_extract/checksum.sig" "$tmp_extract/checksum.ml-dsa-65.sig" "${download_url##*/}")"
@@ -1507,11 +1580,7 @@ case "$download_url" in
 esac
 
 if [ -n "$expected_sha" ]; then
-  if need_cmd sha256sum; then
-    actual="$(sha256sum "$tmp_payload" | awk '{print $1}')"
-  else
-    actual="$(shasum -a 256 "$tmp_payload" | awk '{print $1}')"
-  fi
+  actual="$(sha256sum "$tmp_payload" | awk '{print $1}')"
   if [ "$actual" != "$expected_sha" ]; then
     echo "error: sha256 mismatch (expected=$expected_sha actual=$actual)" >&2
     exit 1
@@ -1536,8 +1605,74 @@ for binary in tako-server tako-network-helper; do
     echo "error: archive must contain a regular, nonempty $binary binary" >&2
     exit 1
   }
+  verify_runtime_libraries "$tmp_extract/$binary"
 done
 tmp_bin="$tmp_extract/tako-server"
+
+# Create `tako` user.
+if ! id -u "$TAKO_USER" >/dev/null 2>&1; then
+  groupadd --system "$TAKO_USER" 2>/dev/null || true
+  # Rootless containers need subordinate IDs to unpack image ownership.
+  system_subids=
+  if useradd --help 2>&1 | grep -q -- '--add-subids-for-system'; then
+    system_subids=--add-subids-for-system
+  fi
+  useradd --system ${system_subids:+"$system_subids"} --create-home --home-dir "/home/$TAKO_USER" --shell /bin/bash --gid "$TAKO_USER" "$TAKO_USER" 2>/dev/null || \
+    useradd --system ${system_subids:+"$system_subids"} --create-home --home-dir "/home/$TAKO_USER" --shell /bin/sh --gid "$TAKO_USER" "$TAKO_USER"
+fi
+
+getent group tako-app >/dev/null 2>&1 || groupadd --system tako-app
+usermod -a -G tako-app "$TAKO_USER"
+verify_oci_subids
+if ! id -u tako-images >/dev/null 2>&1; then
+  useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tako-images
+fi
+
+# An older refresh wrapper calls the installed service on any error.
+# Publish rollback support before replacing even the first companion.
+install_upgrade_helpers
+
+# The previous refresh helper already saved the server executable. Save the
+# matching root-owned companions before changing any of them, including when
+# upgrading from a release that did not know about this archive.
+if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; then
+  (
+    umask 077
+    cd /
+    set --
+    for path in usr/local/libexec/tako/tako-network-helper \
+        usr/local/libexec/tako/umoci \
+        usr/local/libexec/tako/enter-runtime \
+        usr/local/libexec/tako/check-runtime \
+        usr/local/libexec/tako/complete-pairing \
+        usr/local/libexec/tako/installed-pairing.sha256 \
+        usr/local/libexec/tako/userns/unshare \
+        usr/local/libexec/tako/userns/nsenter \
+        usr/local/libexec/tako/userns/bwrap \
+        etc/systemd/user/tako-runtime.service \
+        etc/systemd/user/tako-runtime-anchor.service \
+        etc/systemd/user/tako-runtime-network.service \
+        etc/systemd/system/tako-server.service \
+        etc/systemd/system/tako-server-standby.service \
+        etc/systemd/system/tako-runtime-ready.service \
+        etc/systemd/system/tako-network-agent.service \
+        etc/systemd/system/tako-network-helper.service \
+        etc/systemd/system/tako-network@.service \
+        etc/systemd/system/tako-pairing.service \
+        etc/systemd/system/tako-pairing-complete.service etc/systemd/system/tako-pairing-complete.path \
+        etc/systemd/system/tako-network-helper.socket etc/systemd/system/tako-network.target; do
+      if [ -f "$path" ]; then set -- "$@" "$path"; fi
+    done
+    backup=usr/local/libexec/tako/upgrade.prev.tar
+    tar -cf "$backup.new" "$@"
+    # try-restart alone cannot recover a unit left inactive by a failed restart.
+    : > "$backup.active"
+    for unit in tako-network-helper tako-network-agent tako-server-standby; do
+      if systemctl is-active --quiet "$unit.service"; then printf '%s\n' "$unit" >> "$backup.active"; fi
+    done
+    mv -f "$backup.new" "$backup"
+  )
+fi
 
 install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
 
@@ -1546,40 +1681,6 @@ if ! need_cmd cmp || ! cmp -s "$tmp_bin" /usr/local/bin/tako-server; then
   mv -f /usr/local/bin/tako-server.new /usr/local/bin/tako-server
 fi
 echo "OK installed tako-server binary"
-verify_tako_server_runtime_deps
-
-# Create `tako` user.
-if ! id -u "$TAKO_USER" >/dev/null 2>&1; then
-  if need_cmd useradd; then
-    groupadd --system "$TAKO_USER" 2>/dev/null || true
-    # Rootless containers need subordinate IDs to unpack image ownership.
-    system_subids=
-    if useradd --help 2>&1 | grep -q -- '--add-subids-for-system'; then
-      system_subids=--add-subids-for-system
-    fi
-    useradd --system ${system_subids:+"$system_subids"} --create-home --home-dir "/home/$TAKO_USER" --shell /bin/bash --gid "$TAKO_USER" "$TAKO_USER" 2>/dev/null || \
-      useradd --system ${system_subids:+"$system_subids"} --create-home --home-dir "/home/$TAKO_USER" --shell /bin/sh --gid "$TAKO_USER" "$TAKO_USER"
-  elif need_cmd adduser; then
-    addgroup -S "$TAKO_USER" 2>/dev/null || true
-    adduser -S -D -h "/home/$TAKO_USER" -s /bin/sh -G "$TAKO_USER" "$TAKO_USER"
-  else
-    echo "error: missing useradd/adduser" >&2
-    exit 1
-  fi
-fi
-
-# Shadow's account tools are also used by the narrow provisioning helper.
-if ! need_cmd useradd || ! need_cmd groupadd; then
-  install_pkgs shadow
-fi
-getent group tako-app >/dev/null 2>&1 || groupadd --system tako-app
-usermod -a -G tako-app "$TAKO_USER"
-verify_oci_subids
-if ! id -u tako-images >/dev/null 2>&1; then
-  useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tako-images
-fi
-
-install_upgrade_helpers
 
 mkdir -p "$TAKO_HOME" "$socket_dir"
 chown "$TAKO_USER":tako-app "$TAKO_HOME"
@@ -1873,6 +1974,7 @@ fi
 
 if [ "$SERVICE_MANAGER" = "systemd" ]; then
   systemctl daemon-reload
+  /bin/sh /usr/local/libexec/tako/service sync-runtime
   if is_enabled "$TAKO_RESTART_SERVICE" && [ ! -e "$TAKO_HOME/native-network.json" ] && [ ! -L "$TAKO_HOME/native-network.json" ]; then
     if can_handoff_pairing_token; then
       systemctl enable --now tako-pairing-complete.path
@@ -1887,7 +1989,6 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
     echo 'This server is already enrolled. Using its existing network membership.'
     systemctl enable tako-server
     if systemctl is-active --quiet tako-server; then
-      # Leave the independent OCI runtime and existing user scopes running.
       echo "Restarting tako-server service"
       systemctl restart tako-server
       echo "OK tako-server restarted with updated service settings"

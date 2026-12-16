@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use tako_compose::{Service, ServiceRole, detached};
+use tako_compose::{ServiceRole, detached, single_service};
 use tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV;
 use tako_core::container::ContainerOptions;
 
@@ -40,7 +40,7 @@ async fn detached_lifecycle() {
                     .to_string(),
             ),
         ]);
-        let args = Service::single(
+        let service = single_service(
             &image,
             ServiceRole::Worker { command: &command },
             &ContainerOptions::default(),
@@ -49,12 +49,11 @@ async fn detached_lifecycle() {
             None,
             0o007,
         )
-        .unwrap()
-        .runtime_args();
-        let id = detached::start(&args, &env, "tako-detached-test", &labels)
+        .unwrap();
+        let id = detached::start(service.clone(), &env, "tako-detached-test", &labels)
             .await
             .unwrap();
-        let error = detached::start(&args, &env, "tako-detached-test", &labels)
+        let error = detached::start(service, &env, "tako-detached-test", &labels)
             .await
             .unwrap_err();
         assert!(!error.contains("private"));
@@ -117,7 +116,7 @@ async fn release_hook_reports_the_command_exit_after_entering_the_mount_namespac
         .await
         .unwrap();
     let command = ["/bin/sh".into(), "-c".into(), "exit 42".into()];
-    let args = Service::single(
+    let service = single_service(
         &image,
         ServiceRole::Hook {
             name: "tako-test-release-hook",
@@ -132,9 +131,8 @@ async fn release_hook_reports_the_command_exit_after_entering_the_mount_namespac
         None,
         0o007,
     )
-    .unwrap()
-    .runtime_args();
-    let id = client::create(&args, &[], true).await.unwrap();
+    .unwrap();
+    let id = client::create(service).await.unwrap();
     client::start(&id).await.unwrap();
     let result = tokio::time::timeout(std::time::Duration::from_secs(30), client::wait(&id)).await;
     client::remove(&id).await.unwrap();
