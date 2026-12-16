@@ -62,7 +62,7 @@ A complete runnable [web/API/Redis example](https://github.com/tako-sh/tako/tree
 
 Existing configurations must move their routes from `[envs.*]` into the selected service's `x-tako.envs.*`, remove `[compose].service`, `port`, `health_path` and `health_host`, and declare exposure/readiness through Compose or the image. Deploy with the matching CLI and server versions; protocol v0 does not keep the previous schema.
 
-Tako translates the supported Compose settings into one OCI task per replica. The rootless runtime launches each task with crun and manages dependencies, health checks and restart policies. The server needs no Docker Engine, Podman or Compose provider. Local development and preview use Docker Compose.
+Tako translates the supported Compose settings into one OCI task per replica. The rootless runtime launches each task with tako-run and manages dependencies, health checks and restart policies. The server needs no Docker Engine, Podman or Compose provider. Local development and preview use Docker Compose.
 
 For services with a `build` section, the deploy machine needs Docker Engine with platform-specific image export (API 1.48 or newer) and the Compose plugin. The CLI builds for the target server and ships each distinct built image once. Services with a registry `image` are pulled on the server. A registry-only stack can be packaged without a local Docker daemon.
 
@@ -156,7 +156,7 @@ Compose stays in charge of images, commands, environment, replicas and health ch
 | `TAKO_APP_NAME`        | The group's deployment ID (`<name>/<env>`); in `tako dev`, the dev app name                                        |
 | `TAKO_INTERNAL_SOCKET` | `/run/tako/internal.sock`. The group's socket directory is mounted read-only at `/run/tako`.                       |
 | `TAKO_BOOTSTRAP_DATA`  | SDK bootstrap data or a reference to its read-only file. The SDK loads the group token, secrets and bindings.      |
-| `TAKO_DATA_DIR`        | `/tako/data`. The group's app data directory is mounted read-write. Production uses crun to preserve group access. |
+| `TAKO_DATA_DIR`        | `/tako/data`. The group's app data directory is mounted read-write. The runtime preserves group access. |
 | `TAKO_BUILD`, `ENV`    | Release version and environment                                                                                    |
 | `HOST`, `PORT`         | HTTP apps only: `0.0.0.0` and the selected port                                                                    |
 

@@ -100,17 +100,26 @@ mod imp {
         }
     }
 
-    /// Create a network namespace and bind-mount it on `namespace_file`, as
-    /// `unshare --net=FILE true` did for the child process only.
+    /// Pin a fresh task network, then return the child to the owner network
+    /// before exec. Netavark needs both ends of the new link. This keeps
+    /// namespace creation off the Tokio threads without an extra process.
     pub(crate) fn attach_new_net(command: &mut Command, namespace_file: &Path) -> io::Result<()> {
         let target = CString::new(namespace_file.as_os_str().as_bytes())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        // SAFETY: only the child network namespace changes. Both syscalls
-        // use pre-built arguments and do not touch the file descriptor table.
+        let owner = File::open("/proc/self/ns/net")?;
+        // SAFETY: the child uses only namespace, mount and stat syscalls
+        // with pre-opened descriptors and pre-built strings. No allocation.
         unsafe {
             command.pre_exec(move || {
                 thread::unshare_unsafe(UnshareFlags::NEWNET)?;
-                rustix::mount::mount_bind(c"/proc/self/ns/net", target.as_c_str())?;
+                let current = c"/proc/self/ns/net";
+                rustix::mount::mount_bind(current, target.as_c_str())?;
+                let fresh = rustix::fs::stat(current)?;
+                let pinned = rustix::fs::stat(target.as_c_str())?;
+                if (fresh.st_dev, fresh.st_ino) != (pinned.st_dev, pinned.st_ino) {
+                    return Err(rustix::io::Errno::IO.into());
+                }
+                move_into_link_name_space(owner.as_fd(), Some(LinkNameSpaceType::Network))?;
                 Ok(())
             });
         }

@@ -114,7 +114,7 @@ case "$download_url" in
     tar -xzf "$tmp_payload" -C "$tmp_extract"
     ;;
 esac
-for binary in tako-server tako-network-helper; do
+for binary in tako-server tako-network-helper tako-run; do
   [ -f "$tmp_extract/$binary" ] && [ ! -L "$tmp_extract/$binary" ] && [ -s "$tmp_extract/$binary" ] || {
     echo "error: archive must contain a regular, nonempty $binary binary" >&2
     exit 1
@@ -154,7 +154,7 @@ if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; t
     umask 077
     cd /
     set --
-    for path in usr/local/libexec/tako/tako-network-helper \
+    for path in usr/local/bin/tako-run usr/local/libexec/tako/tako-network-helper \
         usr/local/libexec/tako/umoci \
         usr/local/libexec/tako/enter-runtime \
         usr/local/libexec/tako/check-runtime \
@@ -185,11 +185,19 @@ if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; t
       if systemctl is-active --quiet "$unit.service"; then printf '%s\n' "$unit" >> "$backup.active"; fi
     done
     mv -f "$backup.new" "$backup"
+    # The old supervisor cannot adopt a Rust bundle. Keep creating crun
+    # bundles until cleanup-upgrade commits the first runtime migration.
+    if [ ! -f usr/local/bin/tako-run ]; then : > "${backup%.tar}.crun"; fi
   )
 fi
 
 install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
 
+# Publish a complete helper before the supervisor can select it.
+if ! need_cmd cmp || ! cmp -s "$tmp_extract/tako-run" /usr/local/bin/tako-run; then
+  install -m 0755 "$tmp_extract/tako-run" /usr/local/bin/tako-run.new
+  mv -f /usr/local/bin/tako-run.new /usr/local/bin/tako-run
+fi
 if ! need_cmd cmp || ! cmp -s "$tmp_bin" /usr/local/bin/tako-server; then
   install -m 0755 "$tmp_bin" /usr/local/bin/tako-server.new
   mv -f /usr/local/bin/tako-server.new /usr/local/bin/tako-server

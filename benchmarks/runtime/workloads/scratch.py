@@ -83,6 +83,15 @@ def build(out, name, arch):
             raise ValueError(f"corrupt OCI object {sha}")
         return data
 
+    if name in ("sdk", "proc"):
+        # Tako's import format has a fixed member order, independent of
+        # Docker-save names. It shares the exact same config and layer.
+        transport = [{"Config": "config.json", "RepoTags": [], "Layers": ["layers/0.tar"]}]
+        (out / f"{name}-tako.tar").write_bytes(archive([
+            ("manifest.json", encoded(transport), 0o644), ("config.json", config, 0o644),
+            ("layers/0.tar", layer, 0o644)]))
+        (out / f"{name}-config-id").write_text("sha256:" + digest(config))
+
     # Verify on-disk identities before using these files for timed comparisons.
     image = json.loads(read(json.loads(index.read_bytes())["manifests"][0]))
     stored = read(image["layers"][0])

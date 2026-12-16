@@ -11,11 +11,15 @@ Install the server on a Linux host with glibc and systemd, using x86_64 or ARM64
 
 Tako can be installed and run without Python on the server. For hosted downloads, the installer uses OpenSSL 3.5 or newer to verify both the RSA and ML-DSA-65 signatures. Check support with `openssl list -signature-algorithms | grep -i ML-DSA-65`.
 
-Tako's rootless OCI service uses crun to launch containers. The deploy machine handles builds. The server uses Skopeo to fetch registry images and Netavark, Aardvark DNS and slirp4netns for rootless networking. Docker Engine, a Compose provider and Podman are unnecessary on the server.
+Tako's rootless OCI service uses tako-run to launch containers. The deploy machine handles builds. The server uses Skopeo to fetch registry images and Netavark, Aardvark DNS and slirp4netns for rootless networking. Docker Engine, a Compose provider and Podman are unnecessary on the server.
 
 On a fresh server that will only run uploaded images, set `TAKO_REGISTRY_PULLS=0` in the installer's environment to skip installing Skopeo. Refreshes preserve this choice. Registry references, including Compose services that pull images, require an executable at `/usr/bin/skopeo`. To enable automatic installation again, rerun the installer with `TAKO_REGISTRY_PULLS=1`. The installer leaves existing packages in place.
 
 The installer checks cgroup v2 and requires at least 65,536 subordinate UIDs and 65,536 subordinate GIDs for the service account. It enables lingering and delegates CPU, memory and process limits to the account's systemd user manager. Keep the user manager running when nobody is logged in.
+
+The signed server archive includes the `tako-run` launcher. It needs delegated cgroup v2 controllers, `cgroup.kill`, rootless OverlayFS and Linux support for `clone3` into a cgroup, pidfds and `mount_setattr`. The service checks delegation and its compiled policy before startup.
+
+Run `tako-server runtime-ctl backend` as the service account to check the runtime for new tasks. The default is `tako-run`. Existing tasks keep their original runtime across upgrades. During the first upgrade from a crun-only release, new tasks use crun until the upgrade commits so the old server can still recover them. Keep crun installed. To select crun for new tasks, set `Environment=TAKO_OCI_RUNTIME=crun` in a `[Service]` drop-in for the user unit `tako-runtime.service`, then reload the user manager and restart that unit. Leave the namespace anchor running.
 
 An older installation with `tako-podman-runtime.service` requires an [offline migration or a fresh host](/deployment/#upgrade-an-existing-application). The installer stops before replacing that installation.
 
@@ -115,7 +119,8 @@ To check a handover, run the following as the service account before and after a
 ```bash
 systemctl --user is-active tako-runtime-anchor.service tako-runtime-network.service tako-runtime.service
 tako-server runtime-ctl check
-tako-server runtime-ctl list | jq '.[] | select(.running) | {name, id, pid, started_at}'
+tako-server runtime-ctl backend
+tako-server runtime-ctl list | jq '.[] | select(.running) | {name, id, runtime, pid, started_at}'
 ```
 
 ### Remove a server

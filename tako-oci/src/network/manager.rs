@@ -134,8 +134,12 @@ fn netavark(root: &Path, action: &str, lease: &Lease) -> Result<(), String> {
         .namespace
         .parent()
         .ok_or("Invalid task namespace")?;
+    let mut process = Command::new("timeout");
+    if action == "setup" {
+        namespaces::attach_new_net(&mut process, &lease.state.namespace).map_err(err)?;
+    }
     let output = command(
-        Command::new("timeout")
+        process
             .args(["-k", "5", "30"])
             .arg(helper("netavark")?)
             .args(["--rootless=true", "--firewall-driver=nftables", "--config"])
@@ -261,22 +265,19 @@ impl Manager {
         owner::private_dir(&dir).map_err(err)?;
         let result = (|| {
             let routes = reserve(&self.root, id, &mut lease.state)?;
-            let file = File::create(dir.join("lease.tmp")).map_err(err)?;
-            serde_json::to_writer(file, &lease).map_err(|e| e.to_string())?;
-            let request = File::create(dir.join("request.json")).map_err(err)?;
-            serde_json::to_writer(request, &lease.request).map_err(|e| e.to_string())?;
+            // Serialize each document into one write. The network gate is
+            // shared by all starts and File otherwise writes every JSON token.
+            let journal = serde_json::to_vec(&lease).map_err(|e| e.to_string())?;
+            let request = serde_json::to_vec(&lease.request).map_err(|e| e.to_string())?;
+            fs::write(dir.join("lease.tmp"), journal).map_err(err)?;
+            fs::write(dir.join("request.json"), request).map_err(err)?;
             fs::rename(dir.join("lease.tmp"), dir.join("lease.json")).map_err(err)?;
             let ns = &lease.state.namespace;
             File::create_new(ns).map_err(err)?;
-            // Only the child unshares. The private bind mount lives in the
-            // owner's mount namespace and outlives runtime restarts.
-            let mut create = Command::new("/usr/bin/true");
-            namespaces::attach_new_net(&mut create, ns).map_err(err)?;
-            command(&mut create)?;
+            netavark(&self.root, "setup", &lease)?;
             if !mounted(ns) {
                 return Err("Task namespace did not persist".into());
             }
-            netavark(&self.root, "setup", &lease)?;
             let listeners = ports::forward(routes).map_err(err)?;
             fs::write(
                 dir.join("ready.tmp"),

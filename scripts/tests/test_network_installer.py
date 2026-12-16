@@ -229,7 +229,7 @@ systemctl() {
             self.skipTest('sandbox blocks systemd-analyze credential socket setup')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_server_and_helper_are_required_before_replacing_either(self):
+    def test_complete_release_is_required_before_replacing_any_binary(self):
         check = SOURCE[SOURCE.index('verify_runtime_libraries() {'):SOURCE.index('detect_libc() {')]
         check += SOURCE[SOURCE.index('for binary in tako-server'):SOURCE.index('tmp_bin="$tmp_extract/tako-server"')]
         with tempfile.TemporaryDirectory() as tmp:
@@ -251,7 +251,14 @@ ldd() { if [ "${1##*/}" = "$mock_missing" ]; then echo 'libexample.so => not fou
             self.assertFalse(valid())
             helper.unlink()
             helper.write_text('helper')
+            self.assertFalse(valid())
+            runtime = Path(tmp) / 'tako-run'
+            runtime.symlink_to(server)
+            self.assertFalse(valid())
+            runtime.unlink()
+            runtime.write_text('launcher')
             self.assertTrue(valid())
+            self.assertFalse(valid('tako-run'))
             self.assertFalse(valid('tako-server'))
             self.assertFalse(valid('tako-network-helper'))
 

@@ -90,9 +90,126 @@ unverified end to end.
 
 ## Tako runtime measurements and migration decision
 
-**Production now uses the [Tako OCI runtime](RUNTIME.md) with direct crun.** The launch and density tables below measure the controlled benchmark harness. They exclude parts of the production path such as per-task network attachment. Use them to compare launch mechanisms. Measure deployed applications separately before making latency or capacity commitments.
+**The [Tako OCI service](RUNTIME.md) defaults to [tako-run](tako-run/README.md).** The first
+comparison below uses the installed service. The controlled launcher and
+density experiments isolate individual costs and exclude parts of the
+deployed path. Measure deployed applications separately before making
+latency or capacity commitments.
 
 The [reproduction guide](benchmarks/runtime/README.md) describes the harness. [Raw measurements](benchmarks/runtime/results/) include failures and limitations where relevant. See the separate [runtime comparison](RUNTIME_OPTIONS.md), [storage analysis](RUNTIME_STORAGE.md) and [networking analysis](RUNTIME_NETWORKING.md).
+
+### Installed tako-run and scale to zero
+
+The [release run](https://github.com/tako-sh/tako/actions/runs/49539397692/job/152524227472)
+at `11371249` used the [tako-run runtime](tako-run/README.md), a release
+supervisor, the distribution's crun 1.21 and the same unmodified Go SDK
+application. The GitHub runner was Ubuntu 26.04 x86-64, Linux 7.0.0-1018-aws.
+The [raw data](benchmarks/runtime/results/installed-sdk-release.jsonl.gz)
+contains 1,000 starts per backend after 40 warmups each, split across five
+balanced rounds. The benchmark checks adoption during warmup and removes
+every task before the next create. Images are already imported. Each latency
+cell gives **p50 / p95 / p99 in milliseconds** by nearest rank.
+
+| Clock | crun 1.21 | tako-run | p50 speedup |
+| --- | ---: | ---: | ---: |
+| Prepare, including port lookup | 18.997 / 26.059 / 27.927 | 18.435 / 25.410 / 27.401 | 1.03× |
+| Start RPC | 13.613 / 20.781 / 22.907 | 1.443 / 1.567 / 1.700 | 9.43× |
+| Start to authenticated readiness | 15.422 / 22.611 / 24.738 | 3.132 / 3.411 / 3.594 | 4.92× |
+| Start to first HTTP | 15.549 / 22.750 / 24.866 | 3.300 / 3.567 / 3.791 | 4.71× |
+| Wake to authenticated readiness | 34.810 / 44.189 / 48.184 | 21.610 / 28.643 / 30.548 | 1.61× |
+| Wake to first HTTP | 34.953 / 44.368 / 48.314 | 21.789 / 28.790 / 30.720 | 1.60× |
+| Stop and remove | 43.851 / 53.896 / 58.033 | 41.171 / 52.048 / 56.129 | 1.07× |
+
+The 3× target holds through application readiness when the task is
+prepared. A full wake begins at create, includes a fresh network and
+overlay, checks the authenticated status and verifies the page body through
+the published TCP port. It excludes the front proxy, TLS and external
+routing. The median gain from zero was 1.60×. All five rounds improved.
+
+The [network journal interval](benchmarks/runtime/launcher/README.md#workflow-coverage)
+was 16.755 / 23.807 / 25.446 ms for tako-run and 17.262 / 24.233 / 26.247 ms
+for crun. The median of the per-sample network share of wake-to-HTTP was
+77% with tako-run. At 11.651 ms, the 3× full-wake budget is already shorter
+than the typical network setup interval. Optimizing launch alone cannot
+close that gap.
+
+An [earlier 128-sample run](benchmarks/runtime/launcher/README.md#initial-installed-run)
+had worse wake-to-HTTP p99 with tako-run. The release run used a different
+VM, supervisor build and network journal write path. Keep both observations
+when evaluating tail risk. The results cannot isolate the effect of any one
+of those changes.
+
+Recompute the installed tables from the checkout root with
+`python3 -B benchmarks/runtime/report.py benchmarks/runtime/results/installed-sdk-*.jsonl.gz`.
+
+### Installed proxy and burst baseline
+
+At `7f499740`, the [AMD64](https://github.com/tako-sh/tako/actions/runs/49585570465/job/152688716232)
+and [ARM64](https://github.com/tako-sh/tako/actions/runs/49585570465/job/152688715847)
+Ubuntu 26.04 runners used the installed release service, crun 1.21 and the
+Go SDK fixture. Both passed the same procfs checks, mixed-runtime adoption
+after SIGKILL, rollback, and concurrent launches of 10 and 100 separate
+tasks. A single host per architecture limits comparisons between CPUs.
+
+Each entry gives **p50 / p95 / p99 / p99.9 in ms**, with 1,000 independent
+samples per engine and clock. The last quantile is the second slowest
+observation. Treat it as a diagnostic. Launch and SDK readiness start at the
+start RPC, after task preparation. The proxy clock starts at a new loopback
+HTTP request to Pingora with zero replicas and ends after reading the entire
+page. It includes service creation, networking, authenticated health and
+upstream routing. The proxy test uses the normal cold-start path with a
+test event bridge and a local image. It excludes TLS and deployment.
+
+| CPU | Clock | crun | tako-run | Median speedup |
+| --- | --- | ---: | ---: | ---: |
+| AMD64 | Launch | 11.803 / 14.531 / 15.545 / 16.636 | 1.959 / 2.134 / 2.317 / 2.627 | 6.03× |
+| AMD64 | SDK ready | 14.313 / 17.083 / 18.082 / 19.297 | 4.544 / 4.857 / 5.192 / 5.666 | 3.15× |
+| AMD64 | Proxy | 35.965 / 40.862 / 43.313 / 54.303 | 26.188 / 29.588 / 31.057 / 33.813 | 1.37× |
+| ARM64 | Launch | 17.790 / 23.880 / 26.188 / 28.066 | 2.864 / 3.075 / 3.532 / 3.856 | 6.21× |
+| ARM64 | SDK ready | 20.200 / 26.337 / 28.796 / 30.634 | 5.356 / 5.687 / 6.338 / 7.197 | 3.77× |
+| ARM64 | Proxy | 50.062 / 57.165 / 61.977 / 65.412 | 35.428 / 40.732 / 43.239 / 45.222 | 1.41× |
+
+One additional 1,000-request burst per engine shared one cold start. The
+tako-run p99 reached 1,343 ms on AMD64 and 1,538 ms on ARM64. The
+corresponding crun p99 values were 1,356 and 1,525 ms. The published
+listener could queue only 129 connections locally before TCP stalled.
+These samples predate increasing the backlog to the existing 1,024 active
+forwarding limit. The current benchmark repeats each burst ten times.
+
+Recompute the baseline from the verified workflow artifacts in this checkout.
+
+```bash
+python3 -B benchmarks/runtime/report.py benchmarks/runtime/results/installed-sdk-7f499740-*.jsonl.gz
+python3 -B benchmarks/runtime/report.py --proxy --bursts 1 benchmarks/runtime/results/installed-proxy-7f499740-*.jsonl.gz
+```
+
+### Controlled Rust launcher study
+
+The [dedicated launcher study](benchmarks/runtime/launcher/README.md) based
+on master at `d854a51f` measured new rootless tasks on a shared x86-64 Linux 6.18.64 host.
+A single resident Rust launcher beat crun 1.31 by over 3× at median prepared
+PID handoff. From task preparation through a successful response the median
+speedups were 2.22× for Rust, 1.83× for Go and 1.53× for the **Go SDK app**
+including authenticated HTTP readiness. These are warm-image cgroupfs
+measurements without the production bridge, systemd scopes or proxy. The
+[installed runtime](tako-run/README.md) uses a separate service plan. Its
+end-to-end measurements include the published TCP port and task network.
+
+Each latency cell is **p50 / p95 / p99 in milliseconds**, nearest rank,
+1,000 starts per path and workload. The study includes raw samples, repeat
+runs and separate controls for process reuse and seccomp compilation.
+
+| Fixture | Clock | crun | Rust resident | p50 speedup |
+| --- | --- | ---: | ---: | ---: |
+| Rust | Launch | 6.466 / 11.317 / 14.700 | 1.833 / 4.909 / 8.530 | 3.53× |
+| Rust | Wake to ready | 9.099 / 14.939 / 20.110 | 3.724 / 7.181 / 11.212 | 2.44× |
+| Rust | Wake to HTTP | 9.618 / 16.067 / 21.662 | 4.328 / 8.061 / 12.245 | 2.22× |
+| Go | Launch | 6.723 / 10.994 / 15.125 | 2.031 / 5.108 / 7.923 | 3.31× |
+| Go | Wake to ready | 11.889 / 17.842 / 25.075 | 6.215 / 10.880 / 18.604 | 1.91× |
+| Go | Wake to HTTP | 12.601 / 19.024 / 27.379 | 6.867 / 12.258 / 20.632 | 1.83× |
+| Go SDK | Launch | 6.411 / 12.788 / 20.674 | 1.809 / 5.364 / 7.931 | 3.54× |
+| Go SDK | Wake to ready | 14.960 / 25.454 / 55.711 | 9.496 / 16.300 / 22.736 | 1.58× |
+| Go SDK | Wake to HTTP | 15.510 / 26.786 / 68.336 | 10.119 / 16.970 / 23.131 | 1.53× |
 
 ### Warm filesystem, new process on each request
 

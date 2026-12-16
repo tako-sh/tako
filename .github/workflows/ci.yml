@@ -38,11 +38,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Build the privileged network helper
+      - name: Build the server helpers
         run: |
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get install -y --no-install-recommends libseccomp-dev
+          cargo build --locked --manifest-path tako-run/Cargo.toml
           cargo build --locked -p tako-network-helper
           mkdir -p .fixture-bin
-          cp target/debug/tako-network-helper .fixture-bin/
+          cp target/debug/tako-network-helper tako-run/target/debug/tako-run .fixture-bin/
 
       - name: Verify fixture sudo account
         run: |
@@ -92,6 +95,7 @@ jobs:
               systemd-run --user --scope --collect --quiet -- \
               unshare --map-auto --map-root-user --mount --net -- nft list tables
             for tool in crun slirp4netns bwrap skopeo; do "$tool" --version; done
+            test -x /usr/local/bin/tako-run
             /usr/local/libexec/tako/umoci --version
             ! command -v podman
           '
@@ -100,6 +104,7 @@ jobs:
     name: Detect changes
     runs-on: ubuntu-latest
     outputs:
+      runtime: ${{ steps.filter.outputs.runtime }}
       docs_only: ${{ steps.filter.outputs.docs_only }}
       native_crypto: ${{ steps.filter.outputs.native_crypto }}
     steps:
@@ -138,6 +143,9 @@ jobs:
           git diff --name-only --no-renames "$base" "${{ github.sha }}" > changed-files.txt
           if grep -Eq '^(tako-network/|tako/src/network/|tako/src/release_trust\.rs$|release/)' changed-files.txt; then
             echo "native_crypto=true" >> "$GITHUB_OUTPUT"
+          fi
+          if grep -Eq '^(tako-run/|scripts/build-tako-run.sh|scripts/server-installer/)' changed-files.txt; then
+            echo "runtime=true" >> "$GITHUB_OUTPUT"
           fi
           if [ -s changed-files.txt ] && ! grep -Ev '^(website/|README\.md$)' changed-files.txt >/dev/null; then
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
@@ -198,11 +206,14 @@ jobs:
       - name: Run container and Compose integration tests
         run: |
           set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get install -y --no-install-recommends libseccomp-dev
+          cargo build --manifest-path tako-run/Cargo.toml --locked --release
           cargo build --locked -p tako-server --bin tako-server
           export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"
           export TAKO_DATA_DIR="$TAKO_TEST_RUNTIME_DATA"
           mkdir -m 700 "$TAKO_DATA_DIR"
-          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/debug/tako-server" "$TAKO_DATA_DIR"
+          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/debug/tako-server" "$TAKO_DATA_DIR" "$PWD/tako-run/target/release/tako-run"
           export PATH="/usr/local/libexec/tako/userns:$PATH"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
@@ -513,7 +524,7 @@ jobs:
           # Bullseye is retained for glibc 2.31; its security packages left the live mirror after EOL.
           sed -i 's|^deb http://deb.debian.org/debian-security |deb [check-valid-until=no] https://archive.debian.org/debian-security |' /etc/apt/sources.list
           apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
-          apt-get -o Acquire::Retries=5 install -y --no-install-recommends cmake pkg-config libssl-dev nasm
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends cmake pkg-config libssl-dev gperf nasm
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -524,6 +535,7 @@ jobs:
           TAKO_POSTHOG_PROJECT_TOKEN: ${{ secrets.TAKO_POSTHOG_PROJECT_TOKEN }}
         run: |
           set -euo pipefail
+          sh scripts/build-tako-run.sh --target-dir target
           cargo build -p tako-server -p tako-network-helper --locked --release
           cargo build -p tako-cli --bin tako --bin tako-dev-server --bin tako-dev-proxy --release
 
@@ -534,6 +546,7 @@ jobs:
           path: |
             target/release/tako-server
             target/release/tako-network-helper
+            target/release/tako-run
           if-no-files-found: error
 
       - name: Upload CLI binaries
@@ -546,12 +559,11 @@ jobs:
             target/release/tako-dev-proxy
           if-no-files-found: error
 
-  # aarch64 glibc — master only (for rolling release)
+  # Check the native ARM release build on runtime changes before merge.
   build-aarch64-glibc:
     name: Build aarch64 (glibc)
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.docs_only != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    # 24.04-arm is the only GitHub-hosted ARM runner available
+    if: needs.detect-changes.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || needs.detect-changes.outputs.runtime == 'true')
     runs-on: ubuntu-26.04-arm
     # Build inside Debian 11 container for glibc 2.31 compat (same as x86_64)
     container: rust:1.98-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9
@@ -564,7 +576,7 @@ jobs:
           # Bullseye is retained for glibc 2.31; its security packages left the live mirror after EOL.
           sed -i 's|^deb http://deb.debian.org/debian-security |deb [check-valid-until=no] https://archive.debian.org/debian-security |' /etc/apt/sources.list
           apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
-          apt-get -o Acquire::Retries=5 install -y --no-install-recommends cmake pkg-config libssl-dev
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends cmake pkg-config libssl-dev gperf
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -575,6 +587,7 @@ jobs:
           TAKO_POSTHOG_PROJECT_TOKEN: ${{ secrets.TAKO_POSTHOG_PROJECT_TOKEN }}
         run: |
           set -euo pipefail
+          sh scripts/build-tako-run.sh --target-dir target
           cargo build -p tako-server -p tako-network-helper --locked --release
           cargo build -p tako-cli --bin tako --bin tako-dev-server --bin tako-dev-proxy --release
 
@@ -585,6 +598,7 @@ jobs:
           path: |
             target/release/tako-server
             target/release/tako-network-helper
+            target/release/tako-run
           if-no-files-found: error
 
       - name: Upload CLI binaries

@@ -1,9 +1,9 @@
 ---
 title: Deployment
-description: "Build production images locally or in CI, deploy with crun, run release commands, and roll back."
+description: "Build production images locally or in CI, deploy with tako-run, run release commands, and roll back."
 ---
 
-Tako deploys Linux container images to servers you control. The CLI builds on your machine or CI runner and uploads images over signed, pinned HTTPS. Each server uses Tako's rootless OCI service to start the release with crun. The same runtime manages HTTP apps, release hooks, workflow workers and Compose services.
+Tako deploys Linux container images to servers you control. The CLI builds on your machine or CI runner and uploads images over signed, pinned HTTPS. Each server uses Tako's rootless OCI service to start the release with tako-run. The same runtime manages HTTP apps, release hooks, workflow workers and Compose services.
 
 ## Server Setup
 

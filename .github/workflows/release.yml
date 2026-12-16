@@ -154,10 +154,10 @@ jobs:
             local name="tako-server-linux-${arch}-${libc}.tar.zst"
             local out="dist/${name}"
             tmpdir="$(mktemp -d)"
-            install -m 0755 "$src/tako-server" "$src/tako-network-helper" "$tmpdir/"
+            install -m 0755 "$src/tako-server" "$src/tako-network-helper" "$src/tako-run" "$tmpdir/"
             source scripts/server-installer/50-dependencies.sh
             install_umoci "$arch" "$tmpdir/source" "$tmpdir/umoci"
-            tar -cf - -C "$tmpdir" tako-server tako-network-helper umoci -C "$GITHUB_WORKSPACE" scripts/install-tako-server.sh | zstd -19 -o "$out"
+            tar -cf - -C "$tmpdir" tako-server tako-network-helper tako-run umoci -C "$GITHUB_WORKSPACE" scripts/install-tako-server.sh | zstd -19 -o "$out"
             (cd dist && sha256sum "$name") > "${out}.sha256"
             rm -rf "$tmpdir"
           }

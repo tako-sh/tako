@@ -29,7 +29,7 @@ async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Str
         Request::Pull(..) => Some(1800),
         Request::Import(..) | Request::Gc(..) | Request::GcInstalls(..) => Some(600),
         Request::Stop(_, grace) => Some(grace.saturating_add(30)),
-        Request::CheckService => Some(5),
+        Request::CheckRuntime => Some(5),
         _ => Some(60),
     };
     let operation = async {
@@ -49,7 +49,15 @@ async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Str
 }
 
 pub async fn check_runtime() -> Result<(), String> {
-    call(Request::CheckService).await
+    runtime_backend().await.map(|_| ())
+}
+
+pub async fn runtime_backend() -> Result<String, String> {
+    let backend: String = call(Request::CheckRuntime).await?;
+    match backend.as_str() {
+        "tako-run" | "crun" => Ok(backend),
+        _ => Err("Unknown runtime backend".into()),
+    }
 }
 pub async fn create(service: crate::service::Service) -> Result<String, String> {
     call(Request::Create(Box::new(service))).await

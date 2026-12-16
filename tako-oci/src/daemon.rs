@@ -1,5 +1,5 @@
 //! The runtime, its namespace owner and the reverse proxy have separate lifetimes.
-//! Only the runtime holds image leases, controls crun and reconciles task bundles.
+//! Only the runtime holds image leases, controls the launcher and reconciles task bundles.
 mod monitor;
 
 use crate::{
@@ -115,6 +115,7 @@ impl Instance {
     fn inspect(&self) -> Value {
         let spec = &self.record.spec;
         let status = self.task.inspect();
+        let backend = self.task.backend();
         let monitor = self.monitor.lock().unwrap();
         let state = if status.running {
             "running"
@@ -132,7 +133,7 @@ impl Instance {
             "exit_code":status.exit_code.unwrap_or_default(),"state":state,
             "restart":spec.options.get("restart").map_or("no",String::as_str),"health":monitor.health,"restart_count":monitor.restarts,
             "stop_timeout":spec.options.get("stop-timeout").and_then(|s|s.parse::<u64>().ok()).unwrap_or(10),
-            "mounts":mounts,"ports":self.ports,
+            "mounts":mounts,"ports":self.ports,"runtime":backend,
         })
     }
 
@@ -475,7 +476,14 @@ impl Runtime {
             }
         }
         match request {
-            Request::CheckService => (),
+            Request::CheckRuntime => {
+                let backend = if crate::task::use_tako_run()? {
+                    "tako-run"
+                } else {
+                    "crun"
+                };
+                return Ok(Value::String(backend.into()));
+            }
             Request::Create(service) => {
                 return self.create(*service).await.map(Value::String);
             }
@@ -617,6 +625,7 @@ pub async fn serve() -> Result<()> {
     ] {
         private(&path)?
     }
+    crate::task::preflight().await?;
     let runtime = Arc::new(Runtime {
         network: NetworkManager::new(root.clone())?,
         inventory: Mutex::default(),

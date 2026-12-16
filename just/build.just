@@ -24,7 +24,7 @@ tako-linux: _require-zigbuild
     @echo "Built binaries:"
     ls -la {{ ARTIFACTS_DIR }}/tako-linux-* {{ ARTIFACTS_DIR }}/tako-dev-server-linux-*
 
-# Build the server and its privileged helper for one architecture.
+# Build the server, rootless runtime and privileged network helper.
 # arch: x86_64 | aarch64
 tako-server arch: _require-zigbuild
     #!/usr/bin/env bash
@@ -34,9 +34,19 @@ tako-server arch: _require-zigbuild
     target="{{ arch }}-unknown-linux-gnu"
     rustup target add "$target" 2>/dev/null || true
     cargo zigbuild -p tako-server -p tako-network-helper --release --target "$target"
+    # The seccomp compiler must execute on the target Linux architecture.
+    if [[ "$(uname -s)-$(uname -m)" == "Linux-{{ arch }}" ]]; then
+        sh scripts/build-tako-run.sh --target-dir "target/$target"
+    else
+        case "{{ arch }}" in x86_64) platform=linux/amd64 ;; aarch64) platform=linux/arm64 ;; esac
+        builder="tako-run-builder-{{ arch }}"
+        docker build --platform "$platform" -f e2e/docker/builder/glibc.Dockerfile -t "$builder" .
+        docker run --rm --platform "$platform" -v "$PWD:/workspace:ro" -v "$PWD/target/$target:/out" \
+          "$builder" sh scripts/build-tako-run.sh --target-dir /out
+    fi
     cp "target/$target/release/tako-server" "{{ ARTIFACTS_DIR }}/tako-server-linux-{{ arch }}-glibc"
     name="tako-server-linux-{{ arch }}-glibc.tar.zst"
-    tar -cf - -C "target/$target/release" tako-server tako-network-helper | zstd -f -o "{{ ARTIFACTS_DIR }}/$name"
+    tar -cf - -C "target/$target/release" tako-server tako-network-helper tako-run | zstd -f -o "{{ ARTIFACTS_DIR }}/$name"
     cd "{{ ARTIFACTS_DIR }}"
     if command -v sha256sum >/dev/null; then
         sha256sum "$name" > "$name.sha256"

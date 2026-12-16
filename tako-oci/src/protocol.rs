@@ -8,8 +8,9 @@ use tokio::{
 
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Request {
-    // Readiness must include support for the typed create request.
-    CheckService,
+    // Controllers that only understand RuntimeBackend cannot publish
+    // installations. The installer must restart them before handover.
+    CheckRuntime,
     Create(Box<crate::service::Service>),
     Start(String),
     Wait(String),
@@ -114,4 +115,14 @@ mod tests {
         a.write_u32(u32::MAX).await.unwrap();
         assert!(receive::<Request>(&mut b).await.is_err());
     }
+}
+
+#[test]
+fn installer_probe_rejects_controllers_without_install_support() {
+    // The installer uses the same check on upgrade and rollback.
+    assert_ne!(
+        serde_json::to_value(Request::CheckRuntime).unwrap(),
+        "RuntimeBackend"
+    );
+    assert!(serde_json::from_str::<Request>(r#""RuntimeBackend""#).is_err());
 }

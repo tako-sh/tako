@@ -778,13 +778,19 @@ case "$action" in
           systemctl try-restart "$unit.service" || failed=1
         fi
       done
+      if [ -f "${backup%.tar}.crun" ]; then
+        # Only retire the first helper after the legacy controller has
+        # returned. Preserve the rollback files if recovery needs a retry.
+        [ "$failed" = 0 ] || exit "$failed"
+        rm -f /usr/local/bin/tako-run "${backup%.tar}.crun"
+      fi
       rm -f "$backup" "$backup.active"
       exit "$failed"
     fi
     exit 0
     ;;
   cleanup-upgrade)
-    rm -f /usr/local/bin/tako-server.prev "$backup" "$backup.active"
+    rm -f /usr/local/bin/tako-server.prev "$backup" "$backup.active" "${backup%.tar}.crun"
     exit 0
     ;;
   configure)
@@ -898,7 +904,7 @@ case "$action" in
     rm -f -- "$tako_socket"
     rmdir -- "$(dirname "$tako_socket")" 2>/dev/null || true
     [ "$action" = implode ] || exit 0
-    rm -f /usr/local/bin/tako-server /usr/local/bin/tako-server.prev /usr/local/bin/tako-provision-app /usr/local/bin/tako-server-service /usr/local/bin/tako-server-install-refresh
+    rm -f /usr/local/bin/tako-server /usr/local/bin/tako-server.prev /usr/local/bin/tako-run /usr/local/bin/tako-provision-app /usr/local/bin/tako-server-service /usr/local/bin/tako-server-install-refresh
     rm -f /etc/sudoers.d/tako /etc/tako/isolation.conf
     rm -rf /usr/local/libexec/tako
     exit 0
@@ -1600,7 +1606,7 @@ case "$download_url" in
     tar -xzf "$tmp_payload" -C "$tmp_extract"
     ;;
 esac
-for binary in tako-server tako-network-helper; do
+for binary in tako-server tako-network-helper tako-run; do
   [ -f "$tmp_extract/$binary" ] && [ ! -L "$tmp_extract/$binary" ] && [ -s "$tmp_extract/$binary" ] || {
     echo "error: archive must contain a regular, nonempty $binary binary" >&2
     exit 1
@@ -1640,7 +1646,7 @@ if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; t
     umask 077
     cd /
     set --
-    for path in usr/local/libexec/tako/tako-network-helper \
+    for path in usr/local/bin/tako-run usr/local/libexec/tako/tako-network-helper \
         usr/local/libexec/tako/umoci \
         usr/local/libexec/tako/enter-runtime \
         usr/local/libexec/tako/check-runtime \
@@ -1671,11 +1677,19 @@ if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; t
       if systemctl is-active --quiet "$unit.service"; then printf '%s\n' "$unit" >> "$backup.active"; fi
     done
     mv -f "$backup.new" "$backup"
+    # The old supervisor cannot adopt a Rust bundle. Keep creating crun
+    # bundles until cleanup-upgrade commits the first runtime migration.
+    if [ ! -f usr/local/bin/tako-run ]; then : > "${backup%.tar}.crun"; fi
   )
 fi
 
 install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
 
+# Publish a complete helper before the supervisor can select it.
+if ! need_cmd cmp || ! cmp -s "$tmp_extract/tako-run" /usr/local/bin/tako-run; then
+  install -m 0755 "$tmp_extract/tako-run" /usr/local/bin/tako-run.new
+  mv -f /usr/local/bin/tako-run.new /usr/local/bin/tako-run
+fi
 if ! need_cmd cmp || ! cmp -s "$tmp_bin" /usr/local/bin/tako-server; then
   install -m 0755 "$tmp_bin" /usr/local/bin/tako-server.new
   mv -f /usr/local/bin/tako-server.new /usr/local/bin/tako-server
@@ -1732,7 +1746,7 @@ install_systemd_runtime_units() {
   tako_uid="$(id -u "$TAKO_USER")"
   user_dropin="/etc/systemd/system/user@$tako_uid.service.d"
   install -d -m 0755 "$user_dropin" /etc/systemd/user
-  printf '[Service]\nDelegate=cpu memory pids\n' > "$user_dropin/60-tako-runtime.conf"
+  printf '[Service]\nDelegate=cpu memory pids cpuset\n' > "$user_dropin/60-tako-runtime.conf"
   chmod 0644 "$user_dropin/60-tako-runtime.conf"
   systemctl daemon-reload
   # Keep the user manager active across logout. Undo only our own change.
@@ -1815,6 +1829,10 @@ ConditionUser=$TAKO_USER
 
 [Service]
 Type=exec
+# Task leaves survive runtime and network restarts. The supervisor also
+# moves a pre-upgrade anchor into driver during its first preflight.
+Delegate=cpu memory pids cpuset
+DelegateSubgroup=driver
 # newuidmap and newgidmap require their packaged set-ID privileges.
 NoNewPrivileges=no
 Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -1853,6 +1871,7 @@ Type=exec
 # Keep future task launches and completion recorders on the stable installed
 # path, even when an upgrade replaces the running daemon's executable.
 Environment=TAKO_RUNTIME_BINARY=/usr/local/bin/tako-server
+Environment=TAKO_OCI_RUNTIME=tako-run
 Environment=TAKO_DATA_DIR=$TAKO_HOME
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
