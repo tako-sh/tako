@@ -1,7 +1,7 @@
 //! HTTP instances and workflow workers outlive their server-side observers.
 //! Only explicit removal, always by immutable ID, ends a detached generation.
 
-use crate::service_env;
+use crate::{Service, service_env};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -47,46 +47,32 @@ struct Token {
     token: String,
 }
 
-type Prepared = (Vec<String>, Vec<(String, String)>, tempfile::TempDir);
-
 fn prepare(
-    args: &[impl AsRef<OsStr>],
+    service: &mut Service,
     env: &HashMap<String, String>,
     name: &str,
     labels: &HashMap<String, String>,
     root: &Path,
-) -> Result<Prepared, String> {
-    let mut args = args
-        .iter()
-        .map(|arg| {
-            arg.as_ref()
-                .to_str()
-                .map(str::to_owned)
-                .ok_or("Invalid runtime argument")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let end = args
-        .iter()
-        .position(|arg| arg == "--")
-        .ok_or("Missing runtime image")?;
-    let mut flags = vec![];
-    if let Some(existing) = args[..end]
-        .iter()
-        .find_map(|arg| arg.strip_prefix("--name="))
+) -> Result<tempfile::TempDir, String> {
+    if service
+        .name
+        .as_deref()
+        .is_some_and(|existing| existing != name)
+        || service.job
     {
-        if existing != name {
-            return Err("Inconsistent detached container name".into());
-        }
-    } else {
-        flags.push(format!("--name={name}"));
+        return Err("Inconsistent detached container request".into());
     }
+    service.name = Some(name.to_owned());
     for (key, value) in labels {
         if !key.starts_with("sh.tako.") || key.starts_with(GENERATION) || key.contains('=') {
             return Err("Invalid detached container label".into());
         }
-        let label = format!("--label={key}={value}");
-        if !args[..end].contains(&label) {
-            flags.push(label);
+        if let Some((_, existing)) = service.labels.iter().find(|(k, _)| k == key) {
+            if existing != value {
+                return Err("Conflicting detached container label".into());
+            }
+        } else {
+            service.labels.push((key.clone(), value.clone()));
         }
     }
 
@@ -104,26 +90,25 @@ fn prepare(
         .and_then(OsStr::to_str)
         .and_then(|name| name.strip_prefix("tako-task-"))
         .ok_or("Invalid task directory")?;
-    flags.push(format!("--label={GENERATION}={generation}"));
+    service.labels.push((GENERATION.into(), generation.into()));
     if let Some(value) = env.get(TAKO_BOOTSTRAP_DATA_ENV) {
         let token = serde_json::from_str::<Token>(value)
             .map_err(|_| "Invalid SDK bootstrap envelope")?
             .token;
         crate::write_private(&directory.path().join("token"), token.as_bytes())?;
     }
-    args.splice(end..end, flags);
-    let transport = service_env::prepare(&mut args, env)?;
-    Ok((args, transport, directory))
+    service_env::prepare(service, env)?;
+    Ok(directory)
 }
 
 pub async fn start(
-    args: &[impl AsRef<OsStr>],
+    mut service: Service,
     env: &HashMap<String, String>,
     name: &str,
     labels: &HashMap<String, String>,
 ) -> Result<String, String> {
-    let (args, transport, directory) = prepare(args, env, name, labels, &runtime_dir())?;
-    let id = client::create(&args, &transport, false).await?;
+    let directory = prepare(&mut service, env, name, labels, &runtime_dir())?;
+    let id = client::create(service).await?;
     // Bind the private identity to the runtime's immutable ID. Labels alone
     // (including any inherited from an image) cannot grant token access.
     if let Err(error) = crate::write_private(&directory.path().join("owner"), id.as_bytes()) {

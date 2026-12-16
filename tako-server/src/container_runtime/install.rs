@@ -4,7 +4,7 @@ use crate::app_command::ReleaseManifest;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::path::Path;
-use tako_compose::{Service, ServiceRole};
+use tako_compose::ServiceRole;
 use tako_core::container::{INSTALL_CACHE_ENV, image_install};
 use tako_oci::client;
 use tokio::sync::Mutex;
@@ -85,7 +85,7 @@ pub(super) async fn ensure(
         return Ok(Some(key));
     }
     let name = format!("tako-install-{}", nanoid::nanoid!(16));
-    let args = Service::single(
+    let mut service = tako_compose::single_service(
         image,
         ServiceRole::Install {
             name: &name,
@@ -97,10 +97,11 @@ pub(super) async fn ensure(
         None,
         None,
         tako_spawn::APP_DATA_UMASK,
-    )?
-    .runtime_args();
-    let env = INSTALL_CACHE_ENV.map(|(k, v)| (k.to_owned(), v.to_owned()));
-    let (outcome, id) = crate::release_command::run_job(&args, &env, Some(marker)).await?;
+    )?;
+    service.env = INSTALL_CACHE_ENV
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into();
+    let (outcome, id) = crate::release_command::run_job(service, Some(marker)).await?;
     if outcome.timed_out {
         return Err("Dependency installation timed out".into());
     }

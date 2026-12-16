@@ -290,9 +290,11 @@ impl ServerState {
         let command = |run: &[String]| {
             #[cfg(test)]
             if image == crate::container_runtime::TEST_IMAGE {
-                return Ok(run.iter().map(std::ffi::OsString::from).collect());
+                return Ok(tako_workflows::WorkerCommand::Process(
+                    run.iter().map(std::ffi::OsString::from).collect(),
+                ));
             }
-            let args = build_container_role_args(
+            let service = role_service(
                 &image,
                 &worker_env,
                 run,
@@ -302,7 +304,9 @@ impl ServerState {
                 install.as_deref(),
             )
             .map_err(StateStoreError::InvalidData)?;
-            Ok::<Vec<_>, StateStoreError>(args.into_iter().map(std::ffi::OsString::from).collect())
+            Ok::<_, StateStoreError>(tako_workflows::WorkerCommand::Container(
+                std::sync::Arc::new(service),
+            ))
         };
         let mut lanes = Vec::new();
         for (name, worker) in workers {
@@ -338,10 +342,8 @@ impl ServerState {
             HashMap::new(),
             None,
         );
-        spec.container = true;
         #[cfg(test)]
         if image == crate::container_runtime::TEST_IMAGE {
-            spec.container = false;
             inject_app_data_dir_env(&mut spec.env, &data_paths);
         }
         spec.lanes = lanes;

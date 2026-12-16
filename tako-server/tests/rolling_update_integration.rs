@@ -1,6 +1,5 @@
 mod support;
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -238,6 +237,28 @@ const server = Bun.serve(
 }
 
 #[test]
+fn server_ignores_test_secrets_even_in_debug_builds() {
+    if !can_bind_local_ports() {
+        return;
+    }
+    let server = TestServer::start();
+    // No agent is enrolled. Neither a matching nor a missing scope may
+    // turn a stale fixture into a successful snapshot.
+    fs::write(
+        server.data_dir().join("test-secrets.json"),
+        r#"{"shop/production":{"app":{"KEY":"stale"}}}"#,
+    )
+    .unwrap();
+    for app in ["shop/production", "other/production"] {
+        let response = server.send_command(&serde_json::json!({
+            "command": "secrets_digest", "app": app,
+        }));
+        assert_eq!(response["status"], "error");
+        assert!(response["message"].as_str().unwrap().contains("secrets"));
+    }
+}
+
+#[test]
 fn failed_rolling_update_keeps_previous_release_serving() {
     if !bun_ok() {
         return;
@@ -269,38 +290,12 @@ fn failed_rolling_update_keeps_previous_release_serving() {
 
     let old_host = "rollback.localhost";
     let new_host = "rollback-new.localhost";
-    let old_secrets: HashMap<String, String> =
-        HashMap::from([("API_KEY".to_string(), "old-secret".to_string())]);
-    let new_secrets: HashMap<String, String> =
-        HashMap::from([("API_KEY".to_string(), "new-secret".to_string())]);
-
-    // Debug server builds read an app environment's secrets from this file
-    // instead of the network agent, which this test does not run.
-    let pin = |secrets: &HashMap<String, String>, token: &str| -> String {
-        std::fs::write(
-            server.data_dir().join("test-secrets.json"),
-            serde_json::to_vec(&serde_json::json!({
-                app_id: {"app": secrets, "credentials": {"ssl.cloudflare": token}}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let response = server.send_command(&serde_json::json!({
-            "command": "secrets_digest",
-            "app": app_id,
-        }));
-        response["data"]["digest"]
-            .as_str()
-            .unwrap_or_else(|| panic!("secrets_digest should return a digest: {response}"))
-            .to_string()
-    };
     let resp = server.send_command(&serde_json::json!({
         "command": "deploy",
         "app": app_id,
         "version": "v1",
         "path": app_dir_v1.to_string_lossy(),
         "routes": [old_host],
-        "secrets_digest": pin(&old_secrets, "old-token"),
         "ssl": {"provider": "letsencrypt"},
     }));
     assert_eq!(
@@ -332,7 +327,6 @@ fn failed_rolling_update_keeps_previous_release_serving() {
         "version": "v2",
         "path": app_dir_v2.to_string_lossy(),
         "routes": [new_host],
-        "secrets_digest": pin(&new_secrets, "new-token"),
     }));
     assert_eq!(
         resp.get("status").and_then(|s| s.as_str()),
@@ -392,24 +386,6 @@ fn failed_rolling_update_keeps_previous_release_serving() {
                 && build.get("state").and_then(|s| s.as_str()) == Some("running")
         }),
         "expected running build status for v1 after rollback: {status}"
-    );
-
-    let secrets_hash = server.send_command(&serde_json::json!({
-        "command": "get_secrets_hash",
-        "app": app_id,
-    }));
-    let restored_hash = secrets_hash
-        .get("data")
-        .and_then(|data| data.get("hash"))
-        .and_then(|hash| hash.as_str())
-        .unwrap_or_else(|| panic!("secrets hash should include data.hash: {secrets_hash}"));
-    let expected_hash = tako_core::compute_secrets_hash(&HashMap::from([(
-        "API_KEY".to_string(),
-        "old-secret".to_string(),
-    )]));
-    assert_eq!(
-        restored_hash, expected_hash,
-        "failed deploy should restore previous secrets"
     );
 
     let state_db = server.data_dir().join("state.redb");

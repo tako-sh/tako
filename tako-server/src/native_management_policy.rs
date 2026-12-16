@@ -8,94 +8,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Component, Path};
-use tako_core::{Command, DatabaseBinding, StorageBinding, StorageProvider};
+use tako_core::{Command, CommandClass, DatabaseBinding, StorageBinding, StorageProvider};
 use tako_network::{AppEnv, Permissions};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CommandClass<'a> {
-    AuthenticatedProbe,
-    DeploymentPreflight,
-    ServerAdmin,
-    InternalWorker,
-    Application { app: &'a str },
-}
-
-/// Classification alone grants nothing. New protocol variants must be reviewed.
-pub(crate) fn classify(command: &Command) -> CommandClass<'_> {
-    match command {
-        Command::Hello { .. } | Command::ServerInfo => CommandClass::AuthenticatedProbe,
-        Command::CheckDeploySpace { .. } => CommandClass::DeploymentPreflight,
-        Command::List
-        | Command::Routes
-        | Command::DrainServer { .. }
-        | Command::ResumeServer
-        | Command::EnterUpgrading { .. }
-        | Command::ExitUpgrading { .. }
-        | Command::InjectChallengeToken { .. }
-        | Command::CreateDatabase { .. }
-        | Command::DeleteDatabase { .. }
-        | Command::DatabaseStatus { .. }
-        | Command::ConfigureDatabaseBackup { .. }
-        | Command::GrantDatabases { .. }
-        | Command::SnapshotDatabase { app: None, .. }
-        | Command::ListDatabaseSnapshots { .. }
-        | Command::RestoreDatabase { .. }
-        | Command::QueryDatabase { .. }
-        | Command::QueryKv { .. }
-        | Command::MigrateDatabase { app: None, .. }
-        | Command::ResetDatabase { .. }
-        | Command::BeginDatabaseImport { .. }
-        | Command::DatabaseImportChunk { .. }
-        | Command::FinishDatabaseImport { .. }
-        | Command::BeginDatabaseExport { .. }
-        | Command::DatabaseExportChunk { .. }
-        | Command::FinishDatabaseExport { .. } => CommandClass::ServerAdmin,
-        // Before its release command, a deployer may snapshot a database its
-        // app environment uses; the handler checks that relationship.
-        Command::SnapshotDatabase { app: Some(app), .. }
-        | Command::MigrateDatabase { app: Some(app), .. } => CommandClass::Application { app },
-        Command::RegisterSchedules { .. }
-        | Command::ClaimRun { .. }
-        | Command::HeartbeatRun { .. }
-        | Command::SaveStep { .. }
-        | Command::GetRunResult { .. }
-        | Command::CompleteRun { .. }
-        | Command::CancelRun { .. }
-        | Command::FailRun { .. }
-        | Command::DeferRun { .. }
-        | Command::WaitForEvent { .. }
-        | Command::WaitForRun { .. }
-        | Command::NetworkCall { .. }
-        | Command::ChannelPublish { .. }
-        | Command::Cache { .. }
-        | Command::Kv { .. }
-        | Command::ChannelClose { .. } => CommandClass::InternalWorker,
-        Command::PrepareRelease { app, .. }
-        | Command::PrepareReleaseUpload { app, .. }
-        | Command::PrepareDeploy { app, .. }
-        | Command::CleanupPreparedDeploy { app, .. }
-        | Command::CleanupRelease { app, .. }
-        | Command::FinalizeRelease { app, .. }
-        | Command::RunRelease { app, .. }
-        | Command::Deploy { app, .. }
-        | Command::Scale { app, .. }
-        | Command::Start { app, .. }
-        | Command::Stop { app, .. }
-        | Command::Delete { app }
-        | Command::Status { app }
-        | Command::ListReleases { app }
-        | Command::Rollback { app, .. }
-        | Command::StageRollback { app, .. }
-        | Command::SecretsDigest { app, .. }
-        | Command::GetSecretsHash { app }
-        | Command::EnqueueRun { app, .. }
-        | Command::Signal { app, .. }
-        | Command::ListWorkflowRuns { app, .. }
-        | Command::GetWorkflowRun { app, .. }
-        | Command::RetryWorkflowRun { app, .. }
-        | Command::CancelWorkflowRun { app, .. } => CommandClass::Application { app },
-    }
-}
 
 /// The database bindings this server holds for one app environment. Never
 /// construct from request metadata or substitute empty values when reading
@@ -193,8 +107,8 @@ pub(crate) fn authorize_command(
     permissions
         .validate()
         .map_err(|_| Denial("Authenticated management permissions are invalid."))?;
-    let scope = match classify(command) {
-        CommandClass::InternalWorker => {
+    let scope = match command.class() {
+        CommandClass::InternalWorker { .. } => {
             return Err(Denial(
                 "Internal worker commands are not allowed on public management.",
             ));
@@ -215,7 +129,7 @@ pub(crate) fn authorize_command(
                 authorize_app(permissions, scope, scope.as_str())
             };
         }
-        CommandClass::Application { app } => {
+        CommandClass::Application { app, .. } => {
             let scope = scope.ok_or(SCOPE_REQUIRED)?;
             authorize_app(permissions, scope, app)?;
             if !permissions.is_full() && !deploy_client_command(command) {
@@ -656,7 +570,7 @@ mod tests {
             json!({"command":"begin_database_export","name":id}),
         ] {
             let command: Command = serde_json::from_value(command).unwrap();
-            assert_eq!(classify(&command), CommandClass::ServerAdmin, "{command:?}");
+            assert_eq!(command.class(), CommandClass::ServerAdmin, "{command:?}");
         }
         // The pre-release snapshot is the app deployer's; the server checks the
         // app uses the database.
@@ -665,9 +579,9 @@ mod tests {
         }))
         .unwrap();
         assert!(
-            matches!(classify(&release), CommandClass::Application { .. }),
+            matches!(release.class(), CommandClass::Application { .. }),
             "{:?}",
-            classify(&release)
+            release.class()
         );
         // So are its own app's migrations, on a database its app uses.
         let migrations: Command = serde_json::from_value(json!({
@@ -677,9 +591,10 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            classify(&migrations),
+            migrations.class(),
             CommandClass::Application {
-                app: "demo/staging"
+                app: "demo/staging",
+                allow_internal: false
             }
         );
     }
@@ -870,9 +785,10 @@ mod tests {
         for name in APP_COMMANDS {
             let command = f.command(name);
             assert_eq!(
-                classify(&command),
+                command.class(),
                 CommandClass::Application {
-                    app: f.scope.as_str()
+                    app: f.scope.as_str(),
+                    allow_internal: matches!(*name, "enqueue_run" | "signal")
                 }
             );
             let expected = if DEPLOY_CLIENT_COMMANDS.contains(name) {
@@ -947,7 +863,13 @@ mod tests {
                 "lease_ms": 1000, "id": "run-1", "step_name": "step", "result": {},
                 "error": "failed", "finalize": true, "channel": "private",
             }));
-            assert_eq!(classify(&command), CommandClass::InternalWorker, "{name}");
+            assert_eq!(
+                command.class(),
+                CommandClass::InternalWorker {
+                    app: f.scope.as_str()
+                },
+                "{name}"
+            );
             for permissions in [&f.permissions, &admin] {
                 let error = authorize_command(permissions, Some(&f.scope), &command, &f.context())
                     .unwrap_err();
@@ -975,7 +897,7 @@ mod tests {
                 key_authorization: "x".into(),
             },
         ] {
-            assert_eq!(classify(&command), CommandClass::ServerAdmin);
+            assert_eq!(command.class(), CommandClass::ServerAdmin);
             for permissions in [&network_admin, &f.permissions] {
                 assert!(
                     authorize_command(permissions, Some(&f.scope), &command, &f.context()).is_err()
@@ -1011,7 +933,7 @@ mod tests {
             },
             Command::ServerInfo,
         ] {
-            assert_eq!(classify(&command), CommandClass::AuthenticatedProbe);
+            assert_eq!(command.class(), CommandClass::AuthenticatedProbe);
             assert!(
                 authorize_command(
                     &Permissions::Deploy(Default::default()),
@@ -1025,7 +947,7 @@ mod tests {
         let command = Command::CheckDeploySpace {
             min_free_bytes: u64::MAX,
         };
-        assert_eq!(classify(&command), CommandClass::DeploymentPreflight);
+        assert_eq!(command.class(), CommandClass::DeploymentPreflight);
         assert!(f.authorize(&command).is_ok());
         assert_eq!(
             authorize_command(&f.permissions, None, &command, &f.context()),

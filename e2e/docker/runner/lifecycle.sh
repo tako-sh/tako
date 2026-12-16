@@ -64,6 +64,40 @@ upgrade_under_traffic() {
   echo "Graceful handover served $(wc -l < "$TMP_ROOT/handover.log") consecutive HTTP requests"
 }
 
+# Exercise an actual systemd failure with the packaged release and live workloads.
+# Stay on the same admin SSH connection while the network agent is unavailable.
+rollback_failed_upgrade() {
+  local host=$1
+  lifecycle_host "$host" enter
+  ssh_admin "$host" 'sudo -n timeout 180 sh -eu' <<'ROLLBACK'
+test -f /.dockerenv
+case "$(cat /etc/hostname)" in server-ubuntu|server-alma) ;; *) exit 1;; esac
+agent=tako-network-agent.service
+unit=/etc/systemd/system/$agent
+service=/usr/local/bin/tako-server-service
+systemctl is-active --quiet "$agent"
+standby=$(systemctl show -p ActiveState --value tako-server-standby.service)
+before=$(sha256sum "$unit")
+install -m 0755 /usr/local/bin/tako-server /usr/local/bin/tako-server.prev
+TAKO_RESTART_SERVICE=0 TAKO_SERVER_URL=file:///opt/e2e-tako-server.tar.zst sh /opt/e2e/install-server.sh
+# The saved unit must replace this broken one, and a failed try-restart
+# must not turn a previously running agent into a permanently stopped one.
+printf '\n[Service]\nRestart=no\nExecStartPre=/usr/bin/false\n' >> "$unit"
+systemctl daemon-reload
+if "$service" upgrade-companions; then
+  echo 'Expected the agent restart to fail' >&2
+  exit 1
+fi
+systemctl is-failed --quiet "$agent"
+"$service" rollback
+test "$(sha256sum "$unit")" = "$before"
+systemctl is-active --quiet "$agent"
+test "$(systemctl show -p ActiveState --value tako-server-standby.service)" = "$standby"
+"$service" cleanup-upgrade
+ROLLBACK
+  lifecycle_host "$host" exit-upgrade
+}
+
 lifecycle_check_sdk() {
   local host=$1 route=$2 kind=$3
   wait_tako_management_http "$host"
@@ -90,10 +124,12 @@ lifecycle_check_sdk() {
 run_lifecycle_checks() {
   local host=$1 route=$2 kind=$3 before after phase
   before=$(lifecycle_host "$host" snapshot "$kind")
-  for phase in upgrade restart crash runtime-restart runtime-crash broker-crash; do
+  for phase in upgrade rollback restart crash runtime-restart runtime-crash broker-crash; do
     echo "Checking warm $kind $phase on $host"
     if [[ "$phase" == upgrade ]]; then
       upgrade_under_traffic "$host" "$route" "$kind"
+    elif [[ "$phase" == rollback ]]; then
+      rollback_failed_upgrade "$host"
     else
       # The proxy can be unavailable until systemd starts the successor.
       lifecycle_host "$host" "$phase"

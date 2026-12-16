@@ -8,12 +8,9 @@ use tokio::{
 
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Request {
-    Check,
-    Create {
-        args: Vec<String>,
-        env: Vec<(String, String)>,
-        job: bool,
-    },
+    // Readiness must include support for the typed create request.
+    CheckService,
+    Create(Box<crate::service::Service>),
     Start(String),
     Wait(String),
     Stop(String, u64),
@@ -73,6 +70,43 @@ pub(crate) fn check_peer(stream: &UnixStream) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn create_preserves_literal_arguments_and_separates_secret_payloads() {
+        let mut service = crate::service::Service::new("image", Some("app"));
+        service.program.command = vec![
+            "--".into(),
+            "--privileged".into(),
+            "".into(),
+            "a,b=c".into(),
+        ];
+        service
+            .env
+            .push(("__TAKO_OCI_SECRET_resource0".into(), "ordinary".into()));
+        service.secrets.push(crate::service::Secret {
+            target: "/run/config".into(),
+            uid: 0,
+            gid: 0,
+            mode: 0o444,
+            value: "private\nvalue".into(),
+        });
+        let (mut sender, mut receiver) = UnixStream::pair().unwrap();
+        send(&mut sender, &Request::Create(Box::new(service.clone())))
+            .await
+            .unwrap();
+        let Request::Create(decoded) = receive(&mut receiver).await.unwrap() else {
+            panic!("expected create")
+        };
+        assert_eq!(*decoded, service);
+        assert!(!format!("{decoded:?}").contains("private"));
+        #[cfg(target_os = "linux")]
+        {
+            let spec = crate::spec::Spec::try_from(*decoded).unwrap();
+            assert_eq!(spec.env["__TAKO_OCI_SECRET_resource0"], "ordinary");
+            assert_eq!(spec.secrets.len(), 1);
+            assert!(!spec.options.contains_key("privileged"));
+        }
+    }
+
     #[tokio::test]
     async fn framing_refuses_oversize_before_reading_payload() {
         let (mut a, mut b) = UnixStream::pair().unwrap();

@@ -202,6 +202,17 @@ export class TakoTerminal {
     return trim ? line.translateToString(true) : line.translateToString(false);
   }
 
+  /** Locate a required marker on the row containing the given text. */
+  locate(text: string, marker = text): [number, number] {
+    for (let row = 0; row < this.terminal.buffer.active.length; row++) {
+      const line = this.row(row, false);
+      if (!line.includes(text)) continue;
+      const col = line.indexOf(marker);
+      if (col >= 0) return [row, col];
+    }
+    throw new Error(`Missing terminal marker "${marker}" on the line containing "${text}"`);
+  }
+
   /** Get cell info at (row, col). */
   cell(row: number, col: number): CellInfo | null {
     const line = this.terminal.buffer.active.getLine(row);

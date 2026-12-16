@@ -193,9 +193,7 @@ pub(crate) struct ContainerRunConfig<'a> {
     pub(crate) options: &'a ContainerOptions,
 }
 
-pub(crate) fn build_container_run_args(
-    config: ContainerRunConfig<'_>,
-) -> Result<Vec<String>, String> {
+pub(crate) fn http_service(config: ContainerRunConfig<'_>) -> Result<Service, String> {
     let ContainerRunConfig {
         name,
         image,
@@ -228,7 +226,7 @@ pub(crate) fn build_container_run_args(
 }
 
 /// Hooks and workflow workers use the release image with a literal command override.
-pub(crate) fn build_container_role_args(
+pub(crate) fn role_service(
     image: &str,
     env: &HashMap<String, String>,
     run: &[String],
@@ -236,7 +234,7 @@ pub(crate) fn build_container_role_args(
     options: &ContainerOptions,
     hook_name: Option<&str>,
     install: Option<&str>,
-) -> Result<Vec<String>, String> {
+) -> Result<Service, String> {
     let role = match hook_name {
         Some(name) => ServiceRole::Hook { name, command: run },
         None => ServiceRole::Worker { command: run },
@@ -251,8 +249,8 @@ fn single_service(
     env: &HashMap<String, String>,
     socket_dir: Option<&Path>,
     install: Option<&str>,
-) -> Result<Vec<String>, String> {
-    Service::single(
+) -> Result<Service, String> {
+    let mut service = tako_compose::single_service(
         image,
         role,
         options,
@@ -260,8 +258,11 @@ fn single_service(
         socket_dir,
         crate::compose_runtime::NATIVE_NETWORK.get(),
         tako_spawn::APP_DATA_UMASK,
-    )
-    .map(|service| service.with_install(install).runtime_args())
+    )?;
+    service.installation = install.map(|key| tako_oci::service::Installation::Prepared {
+        key: key.to_owned(),
+    });
+    Ok(service)
 }
 
 pub(crate) fn build_container_run_env(
@@ -357,8 +358,8 @@ pub(crate) async fn start_http(
         (FINGERPRINT.into(), fingerprint.to_owned()),
         (PORT.into(), config.host_port.to_string()),
     ]);
-    let args = build_container_run_args(config)?;
-    let id = detached::start(&args, env, name, &labels).await?;
+    let service = http_service(config)?;
+    let id = detached::start(service, env, name, &labels).await?;
     match detached::inspect(&id).await {
         Ok(Some(item)) => Ok(item.into()),
         Ok(None) => Err("HTTP container disappeared after starting".into()),
@@ -476,7 +477,7 @@ mod tests {
             ..Default::default()
         };
         let socket_dir = Some(Path::new("/srv/apps/demo/sdk"));
-        let http = build_container_run_args(ContainerRunConfig {
+        let http = http_service(ContainerRunConfig {
             name: "tako-my-app-abc",
             image: "test:v1",
             install: Some("ready"),
@@ -488,11 +489,12 @@ mod tests {
             options: &options,
         })
         .unwrap();
-        assert!(http.contains(&"--publish=127.0.0.1:49152:3000/tcp".to_string()));
-        assert!(!http.contains(&"--rm".into()));
+        assert_eq!(http.ports[0].host, Some(49152));
+        assert_eq!(http.ports[0].target, 3000);
+        assert!(!http.job);
         let command = vec!["./task".into(), "$HOME; with spaces".into(), "".into()];
         let run = |name| {
-            build_container_role_args(
+            role_service(
                 "test:v1",
                 &env,
                 &command,
@@ -505,34 +507,30 @@ mod tests {
         };
         let worker = run(None);
         let hook = run(Some("tako-hook-test"));
-        assert!(hook.contains(&"--name=tako-hook-test".into()));
-        for args in [&worker, &hook] {
-            assert!(args.ends_with(&[
-                r#"--entrypoint=["./task"]"#.into(),
-                "--".into(),
-                "test:v1".into(),
-                "$HOME; with spaces".into(),
-                "".into()
-            ]));
+        assert_eq!(hook.name.as_deref(), Some("tako-hook-test"));
+        for service in [&worker, &hook] {
+            assert_eq!(service.program.entrypoint.as_ref().unwrap(), &["./task"]);
+            assert_eq!(service.program.command, ["$HOME; with spaces", ""]);
         }
-        for args in [http, worker, hook] {
-            assert!(args.contains(&"--tako-prepared=ready".into()));
-            assert!(args.contains(&"--pull=never".into()));
-            assert!(args.contains(&"--security-opt=no-new-privileges".into()));
-            assert!(args.contains(&"--umask=0007".into()));
-            assert!(args.contains(&"--pids-limit=512".into()));
-            assert!(args.contains(&"--mount=type=bind,source=/srv/app,target=/data".into()));
-            assert!(args.contains(
-                &"--mount=type=bind,source=/srv/apps/demo/sdk,target=/run/tako,ro".into()
-            ));
-            assert!(args.contains(&"--user=1000:1001".into()));
-            assert!(args.contains(&"--group-add=keep-groups".into()));
-            assert!(!args.contains(&"--env-file=/dev/stdin".into()));
+        for service in [http, worker, hook] {
+            use tako_oci::service::Mount;
             assert!(
-                !args
-                    .iter()
-                    .any(|arg| arg.contains("secret") || arg.contains("LD_PRELOAD"))
+                matches!(&service.installation, Some(tako_oci::service::Installation::Prepared { key }) if key == "ready")
             );
+            assert_eq!(service.umask, Some(0o007));
+            assert_eq!(service.limits.pids.as_deref(), Some("512"));
+            assert!(
+                service
+                    .mounts
+                    .contains(&Mount::bind("/srv/app", "/data", false).unwrap())
+            );
+            assert!(
+                service
+                    .mounts
+                    .contains(&Mount::bind("/srv/apps/demo/sdk", "/run/tako", true).unwrap())
+            );
+            assert_eq!(service.user.as_deref(), Some("1000:1001"));
+            assert!(service.env.is_empty() && service.secrets.is_empty());
         }
         let runtime = build_container_run_env(
             &env,
@@ -586,7 +584,7 @@ mod tests {
         assert_eq!(runtime["DATABASE_URL"], "private-db");
         assert!(!runtime.contains_key("OTHER_KEY"));
         assert!(!runtime.contains_key(TAKO_BOOTSTRAP_DATA_ENV));
-        let args = build_container_run_args(ContainerRunConfig {
+        let service = http_service(ContainerRunConfig {
             name: "plain",
             image: "plain:v1",
             install: None,
@@ -598,11 +596,9 @@ mod tests {
             options: &options,
         })
         .unwrap();
-        assert!(!args.iter().any(|arg| arg.contains("/run/tako")));
-        assert!(
-            !args
-                .iter()
-                .any(|arg| arg.contains("private-db") || arg.contains("internal-token"))
-        );
+        assert!(!service.mounts.iter().any(
+            |m| matches!(m,tako_oci::service::Mount::Bind {target,..} if target == "/run/tako")
+        ));
+        assert!(service.env.is_empty() && service.secrets.is_empty());
     }
 }

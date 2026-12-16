@@ -1,5 +1,6 @@
 //! Serve Tako's internal HTTP endpoints from an application-owned server.
 
+use crate::ErrorCode::{self, InvalidRequest};
 use crate::handler::{HandlerError, Registry};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue};
@@ -140,14 +141,12 @@ fn response_bytes(
     response
 }
 
-fn reject(message: &'static str, code: Option<&'static str>) -> Value {
-    let mut body = serde_json::Map::new();
-    body.insert("status".into(), json!("error"));
-    body.insert("message".into(), json!(message));
+fn reject(message: &'static str, code: Option<ErrorCode>) -> Value {
+    let mut body = json!({"status": "error", "message": message});
     if let Some(code) = code {
-        body.insert("code".into(), json!(code));
+        body["code"] = json!(code.as_str());
     }
-    Value::Object(body)
+    body
 }
 
 async fn handle_network<B: Body>(
@@ -161,7 +160,7 @@ async fn handle_network<B: Body>(
     if request.method() != Method::POST {
         return response(
             StatusCode::METHOD_NOT_ALLOWED,
-            reject("Method not allowed", Some("invalid_request")),
+            reject("Method not allowed", Some(InvalidRequest)),
             token,
         );
     }
@@ -174,7 +173,7 @@ async fn handle_network<B: Body>(
         Err(_) => {
             return response(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                reject("Network request too large", Some("invalid_request")),
+                reject("Network request too large", Some(InvalidRequest)),
                 token,
             );
         }
@@ -184,7 +183,7 @@ async fn handle_network<B: Body>(
         Err(_) => {
             return response(
                 StatusCode::BAD_REQUEST,
-                reject("Invalid network invocation", Some("invalid_request")),
+                reject("Invalid network invocation", Some(InvalidRequest)),
                 token,
             );
         }
@@ -197,14 +196,14 @@ async fn handle_network<B: Body>(
     let Some((name, request)) = name.zip(request) else {
         return response(
             StatusCode::BAD_REQUEST,
-            reject("Invalid network invocation", Some("invalid_request")),
+            reject("Invalid network invocation", Some(InvalidRequest)),
             token,
         );
     };
     if request.get("operation").and_then(Value::as_str) != Some("call") {
         return response(
             StatusCode::BAD_REQUEST,
-            reject("Unsupported network operation", Some("invalid_request")),
+            reject("Unsupported network operation", Some(InvalidRequest)),
             token,
         );
     }
@@ -233,7 +232,7 @@ async fn handle_network<B: Body>(
         }
         Err(HandlerError::InvalidInput) => response(
             StatusCode::BAD_REQUEST,
-            reject("Invalid network input", Some("invalid_request")),
+            reject("Invalid network input", Some(InvalidRequest)),
             token,
         ),
         Err(HandlerError::Application) => response(

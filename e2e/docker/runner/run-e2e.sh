@@ -1694,6 +1694,10 @@ for entry in "${SERVERS[@]}"; do
   fi
   cat "$DEPLOY_LOG"
 
+  # Check before any app traffic could trigger a cold start.
+  if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
+    lifecycle_host "$server" warm "$APP_NAME/production"
+  fi
   CURRENT_LINK=$(resolve_current_release_link "$server" || true)
 
   if [[ -z "$CURRENT_LINK" ]]; then

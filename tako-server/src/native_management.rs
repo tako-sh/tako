@@ -363,7 +363,7 @@ fn authorize_command(
         &PolicyContext { data_dir, app },
     )
     .map_err(|denial| denial.to_string())?;
-    if let policy::CommandClass::Application { app } = policy::classify(command) {
+    if let tako_core::CommandClass::Application { app, .. } = command.class() {
         upload::confined_directory(&crate::release::app_root(data_dir, app).join("shared/logs"))
             .map_err(|_| "Managed shared log directory must not redirect".to_string())?;
     }

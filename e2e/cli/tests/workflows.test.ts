@@ -1,28 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, test } from "bun:test";
 import { run } from "../helpers/terminal";
-
-let project: string;
-let env: Record<string, string>;
-
-beforeEach(async () => {
-  project = await mkdtemp(join(tmpdir(), "tako-workflows-"));
-  const takoHome = join(project, ".tako-home");
-  await mkdir(takoHome);
-  await writeFile(join(takoHome, "config.toml"), "");
-  await writeFile(join(project, "package.json"), JSON.stringify({ name: "demo" }));
-  await writeFile(
-    join(project, "tako.toml"),
-    'name = "demo"\nruntime = "bun"\nmain = "index.ts"\n\n[envs.production]\nroute = "demo.example.com"\n',
-  );
-  env = { HOME: project, TAKO_HOME: takoHome };
-});
-
-afterEach(async () => {
-  await rm(project, { recursive: true, force: true });
-});
 
 describe("tako workflow", () => {
   test("help lists the run commands", async () => {
@@ -66,26 +43,5 @@ describe("tako workflow", () => {
     const { screen, exitCode } = await run(["workflow", "retry"], { cols: 200 });
     expect(exitCode).toBe(2);
     expect(screen).toContain("<RUN_ID>");
-  });
-
-  test("JSON failure without a network is a structured error", async () => {
-    const { screen, exitCode } = await run(["--json", "workflow", "list", "--env", "production"], {
-      cwd: project,
-      env,
-      cols: 400,
-    });
-    expect(exitCode).toBe(1);
-    expect(screen).toMatch(/"ok":\s*false/);
-    expect(screen).toContain("No network on this machine");
-  });
-
-  test("refuses the development environment", async () => {
-    const { screen, exitCode } = await run(
-      ["--json", "workflow", "cancel", "run_1", "--env", "development"],
-      { cwd: project, env, cols: 400 },
-    );
-    expect(exitCode).toBe(1);
-    expect(screen).toMatch(/"ok":\s*false/);
-    expect(screen).toContain("Workflow run commands only work against deployed environments.");
   });
 });

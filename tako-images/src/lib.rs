@@ -6,6 +6,7 @@ use sha2::Sha256;
 use std::borrow::Cow;
 use std::time::Duration;
 
+pub mod fetch;
 mod source;
 mod transform;
 

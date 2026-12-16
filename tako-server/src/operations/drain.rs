@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde::Serialize;
-use tako_core::{AppState, Command, InstanceState, Response};
+use tako_core::{AppState, InstanceState, Response};
 use tokio::time::Instant;
 
 const MAX_DRAIN_SECONDS: u64 = 3600;
@@ -27,84 +27,6 @@ pub(crate) struct DrainReport {
     remaining_workflow_workers: usize,
     remaining_workflow_background_tasks: usize,
     errors: Vec<String>,
-}
-
-pub(super) fn blocked_while_draining(command: &Command) -> bool {
-    match command {
-        Command::PrepareRelease { .. }
-        | Command::PrepareReleaseUpload { .. }
-        | Command::PrepareDeploy { .. }
-        | Command::FinalizeRelease { .. }
-        | Command::RunRelease { .. }
-        | Command::Deploy { .. }
-        | Command::Scale { .. }
-        | Command::Start { .. }
-        | Command::Stop {
-            service: Some(_), ..
-        }
-        | Command::Rollback { .. }
-        | Command::StageRollback { .. }
-        | Command::EnqueueRun { .. }
-        | Command::RegisterSchedules { .. }
-        | Command::ClaimRun { .. }
-        | Command::Signal { .. }
-        | Command::RetryWorkflowRun { .. } => true,
-        Command::Hello { .. }
-        | Command::ServerInfo
-        | Command::DrainServer { .. }
-        | Command::ResumeServer
-        | Command::CleanupPreparedDeploy { .. }
-        | Command::CleanupRelease { .. }
-        | Command::CheckDeploySpace { .. }
-        | Command::SecretsDigest { .. }
-        | Command::Stop { service: None, .. }
-        | Command::Delete { .. }
-        | Command::Status { .. }
-        | Command::List
-        | Command::ListReleases { .. }
-        | Command::Routes
-        | Command::GetSecretsHash { .. }
-        | Command::EnterUpgrading { .. }
-        | Command::ExitUpgrading { .. }
-        | Command::InjectChallengeToken { .. }
-        | Command::ListWorkflowRuns { .. }
-        | Command::GetWorkflowRun { .. }
-        | Command::CancelWorkflowRun { .. }
-        | Command::HeartbeatRun { .. }
-        | Command::SaveStep { .. }
-        | Command::GetRunResult { .. }
-        | Command::CompleteRun { .. }
-        | Command::CancelRun { .. }
-        | Command::FailRun { .. }
-        | Command::DeferRun { .. }
-        | Command::WaitForEvent { .. }
-        | Command::WaitForRun { .. }
-        | Command::NetworkCall { .. }
-        | Command::Cache { .. }
-        | Command::Kv { .. }
-        | Command::ChannelPublish { .. }
-        | Command::ChannelClose { .. }
-        // Database operations neither start app processes nor touch
-        // releases; restores pause the database themselves.
-        | Command::CreateDatabase { .. }
-        | Command::DeleteDatabase { .. }
-        | Command::DatabaseStatus { .. }
-        | Command::ConfigureDatabaseBackup { .. }
-        | Command::GrantDatabases { .. }
-        | Command::SnapshotDatabase { .. }
-        | Command::ListDatabaseSnapshots { .. }
-        | Command::RestoreDatabase { .. }
-        | Command::QueryDatabase { .. }
-        | Command::QueryKv { .. }
-        | Command::MigrateDatabase { .. }
-        | Command::ResetDatabase { .. }
-        | Command::BeginDatabaseImport { .. }
-        | Command::DatabaseImportChunk { .. }
-        | Command::FinishDatabaseImport { .. }
-        | Command::BeginDatabaseExport { .. }
-        | Command::DatabaseExportChunk { .. }
-        | Command::FinishDatabaseExport { .. } => false,
-    }
 }
 
 impl crate::ServerState {

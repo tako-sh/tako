@@ -4,54 +4,58 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
 };
 
-fn request(flags: &[&str], env: &[(&str, &str)]) -> Result<Spec, String> {
-    let args = ["--name=app", "--label=sh.tako.managed=true"]
-        .iter()
-        .chain(flags)
-        .chain(&["--", "sha256:1"])
-        .map(|v| v.to_string())
-        .collect::<Vec<_>>();
-    let env = env
-        .iter()
-        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
-        .collect::<Vec<_>>();
-    parse(&args, &env)
+use crate::service::{self, Service};
+
+fn request() -> Service {
+    Service::new("sha256:1", Some("app"))
 }
 
 #[test]
 fn service_boundaries_and_limits() {
-    let spec = request(
-        &[
-            "--pull=never",
-            "--image-volume=ignore",
-            "--http-proxy=false",
-            "--security-opt=no-new-privileges",
-            "--label=sh.tako.kind=http",
-            "--network=tako-app-abc123",
-            "--label=sh.tako.network=00112233445566778899aabbccddeeff",
-            "--network=tako-svc-001122334455",
-            "--dns=10.64.1.1",
-            "--publish=127.0.0.1::80/tcp",
-            "--mount=type=bind,source=/opt/tako/apps/app/prod/data/app,target=/tako/data",
-            "--group-add=keep-groups",
-            "--user=1000:1001",
-            "--umask=0007",
-            "--cpus=2",
-            "--memory=2g",
-            "--memory-swap=2g",
-            "--pids-limit=512",
-            "--ulimit=nofile=4096:4096",
-            "--log-driver=k8s-file",
-            "--log-opt=max-size=10485760",
-            "--secret=resource0,type=mount,target=/run/tako-bootstrap.json,mode=0444",
-        ],
-        &[
-            ("TOKEN", "secret-env"),
-            ("__TAKO_OCI_SECRET_resource0", "secret-data"),
-        ],
-    )
-    .unwrap();
+    let mut app = request();
+    app.labels.push((
+        "sh.tako.network".into(),
+        "00112233445566778899aabbccddeeff".into(),
+    ));
+    app.networks
+        .push(service::Network::named("tako-app-abc123".into()));
+    app.networks
+        .push(service::Network::named("tako-svc-001122334455".into()));
+    app.dns.push("10.64.1.1".into());
+    app.ports.push(service::PublishedPort {
+        host: None,
+        target: 80,
+    });
+    app.mounts.push(
+        service::Mount::bind("/opt/tako/apps/app/prod/data/app", "/tako/data", false).unwrap(),
+    );
+    app.user = Some("1000:1001".into());
+    app.umask = Some(7);
+    app.limits = service::Limits {
+        cpus: Some("2".into()),
+        memory: Some("2g".into()),
+        swap: Some("2g".into()),
+        pids: Some("512".into()),
+        nofile: Some(4096),
+        ..Default::default()
+    };
+    app.secrets.push(service::Secret {
+        target: "/run/tako-bootstrap.json".into(),
+        value: "secret-data".into(),
+        uid: 0,
+        gid: 0,
+        mode: 0o444,
+    });
+    app.env.push(("TOKEN".into(), "secret-env".into()));
+    assert!(!format!("{app:?}").contains("secret"));
+    let spec = Spec::try_from(app).unwrap();
+    assert_eq!(spec.option("group-add"), Some("keep-groups"));
     assert!(!format!("{spec:?}").contains("secret"));
+    let mut record = json!(spec);
+    assert_eq!(record["secrets"][0]["name"], "resource0");
+    // Records written before typed requests counted environment entries too.
+    record["secrets"][0]["name"] = json!("resource42");
+    let spec: Spec = serde_json::from_value(record).unwrap();
     assert_eq!(spec.secrets[0].value, "secret-data");
     assert_eq!(spec.env.len(), 1);
     assert_eq!(spec.network.ports[0].host, 0);
@@ -76,21 +80,34 @@ fn service_boundaries_and_limits() {
 
 #[test]
 fn compose_uses_explicit_entrypoint_and_image_account() {
-    let spec = request(
-        &[
-            "--hostname=test",
-            "--label=sh.tako.compose.project=tako-project",
-            "--network=tako-project_private:alias=database,alias=db,internal=true,ipv6=true",
-            "--mount=type=volume,source=tako-project_data,target=/var/lib/db,ro,volume-nocopy",
-            "--tmpfs=/tmp:rw,nosuid,size=16m,mode=1777",
-            "--cap-drop=ALL",
-            "--health-cmd=true",
-            "--restart=on-failure",
-            r#"--entrypoint=["/worker"]"#,
-        ],
-        &[("TOKEN", "override")],
-    )
-    .unwrap();
+    let mut app = request();
+    app.labels
+        .push(("sh.tako.compose.project".into(), "tako-project".into()));
+    app.networks.push(service::Network {
+        name: "tako-project_private".into(),
+        aliases: vec!["database".into(), "db".into()],
+        internal: true,
+        ipv6: true,
+    });
+    app.mounts.push(service::Mount::Volume {
+        source: "tako-project_data".into(),
+        target: "/var/lib/db".into(),
+        read_only: true,
+        nocopy: true,
+    });
+    app.mounts.push(service::Mount::Tmpfs {
+        target: "/tmp".into(),
+        read_only: false,
+        noexec: false,
+        uid: None,
+        gid: None,
+        size: Some("16m".into()),
+        mode: Some(0o1777),
+    });
+    app.cap_drop.push("ALL".into());
+    app.env.push(("TOKEN".into(), "override".into()));
+    app.program.entrypoint = Some(vec!["/worker".into()]);
+    let spec = Spec::try_from(app).unwrap();
     assert!(spec.mounts[0].read_only && spec.mounts[0].nocopy);
     assert!(spec.mounts[1].tmpfs.contains(&"size=16777216".into()));
     assert_eq!(spec.network.networks[0].aliases, ["database", "db"]);
@@ -114,7 +131,9 @@ fn compose_uses_explicit_entrypoint_and_image_account() {
     assert!(env.contains(&json!("FOO=one=two")));
     assert!(env.contains(&json!("HOME=/home/app")));
     assert!(!env.contains(&json!("TOKEN=old")));
-    let mut override_spec = request(&["--user=app:staff"], &[]).unwrap();
+    let mut app = request();
+    app.user = Some("app:staff".into());
+    let mut override_spec = Spec::try_from(app).unwrap();
     override_spec.command = vec!["hello".into()];
     let p = process::process(&override_spec, image.path(), &cfg, "test").unwrap();
     assert_eq!(p["user"], json!({"uid":123,"gid":789}));
@@ -123,54 +142,86 @@ fn compose_uses_explicit_entrypoint_and_image_account() {
 
 #[test]
 fn malformed_or_untrusted_options_are_rejected() {
-    for flag in [
-        "--privileged",
-        "--security-opt=seccomp=unconfined",
-        "--userns=host",
-        "--mount=type=volume,source=../shared,target=/var/db",
-        "--tmpfs=/proc",
-        "--mount=type=tmpfs,target=/data/../etc",
-        "--tmpfs=/tmp:bind",
-        "--secret=unknown,type=mount,target=/token",
-        "--publish=0.0.0.0:123:80/tcp",
-        "--memory=18446744073709551615g",
-        "--cpus=NaN",
-        "--cap-add=SYS_ADMIN",
-        "--cap-drop=SETUUD",
-        "--group-add=keep-groups",
-        "--mount=type=volume,source=another_project,target=/data",
-        "--network=tako-svc-001122334455",
+    for key in [
+        "privileged",
+        "security_opt",
+        "userns",
+        "cap_add",
+        "keep_groups",
+        "native_id",
     ] {
-        assert!(request(&[flag], &[]).is_err(), "{flag}")
+        let mut value = json!(request());
+        value[key] = json!(true);
+        assert!(serde_json::from_value::<Service>(value).is_err(), "{key}");
     }
-    assert!(
-        request(
-            &[
-                "--mount=type=bind,source=/opt/tako/shared/data/app,target=/data",
-                "--tmpfs=/data/logs"
-            ],
-            &[]
-        )
-        .is_err()
-    );
-    assert!(request(&[], &[("__TAKO_OCI_SECRET_extra", "text")]).is_err());
-    assert!(
-        request(
-            &[
-                "--label=sh.tako.compose.project=mine",
-                "--mount=type=volume,source=theirs_db,target=/data"
-            ],
-            &[]
-        )
-        .is_err()
-    );
-    assert!(
-        request(
-            &["--secret=foo,type=mount,target=/token,uid=4294967295"],
-            &[("__TAKO_OCI_SECRET_foo", "sensitive")]
-        )
-        .is_err()
-    );
+    let reject = |change: fn(&mut Service)| {
+        let mut app = request();
+        change(&mut app);
+        assert!(Spec::try_from(app).is_err());
+    };
+    reject(|s| s.limits.memory = Some("18446744073709551615g".into()));
+    reject(|s| s.limits.shm_size = Some("512oops".into()));
+    reject(|s| s.limits.oom_score_adj = Some("1001".into()));
+    reject(|s| s.log_bytes = Some(u64::MAX));
+    reject(|s| s.workdir = Some("relative".into()));
+    reject(|s| s.stop_signal = Some("SIGUNKNOWN".into()));
+    reject(|s| s.limits.cpus = Some("NaN".into()));
+    reject(|s| s.cap_drop.push("SETUUD".into()));
+    reject(|s| {
+        s.networks
+            .push(service::Network::named("tako-svc-001122334455".into()))
+    });
+    reject(|s| {
+        s.ports.push(service::PublishedPort {
+            host: Some(0),
+            target: 80,
+        })
+    });
+    reject(|s| {
+        s.ports.push(service::PublishedPort {
+            host: None,
+            target: 0,
+        })
+    });
+    reject(|s| s.env = vec![("A".into(), "1".into()), ("A".into(), "2".into())]);
+    reject(|s| s.labels.push(("sh.tako.managed".into(), "true".into())));
+    reject(|s| {
+        s.secrets.push(service::Secret {
+            target: "/token".into(),
+            uid: u32::MAX,
+            gid: 0,
+            mode: 0o444,
+            value: "sensitive".into(),
+        })
+    });
+    reject(|s| s.program.command.push("bad\0value".into()));
+    for target in ["/proc", "/data/../etc", "/data/logs", "/data", "/etc/hosts"] {
+        let mut app = request();
+        app.mounts
+            .push(service::Mount::bind("/opt/tako/shared/data/app", "/data", false).unwrap());
+        app.mounts.push(service::Mount::Tmpfs {
+            target: target.into(),
+            read_only: false,
+            noexec: false,
+            uid: None,
+            gid: None,
+            size: None,
+            mode: None,
+        });
+        assert!(Spec::try_from(app).is_err(), "{target}");
+    }
+    for source in ["../shared", "theirs_db", "mine_../outside"] {
+        let mut app = request();
+        app.labels
+            .push(("sh.tako.compose.project".into(), "mine".into()));
+        app.mounts.push(service::Mount::Volume {
+            source: source.into(),
+            target: "/data".into(),
+            read_only: false,
+            nocopy: false,
+        });
+        assert!(Spec::try_from(app).is_err(), "{source}");
+    }
 }
 
 #[test]
@@ -250,7 +301,9 @@ fn syscalls_and_capabilities_fail_closed() {
     }
     assert_eq!(profile["syscalls"][1]["errnoRet"], libc::ENOSYS);
     let image = tempfile::tempdir().unwrap();
-    let spec = request(&["--cap-drop=CAP_CHOWN"], &[]).unwrap();
+    let mut app = request();
+    app.cap_drop.push("CAP_CHOWN".into());
+    let spec = Spec::try_from(app).unwrap();
     let p = process::process(&spec, image.path(), &json!({"Cmd":["/app"]}), "test").unwrap();
     let caps = p["capabilities"]["bounding"].as_array().unwrap();
     assert!(caps.contains(&json!("CAP_SETUID")));
@@ -284,29 +337,61 @@ fn secret_files_never_overwrite_an_existing_path() {
 
 #[test]
 fn installer_requires_a_private_cache_and_no_data_mounts() {
+    use service::Installation::{Install, Prepared};
     let key = "a".repeat(64);
-    let cache = format!("--tako-install-cache={key}");
-    let prepared = format!("--tako-prepared={key}");
-    assert!(request(&[&cache], &[]).is_ok());
-    for flag in [
-        "--tako-install-cache=../other",
-        "--tako-prepared=deadbeef",
-        &format!("--tako-prepared={}", key.to_uppercase()),
-    ] {
-        assert!(request(&[flag], &[]).is_err(), "{flag}");
-    }
-    for incompatible in [
-        "--mount=type=bind,source=/opt/tako/apps/app/prod/data/app,target=/tako/data",
-        "--publish=127.0.0.1::80/tcp",
-        &prepared,
-    ] {
-        assert!(request(&[&cache, incompatible], &[]).is_err());
-    }
-    assert!(
-        request(
-            &[&cache, "--secret=key,type=mount,target=/key"],
-            &[("__TAKO_OCI_SECRET_key", "secret")]
-        )
-        .is_err()
+    let mut installer = request();
+    installer.installation = Some(Install { cache: key.clone() });
+    assert!(Spec::try_from(installer.clone()).is_err());
+    installer.job = true;
+    assert_eq!(
+        Spec::try_from(installer.clone())
+            .unwrap()
+            .option("tako-install-cache"),
+        Some(key.as_str())
     );
+    let mut app = request();
+    app.installation = Some(Prepared { key: key.clone() });
+    assert_eq!(
+        Spec::try_from(app).unwrap().option("tako-prepared"),
+        Some(key.as_str())
+    );
+    for invalid in [
+        Install {
+            cache: "../other".into(),
+        },
+        Prepared {
+            key: "deadbeef".into(),
+        },
+        Prepared {
+            key: key.to_uppercase(),
+        },
+    ] {
+        let mut bad = installer.clone();
+        bad.installation = Some(invalid);
+        assert!(Spec::try_from(bad).is_err());
+    }
+    let mut mounted = installer.clone();
+    mounted.mounts.push(
+        service::Mount::bind("/opt/tako/apps/app/prod/data/app", "/tako/data", false).unwrap(),
+    );
+    assert!(Spec::try_from(mounted).is_err());
+    let mut published = installer.clone();
+    published.ports.push(service::PublishedPort {
+        host: None,
+        target: 80,
+    });
+    assert!(Spec::try_from(published).is_err());
+    let mut connected = installer.clone();
+    connected
+        .networks
+        .push(service::Network::named("private".into()));
+    assert!(Spec::try_from(connected).is_err());
+    installer.secrets.push(service::Secret {
+        target: "/key".into(),
+        value: "secret".into(),
+        uid: 0,
+        gid: 0,
+        mode: 0o400,
+    });
+    assert!(Spec::try_from(installer).is_err());
 }

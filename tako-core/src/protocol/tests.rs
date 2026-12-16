@@ -306,11 +306,15 @@ fn test_deploy_command_deserialization_defaults_secrets_when_missing() {
             "app":"my-app",
             "version":"v1",
             "path":"/opt/tako/apps/my-app/releases/v1",
-            "routes":["example.com"]
+            "routes":["example.com","example.com/api/*"]
         }"#;
     let cmd: Command = serde_json::from_str(json).unwrap();
     match cmd {
         Command::Deploy {
+            app,
+            version,
+            path,
+            routes,
             source_ip,
             secrets_digest,
             storages,
@@ -318,6 +322,10 @@ fn test_deploy_command_deserialization_defaults_secrets_when_missing() {
             force,
             ..
         } => {
+            assert_eq!(app, "my-app");
+            assert_eq!(version, "v1");
+            assert_eq!(path, "/opt/tako/apps/my-app/releases/v1");
+            assert_eq!(routes, ["example.com", "example.com/api/*"]);
             assert_eq!(source_ip, SourceIpMode::Auto);
             assert!(secrets_digest.is_none());
             assert!(storages.is_none());
@@ -395,47 +403,40 @@ fn test_hello_roundtrip() {
 }
 
 #[test]
-fn test_routes_command_serialization() {
-    let cmd = Command::Routes;
-    let json = serde_json::to_string(&cmd).unwrap();
-    assert!(json.contains(r#""command":"routes""#));
+fn management_commands_decode_and_preserve_wire_fields() {
+    use serde_json::json;
+    for wire in [
+        json!({"command":"list"}),
+        json!({"command":"routes"}),
+        json!({"command":"server_info"}),
+        json!({"command":"list_releases", "app":"my-app"}),
+        json!({"command":"rollback", "app":"my-app", "version":"abc1234"}),
+        json!({"command":"delete", "app":"my-app"}),
+        json!({"command":"enter_upgrading", "owner":"controller-a"}),
+        json!({"command":"exit_upgrading", "owner":"controller-a"}),
+    ] {
+        let command: Command = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(command).unwrap(), wire);
+    }
 }
 
 #[test]
-fn test_server_info_command_serialization() {
-    let cmd = Command::ServerInfo;
-    let json = serde_json::to_string(&cmd).unwrap();
-    assert!(json.contains(r#""command":"server_info""#));
-}
-
-#[test]
-fn test_enter_upgrading_command_serialization() {
-    let cmd = Command::EnterUpgrading {
-        owner: "controller-a".to_string(),
-    };
-    let json = serde_json::to_string(&cmd).unwrap();
-    assert!(json.contains(r#""command":"enter_upgrading""#));
-    assert!(json.contains(r#""owner":"controller-a""#));
-}
-
-#[test]
-fn test_exit_upgrading_command_serialization() {
-    let cmd = Command::ExitUpgrading {
-        owner: "controller-a".to_string(),
-    };
-    let json = serde_json::to_string(&cmd).unwrap();
-    assert!(json.contains(r#""command":"exit_upgrading""#));
-    assert!(json.contains(r#""owner":"controller-a""#));
-}
-
-#[test]
-fn test_list_releases_command_serialization() {
-    let cmd = Command::ListReleases {
-        app: "my-app".to_string(),
-    };
-    let json = serde_json::to_string(&cmd).unwrap();
-    assert!(json.contains(r#""command":"list_releases""#));
-    assert!(json.contains(r#""app":"my-app""#));
+fn stop_defaults_to_the_whole_app() {
+    for service in [None, Some("web")] {
+        let mut wire = serde_json::json!({"command":"stop","app":"shop/production"});
+        if let Some(name) = service {
+            wire["service"] = name.into();
+        }
+        let Command::Stop {
+            app,
+            service: selected,
+        } = serde_json::from_value(wire).unwrap()
+        else {
+            panic!("expected stop")
+        };
+        assert_eq!(app, "shop/production");
+        assert_eq!(selected.as_deref(), service);
+    }
 }
 
 #[test]
@@ -474,18 +475,6 @@ fn release_info_reports_the_recorded_sdk() {
 }
 
 #[test]
-fn test_rollback_command_serialization() {
-    let cmd = Command::Rollback {
-        app: "my-app".to_string(),
-        version: "abc1234".to_string(),
-    };
-    let json = serde_json::to_string(&cmd).unwrap();
-    assert!(json.contains(r#""command":"rollback""#));
-    assert!(json.contains(r#""app":"my-app""#));
-    assert!(json.contains(r#""version":"abc1234""#));
-}
-
-#[test]
 fn staged_rollback_commands_round_trip_separately_from_single_server_rollback() {
     for phase in [
         RollbackPhase::Prepare,
@@ -512,20 +501,13 @@ fn staged_rollback_commands_round_trip_separately_from_single_server_rollback() 
 }
 
 #[test]
-fn test_delete_command_serialization() {
-    let cmd = Command::Delete {
-        app: "my-app".to_string(),
-    };
-    let json = serde_json::to_string(&cmd).unwrap();
-    assert!(json.contains(r#""command":"delete""#));
-    assert!(json.contains(r#""app":"my-app""#));
-}
-
-#[test]
 fn test_response_ok() {
     let response = Response::ok(serde_json::json!({"name": "test"}));
     assert!(response.is_ok());
-    assert!(response.data().is_some());
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        serde_json::json!({"status": "ok", "data": {"name":"test"}})
+    );
 }
 
 struct FailingSerialize;
@@ -551,6 +533,9 @@ fn test_response_error() {
     assert!(!response.is_ok());
     assert_eq!(response.error_message(), Some("Something went wrong"));
     assert_eq!(response.error_code(), None);
+    let wire = serde_json::to_value(response).unwrap();
+    assert_eq!(wire["status"], "error");
+    assert_eq!(wire["message"], "Something went wrong");
 }
 
 #[test]
@@ -609,12 +594,17 @@ fn error_reply_reads_an_unknown_code_as_unclassified() {
 
 #[test]
 fn test_app_state_display() {
+    assert_eq!(serde_json::to_value(AppState::Running).unwrap(), "running");
     assert_eq!(AppState::Running.to_string(), "running");
     assert_eq!(AppState::Deploying.to_string(), "deploying");
 }
 
 #[test]
 fn test_instance_state_display() {
+    assert_eq!(
+        serde_json::to_value(InstanceState::Healthy).unwrap(),
+        "healthy"
+    );
     assert_eq!(InstanceState::Healthy.to_string(), "healthy");
     assert_eq!(InstanceState::Draining.to_string(), "draining");
 }

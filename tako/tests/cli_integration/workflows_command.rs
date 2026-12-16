@@ -47,7 +47,7 @@ fn workflows_json_failure_without_a_network_is_a_structured_error() {
         ][..],
     ] {
         let output = run_tako_with_env(args, temp.path(), &home, &tako_home);
-        assert!(!output.status.success(), "{args:?}");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
         let value: serde_json::Value = serde_json::from_str(stdout_str(&output).trim()).unwrap();
         assert_eq!(value["ok"], false, "{args:?}");
         assert!(
@@ -67,14 +67,16 @@ fn workflows_refuse_the_development_environment() {
         &["workflow", "list"][..],
         &["workflow", "show", "run_1"][..],
         &["workflow", "retry", "run_1"][..],
+        &["workflow", "cancel", "run_1"][..],
         &["workflow", "cancel", "run_1", "--yes"][..],
     ] {
         let mut args = vec!["--json"];
         args.extend_from_slice(action);
         args.extend(["--env", "development"]);
         let output = run_tako_with_env(&args, temp.path(), &home, &tako_home);
-        assert!(!output.status.success(), "{args:?}");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
         let value: serde_json::Value = serde_json::from_str(stdout_str(&output).trim()).unwrap();
+        assert_eq!(value["ok"], false, "{args:?}");
         assert_eq!(
             value["error"]["message"],
             "Environment 'development' is reserved for local development. Workflow run commands only work against deployed environments.",

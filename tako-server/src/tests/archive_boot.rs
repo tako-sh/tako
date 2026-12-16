@@ -1222,15 +1222,14 @@ async fn installs_once_per_activation_and_keeps_current_on_failed_rollback() {
             let value = if req.get("Image").is_some() {
                 json!({"Config":{"Labels":{"sh.tako.install":r#"["npm","ci","--omit=dev"]"#}}})
             } else if let Some(create) = req.get("Create") {
-                let args: Vec<String> = serde_json::from_value(create["args"].clone()).unwrap();
                 assert_eq!(create["job"], true);
-                assert!(args.contains(&format!("--tako-install-cache={cache}")));
-                assert!(args.contains(&"--no-healthcheck".to_string()));
-                assert!(
-                    args.iter()
-                        .all(|a| !a.starts_with("--mount") && !a.starts_with("--network"))
-                );
-                assert!(args.ends_with(&["ci".into(), "--omit=dev".into()]));
+                assert_eq!(create["installation"], json!({"Install": {"cache": cache}}));
+                assert_eq!(create["health"]["disabled"], true);
+                for field in ["mounts", "networks", "ports", "secrets"] {
+                    assert_eq!(create[field], json!([]), "installer has {field}");
+                }
+                assert_eq!(create["program"]["entrypoint"], json!(["npm"]));
+                assert_eq!(create["program"]["command"], json!(["ci", "--omit=dev"]));
                 assert_eq!(
                     create["env"],
                     json!(tako_core::container::INSTALL_CACHE_ENV)

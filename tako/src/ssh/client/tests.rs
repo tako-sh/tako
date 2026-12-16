@@ -404,13 +404,6 @@ fn install_server_script_installs_and_verifies_runtime_dependencies() {
     assert!(!script.contains("vips"));
     assert!(!script.contains("libheif"));
     assert!(!script.contains("rpms.remirepo.net"));
-    assert!(script.contains("verify_tako_server_runtime_deps"));
-    assert!(script.contains("missing_runtime_libraries /usr/local/bin/tako-server"));
-    assert!(script.contains("install_oci_runtime"));
-    assert!(script.contains("crun slirp4netns skopeo bwrap newuidmap newgidmap"));
-    assert!(script.contains("for helper in netavark aardvark-dns"));
-    assert!(script.contains("verify_oci_subids"));
-    assert!(script.contains("install_umoci"));
     assert!(script.contains("Requires=tako-runtime-network.service"));
     assert!(script.contains("Requires=tako-runtime-ready.service"));
     assert!(!script.contains("if ! need_cmd podman"));
@@ -420,8 +413,10 @@ fn install_server_script_installs_and_verifies_runtime_dependencies() {
     let install_index = script
         .find("install -m 0755 \"$tmp_bin\" /usr/local/bin/tako-server")
         .unwrap();
-    let runtime_check_index = script.find("\nverify_tako_server_runtime_deps\n").unwrap();
-    assert!(install_index < runtime_check_index);
+    let runtime_check_index = script
+        .find(r#"verify_runtime_libraries "$tmp_extract/$binary""#)
+        .unwrap();
+    assert!(runtime_check_index < install_index);
 }
 
 #[test]

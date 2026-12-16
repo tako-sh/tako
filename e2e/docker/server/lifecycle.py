@@ -133,6 +133,11 @@ def restart_runtime(service, crash):
 
 
 def main(action, *args):
+    if action == "warm":
+        status = control("status", app=args[0])
+        if status["state"] != "running" or len(status["instances"]) != 1:
+            raise RuntimeError(f"Expected one warm instance for {args[0]} immediately after deploy")
+        return
     if action == "snapshot":
         print(json.dumps(workload(*args), sort_keys=True))
         return
@@ -145,6 +150,10 @@ def main(action, *args):
         print(pid)
     elif action == "upgrade":
         reload_proxy(int(args[0]))
+    elif action == "exit-upgrade":
+        control("exit_upgrading", owner=OWNER)
+        if control("server_info")["mode"] != "normal":
+            raise RuntimeError("Rollback left the server in upgrade mode")
     elif action == "restart":
         old = primary()
         subprocess.run(["sudo", "-n", "/usr/local/bin/tako-server-service", "restart"],

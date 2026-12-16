@@ -230,7 +230,7 @@ impl Process {
     }
 }
 
-pub(super) fn stop_signal(value: &str) -> Result<Signal> {
+pub(crate) fn stop_signal(value: &str) -> Result<Signal> {
     let name = value.to_ascii_uppercase();
     let name = name.strip_prefix("SIG").unwrap_or(&name);
     match name {

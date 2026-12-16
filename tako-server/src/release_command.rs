@@ -30,30 +30,28 @@ impl ReleaseCommandOutcome {
 
 pub async fn run(
     name: &str,
-    args: &[String],
+    mut service: tako_compose::Service,
     cwd: &Path,
     env: &HashMap<String, String>,
 ) -> Result<ReleaseCommandOutcome, String> {
     crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
-    let mut args = args.to_vec();
-    if !cwd.is_dir() || !args.contains(&format!("--name={name}")) {
+    if !cwd.is_dir() || service.name.as_deref() != Some(name) || !service.job {
         return Err("Invalid release hook context".into());
     }
-    let env = tako_compose::service_env::prepare(&mut args, env)?;
-    run_job(&args, &env, None).await.map(|(outcome, _)| outcome)
+    tako_compose::service_env::prepare(&mut service, env)?;
+    run_job(service, None).await.map(|(outcome, _)| outcome)
 }
 
 /// Hooks discard their filesystem. An installer publishes its private layer
 /// only after a successful exit, before removing the one-shot task.
 pub(crate) async fn run_job(
-    args: &[String],
-    env: &[(String, String)],
+    service: tako_compose::Service,
     install_marker: Option<&Path>,
 ) -> Result<(ReleaseCommandOutcome, String), String> {
     use tako_oci::client;
     use tokio::io::AsyncReadExt;
     crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
-    let id = client::create(args, env, true).await?;
+    let id = client::create(service).await?;
     let result = async {
         client::start(&id).await?;
         let exit = tokio::select!{

@@ -123,7 +123,7 @@ require_secure_download_override() {
 }
 
 systemd_is_usable() {
-  if ! need_cmd systemctl; then
+  if ! command -v systemctl >/dev/null 2>&1; then
     return 1
   fi
 

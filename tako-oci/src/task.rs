@@ -7,6 +7,7 @@ mod process;
 
 use crate::valid_id;
 use process::Process;
+pub(crate) use process::stop_signal;
 use rustix::process::Signal;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -108,7 +109,7 @@ impl Task {
     }
 
     pub fn with_stop_signal(mut self, signal: &str) -> Response<Self> {
-        self.stop_signal = process::stop_signal(signal).map_err(message)?;
+        self.stop_signal = stop_signal(signal).map_err(message)?;
         Ok(self)
     }
 

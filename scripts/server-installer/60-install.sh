@@ -18,22 +18,7 @@ case "$arch" in
     ;;
 esac
 
-if ! need_cmd curl && ! need_cmd wget; then
-  install_pkgs curl
-fi
-if ! need_cmd tar; then
-  install_pkgs tar
-fi
-if ! need_cmd sha256sum; then
-  install_pkgs coreutils
-fi
-if ! need_cmd sudo; then
-  install_pkgs sudo
-fi
-if ! need_cmd zstd; then
-  install_pkgs zstd
-fi
-install_oci_runtime
+install_server_dependencies
 
 download_url="${TAKO_SERVER_URL:-}"
 if [ -z "$download_url" ]; then
@@ -102,7 +87,6 @@ download_file "$sha_url" "$tmp_extract/checksum"
 case "$download_url" in
   file://*) expected_sha="$(awk 'NR == 1 {print $1}' "$tmp_extract/checksum")" ;;
   *)
-    if ! need_cmd openssl; then install_pkgs openssl; fi
     download_file "$sha_url.sig" "$tmp_extract/checksum.sig"
     download_file "$sha_url.ml-dsa-65.sig" "$tmp_extract/checksum.ml-dsa-65.sig"
     expected_sha="$(verify_release_checksum "$tmp_extract/checksum" "$tmp_extract/checksum.sig" "$tmp_extract/checksum.ml-dsa-65.sig" "${download_url##*/}")"
@@ -110,11 +94,7 @@ case "$download_url" in
 esac
 
 if [ -n "$expected_sha" ]; then
-  if need_cmd sha256sum; then
-    actual="$(sha256sum "$tmp_payload" | awk '{print $1}')"
-  else
-    actual="$(shasum -a 256 "$tmp_payload" | awk '{print $1}')"
-  fi
+  actual="$(sha256sum "$tmp_payload" | awk '{print $1}')"
   if [ "$actual" != "$expected_sha" ]; then
     echo "error: sha256 mismatch (expected=$expected_sha actual=$actual)" >&2
     exit 1
@@ -139,8 +119,74 @@ for binary in tako-server tako-network-helper; do
     echo "error: archive must contain a regular, nonempty $binary binary" >&2
     exit 1
   }
+  verify_runtime_libraries "$tmp_extract/$binary"
 done
 tmp_bin="$tmp_extract/tako-server"
+
+# Create `tako` user.
+if ! id -u "$TAKO_USER" >/dev/null 2>&1; then
+  groupadd --system "$TAKO_USER" 2>/dev/null || true
+  # Rootless containers need subordinate IDs to unpack image ownership.
+  system_subids=
+  if useradd --help 2>&1 | grep -q -- '--add-subids-for-system'; then
+    system_subids=--add-subids-for-system
+  fi
+  useradd --system ${system_subids:+"$system_subids"} --create-home --home-dir "/home/$TAKO_USER" --shell /bin/bash --gid "$TAKO_USER" "$TAKO_USER" 2>/dev/null || \
+    useradd --system ${system_subids:+"$system_subids"} --create-home --home-dir "/home/$TAKO_USER" --shell /bin/sh --gid "$TAKO_USER" "$TAKO_USER"
+fi
+
+getent group tako-app >/dev/null 2>&1 || groupadd --system tako-app
+usermod -a -G tako-app "$TAKO_USER"
+verify_oci_subids
+if ! id -u tako-images >/dev/null 2>&1; then
+  useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tako-images
+fi
+
+# An older refresh wrapper calls the installed service on any error.
+# Publish rollback support before replacing even the first companion.
+install_upgrade_helpers
+
+# The previous refresh helper already saved the server executable. Save the
+# matching root-owned companions before changing any of them, including when
+# upgrading from a release that did not know about this archive.
+if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; then
+  (
+    umask 077
+    cd /
+    set --
+    for path in usr/local/libexec/tako/tako-network-helper \
+        usr/local/libexec/tako/umoci \
+        usr/local/libexec/tako/enter-runtime \
+        usr/local/libexec/tako/check-runtime \
+        usr/local/libexec/tako/complete-pairing \
+        usr/local/libexec/tako/installed-pairing.sha256 \
+        usr/local/libexec/tako/userns/unshare \
+        usr/local/libexec/tako/userns/nsenter \
+        usr/local/libexec/tako/userns/bwrap \
+        etc/systemd/user/tako-runtime.service \
+        etc/systemd/user/tako-runtime-anchor.service \
+        etc/systemd/user/tako-runtime-network.service \
+        etc/systemd/system/tako-server.service \
+        etc/systemd/system/tako-server-standby.service \
+        etc/systemd/system/tako-runtime-ready.service \
+        etc/systemd/system/tako-network-agent.service \
+        etc/systemd/system/tako-network-helper.service \
+        etc/systemd/system/tako-network@.service \
+        etc/systemd/system/tako-pairing.service \
+        etc/systemd/system/tako-pairing-complete.service etc/systemd/system/tako-pairing-complete.path \
+        etc/systemd/system/tako-network-helper.socket etc/systemd/system/tako-network.target; do
+      if [ -f "$path" ]; then set -- "$@" "$path"; fi
+    done
+    backup=usr/local/libexec/tako/upgrade.prev.tar
+    tar -cf "$backup.new" "$@"
+    # try-restart alone cannot recover a unit left inactive by a failed restart.
+    : > "$backup.active"
+    for unit in tako-network-helper tako-network-agent tako-server-standby; do
+      if systemctl is-active --quiet "$unit.service"; then printf '%s\n' "$unit" >> "$backup.active"; fi
+    done
+    mv -f "$backup.new" "$backup"
+  )
+fi
 
 install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
 
@@ -149,40 +195,6 @@ if ! need_cmd cmp || ! cmp -s "$tmp_bin" /usr/local/bin/tako-server; then
   mv -f /usr/local/bin/tako-server.new /usr/local/bin/tako-server
 fi
 echo "OK installed tako-server binary"
-verify_tako_server_runtime_deps
-
-# Create `tako` user.
-if ! id -u "$TAKO_USER" >/dev/null 2>&1; then
-  if need_cmd useradd; then
-    groupadd --system "$TAKO_USER" 2>/dev/null || true
-    # Rootless containers need subordinate IDs to unpack image ownership.
-    system_subids=
-    if useradd --help 2>&1 | grep -q -- '--add-subids-for-system'; then
-      system_subids=--add-subids-for-system
-    fi
-    useradd --system ${system_subids:+"$system_subids"} --create-home --home-dir "/home/$TAKO_USER" --shell /bin/bash --gid "$TAKO_USER" "$TAKO_USER" 2>/dev/null || \
-      useradd --system ${system_subids:+"$system_subids"} --create-home --home-dir "/home/$TAKO_USER" --shell /bin/sh --gid "$TAKO_USER" "$TAKO_USER"
-  elif need_cmd adduser; then
-    addgroup -S "$TAKO_USER" 2>/dev/null || true
-    adduser -S -D -h "/home/$TAKO_USER" -s /bin/sh -G "$TAKO_USER" "$TAKO_USER"
-  else
-    echo "error: missing useradd/adduser" >&2
-    exit 1
-  fi
-fi
-
-# Shadow's account tools are also used by the narrow provisioning helper.
-if ! need_cmd useradd || ! need_cmd groupadd; then
-  install_pkgs shadow
-fi
-getent group tako-app >/dev/null 2>&1 || groupadd --system tako-app
-usermod -a -G tako-app "$TAKO_USER"
-verify_oci_subids
-if ! id -u tako-images >/dev/null 2>&1; then
-  useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tako-images
-fi
-
-install_upgrade_helpers
 
 mkdir -p "$TAKO_HOME" "$socket_dir"
 chown "$TAKO_USER":tako-app "$TAKO_HOME"
