@@ -79,6 +79,8 @@ impl Fixture {
                     expires_at: None,
                     client: None,
                 },
+                &admin,
+                admin_id.clone(),
             )
             .unwrap();
         snapshot.members.push(server);
@@ -87,13 +89,19 @@ impl Fixture {
             .device_id(&snapshot.network.id, DeviceKind::Laptop)
             .unwrap();
         // A full laptop: servers peer only with full clients and servers.
-        let mut approval =
-            support::approval(MemberKind::Laptop, Permissions::Full, Some(admin_id), 3);
+        let mut approval = support::approval(
+            MemberKind::Laptop,
+            Permissions::Full,
+            Some(admin_id.clone()),
+            3,
+        );
         approval.expires_at = expiry;
         let member = snapshot
             .approve(
                 support::verified(&laptop, &snapshot.network.id, DeviceKind::Laptop, 3),
                 approval,
+                &admin,
+                admin_id.clone(),
             )
             .unwrap();
         snapshot.members.push(member);
@@ -111,6 +119,45 @@ impl Fixture {
             laptop_id,
             config,
         }
+    }
+
+    fn add_second_server(&self) {
+        let keys = LocalDeviceKeys::generate().unwrap();
+        let mut snapshot = self.store.0.borrow_mut();
+        let admin = snapshot.network.initial_admin.clone();
+        let _device_id = keys
+            .device_id(&snapshot.network.id, DeviceKind::Server)
+            .unwrap();
+        let member = snapshot
+            .approve(
+                support::verified_named(
+                    &keys,
+                    &snapshot.network.id,
+                    DeviceKind::Server,
+                    "second-server",
+                    3,
+                ),
+                Approval {
+                    kind: MemberKind::Server(ServerInfo {
+                        wireguard_endpoint: "203.0.113.8:51820".parse().unwrap(),
+                        ssh_host_key: keys.ssh_public_key().unwrap(),
+                        ssh_port: 22,
+                        https_port: 443,
+                        https_certificate_pem: Some(support::certificate_pem()),
+                        https_spki_sha256: None,
+                    }),
+                    permissions: support::admin(),
+                    approved_by: Some(admin.clone()),
+                    independent_root: false,
+                    created_at: 3,
+                    expires_at: None,
+                    client: None,
+                },
+                &self.admin,
+                admin,
+            )
+            .unwrap();
+        snapshot.members.push(member);
     }
 
     fn open(&self) -> ServerRuntime<Store> {
@@ -370,44 +417,44 @@ fn observed_authority_cannot_be_replaced_after_reopen() {
             tako_network::Permissions::Full
         };
     }
-    assert!(matches!(
-        ServerRuntime::open(
-            fixture.store.clone(),
-            LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
-            fixture.config.clone(),
-            &fixture.dir.path().join("runtime.redb")
-        ),
-        Err(RuntimeError::Conflict("observed registry record"))
-    ));
+    let mut runtime = ServerRuntime::open(
+        fixture.store.clone(),
+        LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
+        fixture.config.clone(),
+        &fixture.dir.path().join("runtime.redb"),
+    )
+    .unwrap();
+    // The conflicting replicated row is quarantined; the accepted authority
+    // remains in force for unrelated operations.
+    let snapshot = runtime.snapshot().unwrap();
+    assert_eq!(snapshot.members[2].permissions, Permissions::Full);
+    assert!(snapshot.is_full(&fixture.laptop_id, 10).unwrap());
 }
 
 #[test]
-fn oversized_store_failure_remains_closed_after_rollback_and_reopen() {
+fn oversized_store_delivery_is_quarantined_without_wedging_other_records() {
     let fixture = Fixture::new(None);
     let original = fixture.store.0.borrow().clone();
     let mut runtime = fixture.open();
     let member = original.members[2].clone();
     fixture.store.0.borrow_mut().members =
         vec![member; tako_network::registry_store::MAX_REGISTRY_ROWS + 1];
-    assert!(matches!(
-        runtime.desired_host_state(10),
-        Err(RuntimeError::Capacity(_))
-    ));
-    *fixture.store.0.borrow_mut() = original;
-    assert!(matches!(
-        runtime.desired_host_state(11),
-        Err(RuntimeError::Capacity(_))
-    ));
+    let desired = runtime.desired_host_state(10).unwrap();
+    assert_eq!(desired.snapshot.members.len(), original.members.len());
+    *fixture.store.0.borrow_mut() = original.clone();
+    runtime.desired_host_state(11).unwrap();
     drop(runtime);
-    assert!(matches!(
-        ServerRuntime::open(
-            fixture.store.clone(),
-            LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
-            fixture.config.clone(),
-            &fixture.dir.path().join("runtime.redb")
-        ),
-        Err(RuntimeError::Capacity(_))
-    ));
+    let mut runtime = ServerRuntime::open(
+        fixture.store.clone(),
+        LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
+        fixture.config.clone(),
+        &fixture.dir.path().join("runtime.redb"),
+    )
+    .unwrap();
+    assert_eq!(
+        runtime.snapshot().unwrap().members.len(),
+        original.members.len()
+    );
 }
 
 #[test]
@@ -625,7 +672,7 @@ fn candidate_capacity_rejection_does_not_latch_the_runtime() {
 }
 
 #[test]
-fn hard_capacity_in_denial_or_ack_publication_latches_before_rollback() {
+fn capacity_in_denial_or_ack_publication_isolated_without_global_latch() {
     for fault in [StoreFailure::RevocationHistory, StoreFailure::AckHistory] {
         let fixture = Fixture::new(None);
         let original = fixture.store.0.borrow().clone();
@@ -641,9 +688,23 @@ fn hard_capacity_in_denial_or_ack_publication_latches_before_rollback() {
             target: fixture.laptop_id.clone(),
         };
         let revoke = fixture.call(&mut runtime, &fixture.admin, command.clone(), 10, 10);
+        let RpcRequest::Revoke { id, .. } = &command else {
+            unreachable!()
+        };
         match fault {
             StoreFailure::RevocationHistory => {
-                assert!(matches!(revoke, Err(RuntimeError::Capacity(_))))
+                assert!(matches!(revoke, Err(RuntimeError::Capacity(_))));
+                assert!(fixture.store.0.borrow().revocations.is_empty());
+                assert!(runtime.snapshot().unwrap().revocations.is_empty());
+                assert!(matches!(
+                    runtime.republish_revocation(id),
+                    Err(RuntimeError::Invalid("revocation is not recorded"))
+                ));
+                // Unrelated operations continue without a global latch.
+                runtime.desired_host_state(11).unwrap();
+                fixture
+                    .call(&mut runtime, &fixture.admin, RpcRequest::Snapshot, 11, 11)
+                    .unwrap();
             }
             StoreFailure::AckHistory => {
                 revoke.unwrap();
@@ -652,40 +713,24 @@ fn hard_capacity_in_denial_or_ack_publication_latches_before_rollback() {
                     runtime.acknowledge_applied(&applied),
                     Err(RuntimeError::Capacity(_))
                 ));
+                assert_eq!(runtime.snapshot().unwrap().revocations.len(), 1);
+                assert!(fixture.store.0.borrow().acks.is_empty());
+                // Unrelated reads and new boots remain usable without a latch.
+                runtime.desired_host_state(11).unwrap();
+                fixture
+                    .call(&mut runtime, &fixture.admin, RpcRequest::Snapshot, 11, 11)
+                    .unwrap();
             }
             _ => unreachable!(),
         }
         *fixture.store.0.borrow_mut() = original;
-        let RpcRequest::Revoke { id, .. } = &command else {
-            unreachable!()
-        };
-        assert!(matches!(
-            runtime.republish_revocation(id),
-            Err(RuntimeError::Capacity("registry requires local recovery"))
-        ));
-        assert!(matches!(
-            fixture.call(&mut runtime, &fixture.admin, command, 12, 12),
-            Err(RuntimeError::Capacity(_))
-        ));
-        assert!(fixture.store.0.borrow().revocations.is_empty());
-        assert!(matches!(
-            runtime.desired_host_state(12),
-            Err(RuntimeError::Capacity(_))
-        ));
-        assert!(matches!(
-            fixture.call(&mut runtime, &fixture.laptop, RpcRequest::Snapshot, 12, 12),
-            Err(RuntimeError::Capacity(_))
-        ));
         drop(runtime);
-        assert!(matches!(
-            ServerRuntime::open(
-                fixture.store.clone(),
-                LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
-                fixture.config.clone(),
-                &fixture.dir.path().join("runtime.redb")
-            ),
-            Err(RuntimeError::Capacity(_))
-        ));
+        let mut runtime = fixture.open();
+        let snapshot = runtime.snapshot().unwrap();
+        assert_eq!(
+            snapshot.revocations.len(),
+            usize::from(matches!(fault, StoreFailure::AckHistory))
+        );
     }
 }
 
@@ -767,7 +812,7 @@ fn rereview_full_ordinary_pool_still_allows_administrative_revocation() {
 }
 
 #[test]
-fn failed_serving_server_denial_can_retry_without_authority() {
+fn failed_serving_server_denial_rolls_back_and_can_retry() {
     struct FailPublication(Store);
     impl RegistryStore for FailPublication {
         fn snapshot(&mut self) -> RuntimeResult<RegistrySnapshot> {
@@ -783,139 +828,56 @@ fn failed_serving_server_denial_can_retry_without_authority() {
             self.0.append_ack(ack)
         }
     }
-    // A device cannot revoke itself, so only the serving server's denial is
-    // exercised; it leaves the runtime without authority, like a self-denial did.
-    {
-        let fixture = Fixture::new(None);
-        let target = fixture.config.server_id.clone();
-        let request = RpcRequest::Revoke {
-            id: RevocationId::random().unwrap(),
-            target,
-        };
-        let mut runtime = ServerRuntime::open(
-            FailPublication(fixture.store.clone()),
-            LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
-            fixture.config.clone(),
-            &fixture.dir.path().join("runtime.redb"),
-        )
-        .unwrap();
-        let signed = SignedRequest::sign(
-            &fixture.admin,
-            fixture.config.network.id.clone(),
-            fixture.config.server_id.clone(),
-            DeviceKind::Laptop,
-            10,
-            request.clone(),
-        )
-        .unwrap();
-        assert!(matches!(
-            runtime.handle(signed.clone(), "POST", request.path(), 10),
-            Err(RuntimeError::Transport)
-        ));
-        assert_eq!(runtime.snapshot().unwrap().revocations.len(), 1);
-        assert!(fixture.store.0.borrow().revocations.is_empty());
-        drop(runtime);
-        let mut runtime = fixture.open();
-        let desired = runtime.desired_host_state(11).unwrap();
-        assert!(desired.peers.is_empty());
-        assert!(desired.ssh_authorizations.is_empty());
-        for command in [
-            RpcRequest::Snapshot,
-            RpcRequest::Authorize {
-                action: tako_network::api::ManagementAction::Rpc {
-                    scope: Some("app/production".parse().unwrap()),
-                    sha256: "ab".repeat(32),
-                },
-            },
-            RpcRequest::Revoke {
-                id: RevocationId::random().unwrap(),
-                target: fixture.laptop_id.clone(),
-            },
-        ] {
-            assert!(matches!(
-                fixture.call(&mut runtime, &fixture.admin, command, 11, 11),
-                Err(RuntimeError::Denied)
-            ));
-        }
-        let RpcRequest::Revoke { id, .. } = &request else {
-            unreachable!()
-        };
-        assert!(matches!(
-            fixture.call(
-                &mut runtime,
-                &fixture.admin,
-                RpcRequest::Revoke {
-                    id: id.clone(),
-                    target: fixture.laptop_id.clone(),
-                },
-                11,
-                11
-            ),
-            Err(RuntimeError::Conflict("revocation ID"))
-        ));
-        assert!(
-            fixture
-                .call(&mut runtime, &fixture.laptop, request.clone(), 11, 11)
-                .is_err()
-        );
-        let mut forged = SignedRequest::sign(
-            &fixture.laptop,
-            fixture.config.network.id.clone(),
-            fixture.config.server_id.clone(),
-            DeviceKind::Laptop,
-            11,
-            request.clone(),
-        )
-        .unwrap();
-        forged.signer = fixture.config.network.initial_admin.clone();
-        assert!(matches!(
-            runtime.handle(forged, "POST", request.path(), 11),
-            Err(RuntimeError::Authentication)
-        ));
-        assert!(matches!(
-            runtime.handle(signed, "POST", request.path(), 11),
-            Err(RuntimeError::Replay)
-        ));
-        assert!(fixture.store.0.borrow().revocations.is_empty());
-
-        let retry = SignedRequest::sign(
-            &fixture.admin,
-            fixture.config.network.id.clone(),
-            fixture.config.server_id.clone(),
-            DeviceKind::Laptop,
-            11,
-            request.clone(),
-        )
-        .unwrap();
-        let result = runtime
-            .handle(retry.clone(), "POST", request.path(), 11)
-            .unwrap();
-        let RpcResponse::Revoked(denial) = &result else {
-            panic!("expected stored denial")
-        };
-        assert_eq!(denial.created_at, 10);
-        assert_eq!(fixture.store.0.borrow().revocations, vec![denial.clone()]);
-        assert!(matches!(
-            runtime.handle(retry, "POST", request.path(), 11),
-            Err(RuntimeError::Replay)
-        ));
-        assert_eq!(
-            fixture
-                .call(&mut runtime, &fixture.admin, request, 12, 12)
-                .unwrap(),
-            result
-        );
-        assert_eq!(fixture.store.0.borrow().revocations.len(), 1);
-        assert!(runtime.desired_host_state(12).unwrap().peers.is_empty());
-        assert!(matches!(
-            fixture.call(&mut runtime, &fixture.admin, RpcRequest::Snapshot, 12, 12),
-            Err(RuntimeError::Denied)
-        ));
-    }
+    let fixture = Fixture::new(None);
+    fixture.add_second_server();
+    let target = fixture.config.server_id.clone();
+    let request = RpcRequest::Revoke {
+        id: RevocationId::random().unwrap(),
+        target,
+    };
+    let mut runtime = ServerRuntime::open(
+        FailPublication(fixture.store.clone()),
+        LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
+        fixture.config.clone(),
+        &fixture.dir.path().join("runtime.redb"),
+    )
+    .unwrap();
+    let signed = SignedRequest::sign(
+        &fixture.admin,
+        fixture.config.network.id.clone(),
+        fixture.config.server_id.clone(),
+        DeviceKind::Laptop,
+        10,
+        request.clone(),
+    )
+    .unwrap();
+    assert!(matches!(
+        runtime.handle(signed, "POST", request.path(), 10),
+        Err(RuntimeError::Transport)
+    ));
+    // Neither the observed journal nor the store commits a failed append.
+    assert!(runtime.snapshot().unwrap().revocations.is_empty());
+    assert!(fixture.store.0.borrow().revocations.is_empty());
+    drop(runtime);
+    let mut runtime = fixture.open();
+    let RpcResponse::Revoked(denial) = fixture
+        .call(&mut runtime, &fixture.admin, request.clone(), 11, 11)
+        .unwrap()
+    else {
+        panic!("expected revocation");
+    };
+    assert_eq!(fixture.store.0.borrow().revocations, vec![denial]);
+    let desired = runtime.desired_host_state(11).unwrap();
+    assert!(desired.peers.is_empty());
+    assert!(desired.ssh_authorizations.is_empty());
+    assert!(matches!(
+        fixture.call(&mut runtime, &fixture.admin, RpcRequest::Snapshot, 11, 11),
+        Err(RuntimeError::Denied)
+    ));
 }
 
 #[test]
-fn snapshot_capacity_always_latches_even_with_a_candidate_quota_label() {
+fn snapshot_read_capacity_failure_does_not_latch_other_operations() {
     struct FailingRead(Store, bool);
     impl RegistryStore for FailingRead {
         fn snapshot(&mut self) -> RuntimeResult<RegistrySnapshot> {
@@ -949,22 +911,20 @@ fn snapshot_capacity_always_latches_even_with_a_candidate_quota_label() {
     ));
     assert!(matches!(
         runtime.desired_host_state(11),
-        Err(RuntimeError::Capacity("registry requires local recovery"))
+        Err(RuntimeError::Capacity("registry record"))
     ));
     drop(runtime);
-    assert!(matches!(
-        ServerRuntime::open(
-            fixture.store.clone(),
-            LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
-            fixture.config.clone(),
-            &fixture.dir.path().join("runtime.redb")
-        ),
-        Err(RuntimeError::Capacity("registry requires local recovery"))
-    ));
+    let runtime = ServerRuntime::open(
+        FailingRead(fixture.store.clone(), true),
+        LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
+        fixture.config.clone(),
+        &fixture.dir.path().join("runtime.redb"),
+    );
+    assert!(runtime.is_ok());
 }
 
 #[test]
-fn local_republication_is_exact_and_does_not_require_fresh_authority_or_store_reads() {
+fn failed_publication_rolls_back_and_republication_restores_exact_denial() {
     use std::cell::Cell;
     struct PublicationStore {
         inner: Store,
@@ -996,6 +956,7 @@ fn local_republication_is_exact_and_does_not_require_fresh_authority_or_store_re
         }
     }
     let fixture = Fixture::new(None);
+    fixture.add_second_server();
     let publication_down = Rc::new(Cell::new(true));
     let reads_down = Rc::new(Cell::new(false));
     let writes = Rc::new(Cell::new(0));
@@ -1025,30 +986,45 @@ fn local_republication_is_exact_and_does_not_require_fresh_authority_or_store_re
         ),
         Err(RuntimeError::Transport)
     ));
-    let before = runtime.snapshot().unwrap().revocations[0].clone();
     assert_eq!(writes.get(), 1);
+    assert!(runtime.snapshot().unwrap().revocations.is_empty());
+    assert!(fixture.store.0.borrow().revocations.is_empty());
     assert!(matches!(
-        runtime.republish_revocation(&RevocationId::random().unwrap()),
+        runtime.republish_revocation(&id),
         Err(RuntimeError::Invalid("revocation is not recorded"))
     ));
-    assert_eq!(writes.get(), 1);
-    reads_down.set(true);
+    publication_down.set(false);
+    let before = fixture
+        .call(
+            &mut runtime,
+            &fixture.admin,
+            RpcRequest::Revoke {
+                id: id.clone(),
+                target: fixture.config.server_id.clone(),
+            },
+            11,
+            11,
+        )
+        .unwrap();
+    let RpcResponse::Revoked(before) = before else {
+        panic!("expected revocation");
+    };
+    assert_eq!(writes.get(), 2);
+    assert_eq!(fixture.store.0.borrow().revocations, vec![before.clone()]);
+    // Simulate a store rollback after the accepted denial was observed.
+    fixture.store.0.borrow_mut().revocations.clear();
+    publication_down.set(true);
     assert!(matches!(
         runtime.republish_revocation(&id),
         Err(RuntimeError::Transport)
     ));
     assert!(fixture.store.0.borrow().revocations.is_empty());
+    assert_eq!(
+        runtime.snapshot().unwrap().revocations,
+        vec![before.clone()]
+    );
     publication_down.set(false);
     assert_eq!(runtime.republish_revocation(&id).unwrap(), before);
     assert_eq!(fixture.store.0.borrow().revocations, vec![before.clone()]);
     assert!(fixture.store.0.borrow().acks.is_empty());
-    drop(runtime);
-    fixture.store.0.borrow_mut().revocations.clear();
-    let mut runtime = fixture.open();
-    assert!(runtime.desired_host_state(11).unwrap().peers.is_empty());
-    assert_eq!(runtime.republish_revocation(&id).unwrap(), before);
-    assert!(matches!(
-        fixture.call(&mut runtime, &fixture.admin, RpcRequest::Snapshot, 11, 11),
-        Err(RuntimeError::Denied)
-    ));
 }

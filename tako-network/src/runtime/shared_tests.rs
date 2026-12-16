@@ -96,7 +96,10 @@ fn populated_observed_secrets_repair_replication_in_one_snapshot() {
             for record in &expected.records {
                 table
                     .insert(
-                        ("secret", serde_json::to_string(&record.address).unwrap().as_str()),
+                        (
+                            "secret",
+                            serde_json::to_string(&record.address).unwrap().as_str(),
+                        ),
                         serde_json::to_string(record).unwrap().as_str(),
                     )
                     .unwrap();
@@ -723,9 +726,7 @@ fn expired_receipts_are_collected_and_deadlines_and_observations_are_authenticat
             11,
         )
         .unwrap();
-    runtime
-        .reconcile_record_keys(mutation.expires_at)
-        .unwrap();
+    runtime.reconcile_record_keys(mutation.expires_at).unwrap();
     assert_eq!(rows(&runtime, SHARED_PUBLICATIONS.0), 0);
     assert_eq!(rows(&runtime, SHARED_PUBLICATIONS.1), 0);
     assert!(
@@ -840,7 +841,10 @@ fn pull_returns_records_this_server_cannot_open_instead_of_failing() {
         .values()
         .find(|record| record.address.name == "API_KEY")
         .unwrap();
-    let bytes = readable.open(&shared, &client, &client_id).unwrap().unwrap();
+    let bytes = readable
+        .open(&shared, &client, &client_id)
+        .unwrap()
+        .unwrap();
     let content: RecordContent = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(&*content.value, "readable");
     let pending = latest
@@ -849,4 +853,66 @@ fn pull_returns_records_this_server_cannot_open_instead_of_failing() {
         .unwrap();
     assert!(!pending.keys.contains_key(&client_id));
     assert!(pending.open(&shared, &client, &client_id).is_err());
+}
+
+#[test]
+fn record_operation_id_is_bound_to_address_after_receipts_expire() {
+    use crate::shared::RecordKind;
+    let fixture = Fixture::new();
+    let mut runtime = fixture.open();
+    let first = secret_mutation(
+        &fixture,
+        "shop/production",
+        RecordKind::App,
+        "API_KEY",
+        Some("first"),
+    );
+    fixture
+        .call(
+            &mut runtime,
+            &fixture.admin,
+            RpcRequest::PublishRecord(Box::new(first.clone())),
+            10,
+        )
+        .unwrap();
+    let overwrite = secret_mutation(
+        &fixture,
+        "shop/production",
+        RecordKind::App,
+        "API_KEY",
+        Some("second"),
+    );
+    fixture
+        .call(
+            &mut runtime,
+            &fixture.admin,
+            RpcRequest::PublishRecord(Box::new(overwrite)),
+            11,
+        )
+        .unwrap();
+    // Expire the original publication receipt and supersede its current record.
+    runtime.reconcile_record_keys(first.expires_at).unwrap();
+    let mut replay = secret_mutation(&fixture, "shop/staging", RecordKind::App, "API_KEY", None);
+    replay.id = first.id.clone();
+    replay.expires_at = first.expires_at + 200;
+    assert!(matches!(
+        fixture.call(
+            &mut runtime,
+            &fixture.admin,
+            RpcRequest::PublishRecord(Box::new(replay.clone())),
+            first.expires_at + 100,
+        ),
+        Err(RuntimeError::Conflict("record operation"))
+    ));
+    drop(runtime);
+    let mut runtime = fixture.open();
+    assert!(matches!(
+        fixture.call(
+            &mut runtime,
+            &fixture.admin,
+            RpcRequest::PublishRecord(Box::new(replay)),
+            first.expires_at + 100,
+        ),
+        Err(RuntimeError::Conflict("record operation"))
+    ));
 }

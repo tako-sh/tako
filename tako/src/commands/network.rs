@@ -202,11 +202,12 @@ fn create(name: &str, alias: Option<&str>) -> Result<()> {
     let now = network::now()?;
     let (challenge, pending) = WgChallenge::begin(&request, id.clone(), now, now + 60)?;
     let verified = pending.verify(&keys.answer_challenge(&challenge, &request, now)?, now)?;
+    let device_id = verified.device_id().clone();
     let mut snapshot = RegistrySnapshot {
         network: NetworkDescriptor {
             name: name.parse()?,
             id,
-            initial_admin: verified.device_id().clone(),
+            initial_admin: device_id.clone(),
         },
         members: Vec::new(),
         revocations: Vec::new(),
@@ -223,6 +224,8 @@ fn create(name: &str, alias: Option<&str>) -> Result<()> {
             expires_at: None,
             client: Some(client),
         },
+        &keys,
+        device_id,
     )?);
     network::store_keys(&request.request_id, &keys)?;
     let local = network::save_profile_as(&Profile::Created { request, snapshot }, Some(&alias))?;

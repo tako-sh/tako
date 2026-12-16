@@ -37,6 +37,8 @@ pub(crate) fn fixture() -> Fixture {
         request.clone(),
         MemberKind::Laptop,
         None,
+        &keys,
+        own.clone(),
     );
     let server_keys = LocalDeviceKeys::generate().unwrap();
     let server_request = server_keys
@@ -65,7 +67,9 @@ pub(crate) fn fixture() -> Fixture {
         &server_keys,
         server_request,
         MemberKind::Server(info.clone()),
-        Some(own),
+        Some(own.clone()),
+        &keys,
+        own,
     );
     let profile = Profile::Active {
         profile: NetworkPublicProfile {
@@ -86,14 +90,24 @@ pub(crate) fn fixture() -> Fixture {
 fn snapshot_refresh_keeps_denials_but_allows_ack_compaction() {
     let fixture = fixture();
     let mut previous = fixture.profile.snapshot().clone();
-    let revocation = previous
-        .plan_revocation(
-            tako_network::RevocationId::random().unwrap(),
-            &previous.network.initial_admin,
-            &fixture.server,
-            now().unwrap(),
-        )
-        .unwrap();
+    let member = previous
+        .members
+        .iter()
+        .find(|member| member.device_id == fixture.server)
+        .unwrap()
+        .clone();
+    let sequence = previous.next_sequence().unwrap();
+    let revocation = tako_network::Revocation::of(
+        tako_network::RevocationId::random().unwrap(),
+        &member,
+        previous.network.initial_admin.clone(),
+        Default::default(),
+        now().unwrap(),
+        sequence,
+        &fixture.keys,
+        previous.network.initial_admin.clone(),
+    )
+    .unwrap();
     previous.revocations.push(revocation.clone());
     previous.acks.push(tako_network::Ack {
         revocation: revocation.id,
@@ -107,12 +121,18 @@ fn snapshot_refresh_keeps_denials_but_allows_ack_compaction() {
     assert!(incoming.acks.is_empty());
 }
 
+pub(crate) fn clone_keys(keys: &LocalDeviceKeys) -> LocalDeviceKeys {
+    LocalDeviceKeys::from_private_bytes(&keys.to_private_bytes().unwrap()).unwrap()
+}
+
 pub(crate) fn add_member(
     snapshot: &mut RegistrySnapshot,
     keys: &LocalDeviceKeys,
     request: EnrollmentRequest,
     kind: MemberKind,
     by: Option<DeviceId>,
+    signer_keys: &LocalDeviceKeys,
+    signer: DeviceId,
 ) {
     let now = now().unwrap();
     let (challenge, pending) =
@@ -136,6 +156,8 @@ pub(crate) fn add_member(
                 expires_at: None,
                 client,
             },
+            signer_keys,
+            signer,
         )
         .unwrap();
     snapshot.members.push(member);
@@ -151,6 +173,7 @@ pub(crate) fn add_legacy_server(fixture: &mut Fixture, name: &str) -> DeviceId {
     };
     let mut info = info.clone();
     info.ssh_host_key = keys.ssh_public_key().unwrap();
+    let signer_keys = clone_keys(&fixture.keys);
     let Profile::Active { profile } = &mut fixture.profile else {
         panic!()
     };
@@ -172,7 +195,9 @@ pub(crate) fn add_legacy_server(fixture: &mut Fixture, name: &str) -> DeviceId {
         &keys,
         request,
         MemberKind::Server(info),
-        Some(admin),
+        Some(admin.clone()),
+        &signer_keys,
+        admin,
     );
     profile.snapshot.members.push(legacy.members.pop().unwrap());
     id
@@ -278,15 +303,25 @@ fn stale_import_cannot_erase_a_revocation_or_corrupt_saved_state() {
     let Profile::Active { profile: active } = &mut revoked else {
         panic!()
     };
-    let revocation = active
+    let member = active
         .snapshot
-        .plan_revocation(
-            tako_network::RevocationId::random().unwrap(),
-            &active.snapshot.network.initial_admin,
-            &server,
-            now().unwrap(),
-        )
-        .unwrap();
+        .members
+        .iter()
+        .find(|member| member.device_id == server)
+        .unwrap()
+        .clone();
+    let sequence = active.snapshot.next_sequence().unwrap();
+    let revocation = tako_network::Revocation::of(
+        tako_network::RevocationId::random().unwrap(),
+        &member,
+        active.snapshot.network.initial_admin.clone(),
+        Default::default(),
+        now().unwrap(),
+        sequence,
+        &keys,
+        active.snapshot.network.initial_admin.clone(),
+    )
+    .unwrap();
     active.snapshot.revocations.push(revocation.clone());
     active.trusted_servers.clear();
     assert!(save_profile(&revoked).is_err());
@@ -329,12 +364,16 @@ fn revoked_local_identity_is_persisted_and_cannot_be_restored_by_stale_import() 
         .find(|member| member.device_id == server)
         .unwrap()
         .created_at;
+    let sequence = active.snapshot.next_sequence().unwrap();
     let revocation = tako_network::Revocation::of(
         tako_network::RevocationId::random().unwrap(),
         member,
         own.clone(),
         Default::default(),
         server_approved_at + 1,
+        sequence,
+        &keys,
+        own.clone(),
     )
     .unwrap();
     active.snapshot.revocations.push(revocation.clone());
@@ -464,11 +503,13 @@ fn expired_server_pins_are_pruned_on_load_and_import_without_extending_own_membe
         panic!()
     };
     let now = now().unwrap();
+    let own = active.snapshot.network.initial_admin.clone();
     for member in &mut active.snapshot.members {
         member.created_at = now - 120;
         if member.device_id == expired {
             member.expires_at = Some(now - 1);
         }
+        member.sign(&keys, own.clone()).unwrap();
     }
     let server_keys = LocalDeviceKeys::generate().unwrap();
     let request = server_keys
@@ -490,13 +531,14 @@ fn expired_server_pins_are_pruned_on_load_and_import_without_extending_own_membe
         .cert
         .pem(),
     );
-    let own = active.snapshot.network.initial_admin.clone();
     add_member(
         &mut active.snapshot,
         &server_keys,
         request,
         MemberKind::Server(info.clone()),
         Some(own.clone()),
+        &keys,
+        own.clone(),
     );
     active.trusted_servers.insert(server.clone(), info);
     assert!(active.validate_for(&keys, now).is_err());
@@ -612,6 +654,9 @@ fn recording_self_or_last_server_revocation_succeeds_and_is_idempotent() {
             own.clone(),
             Default::default(),
             now().unwrap(),
+            100,
+            &keys,
+            own.clone(),
         )
         .unwrap();
         record_revocation(&alias, revocation.clone()).unwrap();

@@ -12,7 +12,7 @@ mod shared;
 
 use journal::{
     CONSUMED_NONCES, IDENTITY, INVITATIONS, OBSERVED_RECORDS, PENDING_ENTITLEMENTS,
-    REGISTRY_FAILURE, REVOCATION_NONCES, SHARED_OBSERVED, SHARED_PUBLICATIONS, write,
+    REVOCATION_NONCES, SHARED_OBSERVED, SHARED_OPERATION_IDS, SHARED_PUBLICATIONS, write,
 };
 pub use journal::{JournalSummary, verify_journal};
 
@@ -156,22 +156,13 @@ impl ServerRuntime<RedbStore> {
     }
 
     pub fn merge_replica(&mut self, incoming: ReplicaSnapshot) -> RuntimeResult<()> {
-        let result = self.store.merge_replica_registry(incoming.registry);
-        if matches!(
-            result,
-            Err(RuntimeError::Capacity(_)
-                | RuntimeError::Conflict(_)
-                | RuntimeError::Domain(crate::Error::Conflict(_)))
-        ) {
-            self.latch_registry_failure()?;
-        }
-        result?;
+        self.store.merge_replica_registry(incoming.registry)?;
         self.store.merge_replica_shared(&incoming.shared)
     }
 
     pub fn merge_replica_denials(&mut self, revocations: Vec<Revocation>) -> RuntimeResult<()> {
         let local = self.store.snapshot()?;
-        let mut incoming = RegistrySnapshot {
+        let incoming = RegistrySnapshot {
             network: self.config.network.clone(),
             members: local.members,
             revocations,
@@ -187,7 +178,6 @@ impl ServerRuntime<RedbStore> {
         {
             return Err(RuntimeError::Invalid("unexpected peer denial"));
         }
-        incoming.members.clear();
         self.merge_replica(ReplicaSnapshot {
             registry: incoming,
             shared: crate::shared::SharedSnapshot::empty(self.config.network.id.clone()),
@@ -257,96 +247,50 @@ impl<S: RegistryStore> ServerRuntime<S> {
 
     fn with_registry<T>(
         &mut self,
-        operation: RegistryOperation,
+        _operation: RegistryOperation,
         action: impl FnOnce(&mut Self) -> RuntimeResult<T>,
     ) -> RuntimeResult<T> {
-        let failed = self
-            .db
-            .begin_read()?
-            .open_table(REGISTRY_FAILURE)?
-            .get(())?
-            .is_some();
-        if failed {
-            return Err(RuntimeError::Capacity("registry requires local recovery"));
-        }
-        let result = action(self);
-        if matches!(result, Err(RuntimeError::Capacity(reason))
-            if matches!(operation, RegistryOperation::Snapshot)
-                || (reason != "registry admissions" && reason != "registry record"))
-        {
-            self.latch_registry_failure()?;
-        }
-        result
+        action(self)
     }
 
-    fn latch_registry_failure(&self) -> RuntimeResult<()> {
-        let txn = write(&self.db)?;
-        txn.open_table(REGISTRY_FAILURE)?.insert((), ())?;
-        txn.commit()?;
-        Ok(())
-    }
-
-    fn observe(&mut self, mut snapshot: RegistrySnapshot) -> RuntimeResult<RegistrySnapshot> {
-        bound_projection(&mut snapshot)?;
-        validate_snapshot(&snapshot, &self.config.network)?;
-        // One write transaction: a conflict or capacity error records nothing.
-        let txn = write(&self.db)?;
-        let mut changed = false;
-        {
-            let mut observed = txn.open_table(OBSERVED_RECORDS)?;
-            for record in snapshot
-                .members
-                .iter()
-                .map(|m| -> RuntimeResult<_> {
-                    Ok(("member", m.device_id.to_string(), serde_json::to_string(m)?))
-                })
-                .chain(
-                    snapshot
-                        .revocations
-                        .iter()
-                        .map(|r| Ok(("revocation", r.id.to_string(), serde_json::to_string(r)?))),
-                )
-            {
-                let (kind, id, payload) = record?;
-                let same = observed
-                    .get((kind, id.as_str()))?
-                    .map(|previous| previous.value() == payload);
-                match same {
-                    Some(true) => {}
-                    Some(false) => return Err(RuntimeError::Conflict("observed registry record")),
-                    None => {
-                        observed.insert((kind, id.as_str()), payload.as_str())?;
-                        changed = true;
-                    }
-                }
-            }
-            snapshot.members.clear();
-            snapshot.revocations.clear();
-            let mut bytes = 0usize;
-            let mut count = 0usize;
-            for row in observed.iter()? {
-                let (key, payload) = row?;
-                let (kind, _) = key.value();
-                let payload = payload.value();
-                bytes += payload.len();
-                count += 1;
-                if bytes > MAX_REGISTRY_BYTES || count > MAX_REGISTRY_ROWS {
-                    return Err(RuntimeError::Capacity("observed registry"));
-                }
-                match kind {
-                    "member" => snapshot.members.push(serde_json::from_str(payload)?),
-                    "revocation" => snapshot.revocations.push(serde_json::from_str(payload)?),
-                    _ => return Err(RuntimeError::Invalid("observed registry kind")),
-                }
-            }
+    fn observe(&mut self, snapshot: RegistrySnapshot) -> RuntimeResult<RegistrySnapshot> {
+        if snapshot.network != self.config.network {
+            return Err(RuntimeError::Conflict("network descriptor"));
         }
+        // One write transaction: conflicting or invalid incoming records are
+        // quarantined individually while accepted records and unrelated state
+        // remain usable. An unchanged journal needs no durable commit.
+        let txn = write(&self.db)?;
+        let (changed, mut snapshot) = observe_records(&txn, snapshot, &self.config.network)?;
         bound_projection(&mut snapshot)?;
         validate_snapshot(&snapshot, &self.config.network)?;
-        // An unchanged journal needs no durable commit.
         if changed {
             txn.commit()?;
         }
         Ok(snapshot)
+    }
+
+    /// Atomically observes the denial and revalidates its authority against the
+    /// merged journal before appending it to the registry store. The journal
+    /// preparation and store append share one transaction when the store uses
+    /// the runtime database, otherwise the store append commits first.
+    fn commit_revocation(
+        &mut self,
+        observed: RegistrySnapshot,
+        revocation: &Revocation,
+        by: &DeviceId,
+        now: u64,
+    ) -> RuntimeResult<()> {
+        let network = self.config.network.clone();
+        let mut prepare = |txn: &redb::WriteTransaction| -> RuntimeResult<bool> {
+            let (changed, mut merged) = observe_records(txn, observed.clone(), &network)?;
+            bound_projection(&mut merged)?;
+            validate_snapshot(&merged, &network)?;
+            merged.confirm_revocation(revocation, by, now)?;
+            Ok(changed)
+        };
+        self.store
+            .append_revocation_atomic(&self.db, revocation, &mut prepare)
     }
 
     /// Durably records `now` as the latest time seen, refusing a clock that
@@ -397,6 +341,10 @@ impl<S: RegistryStore> ServerRuntime<S> {
         {
             return Err(RuntimeError::Authentication);
         }
+        // Reject invalid signatures and unknown signers before loading or
+        // validating the full snapshot. This keeps unauthenticated traffic from
+        // driving snapshot validation or journal observation.
+        self.preauthenticate(&signed, now)?;
         self.advance_clock(now)?;
         let snapshot = self.snapshot()?;
         // Re-publication of a durable denial needs identity proof, not restored
@@ -442,13 +390,14 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 return Ok(RpcResponse::Replica(ReplicaReply::Denied { revocations }));
             }
         }
+        let defer_nonce = matches!(&signed.request, RpcRequest::ClaimInvitation(_));
         let entitlement = match &signed.request {
             RpcRequest::ClaimInvitation(claim) => {
-                claim.request.verify()?;
                 if claim.request.device_id_for(&self.config.network.id)? != signed.signer {
                     return Err(RuntimeError::Authentication);
                 }
-                signed.verify(&claim.request)?;
+                // Request proof, invitation lookup, and token verification happen
+                // before a nonce is consumed in `claim_invitation`.
                 None
             }
             RpcRequest::Begin { pending_id } | RpcRequest::Complete { pending_id, .. } => {
@@ -488,9 +437,14 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 None
             }
         };
-        self.consume_nonce(&signed, now)?;
+        if !defer_nonce {
+            self.consume_nonce(&signed, now)?;
+        }
         self.challenges
             .retain(|_, challenge| challenge.expires_at > now);
+        let claim_signer = signed.signer.clone();
+        let claim_nonce = signed.nonce.clone();
+        let claim_timestamp = signed.timestamp;
         match signed.request {
             RpcRequest::WireguardKey { generation } => {
                 self.prune_tunnel_leases(&snapshot, now)?;
@@ -544,7 +498,14 @@ impl<S: RegistryStore> ServerRuntime<S> {
             RpcRequest::CreateInvitation(grant) => {
                 self.create_invitation(*grant, signed.signer, snapshot, now)
             }
-            RpcRequest::ClaimInvitation(claim) => self.claim_invitation(*claim, snapshot, now),
+            RpcRequest::ClaimInvitation(claim) => self.claim_invitation(
+                *claim,
+                &claim_signer,
+                &claim_nonce,
+                claim_timestamp,
+                snapshot,
+                now,
+            ),
             RpcRequest::Snapshot => Ok(RpcResponse::Snapshot(snapshot)),
             RpcRequest::Replicate { known } => {
                 let state = ReplicaSnapshot {
@@ -603,18 +564,95 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 now,
             ),
             RpcRequest::Revoke { id, target } => {
-                let revocation = snapshot.plan_revocation(id, &signed.signer, &target, now)?;
+                let revocation = snapshot.plan_revocation(
+                    id,
+                    &signed.signer,
+                    &target,
+                    now,
+                    &self.keys,
+                    self.config.server_id.clone(),
+                )?;
                 let mut observed = snapshot;
                 if !observed.revocations.contains(&revocation) {
                     observed.revocations.push(revocation.clone());
                 }
                 self.with_registry(RegistryOperation::Mutation, |runtime| {
-                    runtime.observe(observed)?;
-                    runtime.store.append_revocation(&revocation)
+                    runtime.commit_revocation(observed, &revocation, &signed.signer, now)
                 })?;
                 Ok(RpcResponse::Revoked(revocation))
             }
         }
+    }
+
+    /// Bounded, cheap pre-authentication before full snapshot validation.
+    /// Known identities verify the request signature here; invitation and
+    /// pending flows use their self-contained or durable key material.
+    fn preauthenticate(&mut self, signed: &SignedRequest, now: u64) -> RuntimeResult<()> {
+        match &signed.request {
+            RpcRequest::ClaimInvitation(claim) => {
+                // Cheap bounded invitation lookup/token check before any proof
+                // verification or snapshot work.
+                self.verify_claim_token(&claim.id, &claim.token, now)?;
+                if claim.request.device_id_for(&self.config.network.id)? != signed.signer {
+                    return Err(RuntimeError::Authentication);
+                }
+                signed.verify(&claim.request)?;
+            }
+            RpcRequest::Begin { pending_id } | RpcRequest::Complete { pending_id, .. } => {
+                let entitlement = self.pending(pending_id, now)?;
+                if entitlement
+                    .grant
+                    .request
+                    .device_id_for(&self.config.network.id)?
+                    != signed.signer
+                {
+                    return Err(RuntimeError::Authentication);
+                }
+                signed.verify(&entitlement.grant.request)?;
+            }
+            _ => {
+                let request = self
+                    .lookup_member_request(&signed.signer)?
+                    .ok_or(RuntimeError::Denied)?;
+                signed.verify(&request)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads only the signer's durable member record, never validating the
+    /// whole registry snapshot for unauthenticated requests.
+    fn lookup_member_request(
+        &mut self,
+        signer: &DeviceId,
+    ) -> RuntimeResult<Option<crate::EnrollmentRequest>> {
+        let snapshot = self.store.snapshot()?;
+        if snapshot.members.len() + snapshot.revocations.len() + snapshot.acks.len() + 1
+            > MAX_REGISTRY_ROWS
+        {
+            return Err(RuntimeError::Capacity("registry snapshot"));
+        }
+        if let Some(member) = snapshot
+            .members
+            .iter()
+            .find(|member| &member.device_id == signer && member.wg_verified)
+        {
+            return Ok(Some(member.request.clone()));
+        }
+        let txn = self.db.begin_read()?;
+        let observed = txn.open_table(OBSERVED_RECORDS)?;
+        let Some(row) = observed.get(("member", signer.to_string().as_str()))? else {
+            return Ok(None);
+        };
+        let payload = row.value();
+        if payload.len() > MAX_RECORD_BYTES {
+            return Err(RuntimeError::Capacity("observed registry record"));
+        }
+        let member: Member = serde_json::from_str(payload)?;
+        if member.device_id != *signer || !member.wg_verified {
+            return Ok(None);
+        }
+        Ok(Some(member.request))
     }
 
     fn require_server(&self, snapshot: &RegistrySnapshot, now: u64) -> RuntimeResult<()> {
@@ -630,10 +668,27 @@ impl<S: RegistryStore> ServerRuntime<S> {
     /// One write transaction: expired nonces are collected, then this nonce
     /// is checked against both pools and recorded, or nothing changes.
     fn consume_nonce(&mut self, signed: &SignedRequest, now: u64) -> RuntimeResult<()> {
+        self.consume_nonce_parts(
+            &signed.signer,
+            &signed.nonce,
+            signed.timestamp,
+            matches!(&signed.request, RpcRequest::Revoke { .. }),
+            now,
+        )
+    }
+
+    fn consume_nonce_parts(
+        &mut self,
+        signer_id: &DeviceId,
+        nonce_id: &RequestId,
+        timestamp: u64,
+        is_revoke: bool,
+        now: u64,
+    ) -> RuntimeResult<()> {
         let now = journal_time(now)?;
-        let expires = journal_time(signed.timestamp + self.config.limits.auth_window_seconds)?;
-        let signer = signed.signer.to_string();
-        let nonce = signed.nonce.to_string();
+        let expires = journal_time(timestamp + self.config.limits.auth_window_seconds)?;
+        let signer = signer_id.to_string();
+        let nonce = nonce_id.to_string();
         let txn = write(&self.db)?;
         CONSUMED_NONCES.purge_before(&txn, now)?;
         REVOCATION_NONCES.purge_before(&txn, now)?;
@@ -642,7 +697,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
         {
             return Err(RuntimeError::Replay);
         }
-        let pool = if matches!(signed.request, RpcRequest::Revoke { .. }) {
+        let pool = if is_revoke {
             REVOCATION_NONCES
         } else {
             CONSUMED_NONCES
@@ -938,17 +993,28 @@ impl<S: RegistryStore> ServerRuntime<S> {
             expires_at: entitlement.grant.member_expires_at,
             client: entitlement.grant.client.clone(),
         };
-        let candidate = if entitlement.independent_root {
-            snapshot.approve_independent_root(verified, approval)?
+        let mut candidate = if entitlement.independent_root {
+            snapshot.approve_independent_root(
+                verified,
+                approval,
+                &self.keys,
+                self.config.server_id.clone(),
+            )?
         } else {
-            snapshot.approve(verified, approval)?
+            snapshot.approve(
+                verified,
+                approval,
+                &self.keys,
+                self.config.server_id.clone(),
+            )?
         };
-        if entitlement
-            .candidate
-            .as_ref()
-            .is_some_and(|previous| previous != &candidate)
-        {
-            return Err(RuntimeError::Conflict("activation journal"));
+        if let Some(previous) = &entitlement.candidate {
+            let mut comparable = candidate.clone();
+            comparable.signature = previous.signature.clone();
+            if comparable != *previous {
+                return Err(RuntimeError::Conflict("activation journal"));
+            }
+            candidate = previous.clone();
         }
         // The durable journal commit precedes the remote write. An uncertain
         // HTTP outcome can therefore only retry this exact immutable admission.
@@ -1117,6 +1183,128 @@ impl<S: RegistryStore> ServerRuntime<S> {
         }
         Ok(())
     }
+}
+
+fn observe_records(
+    txn: &redb::WriteTransaction,
+    incoming: RegistrySnapshot,
+    network: &NetworkDescriptor,
+) -> RuntimeResult<(bool, RegistrySnapshot)> {
+    let mut changed = false;
+    let mut observed = txn.open_table(OBSERVED_RECORDS)?;
+    let mut accepted = RegistrySnapshot {
+        network: network.clone(),
+        members: Vec::new(),
+        revocations: Vec::new(),
+        acks: incoming.acks.clone(),
+    };
+    let mut bytes = 0usize;
+    let mut count = 0usize;
+    for row in observed.iter()? {
+        let (key, payload) = row?;
+        let (kind, _) = key.value();
+        let payload = payload.value();
+        let Some(next_bytes) = bytes.checked_add(payload.len()) else {
+            continue;
+        };
+        if next_bytes > MAX_REGISTRY_BYTES || count >= MAX_REGISTRY_ROWS {
+            continue;
+        }
+        match kind {
+            "member" => {
+                if let Ok(member) = serde_json::from_str(payload) {
+                    bytes = next_bytes;
+                    count += 1;
+                    accepted.members.push(member);
+                }
+            }
+            "revocation" => {
+                if let Ok(revocation) = serde_json::from_str(payload) {
+                    bytes = next_bytes;
+                    count += 1;
+                    accepted.revocations.push(revocation);
+                }
+            }
+            _ => {}
+        }
+    }
+    if validate_snapshot(&accepted, network).is_err() {
+        accepted = sanitize_snapshot(accepted, network);
+        bytes = bounded_json_size(&accepted)?;
+        count = accepted.members.len() + accepted.revocations.len();
+    }
+    let records: Vec<(&'static str, String, String)> = incoming
+        .members
+        .iter()
+        .map(|m| -> RuntimeResult<_> {
+            Ok(("member", m.device_id.to_string(), serde_json::to_string(m)?))
+        })
+        .chain(
+            incoming
+                .revocations
+                .iter()
+                .map(|r| Ok(("revocation", r.id.to_string(), serde_json::to_string(r)?))),
+        )
+        .collect::<RuntimeResult<_>>()?;
+    for (kind, id, payload) in records {
+        let same = observed
+            .get((kind, id.as_str()))?
+            .map(|previous| previous.value() == payload);
+        match same {
+            Some(true) => continue,
+            // Keep the first durable record; quarantine the conflicting delivery.
+            Some(false) => continue,
+            None => {}
+        }
+        if count >= MAX_REGISTRY_ROWS || bytes + payload.len() > MAX_REGISTRY_BYTES {
+            continue;
+        }
+        let mut candidate = accepted.clone();
+        if kind == "member" {
+            let Ok(record) = serde_json::from_str(&payload) else {
+                continue;
+            };
+            candidate.members.push(record);
+        } else {
+            let Ok(record) = serde_json::from_str(&payload) else {
+                continue;
+            };
+            candidate.revocations.push(record);
+        }
+        if validate_snapshot(&candidate, network).is_err() {
+            continue;
+        }
+        observed.insert((kind, id.as_str()), payload.as_str())?;
+        accepted = candidate;
+        bytes += payload.len();
+        count += 1;
+        changed = true;
+    }
+    Ok((changed, accepted))
+}
+
+fn sanitize_snapshot(snapshot: RegistrySnapshot, network: &NetworkDescriptor) -> RegistrySnapshot {
+    let mut accepted = RegistrySnapshot {
+        network: network.clone(),
+        members: Vec::new(),
+        revocations: Vec::new(),
+        acks: Vec::new(),
+    };
+    for member in snapshot.members {
+        let mut candidate = accepted.clone();
+        candidate.members.push(member);
+        if validate_snapshot(&candidate, network).is_ok() {
+            accepted = candidate;
+        }
+    }
+    for revocation in snapshot.revocations {
+        let mut candidate = accepted.clone();
+        candidate.revocations.push(revocation);
+        if validate_snapshot(&candidate, network).is_ok() {
+            accepted = candidate;
+        }
+    }
+    accepted
 }
 
 /// Bound persisted times before comparing them with signed request deadlines.
@@ -1593,12 +1781,16 @@ mod tests {
             member.approved_by = Some(bootstrap.network.initial_admin.clone());
             member.independent_root = false;
             member.created_at = 3;
+            member.sequence = bootstrap.next_sequence().unwrap();
         }
         let MemberKind::Server(info) = &mut member.kind else {
             unreachable!()
         };
         info.wireguard_endpoint = "203.0.113.10:51820".parse().unwrap();
         info.ssh_host_key = peer_keys.ssh_public_key().unwrap();
+        member
+            .sign(&fixture.admin, bootstrap.network.initial_admin.clone())
+            .unwrap();
         bootstrap.members.push(member);
         fixture.store.0.borrow_mut().snapshot = bootstrap.clone();
         let mut source = fixture.open();
@@ -1621,11 +1813,26 @@ mod tests {
         };
 
         let mut returning = open(false);
-        let denial = if delegated {
+        let mut denial = if delegated {
             fixture.deny(&bootstrap.network.initial_admin, 2)
         } else {
             fixture.deny(&peer, 13)
         };
+        if delegated {
+            // The denial record was created before the peer's approval.
+            denial.sequence = 2;
+            denial
+                .sign(&fixture.admin, fixture.config.network.initial_admin.clone())
+                .unwrap();
+            *fixture
+                .store
+                .0
+                .borrow_mut()
+                .snapshot
+                .revocations
+                .last_mut()
+                .unwrap() = denial.clone();
+        }
         let request = RpcRequest::Replicate { known: None };
         let path = request.path();
         let signed = SignedRequest::sign(
@@ -1672,6 +1879,7 @@ mod tests {
                 revocations: vec![],
                 acks: vec![],
             };
+            let root_id = admin_keys.device_id(&network, DeviceKind::Laptop).unwrap();
             let root = snapshot
                 .approve(
                     verified(&admin_keys, &network, DeviceKind::Laptop),
@@ -1684,6 +1892,8 @@ mod tests {
                         expires_at: None,
                         client: Some("admin".parse().unwrap()),
                     },
+                    &admin_keys,
+                    root_id.clone(),
                 )
                 .unwrap();
             snapshot.members.push(root);
@@ -1709,6 +1919,8 @@ mod tests {
                         expires_at: None,
                         client: None,
                     },
+                    &admin_keys,
+                    root_id.clone(),
                 )
                 .unwrap();
             snapshot.members.push(server);
@@ -1776,7 +1988,8 @@ mod tests {
                 .find(|member| &member.device_id == target)
                 .unwrap()
                 .clone();
-            let revocation = Revocation {
+            let sequence = state.snapshot.next_sequence().unwrap();
+            let mut revocation = Revocation {
                 id: RevocationId::random().unwrap(),
                 target: target.clone(),
                 wg_fingerprint: member.request.wg_public_key.fingerprint(),
@@ -1784,7 +1997,13 @@ mod tests {
                 captured_servers: [self.config.server_id.clone()].into(),
                 by: self.config.server_id.clone(),
                 created_at: at,
+                sequence,
+                signed_by: self.config.network.initial_admin.clone(),
+                signature: String::new(),
             };
+            revocation
+                .sign(&self.admin, self.config.network.initial_admin.clone())
+                .unwrap();
             state.snapshot.revocations.push(revocation.clone());
             revocation
         }
@@ -1813,6 +2032,8 @@ mod tests {
                             .unwrap(),
                         ),
                     },
+                    &self.admin,
+                    self.config.network.initial_admin.clone(),
                 )
                 .unwrap();
             state.snapshot.members.push(member);
@@ -2268,11 +2489,18 @@ mod tests {
         let command = fixture.challenge(&mut runtime, &keys, &grant, 11);
         fixture.store.0.borrow_mut().snapshot.members[0].permissions =
             Permissions::Deploy(Default::default());
-        assert!(fixture.call(&mut runtime, &keys, command, 12).is_err());
-        assert!(matches!(
-            runtime.snapshot(),
-            Err(RuntimeError::Conflict("observed registry record"))
-        ));
+        // The conflicting replicated member is quarantined while the accepted
+        // original record remains usable for unrelated reads.
+        let snapshot = runtime.snapshot().unwrap();
+        assert_eq!(snapshot.members[0].permissions, admin());
+        assert!(
+            snapshot
+                .effective_members(11)
+                .unwrap()
+                .contains_key(&fixture.config.network.initial_admin)
+        );
+        fixture.store.0.borrow_mut().snapshot.members[0].permissions = admin();
+        assert!(fixture.call(&mut runtime, &keys, command, 12).is_ok());
     }
 
     #[test]
@@ -2396,6 +2624,38 @@ mod tests {
     }
 
     #[test]
+    fn unauthenticated_requests_fail_before_expensive_snapshot_validation() {
+        let fixture = Fixture::new();
+        let mut runtime = fixture.open();
+        // Corrupt a stored member proof so full snapshot validation must fail.
+        fixture.store.0.borrow_mut().snapshot.members[0]
+            .request
+            .proof
+            .push_str("tampered");
+        let mut signed = fixture.signed(&fixture.admin, RpcRequest::Snapshot, 10);
+        signed.signature.push('\n');
+        let path = signed.request.path();
+        assert!(matches!(
+            runtime.handle(signed, "POST", path, 10),
+            Err(RuntimeError::Authentication)
+        ));
+        // A well-signed request succeeds from the accepted observed record;
+        // the tampered store record is quarantined instead of blocking it.
+        let signed = fixture.signed(&fixture.admin, RpcRequest::Snapshot, 10);
+        let path = signed.request.path();
+        let RpcResponse::Snapshot(snapshot) = runtime.handle(signed, "POST", path, 10).unwrap()
+        else {
+            panic!("expected snapshot");
+        };
+        assert!(!snapshot.members[0].request.proof.ends_with("tampered"));
+        // Oversized wire payloads are rejected before deserialization.
+        assert!(matches!(
+            SignedRequest::from_slice(&vec![b'{'; crate::api::MAX_RPC_BYTES + 1]),
+            Err(RuntimeError::Capacity("RPC bytes"))
+        ));
+    }
+
+    #[test]
     fn invalid_proofs_and_cross_applicant_challenges_never_activate_members() {
         let fixture = Fixture::new();
         let mut runtime = fixture.open();
@@ -2483,21 +2743,10 @@ mod tests {
     }
 
     #[test]
-    fn revoked_server_projects_empty_host_and_new_boot_needs_new_ack() {
+    fn revoked_server_projects_empty_host_and_is_omitted_from_progress() {
         let mut fixture = Fixture::new();
         let mut runtime = fixture.open();
-        let id = RevocationId::random().unwrap();
-        fixture
-            .call(
-                &mut runtime,
-                &fixture.admin,
-                RpcRequest::Revoke {
-                    id: id.clone(),
-                    target: fixture.config.server_id.clone(),
-                },
-                10,
-            )
-            .unwrap();
+        let id = fixture.deny(&fixture.config.server_id, 10).id;
         assert!(
             fixture
                 .call(&mut runtime, &fixture.admin, RpcRequest::Snapshot, 11)
@@ -2514,25 +2763,15 @@ mod tests {
             fixture.config.server_id.clone(),
             fixture.config.boot_id.clone(),
         )]);
-        assert!(
-            runtime
-                .snapshot()
-                .unwrap()
-                .revocation_progress(&id, &boots)
-                .unwrap()
-                .pending_servers
-                .contains(&fixture.config.server_id)
-        );
-        runtime.acknowledge_applied(&desired.snapshot).unwrap();
-        assert!(
-            runtime
-                .snapshot()
-                .unwrap()
-                .revocation_progress(&id, &boots)
-                .unwrap()
-                .pending_servers
-                .is_empty()
-        );
+        let progress = runtime
+            .snapshot()
+            .unwrap()
+            .revocation_progress(&id, &boots, 12)
+            .unwrap();
+        assert!(!progress.pending_servers.contains(&fixture.config.server_id));
+        assert!(!progress.applied_servers.contains(&fixture.config.server_id));
+        assert!(progress.pending_servers.is_empty());
+        assert!(progress.applied_servers.is_empty());
     }
 
     #[test]

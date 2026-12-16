@@ -39,6 +39,8 @@ fn invocations_require_server_attestation_and_bind_target_body_and_nonce() {
                 expires_at: None,
                 client: Some(request.name.clone()),
             },
+            &keys,
+            registry.network.initial_admin.clone(),
         )
         .unwrap();
     registry.members.push(member);
@@ -149,6 +151,8 @@ pub(crate) fn fixture() -> (RegistrySnapshot, LocalDeviceKeys, ServiceDirectory)
                 expires_at: None,
                 client: None,
             },
+            &keys,
+            id.clone(),
         )
         .unwrap();
     registry.members.push(member);
@@ -156,7 +160,13 @@ pub(crate) fn fixture() -> (RegistrySnapshot, LocalDeviceKeys, ServiceDirectory)
     (registry, keys, directory)
 }
 
-fn add_server(registry: &mut RegistrySnapshot, name: &str, created_at: u64) -> LocalDeviceKeys {
+fn add_server(
+    registry: &mut RegistrySnapshot,
+    name: &str,
+    created_at: u64,
+    signer_keys: &LocalDeviceKeys,
+    signer: DeviceId,
+) -> LocalDeviceKeys {
     let keys = LocalDeviceKeys::generate().unwrap();
     let request = keys
         .enrollment_request(None, DeviceKind::Server, name.parse().unwrap())
@@ -181,7 +191,9 @@ fn add_server(registry: &mut RegistrySnapshot, name: &str, created_at: u64) -> L
         expires_at: None,
         client: member.client.clone(),
     };
-    member = registry.approve(verified, approval).unwrap();
+    member = registry
+        .approve(verified, approval, signer_keys, signer)
+        .unwrap();
     registry.members.push(member);
     keys
 }
@@ -264,19 +276,25 @@ fn withdrawal_stale_replay_expiry_and_revocation_remove_placements() {
         .replace(&registry, std::slice::from_ref(&fresh), 13)
         .unwrap();
     assert!(directory.placements(&app, 43).is_empty());
+    let root_id = registry.members[0].device_id.clone();
     registry.members[0].expires_at = Some(20);
+    registry.members[0].sign(&keys, root_id.clone()).unwrap();
     directory
         .replace(&registry, std::slice::from_ref(&fresh), 14)
         .unwrap();
     assert!(directory.placements(&app, 20).is_empty());
     registry.members[0].expires_at = None;
+    registry.members[0].sign(&keys, root_id.clone()).unwrap();
     let id = registry.members[0].device_id.clone();
     let revocation = tako_network::Revocation::of(
         tako_network::RevocationId::random().unwrap(),
         &registry.members[0],
         id.clone(),
-        [id].into(),
+        [id.clone()].into(),
         15,
+        16,
+        &keys,
+        id,
     )
     .unwrap();
     registry.revocations.push(revocation);
@@ -381,7 +399,14 @@ fn compose_may_relay_but_wireguard_requests_cannot_loop() {
         expires_at: None,
         client: member.client.clone(),
     };
-    member = registry.approve(verified, approval).unwrap();
+    member = registry
+        .approve(
+            verified,
+            approval,
+            &keys,
+            registry.network.initial_admin.clone(),
+        )
+        .unwrap();
     registry.members.push(member);
     let sql = "data/prod/postgres:5432";
     let remote = lease(&registry, &remote_keys, &["api/prod", sql], 10);
@@ -423,9 +448,10 @@ fn local_export_excludes_stale_or_future_heartbeats() {
 
 #[test]
 fn remote_placements_rotate_and_wireguard_peers_cannot_hop() {
-    let (mut registry, _local_keys, mut directory) = fixture();
-    let remote_a = add_server(&mut registry, "remote-a", 2);
-    let remote_b = add_server(&mut registry, "remote-b", 3);
+    let (mut registry, local_keys, mut directory) = fixture();
+    let admin = registry.network.initial_admin.clone();
+    let remote_a = add_server(&mut registry, "remote-a", 2, &local_keys, admin.clone());
+    let remote_b = add_server(&mut registry, "remote-b", 3, &local_keys, admin);
     let target = "data/production/postgres:5432";
     let lease_a = lease(&registry, &remote_a, &[target], 10);
     let lease_b = lease(&registry, &remote_b, &[target], 10);

@@ -13,6 +13,7 @@ struct Fixture {
     data: PathBuf,
     host_key: PathBuf,
     network: NetworkId,
+    owner: LocalDeviceKeys,
 }
 
 impl Fixture {
@@ -32,6 +33,7 @@ impl Fixture {
             data,
             host_key,
             network: NetworkId::random().unwrap(),
+            owner: LocalDeviceKeys::generate().unwrap(),
         }
     }
 
@@ -66,25 +68,56 @@ impl Fixture {
     fn snapshot(&self) -> RegistrySnapshot {
         let (request, server) = self.prepare();
         let device = request.device_id_for(&self.network).unwrap();
+        let owner_request = self
+            .owner
+            .enrollment_request(
+                Some(self.network.clone()),
+                DeviceKind::Laptop,
+                "owner".parse().unwrap(),
+            )
+            .unwrap();
+        let owner = owner_request.device_id_for(&self.network).unwrap();
+        let mut root = Member {
+            network_id: self.network.clone(),
+            device_id: owner.clone(),
+            request: owner_request,
+            kind: MemberKind::Laptop,
+            permissions: Permissions::Full,
+            approved_by: None,
+            independent_root: false,
+            wg_verified: true,
+            created_at: now() - 1,
+            sequence: 1,
+            expires_at: None,
+            client: Some("owner".parse().unwrap()),
+            signed_by: owner.clone(),
+            signature: String::new(),
+        };
+        root.sign(&self.owner, owner.clone()).unwrap();
+        let mut server_member = Member {
+            network_id: self.network.clone(),
+            device_id: device,
+            request,
+            kind: MemberKind::Server(server),
+            permissions: Permissions::Full,
+            approved_by: None,
+            independent_root: true,
+            wg_verified: true,
+            created_at: now() - 1,
+            sequence: 2,
+            expires_at: None,
+            client: None,
+            signed_by: owner.clone(),
+            signature: String::new(),
+        };
+        server_member.sign(&self.owner, owner.clone()).unwrap();
         RegistrySnapshot {
             network: NetworkDescriptor {
                 name: "test".parse().unwrap(),
                 id: self.network.clone(),
-                initial_admin: device.clone(),
+                initial_admin: owner,
             },
-            members: vec![Member {
-                network_id: self.network.clone(),
-                device_id: device,
-                request,
-                kind: MemberKind::Server(server),
-                permissions: Permissions::Full,
-                approved_by: None,
-                independent_root: true,
-                wg_verified: true,
-                created_at: now() - 1,
-                expires_at: None,
-                client: None,
-            }],
+            members: vec![server_member, root],
             revocations: vec![],
             acks: vec![],
         }
@@ -324,6 +357,8 @@ fn pairing_installs_only_the_claim_owners_exact_first_snapshot_and_survives_a_lo
                 expires_at: None,
                 client: Some("operator".parse().unwrap()),
             },
+            &owner_keys,
+            owner.clone(),
         )
         .unwrap();
     snapshot.members.push(member);
@@ -345,6 +380,8 @@ fn pairing_installs_only_the_claim_owners_exact_first_snapshot_and_survives_a_lo
                 expires_at: None,
                 client: None,
             },
+            &owner_keys,
+            owner.clone(),
         )
         .unwrap();
     snapshot.members.push(member);
@@ -511,6 +548,9 @@ fn install_rejects_invalid_members_without_creating_config() {
             valid.members[0].device_id.clone(),
             [valid.members[0].device_id.clone()].into(),
             now(),
+            2,
+            &f.owner,
+            valid.network.initial_admin.clone(),
         )
         .unwrap(),
     );
@@ -566,19 +606,25 @@ fn installation_retry_accepts_new_members_without_replacing_bootstrap() {
             "new-laptop".parse().unwrap(),
         )
         .unwrap();
-    snapshot.members.push(Member {
+    let owner = snapshot.network.initial_admin.clone();
+    let mut member = Member {
         network_id: f.network.clone(),
         device_id: request.device_id_for(&f.network).unwrap(),
         request,
         kind: MemberKind::Laptop,
         permissions: Permissions::Deploy(Default::default()),
-        approved_by: Some(snapshot.network.initial_admin.clone()),
+        approved_by: Some(owner.clone()),
         independent_root: false,
         wg_verified: true,
         created_at: now(),
+        sequence: 2,
         expires_at: None,
         client: Some("new-laptop".parse().unwrap()),
-    });
+        signed_by: owner.clone(),
+        signature: String::new(),
+    };
+    member.sign(&f.owner, owner).unwrap();
+    snapshot.members.push(member);
     f.call(BootstrapRequest::Install { snapshot }).unwrap();
     assert_eq!(fs::read(f.data.join(NODE_CONFIG_FILE)).unwrap(), previous);
 }

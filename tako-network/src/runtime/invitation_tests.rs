@@ -296,21 +296,7 @@ fn host_recovery_survives_restart_and_lost_administrator_revocation() {
     let content: crate::shared::RecordContent = serde_json::from_slice(&plaintext).unwrap();
     assert_eq!(&*content.value, "surviving-secret");
     // Even host recovery respects the issuing server's own revocation.
-    let revoke = snapshot
-        .plan_revocation(
-            RevocationId::random().unwrap(),
-            &id,
-            &fixture.config.server_id,
-            19,
-        )
-        .unwrap();
-    fixture
-        .store
-        .0
-        .borrow_mut()
-        .snapshot
-        .revocations
-        .push(revoke);
+    fixture.deny(&fixture.config.server_id, 19);
     let (grant, _) = invitation_grant(&fixture);
     assert!(runtime.create_recovery_invitation(grant, 20).is_err());
 }
@@ -365,4 +351,140 @@ fn recovery_invitation_expiry_and_public_request_cannot_elevate() {
             )
             .is_err()
     );
+}
+
+#[test]
+fn invalid_invitation_claims_do_not_consume_the_bounded_nonce_pool() {
+    use crate::invitation::{ClaimInvitation, InvitationToken};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_replays = 32;
+    let mut runtime = fixture.open();
+    let (grant, _) = invitation_grant(&fixture);
+    fixture
+        .call(
+            &mut runtime,
+            &fixture.admin,
+            RpcRequest::CreateInvitation(Box::new(grant.clone())),
+            10,
+        )
+        .unwrap();
+    for _ in 0..40 {
+        let keys = LocalDeviceKeys::generate().unwrap();
+        let request = keys
+            .enrollment_request(
+                Some(fixture.config.network.id.clone()),
+                DeviceKind::Laptop,
+                "invalid-claim".parse().unwrap(),
+            )
+            .unwrap();
+        let claim = ClaimInvitation {
+            id: grant.id.clone(),
+            token: InvitationToken::random().unwrap(),
+            request,
+        };
+        assert!(matches!(
+            fixture.call(
+                &mut runtime,
+                &keys,
+                RpcRequest::ClaimInvitation(Box::new(claim)),
+                11
+            ),
+            Err(RuntimeError::Authentication)
+        ));
+    }
+    let (grant, token) = invitation_grant(&fixture);
+    fixture
+        .call(
+            &mut runtime,
+            &fixture.admin,
+            RpcRequest::CreateInvitation(Box::new(grant.clone())),
+            13,
+        )
+        .unwrap();
+    let keys = LocalDeviceKeys::generate().unwrap();
+    let claim = ClaimInvitation {
+        id: grant.id,
+        token,
+        request: keys
+            .enrollment_request(
+                Some(fixture.config.network.id.clone()),
+                DeviceKind::Laptop,
+                "valid-claim".parse().unwrap(),
+            )
+            .unwrap(),
+    };
+    assert!(matches!(
+        fixture.call(
+            &mut runtime,
+            &keys,
+            RpcRequest::ClaimInvitation(Box::new(claim)),
+            14
+        ),
+        Ok(RpcResponse::Pending(_))
+    ));
+    // Only the two admin commands and the valid claim used nonce slots.
+    assert_eq!(rows(&runtime, CONSUMED_NONCES.0), 3);
+}
+
+#[test]
+fn invalid_enrollment_proof_in_claim_does_not_consume_nonce() {
+    use crate::invitation::ClaimInvitation;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_replays = 32;
+    let mut runtime = fixture.open();
+    let (grant, token) = invitation_grant(&fixture);
+    fixture
+        .call(
+            &mut runtime,
+            &fixture.admin,
+            RpcRequest::CreateInvitation(Box::new(grant.clone())),
+            10,
+        )
+        .unwrap();
+    let keys = LocalDeviceKeys::generate().unwrap();
+    let mut request = keys
+        .enrollment_request(
+            Some(fixture.config.network.id.clone()),
+            DeviceKind::Laptop,
+            "bad-proof".parse().unwrap(),
+        )
+        .unwrap();
+    request.proof.push_str("tampered");
+    let claim = ClaimInvitation {
+        id: grant.id.clone(),
+        token: token.clone(),
+        request,
+    };
+    assert!(
+        fixture
+            .call(
+                &mut runtime,
+                &keys,
+                RpcRequest::ClaimInvitation(Box::new(claim)),
+                11
+            )
+            .is_err()
+    );
+    assert_eq!(rows(&runtime, CONSUMED_NONCES.0), 1);
+    let claim = ClaimInvitation {
+        id: grant.id,
+        token,
+        request: keys
+            .enrollment_request(
+                Some(fixture.config.network.id.clone()),
+                DeviceKind::Laptop,
+                "bad-proof".parse().unwrap(),
+            )
+            .unwrap(),
+    };
+    assert!(matches!(
+        fixture.call(
+            &mut runtime,
+            &keys,
+            RpcRequest::ClaimInvitation(Box::new(claim)),
+            12
+        ),
+        Ok(RpcResponse::Pending(_))
+    ));
+    assert_eq!(rows(&runtime, CONSUMED_NONCES.0), 2);
 }

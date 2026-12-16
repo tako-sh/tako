@@ -7,6 +7,7 @@ pub(super) fn fixture() -> (RegistrySnapshot, LocalDeviceKeys) {
     let keys = LocalDeviceKeys::generate().unwrap();
     let network = NetworkId::random().unwrap();
     let id = keys.device_id(&network, DeviceKind::Server).unwrap();
+    let admin_id = id.clone();
     let request = keys
         .enrollment_request(None, DeviceKind::Server, "server".parse().unwrap())
         .unwrap();
@@ -18,7 +19,7 @@ pub(super) fn fixture() -> (RegistrySnapshot, LocalDeviceKeys) {
         network: NetworkDescriptor {
             name: "test".parse().unwrap(),
             id: network,
-            initial_admin: id,
+            initial_admin: admin_id,
         },
         members: vec![],
         revocations: vec![],
@@ -43,6 +44,8 @@ pub(super) fn fixture() -> (RegistrySnapshot, LocalDeviceKeys) {
                 expires_at: None,
                 client: None,
             },
+            &keys,
+            id,
         )
         .unwrap();
     registry.members.push(member);
@@ -136,15 +139,20 @@ fn revoked_expired_and_unprivileged_publishers_are_not_placements() {
     registry.members[0].expires_at = None;
     let id = registry.members[0].device_id.clone();
     let member = registry.members[0].clone();
-    registry.revocations.push(crate::Revocation {
+    let mut revocation = crate::Revocation {
         id: crate::RevocationId::random().unwrap(),
         target: id.clone(),
         wg_fingerprint: member.request.wg_public_key.fingerprint(),
         ssh_fingerprint: member.request.ssh_public_key.fingerprint().unwrap(),
         captured_servers: [id.clone()].into(),
-        by: id,
+        by: id.clone(),
         created_at: 10,
-    });
+        sequence: 10,
+        signed_by: id.clone(),
+        signature: String::new(),
+    };
+    revocation.sign(&keys, id).unwrap();
+    registry.revocations.push(revocation);
     assert!(lease.verify(&registry, 10).is_err());
 }
 

@@ -7,7 +7,6 @@
 //! - `consumed_nonces`, `revocation_nonces`: (signer, nonce) → expires, each
 //!   indexed by `*_nonce_expiry`: (expires, signer, nonce) → ()
 //! - `observed_records`, `shared_observed`: (kind, id) → payload
-//! - `registry_failure`: `()` → () while the registry latch is set
 //! - `pending_entitlements`, `invitations`, `shared_publications`: id →
 //!   (expires, payload), each indexed by `*_expiry`: (expires, id) → ()
 use std::{
@@ -29,10 +28,10 @@ pub(super) const IDENTITY: TableDefinition<(), (&str, &str, u64, u64)> =
     TableDefinition::new("runtime_identity");
 pub(super) const OBSERVED_RECORDS: TableDefinition<(&str, &str), &str> =
     TableDefinition::new("observed_records");
-pub(super) const REGISTRY_FAILURE: TableDefinition<(), ()> =
-    TableDefinition::new("registry_failure");
 pub(super) const SHARED_OBSERVED: TableDefinition<(&str, &str), &str> =
     TableDefinition::new("shared_observed");
+pub(super) const SHARED_OPERATION_IDS: TableDefinition<&str, &str> =
+    TableDefinition::new("shared_operation_ids");
 pub(super) const CONSUMED_NONCES: NoncePool = NoncePool(
     TableDefinition::new("consumed_nonces"),
     TableDefinition::new("consumed_nonce_expiry"),
@@ -266,8 +265,8 @@ pub(super) fn open(state_path: &Path, identity: &Identity) -> RuntimeResult<Data
 fn create_tables(txn: &WriteTransaction) -> RuntimeResult<()> {
     txn.open_table(IDENTITY)?;
     txn.open_table(OBSERVED_RECORDS)?;
-    txn.open_table(REGISTRY_FAILURE)?;
     txn.open_table(SHARED_OBSERVED)?;
+    txn.open_table(SHARED_OPERATION_IDS)?;
     for pool in [CONSUMED_NONCES, REVOCATION_NONCES] {
         txn.open_table(pool.0)?;
         txn.open_table(pool.1)?;

@@ -13,6 +13,7 @@ pub(super) struct Fixture {
     pub(super) profile_path: PathBuf,
     pub(super) profile: NetworkPublicProfile,
     pub(super) servers: Vec<DeviceId>,
+    pub(super) keys: LocalDeviceKeys,
 }
 
 fn admit(
@@ -21,6 +22,8 @@ fn admit(
     request: EnrollmentRequest,
     kind: MemberKind,
     approver: Option<DeviceId>,
+    signer_keys: &LocalDeviceKeys,
+    signer: DeviceId,
 ) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -47,6 +50,8 @@ fn admit(
                 expires_at: None,
                 client,
             },
+            signer_keys,
+            signer,
         )
         .unwrap();
     snapshot.members.push(member);
@@ -95,6 +100,8 @@ impl Fixture {
             request.clone(),
             MemberKind::Laptop,
             None,
+            &keys,
+            own.clone(),
         );
         let mut trusted_servers = BTreeMap::new();
         // Approve each server against the laptop-only registry so fixtures can
@@ -125,6 +132,8 @@ impl Fixture {
                 request,
                 MemberKind::Server(info.clone()),
                 Some(own.clone()),
+                &keys,
+                own.clone(),
             );
             snapshot.members.push(scratch.members.pop().unwrap());
             trusted_servers.insert(id, info);
@@ -155,6 +164,7 @@ impl Fixture {
             profile_path,
             profile,
             servers,
+            keys,
         };
         fixture.save();
         fixture
@@ -281,6 +291,9 @@ fn deploy_ignores_unrelated_inactive_networks_but_rejects_a_selected_inactive_ne
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
                     .as_secs(),
+                100,
+                &stale.keys,
+                own.clone(),
             )
             .unwrap();
             stale.profile.snapshot.revocations.push(revocation);
@@ -435,6 +448,8 @@ fn native_inventory_omits_revoked_server_even_with_stale_saved_pins() {
             &fixture.profile.snapshot.network.initial_admin,
             &fixture.servers[0],
             now,
+            &fixture.keys,
+            fixture.profile.snapshot.network.initial_admin.clone(),
         )
         .unwrap();
     fixture.profile.snapshot.revocations.push(revocation);

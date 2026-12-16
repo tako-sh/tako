@@ -1,9 +1,5 @@
 //! Durable network records in the network agent's runtime journal.
-use std::{
-    collections::{BTreeMap, btree_map::Entry},
-    io::Write,
-    sync::Arc,
-};
+use std::{io::Write, sync::Arc};
 
 use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
@@ -22,7 +18,7 @@ pub const MAX_RECORD_BYTES: usize = 128 * 1024;
 const MAX_ADMISSION_ROWS: usize = MAX_REGISTRY_ROWS / 2;
 const MAX_ADMISSION_BYTES: usize = MAX_REGISTRY_BYTES / 2;
 // A denial captures every known server, including those admitted on other replicas.
-const MAX_REVOCATION_BYTES: usize = MAX_REGISTRY_ROWS * 67 + 1024;
+pub(crate) const MAX_REVOCATION_BYTES: usize = MAX_REGISTRY_ROWS * 67 + 1024;
 
 const RECORDS: TableDefinition<&str, &[u8]> = TableDefinition::new("network_replica");
 const REGISTRY: &str = "registry";
@@ -39,6 +35,26 @@ pub trait RegistryStore {
     fn append_member(&mut self, member: &Member) -> RuntimeResult<()>;
     fn append_revocation(&mut self, revocation: &Revocation) -> RuntimeResult<()>;
     fn append_ack(&mut self, ack: &Ack) -> RuntimeResult<()>;
+
+    /// Commits the runtime journal preparation and the revocation together.
+    /// Stores sharing the runtime journal database override this to use one
+    /// redb transaction, so neither side is durable without the other.
+    fn append_revocation_atomic(
+        &mut self,
+        journal: &Database,
+        revocation: &Revocation,
+        prepare: &mut dyn FnMut(&WriteTransaction) -> RuntimeResult<bool>,
+    ) -> RuntimeResult<()> {
+        let mut tx = journal.begin_write()?;
+        tx.set_durability(Durability::Immediate)?;
+        tx.set_quick_repair(true);
+        let changed = prepare(&tx)?;
+        self.append_revocation(revocation)?;
+        if changed {
+            tx.commit()?;
+        }
+        Ok(())
+    }
 
     fn shared_snapshot(&mut self) -> RuntimeResult<SharedSnapshot> {
         Err(RuntimeError::Invalid("shared record store unavailable"))
@@ -207,9 +223,23 @@ impl RegistryStore for RedbStore {
     }
 
     fn append_member(&mut self, member: &Member) -> RuntimeResult<()> {
-        member.validate()?;
+        member.validate_fields()?;
         check_record_size(member, MAX_RECORD_BYTES)?;
         self.update_registry(|snapshot| {
+            let signer = if member.signed_by == member.device_id {
+                &member.request
+            } else {
+                &snapshot
+                    .members
+                    .iter()
+                    .find(|member| member.device_id == member.signed_by && member.wg_verified)
+                    .ok_or(RuntimeError::Domain(crate::error::invalid(
+                        "member signature",
+                        "unknown signer",
+                    )))?
+                    .request
+            };
+            member.verify_signature(signer)?;
             match snapshot
                 .members
                 .binary_search_by(|m| m.device_id.cmp(&member.device_id))
@@ -229,17 +259,54 @@ impl RegistryStore for RedbStore {
 
     fn append_revocation(&mut self, revocation: &Revocation) -> RuntimeResult<()> {
         check_record_size(revocation, MAX_REVOCATION_BYTES)?;
-        self.update_registry(|snapshot| {
-            match snapshot
-                .revocations
-                .binary_search_by(|r| r.id.cmp(&revocation.id))
-            {
-                Ok(index) if snapshot.revocations[index] == *revocation => return Ok(false),
-                Ok(_) => return Err(RuntimeError::Conflict("revocation")),
-                Err(index) => snapshot.revocations.insert(index, revocation.clone()),
+        self.update_registry(|snapshot| insert_revocation(snapshot, revocation))
+    }
+
+    fn append_revocation_atomic(
+        &mut self,
+        journal: &Database,
+        revocation: &Revocation,
+        prepare: &mut dyn FnMut(&WriteTransaction) -> RuntimeResult<bool>,
+    ) -> RuntimeResult<()> {
+        if !std::ptr::eq(Arc::as_ptr(&self.db), journal) {
+            let mut tx = journal.begin_write()?;
+            tx.set_durability(Durability::Immediate)?;
+            tx.set_quick_repair(true);
+            let changed = prepare(&tx)?;
+            self.append_revocation(revocation)?;
+            if changed {
+                tx.commit()?;
             }
-            Ok(true)
-        })
+            return Ok(());
+        }
+        check_record_size(revocation, MAX_REVOCATION_BYTES)?;
+        let tx = self.write()?;
+        let observed_changed = prepare(&tx)?;
+        let registry_changed = {
+            let mut table = tx.open_table(RECORDS)?;
+            let mut registry = read_registry(&table, &self.network)?;
+            let changed = insert_revocation(&mut registry, revocation)?;
+            if changed {
+                bound_projection(&mut registry)?;
+                registry.validate()?;
+                let encoded = serde_json::to_vec(&registry)?;
+                if table
+                    .get(REGISTRY)?
+                    .is_none_or(|old| old.value() != encoded)
+                {
+                    table.insert(REGISTRY, encoded.as_slice())?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if observed_changed || registry_changed {
+            tx.commit()?;
+        }
+        Ok(())
     }
 
     fn append_ack(&mut self, ack: &Ack) -> RuntimeResult<()> {
@@ -267,6 +334,34 @@ impl RegistryStore for RedbStore {
             network: self.network.id.clone(),
             records: vec![record.clone()],
         })
+    }
+}
+
+fn insert_revocation(
+    snapshot: &mut RegistrySnapshot,
+    revocation: &Revocation,
+) -> RuntimeResult<bool> {
+    let signer = snapshot
+        .members
+        .iter()
+        .find(|member| member.device_id == revocation.signed_by)
+        .ok_or_else(|| {
+            RuntimeError::Domain(crate::error::invalid(
+                "revocation signature",
+                "unknown signer",
+            ))
+        })?;
+    revocation.verify_signature(&signer.request)?;
+    match snapshot
+        .revocations
+        .binary_search_by(|r| r.id.cmp(&revocation.id))
+    {
+        Ok(index) if snapshot.revocations[index] == *revocation => Ok(false),
+        Ok(_) => Err(RuntimeError::Conflict("revocation")),
+        Err(index) => {
+            snapshot.revocations.insert(index, revocation.clone());
+            Ok(true)
+        }
     }
 }
 
@@ -322,52 +417,43 @@ fn merge_registry(
 ) -> RuntimeResult<RegistrySnapshot> {
     // Only this server's completed enforcement may create a local ACK.
     incoming.acks.clear();
-    validate_registry(&incoming, &local.network)?;
-    let members = merge_immutable(
-        &local.members,
-        incoming.members,
-        |m| m.device_id.clone(),
-        "member",
-    )?;
-    let revocations = merge_immutable(
-        &local.revocations,
-        incoming.revocations,
-        |r| r.id.clone(),
-        "revocation",
-    )?;
-    let mut registry = RegistrySnapshot {
-        network: local.network.clone(),
-        members,
-        revocations,
-        acks: local.acks.clone(),
-    };
-    for ack in &registry.acks {
-        validate_ack(&registry, ack)?;
+    if incoming.network != local.network {
+        return Err(RuntimeError::Conflict("network descriptor"));
+    }
+    let mut registry = local.clone();
+    // Quarantine individual invalid or conflicting replicated records instead
+    // of rejecting the whole delivery or latching unrelated operations.
+    for member in incoming.members {
+        if registry
+            .members
+            .iter()
+            .any(|existing| existing.device_id == member.device_id)
+        {
+            continue;
+        }
+        let mut candidate = registry.clone();
+        candidate.members.push(member);
+        if validate_registry(&candidate, &registry.network).is_ok() {
+            registry = candidate;
+        }
+    }
+    for revocation in incoming.revocations {
+        if registry
+            .revocations
+            .iter()
+            .any(|existing| existing.id == revocation.id)
+        {
+            continue;
+        }
+        let mut candidate = registry.clone();
+        candidate.revocations.push(revocation);
+        if validate_registry(&candidate, &registry.network).is_ok() {
+            registry = candidate;
+        }
     }
     bound_projection(&mut registry)?;
     registry.validate()?;
     Ok(registry)
-}
-
-fn merge_immutable<T: Clone + Eq, K: Ord>(
-    local: &[T],
-    incoming: Vec<T>,
-    key: impl Fn(&T) -> K,
-    kind: &'static str,
-) -> RuntimeResult<Vec<T>> {
-    let mut records = BTreeMap::new();
-    for record in local.iter().cloned().chain(incoming) {
-        match records.entry(key(&record)) {
-            Entry::Vacant(entry) => {
-                entry.insert(record);
-            }
-            Entry::Occupied(entry) if entry.get() != &record => {
-                return Err(RuntimeError::Conflict(kind));
-            }
-            Entry::Occupied(_) => {}
-        }
-    }
-    Ok(records.into_values().collect())
 }
 
 fn ack_key(ack: &Ack) -> (&crate::RevocationId, &crate::DeviceId) {
@@ -405,13 +491,13 @@ fn validate_registry(
         return Err(RuntimeError::Capacity("registry snapshot"));
     }
     bounded_json_size(snapshot)?;
-    snapshot.validate()?;
     for member in &snapshot.members {
         check_record_size(member, MAX_RECORD_BYTES)?;
     }
     for revocation in &snapshot.revocations {
         check_record_size(revocation, MAX_REVOCATION_BYTES)?;
     }
+    snapshot.validate()?;
     Ok(())
 }
 
@@ -481,7 +567,7 @@ mod tests {
         shared::{DATABASE_SCOPE, PlainContent, RecordAddress, RecordKind},
     };
 
-    fn bootstrap() -> RegistrySnapshot {
+    fn bootstrap() -> (RegistrySnapshot, LocalDeviceKeys) {
         let server_keys = LocalDeviceKeys::generate().unwrap();
         let admin_keys = LocalDeviceKeys::generate().unwrap();
         let network = NetworkId::random().unwrap();
@@ -519,9 +605,11 @@ mod tests {
                 None,
             ),
         ] {
-            snapshot.members.push(Member {
+            let sequence = snapshot.members.len() as u64 + 1;
+            let device_id = keys.device_id(&snapshot.network.id, kind).unwrap();
+            let mut member = Member {
                 network_id: snapshot.network.id.clone(),
-                device_id: keys.device_id(&snapshot.network.id, kind).unwrap(),
+                device_id: device_id.clone(),
                 request: keys
                     .enrollment_request(None, kind, "test".parse().unwrap())
                     .unwrap(),
@@ -531,20 +619,33 @@ mod tests {
                 independent_root: false,
                 wg_verified: true,
                 created_at: 1,
+                sequence,
                 expires_at: None,
                 client: client.map(|name| name.parse().unwrap()),
-            });
+                signed_by: device_id.clone(),
+                signature: String::new(),
+            };
+            let (signer_keys, signer) = if device_id == snapshot.network.initial_admin {
+                (keys, device_id.clone())
+            } else {
+                (&admin_keys, snapshot.network.initial_admin.clone())
+            };
+            member.sign(signer_keys, signer).unwrap();
+            snapshot.members.push(member);
         }
-        snapshot
+        (snapshot, admin_keys)
     }
 
-    fn revoke_server(snapshot: &RegistrySnapshot) -> Revocation {
+    fn revoke_server(snapshot: &RegistrySnapshot, keys: &LocalDeviceKeys) -> Revocation {
         Revocation::of(
             RevocationId::random().unwrap(),
             &snapshot.members[1],
             snapshot.network.initial_admin.clone(),
             Default::default(),
             2,
+            3,
+            keys,
+            snapshot.network.initial_admin.clone(),
         )
         .unwrap()
     }
@@ -565,7 +666,7 @@ mod tests {
                 value: "database placement".to_string(),
                 expires_on: None,
             }),
-            keys: BTreeMap::new(),
+            keys: std::collections::BTreeMap::new(),
         }
     }
 
@@ -574,7 +675,7 @@ mod tests {
         let dir = crate::private_tempdir();
         let a_path = dir.path().join("a.redb");
         let b_path = dir.path().join("b.redb");
-        let bootstrap = bootstrap();
+        let (bootstrap, bootstrap_keys) = bootstrap();
         let mut a = RedbStore::open(
             Arc::new(Database::create(&a_path).unwrap()),
             &bootstrap,
@@ -591,7 +692,7 @@ mod tests {
         a.append_record(&record).unwrap();
         b.merge_replica(a.replica_snapshot().unwrap()).unwrap();
         let stale = b.replica_snapshot().unwrap();
-        let revocation = revoke_server(&bootstrap);
+        let revocation = revoke_server(&bootstrap, &bootstrap_keys);
         assert!(
             stale
                 .registry
@@ -630,7 +731,7 @@ mod tests {
     fn conflicting_shared_record_preserves_the_replicated_denial() {
         let dir = crate::private_tempdir();
         let path = dir.path().join("test.redb");
-        let bootstrap = bootstrap();
+        let (bootstrap, bootstrap_keys) = bootstrap();
         let mut store = RedbStore::open(
             Arc::new(Database::create(&path).unwrap()),
             &bootstrap,
@@ -640,7 +741,7 @@ mod tests {
         store.append_record(&placement(&bootstrap)).unwrap();
         let original = store.replica_snapshot().unwrap();
         let mut conflicting = original.clone();
-        let denial = revoke_server(&bootstrap);
+        let denial = revoke_server(&bootstrap, &bootstrap_keys);
         conflicting.registry.revocations.push(denial.clone());
         conflicting.shared.records[0]
             .plaintext
@@ -662,7 +763,7 @@ mod tests {
     #[test]
     fn ack_is_replaced_by_the_current_boot_and_stays_local() {
         let dir = crate::private_tempdir();
-        let bootstrap = bootstrap();
+        let (bootstrap, bootstrap_keys) = bootstrap();
         let mut local = RedbStore::open(
             Arc::new(Database::create(dir.path().join("local.redb")).unwrap()),
             &bootstrap,
@@ -675,7 +776,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let denial = revoke_server(&bootstrap);
+        let denial = revoke_server(&bootstrap, &bootstrap_keys);
         local.append_revocation(&denial).unwrap();
         let old = Ack {
             revocation: denial.id.clone(),
@@ -694,5 +795,102 @@ mod tests {
         let seen = peer.snapshot().unwrap();
         assert_eq!(seen.revocations, vec![denial]);
         assert!(seen.acks.is_empty());
+    }
+    #[test]
+    fn replicated_conflicting_and_unsigned_records_are_quarantined_individually() {
+        let dir = crate::private_tempdir();
+        let (snapshot, admin_keys) = bootstrap();
+        let mut store = RedbStore::open(
+            Arc::new(Database::create(dir.path().join("quarantine.redb")).unwrap()),
+            &snapshot,
+            false,
+        )
+        .unwrap();
+        let revocation = revoke_server(&snapshot, &admin_keys);
+        let mut conflicting = snapshot.members[0].clone();
+        conflicting.permissions = Permissions::Deploy(Default::default());
+        conflicting
+            .sign(&admin_keys, snapshot.network.initial_admin.clone())
+            .unwrap();
+        let mut unsigned = revocation.clone();
+        unsigned.id = RevocationId::random().unwrap();
+        unsigned.signature.clear();
+        let mut wrong_signer = revocation.clone();
+        wrong_signer.id = RevocationId::random().unwrap();
+        wrong_signer
+            .sign(
+                &LocalDeviceKeys::generate().unwrap(),
+                snapshot.network.initial_admin.clone(),
+            )
+            .unwrap();
+        store
+            .merge_replica_registry(RegistrySnapshot {
+                network: snapshot.network.clone(),
+                members: vec![conflicting],
+                revocations: vec![unsigned, wrong_signer, revocation.clone()],
+                acks: Vec::new(),
+            })
+            .unwrap();
+        let merged = store.snapshot().unwrap();
+        assert_eq!(merged.members, snapshot.members);
+        assert_eq!(merged.revocations, vec![revocation]);
+    }
+
+    #[test]
+    fn atomic_revocation_commit_rolls_back_both_sides_on_prepare_error() {
+        let dir = crate::private_tempdir();
+        let (snapshot, admin_keys) = bootstrap();
+        let db = Arc::new(Database::create(dir.path().join("atomic.redb")).unwrap());
+        let mut store = RedbStore::open(db.clone(), &snapshot, false).unwrap();
+        let revocation = revoke_server(&snapshot, &admin_keys);
+        let observed_payload = serde_json::to_string(&snapshot.members[0]).unwrap();
+        let observed_table: TableDefinition<(&str, &str), &str> =
+            TableDefinition::new("observed_probe");
+        let mut prepare = |txn: &WriteTransaction| -> RuntimeResult<bool> {
+            txn.open_table(observed_table)?.insert(
+                ("member", snapshot.members[0].device_id.to_string().as_str()),
+                observed_payload.as_str(),
+            )?;
+            Ok(true)
+        };
+        store
+            .append_revocation_atomic(&db, &revocation, &mut prepare)
+            .unwrap();
+        let merged = store.snapshot().unwrap();
+        assert_eq!(merged.revocations, vec![revocation.clone()]);
+        let observed = db
+            .begin_read()
+            .unwrap()
+            .open_table(observed_table)
+            .unwrap()
+            .get(("member", snapshot.members[0].device_id.to_string().as_str()))
+            .unwrap()
+            .is_some();
+        assert!(observed);
+
+        // A failure after journal preparation rolls back the observed row and
+        // never changes the registry.
+        let mut forged = revocation.clone();
+        forged.id = RevocationId::random().unwrap();
+        let mut prepare_ok = |txn: &WriteTransaction| -> RuntimeResult<bool> {
+            txn.open_table(observed_table)?
+                .insert(("member", "dummy"), "dummy")?;
+            Ok(true)
+        };
+        assert!(
+            store
+                .append_revocation_atomic(&db, &forged, &mut prepare_ok)
+                .is_err()
+        );
+        assert_eq!(store.snapshot().unwrap().revocations, vec![revocation]);
+        assert!(
+            db.begin_read()
+                .unwrap()
+                .open_table(observed_table)
+                .unwrap()
+                .get(("member", "dummy"))
+                .unwrap()
+                .is_none()
+        );
     }
 }

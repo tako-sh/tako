@@ -15,7 +15,14 @@ fn bootstrap() -> (RegistrySnapshot, LocalDeviceKeys, DeviceId) {
         revocations: Vec::new(),
         acks: Vec::new(),
     };
-    admit(&mut registry, &keys, None, Permissions::Full);
+    admit(
+        &mut registry,
+        &keys,
+        None,
+        Permissions::Full,
+        &keys,
+        id.clone(),
+    );
     (registry, keys, id)
 }
 
@@ -24,6 +31,8 @@ fn admit(
     keys: &LocalDeviceKeys,
     parent: Option<DeviceId>,
     permissions: Permissions,
+    signer_keys: &LocalDeviceKeys,
+    signer: DeviceId,
 ) -> DeviceId {
     let request = keys
         .enrollment_request(
@@ -54,6 +63,8 @@ fn admit(
                     format!("client-{n}").parse().unwrap()
                 }),
             },
+            signer_keys,
+            signer,
         )
         .unwrap();
     let id = member.device_id.clone();
@@ -156,6 +167,8 @@ fn new_members_receive_key_grants_and_revocation_excludes_future_values() {
         &client,
         Some(admin.clone()),
         Permissions::Full,
+        &admin_keys,
+        admin.clone(),
     );
     assert!(old.open(&state, &client, &client_id).is_err());
     let effective = registry.effective_members(2).unwrap();
@@ -169,7 +182,14 @@ fn new_members_receive_key_grants_and_revocation_excludes_future_values() {
     );
     assert_eq!(state.latest().unwrap()[&address("API_KEY")].revision, 1);
     let denial = registry
-        .plan_revocation(RevocationId::random().unwrap(), &admin, &client_id, 3)
+        .plan_revocation(
+            RevocationId::random().unwrap(),
+            &admin,
+            &client_id,
+            3,
+            &admin_keys,
+            admin.clone(),
+        )
         .unwrap();
     registry.revocations.push(denial);
     let new = SharedRecord::create(
@@ -295,6 +315,8 @@ fn concurrent_recipient_wraps_merge_deterministically() {
         &client,
         Some(admin.clone()),
         Permissions::Full,
+        &keys,
+        admin.clone(),
     );
     let members = registry.effective_members(2).unwrap();
     let a = current

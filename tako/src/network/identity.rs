@@ -1,7 +1,6 @@
 //! A client identity: a joined device's keys and network profile in one
 //! string, for machines that keep no state between runs, such as CI.
 
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -39,6 +38,50 @@ pub(crate) fn encode(alias: &LocalNetwork) -> Result<Zeroizing<String>> {
     encode_contents(&Contents { profile, keys })
 }
 
+const Z85: &[u8; 85] =
+    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+
+/// Compact ASCII85/Z85 encoding: 25% expansion instead of base64's 33%, keeping
+/// a three-member identity inside a 48 KiB secret after PQ signatures.
+fn z85_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(4) * 5);
+    for chunk in bytes.chunks(4) {
+        let mut buf = [0u8; 4];
+        buf[4 - chunk.len()..].copy_from_slice(chunk);
+        let mut value = u32::from_be_bytes(buf) as u64;
+        let mut digits = [0u8; 5];
+        for digit in digits.iter_mut().rev() {
+            *digit = Z85[(value % 85) as usize];
+            value /= 85;
+        }
+        let keep = chunk.len() + 1;
+        out.push_str(std::str::from_utf8(&digits[5 - keep..]).unwrap());
+    }
+    out
+}
+
+fn z85_decode(value: &str) -> Option<Vec<u8>> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 4 / 5);
+    for chunk in bytes.chunks(5) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let mut decoded = 0u64;
+        for &byte in chunk {
+            let digit = Z85.iter().position(|&candidate| candidate == byte)? as u64;
+            decoded = decoded.checked_mul(85)?.checked_add(digit)?;
+        }
+        let width = chunk.len() - 1;
+        if decoded >= 1u64 << (width * 8) {
+            return None;
+        }
+        let big_endian = (decoded as u32).to_be_bytes();
+        out.extend_from_slice(&big_endian[4 - width..]);
+    }
+    Some(out)
+}
+
 fn encode_contents(contents: &Contents) -> Result<Zeroizing<String>> {
     let json = Zeroizing::new(serde_json::to_vec(contents)?);
     if json.len() > MAX_JSON_BYTES {
@@ -47,11 +90,8 @@ fn encode_contents(contents: &Contents) -> Result<Zeroizing<String>> {
     // A profile repeats enrollment records and server pins. Compression preserves
     // all validation material while keeping PQ identities usable as CI secrets.
     // This is an encoding, not encryption: the entire identity remains secret.
-    let compressed = Zeroizing::new(zstd::bulk::compress(&json, 3)?);
-    let identity = Zeroizing::new(format!(
-        "{PREFIX}{}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&*compressed)
-    ));
+    let compressed = Zeroizing::new(zstd::bulk::compress(&json, 19)?);
+    let identity = Zeroizing::new(format!("{PREFIX}{}", z85_encode(&compressed)));
     if identity.len() > MAX_BYTES {
         return Err(format!(
             "The identity is {} KiB, more than the 48 KiB a GitHub secret holds. Use an invitation instead.",
@@ -81,11 +121,7 @@ fn decode(value: &str) -> Result<Contents> {
         .trim()
         .strip_prefix(PREFIX)
         .ok_or("Unsupported Tako client identity format")?;
-    let compressed = Zeroizing::new(
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|_| "Client identity is malformed")?,
-    );
+    let compressed = Zeroizing::new(z85_decode(encoded).ok_or("Client identity is malformed")?);
     let json = Zeroizing::new(
         zstd::bulk::decompress(&compressed, MAX_JSON_BYTES)
             .map_err(|_| "Client identity is malformed or expands beyond its limit")?,
@@ -314,6 +350,8 @@ mod tests {
             server.request().clone(),
             MemberKind::Server(server.server_info().clone()),
             Some(owner.clone()),
+            &fixture.keys,
+            owner.clone(),
         );
         profile.trusted_servers = std::collections::BTreeMap::from([(
             server.request().device_id.as_ref().unwrap().clone(),
@@ -332,7 +370,9 @@ mod tests {
             &keys,
             request.clone(),
             MemberKind::Laptop,
-            Some(owner),
+            Some(owner.clone()),
+            &fixture.keys,
+            owner,
         );
         profile.request = request;
         let key_path = directory.path().join("ci.keys");
@@ -385,22 +425,16 @@ mod tests {
     #[test]
     fn identity_decoding_bounds_input_and_expansion_and_rejects_broken_frames() {
         assert!(decode(&"x".repeat(MAX_BYTES + 1)).is_err());
-        assert!(decode("tako-identity-v0-e30").is_err());
+        assert!(decode("tako-identity-v0-0").is_err());
         for bytes in [
             b"not zstd".to_vec(),
             zstd::bulk::compress(b"{}", 3).unwrap(),
         ] {
-            let value = format!(
-                "{PREFIX}{}",
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes)
-            );
+            let value = format!("{PREFIX}{}", z85_encode(&bytes));
             assert!(decode(&value).is_err());
         }
         let oversized = zstd::bulk::compress(&vec![b' '; MAX_JSON_BYTES + 1], 3).unwrap();
-        let value = format!(
-            "{PREFIX}{}",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&oversized)
-        );
+        let value = format!("{PREFIX}{}", z85_encode(&oversized));
         assert!(value.len() < MAX_BYTES);
         assert!(decode(&value).is_err());
     }
@@ -490,7 +524,7 @@ mod tests {
             error.contains("Unsupported Tako client identity format"),
             "{error}"
         );
-        let error = store("tako-identity-v0-!!!", None).unwrap_err().to_string();
+        let error = store("tako-identity-v0-~", None).unwrap_err().to_string();
         assert!(error.contains("malformed"), "{error}");
     }
 }

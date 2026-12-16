@@ -25,6 +25,7 @@ fn admit(
         )
         .unwrap();
     let client = matches!(kind, MemberKind::Laptop).then(|| request.name.clone());
+    let device_id = request.device_id_for(&snapshot.network.id).unwrap();
     let member = snapshot
         .approve(
             verified,
@@ -37,6 +38,8 @@ fn admit(
                 expires_at: None,
                 client,
             },
+            keys,
+            device_id,
         )
         .unwrap();
     snapshot.members.push(member);

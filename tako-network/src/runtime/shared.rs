@@ -101,10 +101,12 @@ impl<S: RegistryStore> ServerRuntime<S> {
         // One write transaction replaces every record row.
         let txn = write(&self.db)?;
         {
+            let mut operations = txn.open_table(SHARED_OPERATION_IDS)?;
             let mut table = txn.open_table(SHARED_OBSERVED)?;
             table.retain_in(("secret", "")..("secret\0", ""), |_, _| false)?;
             for record in &observed.records {
                 let address = serde_json::to_string(&record.address)?;
+                bind_operation(&mut operations, &record.id.to_string(), &address)?;
                 if table
                     .insert(
                         ("secret", address.as_str()),
@@ -145,6 +147,16 @@ impl<S: RegistryStore> ServerRuntime<S> {
         self.purge_publications(now)?;
         let id = mutation.id.to_string();
         let hash = hex::encode(Sha256::digest(&serde_json::to_vec(&mutation)?));
+        let address = serde_json::to_string(&mutation.address)?;
+        {
+            let txn = self.db.begin_read()?;
+            let operations = txn.open_table(SHARED_OPERATION_IDS)?;
+            if let Some(previous) = operations.get(id.as_str())?
+                && previous.value() != address
+            {
+                return Err(RuntimeError::Conflict("record operation"));
+            }
+        }
         let previous = SHARED_PUBLICATIONS.get(&self.db, &id)?;
         let mut publication = if let Some((_, previous)) = previous {
             let saved: Publication = serde_json::from_str(&previous)?;
@@ -195,6 +207,10 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 pending: Some(record),
             };
             let txn = write(&self.db)?;
+            {
+                let mut operations = txn.open_table(SHARED_OPERATION_IDS)?;
+                bind_operation(&mut operations, &id, &address)?;
+            }
             if SHARED_PUBLICATIONS.count(&txn)? >= MAX_PUBLICATION_RECEIPTS {
                 return Err(RuntimeError::Capacity("publication receipts"));
             }
@@ -320,5 +336,28 @@ impl<S: RegistryStore> ServerRuntime<S> {
         }
         self.shared_snapshot()?;
         Ok(())
+    }
+}
+
+/// Binds every record operation ID to the first address observed for it, so a
+/// replay crafted for another scope or name cannot be accepted after receipts
+/// expire or the record is superseded.
+fn bind_operation(
+    table: &mut redb::Table<'_, &str, &str>,
+    id: &str,
+    address: &str,
+) -> RuntimeResult<()> {
+    use redb::ReadableTableMetadata;
+    let existing = table.get(id)?.map(|previous| previous.value().to_owned());
+    match existing {
+        Some(previous) if previous == address => Ok(()),
+        Some(_) => Err(RuntimeError::Conflict("record operation")),
+        None => {
+            if table.len()? >= MAX_PUBLICATION_RECEIPTS {
+                return Err(RuntimeError::Capacity("record operations"));
+            }
+            table.insert(id, address)?;
+            Ok(())
+        }
     }
 }

@@ -42,7 +42,7 @@ impl Fixture {
         let admin_id = admin.device_id(&network_id, DeviceKind::Laptop).unwrap();
         let server_id = keys.device_id(&network_id, DeviceKind::Server).unwrap();
         let rights = Permissions::Full;
-        let root = Member {
+        let mut root = Member {
             network_id: network_id.clone(),
             device_id: admin_id.clone(),
             request: admin
@@ -58,10 +58,14 @@ impl Fixture {
             independent_root: false,
             wg_verified: true,
             created_at: 1,
+            sequence: 1,
             expires_at: None,
             client: Some("operator".parse().unwrap()),
+            signed_by: admin_id.clone(),
+            signature: String::new(),
         };
-        let server = Member {
+        root.sign(&admin, admin_id.clone()).unwrap();
+        let mut server = Member {
             network_id: network_id.clone(),
             device_id: server_id.clone(),
             request: keys
@@ -84,9 +88,13 @@ impl Fixture {
             independent_root: true,
             wg_verified: true,
             created_at: 1,
+            sequence: 2,
             expires_at: None,
             client: None,
+            signed_by: admin_id.clone(),
+            signature: String::new(),
         };
+        server.sign(&admin, admin_id.clone()).unwrap();
         let network = NetworkDescriptor {
             name: "test".parse().unwrap(),
             id: network_id,
@@ -130,6 +138,9 @@ impl Fixture {
             self.config.network.initial_admin.clone(),
             [self.config.server_id.clone()].into(),
             2,
+            4,
+            &self.admin,
+            self.config.network.initial_admin.clone(),
         )
         .unwrap();
         snapshot.revocations.push(revocation);
@@ -210,7 +221,7 @@ fn deploy_clients_are_neither_peers_nor_shell_users() {
             "ci".parse().unwrap(),
         )
         .unwrap();
-    snapshot.members.push(Member {
+    let mut member = Member {
         network_id: network_id.clone(),
         device_id: request.device_id_for(&network_id).unwrap(),
         request,
@@ -220,9 +231,16 @@ fn deploy_clients_are_neither_peers_nor_shell_users() {
         independent_root: false,
         wg_verified: true,
         created_at: 1,
+        sequence: 3,
         expires_at: None,
         client: Some("ci".parse().unwrap()),
-    });
+        signed_by: snapshot.network.initial_admin.clone(),
+        signature: String::new(),
+    };
+    member
+        .sign(&fixture.admin, snapshot.network.initial_admin.clone())
+        .unwrap();
+    snapshot.members.push(member);
     let bytes = projection::desired(
         &fixture.config,
         &fixture.keys,

@@ -9,6 +9,9 @@ use std::{
     net::SocketAddr,
 };
 
+pub const MEMBER_RECORD_NAMESPACE: &str = "tako-network-member-record-v0";
+pub const REVOCATION_RECORD_NAMESPACE: &str = "tako-network-revocation-record-v0";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkDescriptor {
@@ -192,15 +195,44 @@ pub struct Member {
     pub independent_root: bool,
     pub wg_verified: bool,
     pub created_at: u64,
+    /// Monotonic record order within the journal, independent of clock seconds.
+    pub sequence: u64,
     pub expires_at: Option<u64>,
     /// The client this laptop is a key of, asserted by the admitting server.
     /// Each `client add` admits a new member under the same name. Every laptop
     /// has one; servers have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<DeviceName>,
+    /// The cluster/server or self identity that signed this immutable record.
+    pub signed_by: DeviceId,
+    pub signature: String,
+}
+
+fn member_signing_bytes(member: &Member) -> Result<Vec<u8>> {
+    let mut copy = member.clone();
+    copy.signature.clear();
+    Ok(serde_json::to_vec(&copy)?)
 }
 
 impl Member {
+    pub fn sign(&mut self, keys: &crate::LocalDeviceKeys, signer: DeviceId) -> Result<()> {
+        self.signed_by = signer;
+        self.signature.clear();
+        self.signature = keys.sign(MEMBER_RECORD_NAMESPACE, &member_signing_bytes(self)?)?;
+        Ok(())
+    }
+
+    pub fn verify_signature(&self, signer: &EnrollmentRequest) -> Result<()> {
+        if self.signature.is_empty() {
+            return Err(invalid("member signature", "missing"));
+        }
+        signer.verify_signature(
+            MEMBER_RECORD_NAMESPACE,
+            &member_signing_bytes(self)?,
+            &self.signature,
+        )
+    }
+
     pub fn allowed_ip(&self) -> String {
         format!(
             "{}/128",
@@ -209,6 +241,14 @@ impl Member {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_fields()?;
+        if self.signed_by == self.device_id {
+            self.verify_signature(&self.request)?;
+        }
+        Ok(())
+    }
+
+    pub fn validate_fields(&self) -> Result<()> {
         self.permissions.validate()?;
         self.request.verify()?;
         if self.device_id != self.request.device_id_for(&self.network_id)?
@@ -263,7 +303,7 @@ impl Member {
     }
 
     fn delegated_by(&self, parent: &Member) -> bool {
-        parent.created_at <= self.created_at
+        parent.sequence < self.sequence
             && parent.permissions.can_delegate(&self.permissions)
             && match (parent.expires_at, self.expires_at) {
                 (Some(parent), Some(child)) => child <= parent,
@@ -312,6 +352,16 @@ pub struct Revocation {
     pub captured_servers: BTreeSet<DeviceId>,
     pub by: DeviceId,
     pub created_at: u64,
+    /// Monotonic record order, independent of clock seconds.
+    pub sequence: u64,
+    pub signed_by: DeviceId,
+    pub signature: String,
+}
+
+fn revocation_signing_bytes(revocation: &Revocation) -> Result<Vec<u8>> {
+    let mut copy = revocation.clone();
+    copy.signature.clear();
+    Ok(serde_json::to_vec(&copy)?)
 }
 
 impl Revocation {
@@ -323,8 +373,11 @@ impl Revocation {
         by: DeviceId,
         captured_servers: BTreeSet<DeviceId>,
         created_at: u64,
+        sequence: u64,
+        keys: &crate::LocalDeviceKeys,
+        signer: DeviceId,
     ) -> Result<Self> {
-        Ok(Self {
+        let mut revocation = Self {
             id,
             target: member.device_id.clone(),
             wg_fingerprint: member.request.wg_public_key.fingerprint(),
@@ -332,7 +385,36 @@ impl Revocation {
             captured_servers,
             by,
             created_at,
-        })
+            sequence,
+            signed_by: signer,
+            signature: String::new(),
+        };
+        revocation.signature = keys.sign(
+            REVOCATION_RECORD_NAMESPACE,
+            &revocation_signing_bytes(&revocation)?,
+        )?;
+        Ok(revocation)
+    }
+
+    pub fn sign(&mut self, keys: &crate::LocalDeviceKeys, signer: DeviceId) -> Result<()> {
+        self.signed_by = signer;
+        self.signature.clear();
+        self.signature = keys.sign(
+            REVOCATION_RECORD_NAMESPACE,
+            &revocation_signing_bytes(self)?,
+        )?;
+        Ok(())
+    }
+
+    pub fn verify_signature(&self, signer: &EnrollmentRequest) -> Result<()> {
+        if self.signature.is_empty() {
+            return Err(invalid("revocation signature", "missing"));
+        }
+        signer.verify_signature(
+            REVOCATION_RECORD_NAMESPACE,
+            &revocation_signing_bytes(self)?,
+            &self.signature,
+        )
     }
 }
 
@@ -361,16 +443,94 @@ pub struct RevocationProgress {
 }
 
 impl RegistrySnapshot {
+    /// Next persisted logical record order. Same-second wall timestamps never
+    /// decide approval/revocation ordering.
+    pub fn next_sequence(&self) -> Result<u64> {
+        let max = self
+            .members
+            .iter()
+            .map(|member| member.sequence)
+            .chain(
+                self.revocations
+                    .iter()
+                    .map(|revocation| revocation.sequence),
+            )
+            .max()
+            .unwrap_or(0);
+        max.checked_add(1)
+            .ok_or_else(|| invalid("registry sequence", "counter overflow"))
+    }
+
     pub fn validate(&self) -> Result<()> {
+        // Bound row counts and per-record sizes before expensive proof checks.
+        if self.members.len() + self.revocations.len() + self.acks.len() + 1
+            > crate::registry_store::MAX_REGISTRY_ROWS
+        {
+            return Err(invalid("registry snapshot", "too many rows"));
+        }
+        for member in &self.members {
+            if serde_json::to_vec(member)?.len() > crate::registry_store::MAX_RECORD_BYTES {
+                return Err(invalid("member", "record too large"));
+            }
+        }
+        for revocation in &self.revocations {
+            if serde_json::to_vec(revocation)?.len() > crate::registry_store::MAX_REVOCATION_BYTES {
+                return Err(invalid("revocation", "record too large"));
+            }
+        }
+        let mut all_members = BTreeMap::new();
+        for member in &self.members {
+            member.validate_fields()?;
+            if member.network_id != self.network.id {
+                return Err(invalid("member network", "different network"));
+            }
+            if member.sequence == 0 {
+                return Err(invalid("member", "missing monotonic sequence"));
+            }
+            if all_members
+                .insert(&member.device_id, member)
+                .is_some_and(|previous| previous != member)
+            {
+                return Err(Error::Conflict("member"));
+            }
+        }
+        for member in &self.members {
+            if member.signed_by == member.device_id
+                && !(member.device_id == self.network.initial_admin
+                    && member.approved_by.is_none()
+                    && !member.independent_root)
+            {
+                return Err(invalid(
+                    "member signature",
+                    "non-root records require another admitted signer",
+                ));
+            }
+            let signer = all_members
+                .get(&member.signed_by)
+                .ok_or_else(|| invalid("member signature", "unknown signer"))?;
+            member.verify_signature(&signer.request)?;
+        }
+        let mut revocations = BTreeMap::new();
+        for revocation in &self.revocations {
+            if revocation.sequence == 0 {
+                return Err(invalid("revocation", "missing monotonic sequence"));
+            }
+            let signer = all_members
+                .get(&revocation.signed_by)
+                .ok_or_else(|| invalid("revocation signature", "unknown signer"))?;
+            revocation.verify_signature(&signer.request)?;
+            if revocations
+                .insert(&revocation.id, revocation)
+                .is_some_and(|previous| previous != revocation)
+            {
+                return Err(Error::Conflict("revocation"));
+            }
+        }
         let mut members = BTreeMap::new();
         let mut wg_keys = BTreeMap::new();
         let mut ssh_keys = BTreeMap::new();
         let mut addresses = BTreeMap::new();
         for member in &self.members {
-            member.validate()?;
-            if member.network_id != self.network.id {
-                return Err(invalid("member network", "different network"));
-            }
             if !member.wg_verified {
                 continue;
             }
@@ -400,15 +560,6 @@ impl RegistrySnapshot {
                 return Err(Error::Conflict("IPv6 address"));
             }
         }
-        let mut revocations = BTreeMap::new();
-        for revocation in &self.revocations {
-            if revocations
-                .insert(&revocation.id, revocation)
-                .is_some_and(|previous| previous != revocation)
-            {
-                return Err(Error::Conflict("revocation"));
-            }
-        }
         Ok(())
     }
 
@@ -416,20 +567,20 @@ impl RegistrySnapshot {
         self.denied_by(member, u64::MAX)
     }
 
-    /// Whether a revocation recorded at or before `at` denies `member`.
-    fn denied_by(&self, member: &Member, at: u64) -> Result<bool> {
-        Ok(self.denials_for(member, at)?.next().is_some())
+    /// Whether a revocation recorded at or before `at_sequence` denies `member`.
+    fn denied_by(&self, member: &Member, at_sequence: u64) -> Result<bool> {
+        Ok(self.denials_for(member, at_sequence)?.next().is_some())
     }
 
     pub(crate) fn denials_for<'a>(
         &'a self,
         member: &'a Member,
-        at: u64,
+        at_sequence: u64,
     ) -> Result<impl Iterator<Item = &'a Revocation>> {
         let wg = member.request.wg_public_key.fingerprint();
         let ssh = member.request.ssh_public_key.fingerprint()?;
         Ok(self.revocations.iter().filter(move |denial| {
-            denial.created_at <= at
+            denial.sequence <= at_sequence
                 && (denial.target == member.device_id
                     || denial.wg_fingerprint == wg
                     || denial.ssh_fingerprint == ssh)
@@ -441,8 +592,9 @@ impl RegistrySnapshot {
     pub(crate) fn approval_denials<'a>(
         &'a self,
         mut member: &'a Member,
-        mut at: u64,
+        now: u64,
     ) -> Result<Vec<Revocation>> {
+        let _ = now;
         let members: BTreeMap<_, _> = self
             .members
             .iter()
@@ -451,6 +603,7 @@ impl RegistrySnapshot {
             .collect();
         let mut seen = BTreeSet::new();
         let mut evidence = BTreeMap::new();
+        let mut at = u64::MAX;
         while seen.insert(member.device_id.clone()) {
             for denial in self.denials_for(member, at)? {
                 evidence.insert(&denial.id, denial);
@@ -462,7 +615,7 @@ impl RegistrySnapshot {
             else {
                 break;
             };
-            at = member.created_at;
+            at = member.sequence;
             member = approver;
         }
         Ok(evidence.into_values().cloned().collect())
@@ -492,7 +645,7 @@ impl RegistrySnapshot {
                 Some(parent) => {
                     member.delegated_by(parent)
                         && parent.live(member.created_at)
-                        && !self.denied_by(parent, member.created_at)?
+                        && !self.denied_by(parent, member.sequence)?
                         && self.approval_valid(parent, verified, memo)?
                 }
                 None => false,
@@ -529,7 +682,8 @@ impl RegistrySnapshot {
                 let replaced = matches!(member.kind, MemberKind::Laptop)
                     && verified.values().any(|other| {
                         other.device_id != member.device_id
-                            && other.created_at >= member.created_at
+                            && (other.sequence, &other.device_id)
+                                > (member.sequence, &member.device_id)
                             && names.get(&other.device_id) == names.get(&member.device_id)
                     });
                 if replaced {
@@ -554,7 +708,7 @@ impl RegistrySnapshot {
                 continue;
             }
             let Some(name) = names.get(id) else { continue };
-            let key = (member.created_at, id.clone());
+            let key = (member.sequence, id.clone());
             holders
                 .entry(name.to_ascii_lowercase())
                 .and_modify(|holder| {
@@ -605,8 +759,14 @@ impl RegistrySnapshot {
             .is_some_and(|member| member.permissions.is_full()))
     }
 
-    pub fn approve(&self, verified: VerifiedEnrollment, approval: Approval) -> Result<Member> {
-        self.approve_with_authority(verified, approval, false)
+    pub fn approve(
+        &self,
+        verified: VerifiedEnrollment,
+        approval: Approval,
+        keys: &crate::LocalDeviceKeys,
+        signer: DeviceId,
+    ) -> Result<Member> {
+        self.approve_with_authority(verified, approval, false, keys, signer)
     }
 
     /// Only call after authenticating a local operator independently of network
@@ -616,13 +776,15 @@ impl RegistrySnapshot {
         &self,
         verified: VerifiedEnrollment,
         approval: Approval,
+        keys: &crate::LocalDeviceKeys,
+        signer: DeviceId,
     ) -> Result<Member> {
         if !approval.independent_root || approval.approved_by.is_some() {
             return Err(Error::PermissionDenied(
                 "independent approval requires explicit local-operator authority",
             ));
         }
-        self.approve_with_authority(verified, approval, true)
+        self.approve_with_authority(verified, approval, true, keys, signer)
     }
 
     fn approve_with_authority(
@@ -630,9 +792,12 @@ impl RegistrySnapshot {
         verified: VerifiedEnrollment,
         approval: Approval,
         local_operator: bool,
+        keys: &crate::LocalDeviceKeys,
+        signer: DeviceId,
     ) -> Result<Member> {
         let effective = self.effective_members(approval.created_at)?;
-        let member = Member {
+        let sequence = self.next_sequence()?.max(approval.created_at);
+        let mut member = Member {
             network_id: verified.network_id,
             device_id: verified.device_id,
             request: verified.request,
@@ -642,10 +807,14 @@ impl RegistrySnapshot {
             independent_root: approval.independent_root,
             wg_verified: true,
             created_at: approval.created_at,
+            sequence,
             expires_at: approval.expires_at,
             client: approval.client,
+            signed_by: signer.clone(),
+            signature: String::new(),
         };
-        member.validate()?;
+        member.sign(keys, signer)?;
+        member.validate_fields()?;
         if member.network_id != self.network.id {
             return Err(invalid("approval network", "different network"));
         }
@@ -709,7 +878,10 @@ impl RegistrySnapshot {
         }
         for existing in self.members.iter().filter(|member| member.wg_verified) {
             if existing.device_id == member.device_id {
-                return if existing == &member {
+                let mut comparable = existing.clone();
+                comparable.sequence = member.sequence;
+                comparable.signature = member.signature.clone();
+                return if comparable == member {
                     Ok(existing.clone())
                 } else {
                     Err(Error::Conflict("member"))
@@ -729,12 +901,82 @@ impl RegistrySnapshot {
         Ok(member)
     }
 
+    /// Revalidates an already signed revocation plan against the current view.
+    pub(crate) fn confirm_revocation(
+        &self,
+        revocation: &Revocation,
+        by: &DeviceId,
+        now: u64,
+    ) -> Result<()> {
+        if &revocation.by != by {
+            return Err(Error::Conflict("revocation"));
+        }
+        if !self.permissions(by, now)?.is_full() {
+            return Err(Error::PermissionDenied("revocation requires full access"));
+        }
+        if by == &revocation.target {
+            return Err(Error::PermissionDenied("a device cannot revoke itself"));
+        }
+        let member = self
+            .members
+            .iter()
+            .find(|member| member.wg_verified && member.device_id == revocation.target)
+            .ok_or_else(|| Error::NotEffective(revocation.target.clone()))?;
+        if member.request.wg_public_key.fingerprint() != revocation.wg_fingerprint
+            || member.request.ssh_public_key.fingerprint()? != revocation.ssh_fingerprint
+        {
+            return Err(Error::Conflict("revocation"));
+        }
+        let effective = self.effective_members(now)?;
+        if effective.contains_key(&revocation.target)
+            && matches!(member.kind, MemberKind::Laptop)
+            && member.permissions.is_full()
+            && !effective.values().any(|other| {
+                &other.device_id != &revocation.target
+                    && matches!(other.kind, MemberKind::Laptop)
+                    && other.permissions.is_full()
+            })
+        {
+            return Err(Error::PermissionDenied(
+                "revoking the last full client would leave the network without one",
+            ));
+        }
+        if effective.contains_key(&revocation.target)
+            && matches!(member.kind, MemberKind::Server(_))
+            && member.permissions.is_full()
+            && !effective.values().any(|other| {
+                &other.device_id != &revocation.target
+                    && matches!(other.kind, MemberKind::Server(_))
+                    && other.permissions.is_full()
+            })
+        {
+            return Err(Error::PermissionDenied(
+                "revoking the last full server would leave the network without one",
+            ));
+        }
+        if let Some(previous) = self
+            .revocations
+            .iter()
+            .find(|previous| previous.id == revocation.id)
+        {
+            let mut comparable = previous.clone();
+            comparable.sequence = revocation.sequence;
+            comparable.signature = revocation.signature.clone();
+            if comparable != *revocation {
+                return Err(Error::Conflict("revocation"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn plan_revocation(
         &self,
         id: RevocationId,
         by: &DeviceId,
         target: &DeviceId,
         now: u64,
+        keys: &crate::LocalDeviceKeys,
+        signer: DeviceId,
     ) -> Result<Revocation> {
         if !self.permissions(by, now)?.is_full() {
             return Err(Error::PermissionDenied("revocation requires full access"));
@@ -763,13 +1005,44 @@ impl RegistrySnapshot {
                 "revoking the last full client would leave the network without one",
             ));
         }
-        let revocation = Revocation::of(id, member, by.clone(), self.server_ids(), now)?;
-        if self
+        // A network profile needs at least one effective server pin. Host
+        // recovery can enroll a replacement only through a protected console.
+        if effective.contains_key(target)
+            && matches!(member.kind, MemberKind::Server(_))
+            && member.permissions.is_full()
+            && !effective.values().any(|other| {
+                &other.device_id != target
+                    && matches!(other.kind, MemberKind::Server(_))
+                    && other.permissions.is_full()
+            })
+        {
+            return Err(Error::PermissionDenied(
+                "revoking the last full server would leave the network without one",
+            ));
+        }
+        let sequence = self.next_sequence()?.max(now);
+        let revocation = Revocation::of(
+            id,
+            member,
+            by.clone(),
+            self.server_ids(),
+            now,
+            sequence,
+            keys,
+            signer,
+        )?;
+        if let Some(previous) = self
             .revocations
             .iter()
-            .any(|previous| previous.id == revocation.id && previous != &revocation)
+            .find(|previous| previous.id == revocation.id)
         {
-            return Err(Error::Conflict("revocation"));
+            let mut comparable = previous.clone();
+            comparable.sequence = revocation.sequence;
+            comparable.signature = revocation.signature.clone();
+            if comparable != revocation {
+                return Err(Error::Conflict("revocation"));
+            }
+            return Ok(previous.clone());
         }
         Ok(revocation)
     }
@@ -785,10 +1058,15 @@ impl RegistrySnapshot {
     /// `current_boots` contains fresh authenticated readiness reports from reachable
     /// agents with successful reconciliation. Remove entries after enforcement failure.
     /// Historical ACKs alone never establish present enforcement or retirement.
+    ///
+    /// Revoked, expired, or removed servers are not required to acknowledge.
+    /// Servers that stay offline past `REVOCATION_ACK_TIMEOUT_SECONDS` are omitted
+    /// so one lost host cannot wedge progress for the whole network.
     pub fn revocation_progress(
         &self,
         id: &RevocationId,
         current_boots: &BTreeMap<DeviceId, BootId>,
+        now: u64,
     ) -> Result<RevocationProgress> {
         self.validate()?;
         let revocation = self
@@ -796,8 +1074,24 @@ impl RegistrySnapshot {
             .iter()
             .find(|revocation| &revocation.id == id)
             .ok_or(Error::UnknownRevocation)?;
-        let mut required = revocation.captured_servers.clone();
-        required.extend(self.server_ids());
+        let effective = self.effective_members(now)?;
+        let servers: BTreeSet<DeviceId> = effective
+            .values()
+            .filter(|member| matches!(member.kind, MemberKind::Server(_)))
+            .map(|member| member.device_id.clone())
+            .collect();
+        let mut required = BTreeSet::new();
+        for server in revocation.captured_servers.iter().chain(servers.iter()) {
+            if !servers.contains(server) {
+                continue;
+            }
+            if !current_boots.contains_key(server)
+                && now.saturating_sub(revocation.created_at) >= REVOCATION_ACK_TIMEOUT_SECONDS
+            {
+                continue;
+            }
+            required.insert(server.clone());
+        }
         let (applied_servers, pending_servers) = required.into_iter().partition(|server| {
             current_boots.get(server).is_some_and(|boot| {
                 self.acks
@@ -811,3 +1105,7 @@ impl RegistrySnapshot {
         })
     }
 }
+
+/// How long an unreachable server remains in revocation progress before it is
+/// omitted from the quorum. It can never wedge progress indefinitely.
+pub const REVOCATION_ACK_TIMEOUT_SECONDS: u64 = 3600;

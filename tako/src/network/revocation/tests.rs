@@ -23,6 +23,13 @@ fn journal(alias: &LocalNetwork) -> Journal {
     .unwrap()
 }
 
+fn fixture_with_spare() -> Fixture {
+    let mut fixture = fixture();
+    let owner = fixture.profile.snapshot().network.initial_admin.clone();
+    add_server(&mut fixture, &owner, "spare");
+    fixture
+}
+
 fn fail_publication(alias: &LocalNetwork, fixture: &Fixture, device: &str) -> SignedRequest {
     let mut attempted = None;
     let result = run_with(
@@ -50,6 +57,7 @@ fn fail_publication(alias: &LocalNetwork, fixture: &Fixture, device: &str) -> Si
 
 /// Admit another full laptop, approved by this device, and return its ID.
 fn add_peer(fixture: &mut Fixture) -> DeviceId {
+    let signer_keys = network::tests::clone_keys(&fixture.keys);
     let Profile::Active { profile } = &mut fixture.profile else {
         panic!()
     };
@@ -68,7 +76,9 @@ fn add_peer(fixture: &mut Fixture) -> DeviceId {
         &keys,
         request,
         MemberKind::Laptop,
-        Some(own),
+        Some(own.clone()),
+        &signer_keys,
+        own,
     );
     id
 }
@@ -80,7 +90,14 @@ fn response(fixture: &Fixture, signed: &SignedRequest) -> Revocation {
     fixture
         .profile
         .snapshot()
-        .plan_revocation(id.clone(), &signed.signer, target, signed.timestamp)
+        .plan_revocation(
+            id.clone(),
+            &signed.signer,
+            target,
+            signed.timestamp,
+            &fixture.keys,
+            signed.signer.clone(),
+        )
         .unwrap()
 }
 
@@ -149,7 +166,7 @@ fn lost_response_retries_with_the_same_id_issuer_and_new_envelope() {
 #[test]
 fn uncertain_attempt_rejects_a_new_target_and_never_retargets_a_stopped_issuer() {
     let _home = TestHome::new();
-    let fixture = fixture();
+    let fixture = fixture_with_spare();
     let alias = saved(&fixture);
     let first = fail_publication(&alias, &fixture, &fixture.server.to_string());
     assert!(
@@ -183,7 +200,7 @@ fn uncertain_attempt_rejects_a_new_target_and_never_retargets_a_stopped_issuer()
 #[test]
 fn retry_requires_original_keys_and_immutable_network_request_target_and_pin() {
     let _home = TestHome::new();
-    let fixture = fixture();
+    let fixture = fixture_with_spare();
     let alias = saved(&fixture);
     fail_publication(&alias, &fixture, &fixture.server.to_string());
     let key_path = network::keys_path(&fixture.profile.request().request_id).unwrap();
@@ -281,6 +298,7 @@ fn recorded_response_repairs_local_persistence_without_new_authority_or_rpc() {
 }
 
 fn add_server(fixture: &mut Fixture, parent: &DeviceId, name: &str) -> DeviceId {
+    let signer_keys = network::tests::clone_keys(&fixture.keys);
     let Profile::Active { profile } = &mut fixture.profile else {
         panic!()
     };
@@ -303,21 +321,28 @@ fn add_server(fixture: &mut Fixture, parent: &DeviceId, name: &str) -> DeviceId 
     member.device_id = id.clone();
     member.request = request;
     member.approved_by = Some(parent.clone());
-    let MemberKind::Server(pin) = &mut member.kind else {
-        panic!()
+    member.sequence = profile.snapshot.next_sequence().unwrap();
+    let pin = {
+        let MemberKind::Server(pin) = &mut member.kind else {
+            panic!()
+        };
+        pin.ssh_host_key = keys.ssh_public_key().unwrap();
+        pin.https_certificate_pem = Some(
+            rcgen::generate_simple_self_signed(vec![network::client::hostname(
+                &profile.snapshot.network.id,
+                &id,
+            )])
+            .unwrap()
+            .cert
+            .pem(),
+        );
+        pin.https_spki_sha256 = None;
+        pin.clone()
     };
-    pin.ssh_host_key = keys.ssh_public_key().unwrap();
-    pin.https_certificate_pem = Some(
-        rcgen::generate_simple_self_signed(vec![network::client::hostname(
-            &profile.snapshot.network.id,
-            &id,
-        )])
-        .unwrap()
-        .cert
-        .pem(),
-    );
-    pin.https_spki_sha256 = None;
-    profile.trusted_servers.insert(id.clone(), pin.clone());
+    member
+        .sign(&signer_keys, profile.snapshot.network.initial_admin.clone())
+        .unwrap();
+    profile.trusted_servers.insert(id.clone(), pin);
     profile.snapshot.members.push(member);
     fixture.profile.validate(&fixture.keys).unwrap();
     id
@@ -375,49 +400,34 @@ fn new_attempt_uses_a_surviving_issuer_and_keeps_what_the_target_approved() {
 }
 
 #[test]
-fn last_server_records_its_own_revocation_before_it_can_be_uninstalled() {
+fn last_server_revocation_is_refused_without_touching_the_profile() {
     let _home = TestHome::new();
     let fixture = fixture();
     let alias = saved(&fixture);
-    let result = run_with(
+    let error = run_with(
         &alias,
         &fixture.server.to_string(),
         |_| Ok(fixture.profile.clone()),
-        |_, signed| {
-            assert_eq!(signed.server_id, fixture.server);
-            match &signed.request {
-                RpcRequest::Snapshot => {
-                    Ok(RpcResponse::Snapshot(fixture.profile.snapshot().clone()))
-                }
-                RpcRequest::Revoke { target, .. } => {
-                    assert_eq!(target, &fixture.server);
-                    Ok(RpcResponse::Revoked(response(&fixture, signed)))
-                }
-                _ => panic!("unexpected RPC"),
-            }
-        },
+        |_, _| panic!("must not contact the server"),
         network::now,
     )
-    .unwrap();
-    // With no live server pins this is stored history, not a usable active profile.
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("revoking the last full server"), "{error}");
+    assert!(
+        !alias
+            .profile_path()
+            .unwrap()
+            .with_file_name("revocation.json")
+            .exists()
+    );
     let profile: Profile = network::read_json(&alias.profile_path().unwrap()).unwrap();
-    assert!(network::server_members(&profile).unwrap().is_empty());
-    assert_eq!(journal(&alias).recorded, Some(result));
-    // Confirmed publication remains retryable after the last endpoint is stopped.
-    run_with(
-        &alias,
-        &fixture.server.to_string(),
-        |_| panic!("must not refresh from the uninstalled server"),
-        |_, _| panic!("must not contact the uninstalled server"),
-        network::now,
-    )
-    .unwrap();
+    assert!(profile.snapshot().revocations.is_empty());
 }
-
 #[test]
 fn mismatched_response_keeps_the_original_attempt_uncertain() {
     let _home = TestHome::new();
-    let fixture = fixture();
+    let fixture = fixture_with_spare();
     let alias = saved(&fixture);
     let first = fail_publication(&alias, &fixture, &fixture.server.to_string());
     let mut wrong = response(&fixture, &first);
@@ -449,7 +459,7 @@ fn mismatched_response_keeps_the_original_attempt_uncertain() {
 fn insecure_or_linked_journal_is_rejected_before_any_rpc() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let _home = TestHome::new();
-    let fixture = fixture();
+    let fixture = fixture_with_spare();
     let alias = saved(&fixture);
     fail_publication(&alias, &fixture, &fixture.server.to_string());
     let path = alias
@@ -497,7 +507,7 @@ fn concurrent_attempts_serialize_one_identity_and_reuse_the_durable_id() {
         atomic::{AtomicUsize, Ordering},
     };
     let _home = TestHome::new();
-    let fixture = fixture();
+    let fixture = fixture_with_spare();
     let alias = saved(&fixture);
     let start = Arc::new(Barrier::new(3));
     let mutations = Arc::new(Mutex::new(Vec::new()));
@@ -550,6 +560,7 @@ fn a_later_revocation_keeps_the_previous_confirmed_denial() {
     let _home = TestHome::new();
     let mut fixture = fixture();
     let owner = fixture.profile.snapshot().network.initial_admin.clone();
+    add_server(&mut fixture, &owner, "spare");
     let other = add_server(&mut fixture, &owner, "other");
     let alias = saved(&fixture);
     let mut confirmed = Vec::new();
