@@ -323,12 +323,16 @@ async fn probe_instance_health(
     health_path: &str,
     probe_timeout: Duration,
 ) -> Result<(), HealthProbeFailure> {
-    if let Some(healthy) = instance.compose_healthy().await {
+    if let Some(healthy) = instance.container_healthy(probe_timeout).await {
         return if healthy {
             Ok(())
         } else {
             Err(HealthProbeFailure::new(
-                "compose_unhealthy",
+                if instance.compose_container_id().is_some() {
+                    "compose_unhealthy"
+                } else {
+                    "tcp_unhealthy"
+                },
                 "Container health or service connection check failed",
             ))
         };
@@ -373,10 +377,6 @@ async fn probe_endpoint_tcp(
             ));
         }
     };
-    // Private TCP services have no HTTP health path.
-    if health_path.is_empty() {
-        return Ok(());
-    }
     let token_header = internal_token
         .map(|token| format!("{INTERNAL_TOKEN_HEADER}: {token}\r\n"))
         .unwrap_or_default();

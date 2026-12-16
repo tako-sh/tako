@@ -69,9 +69,11 @@ image references. The runtime model rejects build directives, bind mounts,
 external environment files and file-based configs or secrets. The server runs
 the supported service model through the [Tako OCI service](RUNTIME.md).
 The service pins each task to the runtime that prepared it. The private
-`CheckRuntime` request reports the selection for new tasks. The installer
-uses it to detect a controller that predates native tasks or production
-dependency installation and restart only that controller. Existing crun bundles continue to use crun. All builds run on the
+`CheckRuntimeWithTcp` request reports the selection for new tasks. The installer
+uses it to restart a controller that lacks task-level TCP readiness checks.
+`ProbeTcp` accepts a task ID and its published host port. The runtime maps the
+port to its target and connects directly to the task IP inside the runtime
+network namespace. Existing crun bundles continue to use crun. All builds run on the
 client or in CI. No container engine or build toolchain is needed on the server.
 
 The local control protocol uses one length-prefixed JSON request per Unix

@@ -29,7 +29,7 @@ async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Str
         Request::Pull(..) => Some(1800),
         Request::Import(..) | Request::Gc(..) | Request::GcInstalls(..) => Some(600),
         Request::Stop(_, grace) => Some(grace.saturating_add(30)),
-        Request::CheckRuntime => Some(5),
+        Request::CheckRuntimeWithTcp | Request::ProbeTcp { .. } => Some(5),
         _ => Some(60),
     };
     let operation = async {
@@ -53,7 +53,7 @@ pub async fn check_runtime() -> Result<(), String> {
 }
 
 pub async fn runtime_backend() -> Result<String, String> {
-    let backend: String = call(Request::CheckRuntime).await?;
+    let backend: String = call(Request::CheckRuntimeWithTcp).await?;
     match backend.as_str() {
         "tako-run" | "crun" => Ok(backend),
         _ => Err("Unknown runtime backend".into()),
@@ -99,6 +99,15 @@ pub async fn remove(id: &str) -> Result<(), String> {
 pub async fn inspect(id: &str) -> Result<Value, String> {
     call(Request::Inspect(id.into())).await
 }
+/// Ask the runtime to connect to the container behind a published listener.
+pub async fn probe_tcp(id: &str, host_port: u16) -> Result<bool, String> {
+    call(Request::ProbeTcp {
+        id: id.into(),
+        host_port,
+    })
+    .await
+}
+
 pub async fn list(labels: &[String]) -> Result<Vec<Value>, String> {
     call(Request::List(labels.to_vec())).await
 }

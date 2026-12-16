@@ -69,6 +69,9 @@ impl ComposeRuntime {
             .get(&container.service)
             .is_some_and(|s| s.tcp_port.is_some())
         {
+            if !self.development {
+                return client::probe_tcp(&container.id, port).await;
+            }
             return Ok(matches!(
                 tokio::time::timeout(
                     Duration::from_secs(2),

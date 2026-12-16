@@ -392,8 +392,28 @@ impl Instance {
         self.compose.read().as_ref().map(|c| c.service.clone())
     }
 
-    pub(crate) async fn compose_healthy(&self) -> Option<bool> {
-        let compose = self.compose.read().clone()?;
+    /// Compose owns its checks. A standalone TCP release has an empty HTTP
+    /// path captured at spawn, even while the next release is deploying.
+    pub(crate) async fn container_healthy(&self, timeout: Duration) -> Option<bool> {
+        let compose = self.compose.read().clone();
+        let Some(compose) = compose else {
+            if !self
+                .health_probe
+                .read()
+                .as_ref()
+                .is_some_and(|(_, path)| path.is_empty())
+            {
+                return None;
+            }
+            let id = self.container.read().as_ref().map(|c| c.id.clone());
+            let (Some(id), Some(port)) = (id, self.port()) else {
+                return Some(false);
+            };
+            return Some(matches!(
+                tokio::time::timeout(timeout, tako_oci::client::probe_tcp(&id, port)).await,
+                Ok(Ok(true))
+            ));
+        };
         Some(
             compose
                 .runtime

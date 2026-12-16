@@ -66,6 +66,19 @@ pub(crate) fn service_configs(
 /// that declare none.
 pub const SDK_DEFAULT_PORT: u16 = 3000;
 
+/// Development and production must publish the same container port.
+pub(crate) fn service_port(
+    settings: &ComposeServiceConfig,
+    name: &str,
+    definition: &Value,
+    exposed: &Value,
+) -> Result<u16, String> {
+    if let Some(port) = settings.tcp_port {
+        return Ok(port);
+    }
+    http_port(name, definition, exposed, settings.sdk)
+}
+
 /// Prefer explicit Compose exposure; image metadata is only a fallback.
 /// Multiple TCP candidates must be disambiguated with a single `expose` entry.
 pub fn ingress_port(service: &str, definition: &Value, image_ports: &Value) -> Result<u16, String> {
@@ -131,6 +144,21 @@ fn add_port(ports: &mut BTreeSet<u16>, port: &Value) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn explicit_tcp_port_wins_over_missing_or_conflicting_expose_metadata() {
+        let settings = serde_json::from_value(json!({"tcp_port":5432})).unwrap();
+        for metadata in [
+            Value::Null,
+            json!({"80/tcp":{}}),
+            json!({"80/tcp":{},"443/tcp":{}}),
+        ] {
+            assert_eq!(
+                service_port(&settings, "postgres", &json!({}), &metadata).unwrap(),
+                5432
+            );
+        }
+    }
 
     #[test]
     fn private_tcp_has_no_public_routes_or_http_health_contract() {
