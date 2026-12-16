@@ -66,7 +66,7 @@ tako status --json
 tako logs --env production --days 1 --json
 ```
 
-Check the command exit status, membership, and application response separately. A successful dry run or upload does not verify a deployed application. Compose environments still require exactly one target server. With several networks, `tako status` in an interactive terminal (without `--json`) asks for all networks or one; `--network` narrows it to one, and without a terminal it shows every network. When it shows every network, one whose membership cannot be refreshed is reported as a warning and skipped instead of failing the command.
+Check the command exit status, membership, and application response separately. A successful dry run or upload does not verify a deployed application. Each target server runs the full Compose stack with its own volumes. With several networks, `tako status` in an interactive terminal (without `--json`) asks for all networks or one; `--network` narrows it to one, and without a terminal it shows every network. When it shows every network, one whose membership cannot be refreshed is reported as a warning and skipped instead of failing the command.
 
 Deploy resolves membership and cached secret values for the selected environment's network. An expired membership in an unrelated network does not block that deploy. Invalid membership in the selected network remains an error.
 
