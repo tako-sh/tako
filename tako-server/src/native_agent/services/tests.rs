@@ -18,7 +18,7 @@ fn prepared(fixture: &Fixture) -> tempfile::TempDir {
     std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
     temp
 }
-fn apps() -> BTreeSet<AppEnv> {
+fn apps() -> BTreeSet<ServiceTarget> {
     ["api/prod".parse().unwrap()].into()
 }
 fn snapshot(f: &Fixture, time: u64) -> ServiceSnapshot {

@@ -165,7 +165,9 @@ impl TakoToml {
             if let Some(route) = &env.route {
                 Some(vec![route.clone()])
             } else {
-                env.routes.clone()
+                env.routes
+                    .clone()
+                    .or_else(|| self.container_options.tcp_port.map(|_| Vec::new()))
             }
         })
     }

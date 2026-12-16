@@ -148,7 +148,11 @@ impl crate::ServerState {
         if let Err(error) = apply_release_runtime_to_config(&mut config, release_path.clone()) {
             return Response::error(format!("Invalid app release: {error}"));
         }
+        if config.container_options.tcp_port.is_some() && !routes.is_empty() {
+            return Response::error("Private TCP services cannot have HTTP routes");
+        }
         if config.compose.is_none()
+            && config.container_options.tcp_port.is_none()
             && let Err(msg) = validate_deploy_routes(&routes)
         {
             return Response::error(msg);

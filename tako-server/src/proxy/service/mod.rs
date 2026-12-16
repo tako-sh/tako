@@ -9,7 +9,9 @@ mod static_handler;
 #[cfg(test)]
 mod storage_tests;
 
-pub(crate) use backend::{BackendResolution, resolve_app_backend};
+pub(crate) use backend::{BackendResolution, resolve_app_backend, resolve_service_backend};
+#[cfg(target_os = "linux")]
+pub(crate) use native::PrivateHttp;
 pub(crate) use native::invoke_network_backend;
 
 use super::TakoProxy;
@@ -57,7 +59,7 @@ impl TakoProxy {
 pub struct RequestCtx {
     pub(super) request_guard: Option<crate::request_drain::RequestGuard>,
     pub(super) private_request: bool,
-    pub(super) native_remote: Option<std::net::Ipv6Addr>,
+    pub(super) relay_peer: Option<Box<HttpPeer>>,
     pub(super) backend: Option<Backend>,
     pub(super) backend_request_started: bool,
     /// The upstream answered `101 Switching Protocols`.
@@ -164,7 +166,7 @@ impl ProxyHttp for TakoProxy {
         RequestCtx {
             request_guard: None,
             private_request: false,
-            native_remote: None,
+            relay_peer: None,
             backend: None,
             backend_request_started: false,
             upgraded: false,
@@ -288,24 +290,8 @@ impl ProxyHttp for TakoProxy {
         _session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
-        if let Some(address) = ctx.native_remote {
-            let local = self
-                .native_services
-                .as_ref()
-                .ok_or_else(|| Error::new(ErrorType::ConnectNoRoute))?
-                .address;
-            let mut peer = HttpPeer::new(
-                std::net::SocketAddr::from((address, 80)),
-                false,
-                String::new(),
-            );
-            let mut bind = pingora_core::connectors::l4::BindTo::default();
-            bind.addr = Some((local, 0).into());
-            peer.options.bind_to = Some(bind);
-            peer.options.connection_timeout = Some(Duration::from_secs(5));
-            peer.options.read_timeout = Some(Duration::from_secs(60));
-            peer.options.write_timeout = Some(WRITE_TIMEOUT);
-            return Ok(Box::new(peer));
+        if let Some(peer) = &ctx.relay_peer {
+            return Ok(peer.clone());
         }
         // ctx.is_https was already computed in request_filter
 

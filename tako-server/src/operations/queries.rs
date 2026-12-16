@@ -1,6 +1,43 @@
 use crate::release::collect_running_build_statuses;
 use crate::socket::{AppStatus, InstanceStatus, Response};
 
+fn service_urls(
+    config: &crate::instances::AppConfig,
+    hostname: impl Fn(&tako_network::ServiceTarget) -> String,
+) -> std::collections::BTreeMap<String, String> {
+    use tako_network::ServiceTarget;
+    let mut urls = std::collections::BTreeMap::new();
+    let Ok(scope) = crate::native_channel_client::app_scope(&config.deployment_id()) else {
+        return urls;
+    };
+    if let Some(group) = &config.compose {
+        for (service, settings) in &group.services {
+            if !settings.is_http() && settings.tcp_port.is_none() {
+                continue;
+            }
+            let Ok(target) = ServiceTarget::named(&scope, service, settings.tcp_port) else {
+                continue;
+            };
+            let host = hostname(&target);
+            let url = match settings.tcp_port {
+                Some(port) => format!("tcp://{host}:{port}"),
+                None => format!("http://{host}"),
+            };
+            urls.insert(service.clone(), url);
+        }
+    } else {
+        let name = scope.as_str().split_once('/').unwrap().0.to_owned();
+        if let Some(port) = config.container_options.tcp_port {
+            if let Ok(target) = ServiceTarget::tcp(&scope, port) {
+                urls.insert(name, format!("tcp://{}:{port}", hostname(&target)));
+            }
+        } else {
+            urls.insert(name, format!("http://{}", hostname(&scope.into())));
+        }
+    }
+    urls
+}
+
 impl crate::ServerState {
     pub(crate) async fn get_status(&self, app_name: &str) -> Response {
         let app = match self.app_manager.get_app(app_name) {
@@ -64,7 +101,8 @@ impl crate::ServerState {
                         // HTTP apps are ready through their instances. Workers
                         // have no backend pool; their containers report state.
                         let running = match kind {
-                            tako_core::compose::ComposeServiceKind::Http => {
+                            tako_core::compose::ComposeServiceKind::Http
+                            | tako_core::compose::ComposeServiceKind::Tcp => {
                                 app.get_instances().iter().any(|i| {
                                     i.compose_service().as_ref() == Some(service)
                                         && i.state() == tako_core::InstanceState::Healthy
@@ -108,7 +146,14 @@ impl crate::ServerState {
             })
             .unwrap_or_default();
 
+        let service_urls = self
+            .native_services
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|proxy| service_urls(&config, |target| proxy.hostname(target)))
+            .unwrap_or_default();
         let status = AppStatus {
+            service_urls,
             kind,
             applications,
             replica_overrides: config.compose_replicas.clone(),
@@ -187,6 +232,7 @@ fn restore_failure_status(
     failure: &crate::server_state::RestoreFailure,
 ) -> AppStatus {
     AppStatus {
+        service_urls: Default::default(),
         kind: if failure.compose {
             tako_core::ApplicationKind::ApplicationGroup
         } else {

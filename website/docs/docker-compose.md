@@ -1,6 +1,6 @@
 ---
 title: Docker Compose
-description: "Deploy an existing Compose stack to one VPS with persistent named volumes, Tako HTTPS, service logs, status, and application rollback."
+description: "Deploy an existing Compose stack to one or more servers with persistent named volumes, Tako HTTPS, service logs, status, and application rollback."
 ---
 
 A Compose project is an **application group**. Tako deploys and rolls back its services together. Add `x-tako` to an HTTP service to give it routes, replicas and its own readiness checks. Set `sdk: true` on services that need the [Tako SDK](#use-the-tako-sdk-in-compose-services), including workflow workers. Ordinary services such as databases and caches share project networks and volumes.
@@ -46,13 +46,14 @@ The web and API images must declare their listening port with `EXPOSE`, or the s
 
 Tako waits for the container's health check when present, then checks the private port. It sends `HEAD /` with `Host: localhost` to plain HTTP apps and accepts any valid HTTP status, including 404 or 405. SDK apps answer an authenticated check. Use `healthcheck` for stricter readiness checks and `depends_on` for startup ordering.
 
-`x-tako` accepts `envs`, `http` and `sdk`. `x-tako.envs.<environment>` accepts `route` or `routes` and optional `source_ip`, which inherits the group setting when omitted. Routes use the same host/path syntax as standalone apps, must be literal, and cannot be assigned to two apps in the same group. Unknown `x-tako` fields fail validation. Removing the mapping returns a service to ordinary Compose management.
+`x-tako` accepts `envs`, `http`, `tcp_port` and `sdk`. `x-tako.envs.<environment>` accepts `route` or `routes` and optional `source_ip`, which inherits the group setting when omitted. Routes use the same host/path syntax as standalone apps, must be literal, and cannot be assigned to two apps in the same group. Unknown `x-tako` fields fail validation. Removing the mapping returns a service to ordinary Compose management.
 
-| `x-tako` contains                                                    | Kind                                                      |
-| -------------------------------------------------------------------- | --------------------------------------------------------- |
-| Routes in any environment (including `development`), or `http: true` | HTTP app                                                  |
-| `sdk: true`, without routes or `http`                                | SDK worker or job                                         |
-| Nothing (`x-tako: {}` or a bare `x-tako:`)                           | Validation error: add routes, `http: true` or `sdk: true` |
+| `x-tako` contains                                                    | Kind                                                |
+| -------------------------------------------------------------------- | --------------------------------------------------- |
+| Routes in any environment (including `development`), or `http: true` | HTTP app                                            |
+| `sdk: true`, without routes or `http`                                | SDK worker or job                                   |
+| `tcp_port: 5432`                                                     | Private TCP service on container port 5432          |
+| Nothing (`x-tako: {}` or a bare `x-tako:`)                           | Add routes, `http: true`, `tcp_port` or `sdk: true` |
 
 `http: true` makes an HTTP app without routes: a private backend. Workers have no backend pool, readiness port or development hostname; their containers report their state. An SDK HTTP app with no declared port uses 3000.
 
@@ -151,14 +152,14 @@ volumes:
 
 Compose stays in charge of images, commands, environment, replicas and health checks. Tako adds its runtime only to services with `sdk: true`:
 
-| Variable or mount      | Value                                                                                                              |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `TAKO_APP_NAME`        | The group's deployment ID (`<name>/<env>`); in `tako dev`, the dev app name                                        |
-| `TAKO_INTERNAL_SOCKET` | `/run/tako/internal.sock`. The group's socket directory is mounted read-only at `/run/tako`.                       |
-| `TAKO_BOOTSTRAP_DATA`  | SDK bootstrap data or a reference to its read-only file. The SDK loads the group token, secrets and bindings.      |
-| `TAKO_DATA_DIR`        | `/tako/data`. The group's app data directory is mounted read-write. The runtime preserves group access. |
-| `TAKO_BUILD`, `ENV`    | Release version and environment                                                                                    |
-| `HOST`, `PORT`         | HTTP apps only: `0.0.0.0` and the selected port                                                                    |
+| Variable or mount      | Value                                                                                                         |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `TAKO_APP_NAME`        | The group's deployment ID (`<name>/<env>`); in `tako dev`, the dev app name                                   |
+| `TAKO_INTERNAL_SOCKET` | `/run/tako/internal.sock`. The group's socket directory is mounted read-only at `/run/tako`.                  |
+| `TAKO_BOOTSTRAP_DATA`  | SDK bootstrap data or a reference to its read-only file. The SDK loads the group token, secrets and bindings. |
+| `TAKO_DATA_DIR`        | `/tako/data`. The group's app data directory is mounted read-write. The runtime preserves group access.       |
+| `TAKO_BUILD`, `ENV`    | Release version and environment                                                                               |
+| `HOST`, `PORT`         | HTTP apps only: `0.0.0.0` and the selected port                                                               |
 
 Every `x-tako` service, plain ones included, also gets `TAKO_COMPOSE_SERVICE=<service>`. When a service without `sdk: true` uses secrets, channels or workflows, the JavaScript, Go and Rust SDKs fail on first use with an error that names the missing setting. Importing the SDK for utilities still works. `NODE_ENV` is not set; Compose and the image decide it.
 
@@ -182,7 +183,7 @@ Tako installs the new release's workflow runtime before it starts the release's 
 
 - In production, the SDK uses the group’s private sockets for [hosted databases](/databases/) and [KV stores](/kv/). Every SDK service shares these bindings. Plain services receive neither the credentials nor the sockets.
 - Local storage bindings are rejected in groups with SDK services; use S3 storage.
-- No scale-to-zero or cold starts, and one server per group.
+- No scale-to-zero or cold starts.
 - In `tako dev`, SDK services reach the dev server through a mounted Unix socket. This works with Docker Engine on Linux; Docker Desktop on macOS and Windows may not forward host Unix sockets into its VM.
 - Inbound network calls from other apps into a Compose group are unavailable. SDK services can call other apps.
 - Backups do not include Compose named volumes.
@@ -261,7 +262,7 @@ Scaling or resetting a stopped app or group changes the count used on its next s
 
 Every HTTP replica has an independent health check and routing entry. Tako balances traffic across healthy replicas and drains requests before removing replicas. Scaling `api` to five creates five API containers in the same project; Redis stays at its own count and keeps its existing container and data. Replicas share the service's networks and named volumes. Scale only services whose processes can safely share those resources; a replica count does not configure database replication.
 
-Production Compose deployments target one server. Each Tako app has a configured count of 1–128 replicas; ordinary services support 0–128, and required dependencies must have at least one configured replica. An explicitly stopped app or group runs zero replicas without changing those counts. The configured replica count applies on a standby server too. HTTP scale-to-zero and automatic cold starts are unsupported for Compose.
+Each target runs its own copy of the entire Compose group. Each Tako app has a configured count of 1–128 replicas; ordinary services support 0–128, and required dependencies must have at least one configured replica. An explicitly stopped app or group runs zero replicas without changing those counts. The configured replica count applies on a standby server too. HTTP scale-to-zero and automatic cold starts are unsupported for Compose.
 
 `tako status --json` identifies the deployment as `kind: "application_group"`. Its `applications` list contains each tagged service's identity (`<group>/<environment>/<service>`), `kind` (`http` or `worker`), `sdk`, state, routes and instances. The `services` field reports runtime containers and `replica_overrides` records overrides. Stopped apps remain in `applications` with `state: "stopped"` and no instances. Human output distinguishes HTTP apps, SDK HTTP apps, SDK workers and ordinary services. Log prefixes include the service name and generation.
 
@@ -305,8 +306,58 @@ Stopping the app or shutting down the dev daemon stops its containers and preser
 
 ## Native private networking
 
-On a native network, supported Compose services use Tako's private gateway and DNS resolver for `{app}.{env}.tako` addresses. The gateway admits current trusted placements and provides DNS independently of host systemd-resolved. Use `tako connect` to resolve private names from workstation applications. See [Native networks](/networks/#use-private-service-addresses).
+Use `servers = ["east", "west"]` under `[envs.production]` to run the entire group on both servers. Each server rolls out its own replicas and keeps its own named volumes. Check both results with `tako status --json`. A failure on one target can leave its previous version running while another target succeeds.
 
-Compose deployments still target one server. Network membership and server drain do not replicate named volumes, move databases, or switch global ingress. Preserve separate backup and migration procedures for stateful services.
+**Database copies have independent data.** To share one database, put the data stack on one server and deploy the clients to any servers on the same native network in the same environment. Keep separate backups for named volumes.
+
+### Connect Bun to Postgres and Redis
+
+For a Compose group named `data`, set `servers = ["data-a"]` and declare the two private listeners in `compose.yaml`.
+
+```yaml
+services:
+  postgres:
+    image: postgres:17-alpine
+    x-tako: { tcp_port: 5432 }
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+  redis:
+    image: redis:7-alpine
+    x-tako: { tcp_port: 6379 }
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?}"]
+    volumes: ["redisdata:/data"]
+volumes:
+  pgdata: {}
+  redisdata: {}
+```
+
+Set `POSTGRES_PASSWORD` and `REDIS_PASSWORD` as secrets in each project. For a [standalone Bun image](/docker/), list both in `container_options.secret_env` and deploy to `app-b` in the same environment. Use the same connection settings in staging and production.
+
+```ts
+import { RedisClient, SQL } from "bun";
+
+const db = new SQL({
+  adapter: "postgres",
+  hostname: "postgres.internal",
+  username: "postgres",
+  password: process.env.POSTGRES_PASSWORD!,
+  database: "postgres",
+});
+const url = new URL("redis://redis.internal:6379");
+url.password = process.env.REDIS_PASSWORD!;
+const redis = new RedisClient(url.href);
+const [row] = await db`select 42 as answer`;
+await redis.set("answer", String(row.answer));
+console.log(await redis.get("answer")); // 42
+await db.close();
+redis.close();
+```
+
+`tcp_port` selects the private and container port (1–65535). It excludes HTTP routes, `http: true` and SDK mode. Use a lowercase service name of up to 63 letters, digits, hyphens and underscores starting with a letter or digit. Add a Compose health check for protocol readiness. Tako checks the private TCP connection and any configured health check.
+
+Use `x-tako: { http: true }` for private HTTP. Check `service_urls` in `tako status --json` for credential-free addresses. Untagged services stay in the project. See [private service addresses](/networks/#use-private-service-addresses) for naming and isolation.
 
 Dependency logs belong to the group and remain available through `tako logs` when individual apps are stopped or the group has no tagged apps. Secret updates refresh running services even when all HTTP apps are paused.

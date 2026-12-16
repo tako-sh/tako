@@ -13,14 +13,20 @@ print(next(item["id"] for item in json.load(sys.stdin) if item["running"]
            and item["labels"].get("sh.tako.compose.service") == "web"))')
 test -n "$web"
 /usr/local/bin/tako-server runtime-ctl exec "$web" bun -e '
-  for (let attempt = 0; attempt < 20; attempt++) {
-    try {
-      const response = await fetch("http://bun-redis.production.tako/health", {signal: AbortSignal.timeout(1500)});
-      if (response.ok && await response.text() === "ok") process.exit(0);
-    } catch {}
-    await Bun.sleep(500);
+  for (const host of ["web.internal", "bun-redis.internal"]) {
+    let ready = false;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try {
+        const response = await fetch(`http://${host}/health`, {signal: AbortSignal.timeout(1500)});
+        if (response.ok && await response.text() === "ok") {
+          ready = true;
+          break;
+        }
+      } catch {}
+      await Bun.sleep(500);
+    }
+    if (!ready) throw new Error(`private Compose service ${host} did not respond`);
   }
-  throw new Error("private Compose service did not respond");
 '
 CHECK_RELAY
 app=bun-redis/production

@@ -169,6 +169,13 @@
           },
           "type": "array"
         },
+        "tcp_port": {
+          "description": "Advertise this private TCP port instead of HTTP. The backend uses `port`.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
         "user": {
           "$ref": "#/$defs/ContainerUser",
           "description": "Map this container identity to the service user's host identity.\nUseful for images whose USER is non-root, without chowning shared data."
@@ -542,7 +549,19 @@
     }
   },
   "if": {
-    "required": ["compose"]
+    "anyOf": [
+      {
+        "required": ["compose"]
+      },
+      {
+        "properties": {
+          "container_options": {
+            "required": ["tcp_port"]
+          }
+        },
+        "required": ["container_options"]
+      }
+    ]
   },
   "properties": {
     "app_root": {
@@ -575,7 +594,7 @@
     },
     "compose": {
       "$ref": "#/$defs/ComposeConfig",
-      "description": "Docker Compose application group on one server. Services with x-tako are apps; other services are managed only by Compose."
+      "description": "Each target runs the full Compose group with independent volumes. Use x-tako to publish services."
     },
     "container": {
       "description": "Container file path for container releases, relative to `tako.toml`. `container`, `image`, and `[compose]` are mutually exclusive.",

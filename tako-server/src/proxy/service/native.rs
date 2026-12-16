@@ -1,6 +1,88 @@
 use super::*;
 use crate::native_services::PrivateRoute;
 
+#[cfg(target_os = "linux")]
+pub(crate) struct PrivateHttp(Arc<pingora_proxy::HttpProxy<TakoProxy>>);
+
+/// The relay authenticates this binding before handing the stream to Pingora.
+/// HTTP headers, including Host, cannot change the selected service.
+#[cfg(target_os = "linux")]
+pub(super) struct RelayRoute {
+    pub(super) proxy: Arc<crate::native_proxy::NativeProxy>,
+    pub(super) target: tako_network::ServiceTarget,
+    pub(super) peer: Option<IpAddr>,
+}
+
+#[cfg(target_os = "linux")]
+impl PrivateHttp {
+    pub(crate) fn new(
+        state: &crate::ServerState,
+        native_channels: Option<crate::native_channels::Client>,
+    ) -> Result<Arc<Self>> {
+        // This listener has no public routes, control endpoint, or TLS redirects.
+        let mut proxy = TakoProxy::new(
+            state.load_balancer.clone(),
+            Default::default(),
+            crate::proxy::ProxyConfig {
+                redirect_http_to_https: false,
+                ..Default::default()
+            },
+            state.cold_start.clone(),
+            Default::default(),
+        );
+        proxy.draining = state.drain_flag();
+        proxy.spawn_gate = state.spawn_gate.clone();
+        proxy.proxy_requests = state.proxy_requests.clone();
+        let store = state.state_store.clone();
+        let target: crate::channels::ChannelTargetResolver =
+            Arc::new(move |app: &str| crate::channels::ChannelTarget::for_app(&store, app));
+        if let Some(client) = native_channels {
+            proxy.set_native_channel_client(client.with_target_resolver(target.clone()));
+        }
+        proxy.set_channel_target_resolver(target);
+        proxy.direct_channel_stores = state.direct_channel_stores.clone();
+        proxy.channel_credentials_generation = state.channel_credentials_generation.clone();
+        proxy.channel_registry = state.channel_registry.clone();
+        let conf = Arc::new(super::super::server::proxy_server_conf()?);
+        let mut http = pingora_proxy::http_proxy(&conf, proxy);
+        http.server_options = Some(super::super::server::public_http_server_options());
+        Ok(Arc::new(Self(Arc::new(http))))
+    }
+
+    pub(crate) async fn serve(
+        &self,
+        mut stream: pingora_core::protocols::l4::stream::Stream,
+        proxy: Arc<crate::native_proxy::NativeProxy>,
+        target: tako_network::ServiceTarget,
+        peer: Option<IpAddr>,
+    ) -> Result<()> {
+        use pingora_core::apps::ServerApp;
+        use pingora_core::protocols::{
+            GetProxyDigest, GetSocketDigest, SocketDigest, raw_connect::ProxyDigest,
+        };
+        use std::os::fd::AsRawFd;
+
+        stream.set_socket_digest(SocketDigest::from_raw_fd(stream.as_raw_fd()));
+        let route = RelayRoute {
+            proxy,
+            target,
+            peer,
+        };
+        // The accepted relay frame is the connection handshake. Its metadata
+        // stays attached across every HTTP/1 keep-alive request.
+        stream.set_proxy_digest(ProxyDigest::new(
+            Box::new(ResponseHeader::build(200, None)?),
+            Some(Box::new(route)),
+        ));
+        let (_sender, shutdown) = tokio::sync::watch::channel(false);
+        self.0
+            .clone()
+            .process_new(Box::new(stream), &shutdown)
+            .await;
+        Ok(())
+    }
+}
+
 impl TakoProxy {
     pub(super) async fn handle_network_request(
         &self,
@@ -42,19 +124,20 @@ impl TakoProxy {
     }
 
     pub(super) fn native_route(&self, session: &Session) -> PrivateRoute {
+        #[cfg(target_os = "linux")]
+        if let Some(route) = session
+            .digest()
+            .and_then(|digest| digest.proxy_digest.as_ref())
+            .and_then(|digest| digest.user_data.as_ref())
+            .and_then(|data| data.downcast_ref::<RelayRoute>())
+        {
+            return route
+                .proxy
+                .http_route(&route.target, route.peer, self.lb.app_manager());
+        }
         let host = request_host(session.req_header());
         match &self.native_services {
             Some(services) => {
-                #[cfg(target_os = "linux")]
-                if let Some(local) = session
-                    .digest()
-                    .and_then(|d| d.socket_digest.as_ref())
-                    .and_then(|socket| socket.kernel_local_addr())
-                    && let Some(path) = local.as_unix().and_then(|s| s.as_pathname())
-                    && services.relay_socket().as_deref() == Some(path)
-                {
-                    return services.route_relay(host);
-                }
                 let (destination, peer) = socket_addresses(session);
                 services.route(host, destination, peer)
             }

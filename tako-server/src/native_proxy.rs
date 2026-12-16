@@ -1,3 +1,8 @@
+#[cfg(target_os = "linux")]
+mod streams;
+#[cfg(target_os = "linux")]
+pub(crate) use streams::HttpRelay;
+
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +28,8 @@ pub(crate) struct NativeProxy {
     /// Server addresses that database routes were last resolved against.
     database_peers: parking_lot::Mutex<Option<Vec<(String, IpAddr)>>>,
     pub(crate) address: Ipv6Addr,
+    #[cfg(target_os = "linux")]
+    service_port: u16,
 }
 
 impl NativeProxy {
@@ -33,16 +40,31 @@ impl NativeProxy {
         runtime: &tokio::runtime::Runtime,
         config: &NodeConfig,
         data_dir: &std::path::Path,
-        stop: Arc<AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let path = config.network_dir(data_dir);
         Directory::open(&path, true)?;
-        let network = tako_compose::NativeNetwork::new(&config.network.id.to_string())?;
         runtime.spawn(async move {
-            while !stop.load(Ordering::Acquire) {
-                let result = network.run_relay(&path).await;
-                tracing::warn!(?result, "Private OCI runtime relay exited");
-                tokio::time::sleep(Duration::from_secs(3)).await;
+            // These bridges are infrastructure for both draining and restoring
+            // workloads. Only runtime shutdown should stop their supervisors.
+            let mut relays = std::collections::BTreeSet::new();
+            loop {
+                for network in crate::compose_runtime::active_networks() {
+                    if relays.insert(network.gateway()) {
+                        let path = path.clone();
+                        tokio::spawn(async move {
+                            loop {
+                                let result = network.run_relay(&path).await;
+                                tracing::warn!(
+                                    ?result,
+                                    bridge = network.bridge(),
+                                    "Private OCI runtime relay exited"
+                                );
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                            }
+                        });
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
         });
         Ok(())
@@ -73,6 +95,8 @@ impl NativeProxy {
             invocations: Default::default(),
             database_peers: Default::default(),
             address: config.network.id.address(&member.request.wg_public_key),
+            #[cfg(target_os = "linux")]
+            service_port: streams::PORT,
         });
         let directory = Directory::open(&service.path, true)?;
         {
@@ -143,7 +167,22 @@ impl NativeProxy {
         }
         if let Some(owner) = &service.export_owner {
             claim_export(&directory, owner)?;
+            #[cfg(target_os = "linux")]
+            runtime.spawn(streams::serve(
+                service.clone(),
+                state.clone(),
+                crate::proxy::PrivateHttp::new(
+                    &state,
+                    Some(crate::native_channels::Client::new(
+                        service.path.join("channels.sock"),
+                    )),
+                )?,
+            ));
         }
+        state
+            .native_services
+            .set(Arc::downgrade(&service))
+            .map_err(|_| "native proxy already started")?;
         let background = service.clone();
         runtime.spawn(async move {
             let mut timer = tokio::time::interval(Duration::from_secs(2));
@@ -223,6 +262,10 @@ impl NativeProxy {
         }
     }
 
+    pub(crate) fn hostname(&self, target: &tako_network::ServiceTarget) -> String {
+        self.directory.read().hostname(target, now())
+    }
+
     pub(crate) fn clear(&self) {
         self.directory.write().clear();
     }
@@ -254,18 +297,6 @@ impl NativeProxy {
     /// Whether a peer address belongs to an effective server.
     pub(crate) fn is_server_address(&self, peer: IpAddr) -> bool {
         self.directory.read().is_server_address(peer, now())
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn relay_socket(&self) -> Option<PathBuf> {
-        self.export_owner
-            .as_ref()
-            .map(|_| self.path.join("compose-http.sock"))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn route_relay(&self, host: &str) -> PrivateRoute {
-        self.directory.read().route_relay(host, now())
     }
 
     pub(crate) fn route(
@@ -325,6 +356,31 @@ fn local_services(
             let Some(app) = manager.get_app(&name) else {
                 continue;
             };
+            let Ok(scope) = crate::native_channel_client::app_scope(&name) else {
+                continue;
+            };
+            if matches!(
+                app.state(),
+                crate::socket::AppState::Running | crate::socket::AppState::Deploying
+            ) {
+                let compose = app.config.read().compose.clone();
+                if let Some(group) = compose {
+                    for (service, settings) in group.services {
+                        if (settings.is_http() || settings.tcp_port.is_some())
+                            && app
+                                .healthy_service_backend_for_request(0, Some(&service))
+                                .is_some()
+                            && let Ok(target) = tako_network::ServiceTarget::named(
+                                &scope,
+                                &service,
+                                settings.tcp_port,
+                            )
+                        {
+                            apps.insert(target);
+                        }
+                    }
+                }
+            }
             let eligible = match app.state() {
                 crate::socket::AppState::Running | crate::socket::AppState::Deploying => {
                     app.healthy_backend_for_request(0).is_some()
@@ -332,8 +388,17 @@ fn local_services(
                 crate::socket::AppState::Idle => app.config.read().min_instances == 0,
                 _ => false,
             };
-            if eligible && let Ok(app) = crate::native_channel_client::app_scope(&name) {
-                apps.insert(app);
+            if eligible {
+                match app.config.read().container_options.tcp_port {
+                    Some(port) => {
+                        if let Ok(target) = tako_network::ServiceTarget::tcp(&scope, port) {
+                            apps.insert(target);
+                        }
+                    }
+                    None => {
+                        apps.insert(scope.into());
+                    }
+                }
             }
         }
     }
@@ -367,7 +432,7 @@ fn now() -> u64 {
 mod tests {
     use super::*;
 
-    fn proxy(path: &std::path::Path, export_owner: Option<&str>) -> NativeProxy {
+    pub(super) fn proxy(path: &std::path::Path, export_owner: Option<&str>) -> NativeProxy {
         let keys = tako_network::LocalDeviceKeys::generate().unwrap();
         let network = tako_network::NetworkId::random().unwrap();
         let server = keys
@@ -381,6 +446,8 @@ mod tests {
             invocations: Default::default(),
             database_peers: Default::default(),
             address: Ipv6Addr::LOCALHOST,
+            #[cfg(target_os = "linux")]
+            service_port: streams::PORT,
         }
     }
 

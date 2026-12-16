@@ -5,7 +5,7 @@ mod monitor;
 use crate::{
     data_dir,
     images::{self, Image},
-    network::{NetworkManager, PublishedPort},
+    network::{NetworkManager, NetworkState, PublishedPort},
     protocol::{self, Reply, Request},
     run_dir,
     spec::{self, Spec, install},
@@ -62,10 +62,31 @@ struct Instance {
     bundle: PathBuf,
     record: Record,
     image: Image,
+    ip: std::net::Ipv4Addr,
     ports: Vec<PublishedPort>,
     task: Task,
     control: Gate<()>,
     monitor: Mutex<monitor::State>,
+}
+
+// The runtime is already inside the rootless network namespace. Use the
+// exact task IP and port from the forwarding lease, never a caller's address.
+async fn probe_published_port(
+    ip: std::net::Ipv4Addr,
+    ports: &[PublishedPort],
+    host_port: u16,
+) -> bool {
+    let Some(port) = ports.iter().find(|p| p.host == host_port && host_port != 0) else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::TcpStream::connect((ip, port.target))
+        )
+        .await,
+        Ok(Ok(_))
+    )
 }
 
 impl Instance {
@@ -74,7 +95,7 @@ impl Instance {
         bundle: PathBuf,
         record: Record,
         image: Image,
-        ports: Vec<PublishedPort>,
+        network: &NetworkState,
     ) -> Result<Arc<Self>> {
         let mut task = Task::new(
             bundle.clone(),
@@ -105,7 +126,8 @@ impl Instance {
             bundle,
             record,
             image,
-            ports,
+            ip: network.ip,
+            ports: network.ports.clone(),
             task,
             control: Gate::new(()),
             monitor: Mutex::default(),
@@ -340,13 +362,7 @@ impl Runtime {
                 job,
                 image_id: image.id.clone(),
             };
-            let item = Instance::new(
-                id.clone(),
-                bundle.clone(),
-                record,
-                image,
-                network.ports.clone(),
-            )?;
+            let item = Instance::new(id.clone(), bundle.clone(), record, image, &network)?;
             let service = item.clone();
             tokio::task::spawn_blocking(move || {
                 spec::prepare(
@@ -404,13 +420,7 @@ impl Runtime {
         }
         let image = images::resolve(&record.image_id)?;
         let network = self.network.restore(id).await?;
-        let item = Instance::new(
-            id.to_owned(),
-            bundle.to_owned(),
-            record,
-            image,
-            network.ports,
-        )?;
+        let item = Instance::new(id.to_owned(), bundle.to_owned(), record, image, &network)?;
         let status = item.task.adopt().await?;
         item.recover_monitor(&status)?;
 
@@ -476,7 +486,7 @@ impl Runtime {
             }
         }
         match request {
-            Request::CheckRuntime => {
+            Request::CheckRuntimeWithTcp => {
                 let backend = if crate::task::use_tako_run()? {
                     "tako-run"
                 } else {
@@ -498,6 +508,16 @@ impl Runtime {
             Request::Remove(id) => self.remove(&id).await?,
             Request::Inspect(id) => {
                 return Ok(self.find(&id).map_or(Value::Null, |item| item.inspect()));
+            }
+            Request::ProbeTcp { id, host_port } => {
+                let item = self.task(&id)?;
+                // Removal holds the same lock until the IP has been released.
+                let _control = item.control.lock().await;
+                if !item.task.inspect().running {
+                    return Ok(Value::Bool(false));
+                }
+                let ready = probe_published_port(item.ip, &item.ports, host_port).await;
+                return Ok(Value::Bool(ready && item.task.inspect().running));
             }
             Request::List(labels) => {
                 return Ok(Value::Array(
@@ -644,5 +664,27 @@ pub async fn serve() -> Result<()> {
         tokio::spawn(async move {
             let _ = runtime.connection(stream).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tcp_readiness_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn readiness_tracks_the_task_even_while_the_host_listener_stays_open() {
+        let ip = Ipv4Addr::LOCALHOST;
+        let forwarder = TcpListener::bind((ip, 0)).await.unwrap();
+        let task = TcpListener::bind((ip, 0)).await.unwrap();
+        let host = forwarder.local_addr().unwrap().port();
+        let target = task.local_addr().unwrap().port();
+        let ports = [PublishedPort { host, target }];
+        assert!(probe_published_port(ip, &ports, host).await);
+        assert!(!probe_published_port(ip, &ports, target).await);
+        drop(task);
+        assert!(TcpStream::connect((ip, host)).await.is_ok());
+        assert!(!probe_published_port(ip, &ports, host).await);
     }
 }

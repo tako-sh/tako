@@ -62,31 +62,19 @@ impl TakoProxy {
             crate::native_services::PrivateRoute::Unavailable => {
                 return native::reject(session, 503).await;
             }
-            crate::native_services::PrivateRoute::Local(app) => {
+            #[cfg(target_os = "linux")]
+            crate::native_services::PrivateRoute::Remote(relay) => {
+                // Proxy-owned handlers run on the server hosting the service.
                 ctx.private_request = true;
                 native::strip_credentials(session.req_header_mut());
-                Some(app.to_string())
-            }
-            crate::native_services::PrivateRoute::Remote { app, address } => {
-                // App invocations are signed for one destination server. Ordinary
-                // private HTTP may route through another server; proofs may not.
-                if session.req_header().uri.path() == tako_core::network::NETWORK_HTTP_PATH {
-                    return native::reject(session, 403).await;
-                }
-                ctx.private_request = true;
-                ctx.native_remote = Some(address);
-                native::strip_credentials(session.req_header_mut());
-                let peer = native::socket_addresses(session).1;
-                if let Some(peer) = peer {
-                    if !self.ip_tracker.try_acquire(peer) {
-                        return native::reject(session, 429).await;
-                    }
-                    ctx.client_ip = Some(peer);
-                }
-                ctx.observation.set_app_route(&app.to_string(), None);
+                ctx.relay_peer = Some(relay.peer());
                 ctx.observation.set_handler("network", "remote_service");
-                ctx.start_request_metrics(&app.to_string(), self.metrics_enabled());
                 return Ok(false);
+            }
+            crate::native_services::PrivateRoute::Local(target) => {
+                ctx.private_request = true;
+                native::strip_credentials(session.req_header_mut());
+                Some(target)
             }
         };
         let path = session.req_header().uri.path();
@@ -98,9 +86,9 @@ impl TakoProxy {
 
         let route_lookup_started_at = Instant::now();
         let route_match = private_app
-            .map(|app| crate::routing::SelectedRoute {
-                app: app.into(),
-                service: None,
+            .map(|target| crate::routing::SelectedRoute {
+                app: target.app().as_str().into(),
+                service: target.service().map(Arc::from),
                 path: None,
                 source_ip: tako_core::SourceIpMode::Direct,
             })
@@ -335,7 +323,7 @@ impl TakoProxy {
         }
 
         let backend = match self
-            .resolve_service_backend(&app_name, route_match.service.as_deref())
+            .resolve_service_backend(&app_name, ctx.compose_service.as_deref())
             .await
         {
             BackendResolution::Ready {

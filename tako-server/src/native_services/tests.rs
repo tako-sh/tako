@@ -3,6 +3,13 @@ use tako_network::{
     Approval, DeviceKind, LocalDeviceKeys, NetworkDescriptor, Permissions, ServerInfo, WgChallenge,
 };
 
+#[cfg(target_os = "linux")]
+impl ServiceDirectory {
+    pub(crate) fn set_fixture_address(&mut self, address: Ipv6Addr) {
+        self.view.as_mut().unwrap().address = address;
+    }
+}
+
 #[test]
 fn invocations_require_server_attestation_and_bind_target_body_and_nonce() {
     use crate::native_invocation::{ReplayGuard, SignedInvocation};
@@ -102,7 +109,7 @@ fn invocations_require_server_attestation_and_bind_target_body_and_nonce() {
     assert!(call.verify(&key, 41).is_err());
 }
 
-pub(super) fn fixture() -> (RegistrySnapshot, LocalDeviceKeys, ServiceDirectory) {
+pub(crate) fn fixture() -> (RegistrySnapshot, LocalDeviceKeys, ServiceDirectory) {
     let keys = LocalDeviceKeys::generate().unwrap();
     let network = NetworkId::random().unwrap();
     let id = keys.device_id(&network, DeviceKind::Server).unwrap();
@@ -189,9 +196,10 @@ fn private_host_requires_actual_destination_and_peer_even_for_local_app() {
             PrivateRoute::Forbidden
         );
     }
+    let api = "api/prod".parse().unwrap();
     assert_eq!(
-        directory.route_relay(&host, 10),
-        PrivateRoute::Local("api/prod".parse().unwrap())
+        directory.destination(&api, None, 10).map(IpAddr::V6),
+        Some(wg)
     );
     assert_eq!(
         directory.route("a.b.unknown.tako", wg, wg, 10),
@@ -201,16 +209,8 @@ fn private_host_requires_actual_destination_and_peer_even_for_local_app() {
         directory.route("example.com", wg, wg, 10),
         PrivateRoute::Public
     );
-    assert_eq!(
-        directory.route_relay("example.com", 10),
-        PrivateRoute::Forbidden
-    );
-    assert_eq!(
-        directory.route_relay("api.prod.tako.internal", 10),
-        PrivateRoute::Forbidden
-    );
     directory.clear();
-    assert_eq!(directory.route_relay(&host, 10), PrivateRoute::Forbidden);
+    assert_eq!(directory.destination(&api, None, 10), None);
 }
 
 #[test]
@@ -353,7 +353,8 @@ fn compose_may_relay_but_wireguard_requests_cannot_loop() {
     };
     member = registry.approve(verified, approval).unwrap();
     registry.members.push(member);
-    let remote = lease(&registry, &remote_keys, &["api/prod"], 10);
+    let sql = "data/prod/postgres:5432";
+    let remote = lease(&registry, &remote_keys, &["api/prod", sql], 10);
     directory.replace(&registry, &[remote], 10).unwrap();
     let host = "api.prod.tako".to_string();
     let local_ip = IpAddr::V6(registry.network.id.address(&keys.wg_public_key().unwrap()));
@@ -361,16 +362,19 @@ fn compose_may_relay_but_wireguard_requests_cannot_loop() {
         .network
         .id
         .address(&remote_keys.wg_public_key().unwrap());
+    let target = sql.parse().unwrap();
+    assert_eq!(directory.destination(&target, None, 10), Some(remote_ip));
+    assert_eq!(
+        directory.destination(&target, Some(IpAddr::V6(remote_ip)), 10),
+        None
+    );
     assert_eq!(
         directory.route(&host, local_ip, IpAddr::V6(remote_ip), 10),
         PrivateRoute::Unavailable
     );
     assert_eq!(
-        directory.route_relay(&host, 10),
-        PrivateRoute::Remote {
-            app: "api/prod".parse().unwrap(),
-            address: remote_ip
-        }
+        directory.destination(&"api/prod".parse().unwrap(), None, 10),
+        Some(remote_ip)
     );
 }
 

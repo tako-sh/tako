@@ -108,14 +108,21 @@ fn authoritative(
     let question = &query.queries[0];
     let host = question.name().to_ascii();
     let scope = classify_host(&host);
-    if scope == ServiceHost::Public {
+    let hostname = host.trim_end_matches('.').to_ascii_lowercase();
+    let internal = hostname == "internal" || hostname.ends_with(".internal");
+    if !internal && scope == ServiceHost::Public {
         return None;
     }
-    let zone = format!("{PRIVATE_DOMAIN}.");
-    let hostname = format!("{}.", host.trim_end_matches('.').to_ascii_lowercase());
-    if hostname != zone && !hostname.ends_with(&format!(".{zone}")) {
-        return Some(response(query, ResponseCode::Refused));
-    }
+    let zone = match view {
+        DnsView::Native if !internal => format!("{PRIVATE_DOMAIN}."),
+        DnsView::Compose { .. } if internal => "internal.".into(),
+        DnsView::Compose { .. } => return Some(response(query, ResponseCode::NXDomain)),
+        _ => return Some(response(query, ResponseCode::Refused)),
+    };
+    let scoped = match view {
+        DnsView::Compose { gateway, .. } => directory.scoped_address(*gateway, &hostname, now),
+        _ => None,
+    };
     let mut answer = response(query, ResponseCode::NoError);
     answer.metadata.authoritative = true;
     if question.query_class() != DNSClass::IN {
@@ -127,11 +134,13 @@ fn authoritative(
         (ServiceHost::Server(label), DnsView::Native) => directory.server_address(label, now),
         _ => None,
     };
-    let placements = match scope {
-        ServiceHost::App(ref app) => directory.placements(app, now),
-        _ => Vec::new(),
+    let (address, placements) = match (view, scope) {
+        (DnsView::Native, ServiceHost::App(ref app)) => (None, directory.placements(app, now)),
+        _ => scoped
+            .map(|(ip, placements)| (Some(ip), placements))
+            .unwrap_or_default(),
     };
-    if placements.is_empty() && server.is_none() && hostname != zone {
+    if placements.is_empty() && server.is_none() && hostname != zone.trim_end_matches('.') {
         answer.metadata.response_code = ResponseCode::NXDomain;
     }
     if let (Some(address), RecordType::AAAA) = (server, question.query_type()) {
@@ -151,12 +160,12 @@ fn authoritative(
                 ));
             }
         }
-        (DnsView::Compose { gateway, .. }, RecordType::A) if !placements.is_empty() => {
+        (DnsView::Compose { .. }, RecordType::A) if !placements.is_empty() => {
             let ttl = placements.iter().map(|p| p.ttl(now)).min().unwrap_or(0);
             answer.add_answer(Record::from_rdata(
                 question.name().clone(),
                 ttl,
-                RData::A(A(*gateway)),
+                RData::A(A(address.expect("scoped placement"))),
             ));
         }
         _ => {}
@@ -258,7 +267,7 @@ async fn answer(
 }
 
 /// Only the OCI runtime namespace relay can reach this listener. Its one-query
-/// envelope carries a transport byte followed by ordinary DNS-over-TCP framing.
+/// envelope carries the trusted bridge slot and transport byte followed by ordinary DNS-over-TCP framing.
 #[cfg(target_os = "linux")]
 pub async fn serve_compose_dns(
     directory: Arc<RwLock<ServiceDirectory>>,
@@ -285,7 +294,7 @@ pub async fn serve_compose_dns(
         }
         Ok(DnsView::Compose { gateway, upstreams })
     };
-    // A host may have only a loopback stub. Keep authoritative .tako answers
+    // A host may have only a loopback stub. Keep authoritative .internal answers
     // available while public queries return SERVFAIL and we retry discovery.
     let mut view = read_view()?;
     let needs_upstreams =
@@ -316,9 +325,17 @@ pub async fn serve_compose_dns(
             result = listener.accept(), if jobs.len() < CONNECTIONS => {
                 let (mut stream, _) = result?;
                 if !stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) { continue; }
-                let (directory, view) = (directory.clone(), view.clone());
+                let (directory, mut view) = (directory.clone(), view.clone());
                 jobs.spawn(async move {
                     let _ = tokio::time::timeout(TIMEOUT, async {
+                        let slot = stream.read_u8().await?;
+                        if !(1..=254).contains(&slot) {
+                            return Err(io::Error::other("invalid DNS subnet"))
+                        }
+                        if let DnsView::Compose { gateway, .. } = &mut view {
+                            let [a, b, _, _] = gateway.octets();
+                            *gateway = Ipv4Addr::new(a, b, slot, 1);
+                        }
                         let udp = match stream.read_u8().await? {
                             0 => false, 1 => true,
                             _ => return Err(io::Error::other("invalid DNS transport")),

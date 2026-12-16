@@ -1,12 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use tako_network::{AppEnv, services::MAX_SERVICES};
+use tako_network::{ServiceTarget, services::MAX_SERVICES};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalServices {
     pub observed_at: u64,
-    pub apps: BTreeSet<AppEnv>,
+    pub apps: BTreeSet<ServiceTarget>,
 }
 
 impl LocalServices {

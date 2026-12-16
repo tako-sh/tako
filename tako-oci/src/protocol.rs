@@ -8,9 +8,8 @@ use tokio::{
 
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Request {
-    // Controllers that only understand RuntimeBackend cannot publish
-    // installations. The installer must restart them before handover.
-    CheckRuntime,
+    // Require a controller that can check readiness inside the task network.
+    CheckRuntimeWithTcp,
     Create(Box<crate::service::Service>),
     Start(String),
     Wait(String),
@@ -18,6 +17,10 @@ pub(crate) enum Request {
     Terminate(String),
     Remove(String),
     Inspect(String),
+    ProbeTcp {
+        id: String,
+        host_port: u16,
+    },
     List(Vec<String>),
     Import(PathBuf, String),
     Pull(String, Option<String>),
@@ -118,11 +121,13 @@ mod tests {
 }
 
 #[test]
-fn installer_probe_rejects_controllers_without_install_support() {
+fn installer_probe_requires_task_tcp_probes() {
     // The installer uses the same check on upgrade and rollback.
     assert_ne!(
-        serde_json::to_value(Request::CheckRuntime).unwrap(),
+        serde_json::to_value(Request::CheckRuntimeWithTcp).unwrap(),
         "RuntimeBackend"
     );
-    assert!(serde_json::from_str::<Request>(r#""RuntimeBackend""#).is_err());
+    for old in [r#""RuntimeBackend""#, r#""CheckRuntime""#] {
+        assert!(serde_json::from_str::<Request>(old).is_err());
+    }
 }

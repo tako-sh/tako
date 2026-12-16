@@ -309,6 +309,7 @@ pub(super) fn expand_status_by_running_builds(
             service_status: status.service_status.clone(),
             server_version: status.server_version.clone(),
             app_status: Some(AppStatus {
+                service_urls: Default::default(),
                 kind: app_status.kind,
                 applications: app_status.applications.clone(),
                 replica_overrides: app_status.replica_overrides.clone(),

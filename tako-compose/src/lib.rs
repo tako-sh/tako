@@ -675,9 +675,14 @@ impl ComposeRuntime {
         Ok(model)
     }
 
-    /// HTTP apps own a backend pool. SDK workers, plain services and jobs do not.
+    /// HTTP apps and private TCP services each own a backend pool.
     pub fn is_ingress(&self, service: &str) -> bool {
         self.config.is_http(service)
+            || self
+                .config
+                .services
+                .get(service)
+                .is_some_and(|s| s.tcp_port.is_some())
     }
 
     pub fn ingress_count(&self, replicas: &BTreeMap<String, u32>) -> u32 {
@@ -897,24 +902,23 @@ impl ComposeRuntime {
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{}-{service}", self.project));
             if self.is_ingress(service) {
-                let mut inspect = docker_command();
-                inspect.args([
-                    "image",
-                    "inspect",
-                    "--format",
-                    "{{json (index .Config \"ExposedPorts\")}}",
-                    &image,
-                ]);
-                let output = engine_output(inspect, Duration::from_secs(30)).await?;
-                let exposed: Value =
-                    serde_json::from_slice(&output).map_err(|_| "Invalid image port metadata")?;
-                ports.insert(
-                    service.clone(),
-                    (
-                        0,
-                        http_port(service, definition, &exposed, self.config.is_sdk(service))?,
-                    ),
-                );
+                let settings = &self.config.services[service];
+                let exposed = if settings.is_http() {
+                    let mut inspect = docker_command();
+                    inspect.args([
+                        "image",
+                        "inspect",
+                        "--format",
+                        r#"{{json (index .Config "ExposedPorts")}}"#,
+                        &image,
+                    ]);
+                    let output = engine_output(inspect, Duration::from_secs(30)).await?;
+                    serde_json::from_slice(&output).map_err(|_| "Invalid image port metadata")?
+                } else {
+                    Value::Null
+                };
+                let port = config::service_port(settings, service, definition, &exposed)?;
+                ports.insert(service.clone(), (0, port));
             }
             images.insert(service.clone(), image);
         }

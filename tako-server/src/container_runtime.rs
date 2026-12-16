@@ -41,7 +41,7 @@ pub(crate) async fn ensure_release_image(
     }
     let data = crate::release::app_runtime_data_paths(data_dir, app);
     let path = data.app.to_string_lossy();
-    if let Some(network) = crate::compose_runtime::NATIVE_NETWORK.get() {
+    if let Some(network) = crate::compose_runtime::native_network(app)? {
         network.ensure_standalone(&path).await?;
     }
     let root = crate::release::app_release_root(data_dir, app, version);
@@ -256,7 +256,12 @@ fn single_service(
         options,
         env,
         socket_dir,
-        crate::compose_runtime::NATIVE_NETWORK.get(),
+        crate::compose_runtime::native_network(
+            env.get(tako_core::instance_env::TAKO_APP_NAME_ENV)
+                .map(String::as_str)
+                .unwrap_or_default(),
+        )?
+        .as_ref(),
         tako_spawn::APP_DATA_UMASK,
     )?;
     service.installation = install.map(|key| tako_oci::service::Installation::Prepared {

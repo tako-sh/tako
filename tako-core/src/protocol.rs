@@ -1425,6 +1425,9 @@ impl From<crate::SocketError> for Response {
 /// App status information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppStatus {
+    /// Private URLs in the caller's deployment environment.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub service_urls: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub kind: ApplicationKind,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -119,7 +119,9 @@ fn firewall(state: &State) -> Result<String> {
                 "{from} udp sport 53 ct state established ct direction reply accept"
             ));
             if p.kind == Kind::Server {
-                rules.push(format!("{from} tcp dport {{ 9847, 9848, 9850 }} accept"));
+                rules.push(format!(
+                    "{from} tcp dport {{ 9847, 9848, 9849, 9850 }} accept"
+                ));
             }
             if p.ssh_public_key.is_some() {
                 rules.push(format!("{from} tcp dport {} accept", config.ssh_port));
@@ -136,7 +138,10 @@ fn firewall(state: &State) -> Result<String> {
         forward.push(format!("iifname \"{dev}\" drop"));
         forward.push(format!("oifname \"{dev}\" drop"));
     }
-    rules.extend(["tcp dport { 9847, 9848, 9850 } drop".into(), "}".into()]);
+    rules.extend([
+        "tcp dport { 9847, 9848, 9849, 9850 } drop".into(),
+        "}".into(),
+    ]);
     rules.extend(forward);
     rules.push("}\nchain output { type filter hook output priority -10; policy accept;".into());
     for id in state.networks.keys() {

@@ -153,11 +153,11 @@ impl ComposeRuntime {
             }
             let id = image["Id"].as_str().ok_or("Prepared image has no ID")?;
             if runtime.is_ingress(name) {
-                let port = crate::http_port(
+                let port = crate::config::service_port(
+                    &runtime.config.services[name],
                     name,
                     service,
                     &image["Config"]["ExposedPorts"],
-                    runtime.config.is_sdk(name),
                 )?;
                 runtime.ingress_ports.insert(name.clone(), port);
             }

@@ -284,6 +284,10 @@ impl ServerState {
             .prepare_sdk_socket(app_name)
             .map_err(StateStoreError::InvalidData)?;
         worker_env.insert(
+            tako_core::instance_env::TAKO_APP_NAME_ENV.into(),
+            app_name.into(),
+        );
+        worker_env.insert(
             tako_core::container::TAKO_RELEASE_ROLE.into(),
             "worker".into(),
         );

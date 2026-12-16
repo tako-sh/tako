@@ -548,7 +548,6 @@ async fn run_async(
         preflight_preset_ref.clone(),
         preflight_runtime_adapter,
         service_images,
-        server_names.len(),
         build_groups.clone(),
         deploy_task_tree.clone(),
         description.map(str::to_owned),

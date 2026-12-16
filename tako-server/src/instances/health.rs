@@ -323,12 +323,16 @@ async fn probe_instance_health(
     health_path: &str,
     probe_timeout: Duration,
 ) -> Result<(), HealthProbeFailure> {
-    if let Some(healthy) = instance.compose_healthy().await {
+    if let Some(healthy) = instance.container_healthy(probe_timeout).await {
         return if healthy {
             Ok(())
         } else {
             Err(HealthProbeFailure::new(
-                "compose_unhealthy",
+                if instance.compose_container_id().is_some() {
+                    "compose_unhealthy"
+                } else {
+                    "tcp_unhealthy"
+                },
                 "Container health or service connection check failed",
             ))
         };

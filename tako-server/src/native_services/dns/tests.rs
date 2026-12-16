@@ -109,25 +109,26 @@ fn native_dns_answers_uniquely_named_servers_only() {
 }
 
 #[test]
-fn compose_dns_returns_only_gateway_a_and_never_external_fallback_for_private_names() {
+fn compose_dns_returns_service_addresses_without_external_fallback() {
     let (registry, keys, mut directory) = fixture();
     directory
         .replace(&registry, &[lease(&registry, &keys, &["api/prod"], 10)], 10)
         .unwrap();
+    allocate(&mut directory);
     let view = DnsView::Compose {
         gateway: "10.70.80.1".parse().unwrap(),
         upstreams: vec![],
     };
-    let host = "api.prod.tako".to_string();
+    let host = "api.internal".to_string();
     let response = authoritative(&query(&host, RecordType::A), &directory, &view, 10).unwrap();
     assert_eq!(
         response.answers[0].data,
-        RData::A(A("10.70.80.1".parse().unwrap()))
+        RData::A(A("10.70.80.128".parse().unwrap()))
     );
     let response = authoritative(&query(&host, RecordType::AAAA), &directory, &view, 10).unwrap();
     assert_eq!(response.metadata.response_code, ResponseCode::NoError);
     assert!(response.answers.is_empty());
-    let missing = "missing.prod.tako".to_string();
+    let missing = "missing.internal".to_string();
     assert_eq!(
         authoritative(&query(&missing, RecordType::A), &directory, &view, 10)
             .unwrap()
@@ -330,6 +331,7 @@ async fn compose_relay_answers_both_transports_and_withdraws_stale_placements() 
         )
         .unwrap();
     let temp = tempfile::tempdir().unwrap();
+    allocate(&mut directory);
     let path = temp.path().join("relay.sock");
     let (shutdown, shutdown_rx) = watch::channel(false);
     let directory = Arc::new(RwLock::new(directory));
@@ -340,10 +342,10 @@ async fn compose_relay_answers_both_transports_and_withdraws_stale_placements() 
         async move { serve_compose_dns(directory, &path, gateway, Vec::new, shutdown_rx).await }
     });
     for (transport, name, expected) in [
-        (0, "api.prod.tako", ResponseCode::NoError),
-        (1, "api.prod.tako", ResponseCode::NoError),
+        (0, "api.internal", ResponseCode::NoError),
+        (1, "api.internal", ResponseCode::NoError),
         (1, "example.org", ResponseCode::ServFail),
-        (1, "api.prod.tako", ResponseCode::NXDomain),
+        (1, "api.internal", ResponseCode::NXDomain),
     ] {
         let request = query(name, RecordType::A).to_vec().unwrap();
         if expected == ResponseCode::NXDomain {
@@ -363,6 +365,7 @@ async fn compose_relay_answers_both_transports_and_withdraws_stale_placements() 
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        stream.write_u8(80).await.unwrap();
         stream.write_u8(transport).await.unwrap();
         stream.write_u16(request.len() as u16).await.unwrap();
         stream.write_all(&request).await.unwrap();
@@ -372,7 +375,10 @@ async fn compose_relay_answers_both_transports_and_withdraws_stale_placements() 
         let response = Message::from_vec(&reply).unwrap();
         assert_eq!(response.metadata.response_code, expected);
         if expected == ResponseCode::NoError {
-            assert_eq!(response.answers[0].data, RData::A(A(gateway)));
+            assert_eq!(
+                response.answers[0].data,
+                RData::A(A("10.70.80.128".parse().unwrap()))
+            );
         } else {
             assert!(response.answers.is_empty());
         }
@@ -419,4 +425,119 @@ async fn compose_relay_retries_missing_upstreams_without_rebinding() {
     }
     shutdown.send(true).unwrap();
     task.await.unwrap().unwrap();
+}
+
+fn allocate(directory: &mut ServiceDirectory) {
+    let dir = crate::isolation::fixture::private_tempdir();
+    let files = tako_network::node_config::protected::Directory::open(dir.path(), true).unwrap();
+    files
+        .write(
+            "environment-slots.json",
+            br#"{"prod":80,"production":1,"staging":2}"#,
+        )
+        .unwrap();
+    directory.allocate_services(&files).unwrap();
+}
+
+#[test]
+fn same_port_in_two_environments_and_withdrawals_are_isolated() {
+    let (registry, keys, mut directory) = fixture();
+    let dir = crate::isolation::fixture::private_tempdir();
+    let files = tako_network::node_config::protected::Directory::open(dir.path(), true).unwrap();
+    files
+        .write("environment-slots.json", br#"{"production":1,"staging":2}"#)
+        .unwrap();
+    let prod = "10.70.1.1".parse().unwrap();
+    let staging = "10.70.2.1".parse().unwrap();
+    let db = "data/production/postgres:5432";
+    let test_db = "data/staging/postgres:5432";
+    let cache = "data/production/redis:6379";
+    directory
+        .replace(
+            &registry,
+            &[lease(
+                &registry,
+                &keys,
+                &[db, test_db, cache, "web/production"],
+                10,
+            )],
+            10,
+        )
+        .unwrap();
+    directory.allocate_services(&files).unwrap();
+    let addr = |d: &ServiceDirectory, gateway, name: &str, now| {
+        d.scoped_address(gateway, name, now).map(|(ip, _)| ip)
+    };
+    let db_ip = addr(&directory, prod, "postgres.internal", 10).unwrap();
+    let test_ip = addr(&directory, staging, "postgres.internal", 10).unwrap();
+    assert_eq!(db_ip.octets()[2], 1);
+    assert_eq!(test_ip.octets()[2], 2);
+    assert_eq!(
+        addr(&directory, prod, "postgres.data.internal", 10),
+        Some(db_ip)
+    );
+    assert!(addr(&directory, prod, "web.internal", 10).is_some());
+    assert!(addr(&directory, staging, "web.internal", 10).is_none());
+    assert!(addr(&directory, staging, "redis.internal", 10).is_none());
+    assert!(addr(&directory, prod, "redis.internal", 10).is_some());
+    directory
+        .replace(
+            &registry,
+            &[lease(
+                &registry,
+                &keys,
+                &[db, cache, "other/staging/db:5432"],
+                11,
+            )],
+            11,
+        )
+        .unwrap();
+    directory.allocate_services(&files).unwrap();
+    assert_eq!(addr(&directory, prod, "postgres.internal", 11), Some(db_ip));
+    assert_eq!(addr(&directory, staging, "postgres.internal", 11), None);
+    assert_ne!(
+        addr(&directory, staging, "db.internal", 11).unwrap(),
+        test_ip
+    );
+    assert!(
+        directory
+            .destination(&test_db.parse().unwrap(), None, 11)
+            .is_none()
+    );
+}
+
+#[test]
+fn ambiguous_short_names_require_the_compose_app_name() {
+    let (registry, keys, mut directory) = fixture();
+    directory
+        .replace(
+            &registry,
+            &[lease(
+                &registry,
+                &keys,
+                &[
+                    "data/production/postgres:5432",
+                    "metrics/production/postgres:5432",
+                ],
+                10,
+            )],
+            10,
+        )
+        .unwrap();
+    allocate(&mut directory);
+    let gateway = "10.70.1.1".parse().unwrap();
+    let lookup = |name| {
+        directory
+            .scoped_address(gateway, name, 10)
+            .map(|(ip, _)| ip)
+    };
+    assert_eq!(lookup("postgres.internal"), None);
+    assert_ne!(
+        lookup("postgres.data.internal").unwrap(),
+        lookup("postgres.metrics.internal").unwrap()
+    );
+    assert_eq!(
+        directory.hostname(&"data/production/postgres:5432".parse().unwrap(), 10),
+        "postgres.data.internal"
+    );
 }

@@ -4,7 +4,7 @@ use crate::native_services::{LocalServices, ServiceDirectory, ServiceSnapshot};
 use parking_lot::{Mutex, RwLock};
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 use tako_network::{
-    AppEnv, LocalDeviceKeys, MemberKind, NodeConfig, RegistrySnapshot,
+    LocalDeviceKeys, MemberKind, NodeConfig, RegistrySnapshot, ServiceTarget,
     node_config::protected::Directory,
     registry_store::MAX_REGISTRY_BYTES,
     services::{MAX_LEASE_BYTES, RENEW_SECONDS, ServiceLease},
@@ -57,6 +57,12 @@ impl Shared {
             self.files.write(SNAPSHOT_FILE, b"null\n")?;
             return Err(AgentError::Invalid("invalid service snapshot"));
         }
+        if let Err(error) = view.allocate_services(&self.files) {
+            view.clear();
+            self.files.write(SNAPSHOT_FILE, b"null\n")?;
+            tracing::warn!(%error, "Private service allocation failed");
+            return Err(AgentError::Invalid("private service allocation failed"));
+        }
         if let Err(error) = self.files.write(SNAPSHOT_FILE, &bytes) {
             view.clear();
             return Err(error.into());
@@ -93,7 +99,7 @@ impl Publisher {
         };
         Ok(Self { files, previous })
     }
-    fn local_apps(&self, now: u64) -> BTreeSet<AppEnv> {
+    fn local_apps(&self, now: u64) -> BTreeSet<ServiceTarget> {
         let value = self
             .files
             .read(LOCAL_FILE, MAX_LEASE_BYTES)
@@ -109,7 +115,7 @@ impl Publisher {
         &mut self,
         config: &NodeConfig,
         keys: &LocalDeviceKeys,
-        apps: &BTreeSet<AppEnv>,
+        apps: &BTreeSet<ServiceTarget>,
         now: u64,
     ) -> Result<()> {
         let changed = self

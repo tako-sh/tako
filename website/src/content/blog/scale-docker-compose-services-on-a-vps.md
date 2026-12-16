@@ -180,7 +180,7 @@ The production limits are explicit:
 | Other services      | 0–128                   |
 | Required dependency | At least one            |
 
-An independent worker can therefore be paused with `tako scale 0 --service worker --env production`. Redis cannot be reduced to zero in this example because the worker declares it as a required dependency. HTTP scale-to-zero and automatic cold starts are unsupported for Compose. Production Compose deployments target one server.
+An independent worker can therefore be paused with `tako scale 0 --service worker --env production`. Redis cannot be reduced to zero in this example because the worker declares it as a required dependency. HTTP scale-to-zero and automatic cold starts are unsupported for Compose. When you deploy to several servers, each runs the full stack with independent volumes.
 
 Scaling follows the same durable commit and recovery boundary as deployment. If readiness or the scale commit fails, Tako restores the preceding containers and count while retaining the previous override. If recovery itself fails, it reports an application error; inspect status and logs instead of assuming the requested count took effect. The [Compose operations implementation](https://github.com/tako-sh/tako/blob/master/tako-server/src/operations/compose.rs) handles that boundary.
 

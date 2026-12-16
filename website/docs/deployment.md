@@ -184,7 +184,7 @@ For a Compose group, use `--service-image "api=$API_REF"` and repeat the flag fo
 
 ## Compose Releases
 
-[Docker Compose](/docker-compose/) deployments prepare images and update only changed services. Each stateless `x-tako` app uses readiness checks, traffic switching, and draining while unchanged dependencies keep running. Stateful services and workers default to stop-first updates. Compose supports one server, any number of `x-tako` apps with their own routes, and persistent named volumes; rollback restores containers and configuration, not database contents.
+[Docker Compose](/docker-compose/) deployments prepare images and update only changed services. Each stateless `x-tako` app uses readiness checks, traffic switching, and draining while unchanged dependencies keep running. Stateful services and workers default to stop-first updates. Every target runs the full Compose project with independent named volumes. Rollback restores containers and configuration. Database recovery requires separate backups.
 
 ## Container Releases
 

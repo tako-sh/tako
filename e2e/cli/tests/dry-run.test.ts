@@ -349,15 +349,15 @@ function findCharInRow(term: TakoTerminal, row: number, char: string): number | 
 }
 
 describe("container and Compose deployment plans", () => {
-  test("plans a Compose stack without a native runtime", async () => {
-    await setupProject({ servers: { prod: { host: "10.0.0.1" } } });
+  test("plans the whole Compose stack on both targets", async () => {
+    await setupProject({ servers: { east: { host: "10.0.0.1" }, west: { host: "10.0.0.2" } } });
     await writeFile(
       join(tempDir, "tako.toml"),
       `name = "compose-app"
 [compose]
 file = "compose.yaml"
 [envs.production]
-servers = ["prod"]
+servers = ["east", "west"]
 `,
     );
     await writeFile(
@@ -370,7 +370,46 @@ servers = ["prod"]
     });
     expect(exitCode).toBe(0);
     expect(screen).toContain("compose-app");
+    expect(screen).toContain("east");
+    expect(screen).toContain("west");
   });
+
+  for (const [label, settings] of [
+    ["Compose", '[compose]\nfile = "compose.yaml"'],
+    [
+      "an image",
+      'image = "redis:7"\n[container_options]\nsdk = false\nport = 6379\ntcp_port = 6379',
+    ],
+  ] as const) {
+    test(`plans a private TCP deployment from ${label} without an HTTP route`, async () => {
+      await setupProject({ servers: { prod: { host: "10.0.0.1" } } });
+      await writeFile(
+        join(tempDir, "tako.toml"),
+        `name = "data"
+${settings}
+[envs.production]
+servers = ["prod"]
+`,
+      );
+      await writeFile(
+        join(tempDir, "compose.yaml"),
+        `services:
+  postgres:
+    image: postgres:17
+    x-tako: { tcp_port: 5432 }
+  redis:
+    image: redis:7
+    x-tako: { tcp_port: 6379 }
+`,
+      );
+      const { exitCode, screen } = await run(["--dry-run", "deploy"], {
+        cwd: tempDir,
+        env: { HOME: tempDir, TAKO_HOME: takoHome },
+      });
+      expect(exitCode).toBe(0);
+      expect(screen).toContain("data");
+    });
+  }
 
   test("plans an existing image with ordinary HTTP health", async () => {
     await setupProject({ servers: { prod: { host: "10.0.0.1" } } });

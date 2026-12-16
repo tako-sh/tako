@@ -24,6 +24,9 @@ pub struct ComposeServiceConfig {
     /// The service is an HTTP app even without routes (a private backend).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub http: bool,
+    /// A private TCP listener. This is also the container port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_port: Option<u16>,
     /// The image runs a Tako SDK and receives the Tako runtime.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sdk: bool,
@@ -35,6 +38,8 @@ pub struct ComposeServiceConfig {
 pub enum ComposeServiceKind {
     /// Routes in any environment, or `http: true`: an app with a backend pool.
     Http,
+    /// A private service reachable only through the environment network.
+    Tcp,
     /// `sdk: true` without routes or `http`: an SDK worker or job.
     Worker,
 }
@@ -51,7 +56,9 @@ impl ComposeServiceConfig {
     }
 
     pub fn kind(&self) -> ComposeServiceKind {
-        if self.is_http() {
+        if self.tcp_port.is_some() {
+            ComposeServiceKind::Tcp
+        } else if self.is_http() {
             ComposeServiceKind::Http
         } else {
             ComposeServiceKind::Worker
@@ -98,9 +105,25 @@ impl ComposeConfig {
             {
                 return Err("Invalid Compose service name".into());
             }
-            if !config.is_http() && !config.sdk {
+            if let Some(port) = config.tcp_port {
+                if port == 0 || config.sdk || config.is_http() {
+                    return Err(format!(
+                        "Compose service '{service}': tcp_port requires a nonzero port and excludes HTTP, routes and SDK"
+                    ));
+                }
+                if service.len() > 63
+                    || !service.as_bytes()[0].is_ascii_alphanumeric()
+                    || !service
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
+                {
+                    return Err(format!(
+                        "Compose service '{service}': use a lowercase DNS label for private TCP"
+                    ));
+                }
+            } else if !config.is_http() && !config.sdk {
                 return Err(format!(
-                    "Compose service '{service}': x-tako needs routes, `http: true` or `sdk: true`"
+                    "Compose service '{service}': x-tako needs routes, `http: true`, `tcp_port` or `sdk: true`"
                 ));
             }
             for (env, settings) in &config.envs {

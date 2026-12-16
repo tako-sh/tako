@@ -361,6 +361,131 @@ text_type!(DeviceName, |s: &str| !s.is_empty()
         .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)));
 text_type!(NetworkName, |s: &str| segment(s) && !s.contains('_'));
 text_type!(SshUser, |s: &str| segment(s) && s.len() <= 32);
+/// Signed discovery uses app/env for an ingress and app/env/service[:port]
+/// for a named service. A TCP port is part of the signature, never the DNS name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ServiceTarget {
+    app: AppEnv,
+    service: Option<String>,
+    tcp_port: Option<u16>,
+}
+
+impl From<AppEnv> for ServiceTarget {
+    fn from(app: AppEnv) -> Self {
+        Self {
+            app,
+            service: None,
+            tcp_port: None,
+        }
+    }
+}
+
+impl ServiceTarget {
+    pub fn tcp(app: &AppEnv, port: u16) -> Result<Self> {
+        Self::validate_tcp_port(port)?;
+        Ok(Self {
+            app: app.clone(),
+            service: None,
+            tcp_port: Some(port),
+        })
+    }
+
+    fn validate_tcp_port(port: u16) -> Result<()> {
+        if port == 0 {
+            return Err(invalid("private service", "invalid TCP port"));
+        }
+        Ok(())
+    }
+
+    pub fn named(app: &AppEnv, name: &str, tcp_port: Option<u16>) -> Result<Self> {
+        if crate::services::server_label(name).as_deref() != Some(name) {
+            return Err(invalid("private service", "invalid name"));
+        }
+        if let Some(port) = tcp_port {
+            Self::validate_tcp_port(port)?;
+        }
+        Ok(Self {
+            app: app.clone(),
+            service: Some(name.to_owned()),
+            tcp_port,
+        })
+    }
+
+    pub fn environment(&self) -> &str {
+        self.app.as_str().split_once('/').expect("validated app").1
+    }
+
+    pub fn hostname(&self, qualified: bool) -> String {
+        let app = self.app.as_str().split_once('/').expect("validated app").0;
+        match self.service() {
+            Some(name) if qualified => format!("{name}.{app}.internal"),
+            Some(name) => format!("{name}.internal"),
+            None => format!("{app}.internal"),
+        }
+    }
+
+    pub fn app(&self) -> &AppEnv {
+        &self.app
+    }
+    pub fn service(&self) -> Option<&str> {
+        self.service.as_deref()
+    }
+    pub fn tcp_port(&self) -> Option<u16> {
+        self.tcp_port
+    }
+}
+
+impl FromStr for ServiceTarget {
+    type Err = crate::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        let (identity, port) = match value.split_once(':') {
+            None => (value, None),
+            Some((name, raw)) => {
+                let port = raw
+                    .parse::<u16>()
+                    .map_err(|_| invalid("private service", "invalid port"))?;
+                if port.to_string() != raw {
+                    return Err(invalid("private service", "noncanonical port"));
+                }
+                (name, Some(port))
+            }
+        };
+        if let Ok(app) = identity.parse::<AppEnv>() {
+            return match port {
+                Some(port) => Self::tcp(&app, port),
+                None => Ok(app.into()),
+            };
+        }
+        let (app, name) = identity
+            .rsplit_once('/')
+            .ok_or_else(|| invalid("private service", "missing app"))?;
+        Self::named(&app.parse()?, name, port)
+    }
+}
+
+impl TryFrom<String> for ServiceTarget {
+    type Error = crate::Error;
+    fn try_from(value: String) -> Result<Self> {
+        value.parse()
+    }
+}
+
+impl From<ServiceTarget> for String {
+    fn from(target: ServiceTarget) -> String {
+        let mut value = target.app.to_string();
+        if let Some(service) = target.service {
+            value.push('/');
+            value.push_str(&service);
+        }
+        if let Some(port) = target.tcp_port {
+            value.push(':');
+            value.push_str(&port.to_string());
+        }
+        value
+    }
+}
+
 text_type!(AppEnv, |s: &str| s
     .split_once('/')
     .is_some_and(|(app, env)| segment(app) && segment(env)));

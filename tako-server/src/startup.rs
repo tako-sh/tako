@@ -106,7 +106,7 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .map(|_| tako_network::NodeConfig::load(&data_dir))
         .transpose()?;
     if let Some(config) = &native_config {
-        crate::compose_runtime::configure_native_network(&config.network.id)?;
+        crate::compose_runtime::configure_native_network(config, &data_dir)?;
     }
 
     let (_socket_server, socket_listener) = if standby {
@@ -250,12 +250,7 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if !standby {
         #[cfg(target_os = "linux")]
         if let Some(config) = &native_config {
-            crate::native_proxy::NativeProxy::start_relay(
-                &rt,
-                config,
-                &data_dir,
-                state.drain_flag(),
-            )?;
+            crate::native_proxy::NativeProxy::start_relay(&rt, config, &data_dir)?;
         }
         let server_id = native_config
             .as_ref()
@@ -264,6 +259,12 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             tracing::error!(%error, "Failed to open hosted databases");
         }
     }
+    let native_services = native_config
+        .as_ref()
+        .map(|config| {
+            crate::native_proxy::NativeProxy::start(&rt, state.clone(), config, state.drain_flag())
+        })
+        .transpose()?;
     if let Err(e) = rt.block_on(async {
         let _guard = state.management_lock.lock().await;
         crate::drain_observer::spawn(&rt, state.clone());
@@ -276,12 +277,6 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         tracing::error!("Failed to restore server state: {}", e);
         return Err(e.into());
     }
-    let native_services = native_config
-        .as_ref()
-        .map(|config| {
-            crate::native_proxy::NativeProxy::start(&rt, state.clone(), config, state.drain_flag())
-        })
-        .transpose()?;
 
     let cloudflare_ips = proxy::CloudflareIpRanges::default();
     tracing::info!(

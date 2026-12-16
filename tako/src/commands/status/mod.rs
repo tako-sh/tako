@@ -518,6 +518,7 @@ mod tests {
             service_status: "active".to_string(),
             server_version: Some("0.1.0".to_string()),
             app_status: Some(AppStatus {
+                service_urls: Default::default(),
                 kind: Default::default(),
                 applications: Vec::new(),
                 replica_overrides: Default::default(),
@@ -818,6 +819,7 @@ servers = ["second"]
             service_status: "active".to_string(),
             server_version: Some("0.1.0".to_string()),
             app_status: Some(AppStatus {
+                service_urls: Default::default(),
                 kind: Default::default(),
                 applications: Vec::new(),
                 replica_overrides: Default::default(),
@@ -867,6 +869,7 @@ servers = ["second"]
             service_status: "active".to_string(),
             server_version: Some("0.1.0".to_string()),
             app_status: Some(AppStatus {
+                service_urls: Default::default(),
                 kind: Default::default(),
                 applications: Vec::new(),
                 replica_overrides: Default::default(),

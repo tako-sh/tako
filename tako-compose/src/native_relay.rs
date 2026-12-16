@@ -30,6 +30,8 @@ fn rules(network: &NativeNetwork) -> String {
     let bridge = network.bridge();
     let subnet = network.subnet();
     let gateway = network.gateway();
+    let [a, b, slot, _] = gateway.octets();
+    let services = format!("{a}.{b}.{slot}.128/25");
     format!(
         r#"
 add table bridge {bridge}
@@ -49,7 +51,9 @@ table inet {bridge} {{
    # socket has the gateway address too, so accept the reverse direction.
    iifname "lo" ip saddr {gateway} ip daddr {gateway} udp sport 53 accept
    iifname "lo" ip saddr {gateway} ip daddr {gateway} tcp sport 53 accept
-   iifname "{bridge}" ip saddr {subnet} ip daddr {gateway} tcp dport {{ 53, 80 }} accept
+   iifname "{bridge}" ip saddr {subnet} ip daddr {gateway} tcp dport 53 accept
+   iifname "{bridge}" ip saddr {subnet} ip daddr {services} meta l4proto tcp accept
+   ip daddr {services} drop
    iifname "{bridge}" ip saddr {subnet} ip daddr {gateway} udp dport 53 accept
    ip daddr {gateway} drop
    iifname "{bridge}" drop
@@ -76,8 +80,9 @@ fn bind(gateway: Ipv4Addr, port: u16, kind: Type) -> io::Result<Socket> {
     Ok(socket)
 }
 
-async fn resolve(dir: &Path, query: &[u8], udp: bool) -> io::Result<Vec<u8>> {
+async fn resolve(dir: &Path, slot: u8, query: &[u8], udp: bool) -> io::Result<Vec<u8>> {
     let mut stream = UnixStream::connect(dir.join("compose-dns.sock")).await?;
+    stream.write_u8(slot).await?;
     stream.write_u8(u8::from(udp)).await?;
     stream.write_u16(query.len() as u16).await?;
     stream.write_all(query).await?;
@@ -86,19 +91,57 @@ async fn resolve(dir: &Path, query: &[u8], udp: bool) -> io::Result<Vec<u8>> {
     Ok(answer)
 }
 
-async fn tcp_dns(dir: &Path, mut client: TcpStream) -> io::Result<()> {
+async fn tcp_dns(dir: &Path, slot: u8, mut client: TcpStream) -> io::Result<()> {
     let len = client.read_u16().await? as usize;
     if len > MAX_QUERY {
         return Ok(());
     }
     let mut query = vec![0; len];
     client.read_exact(&mut query).await?;
-    let answer = resolve(dir, &query, false).await?;
+    let answer = resolve(dir, slot, &query, false).await?;
     client.write_u16(answer.len() as u16).await?;
     client.write_all(&answer).await
 }
 
-async fn serve(dir: &Path, http: TcpListener, dns: TcpListener, udp: UdpSocket) -> io::Result<()> {
+// The trusted relay supplies the signed target before copying the client
+// stream. HTTP Host headers and database payloads cannot change the target.
+async fn forward(mut client: TcpStream, path: &Path, target: &str) -> io::Result<()> {
+    let mut upstream = timeout(DNS_TIMEOUT, UnixStream::connect(path)).await??;
+    upstream.write_u16(target.len() as u16).await?;
+    upstream.write_all(target.as_bytes()).await?;
+    copy_bidirectional(&mut client, &mut upstream).await?;
+    Ok(())
+}
+
+async fn listen(
+    listener: TcpListener,
+    path: std::path::PathBuf,
+    target: String,
+    limit: Arc<tokio::sync::Semaphore>,
+) -> io::Result<()> {
+    let mut jobs = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(_) = jobs.join_next(), if !jobs.is_empty() => {}
+            accepted = listener.accept() => {
+                let (client, _) = accepted?;
+                let Ok(permit) = limit.clone().try_acquire_owned() else { continue };
+                let (target, path) = (target.clone(), path.clone());
+                jobs.spawn(async move {
+                    let _permit = permit;
+                    forward(client, &path, &target).await
+                });
+            }
+        }
+    }
+}
+
+async fn serve(dir: &Path, gateway: Ipv4Addr, dns: TcpListener, udp: UdpSocket) -> io::Result<()> {
+    let [a, b, slot, _] = gateway.octets();
+    let book = dir.join(format!("service-addresses-{slot}.json"));
+    let mut timer = tokio::time::interval(Duration::from_millis(500));
+    let mut listeners = JoinSet::new();
+    let limit = Arc::new(tokio::sync::Semaphore::new(MAX_JOBS));
     let udp = Arc::new(udp);
     let mut jobs = JoinSet::new();
     let mut packet = [0; MAX_QUERY + 1];
@@ -106,21 +149,35 @@ async fn serve(dir: &Path, http: TcpListener, dns: TcpListener, udp: UdpSocket) 
     loop {
         tokio::select! {
             Some(_) = jobs.join_next(), if !jobs.is_empty() => {}
-            accepted = http.accept() => {
-                let (mut client, _) = accepted?;
-                if jobs.len() >= MAX_JOBS { continue; }
-                let path = directory.join("compose-http.sock");
-                jobs.spawn(async move {
-                    let mut upstream = UnixStream::connect(path).await?;
-                    copy_bidirectional(&mut client, &mut upstream).await?;
-                    Ok::<_, io::Error>(())
-                });
+            Some(result) = listeners.join_next(), if !listeners.is_empty() => {
+                return result?;
+            }
+            _ = timer.tick() => {
+                // Slots are append-only. A revoked service has no live placement
+                // at the server even if a client retained the old address.
+                let data = match tokio::fs::read(&book).await {
+                    Ok(data) => data,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                let entries: Vec<(String, u16)> = serde_json::from_slice(&data)?;
+                if entries.len() > 127 {
+                    return Err(io::Error::other("too many service listeners"))
+                }
+                for (index, (target, port)) in entries.into_iter().enumerate().skip(listeners.len()) {
+                    if target.len() > 200 || port == 0 {
+                        return Err(io::Error::other("invalid private service"))
+                    }
+                    let ip = Ipv4Addr::new(a, b, slot, 128 + index as u8);
+                    let listener = TcpListener::from_std(bind(ip, port, Type::STREAM)?.into())?;
+                    listeners.spawn(listen(listener, dir.join("services.sock"), target, limit.clone()));
+                }
             }
             accepted = dns.accept() => {
                 let (client, _) = accepted?;
                 if jobs.len() >= MAX_JOBS { continue; }
                 let dir = directory.clone();
-                jobs.spawn(async move { timeout(DNS_TIMEOUT, tcp_dns(&dir, client)).await? });
+                jobs.spawn(async move { timeout(DNS_TIMEOUT, tcp_dns(&dir, slot, client)).await? });
             }
             received = udp.recv_from(&mut packet) => {
                 let (n, peer) = received?;
@@ -129,7 +186,7 @@ async fn serve(dir: &Path, http: TcpListener, dns: TcpListener, udp: UdpSocket) 
                 let dir = directory.clone();
                 let udp = udp.clone();
                 jobs.spawn(async move {
-                    let response = timeout(DNS_TIMEOUT, resolve(&dir, &query, true)).await??;
+                    let response = timeout(DNS_TIMEOUT, resolve(&dir, slot, &query, true)).await??;
                     udp.send_to(&response, peer).await?;
                     Ok(())
                 });
@@ -180,14 +237,32 @@ pub async fn run(args: &[String]) -> io::Result<()> {
     let gateway = network.gateway();
     let udp = UdpSocket::from_std(bind(gateway, 53, Type::DGRAM)?.into())?;
     let dns = TcpListener::from_std(bind(gateway, 53, Type::STREAM)?.into())?;
-    let http = TcpListener::from_std(bind(gateway, 80, Type::STREAM)?.into())?;
+    // Install only inside the verified runtime owner namespace. The local
+    // route lets the bridge answer ARP for its reserved service addresses.
+    let [a, b, slot, _] = gateway.octets();
+    let status = Command::new("ip")
+        .args([
+            "-4",
+            "route",
+            "replace",
+            "local",
+            &format!("{a}.{b}.{slot}.128/25"),
+            "dev",
+            "lo",
+            "table",
+            "local",
+        ])
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("failed to install private service route"));
+    }
     // Bind readiness only once all listeners are live. Losing the parent's
     // pipe drops every listener and outstanding job, including on a crash.
     let _ready = UnixDatagram::bind_addr(&address)?;
     let mut byte = [0];
     tokio::select! {
         result = parent.read(&mut byte) => result.map(|_| ()),
-        result = serve(Path::new(mode), http, dns, udp) => result,
+        result = serve(Path::new(mode), gateway, dns, udp) => result,
     }
 }
 

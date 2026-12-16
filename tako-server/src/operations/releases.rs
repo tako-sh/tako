@@ -38,7 +38,13 @@ impl crate::ServerState {
             Ok(manifest) => manifest,
             Err(error) => return Response::error(error),
         };
-        if routes.is_empty() && manifest.compose.is_none() {
+        if manifest.container_options.tcp_port.is_some() && !routes.is_empty() {
+            return Response::error("Private TCP services cannot have HTTP routes");
+        }
+        if routes.is_empty()
+            && manifest.compose.is_none()
+            && manifest.container_options.tcp_port.is_none()
+        {
             return Response::error("Deploy rejected: app must define at least one route");
         }
         if let Err(error) = self.validate_deploy_ssl_binding(&routes, &ssl).await {
@@ -521,7 +527,13 @@ impl crate::ServerState {
                 .map(|routing| routing.routes.clone())
                 .unwrap_or_else(|| self.routes.read().routes_for_app(app_name)),
         };
-        if routes.is_empty() && target.compose.is_none() {
+        if target.container_options.tcp_port.is_some() && !routes.is_empty() {
+            return Response::error("Private TCP services cannot have HTTP routes");
+        }
+        if routes.is_empty()
+            && target.compose.is_none()
+            && target.container_options.tcp_port.is_none()
+        {
             return Response::error(format!(
                 "Cannot rollback '{}': no routes are configured",
                 app_name

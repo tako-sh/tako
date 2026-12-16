@@ -162,7 +162,7 @@ pub(super) fn generate() -> Value {
             "type": "string",
             "description": "Prebuilt container image reference, such as `registry/name:tag`. `container`, `image`, and `[compose]` are mutually exclusive.",
         },
-        "compose": merge(compose, json!({ "description": "Docker Compose application group on one server. Services with x-tako are apps; other services are managed only by Compose." })),
+        "compose": merge(compose, json!({ "description": "Each target runs the full Compose group with independent volumes. Use x-tako to publish services." })),
         "container_options": merge(container_options, json!({ "description": "Runtime options for generated and explicit images." })),
         "release": {
             "type": "string",
@@ -237,7 +237,10 @@ pub(super) fn generate() -> Value {
         "properties": properties,
         "additionalProperties": false,
         "$defs": definitions,
-        "if": { "required": ["compose"] },
+        "if": { "anyOf": [
+            { "required": ["compose"] },
+            { "required": ["container_options"], "properties": { "container_options": { "required": ["tcp_port"] } } }
+        ] },
         "then": { "properties": { "envs": { "additionalProperties": { "not": { "anyOf": [{ "required": ["route"] }, { "required": ["routes"] }] } } } } },
         "else": { "properties": { "envs": { "properties": { "development": {} }, "additionalProperties": { "anyOf": [{ "required": ["route"] }, { "required": ["routes"] }] } } } },
     });

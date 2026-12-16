@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tako_network::services::{MAX_LEASE_SECONDS, ServiceHost, ServiceLease, classify_host};
-use tako_network::{AppEnv, DeviceId, MemberKind, NetworkId, RegistrySnapshot};
+use tako_network::{AppEnv, DeviceId, MemberKind, NetworkId, RegistrySnapshot, ServiceTarget};
 
 const MAX_SERVERS: usize = 256;
 
@@ -44,8 +44,9 @@ pub enum PrivateRoute {
     Public,
     Forbidden,
     Unavailable,
-    Local(AppEnv),
-    Remote { app: AppEnv, address: Ipv6Addr },
+    Local(ServiceTarget),
+    #[cfg(target_os = "linux")]
+    Remote(crate::native_proxy::HttpRelay),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,7 +63,10 @@ struct View {
     servers: BTreeMap<DeviceId, (IpAddr, tako_network::EnrollmentRequest)>,
     #[cfg(any(target_os = "linux", test))]
     server_names: BTreeMap<String, Ipv6Addr>,
-    placements: BTreeMap<AppEnv, Vec<Placement>>,
+    placements: BTreeMap<ServiceTarget, Vec<Placement>>,
+    names: BTreeMap<(String, String), ServiceTarget>,
+    slots: BTreeMap<u8, String>,
+    hosts: BTreeMap<ServiceTarget, u8>,
     observed_at: u64,
     valid_until: u64,
     deadline: Instant,
@@ -177,7 +181,7 @@ impl ServiceDirectory {
                 valid_until = valid_until.min(expiry);
             }
         }
-        let mut placements: BTreeMap<AppEnv, Vec<Placement>> = BTreeMap::new();
+        let mut placements: BTreeMap<ServiceTarget, Vec<Placement>> = BTreeMap::new();
         let mut next = BTreeMap::new();
         for lease in leases {
             let Some(member) = effective.get(&lease.server_id) else {
@@ -233,7 +237,36 @@ impl ServiceDirectory {
         }
         #[cfg(any(target_os = "linux", test))]
         server_names.retain(|label, _| !ambiguous.contains(label));
+        // A service can move between servers without changing its address.
+        // Reject conflicting ports during a mixed rollout. An app owns its
+        // short name even if a Compose project also exports that label.
+        let mut names = BTreeMap::new();
+        let mut conflicts = BTreeSet::new();
+        for target in placements.keys() {
+            let key = (target.environment().to_owned(), target.hostname(true));
+            if names.insert(key.clone(), target.clone()).is_some() {
+                conflicts.insert(key);
+            }
+        }
+        for key in &conflicts {
+            names.remove(key);
+        }
+        let mut aliases = BTreeMap::new();
+        for target in names.values().filter(|t| t.service().is_some()) {
+            let key = (target.environment().to_owned(), target.hostname(false));
+            if aliases.insert(key.clone(), target.clone()).is_some() {
+                conflicts.insert(key);
+            }
+        }
+        for (key, target) in aliases {
+            if !conflicts.contains(&key) {
+                names.entry(key).or_insert(target);
+            }
+        }
         self.view = Some(View {
+            names,
+            slots: Default::default(),
+            hosts: Default::default(),
             address,
             peers,
             servers,
@@ -253,7 +286,128 @@ impl ServiceDirectory {
             .filter(|v| now >= v.observed_at && now < v.valid_until && Instant::now() < v.deadline)
     }
 
+    /// A request from a mesh peer can terminate only on this server.
+    pub(crate) fn destination(
+        &self,
+        target: &ServiceTarget,
+        peer: Option<IpAddr>,
+        now: u64,
+    ) -> Option<Ipv6Addr> {
+        let view = self.current(now)?;
+        if peer.is_some_and(|ip| !self.is_server_address(ip, now))
+            || view
+                .names
+                .get(&(target.environment().to_owned(), target.hostname(true)))
+                != Some(target)
+        {
+            return None;
+        }
+        let placements = self.service_placements(target, now);
+        if placements.iter().any(|p| p.server_id == self.local_server) {
+            Some(view.address)
+        } else if peer.is_none() {
+            placements.first().map(|p| p.address)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn hostname(&self, target: &ServiceTarget, now: u64) -> String {
+        let key = (target.environment().to_owned(), target.hostname(false));
+        if self
+            .current(now)
+            .is_some_and(|v| v.names.get(&key) == Some(target))
+        {
+            key.1
+        } else {
+            target.hostname(true)
+        }
+    }
+
+    /// Only the agent writes these append-only lists. The relay and DNS use
+    /// the same array index for each address. A cached IP must never be
+    /// reassigned to another database, even after the lease disappears.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn allocate_services(
+        &mut self,
+        files: &tako_network::node_config::protected::Directory,
+    ) -> Result<(), String> {
+        let slots = crate::compose_runtime::read_slots(files)?;
+        let view = self.view.as_mut().ok_or("missing private service view")?;
+        for (env, slot) in slots {
+            let filename = format!("service-addresses-{slot}.json");
+            let mut book: Vec<(String, u16)> = if files
+                .exists(&filename)
+                .map_err(|e| e.to_string())?
+            {
+                serde_json::from_slice(&files.read(&filename, 65536).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?
+            } else {
+                Vec::new()
+            };
+            let old = book.len();
+            let mut index = BTreeMap::new();
+            for (i, (name, port)) in book.iter().enumerate() {
+                let target = name
+                    .parse::<ServiceTarget>()
+                    .map_err(|_| "invalid service allocation")?;
+                if i >= 127
+                    || target.environment() != env
+                    || target.tcp_port().unwrap_or(80) != *port
+                    || index.insert(target, 128 + i as u8).is_some()
+                {
+                    return Err("invalid private address book".into());
+                }
+            }
+            for target in view.placements.keys().filter(|t| t.environment() == env) {
+                let host = if let Some(host) = index.get(target) {
+                    *host
+                } else {
+                    if book.len() >= 127 {
+                        tracing::warn!(%env, "Private service subnet is full");
+                        continue;
+                    }
+                    book.push((target.clone().into(), target.tcp_port().unwrap_or(80)));
+                    127 + book.len() as u8
+                };
+                view.hosts.insert(target.clone(), host);
+            }
+            if book.len() != old {
+                files
+                    .write(
+                        &filename,
+                        &serde_json::to_vec(&book).map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            view.slots.insert(slot, env);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn scoped_address(
+        &self,
+        gateway: std::net::Ipv4Addr,
+        name: &str,
+        now: u64,
+    ) -> Option<(std::net::Ipv4Addr, Vec<Placement>)> {
+        let view = self.current(now)?;
+        let [a, b, slot, _] = gateway.octets();
+        let env = view.slots.get(&slot)?;
+        let target = view.names.get(&(env.clone(), name.into()))?;
+        let host = *view.hosts.get(target)?;
+        Some((
+            std::net::Ipv4Addr::new(a, b, slot, host),
+            self.service_placements(target, now),
+        ))
+    }
+
     pub fn placements(&self, app: &AppEnv, now: u64) -> Vec<Placement> {
+        self.service_placements(&app.clone().into(), now)
+    }
+
+    pub(crate) fn service_placements(&self, app: &ServiceTarget, now: u64) -> Vec<Placement> {
         let Some(view) = self.current(now) else {
             return Vec::new();
         };
@@ -332,20 +486,6 @@ impl ServiceDirectory {
         destination == IpAddr::V6(view.address) && view.peers.contains(&peer)
     }
 
-    /// Called exclusively for a connection on the network's private Unix
-    /// listener. No host-side address, including a translated or spoofed
-    /// container address, confers access to this route.
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn route_relay(&self, authority: &str, now: u64) -> PrivateRoute {
-        let ServiceHost::App(app) = classify_host(authority) else {
-            return PrivateRoute::Forbidden;
-        };
-        if self.current(now).is_none() {
-            return PrivateRoute::Forbidden;
-        }
-        self.place(app, true, now)
-    }
-
     pub fn route(
         &self,
         authority: &str,
@@ -363,24 +503,13 @@ impl ServiceDirectory {
         if !self.admits(destination, peer, now) {
             return PrivateRoute::Forbidden;
         }
-        self.place(app, false, now)
-    }
-
-    fn place(&self, app: AppEnv, relay: bool, now: u64) -> PrivateRoute {
         let placements = self.placements(&app, now);
         if placements.iter().any(|p| p.server_id == self.local_server) {
-            return PrivateRoute::Local(app);
-        }
-        // Only the container entrypoint may relay. A peer request cannot loop.
-        if relay && let Some(placement) = placements.first() {
-            return PrivateRoute::Remote {
-                app,
-                address: placement.address,
-            };
+            return PrivateRoute::Local(app.into());
         }
         PrivateRoute::Unavailable
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

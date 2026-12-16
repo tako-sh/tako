@@ -72,7 +72,7 @@ redis -> data
 
 The Compose project identity is stable for one app/environment on one server. Named volumes therefore remain the same resources across releases. They survive deployment, stop/start, rollback, and application deletion. Tako preserves the volumes; removing the volumes themselves requires an explicit Docker volume operation. Application and database commands can still change or delete the data inside them.
 
-Keep that identity in mind when testing persistence. A different app name, environment, or server is a different deployment; this isn't an automatic cross-server data replication mechanism. Production Compose deployments target one server.
+Keep that identity in mind when testing persistence. Each app, environment and target server has its own volumes. A multi-server deployment starts the whole stack on each server. Tako does not replicate volume contents between them.
 
 Declare named mounts for persistent data. Anonymous volumes are rejected, including implicit image volumes without a matching explicit named volume or tmpfs mount. Production writable bind mounts are also rejected. The runtime must know which storage survives container replacement; an accidental anonymous volume is a poor place to discover your database lived.
 

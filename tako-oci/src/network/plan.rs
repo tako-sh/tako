@@ -181,7 +181,9 @@ fn allocate(net: &Network, occupied: &[&Attachment]) -> Result<Attachment, Strin
     }) {
         return Err(format!("Conflicting network definition for {}", net.name));
     }
-    let ip = (2..=254)
+    // The upper half of a native bridge belongs to private service addresses.
+    let end = if net.native_id.is_some() { 127 } else { 254 };
+    let ip = (2..=end)
         .map(|n| address(gateway, n))
         .find(|ip| !occupied.iter().any(|a| a.ip == *ip))
         .ok_or_else(|| format!("Network {} is full", net.name))?;

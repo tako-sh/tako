@@ -14,7 +14,11 @@ mod proxy_protocol_service;
 mod request;
 mod server;
 mod service;
-pub(crate) use service::{BackendResolution, invoke_network_backend, resolve_app_backend};
+#[cfg(target_os = "linux")]
+pub(crate) use service::PrivateHttp;
+pub(crate) use service::{
+    BackendResolution, invoke_network_backend, resolve_app_backend, resolve_service_backend,
+};
 mod static_files;
 
 pub(crate) use cloudflare_ips::CloudflareIpRanges;

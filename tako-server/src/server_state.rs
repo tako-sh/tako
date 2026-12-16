@@ -101,6 +101,8 @@ pub(crate) static RELOAD_SUCCESSOR_READY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 pub struct ServerState {
+    pub(crate) native_services:
+        std::sync::OnceLock<std::sync::Weak<crate::native_proxy::NativeProxy>>,
     pub(crate) app_manager: Arc<AppManager>,
     pub(crate) load_balancer: Arc<LoadBalancer>,
     pub(crate) cert_manager: Arc<CertManager>,

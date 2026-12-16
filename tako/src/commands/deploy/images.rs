@@ -161,7 +161,6 @@ pub(super) async fn prepare_build_phase(
     preset_ref: String,
     runtime_adapter: BuildAdapter,
     service_images: std::collections::BTreeMap<String, String>,
-    server_count: usize,
     build_groups: Vec<ImageBuildGroup>,
     task_tree: Option<DeployTaskTreeController>,
     description: Option<String>,
@@ -205,9 +204,6 @@ pub(super) async fn prepare_build_phase(
         );
     }
     let plan = if let Some(compose) = &tako_config.compose {
-        if server_count != 1 {
-            return Err("Compose deployments require exactly one target server".into());
-        }
         manifest.release_kind = super::manifest::DeployReleaseKind::Compose;
         manifest.app_dir = "app".into();
         manifest.compose = Some(compose.clone());

@@ -239,6 +239,21 @@ async fn test_probe_reads_split_response_headers() {
 }
 
 #[tokio::test]
+async fn standalone_tcp_requires_a_live_task_even_if_the_forwarder_is_listening() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (tx, _rx) = mpsc::channel(4);
+    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let instance = app.allocate_instance();
+    instance.set_port(listener.local_addr().unwrap().port());
+    instance.set_sdk_health(false);
+    instance.set_health_probe(String::new(), String::new());
+    let failure = probe_instance_health(&instance, "tako", "/status", Duration::from_millis(200))
+        .await
+        .expect_err("a loopback port without a task must not pass TCP readiness");
+    assert_eq!(failure.reason, "tcp_unhealthy");
+}
+
+#[tokio::test]
 async fn test_probe_reports_connect_failure_reason() {
     let (tx, _rx) = mpsc::channel(16);
     let app = App::new(AppConfig::default(), tx, noop_log_handle());

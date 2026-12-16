@@ -216,7 +216,7 @@ impl Config {
         require(
             !matches!(
                 self.ssh_port,
-                0 | 53 | 80 | 443 | 9844 | 9845 | 9847 | 9848 | 9850
+                0 | 53 | 80 | 443 | 9844 | 9845 | 9847 | 9848 | 9849 | 9850
             ),
             "invalid or reserved SSH port",
         )?;

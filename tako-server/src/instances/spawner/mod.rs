@@ -329,6 +329,9 @@ impl Spawner {
         health_check_host: &str,
         probe_timeout: Duration,
     ) -> bool {
+        if let Some(healthy) = instance.container_healthy(probe_timeout).await {
+            return healthy;
+        }
         let Some(endpoint) = instance.endpoint() else {
             return false;
         };
@@ -376,7 +379,9 @@ async fn wait_for_container_health(
         // A detached container can exit while HTTP is blocked, or the operator
         // can withdraw the replica during backoff. Interrupt both immediately.
         let check = async {
-            let healthy = if let Some(healthy) = instance.compose_healthy().await {
+            let healthy = if let Some(healthy) =
+                instance.container_healthy(Duration::from_millis(500)).await
+            {
                 healthy
             } else {
                 probe_endpoint_tcp(
