@@ -1225,7 +1225,7 @@ run_compose_sdk_checks() {
   sdk_assert_data() {
     sdk_get /data
     if ! jq -e --argjson expected "$data" '. == $expected' "$body" >/dev/null; then
-      echo "tako.dataDir changed contents or ownership" >&2
+      echo "tako.dataDir changed contents or ownership, expected $data" >&2
       cat "$body" >&2
       return 1
     fi
