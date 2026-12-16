@@ -422,35 +422,65 @@ fn merge_registry(
     }
     let mut registry = local.clone();
     // Quarantine individual invalid or conflicting replicated records instead
-    // of rejecting the whole delivery or latching unrelated operations.
-    for member in incoming.members {
-        if registry
-            .members
-            .iter()
-            .any(|existing| existing.device_id == member.device_id)
-        {
-            continue;
+    // of rejecting the whole delivery or latching unrelated operations. Retry
+    // rejected records so a valid signer later in the delivery still admits
+    // its dependents.
+    let mut pending_members = incoming.members;
+    let mut pending_revocations = incoming.revocations;
+    loop {
+        let mut progress = false;
+        let mut retry_members = Vec::new();
+        for member in pending_members {
+            if registry
+                .members
+                .iter()
+                .any(|existing| existing.device_id == member.device_id)
+            {
+                continue;
+            }
+            let mut candidate = registry.clone();
+            candidate.members.push(member.clone());
+            if validate_registry(&candidate, &registry.network).is_ok() {
+                registry = candidate;
+                progress = true;
+            } else {
+                retry_members.push(member);
+            }
         }
-        let mut candidate = registry.clone();
-        candidate.members.push(member);
-        if validate_registry(&candidate, &registry.network).is_ok() {
-            registry = candidate;
+        pending_members = retry_members;
+        let mut retry_revocations = Vec::new();
+        for revocation in pending_revocations {
+            if registry
+                .revocations
+                .iter()
+                .any(|existing| existing.id == revocation.id)
+            {
+                continue;
+            }
+            let mut candidate = registry.clone();
+            candidate.revocations.push(revocation.clone());
+            if validate_registry(&candidate, &registry.network).is_ok() {
+                registry = candidate;
+                progress = true;
+            } else {
+                retry_revocations.push(revocation);
+            }
+        }
+        pending_revocations = retry_revocations;
+        if !progress {
+            break;
         }
     }
-    for revocation in incoming.revocations {
-        if registry
-            .revocations
-            .iter()
-            .any(|existing| existing.id == revocation.id)
-        {
-            continue;
-        }
-        let mut candidate = registry.clone();
-        candidate.revocations.push(revocation);
-        if validate_registry(&candidate, &registry.network).is_ok() {
-            registry = candidate;
-        }
-    }
+    // Store searches and ACK validation rely on these vectors staying ordered.
+    registry
+        .members
+        .sort_by(|left, right| left.device_id.cmp(&right.device_id));
+    registry
+        .revocations
+        .sort_by(|left, right| left.id.cmp(&right.id));
+    registry
+        .acks
+        .sort_by(|left, right| ack_key(left).cmp(&ack_key(right)));
     bound_projection(&mut registry)?;
     registry.validate()?;
     Ok(registry)
@@ -832,8 +862,51 @@ mod tests {
             })
             .unwrap();
         let merged = store.snapshot().unwrap();
-        assert_eq!(merged.members, snapshot.members);
+        let mut expected = snapshot.members.clone();
+        expected.sort_by(|left, right| left.device_id.cmp(&right.device_id));
+        assert_eq!(merged.members, expected);
         assert_eq!(merged.revocations, vec![revocation]);
+    }
+
+    #[test]
+    fn replicated_records_stay_sorted_and_dependent_records_are_retried() {
+        let dir = crate::private_tempdir();
+        let (snapshot, admin_keys) = bootstrap();
+        let empty = RegistrySnapshot {
+            network: snapshot.network.clone(),
+            members: Vec::new(),
+            revocations: Vec::new(),
+            acks: Vec::new(),
+        };
+        let mut store = RedbStore::open(
+            Arc::new(Database::create(dir.path().join("sorted.redb")).unwrap()),
+            &empty,
+            false,
+        )
+        .unwrap();
+        let mut incoming = snapshot.clone();
+        // The server record is signed by the initial admin, which sorts later.
+        incoming.members.reverse();
+        store.merge_replica_registry(incoming).unwrap();
+        let mut expected = snapshot.clone();
+        expected
+            .members
+            .sort_by(|left, right| left.device_id.cmp(&right.device_id));
+        let merged = store.snapshot().unwrap();
+        assert_eq!(merged.members, expected.members);
+        assert_eq!(merged.revocations, expected.revocations);
+
+        // ACK validation binary-searches the sorted member and revocation arrays.
+        let revocation = revoke_server(&snapshot, &admin_keys);
+        store.append_revocation(&revocation).unwrap();
+        store
+            .append_ack(&Ack {
+                revocation: revocation.id.clone(),
+                server: snapshot.members[1].device_id.clone(),
+                boot: "11".repeat(16).parse().unwrap(),
+            })
+            .unwrap();
+        assert_eq!(store.snapshot().unwrap().acks.len(), 1);
     }
 
     #[test]

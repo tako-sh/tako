@@ -977,45 +977,61 @@ impl<S: RegistryStore> ServerRuntime<S> {
             .remove(&challenge_id)
             .ok_or(RuntimeError::ChallengeUnavailable)?;
         let verified = state.proof.verify(&proof, now)?;
-        let approval = Approval {
-            kind: entitlement.grant.kind.clone(),
-            permissions: entitlement.grant.permissions.clone(),
-            approved_by: if entitlement.independent_root {
+        let candidate = if let Some(previous) = &entitlement.candidate {
+            let expected_approver = if entitlement.independent_root {
                 None
             } else {
                 Some(entitlement.approver.clone())
-            },
-            independent_root: entitlement.independent_root,
-            created_at: entitlement
-                .candidate
-                .as_ref()
-                .map_or(now, |candidate| candidate.created_at),
-            expires_at: entitlement.grant.member_expires_at,
-            client: entitlement.grant.client.clone(),
-        };
-        let mut candidate = if entitlement.independent_root {
-            snapshot.approve_independent_root(
-                verified,
-                approval,
-                &self.keys,
-                self.config.server_id.clone(),
-            )?
-        } else {
-            snapshot.approve(
-                verified,
-                approval,
-                &self.keys,
-                self.config.server_id.clone(),
-            )?
-        };
-        if let Some(previous) = &entitlement.candidate {
-            let mut comparable = candidate.clone();
-            comparable.signature = previous.signature.clone();
-            if comparable != *previous {
+            };
+            let signer = snapshot
+                .members
+                .iter()
+                .find(|member| member.device_id == self.config.server_id && member.wg_verified)
+                .ok_or(RuntimeError::Invalid("activation journal"))?;
+            if previous.request != entitlement.grant.request
+                || previous.kind != entitlement.grant.kind
+                || previous.permissions != entitlement.grant.permissions
+                || previous.approved_by != expected_approver
+                || previous.independent_root != entitlement.independent_root
+                || previous.expires_at != entitlement.grant.member_expires_at
+                || previous.client != entitlement.grant.client
+                || previous.signed_by != self.config.server_id
+            {
                 return Err(RuntimeError::Conflict("activation journal"));
             }
-            candidate = previous.clone();
-        }
+            previous.validate_fields()?;
+            previous.verify_signature(&signer.request)?;
+            previous.clone()
+        } else {
+            let approval = Approval {
+                kind: entitlement.grant.kind.clone(),
+                permissions: entitlement.grant.permissions.clone(),
+                approved_by: if entitlement.independent_root {
+                    None
+                } else {
+                    Some(entitlement.approver.clone())
+                },
+                independent_root: entitlement.independent_root,
+                created_at: now,
+                expires_at: entitlement.grant.member_expires_at,
+                client: entitlement.grant.client.clone(),
+            };
+            if entitlement.independent_root {
+                snapshot.approve_independent_root(
+                    verified,
+                    approval,
+                    &self.keys,
+                    self.config.server_id.clone(),
+                )?
+            } else {
+                snapshot.approve(
+                    verified,
+                    approval,
+                    &self.keys,
+                    self.config.server_id.clone(),
+                )?
+            }
+        };
         // The durable journal commit precedes the remote write. An uncertain
         // HTTP outcome can therefore only retry this exact immutable admission.
         entitlement.candidate = Some(candidate.clone());
@@ -1190,14 +1206,19 @@ fn observe_records(
     incoming: RegistrySnapshot,
     network: &NetworkDescriptor,
 ) -> RuntimeResult<(bool, RegistrySnapshot)> {
+    if &incoming.network != network {
+        return Err(RuntimeError::Conflict("network descriptor"));
+    }
+    let RegistrySnapshot {
+        members: incoming_members,
+        revocations: incoming_revocations,
+        acks: incoming_acks,
+        ..
+    } = incoming;
     let mut changed = false;
     let mut observed = txn.open_table(OBSERVED_RECORDS)?;
-    let mut accepted = RegistrySnapshot {
-        network: network.clone(),
-        members: Vec::new(),
-        revocations: Vec::new(),
-        acks: incoming.acks.clone(),
-    };
+    let mut members = Vec::new();
+    let mut revocations = Vec::new();
     let mut bytes = 0usize;
     let mut count = 0usize;
     for row in observed.iter()? {
@@ -1215,95 +1236,175 @@ fn observe_records(
                 if let Ok(member) = serde_json::from_str(payload) {
                     bytes = next_bytes;
                     count += 1;
-                    accepted.members.push(member);
+                    members.push(member);
                 }
             }
             "revocation" => {
                 if let Ok(revocation) = serde_json::from_str(payload) {
                     bytes = next_bytes;
                     count += 1;
-                    accepted.revocations.push(revocation);
+                    revocations.push(revocation);
                 }
             }
             _ => {}
         }
     }
+    let mut accepted = RegistrySnapshot {
+        network: network.clone(),
+        members,
+        revocations,
+        acks: incoming_acks,
+    };
     if validate_snapshot(&accepted, network).is_err() {
         accepted = sanitize_snapshot(accepted, network);
         bytes = bounded_json_size(&accepted)?;
         count = accepted.members.len() + accepted.revocations.len();
     }
-    let records: Vec<(&'static str, String, String)> = incoming
-        .members
-        .iter()
-        .map(|m| -> RuntimeResult<_> {
-            Ok(("member", m.device_id.to_string(), serde_json::to_string(m)?))
-        })
-        .chain(
-            incoming
-                .revocations
-                .iter()
-                .map(|r| Ok(("revocation", r.id.to_string(), serde_json::to_string(r)?))),
-        )
-        .collect::<RuntimeResult<_>>()?;
-    for (kind, id, payload) in records {
-        let same = observed
-            .get((kind, id.as_str()))?
-            .map(|previous| previous.value() == payload);
-        match same {
-            Some(true) => continue,
+    let mut pending_members = Vec::new();
+    for member in incoming_members {
+        let id = member.device_id.to_string();
+        let payload = serde_json::to_string(&member)?;
+        match observed.get(("member", id.as_str()))? {
+            Some(previous) if previous.value() == payload => continue,
             // Keep the first durable record; quarantine the conflicting delivery.
-            Some(false) => continue,
-            None => {}
+            Some(_) => continue,
+            None => pending_members.push((id, payload, member)),
         }
-        if count >= MAX_REGISTRY_ROWS || bytes + payload.len() > MAX_REGISTRY_BYTES {
-            continue;
-        }
-        let mut candidate = accepted.clone();
-        if kind == "member" {
-            let Ok(record) = serde_json::from_str(&payload) else {
-                continue;
-            };
-            candidate.members.push(record);
-        } else {
-            let Ok(record) = serde_json::from_str(&payload) else {
-                continue;
-            };
-            candidate.revocations.push(record);
-        }
-        if validate_snapshot(&candidate, network).is_err() {
-            continue;
-        }
-        observed.insert((kind, id.as_str()), payload.as_str())?;
-        accepted = candidate;
-        bytes += payload.len();
-        count += 1;
-        changed = true;
     }
+    let mut pending_revocations = Vec::new();
+    for revocation in incoming_revocations {
+        let id = revocation.id.to_string();
+        let payload = serde_json::to_string(&revocation)?;
+        match observed.get(("revocation", id.as_str()))? {
+            Some(previous) if previous.value() == payload => continue,
+            Some(_) => continue,
+            None => pending_revocations.push((id, payload, revocation)),
+        }
+    }
+    loop {
+        let mut progress = false;
+        let mut retry_members = Vec::new();
+        for (id, payload, member) in pending_members {
+            if count >= MAX_REGISTRY_ROWS
+                || bytes
+                    .checked_add(payload.len())
+                    .is_none_or(|next| next > MAX_REGISTRY_BYTES)
+            {
+                continue;
+            }
+            let mut candidate = accepted.clone();
+            candidate.members.push(member.clone());
+            if validate_snapshot(&candidate, network).is_err() {
+                retry_members.push((id, payload, member));
+                continue;
+            }
+            observed.insert(("member", id.as_str()), payload.as_str())?;
+            accepted = candidate;
+            bytes += payload.len();
+            count += 1;
+            changed = true;
+            progress = true;
+        }
+        pending_members = retry_members;
+        let mut retry_revocations = Vec::new();
+        for (id, payload, revocation) in pending_revocations {
+            if count >= MAX_REGISTRY_ROWS
+                || bytes
+                    .checked_add(payload.len())
+                    .is_none_or(|next| next > MAX_REGISTRY_BYTES)
+            {
+                continue;
+            }
+            let mut candidate = accepted.clone();
+            candidate.revocations.push(revocation.clone());
+            if validate_snapshot(&candidate, network).is_err() {
+                retry_revocations.push((id, payload, revocation));
+                continue;
+            }
+            observed.insert(("revocation", id.as_str()), payload.as_str())?;
+            accepted = candidate;
+            bytes += payload.len();
+            count += 1;
+            changed = true;
+            progress = true;
+        }
+        pending_revocations = retry_revocations;
+        if !progress {
+            break;
+        }
+    }
+    accepted
+        .members
+        .sort_by(|left, right| left.device_id.cmp(&right.device_id));
+    accepted
+        .revocations
+        .sort_by(|left, right| left.id.cmp(&right.id));
+    accepted.acks.sort_by(|left, right| {
+        (&left.revocation, &left.server).cmp(&(&right.revocation, &right.server))
+    });
     Ok((changed, accepted))
 }
 
 fn sanitize_snapshot(snapshot: RegistrySnapshot, network: &NetworkDescriptor) -> RegistrySnapshot {
+    let RegistrySnapshot {
+        members,
+        revocations,
+        acks,
+        ..
+    } = snapshot;
     let mut accepted = RegistrySnapshot {
         network: network.clone(),
         members: Vec::new(),
         revocations: Vec::new(),
         acks: Vec::new(),
     };
-    for member in snapshot.members {
-        let mut candidate = accepted.clone();
-        candidate.members.push(member);
-        if validate_snapshot(&candidate, network).is_ok() {
-            accepted = candidate;
+    let mut pending_members = members;
+    let mut pending_revocations = revocations;
+    loop {
+        let mut progress = false;
+        let mut retry_members = Vec::new();
+        for member in pending_members {
+            if accepted
+                .members
+                .iter()
+                .any(|existing| existing.device_id == member.device_id)
+            {
+                continue;
+            }
+            let mut candidate = accepted.clone();
+            candidate.members.push(member.clone());
+            if validate_snapshot(&candidate, network).is_ok() {
+                accepted = candidate;
+                progress = true;
+            } else {
+                retry_members.push(member);
+            }
+        }
+        pending_members = retry_members;
+        let mut retry_revocations = Vec::new();
+        for revocation in pending_revocations {
+            if accepted
+                .revocations
+                .iter()
+                .any(|existing| existing.id == revocation.id)
+            {
+                continue;
+            }
+            let mut candidate = accepted.clone();
+            candidate.revocations.push(revocation.clone());
+            if validate_snapshot(&candidate, network).is_ok() {
+                accepted = candidate;
+                progress = true;
+            } else {
+                retry_revocations.push(revocation);
+            }
+        }
+        pending_revocations = retry_revocations;
+        if !progress {
+            break;
         }
     }
-    for revocation in snapshot.revocations {
-        let mut candidate = accepted.clone();
-        candidate.revocations.push(revocation);
-        if validate_snapshot(&candidate, network).is_ok() {
-            accepted = candidate;
-        }
-    }
+    accepted.acks = acks;
     accepted
 }
 
@@ -2289,6 +2390,42 @@ mod tests {
     }
 
     #[test]
+    fn activation_journal_retry_survives_unrelated_registry_changes() {
+        let fixture = Fixture::new();
+        let mut runtime = fixture.open();
+        let keys = LocalDeviceKeys::generate().unwrap();
+        let grant = fixture.grant(&keys);
+        fixture.approve(&mut runtime, &grant);
+        let command = fixture.challenge(&mut runtime, &keys, &grant, 11);
+        fixture.store.0.borrow_mut().fail_before_member = true;
+        assert!(matches!(
+            fixture.call(&mut runtime, &keys, command, 12),
+            Err(RuntimeError::Transport)
+        ));
+        let saved = runtime
+            .pending(&grant.pending_id, 12)
+            .unwrap()
+            .candidate
+            .unwrap();
+        let _ = fixture.add_full_laptop();
+        let command = fixture.challenge(&mut runtime, &keys, &grant, 13);
+        let RpcResponse::Active(profile) = fixture.call(&mut runtime, &keys, command, 14).unwrap()
+        else {
+            panic!("expected active");
+        };
+        assert_eq!(
+            profile
+                .snapshot
+                .members
+                .iter()
+                .find(|member| member.device_id == saved.device_id)
+                .unwrap(),
+            &saved
+        );
+        assert_eq!(profile.snapshot.members.len(), 4);
+    }
+
+    #[test]
     fn expired_admission_recovers_only_committed_members_through_authenticated_snapshot() {
         for after_commit in [false, true] {
             let fixture = Fixture::new();
@@ -2811,6 +2948,105 @@ mod tests {
                 .is_err()
         );
         assert_eq!(runtime.snapshot().unwrap().members.len(), 3);
+    }
+
+    #[test]
+    fn observed_records_sanitize_dependents_and_preserve_acks() {
+        let fixture = loop {
+            let fixture = Fixture::new();
+            if fixture.config.server_id < fixture.config.network.initial_admin {
+                break fixture;
+            }
+        };
+        let snapshot = fixture.store.0.borrow().snapshot.clone();
+        let admin = snapshot
+            .members
+            .iter()
+            .find(|member| member.device_id == fixture.config.network.initial_admin)
+            .unwrap()
+            .clone();
+        let server = snapshot
+            .members
+            .iter()
+            .find(|member| member.device_id == fixture.config.server_id)
+            .unwrap()
+            .clone();
+        let mut bogus = admin.clone();
+        bogus.device_id = "00".repeat(32).parse().unwrap();
+        bogus.signature.clear();
+        let dir = crate::private_tempdir();
+        let db = Database::create(dir.path().join("observe.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(OBSERVED_RECORDS).unwrap();
+            for member in [&bogus, &server, &admin] {
+                let id = member.device_id.to_string();
+                let payload = serde_json::to_string(member).unwrap();
+                table
+                    .insert(("member", id.as_str()), payload.as_str())
+                    .unwrap();
+            }
+        }
+        let ack = Ack {
+            revocation: RevocationId::random().unwrap(),
+            server: fixture.config.server_id.clone(),
+            boot: fixture.config.boot_id.clone(),
+        };
+        let incoming = RegistrySnapshot {
+            network: fixture.config.network.clone(),
+            members: Vec::new(),
+            revocations: Vec::new(),
+            acks: vec![ack.clone()],
+        };
+        let (changed, accepted) = observe_records(&txn, incoming, &fixture.config.network).unwrap();
+        assert!(!changed);
+        let mut expected = vec![admin.device_id, server.device_id];
+        expected.sort();
+        assert_eq!(
+            accepted
+                .members
+                .iter()
+                .map(|member| member.device_id.clone())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(accepted.acks, vec![ack]);
+    }
+
+    #[test]
+    fn observed_records_admit_dependents_delivered_before_their_signer() {
+        let fixture = Fixture::new();
+        let snapshot = fixture.store.0.borrow().snapshot.clone();
+        let admin = snapshot
+            .members
+            .iter()
+            .find(|member| member.device_id == fixture.config.network.initial_admin)
+            .unwrap()
+            .clone();
+        let server = snapshot
+            .members
+            .iter()
+            .find(|member| member.device_id == fixture.config.server_id)
+            .unwrap()
+            .clone();
+        let dir = crate::private_tempdir();
+        let db = Database::create(dir.path().join("order.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        let ack = Ack {
+            revocation: RevocationId::random().unwrap(),
+            server: fixture.config.server_id.clone(),
+            boot: fixture.config.boot_id.clone(),
+        };
+        let incoming = RegistrySnapshot {
+            network: fixture.config.network.clone(),
+            members: vec![server, admin],
+            revocations: Vec::new(),
+            acks: vec![ack.clone()],
+        };
+        let (changed, accepted) = observe_records(&txn, incoming, &fixture.config.network).unwrap();
+        assert!(changed);
+        assert_eq!(accepted.members.len(), 2);
+        assert_eq!(accepted.acks, vec![ack]);
     }
 
     #[test]
