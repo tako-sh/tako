@@ -4,7 +4,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 COPY package.json package-lock.json ./
 COPY tako-sdk ./tako-sdk
 RUN npm ci --install-links --include=dev --no-audit --no-fund
-COPY next.config.mts tsconfig.json ./
+COPY next.config.ts tsconfig.json ./
 COPY app ./app
 COPY public ./public
 RUN npm run build

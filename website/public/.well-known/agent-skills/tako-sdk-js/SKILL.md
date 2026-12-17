@@ -318,7 +318,7 @@ export default defineConfig({
 For Next.js standalone builds:
 
 ```typescript
-// next.config.mts
+// next.config.ts
 import { withTako } from "tako.sh/nextjs";
 
 export default withTako({});

@@ -2,6 +2,8 @@
 
 This example uses Node.js 24 and the Tako CLI. The [Next.js config](next.config.mts) wraps the app with `withTako()` from `tako.sh/nextjs`. The [Tako config](tako.toml) selects the generated image and dev server.
 
+The SDK release pinned in this example exposes the adapter only through `import`. The `.mts` extension tells Next.js to load it as an ES module.
+
 ```toml
 name = "nextjs-example"
 runtime = "node@24.24.0"

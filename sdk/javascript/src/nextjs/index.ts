@@ -40,7 +40,7 @@ export type {
  *
  * @example
  * ```typescript
- * // next.config.mts
+ * // next.config.ts
  * import { withTako } from "tako.sh/nextjs";
  *
  * export default withTako({

@@ -7,9 +7,9 @@ Use the `nextjs` preset with Node.js and `withTako()` from the JavaScript SDK. T
 
 ## Configure the adapter
 
-Install `tako.sh` as a production dependency. On Node.js 24, use `next.config.mts` so Next.js loads the TypeScript configuration as an ES module and can import `tako.sh/nextjs`.
+Install `tako.sh` as a production dependency and wrap the existing Next.js configuration.
 
-```ts next.config.mts
+```ts next.config.ts
 import { withTako } from "tako.sh/nextjs";
 
 export default withTako({

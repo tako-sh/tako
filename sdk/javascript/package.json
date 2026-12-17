@@ -58,7 +58,8 @@
     },
     "./nextjs": {
       "types": "./dist/nextjs.d.mts",
-      "import": "./dist/nextjs.mjs"
+      "import": "./dist/nextjs.mjs",
+      "require": "./dist/nextjs.mjs"
     },
     "./bun-release": {
       "types": "./dist/entrypoints/bun-release.d.mts",
