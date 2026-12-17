@@ -5,7 +5,7 @@ import { withTako } from "tako.sh/nextjs";
 
 const projectRoot = fileURLToPath(new URL(".", import.meta.url));
 
-function findWorkspaceRoot(startDir) {
+function findWorkspaceRoot(startDir: string): string {
   let current = startDir;
 
   while (true) {
