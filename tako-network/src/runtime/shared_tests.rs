@@ -915,4 +915,14 @@ fn record_operation_id_is_bound_to_address_after_receipts_expire() {
         ),
         Err(RuntimeError::Conflict("record operation"))
     ));
+    // Past the retry window only the current record needs a binding.
+    let later = 20 + crate::shared::PUBLICATION_RETRY_SECONDS;
+    runtime.reconcile_record_keys(later).unwrap();
+    assert_eq!(payloads(&runtime, SHARED_OPERATION_IDS).len(), 1);
+    assert!(
+        SHARED_OPERATION_IDS
+            .get(&runtime.db, &first.id.to_string())
+            .unwrap()
+            .is_none()
+    );
 }

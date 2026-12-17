@@ -7,7 +7,7 @@
 //! - `consumed_nonces`, `revocation_nonces`: (signer, nonce) → expires, each
 //!   indexed by `*_nonce_expiry`: (expires, signer, nonce) → ()
 //! - `observed_records`, `shared_observed`: (kind, id) → payload
-//! - `pending_entitlements`, `invitations`, `shared_publications`: id →
+//! - `pending_entitlements`, `invitations`, `shared_publications`, `shared_operations`: id →
 //!   (expires, payload), each indexed by `*_expiry`: (expires, id) → ()
 use std::{
     fs::{self, OpenOptions},
@@ -30,8 +30,10 @@ pub(super) const OBSERVED_RECORDS: TableDefinition<(&str, &str), &str> =
     TableDefinition::new("observed_records");
 pub(super) const SHARED_OBSERVED: TableDefinition<(&str, &str), &str> =
     TableDefinition::new("shared_observed");
-pub(super) const SHARED_OPERATION_IDS: TableDefinition<&str, &str> =
-    TableDefinition::new("shared_operation_ids");
+pub(super) const SHARED_OPERATION_IDS: Expiring = Expiring(
+    TableDefinition::new("shared_operations"),
+    TableDefinition::new("shared_operation_expiry"),
+);
 pub(super) const CONSUMED_NONCES: NoncePool = NoncePool(
     TableDefinition::new("consumed_nonces"),
     TableDefinition::new("consumed_nonce_expiry"),
@@ -266,12 +268,16 @@ fn create_tables(txn: &WriteTransaction) -> RuntimeResult<()> {
     txn.open_table(IDENTITY)?;
     txn.open_table(OBSERVED_RECORDS)?;
     txn.open_table(SHARED_OBSERVED)?;
-    txn.open_table(SHARED_OPERATION_IDS)?;
     for pool in [CONSUMED_NONCES, REVOCATION_NONCES] {
         txn.open_table(pool.0)?;
         txn.open_table(pool.1)?;
     }
-    for table in [PENDING_ENTITLEMENTS, INVITATIONS, SHARED_PUBLICATIONS] {
+    for table in [
+        PENDING_ENTITLEMENTS,
+        INVITATIONS,
+        SHARED_PUBLICATIONS,
+        SHARED_OPERATION_IDS,
+    ] {
         txn.open_table(table.0)?;
         txn.open_table(table.1)?;
     }

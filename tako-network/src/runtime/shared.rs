@@ -7,6 +7,7 @@ use crate::shared::{
 use sha2::{Digest, Sha256};
 
 const MAX_PUBLICATION_RECEIPTS: u64 = 100_000;
+const MAX_RECENT_OPERATIONS: u64 = 100_000;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,12 +102,19 @@ impl<S: RegistryStore> ServerRuntime<S> {
         // One write transaction replaces every record row.
         let txn = write(&self.db)?;
         {
-            let mut operations = txn.open_table(SHARED_OPERATION_IDS)?;
+            // Reads without an RPC timestamp use the durable clock floor.
+            let now = txn
+                .open_table(IDENTITY)?
+                .get(())?
+                .ok_or(RuntimeError::Invalid("missing runtime identity"))?
+                .value()
+                .2;
+            let mut operations = OperationBindings::open(&txn, now, MAX_RECENT_OPERATIONS)?;
             let mut table = txn.open_table(SHARED_OBSERVED)?;
             table.retain_in(("secret", "")..("secret\0", ""), |_, _| false)?;
             for record in &observed.records {
                 let address = serde_json::to_string(&record.address)?;
-                bind_operation(&mut operations, &record.id.to_string(), &address)?;
+                operations.bind(&record.id.to_string(), &address)?;
                 if table
                     .insert(
                         ("secret", address.as_str()),
@@ -148,14 +156,10 @@ impl<S: RegistryStore> ServerRuntime<S> {
         let id = mutation.id.to_string();
         let hash = hex::encode(Sha256::digest(&serde_json::to_vec(&mutation)?));
         let address = serde_json::to_string(&mutation.address)?;
+        if let Some((_, previous)) = SHARED_OPERATION_IDS.get(&self.db, &id)?
+            && previous != address
         {
-            let txn = self.db.begin_read()?;
-            let operations = txn.open_table(SHARED_OPERATION_IDS)?;
-            if let Some(previous) = operations.get(id.as_str())?
-                && previous.value() != address
-            {
-                return Err(RuntimeError::Conflict("record operation"));
-            }
+            return Err(RuntimeError::Conflict("record operation"));
         }
         let previous = SHARED_PUBLICATIONS.get(&self.db, &id)?;
         let mut publication = if let Some((_, previous)) = previous {
@@ -207,10 +211,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 pending: Some(record),
             };
             let txn = write(&self.db)?;
-            {
-                let mut operations = txn.open_table(SHARED_OPERATION_IDS)?;
-                bind_operation(&mut operations, &id, &address)?;
-            }
+            OperationBindings::open(&txn, now, MAX_RECENT_OPERATIONS)?.bind(&id, &address)?;
             if SHARED_PUBLICATIONS.count(&txn)? >= MAX_PUBLICATION_RECEIPTS {
                 return Err(RuntimeError::Capacity("publication receipts"));
             }
@@ -246,6 +247,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
     fn purge_publications(&self, now: u64) -> RuntimeResult<()> {
         let txn = write(&self.db)?;
         SHARED_PUBLICATIONS.purge_through(&txn, journal_time(now)?)?;
+        SHARED_OPERATION_IDS.purge_through(&txn, now)?;
         txn.commit()?;
         Ok(())
     }
@@ -339,25 +341,74 @@ impl<S: RegistryStore> ServerRuntime<S> {
     }
 }
 
-/// Binds every record operation ID to the first address observed for it, so a
-/// replay crafted for another scope or name cannot be accepted after receipts
-/// expire or the record is superseded.
-fn bind_operation(
-    table: &mut redb::Table<'_, &str, &str>,
-    id: &str,
-    address: &str,
-) -> RuntimeResult<()> {
-    use redb::ReadableTableMetadata;
-    let existing = table.get(id)?.map(|previous| previous.value().to_owned());
-    match existing {
-        Some(previous) if previous == address => Ok(()),
-        Some(_) => Err(RuntimeError::Conflict("record operation")),
-        None => {
-            if table.len()? >= MAX_PUBLICATION_RECEIPTS {
-                return Err(RuntimeError::Capacity("record operations"));
-            }
-            table.insert(id, address)?;
-            Ok(())
-        }
+/// Remember superseded IDs beyond short receipt deadlines, up to one full
+/// retry window from first observation. Current records are also checked by
+/// SharedSnapshot::merge, and active receipts remain authoritative on eviction.
+struct OperationBindings<'a> {
+    ids: redb::Table<'a, &'static str, (u64, &'static str)>,
+    expiry: redb::Table<'a, (u64, &'static str), ()>,
+    receipts: redb::Table<'a, &'static str, (u64, &'static str)>,
+    deadline: u64,
+    capacity: u64,
+}
+
+impl<'a> OperationBindings<'a> {
+    fn open(txn: &'a redb::WriteTransaction, now: u64, capacity: u64) -> RuntimeResult<Self> {
+        Ok(Self {
+            ids: txn.open_table(SHARED_OPERATION_IDS.0)?,
+            expiry: txn.open_table(SHARED_OPERATION_IDS.1)?,
+            receipts: txn.open_table(SHARED_PUBLICATIONS.0)?,
+            deadline: now.saturating_add(PUBLICATION_RETRY_SECONDS),
+            capacity,
+        })
     }
+
+    fn bind(&mut self, id: &str, address: &str) -> RuntimeResult<()> {
+        use redb::ReadableTableMetadata;
+        if let Some(previous) = self.ids.get(id)? {
+            return if previous.value().1 == address {
+                Ok(())
+            } else {
+                Err(RuntimeError::Conflict("record operation"))
+            };
+        }
+        if let Some(receipt) = self.receipts.get(id)? {
+            let publication: Publication = serde_json::from_str(receipt.value().1)?;
+            if serde_json::to_string(&publication.receipt.address)? != address {
+                return Err(RuntimeError::Conflict("record operation"));
+            }
+        }
+        if self.ids.len()? >= self.capacity {
+            let (oldest, _) = self
+                .expiry
+                .pop_first()?
+                .ok_or(RuntimeError::Invalid("missing operation expiry"))?;
+            self.ids.remove(oldest.value().1)?;
+        }
+        self.ids.insert(id, (self.deadline, address))?;
+        self.expiry.insert((self.deadline, id), ())?;
+        Ok(())
+    }
+}
+
+#[test]
+fn recent_operation_bindings_rotate_and_expire_without_extending_on_read() {
+    let dir = crate::private_tempdir();
+    let db = Database::create(dir.path().join("operations.redb")).unwrap();
+    let txn = write(&db).unwrap();
+    for (now, id) in [(1, "a"), (2, "b"), (3, "b"), (4, "c")] {
+        OperationBindings::open(&txn, now, 2)
+            .unwrap()
+            .bind(id, "key")
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    assert!(SHARED_OPERATION_IDS.get(&db, "a").unwrap().is_none());
+    let txn = write(&db).unwrap();
+    SHARED_OPERATION_IDS
+        .purge_through(&txn, 2 + PUBLICATION_RETRY_SECONDS)
+        .unwrap();
+    txn.commit().unwrap();
+    assert!(SHARED_OPERATION_IDS.get(&db, "b").unwrap().is_none());
+    assert!(SHARED_OPERATION_IDS.get(&db, "c").unwrap().is_some());
 }
