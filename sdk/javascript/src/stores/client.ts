@@ -80,7 +80,7 @@ function canonicalJSON(value: unknown): string {
       ancestors.delete(input);
       return result;
     }
-    if (typeof input === "object" && input !== null) {
+    if (typeof input === "object") {
       const prototype = Object.getPrototypeOf(input);
       if (prototype !== Object.prototype && prototype !== null) {
         throw new Error("Store params must contain only JSON values.");
