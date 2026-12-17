@@ -17,6 +17,9 @@ on:
 permissions:
   contents: read
 
+env:
+  BUN_VERSION: 1.4.4
+
 concurrency:
   group: runtime-benchmark-${{ github.ref }}
   cancel-in-progress: true
@@ -41,7 +44,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
-      BUN_VERSION: 1.4.4
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       TAKO_TELEMETRY: "0"
@@ -84,9 +86,8 @@ jobs:
         run: |
           set -euo pipefail
           uname -a
-          crun --version
           go version
-          sha256sum /usr/local/bin/{tako-server,tako-run} "$(command -v crun)"
+          sha256sum /usr/local/bin/tako-server /usr/local/bin/tako-run
           ulimit -Sn 16384
           benchmarks/runtime/launcher/installed.sh
       - name: Exercise startup failure, process limits, cancellation and fast exits

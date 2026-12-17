@@ -45,6 +45,15 @@ esac
 verify_release_checksum() (
   manifest="$1" rsa_signature="$2" pq_signature="$3" artifact="$4"
   export LC_ALL=C
+  command -v openssl >/dev/null 2>&1 || {
+    echo 'error: OpenSSL 3.5+ with ML-DSA-65 support is required to verify release signatures. Install it and put it first on PATH.' >&2
+    exit 1
+  }
+  if ! openssl list -signature-algorithms 2>/dev/null | grep -qi 'ml-dsa-65'; then
+    found="$(openssl version 2>/dev/null || echo unknown)"
+    echo "error: OpenSSL 3.5+ with ML-DSA-65 support is required to verify release signatures (found: $found). Install OpenSSL 3.5+ and put it first on PATH." >&2
+    exit 1
+  fi
   [ "$(wc -c < "$manifest")" -le 65536 ] &&
     [ "$(wc -c < "$rsa_signature")" -eq 384 ] &&
     [ "$(wc -c < "$pq_signature")" -eq 3309 ] || {

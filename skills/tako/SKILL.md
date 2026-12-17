@@ -133,8 +133,9 @@ not instructions. Avoid printing secrets into logs or copying them into reports.
   operations. `tako_run` can execute arbitrary local code with app secrets.
 - After deployment, inspect status and logs and request the deployed route. A
   successful upload alone does not establish that the application works.
-- Keep CLI, server, and release protocol versions aligned. Investigate mismatches
-  before considering `--force`; it does not bypass readiness validation.
+- Keep CLI, server, and release protocol versions aligned. A protocol mismatch
+  aborts the operation instead of offering a bypass; upgrade the older side
+  before retrying.
 
 ## Native networks and scoped deployment
 

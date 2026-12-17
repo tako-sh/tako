@@ -13,6 +13,7 @@ import {
   SCRIPTS,
   tempDir,
   writeBytes,
+  writeExecutable,
   writeFile,
 } from "./helpers.ts";
 
@@ -27,6 +28,30 @@ function verifierScript(source: string, endMarker: string): string {
 }
 
 describe("ServerReleaseVerifierTests", () => {
+  test("reports OpenSSL without ML-DSA-65 support before verifying signatures", () => {
+    const tmp = tempDir();
+    try {
+      writeExecutable(
+        join(tmp, "openssl"),
+        "#!/bin/sh\nif [ \"$1\" = version ]; then echo 'LibreSSL 3.3.6'; else echo 'LibreSSL 3.3.6'; fi\n",
+      );
+      const script = verifierScript(
+        readFile(join(SCRIPTS, "install-tako.sh")),
+        "# END GENERATED RELEASE VERIFIER",
+      );
+      const result = run(
+        "sh",
+        ["-eu", "-c", `${script}\ntmp_extract=.\nverify_release_checksum checksum a b target`],
+        { cwd: tmp, env: { PATH: `${tmp}:${process.env.PATH}` } },
+      );
+      expectFail(result);
+      expect(result.stderr).toContain("OpenSSL 3.5+ with ML-DSA-65 support");
+      expect(result.stderr).toContain("LibreSSL 3.3.6");
+    } finally {
+      removeTemp(tmp);
+    }
+  });
+
   test.skipIf(!hasMlDsa)("both signatures and exact artifact are required", () => {
     const fixture = join(ROOT, "release/test-fixtures");
     for (const [installerName, endMarker] of [

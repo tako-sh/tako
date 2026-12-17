@@ -207,7 +207,7 @@ async function main() {
             let pid: number;
             try {
               pid = await impair.ready;
-            } catch {
+            } catch (error) {
               impair.child.kill("SIGKILL");
               throw error;
             }

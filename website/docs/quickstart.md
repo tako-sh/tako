@@ -13,6 +13,8 @@ Install the CLI:
 curl -fsSL https://tako.sh/install.sh | sh
 ```
 
+The installer verifies RSA and ML-DSA-65 release signatures with OpenSSL 3.5 or newer. On macOS, the system `/usr/bin/openssl` is LibreSSL and cannot verify ML-DSA-65; install OpenSSL 3.5+ and put it first on `PATH`. Check support with `openssl list -signature-algorithms | grep -i ML-DSA-65`.
+
 Verify installation:
 
 ```bash
