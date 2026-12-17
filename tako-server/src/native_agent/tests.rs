@@ -124,6 +124,28 @@ impl Fixture {
             admin,
         }
     }
+    pub fn peer(&self, keys: &LocalDeviceKeys, ssh_port: u16) -> Member {
+        let mut peer = self.config.bootstrap.members[1].clone();
+        peer.device_id = keys
+            .device_id(&self.config.network.id, DeviceKind::Server)
+            .unwrap();
+        peer.request = keys
+            .enrollment_request(
+                Some(self.config.network.id.clone()),
+                DeviceKind::Server,
+                "peer-node".parse().unwrap(),
+            )
+            .unwrap();
+        let MemberKind::Server(info) = &mut peer.kind else {
+            unreachable!()
+        };
+        info.ssh_host_key = keys.ssh_public_key().unwrap();
+        info.ssh_port = ssh_port;
+        peer.sequence = self.config.bootstrap.next_sequence().unwrap();
+        peer.sign(&self.admin, self.config.network.initial_admin.clone())
+            .unwrap();
+        peer
+    }
     /// Record a denial as another replica would, without `plan_revocation`'s
     /// refusal to revoke oneself or the last full client.
     pub fn revoke(&self, snapshot: &mut RegistrySnapshot, target: &tako_network::DeviceId) {
@@ -374,7 +396,12 @@ fn guarded_runtime_retries_exact_durable_denial_after_local_store_recovers() {
     let temp = crate::isolation::fixture::private_tempdir();
     let key_path = temp.path().join("keys");
     f.keys.save_new(&key_path).unwrap();
-    let backend = Rc::new(RefCell::new(f.config.bootstrap.clone()));
+    // Revoking the local server requires another full server to remain.
+    let mut bootstrap = f.config.bootstrap.clone();
+    bootstrap
+        .members
+        .push(f.peer(&LocalDeviceKeys::generate().unwrap(), 22));
+    let backend = Rc::new(RefCell::new(bootstrap));
     let fail = Rc::new(Cell::new(true));
     let open = || {
         ServerRuntime::open(
@@ -409,11 +436,10 @@ fn guarded_runtime_retries_exact_durable_denial_after_local_store_recovers() {
     };
     let id = RevocationId::random().unwrap();
     let mut runtime = open();
-    assert!(
-        runtime
-            .handle(sign(id.clone(), 2), "POST", "/v0/network/revoke", 2)
-            .is_err()
-    );
+    assert!(matches!(
+        runtime.handle(sign(id.clone(), 2), "POST", "/v0/network/revoke", 2),
+        Err(RuntimeError::Transport)
+    ));
     assert!(backend.borrow().revocations.is_empty());
     assert!(runtime.desired_host_state(2).unwrap().peers.is_empty());
     drop(runtime);
@@ -448,27 +474,16 @@ fn helper_projection_pins_custom_local_ssh_port_during_isolation() {
         unreachable!()
     };
     info.ssh_port = 2222;
+    fixture.config.bootstrap.members[1]
+        .sign(&fixture.admin, fixture.config.network.initial_admin.clone())
+        .unwrap();
     fixture.config.wireguard_listen_port = 443;
     fixture.config.validate().unwrap();
     let mut snapshot = fixture.config.bootstrap.clone();
     // A peer server advertises a different SSH endpoint. It must not choose
     // the local helper port or add per-peer SSH listener fields.
     let peer_keys = LocalDeviceKeys::generate().unwrap();
-    let mut peer = snapshot.members[1].clone();
-    peer.device_id = peer_keys
-        .device_id(&fixture.config.network.id, DeviceKind::Server)
-        .unwrap();
-    peer.request = peer_keys
-        .enrollment_request(
-            Some(fixture.config.network.id.clone()),
-            DeviceKind::Server,
-            "peer-node".parse().unwrap(),
-        )
-        .unwrap();
-    let MemberKind::Server(info) = &mut peer.kind else {
-        unreachable!()
-    };
-    info.ssh_port = 2200;
+    let peer = fixture.peer(&peer_keys, 2200);
     snapshot.members.insert(0, peer);
     for isolate in [false, true] {
         let bytes = projection::desired(

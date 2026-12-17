@@ -1027,6 +1027,9 @@ mod tests {
         member.device_id = config.server_id.clone();
         member.request = identity.request().clone();
         member.kind = MemberKind::Server(identity.server_info().clone());
+        member
+            .sign(&fixture.admin, config.network.initial_admin.clone())
+            .unwrap();
         config.validate().unwrap();
         let directory = Directory::open(&root, true).unwrap();
         let before = std::fs::metadata(&identity.tls_paths().fullchain)
@@ -1049,6 +1052,9 @@ mod tests {
             unreachable!()
         };
         info.https_port = 8443;
+        wrong.bootstrap.members[1]
+            .sign(&fixture.admin, config.network.initial_admin.clone())
+            .unwrap();
         assert!(renew_identity(&wrong, &root).is_err());
         directory
             .write(&config.files.https_certificate, b"corrupt fullchain")
@@ -1061,6 +1067,11 @@ mod tests {
         let mut snapshot = fixture.config.bootstrap.clone();
         snapshot.members[0].expires_at = Some(2);
         snapshot.members[1].expires_at = Some(3);
+        for member in &mut snapshot.members {
+            member
+                .sign(&fixture.admin, snapshot.network.initial_admin.clone())
+                .unwrap();
+        }
         let before = projection::desired(
             &fixture.config,
             &fixture.keys,
