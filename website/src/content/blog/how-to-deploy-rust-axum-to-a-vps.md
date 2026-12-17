@@ -120,7 +120,7 @@ route = "axum.example.com"
 servers = ["prod"]
 ```
 
-The Dockerfile owns the production build and startup command. Container releases reject `main`, `start`, `assets`, native build commands, and `[[build_stages]]` in this configuration. There is no built-in Rust preset or `runtime = "rust"`; this tutorial uses the documented [container release path](/docs/docker/).
+The Dockerfile owns the production build and startup command. Container releases reject `main`, `start`, `assets`, native build commands, and `[[build_stages]]` in this configuration. Tako also supports generated Rust images with `runtime = "rust"` and a committed `Cargo.lock`; this tutorial uses the documented [container release path](/docs/docker/).
 
 The explicit `dev` command runs Rust locally. After installing the CLI in the next section, run [`tako dev`](/docs/development/) from this configured project. Open the HTTPS URL it reports and request `/api/health` there too. Tako supplies the SDK bootstrap and listener settings for that process. Local development does not build or run the Dockerfile, so check the image separately when changing system packages or image assembly.
 

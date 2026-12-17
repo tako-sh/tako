@@ -128,12 +128,14 @@ mod tests {
         f.revoke(&mut snapshot, &signed.signer);
         assert!(checked(&f, &signed, &snapshot, 3).is_err());
         let mut snapshot = f.config.bootstrap.clone();
-        snapshot
+        let caller = snapshot
             .members
             .iter_mut()
             .find(|m| m.device_id == signed.signer)
-            .unwrap()
-            .expires_at = Some(3);
+            .unwrap();
+        caller.expires_at = Some(3);
+        caller.sign(&f.admin, signed.signer.clone()).unwrap();
+        assert!(checked(&f, &signed, &snapshot, 2).is_ok());
         assert!(checked(&f, &signed, &snapshot, 3).is_err());
 
         let keys = LocalDeviceKeys::generate().unwrap();
@@ -153,13 +155,20 @@ mod tests {
         member.permissions = Permissions::Deploy(["api/prod".parse().unwrap()].into());
         member.approved_by = Some(signed.signer.clone());
         member.independent_root = false;
+        member.sequence = snapshot.next_sequence().unwrap();
+        member.sign(&f.admin, signed.signer.clone()).unwrap();
         snapshot.members.push(member);
         assert!(checked(&f, &child, &snapshot, 2).is_ok());
         f.revoke(&mut snapshot, &signed.signer);
         // Revoking the approver keeps what it approved earlier...
         assert!(checked(&f, &child, &snapshot, 3).is_ok());
         // ...and voids what it approved after the revocation.
-        snapshot.members.last_mut().unwrap().created_at = 3;
+        let after_denial = snapshot.next_sequence().unwrap();
+        let member = snapshot.members.last_mut().unwrap();
+        member.created_at = 3;
+        member.sequence = after_denial;
+        member.sign(&f.admin, signed.signer.clone()).unwrap();
+        snapshot.validate().unwrap();
         assert!(checked(&f, &child, &snapshot, 3).is_err());
     }
 
@@ -176,10 +185,18 @@ mod tests {
                     .retain(|m| m.device_id != f.config.server_id),
                 2 => snapshot.members[1].expires_at = Some(3),
                 _ => {
-                    snapshot.members[1].permissions =
-                        tako_network::Permissions::Deploy(Default::default());
+                    let server = &mut snapshot.members[1];
+                    server.independent_root = false;
+                    server.approved_by = Some(signed.signer.clone());
+                    server.permissions = Permissions::Deploy(Default::default());
                 }
             }
+            if matches!(change, 2 | 3) {
+                snapshot.members[1]
+                    .sign(&f.admin, signed.signer.clone())
+                    .unwrap();
+            }
+            snapshot.validate().unwrap();
             assert!(checked(&f, &signed, &snapshot, 3).is_err());
         }
         let (control, _, _) = Control::new();

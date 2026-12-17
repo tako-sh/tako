@@ -10,14 +10,18 @@ THRESHOLD="${1:-80.0}"
 
 SOURCE_FILES=(
   "$ROOT_DIR/tako/src/config/secrets.rs"
-  "$ROOT_DIR/tako/src/config/servers_toml.rs"
+  "$ROOT_DIR/tako/src/config/server_inventory.rs"
   "$ROOT_DIR/tako/src/config/tako_toml/parse.rs"
-  "$ROOT_DIR/tako-runtime/src/plugins/javascript.rs"
+  "$ROOT_DIR/tako-runtime/src/javascript.rs"
   "$ROOT_DIR/tako/src/validation/config.rs"
   "$ROOT_DIR/tako-server/src/proxy/static_files.rs"
   "$ROOT_DIR/tako-server/src/routing.rs"
   "$ROOT_DIR/tako-server/src/scaling/cold_start.rs"
 )
+
+for src in "${SOURCE_FILES[@]}"; do
+  [[ -f "$src" ]] || { echo "Coverage source missing: $src" >&2; exit 1; }
+done
 
 mkdir -p "$RAW_DIR"
 rm -f "$RAW_DIR"/*.profraw 2>/dev/null || true

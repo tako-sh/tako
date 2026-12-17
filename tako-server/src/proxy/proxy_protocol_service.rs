@@ -23,6 +23,8 @@ use std::time::Duration;
 use tokio::io::AsyncRead;
 use tokio::net::TcpSocket;
 
+use crate::unix::AcceptBackoff;
+
 const H2_H1_ALPN_WIRE_PREFERENCE: &[u8] = b"\x02h2\x08http/1.1";
 const LISTENER_BACKLOG: u32 = 65535;
 const PROXY_PROTOCOL_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -91,9 +93,14 @@ impl ProxyProtocolService {
         trusted_proxy: TrustedProxyConfig,
         mut shutdown: ShutdownWatch,
     ) {
+        let mut accept_backoff = AcceptBackoff::new();
         loop {
             let new_io = tokio::select! {
-                new_io = endpoint.listener.accept() => new_io,
+                new_io = endpoint.listener.accept(), if !accept_backoff.waiting() => Some(new_io),
+                _ = tokio::time::sleep_until(accept_backoff.deadline()), if accept_backoff.waiting() => {
+                    accept_backoff.expired();
+                    continue;
+                }
                 shutdown_signal = shutdown.changed() => {
                     match shutdown_signal {
                         Ok(()) if !*shutdown.borrow() => continue,
@@ -108,9 +115,11 @@ impl ProxyProtocolService {
                     }
                 }
             };
+            let Some(new_io) = new_io else { continue };
 
             match new_io {
                 Ok(mut io) => {
+                    accept_backoff.reset();
                     if let Err(error) = io.set_nodelay() {
                         tracing::warn!("Failed to set TCP_NODELAY: {error}");
                     }
@@ -146,7 +155,17 @@ impl ProxyProtocolService {
                     });
                 }
                 Err(error) => {
-                    tracing::error!("Accept() failed {error}");
+                    if let Some(delay) = accept_backoff.record_error(&error) {
+                        tracing::warn!(
+                            %error,
+                            failures = accept_backoff.failures(),
+                            ?delay,
+                            "Proxy protocol listener accept failed; backing off"
+                        );
+                    } else {
+                        tracing::error!(%error, "Proxy protocol listener accept failed permanently");
+                        break;
+                    }
                 }
             }
         }

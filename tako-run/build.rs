@@ -1,4 +1,4 @@
-// Compile the same native-architecture filter crun gets as JSON. This is a
+// Compile the native-architecture filter policy as JSON. This is a
 // build input, never a filter or syscall list supplied by the workload.
 #[path = "build/filter.rs"]
 mod filter;

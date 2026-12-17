@@ -329,7 +329,7 @@ mod replication_tests {
     use super::*;
     use crate::native_agent::tests::Fixture;
     use tako_network::{
-        BootId, DeviceKind,
+        BootId,
         registry_store::ReplicaSnapshot,
         runtime::{RuntimeConfig, RuntimeLimits},
         shared::{
@@ -344,22 +344,8 @@ mod replication_tests {
         let network = fixture.config.network.clone();
         let mut registry = fixture.config.bootstrap.clone();
         let peer_keys = LocalDeviceKeys::generate().unwrap();
-        let peer = peer_keys
-            .device_id(&network.id, DeviceKind::Server)
-            .unwrap();
-        let mut member = registry.members[1].clone();
-        member.device_id = peer.clone();
-        member.request = peer_keys
-            .enrollment_request(
-                Some(network.id.clone()),
-                DeviceKind::Server,
-                "peer".parse().unwrap(),
-            )
-            .unwrap();
-        let MemberKind::Server(info) = &mut member.kind else {
-            unreachable!()
-        };
-        info.ssh_host_key = peer_keys.ssh_public_key().unwrap();
+        let member = fixture.peer(&peer_keys, 22);
+        let peer = member.device_id.clone();
         registry.members.push(member);
         let mut revoked = registry.clone();
         fixture.revoke(&mut revoked, &peer);

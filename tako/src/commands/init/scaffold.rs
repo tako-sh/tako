@@ -76,16 +76,16 @@ pub(super) fn preset_default_main(
     adapter: BuildAdapter,
     group_presets: &[PresetDefinition],
 ) -> Option<String> {
-    match preset_ref {
-        "bun" | "node" => {
-            let def = adapter.runtime_def()?;
-            def.preset.main
+    if preset_ref == adapter.default_preset() {
+        if adapter == BuildAdapter::Rust {
+            return None;
         }
-        _ => group_presets
-            .iter()
-            .find(|preset| preset.name == preset_ref)
-            .and_then(|preset| preset.main.clone()),
+        return adapter.runtime_def().and_then(|def| def.preset.main);
     }
+    group_presets
+        .iter()
+        .find(|preset| preset.name == preset_ref)
+        .and_then(|preset| preset.main.clone())
 }
 
 pub(super) struct TemplateParams<'a> {
@@ -141,28 +141,41 @@ app_root = "{}"
     } else {
         String::new()
     };
+    let runtime_id = runtime.split_once('@').map_or(*runtime, |(id, _)| id);
+    let supports_presets =
+        BuildAdapter::from_id(runtime_id).is_some_and(BuildAdapter::supports_presets);
     let main_line = if let Some(main) = main {
         format!(
             "# Required: runtime entrypoint used by `tako dev` and `tako deploy` (relative to project root).\nmain = \"{}\"",
             main
         )
-    } else {
+    } else if supports_presets {
         "# Entrypoint comes from the selected preset default `main`.\n# main = \"index.ts\""
+            .to_string()
+    } else {
+        "# Entrypoint defaults to the runtime binary; set main to override it.\n# main = \"my-binary\""
             .to_string()
     };
     let runtime_line = format!("runtime = \"{runtime}\"");
-    let preset_example = match runtime.split_once('@').map_or(*runtime, |(id, _)| id) {
+    let preset_example = match runtime_id {
         "bun" => "tanstack-start",
         "node" => "nextjs",
         _ => "my-preset",
     };
-    let preset_line = if *preset_ref == Some("nextjs") {
+    let preset_line = if !supports_presets {
+        String::new()
+    } else if *preset_ref == Some("nextjs") {
         "# Wrap your Next.js config with withTako() from tako.sh/nextjs.\npreset = \"nextjs\""
             .to_string()
     } else if let Some(preset_ref) = preset_ref {
         format!("preset = \"{}\"", preset_ref)
     } else {
         format!("# preset = \"{}\"", preset_example)
+    };
+    let preset_block = if supports_presets {
+        format!("# App preset (provides main + assets defaults).\n{preset_line}\n")
+    } else {
+        String::new()
     };
     let assets_line = if assets.is_empty() {
         "# assets = [\"public\", \".output/public\"]".to_string()
@@ -202,9 +215,7 @@ name = "{app_name}"
 # The version selects the toolchain in generated images. Local dev uses your installed runtime.
 {runtime_line}
 
-# App preset (provides main + assets defaults).
-{preset_line}
-{assets_line}
+{preset_block}{assets_line}
 
 # Build configuration.
 {build_header}
@@ -261,7 +272,7 @@ route = "{production_route}"
         app_name = app_name,
         main_line = main_line,
         runtime_line = runtime_line,
-        preset_line = preset_line,
+        preset_block = preset_block,
         production_route = production_route
     )
 }

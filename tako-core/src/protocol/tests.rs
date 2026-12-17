@@ -116,17 +116,6 @@ fn compose_group_status_roundtrips_service_identities() {
 }
 
 #[test]
-fn management_auth_message_includes_context_and_body() {
-    // CodeQL[rust/hard-coded-cryptographic-value]: fixed nonce keeps this protocol fixture deterministic.
-    let message = management_auth_message("1778220000", "abc123", br#"{"command":"list"}"#);
-
-    assert_eq!(
-        message,
-        b"tako-management-rpc-v0\n1778220000\nabc123\n{\"command\":\"list\"}"
-    );
-}
-
-#[test]
 fn release_upload_deadline_scales_with_image_size_and_stays_bounded() {
     let mib = 1024 * 1024;
     assert_eq!(release_images_upload_timeout(1).as_secs(), 306);
@@ -158,7 +147,6 @@ fn test_prepare_release_command_roundtrip() {
         app: "my-app".to_string(),
         path: "/opt/tako/apps/my-app/releases/v1".to_string(),
         secrets_digest: Some("digest".into()),
-        force: false,
     };
     let json = serde_json::to_string(&cmd).unwrap();
     assert!(json.contains(r#""command":"prepare_release""#));
@@ -168,12 +156,10 @@ fn test_prepare_release_command_roundtrip() {
             app,
             path,
             secrets_digest,
-            force,
         } => {
             assert_eq!(app, "my-app");
             assert_eq!(path, "/opt/tako/apps/my-app/releases/v1");
             assert_eq!(secrets_digest.as_deref(), Some("digest"));
-            assert!(!force);
         }
         _ => panic!("Expected PrepareRelease command"),
     }
@@ -207,7 +193,6 @@ fn release_upload_commands_roundtrip() {
                 cloudflare_api_token: None,
             },
             secrets_digest: Some("digest".to_string()),
-            force: false,
         },
         Command::CleanupRelease {
             app: "my-app/production".to_string(),
@@ -248,7 +233,6 @@ fn test_deploy_command_serialization_includes_scaling() {
         storages: None,
         databases: None,
         ssl: SslBinding::default(),
-        force: false,
     };
     let json = serde_json::to_string(&cmd).unwrap();
     assert!(json.contains(r#""command":"deploy""#));
@@ -270,7 +254,6 @@ fn test_deploy_command_serialization_includes_ssl_binding() {
             provider: SslProvider::Cloudflare,
             cloudflare_api_token: Some("token".to_string()),
         },
-        force: false,
     };
 
     let json = serde_json::to_string(&cmd).unwrap();
@@ -291,7 +274,6 @@ fn test_deploy_command_serialization_includes_source_ip_mode() {
         storages: None,
         databases: None,
         ssl: SslBinding::default(),
-        force: false,
     };
 
     let json = serde_json::to_string(&cmd).unwrap();
@@ -319,7 +301,6 @@ fn test_deploy_command_deserialization_defaults_secrets_when_missing() {
             secrets_digest,
             storages,
             ssl,
-            force,
             ..
         } => {
             assert_eq!(app, "my-app");
@@ -330,7 +311,6 @@ fn test_deploy_command_deserialization_defaults_secrets_when_missing() {
             assert!(secrets_digest.is_none());
             assert!(storages.is_none());
             assert_eq!(ssl.provider, SslProvider::LetsEncrypt);
-            assert!(!force);
         }
         _ => panic!("Expected deploy command"),
     }
@@ -745,7 +725,6 @@ fn test_deploy_with_none_secrets_keeps_existing() {
         storages: None,
         databases: None,
         ssl: SslBinding::default(),
-        force: false,
     };
     let json = serde_json::to_string(&cmd).unwrap();
     let parsed: Command = serde_json::from_str(&json).unwrap();
@@ -785,7 +764,6 @@ fn parses_run_release_command() {
             vars,
             secrets_digest,
             databases,
-            force,
             ..
         } => {
             assert!(databases.is_empty());
@@ -794,7 +772,6 @@ fn parses_run_release_command() {
             assert!(path.contains("releases"));
             assert_eq!(vars.get("NODE_ENV").map(String::as_str), Some("production"));
             assert_eq!(secrets_digest.as_deref(), Some("digest"));
-            assert!(!force);
         }
         _ => panic!("Expected RunRelease command"),
     }

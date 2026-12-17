@@ -8,4 +8,4 @@ cd "$(dirname "$0")"
 export CGO_ENABLED=0 GOOS=linux
 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$out/go-http" go/main.go
 chmod 755 "$out/go-http"
-python3 scratch.py "$out" go "$(go env GOARCH)"
+bun scratch.ts "$out" go "$(go env GOARCH)"

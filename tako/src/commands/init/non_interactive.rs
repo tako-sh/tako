@@ -25,6 +25,20 @@ pub(super) fn run_non_interactive(
     let inferred_main = adapter.infer_main_entrypoint(project_dir);
     let main = if adapter == BuildAdapter::Unknown || nextjs {
         None
+    } else if adapter == BuildAdapter::Rust {
+        if let Some(main) = existing
+            .and_then(|c| c.main.clone())
+            .filter(|main| !main.trim().is_empty())
+        {
+            Some(main)
+        } else if let Some(inferred) = inferred_main {
+            Some(inferred)
+        } else {
+            return Err(
+                "Cannot infer a single Cargo binary target. Set main in tako.toml to the Cargo binary name (or add default-run) and rerun tako init."
+                    .into(),
+            );
+        }
     } else if let Some(inferred) = inferred_main {
         if preset_dm.as_deref() == Some(inferred.as_str()) {
             None

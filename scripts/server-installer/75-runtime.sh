@@ -127,7 +127,6 @@ Type=exec
 # Keep future task launches and completion recorders on the stable installed
 # path, even when an upgrade replaces the running daemon's executable.
 Environment=TAKO_RUNTIME_BINARY=/usr/local/bin/tako-server
-Environment=TAKO_OCI_RUNTIME=tako-run
 Environment=TAKO_DATA_DIR=$TAKO_HOME
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus

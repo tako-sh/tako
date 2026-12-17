@@ -1,4 +1,4 @@
-//! Accept only the exact raw USTAR / OCI format emitted by workloads/scratch.py.
+//! Accept only the exact raw USTAR / OCI format emitted by workloads/scratch.ts.
 //! The caller pins a trusted manifest. A digest obtained from an untrusted
 //! index does not authenticate its publisher. Never use this as a layer applier.
 use oci_spec::image::{Descriptor, DigestAlgorithm, ImageIndex, ImageManifest, MediaType};
@@ -163,7 +163,7 @@ fn header(size: u64) -> Result<tar::Header> {
     entry.set_gid(0);
     entry.set_mode(0o755);
     entry.set_cksum();
-    // Python tarfile writes six octal digits followed by NUL and space.
+    // The USTAR fixture format writes six octal digits followed by NUL and space.
     let checksum = &mut entry.as_old_mut().cksum;
     checksum.copy_within(1..8, 0);
     checksum[7] = b' ';

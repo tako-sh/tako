@@ -322,15 +322,25 @@ mod tests {
         let Profile::Active { profile } = &mut previous else {
             panic!()
         };
-        let revocation = profile
+        let member = profile
             .snapshot
-            .plan_revocation(
-                tako_network::RevocationId::random().unwrap(),
-                &profile.snapshot.network.initial_admin,
-                &fixture.server,
-                now().unwrap(),
-            )
-            .unwrap();
+            .members
+            .iter()
+            .find(|member| member.device_id == fixture.server)
+            .unwrap()
+            .clone();
+        let sequence = profile.snapshot.next_sequence().unwrap();
+        let revocation = tako_network::Revocation::of(
+            tako_network::RevocationId::random().unwrap(),
+            &member,
+            profile.snapshot.network.initial_admin.clone(),
+            Default::default(),
+            now().unwrap(),
+            sequence,
+            &fixture.keys,
+            profile.snapshot.network.initial_admin.clone(),
+        )
+        .unwrap();
         profile.snapshot.revocations.push(revocation.clone());
         profile.trusted_servers.clear();
         let refreshed = active_from_snapshot(&previous, stale).unwrap();
@@ -387,15 +397,25 @@ mod tests {
         let Profile::Pending { profile } = &mut pending else {
             panic!()
         };
-        let revocation = profile
+        let member = profile
             .snapshot
-            .plan_revocation(
-                tako_network::RevocationId::random().unwrap(),
-                &profile.snapshot.network.initial_admin,
-                &fixture.server,
-                now().unwrap(),
-            )
-            .unwrap();
+            .members
+            .iter()
+            .find(|member| member.device_id == fixture.server)
+            .unwrap()
+            .clone();
+        let sequence = profile.snapshot.next_sequence().unwrap();
+        let revocation = tako_network::Revocation::of(
+            tako_network::RevocationId::random().unwrap(),
+            &member,
+            profile.snapshot.network.initial_admin.clone(),
+            Default::default(),
+            now().unwrap(),
+            sequence,
+            &fixture.keys,
+            profile.snapshot.network.initial_admin.clone(),
+        )
+        .unwrap();
         profile.snapshot.revocations.push(revocation.clone());
         let merged = accept_activation(&pending, active, &fixture.keys).unwrap();
         assert_eq!(merged.snapshot().revocations, vec![revocation]);

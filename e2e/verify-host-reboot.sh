@@ -16,8 +16,8 @@ remote() {
 }
 
 snapshot() {
-  remote 'uid=$(id -u tako) && sudo -n -H -u tako env XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus python3 - snapshot' "$kind" \
-    < "$root/docker/server/lifecycle.py"
+  remote 'uid=$(id -u tako) && sudo -n -H -u tako env XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus bun - snapshot' "$kind" \
+    < "$root/docker/server/lifecycle.ts"
 }
 
 check_worker() {

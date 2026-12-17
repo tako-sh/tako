@@ -18,8 +18,6 @@ set -eu
 #   TAKO_HTTP_PORT          public HTTP port for tako-server (default: 80)
 #   TAKO_HTTPS_PORT         public HTTPS port for tako-server (default: 443)
 #   TAKO_VPN_PROVIDER       native only (alias: TAKO_VPN; default: native)
-#   TAKO_MANAGEMENT_HOST    assigned native network IP to bind remote management on (optional)
-#                           if unset, installer reads applied native network state
 #   TAKO_SSH_PUBKEY         public key line to authorize for TAKO_USER (optional)
 #   TAKO_PAIRING_ENDPOINT   reachable pairing host:port (default: local route address and HTTPS port)
 #   TAKO_WIREGUARD_ENDPOINT advertised peer IP:UDP port (default: local route address on 51820)
@@ -55,7 +53,6 @@ TAKO_HOME="${TAKO_HOME:-/opt/tako}"
 TAKO_SOCKET="${TAKO_SOCKET:-/var/run/tako/tako.sock}"
 TAKO_HTTP_PORT="${TAKO_HTTP_PORT:-}"
 TAKO_HTTPS_PORT="${TAKO_HTTPS_PORT:-}"
-TAKO_MANAGEMENT_HOST="${TAKO_MANAGEMENT_HOST:-}"
 TAKO_VPN="${TAKO_VPN_PROVIDER:-${TAKO_VPN:-}}"
 TAKO_DOWNLOAD_BASE_URL="${TAKO_DOWNLOAD_BASE_URL:-}"
 TAKO_ALLOW_INSECURE_DOWNLOAD_BASE="${TAKO_ALLOW_INSECURE_DOWNLOAD_BASE:-}"
@@ -63,7 +60,6 @@ TAKO_REPO_OWNER="${TAKO_REPO_OWNER:-tako-sh}"
 TAKO_REPO_NAME="${TAKO_REPO_NAME:-tako}"
 TAKO_RELEASE_TAG="${TAKO_RELEASE_TAG:-latest}"
 TAKO_RESTART_SERVICE="${TAKO_RESTART_SERVICE:-1}"
-TAKO_MANAGEMENT_ARGS=""
 TAKO_NETWORK_UNIT_ARGS=""
 TAKO_PUBLIC_PORT_ARGS=""
 TAKO_SERVER_INSTALL_REFRESH_HELPER="/usr/local/bin/tako-server-install-refresh"
@@ -182,67 +178,6 @@ download_file() {
 is_enabled() {
   case "${1:-}" in
     1|true|TRUE|yes|YES|on|ON)
-      return 0
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}
-
-# Shared by installation and the root-owned recovery helper. Accept only an
-# address reported by the selected local agent, never an arbitrary private IP.
-
-configure_management_http() {
-  saved_vpn=native
-  if [ -r /usr/local/libexec/tako/vpn-provider ]; then
-    IFS= read -r saved_vpn < /usr/local/libexec/tako/vpn-provider
-  fi
-  TAKO_VPN="${TAKO_VPN:-$saved_vpn}"
-  case "$TAKO_VPN" in
-    native) ;;
-    *) echo "error: only native Tako networking is supported; re-enroll with tako network server add --network <network>" >&2; exit 1 ;;
-  esac
-
-  requested_management_host="$TAKO_MANAGEMENT_HOST"
-  preferred_management_host="$requested_management_host"
-  if [ -z "$preferred_management_host" ] && [ "$TAKO_VPN" = "$saved_vpn" ]; then
-    preferred_management_host="$(existing_service_arg_value --management-host || true)"
-  fi
-  TAKO_MANAGEMENT_HOST="$(/usr/local/libexec/tako/tako-network-helper --native-address "$preferred_management_host" 2>/dev/null || true)"
-  if [ -z "$TAKO_MANAGEMENT_HOST" ] && [ -z "$requested_management_host" ] && [ -n "$preferred_management_host" ]; then
-    TAKO_MANAGEMENT_HOST="$(/usr/local/libexec/tako/tako-network-helper --native-address "" 2>/dev/null || true)"
-  fi
-  if [ -n "$requested_management_host" ] && [ -z "$TAKO_MANAGEMENT_HOST" ]; then
-    echo "error: TAKO_MANAGEMENT_HOST must be an address assigned to this server by $TAKO_VPN." >&2
-    exit 1
-  fi
-  if [ -n "$TAKO_MANAGEMENT_HOST" ]; then
-    TAKO_MANAGEMENT_ARGS="--management-host $TAKO_MANAGEMENT_HOST"
-    echo "OK remote management bound to $TAKO_VPN address $TAKO_MANAGEMENT_HOST"
-    return
-  fi
-  if [ -e "$TAKO_HOME/native-network.json" ] && is_enabled "$TAKO_RESTART_SERVICE"; then
-    echo "error: this server is enrolled but its network address is unavailable. Check systemctl status tako-network-agent." >&2
-    exit 1
-  fi
-}
-
-process_has_management_host() {
-  pid="$1"
-  host="$2"
-  case "$pid" in
-    ''|0|*[!0-9]*)
-      return 1
-      ;;
-  esac
-  if [ ! -r "/proc/$pid/cmdline" ]; then
-    return 1
-  fi
-
-  cmdline="$(tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
-  case "$cmdline" in
-    *"--management-host $host"*|*"--management-host=$host"*)
       return 0
       ;;
     *)
@@ -556,7 +491,7 @@ can_handoff_pairing_token() {
 can_rotate_installed_token() {
   [ "$SERVICE_MANAGER" = systemd ] && is_enabled "$TAKO_RESTART_SERVICE" &&
     [ "$TAKO_USER:$TAKO_HOME" = tako:/opt/tako ] && can_handoff_pairing_token &&
-    [ -z "${TAKO_SERVER_URL:-}$TAKO_DOWNLOAD_BASE_URL$TAKO_HTTP_PORT$TAKO_HTTPS_PORT${TAKO_SSH_PUBKEY:-}$TAKO_VPN$TAKO_MANAGEMENT_HOST${TAKO_SERVER_NAME:-}" ] &&
+    [ -z "${TAKO_SERVER_URL:-}$TAKO_DOWNLOAD_BASE_URL$TAKO_HTTP_PORT$TAKO_HTTPS_PORT${TAKO_SSH_PUBKEY:-}$TAKO_VPN${TAKO_SERVER_NAME:-}" ] &&
     [ "$TAKO_RELEASE_TAG:$TAKO_REPO_OWNER/$TAKO_REPO_NAME" = latest:tako-sh/tako ] &&
     [ -f "$TAKO_HOME/pairing-state.json" ] &&
     systemctl is-active --quiet tako-pairing.service &&
@@ -683,7 +618,7 @@ case "$action" in
     [ "$#" -eq 1 ] || { echo "error: expected one maintenance action" >&2; exit 1; }
     ;;
   configure)
-    [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || { echo "error: configure requires HTTP and HTTPS ports, a VPN provider, and an optional VPN IP" >&2; exit 1; }
+    [ "$#" -eq 4 ] || { echo "error: configure requires HTTP and HTTPS ports and a VPN provider" >&2; exit 1; }
     case "$4" in
       native) ;;
       *) echo "error: only native Tako networking is supported" >&2; exit 1 ;;
@@ -778,42 +713,21 @@ case "$action" in
           systemctl try-restart "$unit.service" || failed=1
         fi
       done
-      if [ -f "${backup%.tar}.crun" ]; then
-        # Only retire the first helper after the legacy controller has
-        # returned. Preserve the rollback files if recovery needs a retry.
-        [ "$failed" = 0 ] || exit "$failed"
-        rm -f /usr/local/bin/tako-run "${backup%.tar}.crun"
+      if [ "$failed" = 0 ]; then
+        rm -f "$backup" "$backup.active"
       fi
-      rm -f "$backup" "$backup.active"
       exit "$failed"
     fi
     exit 0
     ;;
   cleanup-upgrade)
-    rm -f /usr/local/bin/tako-server.prev "$backup" "$backup.active" "${backup%.tar}.crun"
+    rm -f /usr/local/bin/tako-server.prev "$backup" "$backup.active"
     exit 0
     ;;
   configure)
     [ "$saved_vpn" = native ] && [ "$saved_vpn" = "$4" ] || { echo "error: server uses $saved_vpn; reinstall as administrator to change its VPN provider" >&2; exit 1; }
-    management_host="$(/usr/local/libexec/tako/tako-network-helper --native-address "${5:-}")" || {
-      echo "error: connect this server to $saved_vpn before starting tako-server" >&2; exit 1;
-    }
-    # The helper validates the assigned ULA. Keep its output safe for sed
-    # even if the installed helper is stale or prints an extra diagnostic.
-    case "$management_host" in
-      *[!0-9a-f:]*) exit 1 ;;
-      fc??:*|fd??:*) ;;
-      *) exit 1 ;;
-    esac
     for service_file in /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service; do
       [ -f "$service_file" ] || continue
-      if [ "$service_file" != /etc/systemd/system/tako-server-standby.service ]; then
-        if grep -q -- '--management-host ' "$service_file"; then
-          sed -i "s/--management-host [^ ]*/--management-host $management_host/" "$service_file"
-        else
-          sed -i "s/--https-port [0-9][0-9]*/& --management-host $management_host/" "$service_file"
-        fi
-      fi
       sed -i "s/--http-port [0-9][0-9]*/--http-port $2/g; s/--https-port [0-9][0-9]*/--https-port $3/g" "$service_file"
     done
     if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
@@ -945,14 +859,6 @@ EOF
 
 if is_enabled "$TAKO_RESTART_SERVICE" && [ "$SERVICE_MANAGER" = "none" ]; then
   echo "error: systemd must be running to start tako-server" >&2
-  exit 1
-fi
-
-# An old installation can own live containers and volumes outside the data
-# directory. Never replace its executable, units, or rollback state in place.
-if [ -e /etc/systemd/system/tako-podman-runtime.service ] ||
-   [ -L /etc/systemd/system/tako-podman-runtime.service ]; then
-  echo "error: this server uses Podman. Migrate its applications, named volumes and rollback history before installing the OCI runtime." >&2
   exit 1
 fi
 
@@ -1185,9 +1091,7 @@ install_oci_runtime() {
   if [ "$TAKO_REGISTRY_PULLS" = 1 ] && ! need_cmd /usr/bin/skopeo; then
     set -- "$@" skopeo
   fi
-  for helper in crun slirp4netns; do
-    if ! need_cmd "$helper"; then set -- "$@" "$helper"; fi
-  done
+  if ! need_cmd slirp4netns; then set -- "$@" slirp4netns; fi
   if ! need_cmd /usr/bin/bwrap; then set -- "$@" bubblewrap; fi
   if ! need_cmd /usr/bin/unshare || ! need_cmd runuser; then
     set -- "$@" util-linux
@@ -1213,7 +1117,7 @@ install_oci_runtime() {
     echo "error: registry pulls require /usr/bin/skopeo" >&2
     exit 1
   fi
-  for dependency in crun slirp4netns /usr/bin/bwrap newuidmap newgidmap /usr/bin/unshare runuser; do
+  for dependency in slirp4netns /usr/bin/bwrap newuidmap newgidmap /usr/bin/unshare runuser; do
     need_cmd "$dependency" || { echo "error: missing rootless runtime dependency: $dependency" >&2; exit 1; }
   done
   # Older helpers lack nftables isolation. Check before replacing the proxy.
@@ -1484,6 +1388,15 @@ esac
 verify_release_checksum() (
   manifest="$1" rsa_signature="$2" pq_signature="$3" artifact="$4"
   export LC_ALL=C
+  command -v openssl >/dev/null 2>&1 || {
+    echo 'error: OpenSSL 3.5+ with ML-DSA-65 support is required to verify release signatures. Install it and put it first on PATH.' >&2
+    exit 1
+  }
+  if ! openssl list -signature-algorithms 2>/dev/null | grep -qi 'ml-dsa-65'; then
+    found="$(openssl version 2>/dev/null || echo unknown)"
+    echo "error: OpenSSL 3.5+ with ML-DSA-65 support is required to verify release signatures (found: $found). Install OpenSSL 3.5+ and put it first on PATH." >&2
+    exit 1
+  fi
   [ "$(wc -c < "$manifest")" -le 65536 ] &&
     [ "$(wc -c < "$rsa_signature")" -eq 384 ] &&
     [ "$(wc -c < "$pq_signature")" -eq 3309 ] || {
@@ -1677,9 +1590,6 @@ if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; t
       if systemctl is-active --quiet "$unit.service"; then printf '%s\n' "$unit" >> "$backup.active"; fi
     done
     mv -f "$backup.new" "$backup"
-    # The old supervisor cannot adopt a Rust bundle. Keep creating crun
-    # bundles until cleanup-upgrade commits the first runtime migration.
-    if [ ! -f usr/local/bin/tako-run ]; then : > "${backup%.tar}.crun"; fi
   )
 fi
 
@@ -1705,14 +1615,13 @@ chmod 0700 "$socket_dir"
 echo "OK prepared data and socket directories"
 
 install_native_network
-configure_management_http
 
 validate_ssh_pubkey
 
 # Install authorized_keys for SSH and remote management (optional).
 if [ -n "${TAKO_SSH_PUBKEY:-}" ]; then
   printf '%s' "$TAKO_SSH_PUBKEY" | /usr/local/libexec/tako/tako-network-helper --enroll
-  echo 'OK enrolled SSH and management key; existing keys retained'
+  echo 'OK enrolled SSH key; existing keys retained'
 else
   echo 'No new SSH key supplied; existing SSH and management keys retained'
 fi
@@ -1871,7 +1780,6 @@ Type=exec
 # Keep future task launches and completion recorders on the stable installed
 # path, even when an upgrade replaces the running daemon's executable.
 Environment=TAKO_RUNTIME_BINARY=/usr/local/bin/tako-server
-Environment=TAKO_OCI_RUNTIME=tako-run
 Environment=TAKO_DATA_DIR=$TAKO_HOME
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
@@ -1929,7 +1837,7 @@ Delegate=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/local/bin/tako-server --socket $TAKO_SOCKET --data-dir $TAKO_HOME $TAKO_PUBLIC_PORT_ARGS $TAKO_MANAGEMENT_ARGS
+ExecStart=/usr/local/bin/tako-server --socket $TAKO_SOCKET --data-dir $TAKO_HOME $TAKO_PUBLIC_PORT_ARGS
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=always
 RestartSec=1

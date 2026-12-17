@@ -9,15 +9,73 @@ fn rust_project_ignores_an_ancestor_bun_workspace() {
     std::fs::create_dir_all(&app).unwrap();
     std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"users\"\n").unwrap();
 
+    let cfg = TakoToml::default();
     assert_eq!(
-        resolve_local_build_adapter(&app, &TakoToml::default()).unwrap(),
-        BuildAdapter::Unknown
+        resolve_local_build_adapter(&app, &cfg).unwrap(),
+        BuildAdapter::Rust
     );
+    assert_eq!(resolve_dev_preset_ref(&app, &cfg).unwrap(), "rust");
     let command = vec!["cargo".to_string(), "run".to_string()];
-    assert!(
-        uses_explicit_command_without_runtime_preset(&app, &TakoToml::default(), Some(&command))
-            .unwrap()
-    );
+    assert!(!uses_explicit_command_without_runtime_preset(&app, &cfg, Some(&command)).unwrap());
+    let resolved = resolve_dev_run_command(
+        &cfg,
+        &crate::build::BuildPreset::default(),
+        "app",
+        BuildAdapter::Rust,
+        false,
+        &app,
+        Some(&command),
+    )
+    .unwrap();
+    assert_eq!(resolved, command);
+    let default = resolve_dev_run_command(
+        &cfg,
+        &crate::build::BuildPreset::default(),
+        "",
+        BuildAdapter::Rust,
+        false,
+        &app,
+        None,
+    )
+    .unwrap();
+    assert_eq!(default, vec!["cargo", "run"]);
+}
+
+#[test]
+fn rust_dev_uses_the_selected_binary_even_when_cargo_defaults_to_another() {
+    let temp = TempDir::new().unwrap();
+    let app = temp.path();
+    std::fs::create_dir_all(app.join("src/bin")).unwrap();
+    std::fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"users\"\nversion = \"0.1.0\"\ndefault-run = \"worker\"\n",
+    )
+    .unwrap();
+    for bin in ["worker", "server"] {
+        std::fs::write(app.join(format!("src/bin/{bin}.rs")), "fn main() {}").unwrap();
+    }
+    let mut cfg = TakoToml::default();
+    for (configured, expected) in [(None, "worker"), (Some("server"), "server")] {
+        cfg.main = configured.map(str::to_owned);
+        let main = crate::commands::deploy::resolve_deploy_main(
+            app,
+            BuildAdapter::Rust,
+            &cfg,
+            Some("app"),
+        )
+        .unwrap();
+        let command = resolve_dev_run_command(
+            &cfg,
+            &crate::build::BuildPreset::default(),
+            &main,
+            BuildAdapter::Rust,
+            false,
+            app,
+            None,
+        )
+        .unwrap();
+        assert_eq!(command, ["cargo", "run", "--bin", expected]);
+    }
 }
 
 #[test]
@@ -61,10 +119,11 @@ fn a_rust_exporter_keeps_rust_startup_for_a_mixed_project() {
 
     assert_eq!(
         resolve_local_build_adapter(temp.path(), &cfg).unwrap(),
-        BuildAdapter::Unknown
+        BuildAdapter::Rust
     );
+    assert_eq!(resolve_dev_preset_ref(temp.path(), &cfg).unwrap(), "rust");
     assert!(
-        uses_explicit_command_without_runtime_preset(temp.path(), &cfg, Some(&command)).unwrap()
+        !uses_explicit_command_without_runtime_preset(temp.path(), &cfg, Some(&command)).unwrap()
     );
 }
 

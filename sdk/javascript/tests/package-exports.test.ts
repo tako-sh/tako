@@ -28,12 +28,13 @@ describe("package exports", () => {
     });
   });
 
-  test("declares the Next.js export from dist output", () => {
+  test("exposes the Next.js adapter to ESM and the CommonJS loader for next.config.ts", () => {
     const packageJson = readPackageJson();
 
     expect(packageJson.exports["./nextjs"]).toEqual({
       types: "./dist/nextjs.d.mts",
       import: "./dist/nextjs.mjs",
+      require: "./dist/nextjs.mjs",
     });
   });
 

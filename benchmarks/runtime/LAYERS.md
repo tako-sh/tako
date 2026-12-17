@@ -1,10 +1,10 @@
 # Rootless multi-layer experiment
 
-The [Rust helper](supervisor/src/layers.rs) prepares one shared, flattened image tree at deployment. Each invocation gets a separate writable OverlayFS view. The [exercise](layers.py) builds a local two-layer image, starts two concurrent overlay consumers, then optionally runs the trusted static Go HTTP fixture through crun. This experiment has no production entry point.
+The [Rust helper](supervisor/src/layers.rs) prepares one shared, flattened image tree at deployment. Each invocation gets a separate writable OverlayFS view. The [exercise](layers.ts) builds a local two-layer image, starts two concurrent overlay consumers, then optionally runs the trusted static Go HTTP fixture through crun. This experiment has no production entry point.
 
 ## Reproduce
 
-Run on Linux as an unprivileged account with working user and mount namespaces, procfs, `openat2`, native rootless OverlayFS with `userxattr`, and a suitable local filesystem under the account's home directory. Install Python 3, util-linux, `/usr/bin/bwrap` and `/usr/bin/umoci` 0.6.0. The HTTP exercise also needs crun and a systemd user manager with CPU, memory and process limit delegation. Build the static Go workload on a client or CI worker for the guest architecture.
+Run on Linux as an unprivileged account with working user and mount namespaces, procfs, `openat2`, native rootless OverlayFS with `userxattr`, and a suitable local filesystem under the account's home directory. Install Bun, util-linux, `/usr/bin/bwrap` and `/usr/bin/umoci` 0.6.0. The HTTP exercise also needs crun and a systemd user manager with CPU, memory and process limit delegation. Build the static Go workload on a client or CI worker for the guest architecture.
 
 From `benchmarks/runtime` on the build machine run
 
@@ -14,10 +14,10 @@ cargo build --manifest-path supervisor/Cargo.toml --locked --release
 cargo test --manifest-path supervisor/Cargo.toml --locked --release layers::
 ```
 
-Copy the release binary, `out/go-http`, `layers.py` and `launch.py` to the test account. Put the two Python files together. Run the following in that directory on the guest, adjusting binary paths as needed.
+Copy the release binary, `out/go-http`, `layers.ts`, `launch.ts`, `linux.ts` and `archive.ts` to the test account. Put these TypeScript files together. Run the following in that directory on the guest, adjusting binary paths as needed.
 
 ```sh
-python3 layers.py ./tako-runtime-bench ./go-http
+bun layers.ts ./tako-runtime-bench ./go-http
 ```
 
 Omit `./go-http` to exercise storage only. Use the local fixture exclusively. The optional argument is a trusted executable supplied by the operator. All launch configuration comes from the benchmark.
@@ -41,7 +41,7 @@ This check exercised preparation of the base filesystem only. The HTTP exercise 
 3. [umoci 0.6.0](https://github.com/opencontainers/umoci/blob/v0.6.0/oci/layer/tar_extract.go) applies layers and whiteouts in order. Only the deployment step needs umoci and bubblewrap. The sandbox exposes read-only tools, libraries and input, a fresh network namespace, private procfs, minimal devices, a 16 MiB temporary filesystem and one writable host directory for output. The helper clears the environment, retains only namespace-scoped `CHOWN`, `FOWNER`, `DAC_OVERRIDE` and `FSETID`, and times out after 120 seconds. The last capability lets umoci preserve directory setgid inheritance for mapped groups. Setuid directories and privileged link modes are rejected. It consumes no generated runtime bundle.
 4. The supervisor uses a private, mode-0700 working directory. A successful unpack publishes `prepared/` without replacing any existing tree. The identity records the original manifest digest and exact UID and GID mappings. Preparation takes an exclusive directory lock. Concurrent overlay consumers take shared locks and reject mismatches.
 5. Each consumer mounts the shared tree as the lower of a `nosuid,nodev,userxattr` overlay with freshly allocated work and upper directories. Only the overlay view goes to crun. The callback receives its absolute path in `TAKO_BENCH_ROOTFS` and must wait for all consumers before returning. The helper unmounts before deleting any instance files. A failed unmount leaves the directory for investigation.
-6. The HTTP exercise uses the [fixture policy](launch.py) with a read-only application root, no capabilities, no-new-privileges and a syscall allowlist. The outer `unshare` already provides a separate user namespace. A systemd user scope enforces a combined 128 MiB, 64-task and one-CPU budget for the launcher and workload. crun's own cgroup manager is disabled for this exercise. The test verifies the workload's effective cgroup limits before sending HTTP.
+6. The HTTP exercise uses the [fixture policy](launch.ts) with a read-only application root, no capabilities, no-new-privileges and a syscall allowlist. The outer `unshare` already provides a separate user namespace. A systemd user scope enforces a combined 128 MiB, 64-task and one-CPU budget for the launcher and workload. crun's own cgroup manager is disabled for this exercise. The test verifies the workload's effective cgroup limits before sending HTTP.
 
 ## Boundaries
 
@@ -75,7 +75,7 @@ skopeo --override-os linux --override-arch amd64 copy \
   done
 )
 for app in minimal framework; do
-  python3 -B bun_image.py build "$out/bookworm" "$out/$app-http" "$out/$app-image" >"$out/$app.pin"
+  bun bun_image.ts build "$out/bookworm" "$out/$app-http" "$out/$app-image" >"$out/$app.pin"
 done
 ```
 
@@ -90,8 +90,8 @@ for app in minimal framework; do
   pin=$(cat "$out/$app.pin")
   (cd "$work" && unshare --map-auto --map-root-user --mount --net --pid --fork --mount-proc \
     -- "$runtime" layers prepare "$out/$app-image" "$pin")
-  python3 -B bun_image.py measure "$work" "$pin" "$app" "$runtime" > "$out/$app.jsonl"
-  python3 -B report.py "$out/$app.jsonl"
+  bun bun_image.ts measure "$work" "$pin" "$app" "$runtime" > "$out/$app.jsonl"
+  bun report.ts "$out/$app.jsonl"
 done
 ```
 

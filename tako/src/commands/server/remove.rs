@@ -63,16 +63,10 @@ pub(super) async fn remove_server(
 
     if is_last_server(&servers, &server) {
         let network = network_name.as_deref().unwrap_or_default();
-        if !assume_yes {
-            return Err(format!(
-                "{server_name} is the last server in network {network}. Removing it leaves nothing to deploy to and no server to recover client access from. Pass --yes to remove it anyway."
-            )
-            .into());
-        }
-        output::warning(&format!(
-            "{} is the last server in network {network}",
-            output::strong(&server_name)
-        ));
+        return Err(format!(
+            "{server_name} is the last server in network {network}. Removing it leaves nothing to deploy to and no server to recover client access from. Add another server before removing it."
+        )
+        .into());
     }
 
     let apps = server_apps(&server).await;
@@ -133,7 +127,7 @@ pub(super) async fn remove_server(
             && let Some(reason) = last_server_now(target)
         {
             return Err(format!(
-                "{server_name} {reason}. Removing it leaves nothing to deploy to and no server to recover client access from. Pass --yes to remove it anyway."
+                "{server_name} {reason}. Removing it leaves nothing to deploy to and no server to recover client access from. Add another server before removing it."
             )
             .into());
         }
@@ -175,13 +169,7 @@ pub(super) async fn remove_server(
         },
         // Check again before deleting anything: a concurrent removal of another
         // server can leave this one the last after all.
-        |target| {
-            if assume_yes {
-                None
-            } else {
-                last_server_now(target)
-            }
-        },
+        last_server_now,
         async |ssh| {
             let (loading, done) = match removal {
                 Removal::Reset => (

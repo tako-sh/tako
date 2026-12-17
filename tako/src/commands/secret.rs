@@ -1,4 +1,4 @@
-use crate::build::{self, PresetGroup, resolve_local_build_adapter};
+use crate::build::{self, BuildAdapter, resolve_local_build_adapter};
 use crate::config::{SecretsStore, TakoToml};
 use crate::output;
 use clap::Subcommand;
@@ -31,8 +31,8 @@ fn refresh_generated_files_after_secret_change(
     let Ok(adapter) = resolve_local_build_adapter(project_dir, &tako_config) else {
         return;
     };
-    match adapter.preset_group() {
-        PresetGroup::Js => {
+    match adapter {
+        BuildAdapter::Bun | BuildAdapter::Node => {
             let _ = build::js::write_tako_declarations_with_config(
                 project_dir,
                 adapter,
@@ -40,14 +40,14 @@ fn refresh_generated_files_after_secret_change(
                 environment,
             );
         }
-        PresetGroup::Go => {
+        BuildAdapter::Go => {
             let _ = build::go::write_secret_accessors_with_config(
                 project_dir,
                 &tako_config,
                 environment,
             );
         }
-        PresetGroup::Unknown => {}
+        BuildAdapter::Rust | BuildAdapter::Unknown => {}
     }
 }
 

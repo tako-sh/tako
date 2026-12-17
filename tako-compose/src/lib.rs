@@ -1420,7 +1420,7 @@ mod tests {
             runtime.env[TAKO_SHARED_DATA_DIR_ENV]
         );
         assert_eq!(service["volumes"][1]["bind"]["create_host_path"], false);
-        // Rootless crun preserves the service account's supplementary groups
+        // The rootless runtime preserves the service account's supplementary groups
         // at creation. Never copy host group IDs into the container namespace.
         assert!(service.get("group_add").is_none());
         let development = render_development_override(

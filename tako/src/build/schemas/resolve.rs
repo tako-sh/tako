@@ -26,6 +26,7 @@ struct Entry {
 
 pub struct Resolved {
     pub manifests: Vec<Manifest>,
+    root: PathBuf,
     lock_path: PathBuf,
     lock: Option<String>,
 }
@@ -33,7 +34,7 @@ pub struct Resolved {
 impl Resolved {
     pub fn commit(&self) -> io::Result<bool> {
         self.lock.as_ref().map_or(Ok(false), |body| {
-            super::write_generated(&self.lock_path, body)
+            super::write_generated_in(&self.root, &self.lock_path, body)
         })
     }
 }
@@ -119,6 +120,7 @@ pub fn resolve(project: &Path, sources: &[String], update: bool) -> io::Result<R
     }
     Ok(Resolved {
         manifests,
+        root: project.to_path_buf(),
         lock_path,
         lock,
     })

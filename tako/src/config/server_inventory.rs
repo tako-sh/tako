@@ -120,13 +120,12 @@ impl Default for ServerEntry {
 }
 
 impl ServerEntry {
-    pub(crate) fn management_target(&self) -> crate::management_http::ManagementTarget {
-        match &self.native {
-            Some(target) => crate::management_http::ManagementTarget::Native(target.clone()),
-            None => crate::management_http::ManagementTarget::Legacy {
-                host: self.host.clone(),
-            },
-        }
+    pub(crate) fn native_target(
+        &self,
+    ) -> std::result::Result<crate::management_http::NativeTarget, String> {
+        self.native
+            .clone()
+            .ok_or_else(|| "Server is not an active native network member".to_string())
     }
 }
 

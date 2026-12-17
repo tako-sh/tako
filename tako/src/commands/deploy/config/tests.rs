@@ -290,6 +290,7 @@ fn explicit_start_preserves_a_configured_runtime_or_preset() {
 
     assert_eq!(adapter(&config), BuildAdapter::Bun);
     config.runtime = Some("go".into());
+    config.preset = None;
     assert_eq!(adapter(&config), BuildAdapter::Go);
 }
 

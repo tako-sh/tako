@@ -174,18 +174,43 @@ pub(crate) fn sd_notify_ready() {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrimaryStatus {
     Alive,
     IsUs,
     Down,
 }
 
-pub(crate) async fn probe_primary_socket(socket_path: &str, our_pid: u32) -> PrimaryStatus {
+/// Bound every standby probe so a wedged primary listener cannot block
+/// failure detection (and promotion) forever.
+const PRIMARY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) async fn probe_primary_socket(
+    socket_path: &str,
+    our_pid: u32,
+) -> Result<PrimaryStatus, String> {
+    probe_primary_socket_with_timeout(socket_path, our_pid, PRIMARY_PROBE_TIMEOUT).await
+}
+
+pub(crate) async fn probe_primary_socket_with_timeout(
+    socket_path: &str,
+    our_pid: u32,
+    timeout: Duration,
+) -> Result<PrimaryStatus, String> {
+    match tokio::time::timeout(timeout, probe_primary_socket_inner(socket_path, our_pid)).await {
+        Ok(status) => Ok(status),
+        Err(_) => Err(format!(
+            "timed out probing primary management socket '{socket_path}' after {} ms",
+            timeout.as_millis()
+        )),
+    }
+}
+
+async fn probe_primary_socket_inner(socket_path: &str, our_pid: u32) -> PrimaryStatus {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let mut stream = match tokio::net::UnixStream::connect(socket_path).await {
-        Ok(s) => s,
-        Err(_) => return PrimaryStatus::Down,
+    let Ok(mut stream) = tokio::net::UnixStream::connect(socket_path).await else {
+        return PrimaryStatus::Down;
     };
 
     let cmd = "{\"command\":\"server_info\"}\n";
@@ -195,7 +220,9 @@ pub(crate) async fn probe_primary_socket(socket_path: &str, our_pid: u32) -> Pri
     let _ = stream.shutdown().await;
 
     let mut buf = Vec::new();
-    let _ = stream.read_to_end(&mut buf).await;
+    if stream.read_to_end(&mut buf).await.is_err() {
+        return PrimaryStatus::Down;
+    }
     let response = String::from_utf8_lossy(&buf);
 
     if !response.contains("\"status\":\"ok\"") {
@@ -213,4 +240,101 @@ pub(crate) async fn probe_primary_socket(socket_path: &str, our_pid: u32) -> Pri
     }
 
     PrimaryStatus::Alive
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn probe_reports_timeout_and_closes_the_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("primary.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut line = [0u8; 64];
+            let _ = stream.read(&mut line).await;
+            // Hold without answering until the probe has timed out and
+            // dropped its connection; the server then observes EOF.
+            let _ = release_rx.await;
+            let mut byte = [0u8; 1];
+            let eof = stream.read(&mut byte).await.ok() == Some(0);
+            let _ = closed_tx.send(eof);
+        });
+        let started = std::time::Instant::now();
+        let error = probe_primary_socket_with_timeout(
+            &path.to_string_lossy(),
+            std::process::id(),
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "probe must honor its bound"
+        );
+        let _ = release_tx.send(());
+        let eof = tokio::time::timeout(Duration::from_secs(1), closed_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(eof, "timed-out probe must close its connection");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_distinguishes_self_other_and_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("primary.sock");
+        let missing = probe_primary_socket_with_timeout(
+            &dir.path().join("missing.sock").to_string_lossy(),
+            std::process::id(),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(missing, PrimaryStatus::Down));
+
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            for pid in [5678u64, 1234] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut line = Vec::new();
+                let mut chunk = [0u8; 64];
+                loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    line.extend_from_slice(&chunk[..n]);
+                    if n == 0 || line.contains(&b'\n') {
+                        break;
+                    }
+                }
+                let body = serde_json::json!({
+                    "status": "ok",
+                    "data": {"pid": pid}
+                })
+                .to_string();
+                stream.write_all(body.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        let socket = path.to_string_lossy();
+        assert!(matches!(
+            probe_primary_socket_with_timeout(&socket, 5678, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            PrimaryStatus::IsUs
+        ));
+        assert!(matches!(
+            probe_primary_socket_with_timeout(&socket, 9999, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            PrimaryStatus::Alive
+        ));
+        server.await.unwrap();
+    }
 }

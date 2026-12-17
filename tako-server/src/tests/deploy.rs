@@ -17,9 +17,10 @@ fn container_deploy_keeps_previous_release_on_failed_commit_and_restart() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 async fn exercise_deployment() {
-    if !python3_ok() || !python3_can_bind_loopback_tcp() {
+    if pick_free_port().is_none() {
         return;
     }
+    let fixture = test_http_fixture();
     async fn served_build(backend: &crate::lb::Backend) -> String {
         reqwest::Client::builder()
             .no_proxy()
@@ -69,36 +70,12 @@ async fn exercise_deployment() {
         storages: None,
         databases: None,
         ssl: Default::default(),
-        force: false,
     };
     for version in ["v1", "v2"] {
         let path = release(version);
         std::fs::create_dir_all(path.join("public")).unwrap();
         std::fs::write(path.join("public/build.txt"), version).unwrap();
-        std::fs::write(
-            path.join("app.py"),
-            r#"import json, os
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
-with os.fdopen(3) as bootstrap:
-    token = json.load(bootstrap)["token"]
-build = (Path(__file__).parent / "public" / "build.txt").read_bytes()
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("X-Tako-Internal-Token", token)
-        self.end_headers()
-        self.wfile.write(build)
-    def log_message(self, *args):
-        pass
-server = HTTPServer(("127.0.0.1", 0), Handler)
-with os.fdopen(4, "w") as ready:
-    print(server.server_port, file=ready)
-server.serve_forever()
-"#,
-        )
-        .unwrap();
-        write_release_manifest(&path, "go", "app.py", &["python3", "{main}"], None, 300);
+        write_release_manifest(&path, "go", "", &[fixture], None, 300);
         retain_test_release(&path);
         std::fs::write(
             temp.path()
@@ -114,7 +91,7 @@ server.serve_forever()
 
     // Fail the commit after all records have been staged.
     state.state_store.fail_app_commits(true);
-    let first = crate::management_http::handle_rpc_command(state.clone(), deploy("v1")).await;
+    let first = crate::management_rpc::handle_rpc_command(state.clone(), deploy("v1")).await;
     assert!(
         first
             .error_message()
@@ -127,7 +104,7 @@ server.serve_forever()
     assert!(state.state_store.get_secrets(app_id).unwrap().is_empty());
     state.state_store.fail_app_commits(false);
 
-    let baseline = crate::management_http::handle_rpc_command(state.clone(), deploy("v1")).await;
+    let baseline = crate::management_rpc::handle_rpc_command(state.clone(), deploy("v1")).await;
     assert!(baseline.is_ok(), "initial deployment should succeed");
     let app = state.app_manager.get_app(app_id).unwrap();
     let backend = state.load_balancer.get_backend(app_id).unwrap();
@@ -231,21 +208,8 @@ server.serve_forever()
     restarted.app_manager.stop_app(app_id).await.unwrap();
     restored.config.write().min_instances = 0;
     restored.set_state(AppState::Idle);
-    let candidate = release("v2").join("app.py");
-    let source = std::fs::read_to_string(&candidate).unwrap();
-    std::fs::write(
-        &candidate,
-        source.replace(
-            "with os.fdopen(4",
-            r#"
-import time
-gate = Path(os.environ["TAKO_DATA_DIR"]) / "allow-ready"
-while not gate.exists():
-    time.sleep(0.01)
-with os.fdopen(4"#,
-        ),
-    )
-    .unwrap();
+    let candidate = release("v2").join("gate");
+    std::fs::write(&candidate, "").unwrap();
     let request_during_deploy = async {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !restored
@@ -431,7 +395,6 @@ async fn container_deploy_must_stop_previous_compose_even_without_http_instances
             storages: None,
             databases: None,
             ssl: Default::default(),
-            force: false,
         })
         .await;
     let Response::Error { message, .. } = response else {
@@ -469,7 +432,6 @@ async fn deploy_rejects_invalid_app_name() {
             storages: Some(HashMap::new()),
             databases: None,
             ssl: tako_core::SslBinding::default(),
-            force: false,
         })
         .await;
 
@@ -609,7 +571,6 @@ async fn failed_deploy_does_not_persist_ssl_credentials() {
                 provider: tako_core::SslProvider::Cloudflare,
                 cloudflare_api_token: None,
             },
-            force: false,
         })
         .await;
 
@@ -649,7 +610,6 @@ async fn deploy_rejects_release_path_outside_managed_root() {
             storages: Some(HashMap::new()),
             databases: None,
             ssl: tako_core::SslBinding::default(),
-            force: false,
         })
         .await;
 
@@ -697,7 +657,6 @@ async fn deploy_rejects_invalid_release_version() {
             storages: Some(HashMap::new()),
             databases: None,
             ssl: tako_core::SslBinding::default(),
-            force: false,
         })
         .await;
 
@@ -752,7 +711,6 @@ async fn deploy_rejects_protocol_mismatch_before_registering_app() {
             storages: Some(HashMap::new()),
             databases: None,
             ssl: tako_core::SslBinding::default(),
-            force: false,
         })
         .await;
 

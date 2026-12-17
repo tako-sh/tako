@@ -33,6 +33,7 @@ use tokio::{
 use crate::{
     ServerState,
     native_management_ownership::{PrimaryGeneration, PrimaryHandoff},
+    unix::AcceptBackoff,
 };
 
 const SOCKET: &str = "management.sock";
@@ -218,14 +219,31 @@ impl PreparedManagement {
             generation,
         } = self;
         let mut tasks = JoinSet::new();
+        let mut accept_backoff = AcceptBackoff::new();
         let result = loop {
             tokio::select! {
                 biased;
                 _ = tasks.join_next(), if !tasks.is_empty() => (),
-                accepted = listener.accept() => {
+                _ = tokio::time::sleep_until(accept_backoff.deadline()), if accept_backoff.waiting() => accept_backoff.expired(),
+                accepted = listener.accept(), if !accept_backoff.waiting() => {
                     let (stream, _) = match accepted {
-                        Ok(accepted) => accepted,
-                        Err(error) => break Err(error),
+                        Ok(accepted) => {
+                            accept_backoff.reset();
+                            accepted
+                        }
+                        Err(error) => {
+                            if let Some(delay) = accept_backoff.record_error(&error) {
+                                tracing::warn!(
+                                    %error,
+                                    failures = accept_backoff.failures(),
+                                    ?delay,
+                                    "Native management listener accept failed; backing off"
+                                );
+                                continue;
+                            }
+                            tracing::error!(%error, "Native management listener accept failed permanently");
+                            break Err(error);
+                        }
                     };
                     if authenticate(&stream, uid).is_err() { continue; }
                     let state = state.clone();

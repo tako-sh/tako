@@ -1,7 +1,7 @@
 # Runtime comparison
 
 Use a disposable Linux host with cgroup v2, systemd user services, CPU, memory
-and PIDs delegated to the user, subordinate IDs, uidmap and Python 3.12+.
+and PIDs delegated to the user, subordinate IDs, uidmap and Bun.
 Build the supervisor and fixtures with Go and Rust on the client or CI.
 Run the tests as an ordinary user with crun. Youki is an optional comparator.
 Docker, Podman and conmon are unnecessary for the supervisor. For the
@@ -38,12 +38,12 @@ crun --version
 export TAKO_BENCH_CRUN=$(command -v crun)
 for app in go rust; do
   "$bench/workloads/build-$app.sh" "$out"
-  python3 -B "$bench/launch.py" "$out/$app-oci" --workload "$app" --samples 100 \
+  bun "$bench/launch.ts" "$out/$app-oci" --workload "$app" --samples 100 \
     --engines native crun crun-split >"$out/$app.jsonl"
-  python3 -B "$bench/report.py" "$out/$app.jsonl"
+  bun "$bench/report.ts" "$out/$app.jsonl"
 done
-python3 -B "$bench/density.py" "$out/go-oci" --engines native crun --counts 1 10 50 >"$out/density.jsonl"
-python3 -B "$bench/network/probe.py"
+bun "$bench/density.ts" "$out/go-oci" --engines native crun --counts 1 10 50 >"$out/density.jsonl"
+bun "$bench/network/probe.ts"
 ```
 
 To repeat the full historical comparison, dispatch the Runtime benchmark
@@ -62,7 +62,7 @@ Do not add cgroup memory to PSS. The same pages contribute to both.
 
 The default launch experiment leaves filesystem caches alone and starts
 a new process on every iteration. For cold filesystem runs, start
-`launch.py --pause-before-start` in a dedicated VM. After each `PREPARED`
+`launch.ts --pause-before-start` in a dedicated VM. After each `PREPARED`
 on stderr, a separate VM controller should sync the guest filesystem, drop
 the guest's clean page, dentry and inode caches, and write `START` on stdin.
 Never do this on a shared host. This keeps the prepared filesystem intact.
@@ -84,7 +84,7 @@ cargo test --locked --release --manifest-path "$bench/supervisor/Cargo.toml"
 cargo test --locked --release -p tako-server --bin tako-server --no-run \
   --message-format=json >"$out/build.jsonl"
 proxy=$(jq -r 'select(.target.name=="tako-server" and .profile.test and .executable) | .executable' "$out/build.jsonl")
-python3 -B "$bench/lifecycle.py" "$out/go-oci" \
+bun "$bench/lifecycle.ts" "$out/go-oci" \
   "$bench/supervisor/target/release/tako-runtime-bench" --proxy "$proxy" --samples 100
 ```
 
@@ -112,10 +112,10 @@ test also needs bubblewrap and umoci 0.6.0. Both use private namespaces.
 ```sh
 runtime="$bench/supervisor/target/release/tako-runtime-bench"
 "$bench/workloads/build-job.sh" "$out"
-python3 -B "$bench/jobs.py" "$out/job-oci" "$runtime"
-python3 -B "$bench/network/crun_probe.py" "$out/go-oci"
-python3 -B "$bench/layers.py" "$runtime" "$out/go-http"
-python3 -B "$bench/fleet.py" "$out/go-oci" "$runtime" --counts 1 10 50
+bun "$bench/jobs.ts" "$out/job-oci" "$runtime"
+bun "$bench/network/crun_probe.ts" "$out/go-oci"
+bun "$bench/layers.ts" "$runtime" "$out/go-http"
+bun "$bench/fleet.ts" "$out/go-oci" "$runtime" --counts 1 10 50
 "$proxy" --ignored --exact instances::spawner::detached::tests::compare_sdk_detection --nocapture
 ```
 
@@ -145,14 +145,14 @@ on persistent storage. As the test user, reload the user manager, then run
 
 ```sh
 systemctl --user daemon-reload
-python3 -B benchmarks/runtime/reboot.py stage /path/to/go-oci
+bun benchmarks/runtime/reboot.ts stage /path/to/go-oci
 ```
 
 After the first successful response, reboot only the guest. Once the user
 manager starts, run the following as the same test user.
 
 ```sh
-python3 -B benchmarks/runtime/reboot.py verify
+bun benchmarks/runtime/reboot.ts verify
 ```
 
 The test requires a different kernel boot ID, an initially sleeping app,

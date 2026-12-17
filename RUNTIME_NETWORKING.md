@@ -1,18 +1,18 @@
 # Rootless networking for a direct OCI runtime
 
-The runtime uses a shared rootless namespace anchor, a separate network broker, Netavark, Aardvark DNS and per-task network namespaces. See [runtime operation](RUNTIME.md) and [migration](scripts/MIGRATION.md) for current behavior.
+The runtime uses a shared rootless namespace anchor, a separate network broker, Netavark, Aardvark DNS and per-task network namespaces. See [runtime operation](RUNTIME.md) for current behavior.
 
 ## Research before implementation
 
 ## What worked
 
-Run [the probe](benchmarks/runtime/network/probe.py) as a normal user on Linux with Python 3.12+, util-linux, iproute2, nftables, Netavark and Aardvark DNS. The user must be able to create user and network namespaces. A systemd host also needs a working user session for Aardvark's scope.
+Run [the probe](benchmarks/runtime/network/probe.ts) as a normal user on Linux with Bun, util-linux, iproute2, nftables, Netavark and Aardvark DNS. The user must be able to create user and network namespaces. A systemd host also needs a working user session for Aardvark's scope.
 
 ```sh
-python3 benchmarks/runtime/network/probe.py
+bun benchmarks/runtime/network/probe.ts
 ```
 
-The probe passed in a Debian 13 x86-64 guest with 2 vCPUs, 1 GiB RAM, Python 3.13, Netavark 1.14.0-2 and Aardvark DNS 1.14.0-3. It ran under the unprivileged service account, without external connectivity. It invoked neither Podman nor Docker. The guest also contained Podman for comparison tests, so this run does not verify a clean installation.
+The probe passed in a Debian 13 x86-64 guest with 2 vCPUs, 1 GiB RAM, Bun 1.4, Netavark 1.14.0-2 and Aardvark DNS 1.14.0-3. It ran under the unprivileged service account, without external connectivity. It invoked neither Podman nor Docker. The guest also contained Podman for comparison tests, so this run does not verify a clean installation.
 
 - One mapped UID owned the isolated network namespace and three independently pinned endpoint namespaces. No host network interfaces were modified.
 - Two bridges each had a `web` alias. UDP A queries in each network returned its own address. A peer could connect over TCP on the same bridge. A task on the other bridge could not.
@@ -22,11 +22,11 @@ The probe times individual commands for diagnosis. QEMU software emulation makes
 
 ## What the runtime has to supply
 
-The [OCI Linux namespace contract](https://github.com/opencontainers/runtime-spec/blob/v1.2.1/config-linux.md#namespaces) lets crun join an existing network namespace. It does not allocate addresses, attach bridges, publish ports or maintain DNS. Replacing Podman requires explicit ownership of those operations.
+Tako's launcher joins the pinned network namespace prepared for each task. The network plan allocates addresses, attaches bridges, publishes ports and maintains DNS explicitly.
 
 1. **Prepare the owner.** Start a small, independently supervised, unprivileged namespace owner with the approved subordinate UID and GID mappings. Use a private mount namespace and a private, per-boot directory. Pin the user and network namespaces across proxy and runtime replacement. Keep namespace operations in a single-threaded launcher. Neither the proxy nor an application should receive authority to configure the owner network.
 2. **Prepare the deployment.** Derive managed network names and IDs from the authenticated app and environment, persistent project identity and network key. Store the normalized network fingerprint. Reserve non-overlapping subnets, gateways and Linux bridge names. Exclude the uplink, private gateway, host routes, mesh and all live or reserved networks. Detect truncated-name collisions and reject mismatched ownership. Reserve IP capacity for simultaneous old and new generations. Persist definitions for sleeping apps without retaining their task namespaces, processes or forwarding sockets.
-3. **Attach per task.** Allocate an IP lease per attachment. Create an empty network namespace, pin it, and journal the exact setup document before invoking Netavark in the owner namespace. Use runtime-generated IDs and validated service names and aliases. Verify returned interfaces, subnets and DNS addresses. Mount generated resolver and hosts files safely into the task. Give crun the pinned network namespace. Drop networking capabilities including `NET_ADMIN` and `NET_RAW` in the workload. Keep namespace handles, privileged sockets and owner state out of the task.
+3. **Attach per task.** Allocate an IP lease per attachment. Create an empty network namespace, pin it, and journal the exact setup document before invoking Netavark in the owner namespace. Use runtime-generated IDs and validated service names and aliases. Verify returned interfaces, subnets and DNS addresses. Mount generated resolver and hosts files safely into the task. Give tako-run the pinned network namespace. Drop networking capabilities including `NET_ADMIN` and `NET_RAW` in the workload. Keep namespace handles, privileged sockets and owner state out of the task.
 4. **Admit and drain.** Publish only an approved HTTP endpoint. Preserve [health checks](PROTOCOL.md#health-probes), dependency gates, replica slots, rolling replacement and rollback in [the orchestrator](tako-compose/src/rollout.rs). Bind endpoints to immutable task generations. Stop new traffic before draining, then stop the task, remove its forwarding entry, tear down the network while its namespace still exists, release its lease and finally unpin the namespace. Never recycle an address while an old route or connection pool can still target it.
 
 ### Netavark interface
@@ -117,6 +117,6 @@ Inspected amd64 package metadata and file locations, including direct dependenci
 | [Ubuntu 26.04](https://archive.ubuntu.com/ubuntu/dists/resolute/universe/binary-amd64/) | 1.16.1-3.1 and 1.16.0-3   | `/usr/lib/podman`     | slirp4netns 1.3.3, passt 20260120 |
 | [AlmaLinux 10](https://repo.almalinux.org/almalinux/10/AppStream/x86_64/os/Packages/)   | 2.1.0-1.el10 for both     | `/usr/libexec/podman` | slirp4netns 1.3.4, passt 20260728 |
 
-Ubuntu's [AppArmor package](https://archive.ubuntu.com/ubuntu/pool/main/a/apparmor/) supplies executable-specific `userns` rules for crun and Podman. A Tako launcher creating its own namespace needs its own verified policy. Keep the [existing slirp4netns selection](scripts/server-installer/50-dependencies.sh) until [pasta signal handling](https://bugs.launchpad.net/bugs/2154379) is tested under the actual launcher profile. Verify enforcing SELinux on AlmaLinux, including service transitions, socket permissions and mount labels. Do not disable either security mechanism.
+Ubuntu's [AppArmor package](https://archive.ubuntu.com/ubuntu/pool/main/a/apparmor/) supplies executable-specific `userns` rules. A Tako launcher creating its own namespace needs its own verified policy. Keep the [existing slirp4netns selection](scripts/server-installer/50-dependencies.sh) until [pasta signal handling](https://bugs.launchpad.net/bugs/2154379) is tested under the actual launcher profile. Verify enforcing SELinux on AlmaLinux, including service transitions, socket permissions and mount labels. Do not disable either security mechanism.
 
 Before cutover, require clean Ubuntu and AlmaLinux installs without engine packages, native amd64 and ARM64 tests where available, the existing private-service and Compose end-to-end tests, and measurements of namespace, setup, DNS readiness, forwarding, teardown, idle memory and reclaimed resources at 1, 10 and 50 apps. No per-app network sandbox should remain solely to reduce measured cold starts.

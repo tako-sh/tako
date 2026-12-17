@@ -552,7 +552,6 @@ async fn successful_deploy_resets_the_backoff() {
         storages: Some(HashMap::new()),
         databases: None,
         ssl: tako_core::SslBinding::default(),
-        force: false,
     };
 
     let response = state.handle_command(deploy("v1", release("v1"))).await;
@@ -690,7 +689,6 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
             secrets: HashMap::new(),
             storages: None,
             databases: HashMap::new(),
-            force: false,
         })
     };
     let error = |response: Response| match response {

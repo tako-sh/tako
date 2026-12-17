@@ -20,7 +20,6 @@ pub(crate) struct DeployRequest<'a> {
     pub(crate) storages: Option<HashMap<String, tako_core::StorageBinding>>,
     pub(crate) databases: Option<HashMap<String, tako_core::DatabaseBinding>>,
     pub(crate) ssl: tako_core::SslBinding,
-    pub(crate) force: bool,
 }
 
 impl crate::ServerState {
@@ -53,7 +52,6 @@ impl crate::ServerState {
             storages,
             databases,
             ssl,
-            force,
         } = request;
 
         tracing::info!(app = app_name, version = version, "Deploying app");
@@ -74,9 +72,7 @@ impl crate::ServerState {
                 Ok(value) => value,
                 Err(msg) => return Response::error(msg),
             };
-        if let Err(error) =
-            crate::protocol_compatibility::validate_release_protocol(&release_path, force)
-        {
+        if let Err(error) = crate::app_command::load_release_manifest(&release_path) {
             return Response::error(error);
         }
         let ssl = match self
@@ -612,7 +608,6 @@ mod signing_key_tests {
                     "files".into(),
                     local("storage/files", "new"),
                 )])),
-                force: false,
             })
             .await;
         assert!(matches!(result, Response::Ok { .. }));

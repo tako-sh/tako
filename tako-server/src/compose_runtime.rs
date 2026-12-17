@@ -484,7 +484,6 @@ mod tests {
                         ..Default::default()
                     },
                 )),
-                force: false,
             })
             .await;
         assert!(
@@ -682,40 +681,15 @@ volumes:
 
             // A native process that exits before readiness must restore the old
             // stack, including the worker that was stopped for the transition.
+            let fixture = crate::tests::test_http_fixture();
             for version in ["broken", "native"] {
                 let native = crate::release::app_release_root(dir.path(), app_name, version);
-                crate::tests::write_release_manifest(
-                    &native,
-                    "native",
-                    "server.py",
-                    &["python3", "{main}"],
-                    None,
-                    300,
-                );
-                std::fs::write(
-                    native.join("server.py"),
-                    if version == "broken" {
-                        "raise SystemExit(1)\n"
-                    } else {
-                        r#"import http.server, json, os
-with os.fdopen(3) as pipe:
-    token = json.load(pipe)['token']
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header('x-tako-internal-token', token)
-        self.end_headers()
-        self.wfile.write(b'native')
-    def log_message(self, *args):
-        pass
-server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
-with os.fdopen(4, 'w') as pipe:
-    pipe.write(str(server.server_port) + '\n')
-server.serve_forever()
-"#
-                    },
-                )
-                .unwrap();
+                let start: Vec<&str> = if version == "broken" {
+                    vec![fixture, "--exit-1"]
+                } else {
+                    vec![fixture, "--body", "native"]
+                };
+                crate::tests::write_release_manifest(&native, "native", "", &start, None, 300);
             }
             let broken = state.handle_command(deploy("broken")).await;
             assert!(

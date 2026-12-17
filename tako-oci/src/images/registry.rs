@@ -1,7 +1,13 @@
 //! Resolve mutable names once, then copy an immutable manifest with skopeo.
 //! Never echo source URLs, credentials or registry responses into logs.
 use super::parse_id;
-use std::{fs, io, path::Path, process::Stdio, time::Duration};
+use std::{
+    fs,
+    io::{self, Read},
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{process::Command, time::timeout};
 
 fn reference(source: &str) -> Result<(&str, Option<&str>), String> {
@@ -47,7 +53,98 @@ fn require_skopeo(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn skopeo(arch: &str, stage: &Path, seconds: u64) -> Command {
+fn unit_name() -> String {
+    let mut bytes = [0u8; 8];
+    let random = fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok();
+    if !random {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos() as u64);
+        bytes = (std::process::id() as u64 ^ nanos).to_le_bytes();
+    }
+    format!("tako-skopeo-{}.service", hex::encode(bytes))
+}
+
+struct SkopeoUnit {
+    name: String,
+    done: bool,
+}
+
+impl SkopeoUnit {
+    fn new() -> Self {
+        Self {
+            name: unit_name(),
+            done: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.done = true;
+    }
+
+    async fn cleanup(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let commands: [&[&str]; 2] = [
+            &[
+                "--user",
+                "kill",
+                "--kill-whom=all",
+                "--signal=KILL",
+                self.name.as_str(),
+            ],
+            &["--user", "stop", self.name.as_str()],
+        ];
+        for args in commands {
+            let _ = timeout(
+                Duration::from_secs(5),
+                Command::new("systemctl")
+                    .args(args.iter().copied())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
+        }
+    }
+}
+
+impl Drop for SkopeoUnit {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let name = self.name.clone();
+        let spawned = std::thread::Builder::new()
+            .name("tako-skopeo-cleanup".into())
+            .spawn(move || {
+                let commands: [&[&str]; 2] = [
+                    &["--user", "kill", "--kill-whom=all", "--signal=KILL"],
+                    &["--user", "stop"],
+                ];
+                for args in commands {
+                    let _ = std::process::Command::new("systemctl")
+                        .args(args.iter().copied())
+                        .arg(&name)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "Could not schedule skopeo unit cleanup");
+        }
+    }
+}
+
+fn skopeo(arch: &str, stage: &Path, seconds: u64, unit: &str) -> Command {
     // The supervisor is UID 0 inside the mapped namespace. Registry tools
     // must see the real service account for its policy, credentials and
     // cache paths. Only the verified local layout enters the unpacker.
@@ -65,6 +162,9 @@ fn skopeo(arch: &str, stage: &Path, seconds: u64) -> Command {
             "--service-type=exec",
             "--same-dir",
             "--expand-environment=no",
+        ])
+        .arg(format!("--unit={unit}"))
+        .args([
             "--property=NoNewPrivileges=yes",
             "--property=UMask=0077",
             "--property=LimitFSIZE=536870912",
@@ -184,6 +284,14 @@ fn copy_failure(stderr: &[u8]) -> &'static str {
     "registry copy error"
 }
 
+async fn abort_copy(unit: &mut SkopeoUnit, child: &mut tokio::process::Child) {
+    unit.cleanup().await;
+    if timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+        let _ = child.kill().await;
+        let _ = timeout(Duration::from_secs(1), child.wait()).await;
+    }
+}
+
 pub(super) async fn copy(
     source: &str,
     platform: Option<&str>,
@@ -206,9 +314,10 @@ pub(super) async fn copy(
     let pin = match requested {
         Some(pin) => pin.to_owned(),
         None => {
+            let mut unit = SkopeoUnit::new();
             let output = timeout(
                 Duration::from_secs(90),
-                skopeo(arch, stage, 90)
+                skopeo(arch, stage, 90, &unit.name)
                     .args([
                         "inspect",
                         "--no-tags",
@@ -219,16 +328,28 @@ pub(super) async fn copy(
                     ])
                     .output(),
             )
-            .await
-            .map_err(|_| "registry lookup timed out")?
-            .map_err(|e| format!("could not start skopeo: {e}"))?;
-            if !output.status.success() {
-                return Err("could not resolve registry image digest".into());
+            .await;
+            match output {
+                Ok(Ok(output)) if output.status.success() => {
+                    unit.disarm();
+                    String::from_utf8(output.stdout)
+                        .map_err(|_| "invalid registry response")?
+                        .trim()
+                        .to_owned()
+                }
+                Ok(Ok(_)) => {
+                    unit.cleanup().await;
+                    return Err("could not resolve registry image digest".into());
+                }
+                Ok(Err(e)) => {
+                    unit.cleanup().await;
+                    return Err(format!("could not start skopeo: {e}"));
+                }
+                Err(_) => {
+                    unit.cleanup().await;
+                    return Err("registry lookup timed out".into());
+                }
             }
-            String::from_utf8(output.stdout)
-                .map_err(|_| "invalid registry response")?
-                .trim()
-                .to_owned()
         }
     };
     if !pin.starts_with("sha256:") || parse_id(&pin).is_err() {
@@ -239,7 +360,8 @@ pub(super) async fn copy(
         .file_name()
         .and_then(|p| p.to_str())
         .ok_or("invalid layout name")?;
-    let mut child = skopeo(arch, stage, 1200)
+    let mut unit = SkopeoUnit::new();
+    let mut child = match skopeo(arch, stage, 1200, &unit.name)
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
         .args([
@@ -252,7 +374,13 @@ pub(super) async fn copy(
             &format!("dir:{file}"),
         ])
         .spawn()
-        .map_err(|e| format!("could not start skopeo: {e}"))?;
+    {
+        Ok(child) => child,
+        Err(error) => {
+            unit.cleanup().await;
+            return Err(format!("could not start skopeo: {error}"));
+        }
+    };
     let mut stderr = child.stderr.take().expect("piped copy stderr");
     let mut diagnostic = Vec::new();
     let capture = async {
@@ -272,18 +400,29 @@ pub(super) async fn copy(
             }
         }
     };
-    let (status, ()) = timeout(Duration::from_secs(1200), async {
+    let joined = timeout(Duration::from_secs(1200), async {
         tokio::try_join!(wait, capture)
     })
-    .await
-    .map_err(|_| "registry download timed out")?
-    .map_err(|e| e.to_string())?;
+    .await;
+    let (status, ()) = match joined {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => {
+            abort_copy(&mut unit, &mut child).await;
+            return Err(error.to_string());
+        }
+        Err(_) => {
+            abort_copy(&mut unit, &mut child).await;
+            return Err("registry download timed out".into());
+        }
+    };
     if !status.success() {
+        unit.cleanup().await;
         return Err(format!(
             "failed to copy the pinned registry image ({status}, {})",
             copy_failure(&diagnostic)
         ));
     }
+    unit.disarm();
     let digest = super::read(&stage.join("digest"), 256).map_err(|e| e.to_string())?;
     let value = std::str::from_utf8(&digest)
         .map_err(|_| "invalid destination digest")?
@@ -400,6 +539,22 @@ mod tests {
         )?;
         assert_eq!(config, admitted);
         Ok(())
+    }
+
+    #[test]
+    fn skopeo_units_are_unique_and_named_per_command() {
+        let first = unit_name();
+        let second = unit_name();
+        assert_ne!(first, second);
+        assert!(first.starts_with("tako-skopeo-") && first.ends_with(".service"));
+        let stage = tempfile::tempdir().unwrap();
+        let cmd = skopeo("amd64", stage.path(), 30, &first);
+        let expected = format!("--unit={first}");
+        assert!(
+            cmd.as_std()
+                .get_args()
+                .any(|arg| arg.to_string_lossy() == expected)
+        );
     }
 
     #[test]

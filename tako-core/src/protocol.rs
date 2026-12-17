@@ -12,7 +12,6 @@ use crate::storage::StorageBinding;
 
 pub const PROTOCOL_VERSION: u32 = 0;
 pub const UPGRADE_RELOAD_MARKER_FILE: &str = ".upgrade-reload";
-pub const MANAGEMENT_AUTH_NAMESPACE: &str = "tako-management-rpc-v0";
 pub const MAX_RELEASE_IMAGES_BYTES: u64 = 512 * 1024 * 1024;
 pub const RELEASE_IMAGES_MEDIA_TYPE: &str = "application/vnd.tako.release-images";
 /// Operations on the authenticated caller's server-local cache.
@@ -98,20 +97,6 @@ impl KvRequest {
 
 const DEPLOYMENT_APP_ID_SEPARATOR: char = '/';
 
-pub fn management_auth_message(timestamp: &str, nonce: &str, body: &[u8]) -> Vec<u8> {
-    let mut message = Vec::with_capacity(
-        MANAGEMENT_AUTH_NAMESPACE.len() + timestamp.len() + nonce.len() + body.len() + 4,
-    );
-    message.extend_from_slice(MANAGEMENT_AUTH_NAMESPACE.as_bytes());
-    message.push(b'\n');
-    message.extend_from_slice(timestamp.as_bytes());
-    message.push(b'\n');
-    message.extend_from_slice(nonce.as_bytes());
-    message.push(b'\n');
-    message.extend_from_slice(body);
-    message
-}
-
 pub fn release_images_upload_auth_body(
     app: &str,
     version: &str,
@@ -196,8 +181,6 @@ pub enum Command {
         /// secrets.
         #[serde(default)]
         secrets_digest: Option<String>,
-        #[serde(default)]
-        force: bool,
     },
 
     /// Return the release path and whether its images still need to be uploaded.
@@ -220,8 +203,6 @@ pub enum Command {
         /// The app environment's secret snapshot, from [`Command::SecretsDigest`].
         #[serde(default)]
         secrets_digest: Option<String>,
-        #[serde(default)]
-        force: bool,
     },
 
     /// Clear staged deploy metadata without deleting the release images.
@@ -258,8 +239,6 @@ pub enum Command {
         /// envelope with a connection for each.
         #[serde(default)]
         databases: HashMap<String, DatabaseBinding>,
-        #[serde(default)]
-        force: bool,
     },
 
     /// Deploy a new version of an app
@@ -296,8 +275,6 @@ pub enum Command {
         /// SSL certificate provider. Defaults to Let's Encrypt when omitted.
         #[serde(default)]
         ssl: SslBinding,
-        #[serde(default)]
-        force: bool,
     },
 
     /// Create a database hosted on this server.

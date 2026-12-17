@@ -235,16 +235,64 @@ impl Process {
 }
 
 #[derive(Default)]
-struct WorkerHealth {
-    /// Monotonically-increasing count of `notify_claimed()` calls — bumped
-    /// by the enqueue-socket handler whenever a worker successfully claims
-    /// a run.
+struct LaneHealth {
+    /// Monotonically-increasing count of `notify_claimed_by()` calls for
+    /// workers in this lane.
     runs_claimed_total: u64,
     /// When `Some(t)` and `now < t`, the supervisor refuses to spawn new
-    /// workers and the enqueue RPC returns an error. Cleared on the next
-    /// successful claim.
+    /// workers for this lane and this lane's health check fails. Cleared by
+    /// a claim in this lane.
     unhealthy_until: Option<Instant>,
     last_error: Option<String>,
+}
+
+#[derive(Default)]
+struct WorkerHealth {
+    lanes: HashMap<String, LaneHealth>,
+}
+
+impl WorkerHealth {
+    fn lane(&self, lane: &str) -> Option<&LaneHealth> {
+        self.lanes.get(lane)
+    }
+
+    fn lane_mut(&mut self, lane: &str) -> &mut LaneHealth {
+        self.lanes.entry(lane.to_owned()).or_default()
+    }
+
+    /// Snapshot of a lane's claim counter, creating the lane if needed.
+    fn claimed_snapshot(&mut self, lane: &str) -> u64 {
+        let health = self.lane_mut(lane);
+        health.runs_claimed_total
+    }
+
+    fn record_claim(&mut self, lane: &str) {
+        let health = self.lane_mut(lane);
+        health.runs_claimed_total = health.runs_claimed_total.saturating_add(1);
+        health.unhealthy_until = None;
+        health.last_error = None;
+    }
+
+    fn unhealthy_reason(&self, lane: &str) -> Option<String> {
+        let health = self.lane(lane)?;
+        let until = health.unhealthy_until?;
+        if Instant::now() < until {
+            Some(
+                health
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "worker unhealthy".to_string()),
+            )
+        } else {
+            None
+        }
+    }
+
+    fn any_unhealthy_reason(&self) -> Option<String> {
+        self.lanes
+            .keys()
+            .find_map(|lane| self.unhealthy_reason(lane))
+    }
 }
 
 struct State {
@@ -312,12 +360,21 @@ impl WorkerSupervisor {
             return Ok(());
         }
         let mut state = self.state.lock();
+        let mut first_error = None;
         for lane in self.spec.resolved_lanes() {
             for _ in 0..lane.workers {
-                self.spawn_one_locked(&mut state, &lane)?;
+                if let Err(e) = self.spawn_one_locked(&mut state, &lane) {
+                    let msg = format!("worker spawn failed: {e}");
+                    let health = state.health.lane_mut(&lane.name);
+                    health.unhealthy_until = Some(Instant::now() + UNHEALTHY_COOLDOWN);
+                    health.last_error = Some(msg.clone());
+                    Self::emit_health_error(self.spec.log_sink.as_ref(), &msg);
+                    first_error.get_or_insert(e);
+                    break;
+                }
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Called by the dispatcher after enqueue/signal/cron/reclaim make
@@ -349,10 +406,12 @@ impl WorkerSupervisor {
             return Ok(());
         }
         Self::process_exits(&mut state, self.spec.log_sink.as_ref());
-        if let Some(reason) = Self::unhealthy_reason(&state) {
-            return Err(SupervisorError::Unhealthy(reason));
-        }
+        let mut first_error = None;
         for lane in lanes {
+            if let Some(reason) = state.health.unhealthy_reason(&lane.name) {
+                first_error.get_or_insert(SupervisorError::Unhealthy(reason));
+                continue;
+            }
             let live = state
                 .children
                 .iter()
@@ -366,14 +425,16 @@ impl WorkerSupervisor {
             for _ in 0..target {
                 if let Err(e) = self.spawn_one_locked(&mut state, lane) {
                     let msg = format!("worker spawn failed: {e}");
-                    state.health.unhealthy_until = Some(Instant::now() + UNHEALTHY_COOLDOWN);
-                    state.health.last_error = Some(msg.clone());
+                    let health = state.health.lane_mut(&lane.name);
+                    health.unhealthy_until = Some(Instant::now() + UNHEALTHY_COOLDOWN);
+                    health.last_error = Some(msg.clone());
                     Self::emit_health_error(self.spec.log_sink.as_ref(), &msg);
-                    return Err(e);
+                    first_error.get_or_insert(e);
+                    break;
                 }
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Returns true while at least one child is running.
@@ -399,75 +460,91 @@ impl WorkerSupervisor {
             };
         }
         Self::process_exits(&mut state, self.spec.log_sink.as_ref());
-        match Self::unhealthy_reason(&state) {
+        match state.health.any_unhealthy_reason() {
             Some(reason) => Err(reason),
             None => Ok(()),
         }
     }
 
-    /// Record that a worker successfully claimed a run. Resets any
-    /// crash-loop cooldown — a worker that claims work is by definition
-    /// healthy enough to process the queue.
+    /// Record that a worker successfully claimed a run, resetting its lane's
+    /// crash-loop cooldown. Kept for callers without a worker identity: the
+    /// socket passes the claiming worker's ID to [`Self::notify_claimed_by`]
+    /// so claims in one lane never clear another lane's state.
     pub fn notify_claimed(&self) {
+        let lanes = self.spec.resolved_lanes();
+        let Some(lane) = lanes
+            .iter()
+            .find(|lane| lane.name == "default")
+            .or_else(|| lanes.first())
+        else {
+            return;
+        };
         let mut state = self.state.lock();
-        state.health.runs_claimed_total = state.health.runs_claimed_total.saturating_add(1);
-        state.health.unhealthy_until = None;
-        state.health.last_error = None;
+        state.health.record_claim(&lane.name);
+    }
+
+    /// Record a successful claim by `worker_id` in its lane only. Another
+    /// lane's claim must not make a crashed worker look healthy.
+    pub fn notify_claimed_by(&self, worker_id: &str) {
+        let lanes = self.spec.resolved_lanes();
+        let lane = lanes
+            .iter()
+            .filter(|lane| {
+                worker_id == lane.name
+                    || worker_id
+                        .strip_prefix("worker-")
+                        .is_some_and(|rest| rest.starts_with(&format!("{}-", lane.name)))
+            })
+            .max_by_key(|lane| lane.name.len())
+            .or_else(|| lanes.iter().find(|lane| lane.name == "default"))
+            .or_else(|| lanes.first());
+        let Some(lane) = lane else {
+            return;
+        };
+        let mut state = self.state.lock();
+        state.health.record_claim(&lane.name);
     }
 
     /// Drain exited children and update health accordingly. Must be called
     /// with the state lock held. A child that exits non-zero without
-    /// claiming any runs flips the supervisor into the unhealthy cooldown
-    /// state; a clean exit (code 0) or an exit after at least one claim
-    /// is treated as normal idle-out.
+    /// claiming any runs in its own lane flips that lane into the unhealthy
+    /// cooldown state; a clean exit (code 0) or an exit after at least one
+    /// claim in the lane is treated as normal idle-out.
     fn process_exits(state: &mut State, log_sink: Option<&WorkerLogSink>) {
         let entries: Vec<ChildEntry> = std::mem::take(&mut state.children);
         let mut still_live = Vec::with_capacity(entries.len());
-        let mut cold_crashes: Vec<(Option<i32>, Duration)> = Vec::new();
+        let mut cold_crashes: Vec<(String, Option<i32>, Duration)> = Vec::new();
         for mut entry in entries {
             match entry.process.try_wait() {
                 Ok(None) => still_live.push(entry),
                 Ok(Some(code)) => {
                     let crashed = code != Some(0);
-                    let claimed = state
-                        .health
-                        .runs_claimed_total
-                        .saturating_sub(entry.claimed_snapshot)
-                        > 0;
+                    let claimed = state.health.lane(&entry.lane).is_some_and(|health| {
+                        health
+                            .runs_claimed_total
+                            .saturating_sub(entry.claimed_snapshot)
+                            > 0
+                    });
                     if crashed && !claimed && !state.shutting_down {
-                        cold_crashes.push((code, entry.spawned_at.elapsed()));
+                        cold_crashes.push((entry.lane, code, entry.spawned_at.elapsed()));
                     }
                 }
                 Err(_) => still_live.push(entry),
             }
         }
         state.children = still_live;
-        for (code, ran_for) in cold_crashes {
+        for (lane, code, ran_for) in cold_crashes {
             let code_str = code
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "signal".to_string());
             let msg = format!(
-                "worker exited with status {code_str} after {}ms without claiming any runs",
+                "worker exited with status {code_str} after {}ms without claiming any runs (lane `{lane}`)",
                 ran_for.as_millis()
             );
-            state.health.unhealthy_until = Some(Instant::now() + UNHEALTHY_COOLDOWN);
-            state.health.last_error = Some(msg.clone());
+            let health = state.health.lane_mut(&lane);
+            health.unhealthy_until = Some(Instant::now() + UNHEALTHY_COOLDOWN);
+            health.last_error = Some(msg.clone());
             Self::emit_health_error(log_sink, &msg);
-        }
-    }
-
-    fn unhealthy_reason(state: &State) -> Option<String> {
-        let until = state.health.unhealthy_until?;
-        if Instant::now() < until {
-            Some(
-                state
-                    .health
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| "worker unhealthy".to_string()),
-            )
-        } else {
-            None
         }
     }
 
@@ -691,12 +768,13 @@ impl WorkerSupervisor {
             }
         }
 
+        let claimed_snapshot = state.health.claimed_snapshot(&lane.name);
         state.children.push(ChildEntry {
             process: Process::Native(child),
             replica: 0,
             lane: lane.name.clone(),
             spawned_at: Instant::now(),
-            claimed_snapshot: state.health.runs_claimed_total,
+            claimed_snapshot,
         });
         Ok(())
     }

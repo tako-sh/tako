@@ -42,7 +42,8 @@ impl PendingApprovalProfile {
         validate_device_request(&self.request, keys)?;
         self.request.device_id_for(&self.snapshot.network.id)?;
         let servers = server_pins(self.snapshot.effective_members(now)?);
-        if servers != self.trusted_servers
+        if servers.is_empty()
+            || servers != self.trusted_servers
             || !servers
                 .get(&self.issuer)
                 .is_some_and(|server| server.https_certificate_pem.is_some())

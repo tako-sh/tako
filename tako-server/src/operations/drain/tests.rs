@@ -72,7 +72,7 @@ async fn drain_withdraws_all_instances_before_waiting_for_requests() {
     let task = tokio::spawn({
         let state = state.clone();
         async move {
-            crate::management_http::handle_rpc_command(
+            crate::management_rpc::handle_rpc_command(
                 state,
                 Command::DrainServer { timeout_seconds: 2 },
             )
@@ -125,7 +125,7 @@ async fn disconnect_cannot_cancel_drain_or_release_management_lock() {
     let client = tokio::spawn({
         let state = state.clone();
         async move {
-            crate::management_http::handle_rpc_command(
+            crate::management_rpc::handle_rpc_command(
                 state,
                 Command::DrainServer { timeout_seconds: 2 },
             )
@@ -434,7 +434,7 @@ async fn shared_drain_waits_for_remote_requests_and_serializes_observer_with_dep
     let drain = tokio::spawn({
         let first = first.clone();
         async move {
-            crate::management_http::handle_rpc_command(
+            crate::management_rpc::handle_rpc_command(
                 first,
                 Command::DrainServer { timeout_seconds: 2 },
             )
@@ -537,7 +537,7 @@ async fn competing_operation_returns_without_waiting_under_local_management_lock
     let operation = first.state_store.try_drain_operation().unwrap().unwrap();
     let response = tokio::time::timeout(
         Duration::from_millis(100),
-        crate::management_http::handle_rpc_command(
+        crate::management_rpc::handle_rpc_command(
             second.clone(),
             Command::DrainServer { timeout_seconds: 1 },
         ),

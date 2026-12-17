@@ -13,6 +13,8 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use tokio::net::{UnixListener, UnixStream};
 
+use crate::unix::AcceptBackoff;
+
 use tako_socket::serve_jsonl_connection;
 
 // Re-export protocol types from tako-core for shared use
@@ -154,20 +156,35 @@ impl SocketServer {
     {
         let listener = UnixListener::from_std(std_listener)?;
         let handler = std::sync::Arc::new(handler);
+        let mut accept_backoff = AcceptBackoff::new();
 
         loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    let handler = handler.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = handle_connection(stream, handler).await {
-                            tracing::error!("Connection error: {}", e);
+            tokio::select! {
+                _ = tokio::time::sleep_until(accept_backoff.deadline()), if accept_backoff.waiting() => accept_backoff.expired(),
+                accepted = listener.accept(), if !accept_backoff.waiting() => match accepted {
+                    Ok((stream, _)) => {
+                        accept_backoff.reset();
+                        let handler = handler.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = handle_connection(stream, handler).await {
+                                tracing::error!("Connection error: {}", e);
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        if let Some(delay) = accept_backoff.record_error(&error) {
+                            tracing::warn!(
+                                %error,
+                                failures = accept_backoff.failures(),
+                                ?delay,
+                                "Management socket accept failed; backing off"
+                            );
+                        } else {
+                            tracing::error!(%error, "Management socket accept failed permanently");
+                            return Err(error);
                         }
-                    });
-                }
-                Err(e) => {
-                    tracing::error!("Accept error: {}", e);
-                }
+                    }
+                },
             }
         }
     }

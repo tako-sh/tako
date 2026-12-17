@@ -56,7 +56,7 @@ pub(super) fn spawn_standby_monitor(rt: &Runtime, config: StandbyPromotionConfig
             tokio::time::sleep(PROBE_INTERVAL).await;
 
             match probe_primary_socket(&config.socket_path, our_pid).await {
-                PrimaryStatus::Alive => {
+                Ok(PrimaryStatus::Alive) => {
                     if promoted {
                         tracing::info!("Primary server is back — standby shutting down");
                         #[cfg(unix)]
@@ -70,15 +70,22 @@ pub(super) fn spawn_standby_monitor(rt: &Runtime, config: StandbyPromotionConfig
                     }
                     consecutive_failures = 0;
                 }
-                PrimaryStatus::IsUs => {
+                Ok(PrimaryStatus::IsUs) => {
                     consecutive_failures = 0;
                 }
-                PrimaryStatus::Down => {
+                status @ (Ok(PrimaryStatus::Down) | Err(_)) => {
                     consecutive_failures += 1;
-                    tracing::warn!(
-                        failures = consecutive_failures,
-                        "Primary management socket not responding"
-                    );
+                    match &status {
+                        Err(error) => tracing::warn!(
+                            failures = consecutive_failures,
+                            %error,
+                            "Primary management socket probe failed"
+                        ),
+                        _ => tracing::warn!(
+                            failures = consecutive_failures,
+                            "Primary management socket not responding"
+                        ),
+                    }
 
                     if consecutive_failures >= FAILURE_THRESHOLD && !promoted {
                         #[cfg(target_os = "linux")]
@@ -101,7 +108,7 @@ pub(super) fn spawn_standby_monitor(rt: &Runtime, config: StandbyPromotionConfig
                                     if let Err(e) = SocketServer::serve(listener, move |cmd| {
                                         let state = socket_state.clone();
                                         async move {
-                                            crate::management_http::handle_rpc_command(state, cmd)
+                                            crate::management_rpc::handle_rpc_command(state, cmd)
                                                 .await
                                         }
                                     })

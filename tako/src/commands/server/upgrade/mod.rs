@@ -8,18 +8,12 @@ use std::time::Duration;
 use tako_core::{Command, Response};
 use tracing::Instrument;
 
-#[cfg(test)]
-use compatibility::remote_protocol_compatibility_command;
-use compatibility::{
-    check_remote_protocol_compatibility, remote_cleanup_upgrade_reload_command,
-    remote_prepare_upgrade_reload_command,
-};
+use compatibility::{remote_cleanup_upgrade_reload_command, remote_prepare_upgrade_reload_command};
 pub(super) use readiness::wait_for_primary_ready;
 use task_tree::{Step, UpgradeTaskTreeController, should_use_upgrade_task_tree};
 
 pub(super) const UPGRADE_SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const UPGRADE_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const SERVER_BINARY_PATH: &str = "/usr/local/bin/tako-server";
 
 const REPO_OWNER: &str = "tako-sh";
 const REPO_NAME: &str = "tako";
@@ -166,7 +160,6 @@ async fn refresh_upgrade_companions(ssh: &SshClient) -> Result<(), String> {
 pub(super) async fn upgrade_servers(
     name: Option<&str>,
     network: Option<&str>,
-    force: bool,
     options: &super::MaintenanceSsh,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let servers = crate::commands::helpers::load_management_servers(None).await?;
@@ -224,8 +217,7 @@ pub(super) async fn upgrade_servers(
         let span = output::scope(&name);
         handles.push(tokio::spawn(
             async move {
-                let result =
-                    upgrade_one_server(&name, &server, &latest, force, tree.as_ref()).await;
+                let result = upgrade_one_server(&name, &server, &latest, tree.as_ref()).await;
                 (name, result)
             }
             .instrument(span),
@@ -278,7 +270,6 @@ async fn upgrade_one_server(
     name: &str,
     server: &crate::config::ServerEntry,
     latest_version: &str,
-    force: bool,
     task_tree: Option<&UpgradeTaskTreeController>,
 ) -> Result<(), String> {
     if let Some(tree) = task_tree {
@@ -341,8 +332,7 @@ async fn upgrade_one_server(
         }
     };
 
-    let result =
-        run_server_upgrade(name, &mut ssh, current_version.as_deref(), &target, force).await;
+    let result = run_server_upgrade(name, &mut ssh, current_version.as_deref(), &target).await;
     let _ = ssh.disconnect().await;
 
     match result {
@@ -380,7 +370,6 @@ async fn run_server_upgrade(
     ssh: &mut SshClient,
     running_version: Option<&str>,
     target: &crate::config::ServerTarget,
-    force: bool,
 ) -> Result<Option<String>, String> {
     let owner = build_upgrade_owner(name)?;
     let mut upgrade_mode_entered = false;
@@ -402,12 +391,12 @@ async fn run_server_upgrade(
             .map_err(|e| format!("Failed to verify release metadata: {e}"))?;
 
         let _t = output::timed("Enter upgrade mode");
-        enter_upgrade_mode(&owner, |cmd| ssh.maintenance_rpc(cmd, force)).await?;
+        enter_upgrade_mode(&owner, |cmd| ssh.maintenance_rpc(cmd)).await?;
         drop(_t);
         upgrade_mode_entered = true;
 
         let old_info = ssh
-            .tako_server_info_allow_incompatible(force)
+            .tako_server_info()
             .await
             .map_err(|e| format!("Failed to read runtime config: {e}"))?;
         let old_pid = old_info.pid;
@@ -436,7 +425,7 @@ async fn run_server_upgrade(
             tracing::debug!("Binary unchanged, skipping reload");
             // An earlier upgrade may have left these on an older binary.
             refresh_upgrade_companions(ssh).await?;
-            exit_upgrade_mode(&owner, |cmd| ssh.maintenance_rpc(cmd, force))
+            exit_upgrade_mode(&owner, |cmd| ssh.maintenance_rpc(cmd))
                 .await
                 .map_err(|error| format!("Failed to exit upgrading mode: {error}"))?;
             upgrade_mode_entered = false;
@@ -445,8 +434,6 @@ async fn run_server_upgrade(
             }
             return Ok(version_after_install);
         }
-
-        check_remote_protocol_compatibility(ssh, &old_info.data_dir, force).await?;
 
         let handoff = ssh
             .exec(&remote_prepare_upgrade_reload_command(
@@ -469,16 +456,13 @@ async fn run_server_upgrade(
         ssh.tako_reload()
             .await
             .map_err(|e| format!("Reload failed: {e}"))?;
-        let info =
-            wait_for_primary_ready(ssh, UPGRADE_SOCKET_WAIT_TIMEOUT, old_pid, name, force).await?;
+        let info = wait_for_primary_ready(ssh, UPGRADE_SOCKET_WAIT_TIMEOUT, old_pid, name).await?;
         rollback_from_pid = Some(info.pid);
         tracing::debug!("New server process ready (pid: {})", info.pid);
 
-        check_remote_protocol_compatibility(ssh, &info.data_dir, force).await?;
-
         refresh_upgrade_companions(ssh).await?;
 
-        exit_upgrade_mode(&owner, |cmd| ssh.maintenance_rpc(cmd, force))
+        exit_upgrade_mode(&owner, |cmd| ssh.maintenance_rpc(cmd))
             .await
             .map_err(|error| format!("Failed to exit upgrading mode: {error}"))?;
         upgrade_mode_entered = false;
@@ -504,7 +488,7 @@ async fn run_server_upgrade(
                         .map_err(|error| format!("restart previous binary: {error}"))?;
                     refresh_upgrade_companions(ssh).await?;
                     if let Some(pid) = rollback_from_pid {
-                        wait_for_primary_ready(ssh, UPGRADE_SOCKET_WAIT_TIMEOUT, pid, name, force)
+                        wait_for_primary_ready(ssh, UPGRADE_SOCKET_WAIT_TIMEOUT, pid, name)
                             .await
                             .map(|_| ())
                             .map_err(|error| format!("wait for previous binary: {error}"))?;
@@ -533,7 +517,7 @@ async fn run_server_upgrade(
     }
 
     if result.is_err() && upgrade_mode_entered {
-        release_after_failure(&owner, |cmd| ssh.maintenance_rpc(cmd, force)).await;
+        release_after_failure(&owner, |cmd| ssh.maintenance_rpc(cmd)).await;
     }
 
     if let Some(data_dir) = reload_handoff_data_dir {

@@ -8,9 +8,9 @@ use tako_network::*;
 fn admit(
     snapshot: &mut RegistrySnapshot,
     keys: &LocalDeviceKeys,
+    owner: &LocalDeviceKeys,
     request: EnrollmentRequest,
     kind: MemberKind,
-    parent: Option<DeviceId>,
 ) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -25,6 +25,8 @@ fn admit(
         )
         .unwrap();
     let client = matches!(kind, MemberKind::Laptop).then(|| request.name.clone());
+    let signer = snapshot.network.initial_admin.clone();
+    let parent = (!snapshot.members.is_empty()).then(|| signer.clone());
     let member = snapshot
         .approve(
             verified,
@@ -37,6 +39,8 @@ fn admit(
                 expires_at: None,
                 client,
             },
+            owner,
+            signer,
         )
         .unwrap();
     snapshot.members.push(member);
@@ -68,9 +72,9 @@ fn main() {
     admit(
         &mut snapshot,
         &owner,
+        &owner,
         request.clone(),
         MemberKind::Laptop,
-        None,
     );
     let mut pins = BTreeMap::new();
     for (name, server) in servers {
@@ -96,9 +100,9 @@ fn main() {
         admit(
             &mut snapshot,
             &keys,
+            &owner,
             request,
             MemberKind::Server(info),
-            Some(own.clone()),
         );
     }
     let directory = home

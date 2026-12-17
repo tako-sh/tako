@@ -52,9 +52,10 @@ fn member(network: &NetworkId, keys: &LocalDeviceKeys) -> Member {
             "server".parse().unwrap(),
         )
         .unwrap();
-    Member {
+    let device_id = request.device_id.clone().unwrap();
+    let mut member = Member {
         network_id: network.clone(),
-        device_id: request.device_id.clone().unwrap(),
+        device_id: device_id.clone(),
         kind: MemberKind::Server(ServerInfo {
             wireguard_endpoint: "127.0.0.1:51820".parse().unwrap(),
             ssh_host_key: keys.ssh_public_key().unwrap(),
@@ -69,9 +70,14 @@ fn member(network: &NetworkId, keys: &LocalDeviceKeys) -> Member {
         independent_root: true,
         wg_verified: true,
         created_at: 1,
+        sequence: 1,
         expires_at: None,
         client: None,
-    }
+        signed_by: device_id.clone(),
+        signature: String::new(),
+    };
+    member.sign(keys, device_id).unwrap();
+    member
 }
 fn identities() -> (NetworkId, LocalDeviceKeys, LocalDeviceKeys, Member, Member) {
     let net = NetworkId::random().unwrap();

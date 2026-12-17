@@ -11,7 +11,8 @@ PKCS#8 PEM private key matching `ml-dsa-65.pem`. The publisher checks both publi
 keys before signing any asset and fails if either key is absent or mismatched.
 
 Run `sh scripts/build-server-installer.sh` after changing the verifier.
-`python3 -m unittest discover -s scripts/tests -v` checks installer embedding and
-signature enforcement. The Rust verifier tests the same PyCryptodome-generated
-fixtures, using OpenSSL. `test-fixtures/` contains independent public test roots
-and signatures, never production private material.
+`bun test scripts/tests` checks installer embedding and signature enforcement.
+Both installed installers verify releases with OpenSSL 3.5+ before extraction;
+the Rust verifier checks the same fixture signatures with its OpenSSL dependency.
+`test-fixtures/` contains independent public test roots and signatures, never
+production private material.

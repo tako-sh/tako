@@ -58,7 +58,9 @@ fn test_validate_route_pattern_empty() {
 #[test]
 fn test_validate_route_pattern_invalid_wildcard() {
     assert!(validate_route_pattern("api*.example.com").is_err());
-    assert!(validate_route_pattern("example.com/api*").is_err());
+    assert!(validate_route_pattern("*.foo*.example.com").is_err());
+    assert!(validate_route_pattern("example.com/api/*/more").is_err());
+    assert!(validate_route_pattern("example.com/api*").is_ok());
 }
 
 #[test]
@@ -367,6 +369,25 @@ preset = "github:owner/repo/presets/custom.toml"
         err.to_string()
             .contains("github preset references are not supported")
     );
+}
+
+#[test]
+fn test_validate_preset_rejects_go_and_rust_runtime_catalogs() {
+    for config in [
+        "runtime = \"go\"\npreset = \"vite\"",
+        "runtime = \"rust\"\npreset = \"vite\"",
+        "preset = \"go\"",
+        "preset = \"rust\"",
+        "preset = \"go@abc1234\"",
+        "preset = \"rust@abc1234\"",
+    ] {
+        let err = TakoToml::parse(config).unwrap_err();
+        assert!(
+            err.to_string().contains("does not support build presets")
+                || err.to_string().contains("is a runtime, not a preset"),
+            "{config}: {err}"
+        );
+    }
 }
 
 #[test]

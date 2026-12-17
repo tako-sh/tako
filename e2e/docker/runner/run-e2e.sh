@@ -795,24 +795,42 @@ verify_image_release_layout() {
   archive="${release_root%/releases/*}/archives/${release_root##*/}"
   # Release directories carry control data and an optional static cache.
   # All test projects build at least one local image, including Compose stacks.
-  ssh_exec "$host" "python3 - '$archive' '$release_root'" <<'PYTHON' || return
-from pathlib import Path
-import re
-import sys
-archive, release = map(Path, sys.argv[1:])
-assert (archive / "image-release").is_file()
-assert not (release / "images").exists()
-images = list((archive / "images").iterdir())
-assert images, "No bundled images"
-for image in images:
-    assert re.fullmatch("[0-9a-f]{64}", image.name) and image.is_dir(), image
-    assert (image / "index.json").stat().st_size and (image / "metadata").stat().st_size
-    layers = [pin for pin in image.iterdir() if pin.name not in ("index.json", "metadata")]
-    assert layers, f"No layer pins for {image}"
-    for pin in layers:
-        assert re.fullmatch("[0-9a-f]{64}", pin.name) and not pin.is_symlink(), pin
-        assert pin.is_file() and pin.samefile(Path("/opt/tako/image-store") / pin.name), pin
-PYTHON
+  ssh_exec "$host" "/usr/local/bun/bin/bun - '$archive' '$release_root'" <<'TYPESCRIPT' || return
+import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+
+const [archive, release] = process.argv.slice(2) as [string, string];
+const check = (ok: unknown, message: string): void => {
+  if (!ok) throw new Error(message);
+};
+check(existsSync(join(archive, "image-release")), "missing image-release");
+check(!existsSync(join(release, "images")), "release contains images");
+const imageEntries = readdirSync(join(archive, "images"), { withFileTypes: true });
+check(imageEntries.length > 0, "No bundled images");
+for (const entry of imageEntries) {
+  check(/^[0-9a-f]{64}$/.test(entry.name) && entry.isDirectory(), `bad image ${entry.name}`);
+  const image = join(archive, "images", entry.name);
+  check(
+    statSync(join(image, "index.json")).size > 0 &&
+      statSync(join(image, "metadata")).size > 0,
+    `missing metadata for ${entry.name}`,
+  );
+  const layers = readdirSync(image).filter(
+    (name) => name !== "index.json" && name !== "metadata",
+  );
+  check(layers.length > 0, `No layer pins for ${image}`);
+  for (const pin of layers) {
+    check(/^[0-9a-f]{64}$/.test(pin), pin);
+    const path = join(image, pin);
+    const link = lstatSync(path);
+    check(!link.isSymbolicLink(), pin);
+    check(link.isFile(), pin);
+    const actual = statSync(path, { bigint: true });
+    const stored = statSync(join("/opt/tako/image-store", pin), { bigint: true });
+    check(actual.ino === stored.ino && actual.dev === stored.dev, pin);
+  }
+}
+TYPESCRIPT
   if jq -e '.release_kind == "compose"' <<< "$manifest" >/dev/null; then
     printf '%s\n' "$release_root"
     return

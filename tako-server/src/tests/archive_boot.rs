@@ -23,7 +23,6 @@ async fn release_preparation_rpc_fits_on_a_default_worker_stack() {
                 app: "my-app/production".into(),
                 path: release.to_string_lossy().into_owned(),
                 secrets_digest: None,
-                force: false,
             })
             .await
     })
@@ -976,34 +975,6 @@ async fn archived_rollback_invalid_image_keeps_current_release_and_history() {
 }
 
 #[test]
-fn run_protocol_compatibility_mode_requires_data_dir() {
-    let args =
-        super::Args::try_parse_from(["tako-server", "--check-protocol-compatibility"]).unwrap();
-
-    let error = run_protocol_compatibility_mode(&args).unwrap_err();
-
-    assert!(error.contains("--data-dir"), "got: {error}");
-}
-
-#[test]
-fn run_protocol_compatibility_mode_requires_expected_protocol() {
-    let args = super::Args::try_parse_from([
-        "tako-server",
-        "--check-protocol-compatibility",
-        "--data-dir",
-        "/opt/tako",
-    ])
-    .unwrap();
-
-    let error = run_protocol_compatibility_mode(&args).unwrap_err();
-
-    assert!(
-        error.contains("--expected-protocol-version"),
-        "got: {error}"
-    );
-}
-
-#[test]
 fn install_rustls_crypto_provider_is_idempotent() {
     install_rustls_crypto_provider();
     assert!(rustls::crypto::CryptoProvider::get_default().is_some());
@@ -1259,7 +1230,7 @@ async fn installs_once_per_activation_and_keeps_current_on_failed_rollback() {
         }
     });
     let secrets = HashMap::from([("TOKEN".into(), "private".into())]);
-    let prepare = || state.prepare_release(app, &release.path, secrets.clone(), false);
+    let prepare = || state.prepare_release(app, &release.path, secrets.clone());
     let result = prepare().await;
     assert!(result.is_ok(), "{result:?}");
     let start =
@@ -1404,4 +1375,156 @@ async fn installs_once_per_activation_and_keeps_current_on_failed_rollback() {
     assert!(stage(RollbackPhase::Cancel { token: second }).await.is_ok());
     assert_eq!(count.load(Ordering::SeqCst), 5);
     runtime.abort();
+}
+
+#[tokio::test]
+async fn cleanup_release_protects_persisted_active_release_without_registered_app() {
+    let temp = TempDir::new().unwrap();
+    let state = ServerState::new(
+        temp.path().into(),
+        Arc::new(CertManager::new(CertManagerConfig {
+            cert_dir: temp.path().join("certs"),
+            ..Default::default()
+        })),
+        None,
+        empty_challenge_tokens(),
+    )
+    .unwrap();
+    let app = "my-app/production";
+    let upload = temp.path().join("upload");
+    write_test_release_images(&upload);
+    let plan = state
+        .store_uploaded_release_images(app, "v1", &upload)
+        .unwrap();
+    assert!(state.finalize_release(app, "v1").await.is_ok());
+    state
+        .state_store
+        .upsert_app(
+            &AppConfig {
+                name: "my-app".into(),
+                environment: "production".into(),
+                version: "v1".into(),
+                ..Default::default()
+            },
+            &["my-app.localhost".into()],
+        )
+        .unwrap();
+
+    let response = state.cleanup_release(app, "v1").await;
+    let Response::Error { message, .. } = response else {
+        panic!("durable active release must not be removable");
+    };
+    assert!(
+        message.contains("Cannot remove the active release"),
+        "{message}"
+    );
+    assert!(Path::new(&plan.path).is_dir());
+    let archive = temp.path().join("apps/my-app/production/archives/v1");
+    assert!(archive.join("image-release").is_file());
+
+    // With no durable owner or current link, the same cleanup succeeds.
+    state
+        .state_store
+        .delete_app("my-app", "production")
+        .unwrap();
+    let app_root = temp.path().join("apps/my-app/production");
+    std::fs::remove_file(app_root.join("current")).unwrap();
+    let response = state.cleanup_release(app, "v1").await;
+    assert!(matches!(response, Response::Ok { .. }), "{response:?}");
+    assert!(!Path::new(&plan.path).exists());
+}
+
+#[tokio::test]
+async fn compaction_preserves_persisted_active_release_without_app_or_current_link() {
+    let temp = TempDir::new().unwrap();
+    let state = ServerState::new(
+        temp.path().into(),
+        Arc::new(CertManager::new(CertManagerConfig {
+            cert_dir: temp.path().join("certs"),
+            ..Default::default()
+        })),
+        None,
+        empty_challenge_tokens(),
+    )
+    .unwrap();
+    let app = "my-app/production";
+    let upload = temp.path().join("upload");
+    write_test_release_images(&upload);
+    let plan = state
+        .store_uploaded_release_images(app, "v1", &upload)
+        .unwrap();
+    let root = temp.path().join("apps/my-app/production");
+    std::fs::remove_file(root.join("archives/v1/pending")).unwrap();
+    match std::fs::remove_file(root.join("current")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("remove current: {error}"),
+    }
+    let expired = filetime::FileTime::from_system_time(
+        std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60),
+    );
+    filetime::set_file_mtime(root.join("archives/v1/image-release"), expired).unwrap();
+    filetime::set_file_mtime(&plan.path, expired).unwrap();
+    state
+        .state_store
+        .upsert_app(
+            &AppConfig {
+                name: "my-app".into(),
+                environment: "production".into(),
+                version: "v1".into(),
+                ..Default::default()
+            },
+            &["my-app.localhost".into()],
+        )
+        .unwrap();
+
+    state.compact_app_releases(app).await.unwrap();
+    assert!(Path::new(&plan.path).is_dir());
+    assert!(root.join("archives/v1/image-release").is_file());
+}
+
+#[tokio::test]
+async fn restoring_release_keeps_rollback_phase_token_marker() {
+    let temp = TempDir::new().unwrap();
+    let state = ServerState::new(
+        temp.path().into(),
+        Arc::new(CertManager::new(CertManagerConfig {
+            cert_dir: temp.path().join("certs"),
+            ..Default::default()
+        })),
+        None,
+        empty_challenge_tokens(),
+    )
+    .unwrap();
+    let app = "my-app/production";
+    let upload = temp.path().join("upload");
+    write_test_release_images(&upload);
+    let plan = state
+        .store_uploaded_release_images(app, "v1", &upload)
+        .unwrap();
+    let root = temp.path().join("apps/my-app/production");
+    let pending = root.join("archives/v1/pending");
+    let token = r#"["rollback-token","install-key"]"#;
+    std::fs::write(&pending, token).unwrap();
+    std::fs::remove_dir_all(&plan.path).unwrap();
+
+    let (restored, _) = state.restore_release_images(app, "v1").await.unwrap();
+    assert_eq!(restored, Path::new(&plan.path));
+    assert!(restored.join("app.json").is_file());
+    assert_eq!(std::fs::read_to_string(&pending).unwrap(), token);
+}
+
+#[test]
+fn validate_deploy_routes_uses_shared_route_syntax() {
+    assert!(validate_deploy_routes(&["example.com/api*".into()]).is_ok());
+    assert!(validate_deploy_routes(&["example.com/api/*".into()]).is_ok());
+    for invalid in [
+        "api*.example.com",
+        "*.foo*.example.com",
+        "example.com/api/*/more",
+        "example.com/api**",
+    ] {
+        let error = validate_deploy_routes(&[invalid.into()]).unwrap_err();
+        assert!(error.contains("invalid route"), "{invalid}: {error}");
+    }
 }

@@ -761,7 +761,6 @@ async fn release_commands_reach_their_kv_stores_through_the_internal_socket() {
                         "auth".to_owned(),
                         binding("sessions", DatabaseEngine::Kv),
                     )]),
-                    force: false,
                 })
                 .await
         }

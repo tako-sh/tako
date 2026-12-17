@@ -23,7 +23,7 @@ TUNNEL_BENCH_CONCURRENCY=8 /path/to/test-binary concurrent_transport --ignored -
 ```
 
 For paired measurements, use a **dedicated disposable Linux Docker container**
-with `CAP_NET_ADMIN`, Python 3, iptables, and `libnetfilter-queue1`. Mount the test
+with `CAP_NET_ADMIN`, Bun, iptables, and `libnetfilter-queue1`. Mount the test
 binaries and this directory into it. Install the packages before disconnecting
 its external network with `docker network disconnect bridge <container>`; all
 benchmark traffic uses its loopback interface.
@@ -31,10 +31,10 @@ benchmark traffic uses its loopback interface.
 Run from the Docker host, substituting paths as seen inside the container:
 
 ```sh
-python3 scripts/tunnel-benchmark/run.py \
+bun scripts/tunnel-benchmark/run.ts \
   --container tako-tunnel-benchmark \
   --before /bench/before --after /bench/after \
-  --impair /bench/impair.py --output results.json
+  --impair /bench/impair.ts --output results.json
 ```
 
 The runner temporarily installs an owned `TAKO_BENCH` OUTPUT chain matching only
@@ -42,7 +42,7 @@ source/destination `127.0.0.2`, where the tunnel socket listens. The local HTTPS
 app uses `127.0.0.1` and remains unimpaired. The runner removes its chain on exit.
 Do not run concurrent benchmark jobs in the same container.
 
-`impair.py` uses libnetfilter_queue to delay actual IP packets and randomly drop
+`impair.ts` uses libnetfilter_queue to delay actual IP packets and randomly drop
 them, leaving retransmission to the kernel TCP implementation. This works where
 `tc netem` is unavailable. The profiles add 0 ms or 50 ms in each direction
 (nominal 100 ms added RTT), with 0% or 1% random packet loss. Actual packet/drop
@@ -55,10 +55,10 @@ production capacity estimates or statistical latency guarantees.
 For the small-fragment workload:
 
 ```sh
-python3 scripts/tunnel-benchmark/run.py \
+bun scripts/tunnel-benchmark/run.ts \
   --container tako-tunnel-benchmark \
   --before /bench/before --after /bench/after \
-  --impair /bench/impair.py --output small-results.json \
+  --impair /bench/impair.ts --output small-results.json \
   --body-bytes 131072 --chunk-bytes 1024
 ```
 

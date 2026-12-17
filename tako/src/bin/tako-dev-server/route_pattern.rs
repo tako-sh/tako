@@ -1,8 +1,5 @@
 pub(crate) fn split_route_pattern(route: &str) -> (&str, Option<&str>) {
-    match route.find('/') {
-        Some(idx) => (&route[..idx], Some(&route[idx..])),
-        None => (route, None),
-    }
+    tako_core::routes::split_route(route)
 }
 
 pub(crate) fn to_local_hostname(hostname: &str) -> Option<String> {
@@ -36,22 +33,10 @@ pub(crate) fn to_local_route(route: &str) -> Option<String> {
 }
 
 pub(crate) fn route_host_matches_request(route_host: &str, request_host: &str) -> bool {
-    host_pattern_matches(route_host, request_host)
-        || to_local_hostname(route_host)
-            .is_some_and(|local_host| host_pattern_matches(&local_host, request_host))
-}
-
-fn host_pattern_matches(pattern: &str, hostname: &str) -> bool {
-    if let Some(suffix) = pattern.strip_prefix("*.") {
-        if hostname == suffix {
-            return false;
-        }
-        hostname.len() > suffix.len()
-            && hostname.as_bytes()[hostname.len() - suffix.len() - 1] == b'.'
-            && hostname.ends_with(suffix)
-    } else {
-        pattern == hostname
-    }
+    tako_core::routes::hostname_matches(route_host, request_host)
+        || to_local_hostname(route_host).is_some_and(|local_host| {
+            tako_core::routes::hostname_matches(&local_host, request_host)
+        })
 }
 
 #[cfg(test)]

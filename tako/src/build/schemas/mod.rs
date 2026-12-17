@@ -10,21 +10,35 @@ mod typescript;
 pub use model::{COMMENT, Manifest, Primitive};
 pub use native::{generate_native, has_rust_schema_exporter, is_rust_native_project, native_root};
 pub use resolve::{Resolved, resolve};
-use std::{fs, io, path::Path};
+use std::{io, path::Path};
 
 pub fn write_generated(path: &Path, content: &str) -> io::Result<bool> {
-    if fs::read_to_string(path).is_ok_and(|old| old == content) {
-        return Ok(false);
-    }
-    let parent = path
+    let mut root = path
         .parent()
-        .ok_or_else(|| model::invalid("invalid generated path"))?;
-    fs::create_dir_all(parent)?;
-    use std::io::Write;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(content.as_bytes())?;
-    file.persist(path).map_err(|error| error.error)?;
-    Ok(true)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    loop {
+        match std::fs::symlink_metadata(&root) {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(parent) = root
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                else {
+                    root = Path::new(".").to_path_buf();
+                    break;
+                };
+                root = parent.to_path_buf();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    write_generated_in(&root, path, content)
+}
+
+pub fn write_generated_in(root: &Path, path: &Path, content: &str) -> io::Result<bool> {
+    super::safe_write::write_generated_in(root, path, content)
 }
 
 pub fn typescript(manifests: &[Manifest]) -> io::Result<String> {

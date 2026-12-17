@@ -163,14 +163,18 @@ pub(crate) fn project(alias: &LocalNetwork, device: &str) -> Result<Revocation> 
     }
     let profile = super::load_profile(alias)?;
     let now = super::now()?;
+    let keys = LocalDeviceKeys::load(&super::keys_path(&profile.request().request_id)?)?;
+    let own = profile
+        .request()
+        .device_id_for(&profile.snapshot().network.id)?;
     let member = target(profile.snapshot(), device, true, now)?;
     Ok(profile.snapshot().plan_revocation(
         RevocationId::random()?,
-        &profile
-            .request()
-            .device_id_for(&profile.snapshot().network.id)?,
+        &own,
         &member.device_id,
         now,
+        &keys,
+        own.clone(),
     )?)
 }
 
@@ -234,11 +238,14 @@ fn run_with(
     let snapshot = profile.snapshot();
     let planned_at = now()?;
     let member = target(snapshot, device, true, planned_at)?;
+    let own = profile.request().device_id_for(&snapshot.network.id)?;
     let expected = snapshot.plan_revocation(
         RevocationId::random()?,
-        &profile.request().device_id_for(&snapshot.network.id)?,
+        &own,
         &member.device_id,
         planned_at,
+        &keys,
+        own.clone(),
     )?;
     let Profile::Active { profile: active } = &profile else {
         return Err("Revocation requires an active network profile".into());

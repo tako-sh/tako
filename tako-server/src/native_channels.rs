@@ -14,6 +14,8 @@ pub(crate) use ipc::StreamClosed;
 pub use ipc::{Client, Notification, Subscription, is_stream_closed, publish_refusal};
 
 #[cfg(target_os = "linux")]
+use crate::unix::AcceptBackoff;
+#[cfg(target_os = "linux")]
 use broker::Broker;
 #[cfg(target_os = "linux")]
 use std::{
@@ -109,6 +111,8 @@ pub async fn run(
     let mut generation = 0u64;
     let mut refresh = true;
     let mut worker_finished = false;
+    let mut local_backoff = AcceptBackoff::new();
+    let mut peer_backoff = AcceptBackoff::new();
     let result = async {
     loop {
         if *shutdown.borrow() { break; }
@@ -127,10 +131,14 @@ pub async fn run(
                 roster = Arc::new(next);
                 admitted = next_admitted;
                 listener = None;
+                peer_backoff.reset();
             }
             if !roster.is_empty() && listener.is_none() {
                 // No wildcard or public fallback. A temporarily absent WG address is retried.
-                if let Ok(bound) = TcpListener::bind((address, PEER_PORT)).await { listener = Some(bound); }
+                if let Ok(bound) = TcpListener::bind((address, PEER_PORT)).await {
+                    listener = Some(bound);
+                    peer_backoff.reset();
+                }
             }
             let now = tokio::time::Instant::now();
             for (id, member) in roster.iter() {
@@ -178,8 +186,28 @@ pub async fn run(
                 attempts.insert(id, (failures, tokio::time::Instant::now() + Duration::from_secs(1 << failures)));
             }
             Some(_) = local_tasks.join_next(), if !local_tasks.is_empty() => {}
-            accepted = local_listener.accept(), if local_tasks.len() < MAX_LOCAL_CONNECTIONS => {
-                let (stream, _) = accepted?;
+            _ = tokio::time::sleep_until(local_backoff.deadline()), if local_backoff.waiting() => local_backoff.expired(),
+            _ = tokio::time::sleep_until(peer_backoff.deadline()), if peer_backoff.waiting() => peer_backoff.expired(),
+            accepted = local_listener.accept(), if !local_backoff.waiting() && local_tasks.len() < MAX_LOCAL_CONNECTIONS => {
+                let (stream, _) = match accepted {
+                    Ok(accepted) => {
+                        local_backoff.reset();
+                        accepted
+                    }
+                    Err(error) => {
+                        if let Some(delay) = local_backoff.record_error(&error) {
+                            tracing::warn!(
+                                %error,
+                                failures = local_backoff.failures(),
+                                ?delay,
+                                "Channel local listener accept failed; backing off"
+                            );
+                            continue;
+                        }
+                        tracing::error!(%error, "Channel local listener accept failed permanently");
+                        return Err(error);
+                    }
+                };
                 if ipc::authorized(&stream)? {
                     let commands = commands.clone();
                     let inbound = inbound.clone();
@@ -188,8 +216,26 @@ pub async fn run(
                     local_tasks.spawn(async move { let _ = ipc::serve_with_signer(stream, commands, inbound, replies, signer).await; });
                 }
             }
-            accepted = async { listener.as_ref().unwrap().accept().await }, if listener.is_some() && peers.len() < MAX_CONNECTIONS => {
-                let (stream, remote) = accepted?;
+            accepted = async { listener.as_ref().unwrap().accept().await }, if listener.is_some() && !peer_backoff.waiting() && peers.len() < MAX_CONNECTIONS => {
+                let (stream, remote) = match accepted {
+                    Ok(accepted) => {
+                        peer_backoff.reset();
+                        accepted
+                    }
+                    Err(error) => {
+                        if let Some(delay) = peer_backoff.record_error(&error) {
+                            tracing::warn!(
+                                %error,
+                                failures = peer_backoff.failures(),
+                                ?delay,
+                                "Channel peer listener accept failed; backing off"
+                            );
+                            continue;
+                        }
+                        tracing::error!(%error, "Channel peer listener accept failed permanently");
+                        return Err(error);
+                    }
+                };
                 let candidate = roster.iter().find(|(id, member)| *id < &config.server_id
                     && std::net::IpAddr::V6(config.network.id.address(&member.request.wg_public_key)) == remote.ip())
                     .map(|(id, _)| id.clone());

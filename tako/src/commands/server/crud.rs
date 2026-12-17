@@ -44,6 +44,7 @@ pub(super) async fn revoke_server(
         let name =
             &crate::commands::helpers::resolve_server_selector(&networks, &servers, name, network)?;
 
+        refuse_last_server(name, servers.get(name).unwrap(), &servers)?;
         if output::is_dry_run() {
             output::dry_run_skip(&format!(
                 "Revoke network membership for {}",
@@ -51,8 +52,6 @@ pub(super) async fn revoke_server(
             ));
             return Ok(());
         }
-
-        refuse_last_server(name, servers.get(name).unwrap(), &servers, assume_yes)?;
         if !assume_yes
             && !output::confirm(&revocation_prompt(name, servers.get(name).unwrap()), false)?
         {
@@ -109,7 +108,6 @@ pub(super) async fn revoke_server(
                     &selected_name,
                     servers.get(&selected_name).unwrap(),
                     &servers,
-                    assume_yes,
                 )?;
                 let confirmed = if assume_yes {
                     Ok(true)
@@ -141,12 +139,11 @@ pub(super) async fn revoke_server(
 }
 
 /// Revoking a network's last server leaves nothing to deploy to and no
-/// server to admit or recover clients, so it needs `--yes`, as removal does.
+/// server to admit or recover clients, so another server must remain.
 fn refuse_last_server(
     name: &str,
     entry: &crate::config::ServerEntry,
     servers: &crate::config::ServerInventory,
-    assume_yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some(target) = &entry.native else {
         return Ok(());
@@ -160,14 +157,10 @@ fn refuse_last_server(
         return Ok(());
     }
     let reason = format!("is the last server in network {}", target.network.alias);
-    if !assume_yes {
-        return Err(format!(
-            "{name} {reason}. Revoking it leaves nothing to deploy to and no server to recover client access from. Pass --yes to revoke it anyway."
-        )
-        .into());
-    }
-    output::warning(&format!("{} {reason}", output::strong(name)));
-    Ok(())
+    Err(format!(
+        "{name} {reason}. Revoking it leaves nothing to deploy to and no server to recover client access from. Add another server before revoking it."
+    )
+    .into())
 }
 
 fn revoke_entry(
@@ -389,7 +382,6 @@ pub(super) async fn restart_server(
                     super::upgrade::UPGRADE_SOCKET_WAIT_TIMEOUT,
                     old_pid,
                     name,
-                    false,
                 )
                 .await
                 {

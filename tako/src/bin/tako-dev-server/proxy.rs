@@ -10,55 +10,7 @@ use tokio::sync::Notify;
 
 use crate::protocol;
 use crate::route_pattern::{route_host_matches_request, split_route_pattern};
-
-// ---------------------------------------------------------------------------
-// Route matching helpers (ported from tako-server/src/routing.rs)
-// ---------------------------------------------------------------------------
-
-fn path_matches(pattern: &str, path: &str) -> bool {
-    if let Some(prefix) = pattern.strip_suffix("/*") {
-        path.starts_with(prefix)
-            && (path.len() == prefix.len() || path[prefix.len()..].starts_with('/'))
-    } else if pattern.ends_with('*') {
-        let prefix = &pattern[..pattern.len().saturating_sub(1)];
-        path.starts_with(prefix)
-    } else {
-        normalize_exact_path(pattern) == normalize_exact_path(path)
-    }
-}
-
-fn normalize_exact_path(path: &str) -> &str {
-    if path == "/" {
-        return "/";
-    }
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() { "/" } else { trimmed }
-}
-
-fn route_specificity(pattern: &str) -> (u8, usize, u8) {
-    if pattern.is_empty() {
-        return (0, 0, 0);
-    }
-    let (pattern_host, pattern_path) = split_route_pattern(pattern);
-
-    let host_score: u8 = if pattern_host.starts_with("*.") { 1 } else { 2 };
-
-    let (path_len, exact_bonus) = match pattern_path {
-        None => (0, 0),
-        Some(p) => {
-            if let Some(prefix) = p.strip_suffix("/*") {
-                (prefix.len(), 0)
-            } else if p.ends_with('*') {
-                let prefix = &p[..p.len().saturating_sub(1)];
-                (prefix.len(), 0)
-            } else {
-                (normalize_exact_path(p).len(), 1)
-            }
-        }
-    };
-
-    (host_score, path_len, exact_bonus)
-}
+use tako_core::routes::{path_matches, route_specificity};
 
 // ---------------------------------------------------------------------------
 // Compiled route entry

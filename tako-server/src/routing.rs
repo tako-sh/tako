@@ -4,6 +4,10 @@
 
 use std::sync::Arc;
 
+use tako_core::routes::{hostname_matches, parse_route, path_matches, same_route};
+#[cfg(test)]
+use tako_core::routes::{route_matches, route_specificity, split_route};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteEntry {
     pub app: String,
@@ -144,7 +148,10 @@ impl RouteTable {
         self.app_routes.iter().find_map(|(app, routes)| {
             routes
                 .iter()
-                .any(|route| split_route(route).0.eq_ignore_ascii_case(domain))
+                .any(|route| {
+                    parse_route(route)
+                        .is_ok_and(|parsed| parsed.host().eq_ignore_ascii_case(domain))
+                })
                 .then(|| app.clone())
         })
     }
@@ -194,14 +201,16 @@ pub fn compile_routes(routes: &[RouteEntry]) -> Vec<CompiledRouteEntry> {
             continue;
         }
 
-        let (pattern_host, pattern_path) = split_route(&entry.pattern);
+        let Ok(parsed) = parse_route(&entry.pattern) else {
+            continue;
+        };
         compiled.push(CompiledRouteEntry {
             app: Arc::from(entry.app.as_str()),
-            host: Arc::from(pattern_host),
+            host: Arc::from(parsed.host()),
             service: None,
-            path: pattern_path.map(Arc::from),
+            path: parsed.path().map(Arc::from),
             source_ip: entry.source_ip,
-            specificity: route_specificity(&entry.pattern),
+            specificity: parsed.specificity(),
         });
     }
 
@@ -265,96 +274,6 @@ fn select_app_for_request(routes: &[RouteEntry], host: &str, path: &str) -> Opti
     }
 
     best.map(|(e, _)| e.app.clone())
-}
-
-#[cfg(test)]
-fn route_matches(pattern: &str, host: &str, path: &str) -> bool {
-    if pattern.is_empty() {
-        return false;
-    }
-    let (pattern_host, pattern_path) = split_route(pattern);
-    if !hostname_matches(pattern_host, host) {
-        return false;
-    }
-    match pattern_path {
-        None => true,
-        Some(p) => path_matches(p, path),
-    }
-}
-
-fn route_specificity(pattern: &str) -> (u8, usize, u8) {
-    if pattern.is_empty() {
-        return (0, 0, 0);
-    }
-    let (pattern_host, pattern_path) = split_route(pattern);
-
-    let host_score: u8 = if pattern_host.starts_with("*.") { 1 } else { 2 };
-
-    let (path_len, exact_bonus) = match pattern_path {
-        None => (0, 0),
-        Some(p) => {
-            if let Some(prefix) = p.strip_suffix("/*") {
-                (prefix.len(), 0)
-            } else if p.ends_with('*') {
-                let prefix = &p[..p.len().saturating_sub(1)];
-                (prefix.len(), 0)
-            } else {
-                (normalize_exact_path(p).len(), 1)
-            }
-        }
-    };
-
-    (host_score, path_len, exact_bonus)
-}
-
-/// Whether two route patterns claim the same requests. Hosts compare without
-/// case, as requests match them; paths compare exactly.
-fn same_route(a: &str, b: &str) -> bool {
-    let ((a_host, a_path), (b_host, b_path)) = (split_route(a), split_route(b));
-    a_host.eq_ignore_ascii_case(b_host) && a_path == b_path
-}
-
-fn split_route(route: &str) -> (&str, Option<&str>) {
-    match route.find('/') {
-        Some(idx) => (&route[..idx], Some(&route[idx..])),
-        None => (route, None),
-    }
-}
-
-fn hostname_matches(pattern: &str, hostname: &str) -> bool {
-    // RFC 7230 §2.7.1: host is case-insensitive
-    if let Some(suffix) = pattern.strip_prefix("*.") {
-        // *.example.com should not match example.com
-        if hostname.eq_ignore_ascii_case(suffix) {
-            return false;
-        }
-        // Check hostname ends with ".{suffix}" without allocating
-        hostname.len() > suffix.len()
-            && hostname.as_bytes()[hostname.len() - suffix.len() - 1] == b'.'
-            && hostname[hostname.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-    } else {
-        pattern.eq_ignore_ascii_case(hostname)
-    }
-}
-
-fn path_matches(pattern: &str, path: &str) -> bool {
-    if let Some(prefix) = pattern.strip_suffix("/*") {
-        path.starts_with(prefix)
-            && (path.len() == prefix.len() || path[prefix.len()..].starts_with('/'))
-    } else if pattern.ends_with('*') {
-        let prefix = &pattern[..pattern.len().saturating_sub(1)];
-        path.starts_with(prefix)
-    } else {
-        normalize_exact_path(pattern) == normalize_exact_path(path)
-    }
-}
-
-fn normalize_exact_path(path: &str) -> &str {
-    if path == "/" {
-        return "/";
-    }
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() { "/" } else { trimmed }
 }
 
 #[cfg(test)]

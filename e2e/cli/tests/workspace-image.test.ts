@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 const collect = readFileSync(
-  resolve(import.meta.dirname, "../../../tako/src/build/container/workspace.mjs"),
+  resolve(import.meta.dirname, "../../../tako/src/build/container/workspace.ts"),
   "utf8",
 );
 

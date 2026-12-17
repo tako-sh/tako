@@ -1,7 +1,12 @@
 use super::{Mount, Secret, Spec, limits};
 use crate::network::{Network, PublishedPort};
 use crate::service;
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
+
+// Three fixed resolver/hosts/hostname bind mounts are added before these
+// user mounts and secrets, and the native runtime rejects more than 1024.
+pub(super) const MAX_MOUNTS: usize = 1021;
+pub(super) const MAX_PORTS: usize = 1024;
 
 pub(super) fn identifier(value: &str) -> bool {
     !value.is_empty()
@@ -20,7 +25,7 @@ pub(super) fn octal(v: &str, max: u32) -> Result<u32, String> {
 }
 
 fn check_targets(spec: &Spec) -> Result<(), String> {
-    let mut seen = Vec::<(&Path, bool)>::new();
+    let mut targets = Vec::with_capacity(spec.mounts.len() + spec.secrets.len());
     for (target, tmpfs) in spec
         .mounts
         .iter()
@@ -44,16 +49,45 @@ fn check_targets(spec: &Spec) -> Result<(), String> {
         {
             return Err("Unsafe or reserved container mount target".into());
         }
-        // A subsequent bind below a writable volume could otherwise create
-        // directories or files in another application's persistent data.
-        if seen.iter().any(|&(other, is_tmpfs)| {
-            path == other
-                || (!is_tmpfs && path.starts_with(other))
-                || (!tmpfs && other.starts_with(path))
-        }) {
+        let parts = target[1..].split('/').collect::<Vec<_>>();
+        targets.push((parts, tmpfs));
+    }
+    // Component-wise sorting puts every ancestor immediately before its
+    // descendants. Track the active ancestor chain instead of comparing all
+    // target pairs, which would be quadratic in attacker-controlled counts.
+    targets.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut ancestors: Vec<(Vec<&str>, bool)> = Vec::new();
+    let mut non_tmpfs_ancestors = 0usize;
+    for (parts, tmpfs) in targets {
+        while let Some((prefix, _)) = ancestors.last() {
+            let is_ancestor = prefix.len() <= parts.len()
+                && prefix
+                    .iter()
+                    .zip(parts.iter())
+                    .all(|(left, right)| left == right);
+            if is_ancestor {
+                break;
+            }
+            let (_, was_tmpfs) = ancestors.pop().unwrap();
+            if !was_tmpfs {
+                non_tmpfs_ancestors -= 1;
+            }
+        }
+        if let Some((prefix, _)) = ancestors.last()
+            && prefix.len() == parts.len()
+        {
             return Err("Overlapping container mount targets".into());
         }
-        seen.push((path, tmpfs));
+        // A subsequent bind below a writable volume could otherwise create
+        // directories or files in another application's persistent data.
+        // Only a tmpfs ancestor may contain a nested mount target.
+        if non_tmpfs_ancestors > 0 {
+            return Err("Overlapping container mount targets".into());
+        }
+        if !tmpfs {
+            non_tmpfs_ancestors += 1;
+        }
+        ancestors.push((parts, tmpfs));
     }
     Ok(())
 }
@@ -146,6 +180,15 @@ impl TryFrom<service::Service> for Spec {
     type Error = String;
 
     fn try_from(service: service::Service) -> Result<Self, String> {
+        if service.mounts.len() > MAX_MOUNTS
+            || service.secrets.len() > MAX_MOUNTS
+            || service.mounts.len() + service.secrets.len() > MAX_MOUNTS
+        {
+            return Err("Too many container mounts".into());
+        }
+        if service.ports.len() > MAX_PORTS {
+            return Err("Too many published ports".into());
+        }
         let name = service
             .name
             .filter(|n| identifier(n))
@@ -212,9 +255,13 @@ impl TryFrom<service::Service> for Spec {
                 return Err("Invalid or duplicate runtime label".into());
             }
         }
+        let mut host_ports = HashSet::new();
         for port in service.ports {
-            if port.host == Some(0) || port.target == 0 {
-                return Err("Invalid published port".into());
+            if port.host == Some(0)
+                || port.target == 0
+                || port.host.is_some_and(|host| !host_ports.insert(host))
+            {
+                return Err("Invalid or duplicate published port".into());
             }
             spec.network.ports.push(PublishedPort {
                 host: port.host.unwrap_or(0),

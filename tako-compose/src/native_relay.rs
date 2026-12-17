@@ -24,7 +24,12 @@ use tokio::{
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_QUERY: usize = 4096;
-const MAX_JOBS: usize = 256;
+const MAX_DNS_JOBS: usize = 256;
+/// Concurrent forwarded connections allowed per private service listener.
+/// Each listener has its own budget and applies accept backpressure when full,
+/// so one busy database cannot starve other services.
+const MAX_SERVICE_CONNECTIONS: usize = 256;
+const MAX_SERVICE_LISTENERS: usize = 127;
 
 fn rules(network: &NativeNetwork) -> String {
     let bridge = network.bridge();
@@ -123,9 +128,13 @@ async fn listen(
     loop {
         tokio::select! {
             Some(_) = jobs.join_next(), if !jobs.is_empty() => {}
-            accepted = listener.accept() => {
+            accepted = listener.accept(), if limit.available_permits() > 0 => {
                 let (client, _) = accepted?;
-                let Ok(permit) = limit.clone().try_acquire_owned() else { continue };
+                // This task is the only consumer of this listener's semaphore.
+                let permit = limit
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("checked available private service permit");
                 let (target, path) = (target.clone(), path.clone());
                 jobs.spawn(async move {
                     let _permit = permit;
@@ -141,7 +150,7 @@ async fn serve(dir: &Path, gateway: Ipv4Addr, dns: TcpListener, udp: UdpSocket) 
     let book = dir.join(format!("service-addresses-{slot}.json"));
     let mut timer = tokio::time::interval(Duration::from_millis(500));
     let mut listeners = JoinSet::new();
-    let limit = Arc::new(tokio::sync::Semaphore::new(MAX_JOBS));
+    let mut configured: Vec<(String, u16)> = Vec::new();
     let udp = Arc::new(udp);
     let mut jobs = JoinSet::new();
     let mut packet = [0; MAX_QUERY + 1];
@@ -161,27 +170,43 @@ async fn serve(dir: &Path, gateway: Ipv4Addr, dns: TcpListener, udp: UdpSocket) 
                     Err(e) => return Err(e),
                 };
                 let entries: Vec<(String, u16)> = serde_json::from_slice(&data)?;
-                if entries.len() > 127 {
+                if entries.len() > MAX_SERVICE_LISTENERS {
                     return Err(io::Error::other("too many service listeners"))
                 }
-                for (index, (target, port)) in entries.into_iter().enumerate().skip(listeners.len()) {
-                    if target.len() > 200 || port == 0 {
-                        return Err(io::Error::other("invalid private service"))
-                    }
+                if entries
+                    .iter()
+                    .any(|(target, port)| target.len() > 200 || *port == 0)
+                {
+                    return Err(io::Error::other("invalid private service"))
+                }
+                if entries.len() < configured.len()
+                    || configured.iter().zip(&entries).any(|(old, new)| old != new)
+                {
+                    return Err(io::Error::other("private service address book changed"))
+                }
+                for (index, (target, port)) in
+                    entries.iter().cloned().enumerate().skip(configured.len())
+                {
                     let ip = Ipv4Addr::new(a, b, slot, 128 + index as u8);
                     let listener = TcpListener::from_std(bind(ip, port, Type::STREAM)?.into())?;
-                    listeners.spawn(listen(listener, dir.join("services.sock"), target, limit.clone()));
+                    let limit = Arc::new(tokio::sync::Semaphore::new(MAX_SERVICE_CONNECTIONS));
+                    listeners.spawn(listen(
+                        listener,
+                        dir.join("services.sock"),
+                        target.clone(),
+                        limit,
+                    ));
+                    configured.push((target, port));
                 }
             }
-            accepted = dns.accept() => {
+            accepted = dns.accept(), if jobs.len() < MAX_DNS_JOBS => {
                 let (client, _) = accepted?;
-                if jobs.len() >= MAX_JOBS { continue; }
                 let dir = directory.clone();
                 jobs.spawn(async move { timeout(DNS_TIMEOUT, tcp_dns(&dir, slot, client)).await? });
             }
-            received = udp.recv_from(&mut packet) => {
+            received = udp.recv_from(&mut packet), if jobs.len() < MAX_DNS_JOBS => {
                 let (n, peer) = received?;
-                if n > MAX_QUERY || jobs.len() >= MAX_JOBS { continue; }
+                if n > MAX_QUERY { continue; }
                 let query = packet[..n].to_vec();
                 let dir = directory.clone();
                 let udp = udp.clone();

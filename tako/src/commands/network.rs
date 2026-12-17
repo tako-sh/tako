@@ -127,7 +127,7 @@ pub(super) fn manage_server(
     value: Option<&str>,
     command: tako_core::Command,
 ) -> Result<()> {
-    use crate::management_http::{ManagementClient, ManagementTarget, NativeTarget, parse_ok_data};
+    use crate::management_http::{ManagementClient, NativeTarget, parse_ok_data};
     let alias = network::resolve_network(value)?;
     let profile = if output::is_dry_run() {
         network::load_profile(&alias)?
@@ -148,11 +148,11 @@ pub(super) fn manage_server(
             serde_json::json!({"dry_run": true, "network": alias.alias, "device": id, "command": command}),
         );
     }
-    let target = ManagementTarget::Native(NativeTarget {
+    let target = NativeTarget {
         network: alias.clone(),
         server_id: (*id).clone(),
         server_name: member.request.name.clone(),
-    });
+    };
     let runtime = tokio::runtime::Runtime::new()?;
     let result: serde_json::Value = runtime.block_on(async {
         let mut client = ManagementClient::for_target(&target).await?;
@@ -202,11 +202,12 @@ fn create(name: &str, alias: Option<&str>) -> Result<()> {
     let now = network::now()?;
     let (challenge, pending) = WgChallenge::begin(&request, id.clone(), now, now + 60)?;
     let verified = pending.verify(&keys.answer_challenge(&challenge, &request, now)?, now)?;
+    let device_id = verified.device_id().clone();
     let mut snapshot = RegistrySnapshot {
         network: NetworkDescriptor {
             name: name.parse()?,
             id,
-            initial_admin: verified.device_id().clone(),
+            initial_admin: device_id.clone(),
         },
         members: Vec::new(),
         revocations: Vec::new(),
@@ -223,6 +224,8 @@ fn create(name: &str, alias: Option<&str>) -> Result<()> {
             expires_at: None,
             client: Some(client),
         },
+        &keys,
+        device_id,
     )?);
     network::store_keys(&request.request_id, &keys)?;
     let local = network::save_profile_as(&Profile::Created { request, snapshot }, Some(&alias))?;

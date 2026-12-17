@@ -3,7 +3,7 @@
 //! Route Validation Rules (all environments):
 //! - Path-only routes are INVALID (e.g., `/api/*`) - must include hostname
 //! - Routes must include hostname (exact or wildcard): `api.example.com`, `*.api.example.com`
-//! - Optional path suffix allowed: `api.example.com/admin/*`
+//! - Optional path suffix allowed: `api.example.com/admin/*` or `api.example.com/admin*`
 //!
 //! Development-Specific Rules (`[envs.development]`):
 //! - Routes are optional in config; if omitted, `tako dev` defaults to `{app-name}.test`
@@ -12,7 +12,7 @@
 //! - Examples valid: `"my-app.test"`, `"*.my-app.test"`, `"my-app.tako.test"`, `"local.example.com"`
 //! - Examples invalid: `"/api/*"` (path-only)
 
-use tako_core::routes::split_route;
+use tako_core::routes::{RouteError, validate_route as validate_canonical_route};
 pub use tako_core::routes::{route_matches, routes_overlap};
 use thiserror::Error;
 
@@ -53,13 +53,12 @@ pub fn validate_route(route: &str) -> RouteResult<()> {
         return Err(RouteValidationError::PathOnlyRoute(route.to_string()));
     }
 
-    // Parse hostname and optional path
-    let (hostname, _path) = split_route(route);
-
-    // Validate hostname
-    validate_hostname(hostname)?;
-
-    Ok(())
+    validate_canonical_route(route).map_err(|error| match error {
+        RouteError::Empty => RouteValidationError::EmptyRoute,
+        RouteError::PathOnly => RouteValidationError::PathOnlyRoute(route.to_string()),
+        RouteError::InvalidHost(_) => RouteValidationError::InvalidHostname(route.to_string()),
+        error => RouteValidationError::InvalidPattern(route.to_string(), error.to_string()),
+    })
 }
 
 /// Validates a route pattern for development environment.
@@ -74,67 +73,6 @@ pub fn validate_dev_route(route: &str, _app_name: &str) -> RouteResult<()> {
 /// Generates the default development route for an app
 pub fn default_dev_route(app_name: &str) -> String {
     format!("{}.{}", app_name, crate::dev::SHORT_DEV_DOMAIN)
-}
-
-/// Validates a hostname (with optional wildcard prefix)
-fn validate_hostname(hostname: &str) -> RouteResult<()> {
-    if hostname.is_empty() {
-        return Err(RouteValidationError::InvalidHostname(hostname.to_string()));
-    }
-
-    // Handle wildcard prefix
-    let hostname = hostname.strip_prefix("*.").unwrap_or(hostname);
-
-    // Check for empty after stripping wildcard
-    if hostname.is_empty() {
-        return Err(RouteValidationError::InvalidHostname("*".to_string()));
-    }
-
-    // Basic hostname validation
-    // Must contain at least one dot (TLD required)
-    if !hostname.contains('.') {
-        return Err(RouteValidationError::InvalidPattern(
-            hostname.to_string(),
-            "Hostname must include a TLD (e.g., 'example.com' not 'example')".to_string(),
-        ));
-    }
-
-    // Validate each label
-    for label in hostname.split('.') {
-        if label.is_empty() {
-            return Err(RouteValidationError::InvalidHostname(hostname.to_string()));
-        }
-
-        // Labels must start with alphanumeric
-        if !label
-            .chars()
-            .next()
-            .map(|c| c.is_alphanumeric())
-            .unwrap_or(false)
-        {
-            return Err(RouteValidationError::InvalidHostname(hostname.to_string()));
-        }
-
-        // Labels can only contain alphanumeric and hyphens
-        if !label.chars().all(|c| c.is_alphanumeric() || c == '-') {
-            return Err(RouteValidationError::InvalidHostname(hostname.to_string()));
-        }
-
-        // Labels cannot end with hyphen
-        if label.ends_with('-') {
-            return Err(RouteValidationError::InvalidHostname(hostname.to_string()));
-        }
-
-        // Labels have max length of 63
-        if label.len() > 63 {
-            return Err(RouteValidationError::InvalidPattern(
-                hostname.to_string(),
-                "Label exceeds 63 character limit".to_string(),
-            ));
-        }
-    }
-
-    Ok(())
 }
 
 /// Validate that a new app's routes don't conflict with existing deployed apps.
@@ -169,6 +107,7 @@ pub fn validate_no_route_conflicts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tako_core::routes::parse_route;
 
     #[test]
     fn test_validate_route_rejects_empty_and_path_only() {
@@ -180,9 +119,32 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_route_rejects_hostname_without_tld() {
-        let err = validate_route("localhost").unwrap_err();
-        assert!(matches!(err, RouteValidationError::InvalidPattern(_, _)));
+    fn test_validate_route_accepts_local_and_valid_label_hostnames() {
+        validate_route("localhost").unwrap();
+        validate_route("my-app.test").unwrap();
+        assert!(validate_route("-bad.example.com").is_err());
+        assert!(validate_route("bad-.example.com").is_err());
+    }
+
+    #[test]
+    fn test_validate_route_matches_shared_wildcard_syntax() {
+        validate_route("example.com/api*").unwrap();
+        validate_route("example.com/api/*").unwrap();
+        for invalid in [
+            "api*.example.com",
+            "*.foo*.example.com",
+            "example.com/api/*/more",
+            "example.com/api**",
+        ] {
+            let err = validate_route(invalid).unwrap_err();
+            assert!(
+                matches!(err, RouteValidationError::InvalidPattern(_, _)),
+                "{invalid}: {err:?}"
+            );
+        }
+        let parsed = parse_route("*.example.com/admin/*").unwrap();
+        assert_eq!(parsed.host(), "*.example.com");
+        assert_eq!(parsed.path(), Some("/admin/*"));
     }
 
     #[test]

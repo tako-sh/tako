@@ -16,6 +16,44 @@ pub(crate) enum DuringDrain {
     Reject,
 }
 
+/// Every command that changes release, app runtime, workflow ownership, or
+/// durable database state must pass the upgrading gate. Keeping the list in
+/// one place prevents new or rarely used mutation paths from bypassing it.
+pub(crate) fn upgrading_blocked_operation(command: &Command) -> Option<&'static str> {
+    use Command::*;
+    match command {
+        PrepareRelease { .. } => Some("prepare-release"),
+        PrepareReleaseUpload { .. } => Some("prepare-release-upload"),
+        PrepareDeploy { .. } => Some("prepare-deploy"),
+        CleanupPreparedDeploy { .. } => Some("cleanup-prepared-deploy"),
+        CleanupRelease { .. } => Some("cleanup-release"),
+        FinalizeRelease { .. } => Some("finalize-release"),
+        RunRelease { .. } => Some("run-release"),
+        Deploy { .. } => Some("deploy"),
+        Scale { .. } => Some("scale"),
+        Start { .. } => Some("start"),
+        Stop { .. } => Some("stop"),
+        Delete { .. } => Some("delete"),
+        Rollback { .. } | StageRollback { .. } => Some("rollback"),
+        RetryWorkflowRun { .. } => Some("retry-workflow-run"),
+        CancelWorkflowRun { .. } => Some("cancel-workflow-run"),
+        CreateDatabase { .. }
+        | DeleteDatabase { .. }
+        | ConfigureDatabaseBackup { .. }
+        | GrantDatabases { .. }
+        | SnapshotDatabase { .. }
+        | RestoreDatabase { .. }
+        | QueryDatabase { .. }
+        | QueryKv { .. }
+        | MigrateDatabase { .. }
+        | ResetDatabase { .. }
+        | BeginDatabaseImport { .. }
+        | DatabaseImportChunk { .. }
+        | FinishDatabaseImport { .. } => Some("database"),
+        _ => None,
+    }
+}
+
 /// Decide both gates for each new command. Database work can take minutes
 /// and uses per-database locks. Skipping the global lock does not grant
 /// permission to mutate state or bypass upgrade checks.
@@ -111,6 +149,11 @@ impl crate::ServerState {
                 "Server is drained; resume it before starting new application work.",
             );
         }
+        if let Some(operation) = upgrading_blocked_operation(&cmd)
+            && let Some(response) = self.reject_mutating_when_upgrading(operation).await
+        {
+            return response;
+        }
         match cmd {
             Command::DrainServer { timeout_seconds } => self.drain_server(timeout_seconds).await,
             Command::ResumeServer => self.resume_server().await,
@@ -126,7 +169,6 @@ impl crate::ServerState {
                         "server_runtime_info".to_string(),
                         "release_history".to_string(),
                         "rollback".to_string(),
-                        "management_http_uploads".to_string(),
                         "server_drain_resume".to_string(),
                     ],
                     server_identity: self.runtime_config().server_identity.clone(),
@@ -145,7 +187,6 @@ impl crate::ServerState {
                 app,
                 path,
                 secrets_digest,
-                force,
             } => {
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);
@@ -154,7 +195,7 @@ impl crate::ServerState {
                     Ok(secrets) => secrets,
                     Err(error) => return Response::error(error),
                 };
-                self.prepare_release(&app, &path, secrets, force).await
+                self.prepare_release(&app, &path, secrets).await
             }
             Command::PrepareReleaseUpload { app, version } => {
                 if let Err(msg) = validate_app_name(&app) {
@@ -162,10 +203,6 @@ impl crate::ServerState {
                 }
                 if let Err(msg) = validate_release_version(&version) {
                     return Response::error(msg);
-                }
-                if let Some(resp) = self.reject_mutating_when_upgrading("prepare-release-upload").await
-                {
-                    return resp;
                 }
                 self.prepare_release_upload(&app, &version).await
             }
@@ -176,16 +213,12 @@ impl crate::ServerState {
                 routes,
                 mut ssl,
                 secrets_digest,
-                force,
             } => {
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);
                 }
                 if let Err(msg) = validate_release_version(&version) {
                     return Response::error(msg);
-                }
-                if let Some(resp) = self.reject_mutating_when_upgrading("prepare-deploy").await {
-                    return resp;
                 }
                 if let Err(error) = self.refuse_claimed_routes(&app, &routes, caller) {
                     return Response::error(error);
@@ -202,7 +235,7 @@ impl crate::ServerState {
                         Err(error) => return Response::error(error),
                     }
                 }
-                self.prepare_deploy(&app, &version, &path, routes, ssl, force)
+                self.prepare_deploy(&app, &version, &path, routes, ssl)
                     .await
             }
             Command::CleanupPreparedDeploy { app, version } => {
@@ -230,9 +263,6 @@ impl crate::ServerState {
                 if let Err(msg) = validate_release_version(&version) {
                     return Response::error(msg);
                 }
-                if let Some(resp) = self.reject_mutating_when_upgrading("finalize-release").await {
-                    return resp;
-                }
                 self.finalize_release(&app, &version).await
             }
             Command::CheckDeploySpace { min_free_bytes } => {
@@ -246,7 +276,6 @@ impl crate::ServerState {
                 secrets_digest,
                 mut storages,
                 databases,
-                force,
             } => {
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);
@@ -288,7 +317,6 @@ impl crate::ServerState {
                     secrets,
                     storages,
                     databases,
-                    force,
                 })
                 .await
             }
@@ -302,16 +330,12 @@ impl crate::ServerState {
                 mut storages,
                 databases,
                 mut ssl,
-                force,
             } => {
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);
                 }
                 if let Err(msg) = validate_release_version(&version) {
                     return Response::error(msg);
-                }
-                if let Some(resp) = self.reject_mutating_when_upgrading("deploy").await {
-                    return resp;
                 }
                 if let Err(error) = self.refuse_claimed_routes(&app, &routes, caller) {
                     return Response::error(error);
@@ -360,7 +384,6 @@ impl crate::ServerState {
                     storages,
                     databases,
                     ssl,
-                    force,
                 })
                 .await
             }
@@ -368,26 +391,17 @@ impl crate::ServerState {
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);
                 }
-                if let Some(resp) = self.reject_mutating_when_upgrading("scale").await {
-                    return resp;
-                }
                 self.scale_app(&app, instances, service.as_deref(), reset).await
             }
             Command::Start { app, service } => {
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);
                 }
-                if let Some(resp) = self.reject_mutating_when_upgrading("start").await {
-                    return resp;
-                }
                 self.start_app(&app, service.as_deref()).await
             }
             Command::Stop { app, service } => {
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);
-                }
-                if let Some(resp) = self.reject_mutating_when_upgrading("stop").await {
-                    return resp;
                 }
                 self.stop_app(&app, service.as_deref()).await
             }
@@ -409,19 +423,6 @@ impl crate::ServerState {
             | Command::BeginDatabaseExport { .. }
             | Command::DatabaseExportChunk { .. }
             | Command::FinishDatabaseExport { .. }) => {
-                let mutating = !matches!(
-                    command,
-                    Command::DatabaseStatus { .. }
-                        | Command::ListDatabaseSnapshots { .. }
-                        | Command::BeginDatabaseExport { .. }
-                        | Command::DatabaseExportChunk { .. }
-                        | Command::FinishDatabaseExport { .. }
-                );
-                if mutating
-                    && let Some(resp) = self.reject_mutating_when_upgrading("database").await
-                {
-                    return resp;
-                }
                 self.handle_database_command(command).await
             }
             Command::Delete { app } => {
@@ -430,9 +431,6 @@ impl crate::ServerState {
                 }
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);
-                }
-                if let Some(resp) = self.reject_mutating_when_upgrading("delete").await {
-                    return resp;
                 }
                 self.delete_app(&app).await
             }
@@ -543,17 +541,11 @@ impl crate::ServerState {
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);
                 }
-                if let Some(resp) = self.reject_mutating_when_upgrading("retry-workflow-run").await {
-                    return resp;
-                }
                 self.retry_workflow_run(&app, &id).await
             }
             Command::CancelWorkflowRun { app, id } => {
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);
-                }
-                if let Some(resp) = self.reject_mutating_when_upgrading("cancel-workflow-run").await {
-                    return resp;
                 }
                 self.cancel_workflow_run(&app, &id).await
             }

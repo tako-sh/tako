@@ -12,18 +12,6 @@ use crate::socket::SocketServer;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
-pub(super) fn spawn_management_http(rt: &Runtime, state: Arc<ServerState>, host: Option<String>) {
-    let Some(host) = host else {
-        return;
-    };
-
-    rt.spawn(async move {
-        if let Err(error) = crate::management_http::serve(host, state).await {
-            tracing::error!("Remote management HTTP stopped: {error}");
-        }
-    });
-}
-
 pub(super) fn spawn_instance_event_bridge(rt: &Runtime, state: Arc<ServerState>) {
     if let Some(mut event_rx) = state.app_manager().take_event_receiver() {
         let state_clone = state.clone();
@@ -148,7 +136,7 @@ pub(super) fn spawn_management_socket(
         rt.spawn(async move {
             if let Err(e) = SocketServer::serve(socket_listener, move |cmd| {
                 let state = state.clone();
-                async move { crate::management_http::handle_rpc_command(state, cmd).await }
+                async move { crate::management_rpc::handle_rpc_command(state, cmd).await }
             })
             .await
             {

@@ -44,11 +44,10 @@ scope, pool bounds and tests. This does not enable TLS handshake offloading.
 
 - Socket: `/var/run/tako/tako.sock`
 - Public HTTP/HTTPS: `--http-port` and `--https-port` (defaults: `80` and `443`)
-- Remote management: pinned HTTPS on the configured HTTPS port; private HTTP `9844` on the native network address
+- Remote management: pinned HTTPS on the configured HTTPS port over the native network
 - Data root: `/opt/tako`
 - Server state: `/opt/tako/state.redb`, shared by the primary and standby.
 - Server identity: `/opt/tako/identity.key`, `/opt/tako/identity.pub`
-- Remote management keys: `/opt/tako/management-authorized-keys`
 - App releases: `/opt/tako/apps/<app>/<env>/releases/<version>/`
 - App data: `/opt/tako/apps/<app>/<env>/data/app/` and `/opt/tako/apps/<app>/<env>/data/tako/`
 - Image source cache: in-memory, scoped to each app release.
@@ -93,7 +92,6 @@ cargo run -p tako-server -- \
   --http-port 8080 \
   --https-port 8443 \
   --data-dir /tmp/tako-data \
-  --management-host 100.64.0.10 \
   --no-acme
 ```
 

@@ -49,14 +49,8 @@ impl SshClient {
 
     /// Keep server rejections distinct from transport errors. On a lost
     /// reply a mutation may already have committed.
-    pub(crate) async fn maintenance_rpc(
-        &self,
-        command: Command,
-        allow_incompatible: bool,
-    ) -> SshResult<Response> {
-        if !allow_incompatible {
-            self.ensure_tako_hello().await?;
-        }
+    pub(crate) async fn maintenance_rpc(&self, command: Command) -> SshResult<Response> {
+        self.ensure_tako_hello().await?;
         let json =
             serde_json::to_string(&command).map_err(|e| SshError::CommandFailed(e.to_string()))?;
         let reply = self.tako_command_raw(&json).await?;
@@ -73,14 +67,8 @@ impl SshClient {
         Self::extract_socket_stdout(output)
     }
 
-    // Select the transport before sending any bytes. Older installations
-    // still need their existing nc to enter upgrade mode for the first time.
     pub(super) fn socket_request_command() -> &'static str {
-        r#"if /usr/local/bin/tako-server --help </dev/null | grep -q -- --socket-request; then
-  exec /usr/local/bin/tako-server --socket-request
-else
-  nc -U /var/run/tako/tako.sock | head -n 1
-fi"#
+        "/usr/local/bin/tako-server --socket-request"
     }
 
     pub(super) fn extract_socket_stdout(output: CommandOutput) -> SshResult<String> {
@@ -147,17 +135,7 @@ fi"#
     }
 
     pub async fn tako_server_info(&self) -> SshResult<ServerRuntimeInfo> {
-        self.tako_server_info_allow_incompatible(false).await
-    }
-
-    pub async fn tako_server_info_allow_incompatible(
-        &self,
-        allow_incompatible: bool,
-    ) -> SshResult<ServerRuntimeInfo> {
-        match self
-            .maintenance_rpc(Command::ServerInfo, allow_incompatible)
-            .await?
-        {
+        match self.maintenance_rpc(Command::ServerInfo).await? {
             Response::Ok { data } => {
                 serde_json::from_value(data).map_err(|e| SshError::CommandFailed(e.to_string()))
             }

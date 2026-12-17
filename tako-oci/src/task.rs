@@ -7,7 +7,7 @@ mod process;
 mod runtime;
 #[cfg(test)]
 pub(crate) use runtime::interrupt_publication;
-pub(crate) use runtime::{preflight, use_tako_run};
+pub(crate) use runtime::preflight;
 
 use crate::valid_id;
 use process::Process;
@@ -18,13 +18,11 @@ use std::{
     fs,
     io::{Error, ErrorKind, Result, Write},
     os::unix::fs::DirBuilderExt,
-    path::{Path, PathBuf},
-    process::Stdio,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    process::Command,
     sync::{Mutex as AsyncMutex, watch},
     time::{sleep, timeout},
 };
@@ -123,9 +121,9 @@ impl Task {
     }
 
     pub(crate) fn backend(&self) -> Option<&'static str> {
-        runtime::native(&self.inner.bundle)
+        runtime::verify(&self.inner.bundle)
             .ok()
-            .map(|native| if native { "tako-run" } else { "crun" })
+            .map(|()| "tako-run")
     }
 
     pub fn inspect(&self) -> Status {
@@ -226,19 +224,6 @@ impl Inner {
         self.state.lock().unwrap().status.clone()
     }
 
-    fn runtime(&self) -> Command {
-        let mut cmd = Command::new("crun");
-        cmd.current_dir(&self.bundle)
-            .arg("--root")
-            .arg(self.bundle.join("states"))
-            .arg("--systemd-cgroup")
-            .process_group(0)
-            .env_remove("NOTIFY_SOCKET")
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        cmd
-    }
-
     fn exists(&self) -> Result<bool> {
         self.bundle.join("states").join(&self.id).try_exists()
     }
@@ -303,14 +288,8 @@ impl Inner {
     }
 
     async fn delete_stopped(&self) -> Result<()> {
-        if self.exists()? && runtime::native(&self.bundle)? {
+        if self.exists()? {
             runtime::delete(&self.bundle, &self.id).await?;
-        } else if self.exists()?
-            && !timeout(DEADLINE, self.runtime().args(["delete", &self.id]).status())
-                .await??
-                .success()
-        {
-            return Err(Error::other("crun refused to delete task"));
         }
         match fs::remove_file(self.bundle.join("pid")) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
@@ -334,47 +313,29 @@ impl Inner {
             .mode(0o700)
             .create(self.bundle.join("states"))?;
         let started_at = now();
-        let native = runtime::native(&self.bundle)?;
+        runtime::verify(&self.bundle)?;
         if self.job {
-            let attempt = jobs::launch(&self.bundle, &self.id, logs, native).await?;
+            let attempt = jobs::launch(&self.bundle, &self.id, logs).await?;
             return self.observe_job(attempt, started_at).await;
         }
-        process::become_subreaper()?;
-        if native {
-            // A restarted task must never inherit a previous success when
-            // the next handoff is interrupted. Invalidate that receipt first.
-            if self.status().exit_code.is_some() {
-                let pending = Status {
-                    started_at,
-                    ..Status::default()
-                };
-                self.save(&pending)?;
-                self.state.lock().unwrap().status = pending;
-            }
-            // Persist the pending attempt before a launch message can reach
-            // the broker. Recovery must consult the locked bundle even when
-            // a supervisor dies before the broker publishes the PID.
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(self.bundle.join("states").join(&self.id))?;
-            let pid = runtime::launch(&self.id, logs).await?;
-            let process = Process::open(pid, &self.id)?;
-            return self.observe(process, None, started_at, true);
+        // A restarted task must never inherit a previous success when
+        // the next handoff is interrupted. Invalidate that receipt first.
+        if self.status().exit_code.is_some() {
+            let pending = Status {
+                started_at,
+                ..Status::default()
+            };
+            self.save(&pending)?;
+            self.state.lock().unwrap().status = pending;
         }
-        let status = timeout(
-            DEADLINE,
-            self.runtime()
-                .args(["run", "-d", "--pid-file", "pid", "-b", ".", &self.id])
-                .stdout(logs::stdio(&self.bundle, "stdout", logs)?)
-                .stderr(logs::stdio(&self.bundle, "stderr", logs)?)
-                .status(),
-        )
-        .await??;
-        if !status.success() {
-            self.output.flush().await;
-            return Err(Error::other("crun run failed; check task stderr"));
-        }
-        let process = Process::from_file(&self.bundle.join("pid"), &self.id)?;
+        // Persist the pending attempt before a launch message can reach
+        // the broker. Recovery must consult the locked bundle even when
+        // a supervisor dies before the broker publishes the PID.
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(self.bundle.join("states").join(&self.id))?;
+        let pid = runtime::launch(&self.id, logs).await?;
+        let process = Process::open(pid, &self.id)?;
         self.observe(process, None, started_at, true)
     }
 
@@ -428,28 +389,10 @@ impl Inner {
                 Ok(status)
             };
         }
-        if runtime::native(&self.bundle)? {
-            return match runtime::state(&self.bundle, &self.id).await? {
-                Some(pid) => self.observe(Process::open(pid, &self.id)?, None, started_at, false),
-                None => self.complete(status.exit_code.unwrap_or(-1)).await,
-            };
-        }
-        let raw = timeout(DEADLINE, self.runtime().args(["state", &self.id]).output()).await??;
-        if !raw.status.success() {
-            return Err(Error::other("cannot inspect crun task"));
-        }
-        let info: serde_json::Value = serde_json::from_slice(&raw.stdout)?;
-        if info["id"] != self.id || info["bundle"].as_str().map(Path::new) != Some(&self.bundle) {
-            return Err(Error::other("unexpected crun task identity"));
-        }
-        match info["status"].as_str() {
-            Some("running") => {
-                let pid: u32 = serde_json::from_value(info["pid"].clone())?;
-                let process = Process::open(pid, &self.id)?;
-                self.observe(process, None, started_at, false)
-            }
-            Some("stopped") => self.complete(status.exit_code.unwrap_or(-1)).await,
-            _ => Err(Error::other("incomplete crun task")),
+        runtime::verify(&self.bundle)?;
+        match runtime::state(&self.bundle, &self.id).await? {
+            Some(pid) => self.observe(Process::open(pid, &self.id)?, None, started_at, false),
+            None => self.complete(status.exit_code.unwrap_or(-1)).await,
         }
     }
 }

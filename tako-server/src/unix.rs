@@ -4,6 +4,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 #[cfg(not(target_os = "linux"))]
 use std::path::Path;
+use std::time::Duration;
 
 pub(crate) fn is_root() -> bool {
     effective_uid() == 0
@@ -148,6 +149,73 @@ pub(crate) fn lchown_path(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Bounded exponential backoff for listener accept loops. Transient accept
+/// failures are retried after a delay; permanent socket/fd errors surface so
+/// the loop can stop instead of spinning or silently dying.
+#[derive(Debug, Default)]
+pub(crate) struct AcceptBackoff {
+    failures: u32,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl AcceptBackoff {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn waiting(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        self.deadline.unwrap_or_else(tokio::time::Instant::now)
+    }
+
+    pub(crate) fn expired(&mut self) {
+        self.deadline = None;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.failures = 0;
+        self.deadline = None;
+    }
+
+    pub(crate) fn failures(&self) -> u32 {
+        self.failures
+    }
+
+    /// Returns the retry delay for a transient error, or `None` if the error
+    /// indicates a permanently closed or invalid listener.
+    pub(crate) fn record_error(&mut self, error: &io::Error) -> Option<Duration> {
+        if is_permanent_accept_error(error) {
+            return None;
+        }
+        self.failures = self.failures.saturating_add(1);
+        let exponent = (self.failures.saturating_sub(1)).min(7);
+        let delay = Duration::from_millis(10u64.saturating_mul(1u64 << exponent))
+            .min(Duration::from_secs(1));
+        self.deadline = Some(tokio::time::Instant::now() + delay);
+        Some(delay)
+    }
+}
+
+pub(crate) fn is_permanent_accept_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::InvalidInput
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP | libc::EACCES)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +244,43 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn accept_backoff_is_bounded_and_resets() {
+        let transient = io::Error::new(io::ErrorKind::ConnectionAborted, "reset");
+        let mut backoff = AcceptBackoff::new();
+        let mut delays = Vec::new();
+        for _ in 0..20 {
+            let delay = backoff.record_error(&transient).unwrap();
+            assert!(delay <= Duration::from_secs(1));
+            assert!(backoff.waiting());
+            delays.push(delay);
+            backoff.expired();
+        }
+        assert_eq!(delays[0], Duration::from_millis(10));
+        assert_eq!(delays[5], Duration::from_millis(320));
+        assert_eq!(*delays.last().unwrap(), Duration::from_secs(1));
+        backoff.reset();
+        assert!(!backoff.waiting());
+        assert_eq!(backoff.failures(), 0);
+    }
+
+    #[test]
+    fn accept_backoff_refuses_permanent_errors() {
+        for error in [
+            io::Error::new(io::ErrorKind::InvalidInput, "closed"),
+            io::Error::from_raw_os_error(libc::EBADF),
+            io::Error::from_raw_os_error(libc::ENOTSOCK),
+        ] {
+            assert!(is_permanent_accept_error(&error), "{error:?}");
+            let mut backoff = AcceptBackoff::new();
+            assert!(backoff.record_error(&error).is_none());
+            assert!(!backoff.waiting());
+        }
+        assert!(!is_permanent_accept_error(&io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "transient"
+        )));
     }
 }

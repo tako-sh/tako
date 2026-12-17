@@ -1,6 +1,7 @@
 //! Production image build recipes, runtime presets and code generation.
 
 mod adapter;
+pub(crate) mod cargo;
 mod container;
 mod executor;
 pub mod go;
@@ -8,6 +9,7 @@ mod inputs;
 pub mod js;
 mod preset;
 pub(crate) mod preset_cache;
+mod safe_write;
 pub mod schemas;
 mod workdir;
 

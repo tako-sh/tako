@@ -185,7 +185,7 @@ density experiments isolate individual costs and exclude parts of the
 deployed path. Measure deployed applications separately before making
 latency or capacity commitments.
 
-The [reproduction guide](benchmarks/runtime/README.md) describes the harness. [Raw measurements](benchmarks/runtime/results/) include failures and limitations where relevant. See the separate [runtime comparison](RUNTIME_OPTIONS.md), [storage analysis](RUNTIME_STORAGE.md) and [networking analysis](RUNTIME_NETWORKING.md).
+The [reproduction guide](benchmarks/runtime/README.md) describes the harness. [Raw measurements](benchmarks/runtime/results/) include failures and limitations where relevant. See the separate [storage analysis](RUNTIME_STORAGE.md) and [networking analysis](RUNTIME_NETWORKING.md).
 
 ### Installed tako-run and scale to zero
 
@@ -199,15 +199,15 @@ balanced rounds. The benchmark checks adoption during warmup and removes
 every task before the next create. Images are already imported. Each latency
 cell gives **p50 / p95 / p99 in milliseconds** by nearest rank.
 
-| Clock | crun 1.21 | tako-run | p50 speedup |
-| --- | ---: | ---: | ---: |
-| Prepare, including port lookup | 18.997 / 26.059 / 27.927 | 18.435 / 25.410 / 27.401 | 1.03× |
-| Start RPC | 13.613 / 20.781 / 22.907 | 1.443 / 1.567 / 1.700 | 9.43× |
-| Start to authenticated readiness | 15.422 / 22.611 / 24.738 | 3.132 / 3.411 / 3.594 | 4.92× |
-| Start to first HTTP | 15.549 / 22.750 / 24.866 | 3.300 / 3.567 / 3.791 | 4.71× |
-| Wake to authenticated readiness | 34.810 / 44.189 / 48.184 | 21.610 / 28.643 / 30.548 | 1.61× |
-| Wake to first HTTP | 34.953 / 44.368 / 48.314 | 21.789 / 28.790 / 30.720 | 1.60× |
-| Stop and remove | 43.851 / 53.896 / 58.033 | 41.171 / 52.048 / 56.129 | 1.07× |
+| Clock                            |                crun 1.21 |                 tako-run | p50 speedup |
+| -------------------------------- | -----------------------: | -----------------------: | ----------: |
+| Prepare, including port lookup   | 18.997 / 26.059 / 27.927 | 18.435 / 25.410 / 27.401 |       1.03× |
+| Start RPC                        | 13.613 / 20.781 / 22.907 |    1.443 / 1.567 / 1.700 |       9.43× |
+| Start to authenticated readiness | 15.422 / 22.611 / 24.738 |    3.132 / 3.411 / 3.594 |       4.92× |
+| Start to first HTTP              | 15.549 / 22.750 / 24.866 |    3.300 / 3.567 / 3.791 |       4.71× |
+| Wake to authenticated readiness  | 34.810 / 44.189 / 48.184 | 21.610 / 28.643 / 30.548 |       1.61× |
+| Wake to first HTTP               | 34.953 / 44.368 / 48.314 | 21.789 / 28.790 / 30.720 |       1.60× |
+| Stop and remove                  | 43.851 / 53.896 / 58.033 | 41.171 / 52.048 / 56.129 |       1.07× |
 
 The 3× target holds through application readiness when the task is
 prepared. A full wake begins at create, includes a fresh network and
@@ -229,7 +229,7 @@ when evaluating tail risk. The results cannot isolate the effect of any one
 of those changes.
 
 Recompute the installed tables from the checkout root with
-`python3 -B benchmarks/runtime/report.py benchmarks/runtime/results/installed-sdk-*.jsonl.gz`.
+`bun benchmarks/runtime/report.ts benchmarks/runtime/results/installed-sdk-*.jsonl.gz`.
 
 ### Installed proxy and burst baseline
 
@@ -249,14 +249,14 @@ page. It includes service creation, networking, authenticated health and
 upstream routing. The proxy test uses the normal cold-start path with a
 test event bridge and a local image. It excludes TLS and deployment.
 
-| CPU | Clock | crun | tako-run | Median speedup |
-| --- | --- | ---: | ---: | ---: |
-| AMD64 | Launch | 11.803 / 14.531 / 15.545 / 16.636 | 1.959 / 2.134 / 2.317 / 2.627 | 6.03× |
-| AMD64 | SDK ready | 14.313 / 17.083 / 18.082 / 19.297 | 4.544 / 4.857 / 5.192 / 5.666 | 3.15× |
-| AMD64 | Proxy | 35.965 / 40.862 / 43.313 / 54.303 | 26.188 / 29.588 / 31.057 / 33.813 | 1.37× |
-| ARM64 | Launch | 17.790 / 23.880 / 26.188 / 28.066 | 2.864 / 3.075 / 3.532 / 3.856 | 6.21× |
-| ARM64 | SDK ready | 20.200 / 26.337 / 28.796 / 30.634 | 5.356 / 5.687 / 6.338 / 7.197 | 3.77× |
-| ARM64 | Proxy | 50.062 / 57.165 / 61.977 / 65.412 | 35.428 / 40.732 / 43.239 / 45.222 | 1.41× |
+| CPU   | Clock     |                              crun |                          tako-run | Median speedup |
+| ----- | --------- | --------------------------------: | --------------------------------: | -------------: |
+| AMD64 | Launch    | 11.803 / 14.531 / 15.545 / 16.636 |     1.959 / 2.134 / 2.317 / 2.627 |          6.03× |
+| AMD64 | SDK ready | 14.313 / 17.083 / 18.082 / 19.297 |     4.544 / 4.857 / 5.192 / 5.666 |          3.15× |
+| AMD64 | Proxy     | 35.965 / 40.862 / 43.313 / 54.303 | 26.188 / 29.588 / 31.057 / 33.813 |          1.37× |
+| ARM64 | Launch    | 17.790 / 23.880 / 26.188 / 28.066 |     2.864 / 3.075 / 3.532 / 3.856 |          6.21× |
+| ARM64 | SDK ready | 20.200 / 26.337 / 28.796 / 30.634 |     5.356 / 5.687 / 6.338 / 7.197 |          3.77× |
+| ARM64 | Proxy     | 50.062 / 57.165 / 61.977 / 65.412 | 35.428 / 40.732 / 43.239 / 45.222 |          1.41× |
 
 One additional 1,000-request burst per engine shared one cold start. The
 tako-run p99 reached 1,343 ms on AMD64 and 1,538 ms on ARM64. The
@@ -268,8 +268,8 @@ forwarding limit. The current benchmark repeats each burst ten times.
 Recompute the baseline from the verified workflow artifacts in this checkout.
 
 ```bash
-python3 -B benchmarks/runtime/report.py benchmarks/runtime/results/installed-sdk-7f499740-*.jsonl.gz
-python3 -B benchmarks/runtime/report.py --proxy --bursts 1 benchmarks/runtime/results/installed-proxy-7f499740-*.jsonl.gz
+bun benchmarks/runtime/report.ts benchmarks/runtime/results/installed-sdk-7f499740-*.jsonl.gz
+bun benchmarks/runtime/report.ts --proxy --bursts 1 benchmarks/runtime/results/installed-proxy-7f499740-*.jsonl.gz
 ```
 
 ### Controlled Rust launcher study
@@ -288,17 +288,17 @@ Each latency cell is **p50 / p95 / p99 in milliseconds**, nearest rank,
 1,000 starts per path and workload. The study includes raw samples, repeat
 runs and separate controls for process reuse and seccomp compilation.
 
-| Fixture | Clock | crun | Rust resident | p50 speedup |
-| --- | --- | ---: | ---: | ---: |
-| Rust | Launch | 6.466 / 11.317 / 14.700 | 1.833 / 4.909 / 8.530 | 3.53× |
-| Rust | Wake to ready | 9.099 / 14.939 / 20.110 | 3.724 / 7.181 / 11.212 | 2.44× |
-| Rust | Wake to HTTP | 9.618 / 16.067 / 21.662 | 4.328 / 8.061 / 12.245 | 2.22× |
-| Go | Launch | 6.723 / 10.994 / 15.125 | 2.031 / 5.108 / 7.923 | 3.31× |
-| Go | Wake to ready | 11.889 / 17.842 / 25.075 | 6.215 / 10.880 / 18.604 | 1.91× |
-| Go | Wake to HTTP | 12.601 / 19.024 / 27.379 | 6.867 / 12.258 / 20.632 | 1.83× |
-| Go SDK | Launch | 6.411 / 12.788 / 20.674 | 1.809 / 5.364 / 7.931 | 3.54× |
-| Go SDK | Wake to ready | 14.960 / 25.454 / 55.711 | 9.496 / 16.300 / 22.736 | 1.58× |
-| Go SDK | Wake to HTTP | 15.510 / 26.786 / 68.336 | 10.119 / 16.970 / 23.131 | 1.53× |
+| Fixture | Clock         |                     crun |            Rust resident | p50 speedup |
+| ------- | ------------- | -----------------------: | -----------------------: | ----------: |
+| Rust    | Launch        |  6.466 / 11.317 / 14.700 |    1.833 / 4.909 / 8.530 |       3.53× |
+| Rust    | Wake to ready |  9.099 / 14.939 / 20.110 |   3.724 / 7.181 / 11.212 |       2.44× |
+| Rust    | Wake to HTTP  |  9.618 / 16.067 / 21.662 |   4.328 / 8.061 / 12.245 |       2.22× |
+| Go      | Launch        |  6.723 / 10.994 / 15.125 |    2.031 / 5.108 / 7.923 |       3.31× |
+| Go      | Wake to ready | 11.889 / 17.842 / 25.075 |  6.215 / 10.880 / 18.604 |       1.91× |
+| Go      | Wake to HTTP  | 12.601 / 19.024 / 27.379 |  6.867 / 12.258 / 20.632 |       1.83× |
+| Go SDK  | Launch        |  6.411 / 12.788 / 20.674 |    1.809 / 5.364 / 7.931 |       3.54× |
+| Go SDK  | Wake to ready | 14.960 / 25.454 / 55.711 |  9.496 / 16.300 / 22.736 |       1.58× |
+| Go SDK  | Wake to HTTP  | 15.510 / 26.786 / 68.336 | 10.119 / 16.970 / 23.131 |       1.53× |
 
 ### Warm filesystem, new process on each request
 

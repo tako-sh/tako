@@ -61,7 +61,7 @@ impl StateStore {
         } else {
             tako_core::deployment_app_id(name, environment)
         };
-        self.write(|tx| {
+        self.write_app(|tx| {
             for table in [SECRETS, TOKENS, STORAGES, BINDINGS, SSL] {
                 tx.open_table(table)?.remove(app.as_str())?;
             }

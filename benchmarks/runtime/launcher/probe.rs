@@ -1,4 +1,4 @@
-//! Static, single-threaded guest used by check.py. Build with rustc.
+//! Static, single-threaded guest used by check.ts. Build with rustc.
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};

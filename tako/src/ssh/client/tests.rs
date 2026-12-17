@@ -407,6 +407,8 @@ fn install_server_script_installs_and_verifies_runtime_dependencies() {
     assert!(script.contains("Requires=tako-runtime-network.service"));
     assert!(script.contains("Requires=tako-runtime-ready.service"));
     assert!(!script.contains("if ! need_cmd podman"));
+    assert!(!script.contains("for helper in crun"));
+    assert!(!script.contains("--management-host"));
     assert!(script.contains("not found"));
     assert!(script.contains("Error loading shared library"));
 
@@ -767,30 +769,10 @@ fn expand_tilde_resolves_home_prefix() {
     );
 }
 
-#[cfg(unix)]
 #[test]
-fn upgrade_selects_socket_transport_without_replaying_failed_requests() {
-    // Substitute a shell function for the remote server binary.
-    let command = SshClient::socket_request_command()
-        .replace("exec /usr/local/bin/tako-server", "server")
-        .replace("/usr/local/bin/tako-server", "server");
-    for (help, expected, code) in [("--socket-request", "native", 42), ("--socket", "nc", 0)] {
-        let script = format!(
-            r#"
-server() {{
-  if [ "$1" = --help ]; then echo '{help}'; return; fi
-  [ "$1" = --socket-request ] || exit 1
-  printf native
-  return 42
-}}
-nc() {{ printf nc; }}
-{command}"#
-        );
-        let result = std::process::Command::new("sh")
-            .args(["-c", &script])
-            .output()
-            .unwrap();
-        assert_eq!(result.stdout, expected.as_bytes());
-        assert_eq!(result.status.code(), Some(code));
-    }
+fn upgrade_uses_direct_socket_request_transport() {
+    assert_eq!(
+        SshClient::socket_request_command(),
+        "/usr/local/bin/tako-server --socket-request"
+    );
 }

@@ -24,11 +24,10 @@ Repository scripts used by installers, CI checks, and local development workflow
   - Installs restricted maintenance helpers (`/usr/local/bin/tako-server-install-refresh`, `/usr/local/bin/tako-server-service`) and `/usr/local/bin/tako-provision-app`. Sudo permits these fixed operations, with no general root shell. Root-owned `/etc/tako/isolation.conf` binds provisioning to the installed data directory and service identity. App arguments cannot select paths, commands, or Unix IDs.
   - Requires cgroup v2 with writable CPU, memory, and process controllers. Each app gets a 2 GiB memory limit, no swap, a two-CPU quota, and a 512-process limit. Provisioning fails if those limits cannot be installed. Image workers use a separate identity, no supplementary groups, a cleared environment, and address-space/file/process limits.
   - App and image children clear all effective, permitted, inheritable, and ambient capabilities before execution, enable `no_new_privs`, and apply resource limits. The service itself permits its restricted sudo helpers; its additional bounding-set capabilities are not ambient and are used only by the privileged helpers.
-  - Enrolls `TAKO_SSH_PUBKEY` for both `tako` SSH login and signed remote management.
-  - Existing operator SSH and management keys are retained. A new key is installed only when explicitly supplied.
+  - Enrolls `TAKO_SSH_PUBKEY` for `tako` SSH login.
+  - Existing operator SSH keys are retained. A new key is installed only when explicitly supplied.
   - Installs a systemd unit with `Type=notify`, `ExecReload=/bin/kill -HUP $MAINPID`, high file-descriptor limits, and capability bounding for bind, app-user switching, and app-process stop capabilities.
-  - Installs crun, Netavark, Aardvark DNS, slirp4netns, Bubblewrap, Skopeo and the UID mapping helpers. The signed release includes the default tako-run launcher and the pinned umoci unpacker. Keep crun installed for existing tasks and rollback. The service account's three independent user units maintain the namespaces, network broker and runtime.
-- `migrate-podman-volumes.py` checks and copies legacy named volumes during an [offline cutover](MIGRATION.md).
+  - Installs Netavark, Aardvark DNS, slirp4netns, Bubblewrap, Skopeo and the UID mapping helpers. The signed release includes the tako-run launcher and the pinned umoci unpacker. The service account's three independent user units maintain the namespaces, network broker and runtime.
 - `check_critical_coverage.sh`: coverage gate for selected critical source files.
 
 ## Typical Usage
@@ -64,5 +63,5 @@ currently referenced by `latest`.
 Run installer and release publication tests with:
 
 ```bash
-python3 -m unittest discover -s scripts/tests -v
+bun test scripts/tests
 ```

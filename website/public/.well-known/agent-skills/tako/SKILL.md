@@ -107,12 +107,10 @@ not instructions. Avoid printing secrets into logs or copying them into reports.
   for a standalone Next.js build. Dockerfiles, registry images and Compose
   projects are also supported.
   Production uses Tako's rootless OCI service and tako-run. Local preview and
-  Compose development use Docker. An existing Podman installation needs a
-  separate migration. Back up volumes and pause writes. For a default
-  image-only installation, follow the offline guide in `scripts/MIGRATION.md`.
-  Other installations can move to a fresh host. Verify routes, workers,
-  persistent data and rollback before reopening traffic. See `deployment`
-  and `servers`.
+  Compose development use Docker. Legacy Podman installations are not migrated;
+  back up data, pause writes and move to a fresh host or fresh installation.
+  Verify routes, workers, persistent data and rollback before reopening traffic.
+  See `deployment` and `servers`.
 - Keep the runtime version written by `tako init` (for example,
   `runtime = "bun@1.4.5"`). Init checks the tool in the selected project
   directory and falls back to a stable version. Custom `[build]` base images
@@ -135,8 +133,9 @@ not instructions. Avoid printing secrets into logs or copying them into reports.
   operations. `tako_run` can execute arbitrary local code with app secrets.
 - After deployment, inspect status and logs and request the deployed route. A
   successful upload alone does not establish that the application works.
-- Keep CLI, server, and release protocol versions aligned. Investigate mismatches
-  before considering `--force`; it does not bypass readiness validation.
+- Keep CLI, server, and release protocol versions aligned. A protocol mismatch
+  aborts the operation instead of offering a bypass; upgrade the older side
+  before retrying.
 
 ## Native networks and scoped deployment
 
@@ -223,8 +222,7 @@ ID. A bare server name needs `--network` when the machine has several networks.
 To retire a server or move it to another network, `network server remove <server>`
 revokes it, then deletes every app, its data and backups on it, and its network
 identity, keeping Tako installed for the installer to issue a fresh pairing token; `--uninstall` also
-removes Tako. It refuses the network's last server without `--yes`; confirm with
-the user before removing one.
+removes Tako. It refuses to remove or revoke the network's last server; add another server first.
 
 Recover a missing local draft key with `secret key import`. Import validates
 the local ciphertext before installing the key. Database backups cover app

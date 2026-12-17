@@ -39,6 +39,8 @@ fn invocations_require_server_attestation_and_bind_target_body_and_nonce() {
                 expires_at: None,
                 client: Some(request.name.clone()),
             },
+            &keys,
+            registry.network.initial_admin.clone(),
         )
         .unwrap();
     registry.members.push(member);
@@ -149,11 +151,51 @@ pub(crate) fn fixture() -> (RegistrySnapshot, LocalDeviceKeys, ServiceDirectory)
                 expires_at: None,
                 client: None,
             },
+            &keys,
+            id.clone(),
         )
         .unwrap();
     registry.members.push(member);
     let directory = ServiceDirectory::new(network, id);
     (registry, keys, directory)
+}
+
+fn add_server(
+    registry: &mut RegistrySnapshot,
+    name: &str,
+    created_at: u64,
+    signer_keys: &LocalDeviceKeys,
+    signer: DeviceId,
+) -> LocalDeviceKeys {
+    let keys = LocalDeviceKeys::generate().unwrap();
+    let request = keys
+        .enrollment_request(None, DeviceKind::Server, name.parse().unwrap())
+        .unwrap();
+    let (challenge, pending) =
+        WgChallenge::begin(&request, registry.network.id.clone(), created_at, 60).unwrap();
+    let verified = pending
+        .verify(
+            &keys
+                .answer_challenge(&challenge, &request, created_at)
+                .unwrap(),
+            created_at,
+        )
+        .unwrap();
+    let mut member = registry.members[0].clone();
+    let approval = Approval {
+        kind: member.kind.clone(),
+        permissions: member.permissions.clone(),
+        approved_by: Some(member.device_id.clone()),
+        independent_root: false,
+        created_at,
+        expires_at: None,
+        client: member.client.clone(),
+    };
+    member = registry
+        .approve(verified, approval, signer_keys, signer)
+        .unwrap();
+    registry.members.push(member);
+    keys
 }
 
 pub(super) fn lease(
@@ -234,19 +276,25 @@ fn withdrawal_stale_replay_expiry_and_revocation_remove_placements() {
         .replace(&registry, std::slice::from_ref(&fresh), 13)
         .unwrap();
     assert!(directory.placements(&app, 43).is_empty());
+    let root_id = registry.members[0].device_id.clone();
     registry.members[0].expires_at = Some(20);
+    registry.members[0].sign(&keys, root_id.clone()).unwrap();
     directory
         .replace(&registry, std::slice::from_ref(&fresh), 14)
         .unwrap();
     assert!(directory.placements(&app, 20).is_empty());
     registry.members[0].expires_at = None;
+    registry.members[0].sign(&keys, root_id.clone()).unwrap();
     let id = registry.members[0].device_id.clone();
     let revocation = tako_network::Revocation::of(
         tako_network::RevocationId::random().unwrap(),
         &registry.members[0],
         id.clone(),
-        [id].into(),
+        [id.clone()].into(),
         15,
+        16,
+        &keys,
+        id,
     )
     .unwrap();
     registry.revocations.push(revocation);
@@ -351,7 +399,14 @@ fn compose_may_relay_but_wireguard_requests_cannot_loop() {
         expires_at: None,
         client: member.client.clone(),
     };
-    member = registry.approve(verified, approval).unwrap();
+    member = registry
+        .approve(
+            verified,
+            approval,
+            &keys,
+            registry.network.initial_admin.clone(),
+        )
+        .unwrap();
     registry.members.push(member);
     let sql = "data/prod/postgres:5432";
     let remote = lease(&registry, &remote_keys, &["api/prod", sql], 10);
@@ -389,4 +444,86 @@ fn local_export_excludes_stale_or_future_heartbeats() {
     assert!(export.validate(25).is_err());
     let serialized = serde_json::to_value(export).unwrap();
     assert_eq!(serialized, serde_json::json!({"observed_at":10,"apps":[]}));
+}
+
+#[test]
+fn remote_placements_rotate_and_wireguard_peers_cannot_hop() {
+    let (mut registry, local_keys, mut directory) = fixture();
+    let admin = registry.network.initial_admin.clone();
+    let remote_a = add_server(&mut registry, "remote-a", 2, &local_keys, admin.clone());
+    let remote_b = add_server(&mut registry, "remote-b", 3, &local_keys, admin);
+    let target = "data/production/postgres:5432";
+    let lease_a = lease(&registry, &remote_a, &[target], 10);
+    let lease_b = lease(&registry, &remote_b, &[target], 10);
+    directory
+        .replace(&registry, &[lease_a, lease_b], 10)
+        .unwrap();
+    let address_a = registry
+        .network
+        .id
+        .address(&remote_a.wg_public_key().unwrap());
+    let address_b = registry
+        .network
+        .id
+        .address(&remote_b.wg_public_key().unwrap());
+    let mut expected = vec![address_a, address_b];
+    expected.sort();
+    let target: ServiceTarget = target.parse().unwrap();
+
+    // Per-request round-robin order is deterministic from the sorted placements.
+    assert_eq!(directory.destination(&target, None, 10), Some(expected[0]));
+    assert_eq!(directory.destination(&target, None, 10), Some(expected[1]));
+    assert_eq!(directory.destination(&target, None, 10), Some(expected[0]));
+    let candidates = directory.destinations(&target, None, 10);
+    assert_eq!(candidates, [expected[1], expected[0]]);
+    // A mesh peer may terminate only on its own server, never relay again.
+    assert_eq!(
+        directory.destination(&target, Some(IpAddr::V6(address_a)), 10),
+        None
+    );
+}
+
+#[test]
+fn private_service_address_books_fail_loudly_when_full() {
+    use tako_network::node_config::protected::Directory;
+    let (registry, keys, mut directory) = fixture();
+    let dir = crate::isolation::fixture::private_tempdir();
+    let root = dir.path().canonicalize().unwrap();
+    let files = Directory::open(&root, true).unwrap();
+    files
+        .write("environment-slots.json", br#"{"production":1}"#)
+        .unwrap();
+    let apps: BTreeSet<ServiceTarget> = (0..127)
+        .map(|i| format!("app{i}/production").parse().unwrap())
+        .collect();
+    let lease = ServiceLease::sign(&keys, registry.network.id.clone(), apps, 10).unwrap();
+    directory.replace(&registry, &[lease], 10).unwrap();
+    directory.allocate_services(&files).unwrap();
+    let book: Vec<(String, u16)> =
+        serde_json::from_slice(&files.read("service-addresses-1.json", 65536).unwrap()).unwrap();
+    assert_eq!(book.len(), 127);
+    assert_eq!(directory.view.as_ref().unwrap().hosts.len(), 127);
+
+    let mut apps: BTreeSet<ServiceTarget> = (0..127)
+        .map(|i| format!("app{i}/production").parse().unwrap())
+        .collect();
+    apps.insert("overflow/production".parse().unwrap());
+    let lease = ServiceLease::sign(&keys, registry.network.id.clone(), apps, 11).unwrap();
+    directory.replace(&registry, &[lease], 11).unwrap();
+    let error = directory.allocate_services(&files).unwrap_err();
+    assert!(
+        error.contains("production") && error.contains("full"),
+        "{error}"
+    );
+    let unchanged: Vec<(String, u16)> =
+        serde_json::from_slice(&files.read("service-addresses-1.json", 65536).unwrap()).unwrap();
+    assert_eq!(unchanged.len(), 127);
+    assert!(
+        !directory
+            .view
+            .as_ref()
+            .unwrap()
+            .hosts
+            .contains_key(&"overflow/production".parse().unwrap())
+    );
 }

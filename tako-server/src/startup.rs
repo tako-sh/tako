@@ -29,8 +29,7 @@ use signals::{TakoShutdownSignalWatch, spawn_reload_signal_handlers};
 use standby::{StandbyPromotionConfig, spawn_standby_monitor};
 use tasks::{
     spawn_health_monitoring, spawn_idle_monitoring, spawn_instance_event_bridge,
-    spawn_instance_reconcile, spawn_management_http, spawn_management_socket,
-    spawn_workflow_retries,
+    spawn_instance_reconcile, spawn_management_socket, spawn_workflow_retries,
 };
 
 pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
@@ -316,7 +315,6 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         if let Err(error) = rt.block_on(state.start_databases(database_network)) {
             tracing::error!(%error, "Failed to start hosted databases");
         }
-        spawn_management_http(&rt, state.clone(), args.management_host.clone());
         #[cfg(target_os = "linux")]
         if let Some(handoff) = native_handoff {
             let management = rt.block_on(crate::native_management_listener::prepare(

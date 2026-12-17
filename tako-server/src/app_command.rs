@@ -92,6 +92,13 @@ pub(crate) fn load_release_manifest(release_dir: &Path) -> Result<ReleaseManifes
             e
         )
     })?;
+    if manifest.protocol_version != tako_core::PROTOCOL_VERSION {
+        return Err(format!(
+            "Protocol version mismatch: release={} server={}",
+            manifest.protocol_version,
+            tako_core::PROTOCOL_VERSION
+        ));
+    }
     match manifest.release_kind {
         ReleaseKind::Container => {
             match (&manifest.container_image_id, &manifest.container_image) {
@@ -240,6 +247,22 @@ mod tests {
         input["workers"] = json!({});
         input["hook"] = json!([]);
         assert!(load(&input).is_err());
+    }
+
+    #[test]
+    fn rejects_incompatible_release_protocol() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manifest = json!({
+            "protocol_version": tako_core::PROTOCOL_VERSION + 1,
+            "release_kind": "container",
+            "container_image": "docker.io/library/alpine:latest",
+            "idle_timeout": 300,
+            "container_options": {"port": 3000},
+        });
+        std::fs::write(dir.path().join("app.json"), manifest.to_string()).unwrap();
+        let error = load_release_manifest(dir.path()).unwrap_err();
+        assert!(error.contains("Protocol version mismatch"));
+        assert!(error.contains("release=1 server=0"));
     }
 
     #[test]

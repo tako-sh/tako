@@ -28,10 +28,11 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
         bash \
         ca-certificates \
         curl \
+        unzip \
         iptables \
         sudo \
-        systemd systemd-sysv systemd-resolved libpam-systemd dbus iproute2 wireguard-tools nftables python3 dbus-user-session \
-        crun slirp4netns uidmap netavark aardvark-dns bubblewrap skopeo util-linux \
+        systemd systemd-sysv systemd-resolved libpam-systemd dbus iproute2 wireguard-tools nftables dbus-user-session \
+        slirp4netns uidmap netavark aardvark-dns bubblewrap skopeo util-linux \
         xz-utils \
         zstd; then \
       rm -rf /var/lib/apt/lists/*; rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub; \
@@ -43,6 +44,15 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
     sleep $((attempt * 10)); \
   done
 
+
+# Keep the fixture interpreter off PATH so compiled app tests run without a host Bun command.
+RUN --mount=type=bind,source=scripts/install-bun.sh,target=/tmp/install-bun.sh \
+    --mount=type=secret,id=proxy_ca,mode=0444 \
+  if [ -s /run/secrets/proxy_ca ]; then \
+    export SSL_CERT_FILE=/run/secrets/proxy_ca CURL_CA_BUNDLE=/run/secrets/proxy_ca NODE_EXTRA_CA_CERTS=/run/secrets/proxy_ca; \
+  fi; \
+  BUN_INSTALL=/usr/local/bun bash /tmp/install-bun.sh bun-v1.4.4; \
+  chmod -R a+rX /usr/local/bun && test -x /usr/local/bun/bin/bun && ! command -v bun
 
 # Start Ubuntu with no Tako binaries, units, or enrollment state.
 COPY e2e/docker/server/entrypoint.sh /usr/local/bin/tako-e2e-entrypoint.sh

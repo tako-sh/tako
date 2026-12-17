@@ -104,13 +104,21 @@ pub(super) async fn prepare(
             .map_err(|e| format!("Failed to resolve build preset '{}': {}", preset_ref, e))?;
         apply_adapter_base_runtime_defaults(&mut build_preset, runtime_adapter)
             .map_err(|e| format!("Failed to apply runtime defaults to preset: {}", e))?;
-        let main = crate::commands::deploy::resolve_deploy_main(
-            &eff_app_dir,
-            runtime_adapter,
-            &cfg,
-            build_preset.main.as_deref(),
-        )
-        .map_err(|e| format!("Failed to resolve deploy entrypoint: {}", e))?;
+        let main = if runtime_adapter == crate::build::BuildAdapter::Rust && cfg.main.is_none() {
+            // The image's fallback name ("app") is not a Cargo target. Let
+            // Cargo handle discovery when we cannot infer a single binary.
+            runtime_adapter
+                .infer_main_entrypoint(&eff_app_dir)
+                .unwrap_or_default()
+        } else {
+            crate::commands::deploy::resolve_deploy_main(
+                &eff_app_dir,
+                runtime_adapter,
+                &cfg,
+                build_preset.main.as_deref(),
+            )
+            .map_err(|e| format!("Failed to resolve deploy entrypoint: {}", e))?
+        };
 
         (runtime_adapter, build_preset, main)
     };

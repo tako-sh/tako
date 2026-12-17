@@ -355,3 +355,226 @@ async fn enter_and_exit_upgrading_commands_use_owner_lock() {
         .await;
     assert!(matches!(exit, Response::Ok { .. }));
 }
+
+#[tokio::test]
+async fn delete_propagates_durable_delete_failure_and_is_retryable() {
+    let temp = TempDir::new().unwrap();
+    let state = ServerState::new(
+        temp.path().to_path_buf(),
+        Arc::new(CertManager::new(CertManagerConfig {
+            cert_dir: temp.path().join("certs"),
+            ..Default::default()
+        })),
+        None,
+        empty_challenge_tokens(),
+    )
+    .unwrap();
+    let app_id = "my-app/production";
+    let app_root = temp.path().join("apps/my-app/production");
+    let release = app_root.join("releases/v1");
+    std::fs::create_dir_all(&release).unwrap();
+    std::fs::write(app_root.join("owned-data"), "keep").unwrap();
+    let config = AppConfig {
+        name: "my-app".into(),
+        environment: "production".into(),
+        version: "v1".into(),
+        path: release,
+        ..Default::default()
+    };
+    state
+        .state_store
+        .upsert_app(&config, &["api.example.com".into()])
+        .unwrap();
+    let app = state.app_manager.register_app(config);
+    state.load_balancer.register_app(app);
+    state
+        .routes
+        .write()
+        .set_app_routes(app_id.into(), vec!["api.example.com".into()]);
+
+    state.state_store.fail_app_commits(true);
+    let failed = state
+        .handle_command(Command::Delete {
+            app: "my-app".into(),
+        })
+        .await;
+    let Response::Error { message, .. } = failed else {
+        panic!("delete must report durable failure");
+    };
+    assert!(message.contains("Delete failed"), "{message}");
+    assert!(
+        state
+            .state_store
+            .load_apps()
+            .unwrap()
+            .iter()
+            .any(|app| app.config.deployment_id() == app_id)
+    );
+    assert!(state.app_manager.get_app(app_id).is_some());
+    assert_eq!(
+        state.routes.read().routes_for_app(app_id),
+        ["api.example.com"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(app_root.join("owned-data")).unwrap(),
+        "keep"
+    );
+
+    state.state_store.fail_app_commits(false);
+    let retried = state
+        .handle_command(Command::Delete {
+            app: "my-app".into(),
+        })
+        .await;
+    assert!(matches!(retried, Response::Ok { .. }), "{retried:?}");
+    assert!(state.state_store.load_apps().unwrap().is_empty());
+    assert!(state.app_manager.get_app(app_id).is_none());
+    assert!(!app_root.exists());
+}
+
+#[tokio::test]
+async fn upgrading_mode_blocks_every_release_mutation_dispatch_path() {
+    let temp = TempDir::new().unwrap();
+    let state = ServerState::new(
+        temp.path().to_path_buf(),
+        Arc::new(CertManager::new(CertManagerConfig {
+            cert_dir: temp.path().join("certs"),
+            ..Default::default()
+        })),
+        None,
+        empty_challenge_tokens(),
+    )
+    .unwrap();
+    state.set_server_mode(UpgradeMode::Upgrading).await.unwrap();
+
+    let mut commands = vec![
+        Command::PrepareRelease {
+            app: "my-app".into(),
+            path: temp.path().join("release").display().to_string(),
+            secrets_digest: None,
+        },
+        Command::PrepareReleaseUpload {
+            app: "my-app".into(),
+            version: "v2".into(),
+        },
+        Command::PrepareDeploy {
+            app: "my-app".into(),
+            version: "v2".into(),
+            path: temp.path().join("release").display().to_string(),
+            routes: vec!["api.example.com".into()],
+            ssl: Default::default(),
+            secrets_digest: None,
+        },
+        Command::CleanupPreparedDeploy {
+            app: "my-app".into(),
+            version: "v2".into(),
+        },
+        Command::CleanupRelease {
+            app: "my-app".into(),
+            version: "v2".into(),
+        },
+        Command::FinalizeRelease {
+            app: "my-app".into(),
+            version: "v2".into(),
+        },
+        Command::RunRelease {
+            app: "my-app".into(),
+            version: "v2".into(),
+            path: temp.path().join("release").display().to_string(),
+            vars: HashMap::new(),
+            secrets_digest: None,
+            storages: None,
+            databases: HashMap::new(),
+        },
+        Command::Deploy {
+            app: "my-app".into(),
+            version: "v2".into(),
+            path: temp.path().join("release").display().to_string(),
+            routes: vec!["api.example.com".into()],
+            source_ip: Default::default(),
+            secrets_digest: None,
+            storages: None,
+            databases: None,
+            ssl: Default::default(),
+        },
+        Command::Scale {
+            app: "my-app".into(),
+            instances: Some(2),
+            service: None,
+            reset: false,
+        },
+        Command::Start {
+            app: "my-app".into(),
+            service: None,
+        },
+        Command::Stop {
+            app: "my-app".into(),
+            service: None,
+        },
+        Command::Delete {
+            app: "my-app".into(),
+        },
+        Command::Rollback {
+            app: "my-app".into(),
+            version: "v1".into(),
+        },
+        Command::StageRollback {
+            app: "my-app".into(),
+            version: "v1".into(),
+            phase: tako_core::RollbackPhase::Prepare,
+        },
+        Command::RetryWorkflowRun {
+            app: "my-app".into(),
+            id: "run".into(),
+        },
+        Command::CancelWorkflowRun {
+            app: "my-app".into(),
+            id: "run".into(),
+        },
+        Command::QueryDatabase {
+            name: "db".into(),
+            sql: "SELECT 1".into(),
+        },
+        Command::QueryKv {
+            name: "kv".into(),
+            request: tako_core::KvRequest::Put {
+                key: "k".into(),
+                json: "1".into(),
+                ttl_ms: None,
+            },
+        },
+    ];
+    let mut expectations = vec![
+        "prepare-release",
+        "prepare-release-upload",
+        "prepare-deploy",
+        "cleanup-prepared-deploy",
+        "cleanup-release",
+        "finalize-release",
+        "run-release",
+        "deploy",
+        "scale",
+        "start",
+        "stop",
+        "delete",
+        "rollback",
+        "rollback",
+        "retry-workflow-run",
+        "cancel-workflow-run",
+        "database",
+        "database",
+    ];
+    while let Some(command) = commands.pop() {
+        let expected = expectations.pop().unwrap();
+        let response = state.handle_command(command).await;
+        let Response::Error { message, .. } = response else {
+            panic!("expected upgrading rejection for {expected}: {response:?}");
+        };
+        assert!(
+            message.contains("Server is upgrading"),
+            "{expected}: {message}"
+        );
+        assert!(message.contains(expected), "{expected}: {message}");
+    }
+    assert!(expectations.is_empty());
+}

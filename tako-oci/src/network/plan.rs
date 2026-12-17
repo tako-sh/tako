@@ -43,18 +43,6 @@ pub(super) struct Lease {
 }
 
 impl Lease {
-    // A lease adopted from a crun-only release can still have a random MAC.
-    // Clear only those old addresses when handing them back to the allocator.
-    pub(super) fn legacy_addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
-        self.links
-            .iter()
-            .filter(|link| self.request["networks"][&link.bridge.name]["static_mac"].is_null())
-            .flat_map(|link| {
-                std::iter::once(IpAddr::V4(link.ip))
-                    .chain(link.bridge.ipv6.then(|| IpAddr::V6(ula(link.ip))))
-            })
-    }
-
     /// Accept only a complete status map. A helper silently omitting a link
     /// or an address would otherwise leave an unreachable task marked ready.
     pub(super) fn verify_setup(&self, output: &[u8]) -> Result<(), String> {
@@ -485,16 +473,6 @@ mod tests {
             );
         }
         assert_eq!(mac(Ipv4Addr::new(10, 128, 1, 254)), "02:74:0a:80:01:fe");
-        assert!(old.legacy_addresses().next().is_none());
-        let mut legacy = old.clone();
-        legacy.request["networks"]["frontend"]
-            .as_object_mut()
-            .unwrap()
-            .remove("static_mac");
-        assert_eq!(
-            legacy.legacy_addresses().collect::<Vec<_>>(),
-            [IpAddr::V4(old.state.ip), IpAddr::V6(ula(old.state.ip))]
-        );
     }
 
     #[test]

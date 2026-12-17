@@ -4,10 +4,7 @@ use super::boot::{
 use super::release::{
     should_use_self_signed_route_cert, validate_app_name, validate_deploy_routes,
 };
-use super::{
-    Args, SIGNAL_PARENT_ON_READY_ENV, ServerRuntimeConfig, ServerState,
-    run_protocol_compatibility_mode,
-};
+use super::{Args, SIGNAL_PARENT_ON_READY_ENV, ServerRuntimeConfig, ServerState};
 use crate::instances::AppConfig;
 use crate::runtime_events::{handle_idle_event, handle_instance_event};
 use crate::socket::{AppState, Command, InstanceState, Response};
@@ -16,7 +13,7 @@ use clap::Parser;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Command as StdCommand;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tako_core::UpgradeMode;
@@ -79,15 +76,7 @@ fn write_release_manifest_with_app_dir(
                 arg.to_string()
             }
         }));
-        if *program == "python3" {
-            args.splice(
-                0..0,
-                ["-c".into(), "exec python3 \"$@\"".into(), "fixture".into()],
-            );
-            "/bin/sh"
-        } else {
-            program
-        }
+        program
     } else {
         "/bin/false"
     };
@@ -227,32 +216,127 @@ fn signal_parent_env_lock() -> &'static Mutex<()> {
 // Install flow tests are covered by e2e tests (e2e/fixtures/javascript/*).
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn python3_ok() -> bool {
-    StdCommand::new("python3")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+const HTTP_FIXTURE_SOURCE: &str = r##"
+use std::env;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::os::unix::io::FromRawFd;
+use std::path::Path;
+use std::thread;
+use std::time::Duration;
+
+fn json_string(input: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = input.find(&needle)? + needle.len();
+    let rest = input[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let mut chars = rest.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            '"' => return Some(out),
+            other => out.push(other),
+        }
+    }
+    None
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn python3_can_bind_loopback_tcp() -> bool {
-    let Some(port) = pick_free_port() else {
-        return false;
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--exit-1") {
+        std::process::exit(1);
+    }
+    let mut bootstrap = String::new();
+    let _ = unsafe { File::from_raw_fd(3) }.read_to_string(&mut bootstrap);
+    let token = json_string(&bootstrap, "token").unwrap_or_default();
+    let body = if let Some(position) = args.iter().position(|arg| arg == "--body") {
+        args.get(position + 1)
+            .map(|value| value.as_bytes().to_vec())
+            .unwrap_or_default()
+    } else if Path::new("public/build.txt").is_file() {
+        std::fs::read("public/build.txt").unwrap_or_default()
+    } else {
+        b"native".to_vec()
     };
-    StdCommand::new("python3")
-        .args([
-            "-c",
-            "import socket, sys; s = socket.socket(); s.bind(('127.0.0.1', int(sys.argv[1]))); s.close()",
-        ])
-        .arg(port.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+    if Path::new("gate").exists() {
+        let data = env::var("TAKO_DATA_DIR").unwrap_or_default();
+        let gate = Path::new(&data).join("allow-ready");
+        while !gate.exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let port = listener.local_addr().unwrap().port();
+    let mut ready = unsafe { File::from_raw_fd(4) };
+    writeln!(ready, "{port}").unwrap();
+    ready.flush().unwrap();
+    drop(ready);
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    request.extend_from_slice(&buffer[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nX-Tako-Internal-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&body);
+        let _ = stream.flush();
+    }
+}
+"##;
+
+// Compile a tiny standalone HTTP fixture on demand. Keeping it in Rust means
+// Linux tests do not depend on an external script runtime.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn test_http_fixture() -> &'static str {
+    static FIXTURE: OnceLock<String> = OnceLock::new();
+    FIXTURE
+        .get_or_init(|| {
+            let directory = std::env::temp_dir()
+                .join(format!("tako-server-http-fixture-{}", std::process::id()));
+            std::fs::create_dir_all(&directory).unwrap();
+            let source = directory.join("fixture.rs");
+            let binary = directory.join("fixture");
+            std::fs::write(&source, HTTP_FIXTURE_SOURCE).unwrap();
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let output = StdCommand::new(rustc)
+                .args(["--edition=2021", "-O", "-o"])
+                .arg(&binary)
+                .arg(&source)
+                .output()
+                .expect("compile HTTP fixture");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let _ = std::fs::remove_file(&source);
+            binary.to_string_lossy().into_owned()
+        })
+        .as_str()
 }
 
 fn pick_free_port() -> Option<u16> {

@@ -292,11 +292,18 @@ impl HostedChannelStore {
                  FROM tako_replay_apps WHERE app = ?1 AND changes() = 1 RETURNING id"
             ), args),
             Statement::new(
-                "SELECT a.epoch, s.marker, m.data_json
-                 FROM tako_replay_apps a LEFT JOIN tako_replay_streams s ON a.app = s.app AND s.channel = ?2
-                 LEFT JOIN tako_replay_messages m ON m.app = a.app AND m.id = s.marker
-                 WHERE a.app = ?1", status_args)
-        ])?.try_into().map_err(|_| invalid_result())?;
+                format!(
+                    "SELECT a.epoch, s.marker, m.data_json
+                     FROM tako_replay_apps a LEFT JOIN tako_replay_streams s ON a.app = s.app AND s.channel = ?2
+                     LEFT JOIN tako_replay_messages m ON m.app = a.app AND m.id = s.marker
+                         AND m.channel = ?2 AND m.type = '{CLOSE_MESSAGE_TYPE}'
+                     WHERE a.app = ?1"
+                ),
+                status_args,
+            ),
+        ])?
+        .try_into()
+        .map_err(|_| invalid_result())?;
         let (hex, marker, marker_data): (String, Option<i64>, Option<String>) = one(status)?;
         let epoch = epoch(&hex)?;
         if !inserted.is_empty() {
@@ -368,7 +375,8 @@ impl HostedChannelStore {
             one(self.query(Statement::new(
                 format!(
                     "WITH b AS ({}) SELECT epoch, m.id, m.data_json FROM b
-                     LEFT JOIN tako_replay_messages m ON m.app = ?1 AND m.id = b.marker AND m.id > b.floor",
+                     LEFT JOIN tako_replay_messages m ON m.app = ?1 AND m.id = b.marker
+                         AND m.channel = ?2 AND m.type = '{CLOSE_MESSAGE_TYPE}' AND m.id > b.floor",
                     bounds()
                 ),
                 self.key(channel),

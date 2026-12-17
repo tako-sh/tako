@@ -7,7 +7,7 @@ export async function seedPresets(takoHome: string): Promise<void> {
   const cache = join(takoHome, "presets", "tako-sh__tako");
   const sha = "c".repeat(40);
   await mkdir(join(cache, sha, "presets"), { recursive: true });
-  for (const name of ["javascript", "go"]) {
+  for (const name of ["javascript"]) {
     await writeFile(
       join(cache, sha, "presets", `${name}.toml`),
       await readFile(join(repo, "presets", `${name}.toml`)),

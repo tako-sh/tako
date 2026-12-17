@@ -161,6 +161,16 @@ impl ImageRecipe {
     ) -> Result<String, String> {
         let app = context.join(relative);
         let directory = workdir(relative, None)?;
+        let (cargo_app, cargo_cwd) = if self.runtime == BuildAdapter::Rust {
+            let cwd = workdir(relative, config.build.cwd.as_deref())?;
+            let rel = cwd
+                .strip_prefix("/app")
+                .unwrap_or("")
+                .trim_start_matches('/');
+            (context.join(rel), cwd)
+        } else {
+            (app.clone(), directory.clone())
+        };
         let tools = self
             .runtime
             .toolchain(config.runtime_version_pin.as_deref())?;
@@ -248,7 +258,16 @@ impl ImageRecipe {
                 bun::finish(&mut file, self, &app, &mut command, config)?;
             }
         } else {
-            self.compiled(&mut file, &app, context, default_build, &mut command)?;
+            self.compiled(
+                &mut file,
+                &app,
+                &cargo_app,
+                &cargo_cwd,
+                &directory,
+                context,
+                default_build,
+                &mut command,
+            )?;
         }
         for (cwd, pattern) in excludes {
             file.run(&[
@@ -365,10 +384,14 @@ impl ImageRecipe {
         Ok(rendered)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compiled(
         &self,
         file: &mut Dockerfile,
         app: &Path,
+        cargo_app: &Path,
+        cargo_workdir: &str,
+        image_workdir: &str,
         context: &Path,
         default_build: bool,
         command: &mut Vec<String>,
@@ -383,7 +406,7 @@ impl ImageRecipe {
                 executable = "app".into();
             }
             validate_executable(&executable)?;
-            cargo_bins.push(rust::binary(context, app, &self.main)?);
+            cargo_bins.push(super::cargo::binary(context, cargo_app, &self.main)?);
         } else {
             validate_executable(&executable)?;
             if default_build {
@@ -412,9 +435,9 @@ impl ImageRecipe {
             if default_build
                 && self.runtime == BuildAdapter::Rust
                 && !path.contains('/')
-                && !app.join(path).exists()
+                && !cargo_app.join(path).exists()
             {
-                cargo_bins.push(rust::binary(context, app, path)?);
+                cargo_bins.push(super::cargo::binary(context, cargo_app, path)?);
                 continue;
             }
             if default_build
@@ -428,7 +451,14 @@ impl ImageRecipe {
             file.run(&["test", "-x", &format!("/out/{path}")]);
         }
         if !cargo_bins.is_empty() {
+            let moved = cargo_workdir != image_workdir;
+            if moved {
+                file.line(&format!("WORKDIR {cargo_workdir}"));
+            }
             rust::compile(file, &cargo_bins, &executable);
+            if moved {
+                file.line(&format!("WORKDIR {image_workdir}"));
+            }
         }
         file.run(&["test", "-x", &format!("/out/{executable}")]);
         if command.is_empty() {

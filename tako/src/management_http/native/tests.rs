@@ -1,5 +1,5 @@
 use super::*;
-use crate::management_http::{MANAGEMENT_RPC_TIMEOUT, ManagementAuth, ManagementClient};
+use crate::management_http::{MANAGEMENT_RPC_TIMEOUT, ManagementClient};
 use tako_network::api::RPC_NAMESPACE;
 
 fn identity() -> Identity {
@@ -125,7 +125,7 @@ fn native_request_binds_exact_bytes_scope_method_and_server_without_ssh_auth() {
     let client = ManagementClient {
         http: identity.client(MANAGEMENT_RPC_TIMEOUT).unwrap(),
         deploy_http: identity.client(MANAGEMENT_RPC_TIMEOUT).unwrap(),
-        signer: ManagementAuth::Native(identity),
+        identity,
         preflight_scope: None,
     };
     let request = client
@@ -142,11 +142,7 @@ fn native_request_binds_exact_bytes_scope_method_and_server_without_ssh_auth() {
     assert_eq!(request.url().port(), Some(8443));
     assert_eq!(request.url().path(), "/v0/management/rpc");
     assert_eq!(request.body().unwrap().as_bytes().unwrap(), body);
-    assert!(
-        !request
-            .headers()
-            .contains_key(crate::management_http::auth::HEADER_SIGNATURE)
-    );
+    assert!(!request.headers().contains_key("x-tako-key-fingerprint"));
     assert_eq!(
         client.scoped_apps(),
         Some(vec!["demo/production".to_string()])

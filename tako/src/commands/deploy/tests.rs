@@ -29,7 +29,6 @@ fn release_command_payload_pins_the_secret_snapshot() {
         }),
         workflows_database: None,
         ssl: tako_core::SslBinding::default(),
-        force: true,
         main: "index.ts".to_string(),
         release_command: Some("migrations/run.ts".to_string()),
         configure_bindings: true,
@@ -43,7 +42,6 @@ fn release_command_payload_pins_the_secret_snapshot() {
         path,
         secrets_digest,
         databases,
-        force,
         ..
     }) = cfg.release_command_payload("/opt/tako/apps/my-app/production/releases/v1")
     else {
@@ -53,7 +51,6 @@ fn release_command_payload_pins_the_secret_snapshot() {
     assert_eq!(app, "my-app/production");
     assert_eq!(version, "v1");
     assert_eq!(path, "/opt/tako/apps/my-app/production/releases/v1");
-    assert!(force);
     assert_eq!(secrets_digest.as_deref(), Some("digest"));
     assert_eq!(
         databases, cfg.databases,

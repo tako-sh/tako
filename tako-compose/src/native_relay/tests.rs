@@ -114,3 +114,53 @@ async fn relays_http_half_close_and_frames_udp_and_tcp_dns() -> io::Result<()> {
     relay.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn per_listener_limit_backpressures_and_releases_permits() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let socket_path = tmp.path().join("services.sock");
+    let upstream = UnixListener::bind(&socket_path)?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = listener.local_addr()?;
+    let limit = Arc::new(tokio::sync::Semaphore::new(1));
+    let relay = tokio::spawn(listen(
+        listener,
+        socket_path,
+        "data/production".into(),
+        limit,
+    ));
+
+    let first = TcpStream::connect(address).await?;
+    let (mut upstream_first, _) = upstream.accept().await?;
+    let mut size = [0; 2];
+    upstream_first.read_exact(&mut size).await?;
+    let mut target = vec![0; usize::from(u16::from_be_bytes(size))];
+    upstream_first.read_exact(&mut target).await?;
+    assert_eq!(target, b"data/production");
+
+    // The second client waits in the accept backlog while the one permit is in use.
+    let second = TcpStream::connect(address).await?;
+    assert!(
+        timeout(Duration::from_millis(100), upstream.accept())
+            .await
+            .is_err()
+    );
+
+    // Closing both sides of the first connection releases its permit, and only
+    // then does the queued connection reach the upstream.
+    drop(upstream_first);
+    drop(first);
+    let (mut upstream_second, _) = timeout(Duration::from_secs(2), upstream.accept())
+        .await
+        .unwrap()?;
+    let mut size = [0; 2];
+    upstream_second.read_exact(&mut size).await?;
+    let mut target = vec![0; usize::from(u16::from_be_bytes(size))];
+    upstream_second.read_exact(&mut target).await?;
+    assert_eq!(target, b"data/production");
+
+    drop(upstream_second);
+    drop(second);
+    relay.abort();
+    Ok(())
+}

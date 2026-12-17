@@ -451,6 +451,121 @@ async fn effective_env_sets_concurrency_and_idle_timeout() {
 }
 
 #[tokio::test]
+async fn claims_in_one_lane_do_not_mask_a_cold_crash_in_another() {
+    let dir = tempdir().unwrap();
+    let mut spec = sleep_spec(dir.path().into(), 0, "60");
+    spec.lanes = vec![
+        WorkerLane {
+            name: "alpha".into(),
+            workers: 1,
+            concurrency: 1,
+            command: Some(WorkerCommand::Process(vec![
+                "sh".into(),
+                "-c".into(),
+                "sleep 0.05; exit 1".into(),
+            ])),
+        },
+        WorkerLane {
+            name: "beta".into(),
+            workers: 1,
+            concurrency: 1,
+            command: Some(WorkerCommand::Process(vec!["sleep".into(), "60".into()])),
+        },
+    ];
+    let sup = WorkerSupervisor::new(spec);
+    sup.start().await.unwrap();
+    assert_eq!(sup.state.lock().children.len(), 2);
+    // A worker in beta claims a run. It must not count as a claim for alpha.
+    sup.notify_claimed_by("worker-beta-123-id");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let _ = sup.check_startup_health();
+            if !sup
+                .state
+                .lock()
+                .children
+                .iter()
+                .any(|child| child.lane == "alpha")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let err = sup
+        .check_startup_health()
+        .expect_err("alpha crashed before claiming a run");
+    assert!(err.contains("worker exited"), "{err}");
+    assert!(err.contains("alpha"), "{err}");
+    // A later claim in beta must not clear alpha's cooldown either.
+    sup.notify_claimed_by("worker-beta-124-id");
+    assert!(sup.check_startup_health().is_err());
+    sup.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn a_crashed_lane_does_not_block_spawning_another_lane() {
+    let dir = tempdir().unwrap();
+    let mut spec = sleep_spec(dir.path().into(), 0, "60");
+    spec.lanes = vec![
+        WorkerLane {
+            name: "alpha".into(),
+            workers: 1,
+            concurrency: 1,
+            command: Some(WorkerCommand::Process(vec!["false".into()])),
+        },
+        WorkerLane {
+            name: "beta".into(),
+            workers: 0,
+            concurrency: 1,
+            command: Some(WorkerCommand::Process(vec!["sleep".into(), "60".into()])),
+        },
+    ];
+    let sup = WorkerSupervisor::new(spec);
+    sup.start().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let _ = sup.check_startup_health();
+            if sup.state.lock().children.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let err = sup.check_startup_health().expect_err("alpha cold crashed");
+    assert!(err.contains("worker exited"), "{err}");
+
+    // Alpha's cooldown must not stop beta from waking; alpha itself stays
+    // skipped, and another wake does not duplicate beta.
+    let err = sup.wake().expect_err("alpha is still unhealthy");
+    assert!(matches!(err, SupervisorError::Unhealthy(_)), "{err:?}");
+    {
+        let state = sup.state.lock();
+        let lanes: Vec<&str> = state
+            .children
+            .iter()
+            .map(|child| child.lane.as_str())
+            .collect();
+        assert_eq!(lanes, ["beta"]);
+    }
+    let _ = sup.wake();
+    assert_eq!(
+        sup.state
+            .lock()
+            .children
+            .iter()
+            .filter(|child| child.lane == "beta")
+            .count(),
+        1
+    );
+    sup.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
 async fn server_drain_retains_workers_after_cancel_and_reports_forced_kill() {
     let dir = tempdir().unwrap();
     let mut spec = sleep_spec(dir.path().into(), 1, "60");

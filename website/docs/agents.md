@@ -20,8 +20,11 @@ curl -fsSL https://tako.sh/install.sh | sh
 "$HOME/.local/bin/tako" --version
 ```
 
-Include the installation directory (default `$HOME/.local/bin`) on the agent's
-runtime `PATH` so it can find both the CLI and the dev daemon. A public preview
+The installer's hosted downloads require OpenSSL 3.5 or newer with ML-DSA-65
+support on `PATH`; on macOS the system `/usr/bin/openssl` is LibreSSL. Check with
+`openssl list -signature-algorithms | grep -i ML-DSA-65`. Include the installation
+directory (default `$HOME/.local/bin`) on the agent's runtime `PATH` so it can
+find both the CLI and the dev daemon. A public preview
 needs outbound HTTPS and WebSocket access to `tako.website`. Start one with
 `tako dev --tunnel --background --json` and open the ready record's `url`.
 After editing the app, add `--restart` and verify the change at that URL before

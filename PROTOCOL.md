@@ -9,9 +9,12 @@ Ed25519 SSH, X25519 WireGuard, X-Wing encryption, and ML-DSA-65 signing keys.
 Application signatures require both Ed25519 and ML-DSA-65 over a versioned,
 namespace-bound transcript. Secret-key envelopes use version 0 HPKE X-Wing /
 HKDF-SHA256 / AES-256-GCM, with the existing scope context as authenticated data.
-CI identity exports use `tako-identity-v0-` followed by unpadded base64url of
-Zstandard-compressed JSON. The 48 KiB encoded limit and independent decompression
-bound preserve the complete keys/profile without unbounded expansion.
+CI identity exports use `tako-identity-v0-` followed by Z85 of a streaming
+Zstandard-compressed JSON payload whose canonical base64 runs are packed as raw
+bytes. Revoked records that no remaining member, server pin, or current device
+depends on are omitted before serialization. The 48 KiB encoded limit and
+independent decompression bound preserve the keys and active profile without
+unbounded expansion.
 Native management requires pinned ML-DSA-65 certificates and TLS 1.3 with
 X25519MLKEM768 and 256-bit traffic ciphers. Classical-only peers fail closed.
 See [Post-quantum security](POST_QUANTUM.md) for native transport and release verification.
@@ -73,7 +76,7 @@ The service pins each task to the runtime that prepared it. The private
 uses it to restart a controller that lacks task-level TCP readiness checks.
 `ProbeTcp` accepts a task ID and its published host port. The runtime maps the
 port to its target and connects directly to the task IP inside the runtime
-network namespace. Existing crun bundles continue to use crun. All builds run on the
+network namespace. Bundles use tako-run only. All builds run on the
 client or in CI. No container engine or build toolchain is needed on the server.
 
 The local control protocol uses one length-prefixed JSON request per Unix
@@ -124,7 +127,7 @@ limit and an overall limit of five minutes plus six seconds per started MiB.
 Before publication the server checks the scope, version, content length,
 body digest, image platform, config ID and uncompressed layer digests. It
 rejects tags, unexpected tar entries, unreferenced bytes, legacy archives
-and executable releases even with `--force`. It rechecks authorization before
+and executable releases. It rechecks authorization before
 atomically publishing the control metadata and image indexes. The server
 reconstructs `app.json` and the optional Compose model from the control record.
 
@@ -169,7 +172,7 @@ The deploy database plan uses one home per network database name, not per app ta
 
 No management command carries secret values. Before a deploy, the CLI publishes its secret drafts and sends `secrets_digest { app, published }` to the leader server, which waits until it holds every published record version (`{ kind, name, revision }`) and returns `{ digest }`: a hash over the app environment's current record versions, deletions included. `PrepareRelease`, `RunRelease`, `PrepareDeploy` and `Deploy` carry that `secrets_digest`. Each target server waits, bounded, until its own digest matches, then opens the values with its own key grants through the local network agent and supplies app secrets, provider credentials (`ssl.cloudflare`) and S3 access keys itself. Clients send bindings without secret parts: S3 storage bindings name their `resource` and the SSL binding carries only the provider; servers drop any secret parts a client sends. A `Deploy` without a digest keeps the secrets and credentials the server last applied. Preparation uses the pinned app secrets, including Compose interpolation on a first deploy, without persisting them; activation persists them after preparation succeeds. Rollback reuses the release's last-applied values. `get_secrets_hash` returns only a hash of the last-applied app secrets.
 
-Server upgrades run the candidate binary in check-only mode before reload. The candidate checks the invoking CLI version and every active release, then repeats the check after the new process is ready. A mismatch aborts the upgrade. If a failure happens after reload starts, Tako restores and restarts the previous binary before leaving upgrade mode. `tako network server upgrade --force` permits an incompatible attempt but does not disable readiness or rollback.
+Server upgrades reload the candidate binary. If a failure happens after reload starts, Tako restores and restarts the previous binary before leaving upgrade mode.
 
 Each upgrade attempt uses a fresh owner ID. If another management operation holds the lock, the server rejects `EnterUpgrading` immediately. It records ownership and upgrade mode in one transaction. If the entry reply is lost, the CLI sends `ExitUpgrading` with the same owner ID. Only that owner can release the lock.
 
@@ -555,8 +558,8 @@ with a 75-second acknowledgement deadline. Reconnects use bounded jitter and onl
 reset backoff after a stable connection. Session-owned tasks are aborted on every
 exit, including cancellation of the session future.
 
-Before merging paired changes, run `python3 scripts/test-conformance.py ../tako`
-from the Tunnel checkout. It builds both real peers and checks registration,
+Before merging paired changes, run the conformance test helper in the Tunnel
+checkout against `../tako`. It builds both real peers and checks registration,
 HTTP/SSE, WebSockets, cancellation, replacement, and shutdown. Tunnel's CI can
 also verify a selected Tako revision using its `tako_ref` workflow input.
 

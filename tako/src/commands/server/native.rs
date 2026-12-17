@@ -410,6 +410,9 @@ fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) 
                 return Err("Unexpected server key proof response".into());
             };
             let verified = pending.verify(&proof, network::now()?)?;
+            let keys = tako_network::LocalDeviceKeys::load(&network::keys_path(
+                &profile.request().request_id,
+            )?)?;
             let mut snapshot = profile.snapshot().clone();
             let member = snapshot.approve_independent_root(
                 verified,
@@ -422,6 +425,8 @@ fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) 
                     expires_at: None,
                     client: None,
                 },
+                &keys,
+                own.clone(),
             )?;
             snapshot.members.push(member);
             Stage::Admitted {
@@ -783,14 +788,24 @@ mod tests {
             unreachable!()
         };
         let snapshot = &mut active.snapshot;
-        let revocation = snapshot
-            .plan_revocation(
-                tako_network::RevocationId::random().unwrap(),
-                &snapshot.network.initial_admin,
-                &device,
-                network::now().unwrap(),
-            )
-            .unwrap();
+        let member = snapshot
+            .members
+            .iter()
+            .find(|member| member.device_id == device)
+            .unwrap()
+            .clone();
+        let sequence = snapshot.next_sequence().unwrap();
+        let revocation = tako_network::Revocation::of(
+            tako_network::RevocationId::random().unwrap(),
+            &member,
+            snapshot.network.initial_admin.clone(),
+            Default::default(),
+            network::now().unwrap(),
+            sequence,
+            &fixture.keys,
+            snapshot.network.initial_admin.clone(),
+        )
+        .unwrap();
         snapshot.revocations.push(revocation);
         assert!(load_claim(&dir, name, &profile, None, None).is_err());
         assert!(check_server_name(profile.snapshot(), &other_claim, true).is_ok());

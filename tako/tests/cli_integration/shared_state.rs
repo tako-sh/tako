@@ -57,6 +57,8 @@ fn admit(
     request: EnrollmentRequest,
     kind: MemberKind,
     parent: Option<DeviceId>,
+    signer_keys: &LocalDeviceKeys,
+    signer: DeviceId,
 ) {
     let (challenge, pending) =
         WgChallenge::begin(&request, snapshot.network.id.clone(), now(), now() + 60).unwrap();
@@ -79,6 +81,8 @@ fn admit(
                 expires_at: None,
                 client,
             },
+            signer_keys,
+            signer,
         )
         .unwrap();
     snapshot.members.push(member);
@@ -173,6 +177,8 @@ impl ApiServer {
             request.clone(),
             MemberKind::Laptop,
             None,
+            &owner,
+            owner_id.clone(),
         );
         let identity = ServerIdentity::prepare(
             directory.path().join("server-identity"),
@@ -195,6 +201,8 @@ impl ApiServer {
             server_request,
             MemberKind::Server(info.clone()),
             Some(owner_id.clone()),
+            &owner,
+            owner_id.clone(),
         );
         let owner_home = directory.path().join("owner-home");
         let key_directory = owner_home.join("network-keys");

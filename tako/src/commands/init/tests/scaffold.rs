@@ -326,7 +326,11 @@ fn init_template_can_leave_preset_unset() {
         excludes: &[],
     });
     assert!(rendered.contains("runtime = \"go\""));
-    assert!(rendered.contains("# preset = \"my-preset\""));
+    assert!(!rendered.contains("preset ="));
+    assert!(
+        rendered.contains("# Entrypoint defaults to the runtime binary; set main to override it.")
+    );
+    assert!(!rendered.contains("selected preset default"));
 }
 
 #[test]
@@ -407,6 +411,11 @@ fn detect_js_app_root_recognizes_store_only_projects() {
         std::fs::create_dir_all(temp.path().join(root).join("stores")).unwrap();
         assert_eq!(detect_js_app_root(temp.path()), root);
     }
+}
+
+#[test]
+fn rust_preset_default_main_is_not_a_resolved_entrypoint() {
+    assert_eq!(preset_default_main("rust", BuildAdapter::Rust, &[]), None);
 }
 
 #[test]

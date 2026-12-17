@@ -154,7 +154,7 @@ async fn stream_logs(
             .ok_or_else(|| server_not_found_error(server_name))?;
 
         let host = server.host.clone();
-        let target = server.management_target();
+        let target = server.native_target()?;
         let remote_app_name = remote_app_name.to_string();
         let display_app_name = display_app_name.to_string();
         let writer = writer.clone();
@@ -243,7 +243,7 @@ async fn fetch_logs(
             .ok_or_else(|| server_not_found_error(server_name))?;
 
         let host = server.host.clone();
-        let target = server.management_target();
+        let target = server.native_target()?;
         let app_name = app_name.to_string();
         let server_name = server_name.to_string();
         let collected = collected.clone();

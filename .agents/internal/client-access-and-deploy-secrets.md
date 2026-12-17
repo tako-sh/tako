@@ -234,11 +234,14 @@ check.
   claims it as the new device and answers the WireGuard possession challenge
   (`tako-network/src/challenge.rs:35`) in-process, since it holds every key.
   The approver is the issuing device, which `client list` shows.
-- Contents (as built): the prefix `tako-identity-v0-` and base64url JSON with the
-  joined device's active profile and its key file. The profile includes the
-  membership snapshot and the server pins, so using an identity needs no network
-  call before the first command; commands refresh membership from the servers as
-  usual. Creating one fails above 48 KiB, the size of a GitHub secret.
+- Contents (as built): the prefix `tako-identity-v0-` and Z85 of streaming
+  Zstandard-compressed JSON with canonical base64 runs packed as raw bytes. It
+  carries the joined device's active profile and its key file. The profile
+  includes the membership snapshot and the server pins, so using an identity
+  needs no network call before the first command; commands refresh membership
+  from the servers. Revoked records that no remaining member, server pin, or
+  current device depends on are omitted to keep history-heavy profiles under the
+  limit. Creating one fails above 48 KiB, the size of a GitHub secret.
   Keep all three keys even for deploy clients: the device ID derives from the SSH
   and WireGuard public keys (`tako-network/src/enrollment.rs:67`), and deploy
   clients get neither peers nor wraps, so the extra keys grant nothing.

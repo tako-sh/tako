@@ -37,11 +37,32 @@ async fn load_build_preset_with_mode(
     let (alias, commit_override) = match &parsed_ref {
         PresetReference::OfficialAlias { name, commit } => (name.as_str(), commit.clone()),
     };
-    let path = official_alias_to_path(alias);
+    let Some(path) = official_alias_to_path(alias) else {
+        let adapter = crate::build::BuildAdapter::from_id(alias)
+            .ok_or_else(|| format!("Unknown runtime preset '{}'", alias))?;
+        if commit_override.is_some() {
+            return Err(format!(
+                "Runtime '{}' does not support versioned presets.",
+                adapter.id()
+            ));
+        }
+        return Ok((
+            BuildPreset {
+                name: adapter.default_preset().to_string(),
+                ..Default::default()
+            },
+            ResolvedPresetSource {
+                preset_ref: preset_ref.to_string(),
+                repo: "builtin".to_string(),
+                path: "runtime".to_string(),
+                commit: "embedded".to_string(),
+            },
+        ));
+    };
     let official_repo = official_preset_repo();
 
     let (repo, commit, content) = if let Some(commit) = commit_override {
-        resolve_by_commit(&official_repo, &path, &commit).await?
+        resolve_by_commit(&official_repo, path.as_str(), &commit).await?
     } else if super::is_nextjs_preset(alias) {
         // The adapter entrypoint is part of the generated standalone image
         // recipe. Keep it in sync with this CLI even with a stale preset cache.
@@ -51,15 +72,15 @@ async fn load_build_preset_with_mode(
             super::EMBEDDED_JS_GROUP_PRESETS.into(),
         )
     } else {
-        resolve_by_branch(&official_repo, &path, OFFICIAL_PRESET_BRANCH, mode).await?
+        resolve_by_branch(&official_repo, path.as_str(), OFFICIAL_PRESET_BRANCH, mode).await?
     };
 
-    let preset = parse_resolved_preset_from_content(&parsed_ref, &path, &content)?;
+    let preset = parse_resolved_preset_from_content(&parsed_ref, path.as_str(), &content)?;
     let resolved = ResolvedPresetSource {
         preset_ref: preset_ref.to_string(),
         repo,
         path,
-        commit: commit.clone(),
+        commit,
     };
     Ok((preset, resolved))
 }
@@ -450,7 +471,7 @@ dev = ["vite", "dev"]
     fn load_available_group_presets_rejects_unknown_group() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let err = runtime
-            .block_on(load_available_group_presets(PresetGroup::Unknown))
+            .block_on(load_available_group_presets(PresetGroup::None))
             .unwrap_err();
         assert!(err.contains("not supported"));
     }

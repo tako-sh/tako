@@ -1,4 +1,4 @@
-use super::{Manifest, model::invalid, resolve, write_generated};
+use super::{Manifest, model::invalid, resolve};
 use crate::config::TakoToml;
 use std::{
     io,
@@ -206,11 +206,12 @@ pub fn generate_native(
     // The exporting application can itself import generated types. Stage those
     // first so a clean checkout compiles, and restore them if exporting fails.
     let mut staged = StagedImports {
+        root: project.to_path_buf(),
         path: imports_path,
         previous,
         committed: false,
     };
-    let mut changed = write_generated(&staged.path, &imports)?;
+    let mut changed = super::write_generated_in(project, &staged.path, &imports)?;
     let schema = if exporter.is_file() {
         let mut command = if rust {
             let mut c = Command::new("cargo");
@@ -245,13 +246,14 @@ pub fn generate_native(
         Manifest::empty(app.clone())
     };
     let schema = serde_json::to_string_pretty(&schema)? + "\n";
-    changed |= write_generated(&project.join("tako-schema.json"), &schema)?;
+    changed |= super::write_generated_in(project, &project.join("tako-schema.json"), &schema)?;
     changed |= resolved.commit()?;
     staged.committed = true;
     Ok(changed)
 }
 
 struct StagedImports {
+    root: PathBuf,
     path: PathBuf,
     previous: Option<Vec<u8>>,
     committed: bool,
@@ -262,7 +264,8 @@ impl Drop for StagedImports {
             return;
         }
         if let Some(bytes) = &self.previous {
-            let _ = std::fs::write(&self.path, bytes);
+            let _ =
+                crate::build::safe_write::write_generated_bytes_in(&self.root, &self.path, bytes);
         } else {
             let _ = std::fs::remove_file(&self.path);
         }

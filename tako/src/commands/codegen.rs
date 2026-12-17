@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::build::{self, PresetGroup, resolve_local_build_adapter};
+use crate::build::{self, BuildAdapter, resolve_local_build_adapter};
 use crate::commands::project_context;
 use crate::config::TakoToml;
 use crate::output;
@@ -28,8 +28,8 @@ pub fn run(
     }
 
     let adapter = resolve_local_build_adapter(&ctx.project_dir, &tako_config)?;
-    match adapter.preset_group() {
-        PresetGroup::Js => {
+    match adapter {
+        BuildAdapter::Bun | BuildAdapter::Node => {
             let result = build::js::write_generated_files_with_schemas(
                 &ctx.project_dir,
                 adapter,
@@ -53,7 +53,7 @@ pub fn run(
                 output::success(&format!("Generated {}", generated.join(" and ")));
             }
         }
-        PresetGroup::Go => {
+        BuildAdapter::Go => {
             let mut written = build::schemas::generate_native(
                 &ctx.project_dir,
                 &tako_config,
@@ -71,7 +71,7 @@ pub fn run(
                 output::success("Generated files are up to date");
             }
         }
-        PresetGroup::Unknown => {
+        BuildAdapter::Rust | BuildAdapter::Unknown => {
             if build::schemas::native_root(&ctx.project_dir, &tako_config)
                 .join("Cargo.toml")
                 .is_file()

@@ -13,6 +13,29 @@ struct StoredInvitation {
 }
 
 impl<S: RegistryStore> ServerRuntime<S> {
+    pub(super) fn verify_claim_token(
+        &self,
+        id: &RequestId,
+        token: &crate::invitation::InvitationToken,
+        now: u64,
+    ) -> RuntimeResult<()> {
+        let live = journal_time(now)?;
+        let payload = INVITATIONS
+            .get(&self.db, &id.to_string())?
+            .and_then(|(expires, payload)| (expires > live).then_some(payload))
+            .ok_or(RuntimeError::PendingUnavailable)?;
+        let invitation: StoredInvitation = serde_json::from_str(&payload)?;
+        if !bool::from(
+            token
+                .hash()?
+                .as_bytes()
+                .ct_eq(invitation.grant.token_hash.as_bytes()),
+        ) {
+            return Err(RuntimeError::Authentication);
+        }
+        Ok(())
+    }
+
     pub(super) fn create_invitation(
         &mut self,
         grant: CreateInvitation,
@@ -132,15 +155,22 @@ impl<S: RegistryStore> ServerRuntime<S> {
     pub(super) fn claim_invitation(
         &mut self,
         claim: ClaimInvitation,
+        signer: &DeviceId,
+        nonce: &RequestId,
+        timestamp: u64,
         snapshot: RegistrySnapshot,
         now: u64,
     ) -> RuntimeResult<RpcResponse> {
-        claim.request.verify()?;
+        if &claim.request.device_id_for(&self.config.network.id)? != signer {
+            return Err(RuntimeError::Authentication);
+        }
         if claim.request.kind != DeviceKind::Laptop
             || claim.request.network_id.as_ref() != Some(&self.config.network.id)
         {
             return Err(RuntimeError::Denied);
         }
+        // Cheap invitation lookup and constant-time token check happen before
+        // the applicant's proof verification or nonce consumption.
         let live = journal_time(now)?;
         let payload = INVITATIONS
             .get(&self.db, &claim.id.to_string())?
@@ -156,6 +186,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
         ) {
             return Err(RuntimeError::Authentication);
         }
+        claim.request.verify()?;
         if invitation
             .claim
             .as_ref()
@@ -182,6 +213,8 @@ impl<S: RegistryStore> ServerRuntime<S> {
             &snapshot,
             now,
         )?;
+        // Only a fully validated claim may consume a nonce from the fixed pool.
+        self.consume_nonce_parts(signer, nonce, timestamp, false, now)?;
         // Bind before any next step. A failed response can only resume this same
         // signed enrollment; the token cannot admit a second device.
         invitation.claim = Some(claim.request);

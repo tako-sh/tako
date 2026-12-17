@@ -39,19 +39,268 @@ pub(crate) fn encode(alias: &LocalNetwork) -> Result<Zeroizing<String>> {
     encode_contents(&Contents { profile, keys })
 }
 
+const Z85: &[u8; 85] =
+    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+
+/// Compact ASCII85/Z85 encoding: 25% expansion instead of base64's 33%, keeping
+/// a three-member identity inside a 48 KiB secret after PQ signatures.
+fn z85_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(4) * 5);
+    for chunk in bytes.chunks(4) {
+        let mut buf = [0u8; 4];
+        buf[4 - chunk.len()..].copy_from_slice(chunk);
+        let mut value = u32::from_be_bytes(buf) as u64;
+        let mut digits = [0u8; 5];
+        for digit in digits.iter_mut().rev() {
+            *digit = Z85[(value % 85) as usize];
+            value /= 85;
+        }
+        let keep = chunk.len() + 1;
+        out.push_str(std::str::from_utf8(&digits[5 - keep..]).unwrap());
+    }
+    out
+}
+
+fn z85_decode(value: &str) -> Option<Vec<u8>> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 4 / 5);
+    for chunk in bytes.chunks(5) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let mut decoded = 0u64;
+        for &byte in chunk {
+            let digit = Z85.iter().position(|&candidate| candidate == byte)? as u64;
+            decoded = decoded.checked_mul(85)?.checked_add(digit)?;
+        }
+        let width = chunk.len() - 1;
+        if decoded >= 1u64 << (width * 8) {
+            return None;
+        }
+        let big_endian = (decoded as u32).to_be_bytes();
+        out.extend_from_slice(&big_endian[4 - width..]);
+    }
+    Some(out)
+}
+
+const PACKED_BASE64_MARKER: u8 = 0x01;
+
+/// JSON text contains large base64 signature and key strings. General-purpose
+/// compression sees their 6-bit alphabet as mostly random bytes, so pack
+/// canonical runs into raw bytes first and restore them after decompression.
+fn pack_base64(json: &[u8]) -> Vec<u8> {
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut packed = Vec::with_capacity(json.len());
+    let mut index = 0;
+    while index < json.len() {
+        if !json[index].is_ascii_alphanumeric() && !matches!(json[index], b'+' | b'/' | b'=') {
+            packed.push(json[index]);
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < json.len()
+            && (json[index].is_ascii_alphanumeric() || matches!(json[index], b'+' | b'/' | b'='))
+        {
+            index += 1;
+        }
+        let run = &json[start..index];
+        let packed_ok = run.len() >= 32
+            && engine
+                .decode(run)
+                .ok()
+                .filter(|bytes| engine.encode(bytes).as_bytes() == run)
+                .inspect(|bytes| {
+                    packed.push(PACKED_BASE64_MARKER);
+                    let mut length = bytes.len();
+                    while length >= 0x80 {
+                        packed.push((length as u8 & 0x7f) | 0x80);
+                        length >>= 7;
+                    }
+                    packed.push(length as u8);
+                    packed.extend_from_slice(bytes);
+                })
+                .is_some();
+        if !packed_ok {
+            packed.extend_from_slice(run);
+        }
+    }
+    packed
+}
+
+fn unpack_base64(packed: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut json = Vec::with_capacity(packed.len() * 4 / 3);
+    let mut index = 0;
+    while index < packed.len() {
+        if packed[index] != PACKED_BASE64_MARKER {
+            json.push(packed[index]);
+            index += 1;
+            if json.len() > limit {
+                return None;
+            }
+            continue;
+        }
+        index += 1;
+        let mut length = 0usize;
+        let mut shift = 0u32;
+        loop {
+            let byte = *packed.get(index)?;
+            index += 1;
+            length = length.checked_add(((byte & 0x7f) as usize) << shift)?;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift = shift.checked_add(7)?;
+            if shift >= usize::BITS {
+                return None;
+            }
+        }
+        let bytes = packed.get(index..index.checked_add(length)?)?;
+        index += length;
+        let encoded = engine.encode(bytes);
+        if json.len().saturating_add(encoded.len()) > limit {
+            return None;
+        }
+        json.extend_from_slice(encoded.as_bytes());
+    }
+    Some(json)
+}
+
+fn record_denies(revocation: &tako_network::Revocation, member: &tako_network::Member) -> bool {
+    revocation.target == member.device_id
+        || revocation.wg_fingerprint == member.request.wg_public_key.fingerprint()
+        || member
+            .request
+            .ssh_public_key
+            .fingerprint()
+            .is_ok_and(|fingerprint| revocation.ssh_fingerprint == fingerprint)
+}
+
+/// Drop revoked records that no remaining member, trusted server pin, or
+/// current device depends on, so a profile with admission history still fits
+/// a CI secret. Cycles among dropped revoked records do not retain them.
+fn trim_revoked_leaves(profile: &mut Profile) {
+    let Profile::Active { profile } = profile else {
+        return;
+    };
+    let original = profile.snapshot.clone();
+    let revoked: std::collections::BTreeSet<_> = original
+        .members
+        .iter()
+        .filter(|member| {
+            original
+                .revocations
+                .iter()
+                .any(|revocation| record_denies(revocation, member))
+        })
+        .map(|member| member.device_id.clone())
+        .collect();
+    let mut keep: std::collections::BTreeSet<_> = original
+        .members
+        .iter()
+        .filter(|member| !revoked.contains(&member.device_id))
+        .map(|member| member.device_id.clone())
+        .collect();
+    keep.extend(profile.trusted_servers.keys().cloned());
+    if let Ok(current) = profile.request.device_id_for(&original.network.id) {
+        keep.insert(current);
+    }
+    loop {
+        let mut progress = false;
+        let kept_members: Vec<_> = original
+            .members
+            .iter()
+            .filter(|member| keep.contains(&member.device_id))
+            .collect();
+        for member in kept_members {
+            for dependency in std::iter::once(&member.signed_by).chain(member.approved_by.iter()) {
+                if original
+                    .members
+                    .iter()
+                    .any(|other| &other.device_id == dependency)
+                    && keep.insert(dependency.clone())
+                {
+                    progress = true;
+                }
+            }
+        }
+        let revocation_ids: std::collections::BTreeSet<_> = original
+            .revocations
+            .iter()
+            .filter(|revocation| {
+                original.members.iter().any(|member| {
+                    keep.contains(&member.device_id) && record_denies(revocation, member)
+                })
+            })
+            .map(|revocation| revocation.id.clone())
+            .collect();
+        for revocation in original
+            .revocations
+            .iter()
+            .filter(|revocation| revocation_ids.contains(&revocation.id))
+        {
+            for dependency in [&revocation.signed_by, &revocation.by] {
+                if original
+                    .members
+                    .iter()
+                    .any(|member| &member.device_id == dependency)
+                    && keep.insert(dependency.clone())
+                {
+                    progress = true;
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    let mut snapshot = original.clone();
+    snapshot
+        .members
+        .retain(|member| keep.contains(&member.device_id));
+    let revocation_ids: std::collections::BTreeSet<_> = original
+        .revocations
+        .iter()
+        .filter(|revocation| {
+            original
+                .members
+                .iter()
+                .any(|member| keep.contains(&member.device_id) && record_denies(revocation, member))
+        })
+        .map(|revocation| revocation.id.clone())
+        .collect();
+    snapshot
+        .revocations
+        .retain(|revocation| revocation_ids.contains(&revocation.id));
+    snapshot
+        .acks
+        .retain(|ack| revocation_ids.contains(&ack.revocation) && keep.contains(&ack.server));
+    let trimmed = snapshot.members.len() < original.members.len()
+        || snapshot.revocations.len() < original.revocations.len()
+        || snapshot.acks.len() < original.acks.len();
+    if trimmed && snapshot.validate().is_ok() {
+        profile.snapshot = snapshot;
+    }
+}
+
 fn encode_contents(contents: &Contents) -> Result<Zeroizing<String>> {
-    let json = Zeroizing::new(serde_json::to_vec(contents)?);
+    let mut profile = contents.profile.clone();
+    trim_revoked_leaves(&mut profile);
+    let contents = Contents {
+        profile,
+        keys: contents.keys.clone(),
+    };
+    let json = Zeroizing::new(serde_json::to_vec(&contents)?);
     if json.len() > MAX_JSON_BYTES {
         return Err("Client identity is too large".into());
     }
     // A profile repeats enrollment records and server pins. Compression preserves
     // all validation material while keeping PQ identities usable as CI secrets.
     // This is an encoding, not encryption: the entire identity remains secret.
-    let compressed = Zeroizing::new(zstd::bulk::compress(&json, 3)?);
-    let identity = Zeroizing::new(format!(
-        "{PREFIX}{}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&*compressed)
-    ));
+    let packed = Zeroizing::new(pack_base64(&json));
+    let compressed = Zeroizing::new(zstd::stream::encode_all(&packed[..], 22)?);
+    let identity = Zeroizing::new(format!("{PREFIX}{}", z85_encode(&compressed)));
     if identity.len() > MAX_BYTES {
         return Err(format!(
             "The identity is {} KiB, more than the 48 KiB a GitHub secret holds. Use an invitation instead.",
@@ -81,14 +330,14 @@ fn decode(value: &str) -> Result<Contents> {
         .trim()
         .strip_prefix(PREFIX)
         .ok_or("Unsupported Tako client identity format")?;
-    let compressed = Zeroizing::new(
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|_| "Client identity is malformed")?,
-    );
-    let json = Zeroizing::new(
+    let compressed = Zeroizing::new(z85_decode(encoded).ok_or("Client identity is malformed")?);
+    let packed = Zeroizing::new(
         zstd::bulk::decompress(&compressed, MAX_JSON_BYTES)
             .map_err(|_| "Client identity is malformed or expands beyond its limit")?,
+    );
+    let json = Zeroizing::new(
+        unpack_base64(&packed, MAX_JSON_BYTES)
+            .ok_or("Client identity is malformed or expands beyond its limit")?,
     );
     Ok(serde_json::from_slice(&json).map_err(|_| "Client identity is malformed")?)
 }
@@ -314,6 +563,8 @@ mod tests {
             server.request().clone(),
             MemberKind::Server(server.server_info().clone()),
             Some(owner.clone()),
+            &fixture.keys,
+            owner.clone(),
         );
         profile.trusted_servers = std::collections::BTreeMap::from([(
             server.request().device_id.as_ref().unwrap().clone(),
@@ -332,7 +583,9 @@ mod tests {
             &keys,
             request.clone(),
             MemberKind::Laptop,
-            Some(owner),
+            Some(owner.clone()),
+            &fixture.keys,
+            owner,
         );
         profile.request = request;
         let key_path = directory.path().join("ci.keys");
@@ -385,22 +638,16 @@ mod tests {
     #[test]
     fn identity_decoding_bounds_input_and_expansion_and_rejects_broken_frames() {
         assert!(decode(&"x".repeat(MAX_BYTES + 1)).is_err());
-        assert!(decode("tako-identity-v0-e30").is_err());
+        assert!(decode("tako-identity-v0-0").is_err());
         for bytes in [
             b"not zstd".to_vec(),
             zstd::bulk::compress(b"{}", 3).unwrap(),
         ] {
-            let value = format!(
-                "{PREFIX}{}",
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes)
-            );
+            let value = format!("{PREFIX}{}", z85_encode(&bytes));
             assert!(decode(&value).is_err());
         }
         let oversized = zstd::bulk::compress(&vec![b' '; MAX_JSON_BYTES + 1], 3).unwrap();
-        let value = format!(
-            "{PREFIX}{}",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&oversized)
-        );
+        let value = format!("{PREFIX}{}", z85_encode(&oversized));
         assert!(value.len() < MAX_BYTES);
         assert!(decode(&value).is_err());
     }
@@ -490,7 +737,7 @@ mod tests {
             error.contains("Unsupported Tako client identity format"),
             "{error}"
         );
-        let error = store("tako-identity-v0-!!!", None).unwrap_err().to_string();
+        let error = store("tako-identity-v0-~", None).unwrap_err().to_string();
         assert!(error.contains("malformed"), "{error}");
     }
 }

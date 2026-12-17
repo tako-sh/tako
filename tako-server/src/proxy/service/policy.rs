@@ -1,4 +1,54 @@
 use super::*;
+use crate::proxy::limits::{PrivateIdentity, RateLimitKey};
+
+#[cfg(target_os = "linux")]
+fn relay_route_info(session: &Session) -> Option<(tako_network::ServiceTarget, Option<IpAddr>)> {
+    let route = session
+        .digest()?
+        .proxy_digest
+        .as_ref()?
+        .user_data
+        .as_ref()?
+        .downcast_ref::<super::native::RelayRoute>()?;
+    Some((route.target.clone(), route.peer))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn relay_route_info(_session: &Session) -> Option<(tako_network::ServiceTarget, Option<IpAddr>)> {
+    None
+}
+
+fn relay_identity(peer: Option<IpAddr>) -> PrivateIdentity {
+    match peer {
+        Some(peer) => PrivateIdentity::RelayServer(peer),
+        None => PrivateIdentity::RelayLocal,
+    }
+}
+
+fn private_rate_limit_key(
+    identity: PrivateIdentity,
+    target: &tako_network::ServiceTarget,
+) -> RateLimitKey {
+    RateLimitKey::Private {
+        identity,
+        app: target.app().as_str().to_owned(),
+        service: target.service().map(str::to_owned),
+        host: target.hostname(true),
+        port: target.tcp_port().unwrap_or(80),
+    }
+}
+
+async fn rate_limited(session: &mut Session) -> Result<bool> {
+    let body = "Too Many Requests";
+    let mut header = ResponseHeader::build(429, None)?;
+    header.insert_header("Retry-After", "1")?;
+    insert_body_headers(&mut header, "text/plain", body)?;
+    session
+        .write_response_header(Box::new(header), false)
+        .await?;
+    session.write_response_body(Some(body.into()), true).await?;
+    Ok(true)
+}
 
 impl TakoProxy {
     pub(super) async fn filter_app_request(
@@ -54,6 +104,7 @@ impl TakoProxy {
             return Ok(true);
         }
 
+        let relay_route = relay_route_info(session);
         let private_app = match self.native_route(session) {
             crate::native_services::PrivateRoute::Public => None,
             crate::native_services::PrivateRoute::Forbidden => {
@@ -63,11 +114,19 @@ impl TakoProxy {
                 return native::reject(session, 503).await;
             }
             #[cfg(target_os = "linux")]
-            crate::native_services::PrivateRoute::Remote(relay) => {
+            crate::native_services::PrivateRoute::Remote(remote) => {
                 // Proxy-owned handlers run on the server hosting the service.
                 ctx.private_request = true;
                 native::strip_credentials(session.req_header_mut());
-                ctx.relay_peer = Some(relay.peer());
+                if let Some((target, peer)) = relay_route.as_ref() {
+                    let key = private_rate_limit_key(relay_identity(*peer), target);
+                    if !self.ip_tracker.try_acquire_key(key.clone()) {
+                        ctx.observation.set_handler("proxy", "rate_limited");
+                        return rate_limited(session).await;
+                    }
+                    ctx.rate_limit_key = Some(key);
+                }
+                ctx.relay_peer = Some(remote.peer());
                 ctx.observation.set_handler("network", "remote_service");
                 return Ok(false);
             }
@@ -86,6 +145,7 @@ impl TakoProxy {
 
         let route_lookup_started_at = Instant::now();
         let route_match = private_app
+            .as_ref()
             .map(|target| crate::routing::SelectedRoute {
                 app: target.app().as_str().into(),
                 service: target.service().map(Arc::from),
@@ -99,30 +159,45 @@ impl TakoProxy {
         if let Some(route_match) = route_match.as_ref() {
             ctx.observation
                 .set_app_route(&route_match.app, route_match.path.as_deref());
-            let resolution = match client_ip_from_session(session) {
-                Some(peer_ip) => Some(client_ip_for_source_ip_mode(
-                    session.req_header(),
-                    peer_ip,
-                    route_match.source_ip,
-                    &self.cloudflare_ips,
-                    &self.config.trusted_proxy,
-                )),
-                None => match route_match.source_ip {
-                    tako_core::SourceIpMode::CloudflareProxy => {
-                        Some(ClientIpResolution::RejectCloudflareProxy)
+            let session_peer_ip = client_ip_from_session(session);
+            let (budget, forwarded_ip) = if let Some(target) = private_app.as_ref() {
+                let identity = match relay_route.as_ref() {
+                    Some((_, peer)) => Some(relay_identity(*peer)),
+                    None => session_peer_ip.map(PrivateIdentity::Direct),
+                };
+                (
+                    identity.map(|identity| private_rate_limit_key(identity, target)),
+                    // The socket peer is the authenticated origin server for
+                    // mesh relays and the admitted native peer otherwise.
+                    session_peer_ip,
+                )
+            } else {
+                let resolution = match session_peer_ip {
+                    Some(peer_ip) => Some(client_ip_for_source_ip_mode(
+                        session.req_header(),
+                        peer_ip,
+                        route_match.source_ip,
+                        &self.cloudflare_ips,
+                        &self.config.trusted_proxy,
+                    )),
+                    None => match route_match.source_ip {
+                        tako_core::SourceIpMode::CloudflareProxy => {
+                            Some(ClientIpResolution::RejectCloudflareProxy)
+                        }
+                        tako_core::SourceIpMode::TrustedProxy => {
+                            Some(ClientIpResolution::RejectTrustedProxy)
+                        }
+                        _ => None,
+                    },
+                };
+                match resolution {
+                    Some(ClientIpResolution::Accepted(ip)) => {
+                        (Some(RateLimitKey::Ip(ip)), Some(ip))
                     }
-                    tako_core::SourceIpMode::TrustedProxy => {
-                        Some(ClientIpResolution::RejectTrustedProxy)
-                    }
-                    _ => None,
-                },
-            };
-
-            if let Some(resolution) = resolution {
-                let ip = match resolution {
-                    ClientIpResolution::Accepted(ip) => ip,
-                    ClientIpResolution::RejectCloudflareProxy
-                    | ClientIpResolution::RejectTrustedProxy => {
+                    Some(
+                        ClientIpResolution::RejectCloudflareProxy
+                        | ClientIpResolution::RejectTrustedProxy,
+                    ) => {
                         ctx.observation.set_handler("proxy", "forbidden");
                         let body = "Forbidden";
                         let mut header = ResponseHeader::build(403, None)?;
@@ -133,20 +208,18 @@ impl TakoProxy {
                         session.write_response_body(Some(body.into()), true).await?;
                         return Ok(true);
                     }
-                };
-                if !self.ip_tracker.try_acquire(ip) {
-                    ctx.observation.set_handler("proxy", "rate_limited");
-                    let body = "Too Many Requests";
-                    let mut header = ResponseHeader::build(429, None)?;
-                    header.insert_header("Retry-After", "1")?;
-                    insert_body_headers(&mut header, "text/plain", body)?;
-                    session
-                        .write_response_header(Box::new(header), false)
-                        .await?;
-                    session.write_response_body(Some(body.into()), true).await?;
-                    return Ok(true);
+                    None => (None, None),
                 }
-                ctx.client_ip = Some(ip);
+            };
+            if let Some(key) = budget {
+                if !self.ip_tracker.try_acquire_key(key.clone()) {
+                    ctx.observation.set_handler("proxy", "rate_limited");
+                    return rate_limited(session).await;
+                }
+                ctx.rate_limit_key = Some(key);
+                if let Some(ip) = forwarded_ip {
+                    ctx.client_ip = Some(ip);
+                }
             }
         }
 
@@ -384,5 +457,54 @@ impl TakoProxy {
         ctx.backend = Some(backend);
 
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::limits::IpRequestTracker;
+
+    #[test]
+    fn private_rate_limit_keys_separate_services_and_origins() {
+        let database: tako_network::ServiceTarget =
+            "data/production/postgres:5432".parse().unwrap();
+        let cache: tako_network::ServiceTarget = "data/production/redis:6379".parse().unwrap();
+        let origin: IpAddr = "fd00::2".parse().unwrap();
+        let server = private_rate_limit_key(PrivateIdentity::RelayServer(origin), &database);
+        let other_service = private_rate_limit_key(PrivateIdentity::RelayServer(origin), &cache);
+        let local = private_rate_limit_key(PrivateIdentity::RelayLocal, &database);
+        let direct = private_rate_limit_key(PrivateIdentity::Direct(origin), &database);
+        assert_ne!(server, other_service);
+        assert_ne!(server, local);
+        assert_ne!(server, direct);
+        assert_ne!(server, RateLimitKey::Ip(origin));
+
+        let tracker = IpRequestTracker::with_limit(1);
+        assert!(tracker.try_acquire_key(server.clone()));
+        assert!(!tracker.try_acquire_key(server.clone()));
+        // Another service, local relay, or direct member does not share the
+        // origin server's database budget.
+        assert!(tracker.try_acquire_key(other_service));
+        assert!(tracker.try_acquire_key(local));
+        assert!(tracker.try_acquire_key(direct));
+        assert!(tracker.try_acquire_key(RateLimitKey::Ip(origin)));
+        tracker.release_key(server.clone());
+        assert!(tracker.try_acquire_key(server));
+    }
+
+    #[test]
+    fn private_rate_limit_key_uses_the_authenticated_target_host_and_port() {
+        let target: tako_network::ServiceTarget = "data/production/postgres:5432".parse().unwrap();
+        assert_eq!(
+            private_rate_limit_key(PrivateIdentity::RelayLocal, &target),
+            RateLimitKey::Private {
+                identity: PrivateIdentity::RelayLocal,
+                app: "data/production".into(),
+                service: Some("postgres".into()),
+                host: "postgres.data.internal".into(),
+                port: 5432,
+            }
+        );
     }
 }

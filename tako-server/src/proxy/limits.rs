@@ -7,9 +7,36 @@ pub(super) const DEFAULT_MAX_REQUESTS_PER_IP: u32 = 2048;
 pub(super) const MAX_REQUESTS_PER_IP_ENV: &str = "TAKO_MAX_REQUESTS_PER_IP";
 pub(crate) const MAX_REQUEST_BODY_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Per-IP concurrent request tracker for basic DDoS mitigation.
+/// The authenticated source of a private service request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum PrivateIdentity {
+    /// A native private `.tako` request from an admitted peer.
+    Direct(IpAddr),
+    /// The runtime relay in this server's own namespace.
+    RelayLocal,
+    /// A server forwarding its runtime relay traffic over WireGuard.
+    RelayServer(IpAddr),
+}
+
+/// Budget key for concurrent request limiting. Public traffic stays keyed by
+/// client IP; private traffic uses its authenticated identity plus the
+/// target service so unrelated apps, services and origins do not share or
+/// spoof each other's budgets.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum RateLimitKey {
+    Ip(IpAddr),
+    Private {
+        identity: PrivateIdentity,
+        app: String,
+        service: Option<String>,
+        host: String,
+        port: u16,
+    },
+}
+
+/// Per-key concurrent request tracker for basic DDoS mitigation.
 pub(super) struct IpRequestTracker {
-    connections: dashmap::DashMap<IpAddr, AtomicU32>,
+    connections: dashmap::DashMap<RateLimitKey, AtomicU32>,
     max_requests_per_ip: u32,
 }
 
@@ -26,13 +53,17 @@ impl IpRequestTracker {
     }
 
     pub(super) fn try_acquire(&self, ip: IpAddr) -> bool {
-        if let Some(entry) = self.connections.get(&ip) {
+        self.try_acquire_key(RateLimitKey::Ip(ip))
+    }
+
+    pub(super) fn try_acquire_key(&self, key: RateLimitKey) -> bool {
+        if let Some(entry) = self.connections.get(&key) {
             return self.try_increment(entry.value());
         }
 
         let entry = self
             .connections
-            .entry(ip)
+            .entry(key)
             .or_insert_with(|| AtomicU32::new(0));
         self.try_increment(entry.value())
     }
@@ -48,12 +79,16 @@ impl IpRequestTracker {
     }
 
     pub(super) fn release(&self, ip: IpAddr) {
-        if let Some(entry) = self.connections.get(&ip) {
+        self.release_key(RateLimitKey::Ip(ip));
+    }
+
+    pub(super) fn release_key(&self, key: RateLimitKey) {
+        if let Some(entry) = self.connections.get(&key) {
             let current = entry.value().fetch_sub(1, AtomicOrdering::Relaxed);
             if current == 1 {
                 drop(entry);
                 self.connections
-                    .remove_if(&ip, |_, v| v.load(AtomicOrdering::Relaxed) == 0);
+                    .remove_if(&key, |_, v| v.load(AtomicOrdering::Relaxed) == 0);
             }
         }
     }

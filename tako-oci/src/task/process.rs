@@ -5,8 +5,7 @@ use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
     process::{
-        Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, pidfd_open, pidfd_send_signal,
-        set_child_subreaper, waitid,
+        Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, pidfd_open, pidfd_send_signal, waitid,
     },
 };
 use std::{
@@ -20,109 +19,6 @@ use tokio::io::unix::AsyncFd;
 pub(super) struct Process {
     pub(super) pid: u32,
     fd: AsyncFd<OwnedFd>,
-}
-
-pub(super) fn become_subreaper() -> Result<()> {
-    // Detached crun tasks become the daemon's children. Never waitpid(-1):
-    // that would steal statuses from Tokio's short-lived command clients.
-    static REAPER: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
-    let mut active = REAPER.lock().unwrap();
-    if *active {
-        return Ok(());
-    }
-    let mut signals = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
-    set_child_subreaper(Some(Pid::INIT))?;
-    // crun -d double-forks. The intermediate session process is itself
-    // reparented to us, in addition to the PID namespace's init. Collect only
-    // these launcher zombies. Tokio owns the original CLI process.
-    tokio::spawn(async move {
-        while signals.recv().await.is_some() {
-            // A Tokio client or an application observer may own the first
-            // pending status. Let that waiter run first, then check again.
-            for delay in [1, 4, 16, 64, 256, 1024] {
-                match collect_launchers() {
-                    Ok(false) => break,
-                    Ok(true) => tokio::time::sleep(std::time::Duration::from_millis(delay)).await,
-                    Err(error) => {
-                        tracing::warn!(%error, "Cannot collect detached crun launchers");
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    *active = true;
-    Ok(())
-}
-
-// Peek at the next zombie without consuming it. /proc/*/children is optional
-// on Linux, and enumerating every host process per SIGCHLD is prohibitive.
-fn collect_launchers() -> Result<bool> {
-    loop {
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        // SAFETY: waitid writes a siginfo_t into its dedicated storage.
-        // WNOWAIT preserves the child's status for its actual waiter.
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_ALL,
-                0,
-                info.as_mut_ptr(),
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if rc < 0 {
-            let error = Error::last_os_error();
-            match error.raw_os_error() {
-                Some(libc::EINTR) => continue,
-                Some(libc::ECHILD) => return Ok(false),
-                _ => return Err(error),
-            }
-        }
-        // SAFETY: the buffer starts zeroed and waitid succeeded. Linux stores
-        // a positive child PID for a pending exit and zero otherwise.
-        let candidate = unsafe { info.assume_init().si_pid() };
-        let Some(pid) = Pid::from_raw(candidate) else {
-            return Ok(false);
-        };
-        let fd = match pidfd_open(pid, PidfdFlags::empty()) {
-            Ok(fd) => fd,
-            Err(Errno::SRCH) => continue,
-            Err(err) => return Err(err.into()),
-        };
-        let Ok(stat) = fs::read_to_string(format!("/proc/{candidate}/stat")) else {
-            return Ok(true);
-        };
-        // Direct crun clients lead their own process groups. The extra
-        // detached launcher inherits its dead session leader's group.
-        let Some(fields) = stat.strip_prefix(&format!("{candidate} (crun) Z ")) else {
-            return Ok(true);
-        };
-        let mut fields = fields.split_whitespace();
-        let (Some(parent), Some(group), Some(session)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            return Ok(true);
-        };
-        if parent != std::process::id().to_string()
-            || group == candidate.to_string()
-            || session != group
-        {
-            return Ok(true);
-        }
-        // Even a container calling itself crun has a nested PID. Its own
-        // pidfd observer must remain the only consumer of its status.
-        let status = fs::read_to_string(format!("/proc/{candidate}/status"))?;
-        if !status.lines().any(|line| {
-            line.strip_prefix("NSpid:")
-                .is_some_and(|p| p.trim() == candidate.to_string())
-        }) {
-            return Ok(true);
-        }
-        waitid(
-            WaitId::PidFd(fd.as_fd()),
-            WaitIdOptions::EXITED | WaitIdOptions::NOHANG,
-        )?;
-    }
 }
 
 fn in_scope(groups: &str, id: &str) -> bool {
@@ -194,8 +90,8 @@ impl Process {
         }
         let mut code = self.reap()?;
         if launched {
-            // PID 1 may exit just before its detached launcher releases
-            // parenthood. Give reparenting a bounded opportunity to finish.
+            // A pidfd becoming readable can race with the task becoming
+            // waitable. Give the kernel a brief bounded retry.
             for ms in [1, 2, 4, 8, 16, 32, 64] {
                 if code != -1 {
                     break;
@@ -292,72 +188,5 @@ mod tests {
         assert_eq!(proc.wait(true).await.unwrap(), 42);
         assert_eq!(proc.reap().unwrap(), -1);
         assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
-    }
-
-    #[tokio::test]
-    async fn detached_launcher_cleanup_does_not_reap_direct_clients() {
-        const CHILD: &str = "TAKO_TEST_REAPER_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            // The subreaper attribute belongs to the process. Keep unrelated
-            // test runners outside it.
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    std::thread::current().name().unwrap(),
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            return;
-        }
-        become_subreaper().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let crun = dir.path().join("crun");
-        // Keep the script's comm as "crun" for the zombie identity check.
-        // Multicall coreutils rejects a sleep executable invoked as crun.
-        use std::os::unix::fs::PermissionsExt;
-        fs::write(&crun, "#!/bin/sh\nsleep \"$1\"\nexit $?\n").unwrap();
-        fs::set_permissions(&crun, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut client = tokio::process::Command::new(&crun)
-            .arg("0.01")
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        // Simulate crun detaching a launcher in a separate session, then
-        // exiting without waiting for it.
-        let output = tokio::process::Command::new("setsid")
-            .args([
-                "sh",
-                "-c",
-                r#""$1" 0.02 </dev/null >/dev/null 2>&1 & echo $!"#,
-                "sh",
-            ])
-            .arg(&crun)
-            .output()
-            .await
-            .unwrap();
-        assert!(output.status.success());
-        let pid = String::from_utf8(output.stdout)
-            .unwrap()
-            .trim()
-            .parse::<u32>()
-            .unwrap();
-        // Leave the direct client pending briefly, then consume its own status.
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        assert!(client.wait().await.unwrap().success());
-        let path = format!("/proc/{pid}");
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while Path::new(&path).exists() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("detached launcher's zombie was not collected");
     }
 }

@@ -24,6 +24,7 @@ pub(crate) fn runtime(project_dir: Option<&Path>) -> RuntimeDef {
             ],
             build: Some(build.to_string()),
         },
+        presets: false,
         envs: EnvsDef::default(),
         local_run: LocalRunDef {
             scripts: vec![LocalScriptDef {
@@ -53,6 +54,7 @@ mod tests {
             def.preset.build.as_deref(),
             Some("CGO_ENABLED=0 go build -o app .")
         );
+        assert!(!def.presets);
     }
 
     #[test]

@@ -863,7 +863,6 @@ services:
             &private_release.to_string_lossy(),
             vec![],
             tako_core::SslBinding::default(),
-            false,
         )
         .await);
     ok(restarted

@@ -71,13 +71,25 @@ pub(super) fn init() -> Vec<Statement> {
                 message_bytes = message_bytes + NEW.bytes WHERE app = NEW.app;
             UPDATE tako_replay_streams SET head = NEW.id, message_count = message_count + 1,
                 message_bytes = message_bytes + NEW.bytes,
-                marker = CASE WHEN NEW.type = '{CLOSE_MESSAGE_TYPE}' THEN NEW.id END
+                marker = CASE WHEN NEW.type = '{CLOSE_MESSAGE_TYPE}' THEN NEW.id ELSE marker END
                 WHERE app = NEW.app AND channel = NEW.channel;
             DELETE FROM tako_replay_messages WHERE rowid IN (
                 SELECT rowid FROM tako_replay_messages WHERE app = NEW.app AND channel = NEW.channel
                     AND id < NEW.id AND id <= (SELECT {floor} FROM tako_replay_streams s
                         WHERE s.app = NEW.app AND s.channel = NEW.channel)
                 ORDER BY id);
+         END"
+    ), vec![]));
+    // A closed stream accepts no further messages at the storage layer,
+    // even if a caller races the touch guard or writes directly.
+    statements.push(Statement::new(format!(
+        "CREATE TRIGGER IF NOT EXISTS tako_replay_message_closed BEFORE INSERT ON tako_replay_messages
+         WHEN NEW.type <> '{CLOSE_MESSAGE_TYPE}' AND (
+             SELECT marker FROM tako_replay_streams
+             WHERE app = NEW.app AND channel = NEW.channel
+         ) IS NOT NULL
+         BEGIN
+             SELECT RAISE(ABORT, 'channel stream is closed');
          END"
     ), vec![]));
     statements

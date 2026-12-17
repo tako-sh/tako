@@ -62,7 +62,7 @@ fn rejects_untrusted_desired_state_and_noncanonical_keys() {
         (
             "ssh_port",
             json!([
-                0, 53, 80, 443, 9844, 9845, 9847, 9848, 9849, 9850, 65536, true, "22"
+                0, 53, 80, 443, 9845, 9847, 9848, 9849, 9850, 65536, true, "22"
             ]),
         ),
         ("listen_port", json!([0, 80, 1023, 65536, true, "51820\n"])),
@@ -463,7 +463,7 @@ fn firewall_separates_replies_ssh_and_server_gossip() {
     assert!(!policy.contains("tcp dport 22 accept"));
     assert!(!policy.contains("8787 accept"));
     assert!(policy.contains("tcp dport { 9847, 9848, 9849, 9850 } drop"));
-    assert!(policy.contains("iifname \"lo\" ip6 saddr fd00:1234:5678::1 ip6 daddr fd00:1234:5678::1 tcp dport { 53, 80, 443, 9844 } accept"));
+    assert!(policy.contains("iifname \"lo\" ip6 saddr fd00:1234:5678::1 ip6 daddr fd00:1234:5678::1 tcp dport { 53, 80, 443 } accept"));
     assert!(policy.contains(&format!(
         "ip6 daddr fd00:1234:5678::1 iifname != \"{DEV}\" drop"
     )));
@@ -472,7 +472,7 @@ fn firewall_separates_replies_ssh_and_server_gossip() {
         "udp sport 53 ct state established ct direction reply",
         "meta l4proto tcp ct state established ct direction reply",
         "meta l4proto 58",
-        "tcp dport { 53, 80, 443, 9844 }",
+        "tcp dport { 53, 80, 443 }",
     ] {
         assert!(policy.contains(&format!("{peer} {selector} accept")));
     }

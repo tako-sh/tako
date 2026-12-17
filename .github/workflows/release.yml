@@ -114,7 +114,7 @@ jobs:
       group: release-assets
       queue: max
     needs: [release-source, sign-darwin]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     environment: release
     steps:
       - name: Checkout (for tag update)
@@ -191,7 +191,7 @@ jobs:
           ls -la dist/
 
           find dist -maxdepth 1 -name 'tako-server-linux-*.tar.zst.sha256' -print | sort | xargs cat > dist/tako-server-sha256s.txt
-          python3 -I scripts/sign-release.py dist
+          sh scripts/sign-release.sh dist
 
           assets=(dist/*)
           for f in "${assets[@]}"; do test -f "$f"; done
@@ -210,7 +210,7 @@ jobs:
 
           # Remove the previous Intel build before moving the rolling release.
           intel_assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/latest" \
-            --jq '.assets[] | select(.name == "tako-darwin-x86_64.tar.gz" or .name == "tako-darwin-x86_64.tar.gz.sha256") | .id')
+            --jq '.assets[] | select(.name == "tako-darwin-x86_64.tar.gz" or .name == "tako-darwin-x86_64.tar.gz.sha256" or .name == "tako-darwin-x86_64.tar.gz.sha256.sig" or .name == "tako-darwin-x86_64.tar.gz.sha256.ml-dsa-65.sig") | .id')
           for asset_id in $intel_assets; do
             gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" >/dev/null
           done

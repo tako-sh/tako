@@ -45,6 +45,15 @@ esac
 verify_release_checksum() (
   manifest="$1" rsa_signature="$2" pq_signature="$3" artifact="$4"
   export LC_ALL=C
+  command -v openssl >/dev/null 2>&1 || {
+    echo 'error: OpenSSL 3.5+ with ML-DSA-65 support is required to verify release signatures. Install it and put it first on PATH.' >&2
+    exit 1
+  }
+  if ! openssl list -signature-algorithms 2>/dev/null | grep -qi 'ml-dsa-65'; then
+    found="$(openssl version 2>/dev/null || echo unknown)"
+    echo "error: OpenSSL 3.5+ with ML-DSA-65 support is required to verify release signatures (found: $found). Install OpenSSL 3.5+ and put it first on PATH." >&2
+    exit 1
+  fi
   [ "$(wc -c < "$manifest")" -le 65536 ] &&
     [ "$(wc -c < "$rsa_signature")" -eq 384 ] &&
     [ "$(wc -c < "$pq_signature")" -eq 3309 ] || {
@@ -185,9 +194,6 @@ if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; t
       if systemctl is-active --quiet "$unit.service"; then printf '%s\n' "$unit" >> "$backup.active"; fi
     done
     mv -f "$backup.new" "$backup"
-    # The old supervisor cannot adopt a Rust bundle. Keep creating crun
-    # bundles until cleanup-upgrade commits the first runtime migration.
-    if [ ! -f usr/local/bin/tako-run ]; then : > "${backup%.tar}.crun"; fi
   )
 fi
 
@@ -213,14 +219,13 @@ chmod 0700 "$socket_dir"
 echo "OK prepared data and socket directories"
 
 install_native_network
-configure_management_http
 
 validate_ssh_pubkey
 
 # Install authorized_keys for SSH and remote management (optional).
 if [ -n "${TAKO_SSH_PUBKEY:-}" ]; then
   printf '%s' "$TAKO_SSH_PUBKEY" | /usr/local/libexec/tako/tako-network-helper --enroll
-  echo 'OK enrolled SSH and management key; existing keys retained'
+  echo 'OK enrolled SSH key; existing keys retained'
 else
   echo 'No new SSH key supplied; existing SSH and management keys retained'
 fi

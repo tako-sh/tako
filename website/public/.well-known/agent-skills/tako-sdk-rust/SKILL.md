@@ -133,10 +133,12 @@ dispatches authenticated `POST /network` calls to the internal app host:
 returns `400 invalid_request`, unknown handlers return `404`, and application
 errors return a private `500`. A public app-owned `/network` route is
 unaffected. Wrapping with `router_with_handlers` or `serve_with_handlers`
-composes with the presence and Stores adapters. Rust has no default preset or
-`runtime` value, so start it with an explicit command: `tako dev -- cargo run`,
-or set `dev = ["cargo", "run"]` in `tako.toml`. Tako supplies `HOST`, `PORT`,
-bootstrap, and readiness pipes. See
+composes with the presence and Stores adapters. Rust has no framework preset
+catalog. By default, `tako dev` runs `cargo run --bin <name>` for the configured
+or inferred binary. Set `main` in `tako.toml` to choose the same binary for
+development and production. Tako supplies `HOST`, `PORT`,
+bootstrap, and readiness pipes. Pass `tako dev -- cargo run --bin <name>` or set
+`dev` in `tako.toml` to override the command. See
 [Network Primitives](https://tako.sh/docs/network-primitives).
 
 ## Databases

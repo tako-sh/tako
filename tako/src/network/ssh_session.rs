@@ -247,7 +247,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    #[ignore = "requires the isolated OpenSSH server in e2e/cli/rootless-ssh.py"]
+    #[ignore = "requires the isolated OpenSSH server in e2e/cli/rootless-ssh.ts"]
     fn multiplex_and_connect_exclusion() {
         assert_ne!(unsafe { libc::geteuid() }, 0);
         let alias = LocalNetwork {

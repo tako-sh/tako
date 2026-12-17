@@ -40,8 +40,7 @@ jobs:
 
       - name: Build the server helpers
         run: |
-          sudo apt-get -o Acquire::Retries=5 update -qq
-          sudo apt-get install -y --no-install-recommends libseccomp-dev
+          sudo sh scripts/ci-apt.sh libseccomp-dev
           cargo build --locked --manifest-path tako-run/Cargo.toml
           cargo build --locked -p tako-network-helper
           mkdir -p .fixture-bin
@@ -73,14 +72,14 @@ jobs:
           fixture=$(docker run --detach --privileged --cgroupns=private --stop-signal SIGRTMIN+3 \
             --volume /home \
             -v "$PWD/scripts/server-installer/50-dependencies.sh:/opt/e2e/runtime-deps.sh:ro" \
-            -v "$PWD/e2e/docker/server/verify-native-helper.py:/opt/e2e/verify-native-helper.py:ro" \
+            -v "$PWD/e2e/docker/server/verify-native-helper.ts:/opt/e2e/verify-native-helper.ts:ro" \
             tako-host-fixture /sbin/init)
           cleanup() {
             docker exec "$fixture" journalctl --no-pager --lines=50 -u tako-network-helper.service || true
             docker rm --force --volumes "$fixture" >/dev/null
           }
           trap cleanup EXIT
-          docker exec "$fixture" python3 /opt/e2e/verify-native-helper.py
+          docker exec "$fixture" /usr/local/bun/bin/bun /opt/e2e/verify-native-helper.ts
           # This stage contains a dummy proxy. Check the actual runtime
           # executables, ID mappings and delegated scopes before compiling Rust.
           docker exec "$fixture" sh -eu -c '
@@ -94,7 +93,7 @@ jobs:
               DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
               systemd-run --user --scope --collect --quiet -- \
               unshare --map-auto --map-root-user --mount --net -- nft list tables
-            for tool in crun slirp4netns bwrap skopeo; do "$tool" --version; done
+            for tool in slirp4netns bwrap skopeo; do "$tool" --version; done
             test -x /usr/local/bin/tako-run
             /usr/local/libexec/tako/umoci --version
             ! command -v podman
@@ -171,17 +170,22 @@ jobs:
       - name: Install NASM
         run: |
           if ! command -v nasm >/dev/null; then
-            sudo apt-get -o Acquire::Retries=5 update
-            sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends nasm
+            sudo sh scripts/ci-apt.sh nasm
           fi
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Setup Bun
+        run: bash scripts/install-bun.sh "${{ env.BUN_VERSION }}"
+
+      - name: Install dependencies for SDK generation tests
+        run: bun install --frozen-lockfile
+
       - name: Test release scripts
         run: |
           sh scripts/build-server-installer.sh --check
-          python3 -m unittest discover -s scripts/tests -v
+          bun test scripts/tests
 
       - name: Run workspace tests
         run: |
@@ -198,16 +202,16 @@ jobs:
           cargo test -p tako-cli --locked --bin tako --no-run --message-format=json > /tmp/tako-test-artifacts.json
           transport_test=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "tako" and .profile.test) | .executable // empty' /tmp/tako-test-artifacts.json)
           test -x "$transport_test"
-          docker run --rm --privileged -v "$PWD:/workspace:ro" \
+          bun_bin=$(readlink -f "$(command -v bun)")
+          docker run --rm --privileged -v "$PWD:/workspace:ro" -v "$bun_bin:/usr/local/bin/bun:ro" \
             ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db \
-            sh -ec 'apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 iproute2 wireguard-tools wireguard-go openssh-server && python3 /workspace/e2e/cli/rootless-ssh.py "$1"' \
+            sh -ec 'apt-get update -qq && apt-get install -y -qq --no-install-recommends util-linux iproute2 wireguard-tools wireguard-go openssh-server && /usr/local/bin/bun /workspace/e2e/cli/rootless-ssh.ts "$1"' \
             sh "/workspace/${transport_test#"$PWD/"}"
 
       - name: Run container and Compose integration tests
         run: |
           set -euo pipefail
-          sudo apt-get -o Acquire::Retries=5 update -qq
-          sudo apt-get install -y --no-install-recommends libseccomp-dev
+          sudo sh scripts/ci-apt.sh libseccomp-dev
           cargo build --manifest-path tako-run/Cargo.toml --locked --release
           cargo build --locked -p tako-server --bin tako-server
           export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"
@@ -626,8 +630,11 @@ jobs:
           rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
           rustup default stable
 
+      - name: Setup Bun
+        run: bash scripts/install-bun.sh "${{ env.BUN_VERSION }}"
+
       - name: Verify release signatures
-        run: python3 -I scripts/tests/test_release_verifier.py
+        run: bun test scripts/tests/test_release_verifier.test.ts
 
       - name: Build
         env:

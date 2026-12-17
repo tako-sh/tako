@@ -10,20 +10,19 @@ aliases, update order and persistent volume names. Local development and
 
 The installer ships tako-run beside the server. A single-threaded helper
 starts tasks directly in a delegated subtree under the namespace anchor.
-The service retains crun for existing bundles and explicit operator
-rollback. Both engines consume the same resolved credentials, resource
-limits, mount restrictions and seccomp policy. See the [runtime guide](tako-run/README.md#installation-and-upgrades)
+The runtime consumes the resolved credentials, resource limits, mount
+restrictions and seccomp policy. See the [runtime guide](tako-run/README.md#installation-and-upgrades)
 for host requirements and live upgrades.
 
 ## Who owns a running application
 
-| Process                       | Responsibility                                                                   |
-| ----------------------------- | -------------------------------------------------------------------------------- |
-| `tako-server`                 | Authorization, rollout, routing, readiness, scale decisions and SDK listeners    |
+| Process                       | Responsibility                                                                     |
+| ----------------------------- | ---------------------------------------------------------------------------------- |
+| `tako-server`                 | Authorization, rollout, routing, readiness, scale decisions and SDK listeners      |
 | `tako-server runtime`         | Task records, launch, pidfds, health checks, restart policy, logs and image leases |
-| `tako-server runtime-network` | Rootless uplink and host loopback port reservations                              |
-| `tako-runtime-anchor.service` | Holds the mapped user, mount and network namespaces open                         |
-| Per-task user scope           | Application process and delegated CPU, memory and PID limits                     |
+| `tako-server runtime-network` | Rootless uplink and host loopback port reservations                                |
+| `tako-runtime-anchor.service` | Holds the mapped user, mount and network namespaces open                           |
+| Per-task user scope           | Application process and delegated CPU, memory and PID limits                       |
 | Transient job unit            | Foreground launch and exit recording for one-shot commands                         |
 
 The systemd user manager runs as the service account with lingering enabled.
@@ -91,10 +90,10 @@ and other applications’ secrets are never mounted.
 
 ## Operations
 
-Use the [offline migration procedure](scripts/MIGRATION.md) for an existing
-Podman image deployment. A new installation uses the [generated installer](scripts/install-tako-server.sh)
-and requires Linux with cgroup v2, systemd user services, subordinate IDs,
-rootless overlay mounts, nftables and TUN. The installer checks dependencies
+Legacy Podman installations are not migrated. Reset or replace them with a fresh
+installation using the [generated installer](scripts/install-tako-server.sh). It
+requires Linux with cgroup v2, systemd user services, subordinate IDs, rootless
+overlay mounts, nftables and TUN. The installer checks dependencies
 and provisions the namespace helpers. Run the following as the service user
 with its systemd session environment.
 
@@ -122,5 +121,4 @@ processes from committed release state. Persist application data in named
 volumes or approved data mounts. Container writable layers are disposable.
 
 See the [measurements](BENCHMARKS.md#tako-runtime-measurements-and-migration-decision),
-[engine comparison](RUNTIME_OPTIONS.md), [image analysis](RUNTIME_STORAGE.md)
-and [network analysis](RUNTIME_NETWORKING.md).
+[image analysis](RUNTIME_STORAGE.md) and [network analysis](RUNTIME_NETWORKING.md).

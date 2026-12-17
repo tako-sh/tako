@@ -40,6 +40,46 @@ fn cargo_workspace_selects_named_binary_and_requires_lockfile() {
 }
 
 #[test]
+fn cargo_recipe_uses_the_single_binary_target_when_main_is_omitted() {
+    let root = TempDir::new().unwrap();
+    let app = root.path();
+    fs::write(app.join("Cargo.lock"), "").unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = 'users'\n\n[[bin]]\nname = 'server'\npath = 'src/server.rs'\n",
+    )
+    .unwrap();
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(app.join("src/server.rs"), "fn main() {}\n").unwrap();
+    let dockerfile = recipe(BuildAdapter::Rust, "")
+        .render(app, Path::new(""), &TakoToml::default())
+        .unwrap();
+    assert!(dockerfile.contains(r#""--bin","server""#));
+}
+
+#[test]
+fn cargo_recipe_uses_build_cwd_for_manifest_and_lockfile() {
+    let root = TempDir::new().unwrap();
+    let app = root.path();
+    fs::write(app.join("Cargo.lock"), "").unwrap();
+    fs::create_dir_all(app.join("services/api/src")).unwrap();
+    fs::write(
+        app.join("services/api/Cargo.toml"),
+        "[package]\nname = 'api'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    fs::write(app.join("services/api/src/main.rs"), "fn main() {}\n").unwrap();
+    let config = TakoToml::parse("[build]\ncwd = 'services/api'").unwrap();
+    let dockerfile = recipe(BuildAdapter::Rust, "")
+        .render(app, Path::new(""), &config)
+        .unwrap();
+    let build = dockerfile.find(r#""--bin","api""#).unwrap();
+    let cwd = dockerfile.find("WORKDIR /app/services/api").unwrap();
+    assert!(cwd < build);
+    assert!(dockerfile[build..].contains("WORKDIR /app\n"));
+}
+
+#[test]
 fn go_builds_http_and_worker_in_linux_and_copies_assets_and_selected_files() {
     let root = TempDir::new().unwrap();
     fs::create_dir_all(root.path().join("cmd/worker")).unwrap();
@@ -528,7 +568,7 @@ fn nested_source_images_keep_declared_patch_files_from_workspace_configuration()
         .map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
         .find(|args| {
             args.get(2)
-                .is_some_and(|s| s == include_str!("workspace.mjs"))
+                .is_some_and(|s| s == include_str!("workspace.ts"))
         })
         .unwrap();
     assert_eq!(
@@ -798,7 +838,7 @@ fn next_workspace_respects_custom_dist_dir_and_tracing_root() {
             .args([
                 "--input-type=module",
                 "-e",
-                include_str!("nextjs.mjs"),
+                include_str!("nextjs.ts"),
                 JS_ENTRY,
             ])
             .arg(root.path())

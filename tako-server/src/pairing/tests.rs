@@ -108,19 +108,41 @@ fn expired_and_rotated_tokens_cannot_claim_and_committed_hosts_do_not_reopen() {
         Err(StatusCode::FORBIDDEN)
     );
     f.exchange(f.claim(&fresh), &resume, 101).unwrap();
-    f.exchange(PairingAction::Resume, &resume, 1000).unwrap();
+    f.exchange(PairingAction::Resume, &resume, 699).unwrap();
+    assert_eq!(
+        f.exchange(PairingAction::Resume, &resume, 701),
+        Err(StatusCode::FORBIDDEN)
+    );
     assert_eq!(
         f.exchange(f.claim(&fresh), &InvitationToken::random().unwrap(), 101),
         Err(StatusCode::FORBIDDEN)
     );
     let host = grant(&dir).unwrap().host;
     assert!(issue_grant(&dir, &f.token, host.clone(), 102).is_err());
+    assert!(issue_grant(&dir, &f.token, host.clone(), 701).is_ok());
     dir.write(NODE_CONFIG_FILE, b"enrolled").unwrap();
     assert_eq!(
         f.exchange(PairingAction::Resume, &resume, 101),
         Err(StatusCode::GONE)
     );
     assert!(issue_grant(&dir, &f.token, host, 103).is_err());
+}
+
+#[test]
+fn first_admission_cannot_outlive_the_claim_window() {
+    let f = Fixture::new();
+    let resume = InvitationToken::random().unwrap();
+    f.exchange(f.claim(&f.token), &resume, 100).unwrap();
+    let directory = Directory::open(f.temp.path(), true).unwrap();
+    let mut stored = grant(&directory).unwrap();
+    stored.claim.as_mut().unwrap().admission = Admission::First;
+    persist(&directory, &stored).unwrap();
+    f.exchange(PairingAction::Resume, &resume, 699).unwrap();
+    assert_eq!(
+        f.exchange(PairingAction::Resume, &resume, 701),
+        Err(StatusCode::FORBIDDEN)
+    );
+    assert!(issue_grant(&directory, &f.token, stored.host, 701).is_ok());
 }
 
 #[test]

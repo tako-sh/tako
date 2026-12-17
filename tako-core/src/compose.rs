@@ -85,6 +85,18 @@ impl ComposeServiceEnvironment {
     }
 }
 
+/// A private service is addressed as a single lowercase label under
+/// `.internal`; it must be accepted by `ServiceTarget::named`.
+fn valid_private_service_name(service: &str) -> bool {
+    let bytes = service.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(b))
+}
+
 impl ComposeConfig {
     pub fn validate(&self) -> Result<(), String> {
         let file = std::path::Path::new(&self.file);
@@ -111,17 +123,18 @@ impl ComposeConfig {
                         "Compose service '{service}': tcp_port requires a nonzero port and excludes HTTP, routes and SDK"
                     ));
                 }
-                if service.len() > 63
-                    || !service.as_bytes()[0].is_ascii_alphanumeric()
-                    || !service
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
-                {
+                if !valid_private_service_name(service) {
                     return Err(format!(
                         "Compose service '{service}': use a lowercase DNS label for private TCP"
                     ));
                 }
-            } else if !config.is_http() && !config.sdk {
+            } else if config.is_http() {
+                if !valid_private_service_name(service) {
+                    return Err(format!(
+                        "Compose service '{service}': use a lowercase DNS label for private HTTP"
+                    ));
+                }
+            } else if !config.sdk {
                 return Err(format!(
                     "Compose service '{service}': x-tako needs routes, `http: true`, `tcp_port` or `sdk: true`"
                 ));
@@ -251,5 +264,86 @@ impl ComposeConfig {
             return Err("Compose group has multiple HTTP apps; specify --service".into());
         }
         Ok(first)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compose(service: &str, config: ComposeServiceConfig) -> ComposeConfig {
+        ComposeConfig {
+            file: "compose.yaml".into(),
+            services: BTreeMap::from([(service.into(), config)]),
+        }
+    }
+
+    #[test]
+    fn private_http_and_tcp_service_names_must_be_routeable_labels() {
+        for valid in ["web", "web-1", "web_api", "123"] {
+            assert!(
+                compose(
+                    valid,
+                    ComposeServiceConfig {
+                        http: true,
+                        ..Default::default()
+                    }
+                )
+                .validate()
+                .is_ok(),
+                "{valid}"
+            );
+            assert!(
+                compose(
+                    valid,
+                    ComposeServiceConfig {
+                        tcp_port: Some(5432),
+                        ..Default::default()
+                    }
+                )
+                .validate()
+                .is_ok(),
+                "{valid}"
+            );
+        }
+        for invalid in ["Web", "web.api", "_web", "-web", &"a".repeat(64)] {
+            assert!(
+                compose(
+                    invalid,
+                    ComposeServiceConfig {
+                        http: true,
+                        ..Default::default()
+                    }
+                )
+                .validate()
+                .is_err(),
+                "{invalid}"
+            );
+            assert!(
+                compose(
+                    invalid,
+                    ComposeServiceConfig {
+                        tcp_port: Some(5432),
+                        ..Default::default()
+                    }
+                )
+                .validate()
+                .is_err(),
+                "{invalid}"
+            );
+        }
+        // Workers never receive a private service address, so Compose naming
+        // rules remain sufficient for them.
+        assert!(
+            compose(
+                "worker.one",
+                ComposeServiceConfig {
+                    sdk: true,
+                    ..Default::default()
+                }
+            )
+            .validate()
+            .is_ok()
+        );
     }
 }

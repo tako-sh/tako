@@ -155,9 +155,7 @@ pub(crate) fn run(
     for (name, sha) in &applied {
         match migrations.iter().find(|m| &m.name == name) {
             Some(migration) if &sha256(&migration.sql) != sha => {
-                return Err(format!(
-                    "Migration `{name}` changed after it was applied to this database. Restore its applied contents and put the change in a new migration."
-                ));
+                return Err(changed_migration_error(name));
             }
             Some(_) => {}
             None => report.warnings.push(format!(
@@ -207,106 +205,127 @@ pub(crate) fn run(
                 )
             }
         };
-        conn.sequence("BEGIN IMMEDIATE")
-            .map_err(|e| failure(&report, engine_error(e)))?;
-        // Another run may have applied it since the history was read.
-        let done = conn
-            .execute(
-                "SELECT 1 FROM _tako_migrations WHERE app = ?1 AND name = ?2",
-                &Args::Positional(&[
-                    Value::Text(app.to_owned()),
-                    Value::Text(migration.name.clone()),
-                ]),
-                true,
-                &mut Budget::new(usize::MAX),
-            )
-            .map(|result| !result.rows.is_empty());
-        match done {
-            Ok(true) => {
-                conn.rollback();
-                continue;
-            }
+        match apply_one(conn, app, migration) {
+            Ok(true) => report.applied.push(migration.name.clone()),
             Ok(false) => {}
-            Err(error) => {
-                conn.rollback();
-                return Err(failure(&report, engine_error(error)));
-            }
+            Err(message) => return Err(failure(&report, message)),
         }
-        match conn.sequence_in_transaction(&migration.sql) {
-            Ok(true) => {}
-            Ok(false) => {
-                conn.rollback();
-                return Err(failure(
-                    &report,
-                    format!(
-                        "Migration `{}` controls its own transaction. Remove BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT, and RELEASE from it: each migration already runs in one.",
-                        migration.name
-                    ),
-                ));
-            }
-            Err(error) => {
-                conn.rollback();
-                return Err(failure(
-                    &report,
-                    format!(
-                        "Migration `{}` failed: {}",
-                        migration.name,
-                        engine_error(error)
-                    ),
-                ));
-            }
-        }
-        // A safety net: nothing else should end the transaction.
-        if conn.is_autocommit() {
-            return Err(failure(
-                &report,
-                format!(
-                    "Migration `{}` ended the transaction it runs in, so it was not recorded and may be partly applied. Remove BEGIN, COMMIT, and ROLLBACK from it.",
-                    migration.name
-                ),
-            ));
-        }
-        match foreign_key_violations(conn) {
-            Ok(None) => {}
-            Ok(Some(violation)) => {
-                conn.rollback();
-                return Err(failure(
-                    &report,
-                    format!(
-                        "Migration `{}` leaves rows that break foreign keys: {violation}.",
-                        migration.name
-                    ),
-                ));
-            }
-            Err(error) => {
-                conn.rollback();
-                return Err(failure(&report, engine_error(error)));
-            }
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let recorded = conn
-            .execute(
-                "INSERT INTO _tako_migrations (app, name, sha256, applied_at) VALUES (?1, ?2, ?3, ?4)",
-                &Args::Positional(&[
-                    Value::Text(app.to_owned()),
-                    Value::Text(migration.name.clone()),
-                    Value::Text(sha256(&migration.sql)),
-                    Value::Integer(now),
-                ]),
-                false,
-                &mut Budget::new(usize::MAX),
-            )
-            .and_then(|_| conn.sequence("COMMIT"));
-        if let Err(error) = recorded {
-            conn.rollback();
-            return Err(failure(&report, engine_error(error)));
-        }
-        report.applied.push(migration.name.clone());
     }
     Ok(report)
+}
+
+fn changed_migration_error(name: &str) -> String {
+    format!(
+        "Migration `{name}` changed after it was applied to this database. Restore its applied contents and put the change in a new migration."
+    )
+}
+
+fn recorded_migration_sha(
+    conn: &mut Connection,
+    app: &str,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let rows = conn
+        .execute(
+            "SELECT sha256 FROM _tako_migrations WHERE app = ?1 AND name = ?2",
+            &Args::Positional(&[Value::Text(app.to_owned()), Value::Text(name.to_owned())]),
+            true,
+            &mut Budget::new(usize::MAX),
+        )
+        .map_err(engine_error)?
+        .rows;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [row] => match row.as_slice() {
+            [Value::Text(sha)] => Ok(Some(sha.clone())),
+            _ => Err("invalid migration history record".into()),
+        },
+        _ => Err("invalid migration history record".into()),
+    }
+}
+
+/// Applies one migration and records its hash in the same transaction. If
+/// another run already committed this migration name, verifies the recorded
+/// hash matches under the write lock and returns `false`; a different hash is
+/// an integrity error, not a silent skip.
+fn apply_one(conn: &mut Connection, app: &str, migration: &Migration) -> Result<bool, String> {
+    conn.sequence("BEGIN IMMEDIATE").map_err(engine_error)?;
+    // Another run may have applied it since the history was read.
+    match recorded_migration_sha(conn, app, &migration.name) {
+        Ok(Some(recorded)) => {
+            conn.rollback();
+            if recorded != sha256(&migration.sql) {
+                return Err(changed_migration_error(&migration.name));
+            }
+            return Ok(false);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            conn.rollback();
+            return Err(error);
+        }
+    }
+    match conn.sequence_in_transaction(&migration.sql) {
+        Ok(true) => {}
+        Ok(false) => {
+            conn.rollback();
+            return Err(format!(
+                "Migration `{}` controls its own transaction. Remove BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT, and RELEASE from it: each migration already runs in one.",
+                migration.name
+            ));
+        }
+        Err(error) => {
+            conn.rollback();
+            return Err(format!(
+                "Migration `{}` failed: {}",
+                migration.name,
+                engine_error(error)
+            ));
+        }
+    }
+    // A safety net: nothing else should end the transaction.
+    if conn.is_autocommit() {
+        return Err(format!(
+            "Migration `{}` ended the transaction it runs in, so it was not recorded and may be partly applied. Remove BEGIN, COMMIT, and ROLLBACK from it.",
+            migration.name
+        ));
+    }
+    match foreign_key_violations(conn) {
+        Ok(None) => {}
+        Ok(Some(violation)) => {
+            conn.rollback();
+            return Err(format!(
+                "Migration `{}` leaves rows that break foreign keys: {violation}.",
+                migration.name
+            ));
+        }
+        Err(error) => {
+            conn.rollback();
+            return Err(engine_error(error));
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let recorded = conn
+        .execute(
+            "INSERT INTO _tako_migrations (app, name, sha256, applied_at) VALUES (?1, ?2, ?3, ?4)",
+            &Args::Positional(&[
+                Value::Text(app.to_owned()),
+                Value::Text(migration.name.clone()),
+                Value::Text(sha256(&migration.sql)),
+                Value::Integer(now),
+            ]),
+            false,
+            &mut Budget::new(usize::MAX),
+        )
+        .and_then(|_| conn.sequence("COMMIT"));
+    if let Err(error) = recorded {
+        conn.rollback();
+        return Err(engine_error(error));
+    }
+    Ok(true)
 }
 
 /// The first row that breaks a foreign key, described.
