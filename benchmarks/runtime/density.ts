@@ -5,7 +5,7 @@
 /// tracked processes. Signed host and cgroup deltas also include page cache and
 /// background activity, and can remain nonzero after all processes have exited.
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { machine, release as kernelRelease } from "node:os";
 import { dirname, join } from "node:path";
 import * as launch from "./launch.ts";

@@ -261,8 +261,8 @@ mod tests {
         });
         std::fs::write(dir.path().join("app.json"), manifest.to_string()).unwrap();
         let error = load_release_manifest(dir.path()).unwrap_err();
-        assert!(error.contains("Protocol version mismatch"), "{error}");
-        assert!(error.contains("release=1 server=0"), "{error}");
+        assert!(error.contains("Protocol version mismatch"));
+        assert!(error.contains("release=1 server=0"));
     }
 
     #[test]

@@ -8,11 +8,9 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
 
-export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+export const ROOT = join(import.meta.dir, "../..");
 export const SCRIPTS = join(ROOT, "scripts");
 
 export interface RunResult {
@@ -91,8 +89,10 @@ export function bash(script: string, args: string[] = [], options: RunOptions = 
   return run("bash", ["-eu", "-s", "--", ...args], { ...options, input: script });
 }
 
-export function tempDir(prefix = "tako-test-"): string {
-  return mkdtempSync(join(tmpdir(), prefix));
+export function tempDir(): string {
+  // Installer fixtures substitute this path into shell source. Keep the
+  // prefix independent of TMPDIR and let mkdtemp create a private directory.
+  return mkdtempSync("/tmp/tako-test-");
 }
 
 export function removeTemp(path: string): void {

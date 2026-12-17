@@ -35,13 +35,12 @@ async function run(
           : options.input
         : "ignore",
     stdout: "pipe",
-    stderr: "pipe",
+    stderr: "ignore",
     timeout: options.timeout ?? 40_000,
     killSignal: "SIGKILL",
   });
-  const [stdout, stderr, code] = await Promise.all([
+  const [stdout, code] = await Promise.all([
     new Response(proc.stdout as ReadableStream).text(),
-    new Response(proc.stderr as ReadableStream).text(),
     proc.exited,
   ]);
   // Captured output can contain generated keys; never include it in an assertion.

@@ -221,7 +221,9 @@ describe("ForwardingPolicyTests", () => {
         const socketDir = tempDir();
         cleanups.push(() => removeTemp(socketDir));
         const target = join(socketDir, "target.sock");
+        let forwarded = false;
         const unixServer = createServer((socket) => {
+          forwarded = true;
           socket.end("unix\n");
         });
         await new Promise<void>((resolve) => unixServer.listen(target, resolve));
@@ -255,9 +257,13 @@ describe("ForwardingPolicyTests", () => {
             clearTimeout(timer);
             resolve(data);
           });
-          client.once("error", reject);
+          client.once("error", (error: NodeJS.ErrnoException) => {
+            // A denied forward can reset the local socket instead of sending EOF.
+            if (error.code !== "ECONNRESET") reject(error);
+          });
         });
         expect(received).toBe("");
+        expect(forwarded).toBe(false);
 
         const remote = run(
           "ssh",

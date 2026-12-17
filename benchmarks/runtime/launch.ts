@@ -11,12 +11,11 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
-  readdirSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { homedir, machine, release as kernelRelease, tmpdir } from "node:os";
+import { homedir, machine, release as kernelRelease } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
   childrenCpuMs,

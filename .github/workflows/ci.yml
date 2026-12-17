@@ -181,6 +181,9 @@ jobs:
       - name: Setup Bun
         run: bash scripts/install-bun.sh "${{ env.BUN_VERSION }}"
 
+      - name: Install dependencies for SDK generation tests
+        run: bun install --frozen-lockfile
+
       - name: Test release scripts
         run: |
           sh scripts/build-server-installer.sh --check

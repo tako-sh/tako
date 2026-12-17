@@ -249,7 +249,7 @@ fn failed_release_runtime_application_preserves_previous_config() {
     );
     let error =
         apply_release_runtime_to_config(&mut config, temp.path().to_path_buf()).unwrap_err();
-    assert!(error.contains("missing compose settings"), "{error}");
+    assert!(error.contains("missing compose settings"));
     let after = (
         config.version.clone(),
         config.launch.clone(),

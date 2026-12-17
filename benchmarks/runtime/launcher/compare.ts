@@ -6,9 +6,7 @@ import {
   closeSync,
   constants,
   existsSync,
-  fstatSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readFileSync,
   readSync,
@@ -17,11 +15,8 @@ import {
   rmdirSync,
   rmSync,
   statSync,
-  unlinkSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as launch from "../launch.ts";
@@ -45,7 +40,6 @@ import {
   waitStatusToExitcode,
   withTimeout,
 } from "../linux.ts";
-import { wait_for } from "../lifecycle.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const RUNTIME = resolve(HERE, "../../../tako-run");

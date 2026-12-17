@@ -2,7 +2,6 @@
 /// One rootless supervisor per fleet size, one prepared Go rootfs for all runs.
 import { randomBytes } from "node:crypto";
 import {
-  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,

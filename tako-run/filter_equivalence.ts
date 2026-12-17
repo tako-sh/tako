@@ -134,13 +134,9 @@ class SymbolicAction {
   }
 }
 
-function action(path: string): SymbolicAction {
-  return new SymbolicAction("r", readFileSync(path));
-}
-
 function verify(directory: string): void {
-  const reference = action(join(directory, "original.bpf"));
-  const optimized = action(join(directory, "filter.bpf"));
+  const reference = new SymbolicAction("r", readFileSync(join(directory, "original.bpf")));
+  const optimized = new SymbolicAction("o", readFileSync(join(directory, "filter.bpf")));
   const builtReference = reference.build();
   const builtOptimized = optimized.build();
   const declarations = Array.from(
@@ -165,7 +161,7 @@ function verify(directory: string): void {
     killSignal: "SIGKILL",
   });
   if (proc.exitCode !== 0) {
-    throw new Error(`z3 failed: ${proc.stderr.toString()}`);
+    throw new Error(`z3 failed: ${proc.stderr.toString() || proc.stdout.toString()}`);
   }
   const stdout = proc.stdout.toString().trim();
   const lines = stdout.split(/\r?\n/);

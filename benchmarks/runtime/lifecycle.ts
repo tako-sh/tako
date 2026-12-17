@@ -2,7 +2,6 @@
 /// Exercise the fixed Go workload through independent systemd user services.
 import { randomBytes } from "node:crypto";
 import {
-  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
