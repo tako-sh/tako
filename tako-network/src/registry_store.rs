@@ -243,7 +243,7 @@ impl RegistryStore for RedbStore {
                 &snapshot
                     .members
                     .iter()
-                    .find(|member| member.device_id == member.signed_by && member.wg_verified)
+                    .find(|signer| signer.device_id == member.signed_by && signer.wg_verified)
                     .ok_or(RuntimeError::Domain(crate::error::invalid(
                         "member signature",
                         "unknown signer",

@@ -2069,7 +2069,7 @@ mod tests {
         }
         fn call(
             &self,
-            runtime: &mut ServerRuntime<MemoryStore>,
+            runtime: &mut ServerRuntime<impl RegistryStore>,
             keys: &LocalDeviceKeys,
             request: RpcRequest,
             now: u64,
@@ -2153,7 +2153,7 @@ mod tests {
                 client: Some("test-laptop".parse().unwrap()),
             }
         }
-        fn approve(&self, runtime: &mut ServerRuntime<MemoryStore>, grant: &ApproveRequest) {
+        fn approve(&self, runtime: &mut ServerRuntime<impl RegistryStore>, grant: &ApproveRequest) {
             let RpcResponse::Pending(profile) = self
                 .call(
                     runtime,
@@ -2176,7 +2176,7 @@ mod tests {
         }
         fn challenge(
             &self,
-            runtime: &mut ServerRuntime<MemoryStore>,
+            runtime: &mut ServerRuntime<impl RegistryStore>,
             keys: &LocalDeviceKeys,
             grant: &ApproveRequest,
             now: u64,
@@ -2210,7 +2210,19 @@ mod tests {
     #[test]
     fn pending_has_no_authority_then_wg_proof_activates_and_nonce_survives_restart() {
         let fixture = Fixture::new();
-        let mut runtime = fixture.open();
+        // Exercise the durable store's verification of an admission signed by
+        // the issuing server, which is distinct from the initial administrator.
+        let open = |initialized| {
+            ServerRuntime::open_replica(
+                &fixture.store.0.borrow().snapshot,
+                initialized,
+                LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
+                fixture.config.clone(),
+                &fixture.journal(),
+            )
+            .unwrap()
+        };
+        let mut runtime = open(false);
         let keys = LocalDeviceKeys::generate().unwrap();
         let grant = fixture.grant(&keys);
         fixture.approve(&mut runtime, &grant);
@@ -2233,7 +2245,7 @@ mod tests {
             Err(RuntimeError::Replay)
         ));
         drop(runtime);
-        let mut runtime = fixture.open();
+        let mut runtime = open(true);
         assert!(matches!(
             runtime.handle(signed, "POST", command.path(), 12),
             Err(RuntimeError::Replay)
