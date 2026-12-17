@@ -999,8 +999,8 @@ impl<S: RegistryStore> ServerRuntime<S> {
             {
                 return Err(RuntimeError::Conflict("activation journal"));
             }
-            previous.validate_fields()?;
             previous.verify_signature(&signer.request)?;
+            snapshot.confirm_retained_candidate(previous, now, entitlement.independent_root)?;
             previous.clone()
         } else {
             let approval = Approval {
@@ -1253,7 +1253,7 @@ fn observe_records(
         network: network.clone(),
         members,
         revocations,
-        acks: incoming_acks,
+        acks: Vec::new(),
     };
     if validate_snapshot(&accepted, network).is_err() {
         accepted = sanitize_snapshot(accepted, network);
@@ -1333,6 +1333,7 @@ fn observe_records(
             break;
         }
     }
+    accepted.acks = incoming_acks;
     accepted
         .members
         .sort_by(|left, right| left.device_id.cmp(&right.device_id));
@@ -1349,7 +1350,6 @@ fn sanitize_snapshot(snapshot: RegistrySnapshot, network: &NetworkDescriptor) ->
     let RegistrySnapshot {
         members,
         revocations,
-        acks,
         ..
     } = snapshot;
     let mut accepted = RegistrySnapshot {
@@ -1404,7 +1404,6 @@ fn sanitize_snapshot(snapshot: RegistrySnapshot, network: &NetworkDescriptor) ->
             break;
         }
     }
-    accepted.acks = acks;
     accepted
 }
 
@@ -2111,6 +2110,14 @@ mod tests {
         /// Admit another full laptop, approved by the initial client.
         fn add_full_laptop(&self) -> LocalDeviceKeys {
             static NEXT_LAPTOP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let name = format!(
+                "laptop-{}",
+                NEXT_LAPTOP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            self.add_full_laptop_named(&name)
+        }
+
+        fn add_full_laptop_named(&self, name: &str) -> LocalDeviceKeys {
             let keys = LocalDeviceKeys::generate().unwrap();
             let mut state = self.store.0.borrow_mut();
             let member = state
@@ -2124,14 +2131,7 @@ mod tests {
                         independent_root: false,
                         created_at: 2,
                         expires_at: None,
-                        client: Some(
-                            format!(
-                                "laptop-{}",
-                                NEXT_LAPTOP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            )
-                            .parse()
-                            .unwrap(),
-                        ),
+                        client: Some(name.parse().unwrap()),
                     },
                     &self.admin,
                     self.config.network.initial_admin.clone(),
@@ -2423,6 +2423,28 @@ mod tests {
             &saved
         );
         assert_eq!(profile.snapshot.members.len(), 4);
+    }
+
+    #[test]
+    fn activation_journal_retry_rejects_duplicate_client_name() {
+        let fixture = Fixture::new();
+        let mut runtime = fixture.open();
+        let keys = LocalDeviceKeys::generate().unwrap();
+        let grant = fixture.grant(&keys);
+        fixture.approve(&mut runtime, &grant);
+        let command = fixture.challenge(&mut runtime, &keys, &grant, 11);
+        fixture.store.0.borrow_mut().fail_before_member = true;
+        assert!(matches!(
+            fixture.call(&mut runtime, &keys, command, 12),
+            Err(RuntimeError::Transport)
+        ));
+        let _ = fixture.add_full_laptop_named("test-laptop");
+        let command = fixture.challenge(&mut runtime, &keys, &grant, 13);
+        assert!(matches!(
+            fixture.call(&mut runtime, &keys, command, 14),
+            Err(RuntimeError::Domain(crate::Error::Conflict("client name")))
+        ));
+        assert_eq!(runtime.snapshot().unwrap().members.len(), 3);
     }
 
     #[test]

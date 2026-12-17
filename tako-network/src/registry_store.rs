@@ -100,18 +100,26 @@ impl RedbStore {
             network: bootstrap.network.clone(),
         };
         let tx = store.write()?;
+        let mut commit = false;
         {
             let mut table = tx.open_table(RECORDS)?;
             let registry = table.get(REGISTRY)?.is_some();
             let shared = table.get(SHARED)?.is_some();
             match (registry, shared) {
                 (true, true) => {
-                    let existing = read_replica(&table, &store.network)?;
+                    let mut existing = read_replica(&table, &store.network)?;
+                    normalize_registry_order(&mut existing.registry);
                     existing.validate()?;
-                    if merge_registry(&existing.registry, bootstrap.clone())? != existing.registry {
+                    let merged = merge_registry(&existing.registry, bootstrap.clone())?;
+                    if merged != existing.registry {
                         return Err(RuntimeError::Conflict("replica missing bootstrap records"));
                     }
-                    return Ok(store);
+                    let encoded = serde_json::to_vec(&merged)?;
+                    let stored = table.get(REGISTRY)?.map(|row| row.value().to_vec());
+                    if stored.as_deref() != Some(encoded.as_slice()) {
+                        table.insert(REGISTRY, encoded.as_slice())?;
+                        commit = true;
+                    }
                 }
                 (false, false) if !initialized => {
                     let empty = RegistrySnapshot {
@@ -124,6 +132,7 @@ impl RedbStore {
                     let shared = SharedSnapshot::empty(store.network.id.clone());
                     table.insert(REGISTRY, serde_json::to_vec(&registry)?.as_slice())?;
                     table.insert(SHARED, serde_json::to_vec(&shared)?.as_slice())?;
+                    commit = true;
                 }
                 _ => {
                     return Err(RuntimeError::Invalid(
@@ -132,7 +141,9 @@ impl RedbStore {
                 }
             }
         }
-        tx.commit()?;
+        if commit {
+            tx.commit()?;
+        }
         Ok(store)
     }
 
@@ -420,7 +431,9 @@ fn merge_registry(
     if incoming.network != local.network {
         return Err(RuntimeError::Conflict("network descriptor"));
     }
+    let acks = local.acks.clone();
     let mut registry = local.clone();
+    registry.acks.clear();
     // Quarantine individual invalid or conflicting replicated records instead
     // of rejecting the whole delivery or latching unrelated operations. Retry
     // rejected records so a valid signer later in the delivery still admits
@@ -471,6 +484,14 @@ fn merge_registry(
             break;
         }
     }
+    registry.acks = acks;
+    normalize_registry_order(&mut registry);
+    bound_projection(&mut registry)?;
+    registry.validate()?;
+    Ok(registry)
+}
+
+fn normalize_registry_order(registry: &mut RegistrySnapshot) {
     // Store searches and ACK validation rely on these vectors staying ordered.
     registry
         .members
@@ -481,9 +502,6 @@ fn merge_registry(
     registry
         .acks
         .sort_by(|left, right| ack_key(left).cmp(&ack_key(right)));
-    bound_projection(&mut registry)?;
-    registry.validate()?;
-    Ok(registry)
 }
 
 fn ack_key(ack: &Ack) -> (&crate::RevocationId, &crate::DeviceId) {
@@ -907,6 +925,66 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.snapshot().unwrap().acks.len(), 1);
+    }
+
+    #[test]
+    fn reopen_normalizes_previously_unsorted_replica_order() {
+        let dir = crate::private_tempdir();
+        let (mut snapshot, _) = bootstrap();
+        snapshot
+            .members
+            .sort_by(|left, right| left.device_id.cmp(&right.device_id));
+        let path = dir.path().join("reopen.redb");
+        let db = Arc::new(Database::create(&path).unwrap());
+        let store = RedbStore::open(db.clone(), &snapshot, false).unwrap();
+        drop(store);
+        let mut unsorted = snapshot.clone();
+        unsorted.members.reverse();
+        let shared = SharedSnapshot::empty(snapshot.network.id.clone());
+        let tx = db.begin_write().unwrap();
+        {
+            let mut table = tx.open_table(RECORDS).unwrap();
+            table
+                .insert(REGISTRY, serde_json::to_vec(&unsorted).unwrap().as_slice())
+                .unwrap();
+            table
+                .insert(SHARED, serde_json::to_vec(&shared).unwrap().as_slice())
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        let mut reopened = RedbStore::open(db, &snapshot, true).unwrap();
+        assert_eq!(reopened.snapshot().unwrap(), snapshot);
+    }
+
+    #[test]
+    fn full_ack_budget_does_not_block_replicated_records() {
+        let (snapshot, admin_keys) = bootstrap();
+        let revocation = revoke_server(&snapshot, &admin_keys);
+        let server = snapshot.members[1].device_id.clone();
+        let acks = (0..(MAX_REGISTRY_ROWS - snapshot.members.len() - 1))
+            .map(|_| Ack {
+                revocation: revocation.id.clone(),
+                server: server.clone(),
+                boot: "11".repeat(16).parse().unwrap(),
+            })
+            .collect();
+        let mut local = snapshot.clone();
+        local.acks = acks;
+        assert!(validate_registry(&local, &local.network).is_ok());
+        let merged = merge_registry(
+            &local,
+            RegistrySnapshot {
+                network: snapshot.network.clone(),
+                members: Vec::new(),
+                revocations: vec![revocation.clone()],
+                acks: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(merged.revocations.contains(&revocation));
+        assert_eq!(merged.members, snapshot.members);
+        assert!(merged.acks.len() < local.acks.len());
+        assert!(validate_registry(&merged, &merged.network).is_ok());
     }
 
     #[test]

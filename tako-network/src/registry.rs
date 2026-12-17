@@ -815,10 +815,24 @@ impl RegistrySnapshot {
         };
         member.sign(keys, signer)?;
         member.validate_fields()?;
+        if let Some(existing) =
+            self.validate_approval_record(&member, &effective, local_operator)?
+        {
+            return Ok(existing);
+        }
+        Ok(member)
+    }
+
+    fn validate_approval_record(
+        &self,
+        member: &Member,
+        effective: &BTreeMap<DeviceId, &Member>,
+        local_operator: bool,
+    ) -> Result<Option<Member>> {
         if member.network_id != self.network.id {
             return Err(invalid("approval network", "different network"));
         }
-        if self.denied(&member)? {
+        if self.denied(member)? {
             return Err(Error::PermissionDenied("revocation overrides approval"));
         }
         if member.independent_root && !local_operator {
@@ -881,8 +895,8 @@ impl RegistrySnapshot {
                 let mut comparable = existing.clone();
                 comparable.sequence = member.sequence;
                 comparable.signature = member.signature.clone();
-                return if comparable == member {
-                    Ok(existing.clone())
+                return if comparable == *member {
+                    Ok(Some(existing.clone()))
                 } else {
                     Err(Error::Conflict("member"))
                 };
@@ -898,7 +912,21 @@ impl RegistrySnapshot {
                 return Err(Error::Conflict("IPv6 address"));
             }
         }
-        Ok(member)
+        Ok(None)
+    }
+
+    /// Revalidate a retained activation candidate against the current snapshot
+    /// without generating a new sequence number or signature.
+    pub(crate) fn confirm_retained_candidate(
+        &self,
+        member: &Member,
+        now: u64,
+        local_operator: bool,
+    ) -> Result<()> {
+        member.validate_fields()?;
+        let effective = self.effective_members(now)?;
+        self.validate_approval_record(member, &effective, local_operator)?;
+        Ok(())
     }
 
     /// Revalidates an already signed revocation plan against the current view.

@@ -167,68 +167,119 @@ fn unpack_base64(packed: &[u8], limit: usize) -> Option<Vec<u8>> {
     Some(json)
 }
 
-/// Drop revoked members that no remaining record depends on, along with their
-/// revocations, so a profile with admission history still fits a CI secret.
+fn record_denies(revocation: &tako_network::Revocation, member: &tako_network::Member) -> bool {
+    revocation.target == member.device_id
+        || revocation.wg_fingerprint == member.request.wg_public_key.fingerprint()
+        || member
+            .request
+            .ssh_public_key
+            .fingerprint()
+            .is_ok_and(|fingerprint| revocation.ssh_fingerprint == fingerprint)
+}
+
+/// Drop revoked records that no remaining member, trusted server pin, or
+/// current device depends on, so a profile with admission history still fits
+/// a CI secret. Cycles among dropped revoked records do not retain them.
 fn trim_revoked_leaves(profile: &mut Profile) {
     let Profile::Active { profile } = profile else {
         return;
     };
-    let mut snapshot = profile.snapshot.clone();
-    let current = profile.request.device_id_for(&snapshot.network.id).ok();
-    let server_keys: std::collections::BTreeSet<_> =
-        profile.trusted_servers.keys().cloned().collect();
+    let original = profile.snapshot.clone();
+    let revoked: std::collections::BTreeSet<_> = original
+        .members
+        .iter()
+        .filter(|member| {
+            original
+                .revocations
+                .iter()
+                .any(|revocation| record_denies(revocation, member))
+        })
+        .map(|member| member.device_id.clone())
+        .collect();
+    let mut keep: std::collections::BTreeSet<_> = original
+        .members
+        .iter()
+        .filter(|member| !revoked.contains(&member.device_id))
+        .map(|member| member.device_id.clone())
+        .collect();
+    keep.extend(profile.trusted_servers.keys().cloned());
+    if let Ok(current) = profile.request.device_id_for(&original.network.id) {
+        keep.insert(current);
+    }
     loop {
-        let mut referenced = server_keys.clone();
-        if let Some(current) = &current {
-            referenced.insert(current.clone());
-        }
-        for member in &snapshot.members {
-            referenced.insert(member.signed_by.clone());
-            if let Some(approver) = &member.approved_by {
-                referenced.insert(approver.clone());
+        let mut progress = false;
+        let kept_members: Vec<_> = original
+            .members
+            .iter()
+            .filter(|member| keep.contains(&member.device_id))
+            .collect();
+        for member in kept_members {
+            for dependency in std::iter::once(&member.signed_by).chain(member.approved_by.iter()) {
+                if original
+                    .members
+                    .iter()
+                    .any(|other| &other.device_id == dependency)
+                    && keep.insert(dependency.clone())
+                {
+                    progress = true;
+                }
             }
         }
-        for revocation in &snapshot.revocations {
-            referenced.insert(revocation.signed_by.clone());
-            referenced.insert(revocation.by.clone());
-        }
-        for ack in &snapshot.acks {
-            referenced.insert(ack.server.clone());
-        }
-        let revoked: std::collections::BTreeSet<_> = snapshot
-            .members
+        let revocation_ids: std::collections::BTreeSet<_> = original
+            .revocations
             .iter()
-            .filter(|member| !referenced.contains(&member.device_id))
-            .filter(|member| {
-                snapshot.revocations.iter().any(|revocation| {
-                    revocation.target == member.device_id
-                        || revocation.wg_fingerprint == member.request.wg_public_key.fingerprint()
-                        || member
-                            .request
-                            .ssh_public_key
-                            .fingerprint()
-                            .is_ok_and(|fingerprint| revocation.ssh_fingerprint == fingerprint)
+            .filter(|revocation| {
+                original.members.iter().any(|member| {
+                    keep.contains(&member.device_id) && record_denies(revocation, member)
                 })
             })
-            .map(|member| member.device_id.clone())
-            .collect();
-        if revoked.is_empty() {
-            break;
-        }
-        snapshot
-            .members
-            .retain(|member| !revoked.contains(&member.device_id));
-        snapshot
-            .revocations
-            .retain(|revocation| !revoked.contains(&revocation.target));
-        let ids: std::collections::BTreeSet<_> = snapshot
-            .revocations
-            .iter()
             .map(|revocation| revocation.id.clone())
             .collect();
-        snapshot.acks.retain(|ack| ids.contains(&ack.revocation));
+        for revocation in original
+            .revocations
+            .iter()
+            .filter(|revocation| revocation_ids.contains(&revocation.id))
+        {
+            for dependency in [&revocation.signed_by, &revocation.by] {
+                if original
+                    .members
+                    .iter()
+                    .any(|member| &member.device_id == dependency)
+                    && keep.insert(dependency.clone())
+                {
+                    progress = true;
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
     }
-    if snapshot.members.len() < profile.snapshot.members.len() && snapshot.validate().is_ok() {
+    let mut snapshot = original.clone();
+    snapshot
+        .members
+        .retain(|member| keep.contains(&member.device_id));
+    let revocation_ids: std::collections::BTreeSet<_> = original
+        .revocations
+        .iter()
+        .filter(|revocation| {
+            original
+                .members
+                .iter()
+                .any(|member| keep.contains(&member.device_id) && record_denies(revocation, member))
+        })
+        .map(|revocation| revocation.id.clone())
+        .collect();
+    snapshot
+        .revocations
+        .retain(|revocation| revocation_ids.contains(&revocation.id));
+    snapshot
+        .acks
+        .retain(|ack| revocation_ids.contains(&ack.revocation) && keep.contains(&ack.server));
+    let trimmed = snapshot.members.len() < original.members.len()
+        || snapshot.revocations.len() < original.revocations.len()
+        || snapshot.acks.len() < original.acks.len();
+    if trimmed && snapshot.validate().is_ok() {
         profile.snapshot = snapshot;
     }
 }
