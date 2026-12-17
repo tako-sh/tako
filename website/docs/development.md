@@ -56,7 +56,7 @@ tako dev -- vite dev
 
 The command-line override wins over `dev` in `tako.toml`. Use `--` when the child command conflicts with a Tako subcommand such as `stop` or `list`, or when the child command starts with a flag.
 
-Rust apps use the built-in `cargo run` default. An explicit command can run an unknown runtime without a Tako preset, or choose another Cargo binary with `tako dev -- cargo run --bin my-app`. Tako still injects `HOST`, `PORT`, bootstrap data, and the fd-4 readiness pipe, so the app uses the same SDK entry point as in production. Set `dev` in `tako.toml` to make plain `tako dev` use a custom command.
+For Rust apps, `tako dev` runs `cargo run --bin <name>`. It uses `main` from `tako.toml` first, then the inferred Cargo target. If neither is available, it runs `cargo run`. An explicit command can run an unknown runtime without a Tako preset, or choose another Cargo binary with `tako dev -- cargo run --bin my-app`. Tako still injects `HOST`, `PORT`, bootstrap data, and the fd-4 readiness pipe, so the app uses the same SDK entry point as in production. Set `dev` in `tako.toml` to make plain `tako dev` use a custom command.
 
 The local dev proxy does not apply Tako's deployed-response Brotli/gzip compression, so browser debugging shows the app response body directly.
 

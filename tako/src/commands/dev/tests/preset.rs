@@ -31,7 +31,7 @@ fn rust_project_ignores_an_ancestor_bun_workspace() {
     let default = resolve_dev_run_command(
         &cfg,
         &crate::build::BuildPreset::default(),
-        "app",
+        "",
         BuildAdapter::Rust,
         false,
         &app,
@@ -39,6 +39,43 @@ fn rust_project_ignores_an_ancestor_bun_workspace() {
     )
     .unwrap();
     assert_eq!(default, vec!["cargo", "run"]);
+}
+
+#[test]
+fn rust_dev_uses_the_selected_binary_even_when_cargo_defaults_to_another() {
+    let temp = TempDir::new().unwrap();
+    let app = temp.path();
+    std::fs::create_dir_all(app.join("src/bin")).unwrap();
+    std::fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"users\"\nversion = \"0.1.0\"\ndefault-run = \"worker\"\n",
+    )
+    .unwrap();
+    for bin in ["worker", "server"] {
+        std::fs::write(app.join(format!("src/bin/{bin}.rs")), "fn main() {}").unwrap();
+    }
+    let mut cfg = TakoToml::default();
+    for (configured, expected) in [(None, "worker"), (Some("server"), "server")] {
+        cfg.main = configured.map(str::to_owned);
+        let main = crate::commands::deploy::resolve_deploy_main(
+            app,
+            BuildAdapter::Rust,
+            &cfg,
+            Some("app"),
+        )
+        .unwrap();
+        let command = resolve_dev_run_command(
+            &cfg,
+            &crate::build::BuildPreset::default(),
+            &main,
+            BuildAdapter::Rust,
+            false,
+            app,
+            None,
+        )
+        .unwrap();
+        assert_eq!(command, ["cargo", "run", "--bin", expected]);
+    }
 }
 
 #[test]

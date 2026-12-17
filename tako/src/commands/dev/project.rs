@@ -517,7 +517,7 @@ pub(super) fn resolve_dev_run_command(
     project_dir: &Path,
     command_override: Option<&[String]>,
 ) -> Result<Vec<String>, String> {
-    let abs_main = if Path::new(main).is_absolute() {
+    let dev_main = if runtime_adapter == BuildAdapter::Rust || Path::new(main).is_absolute() {
         main.to_string()
     } else {
         project_dir.join(main).to_string_lossy().to_string()
@@ -542,14 +542,19 @@ pub(super) fn resolve_dev_run_command(
     } else if !preset.dev.is_empty() {
         preset.dev.clone()
     } else {
-        return resolve_runtime_default_dev_command(runtime_adapter, project_dir, &abs_main);
+        let mut command =
+            resolve_runtime_default_dev_command(runtime_adapter, project_dir, &dev_main)?;
+        if runtime_adapter == BuildAdapter::Rust && !dev_main.is_empty() {
+            command.extend(["--bin".to_string(), dev_main]);
+        }
+        return Ok(command);
     };
 
     Ok(raw
         .iter()
         .map(|arg| {
             if arg == "{main}" {
-                abs_main.clone()
+                dev_main.clone()
             } else {
                 arg.clone()
             }
