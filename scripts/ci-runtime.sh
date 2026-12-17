@@ -12,9 +12,10 @@ test -x "$2"
 test -x "$4"
 . scripts/server-installer/50-dependencies.sh
 . scripts/server-installer/75-runtime.sh
-apt-get update -qq
-apt-get install -y --no-install-recommends iproute2 nftables
-install_oci_runtime
+install_pkgs() {
+  sh scripts/ci-apt.sh "$@"
+}
+install_oci_runtime iproute2 nftables
 verify_oci_subids
 install -d -m 0755 /usr/local/libexec/tako
 install -m 0755 "$4" /usr/local/bin/tako-run

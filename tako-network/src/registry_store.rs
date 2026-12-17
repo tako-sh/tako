@@ -970,6 +970,7 @@ mod tests {
             .collect();
         let mut local = snapshot.clone();
         local.acks = acks;
+        normalize_registry_order(&mut local);
         assert!(validate_registry(&local, &local.network).is_ok());
         let merged = merge_registry(
             &local,
@@ -982,7 +983,7 @@ mod tests {
         )
         .unwrap();
         assert!(merged.revocations.contains(&revocation));
-        assert_eq!(merged.members, snapshot.members);
+        assert_eq!(merged.members, local.members);
         assert!(merged.acks.len() < local.acks.len());
         assert!(validate_registry(&merged, &merged.network).is_ok());
     }

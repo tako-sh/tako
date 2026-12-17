@@ -40,8 +40,7 @@ jobs:
 
       - name: Build the server helpers
         run: |
-          sudo apt-get -o Acquire::Retries=5 update -qq
-          sudo apt-get install -y --no-install-recommends libseccomp-dev
+          sudo sh scripts/ci-apt.sh libseccomp-dev
           cargo build --locked --manifest-path tako-run/Cargo.toml
           cargo build --locked -p tako-network-helper
           mkdir -p .fixture-bin
@@ -171,8 +170,7 @@ jobs:
       - name: Install NASM
         run: |
           if ! command -v nasm >/dev/null; then
-            sudo apt-get -o Acquire::Retries=5 update
-            sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends nasm
+            sudo sh scripts/ci-apt.sh nasm
           fi
 
       - name: Check formatting
@@ -213,8 +211,7 @@ jobs:
       - name: Run container and Compose integration tests
         run: |
           set -euo pipefail
-          sudo apt-get -o Acquire::Retries=5 update -qq
-          sudo apt-get install -y --no-install-recommends libseccomp-dev
+          sudo sh scripts/ci-apt.sh libseccomp-dev
           cargo build --manifest-path tako-run/Cargo.toml --locked --release
           cargo build --locked -p tako-server --bin tako-server
           export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"

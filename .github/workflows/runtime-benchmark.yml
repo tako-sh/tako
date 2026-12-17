@@ -7,6 +7,7 @@ on:
       - benchmarks/runtime/**
       - tako-run/**
       - scripts/ci-runtime.sh
+      - scripts/ci-apt.sh
       - scripts/build-tako-run.sh
       - scripts/server-installer/75-runtime.sh
       - tako-oci/src/**
@@ -56,8 +57,7 @@ jobs:
       - name: Build the service and runtime
         run: |
           set -euo pipefail
-          sudo apt-get -o Acquire::Retries=5 update -qq
-          sudo apt-get install -y --no-install-recommends nasm libseccomp-dev z3 gperf
+          sudo sh scripts/ci-apt.sh nasm libseccomp-dev z3 gperf
           cargo test --manifest-path tako-run/Cargo.toml --release --locked --all-features
           sh scripts/build-tako-run.sh --message-format=json | bun tako-run/filter_equivalence.ts
           if [[ '${{ matrix.profile }}' == release ]]; then
@@ -164,8 +164,7 @@ jobs:
         working-directory: tako-run
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y libseccomp-dev z3
+          sudo sh ../scripts/ci-apt.sh libseccomp-dev z3
           cargo fmt --check
           rustfmt --edition 2024 --check ../benchmarks/runtime/launcher/probe.rs
           cargo test --release --locked --all-features
