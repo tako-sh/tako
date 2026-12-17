@@ -391,16 +391,12 @@ fn replies_fit_the_frame_with_escape_heavy_errors_and_long_names() {
     let running = run(db, "parked");
     assert_eq!(running.name.len(), 256);
     assert_eq!(running.worker_id.unwrap().len(), 256);
-    db.wait_for_event(
-        "parked",
-        &claimed.worker_id,
-        &control(4096),
-        &control(4096),
-        None,
-    )
-    .unwrap();
+    // Event names forbid control characters. Backslashes still need JSON escaping.
+    let event = "\\".repeat(WORKFLOW_EVENT_NAME_MAX_BYTES);
+    db.wait_for_event("parked", &claimed.worker_id, &control(4096), &event, None)
+        .unwrap();
     let parked = run(db, "parked");
     assert_eq!(parked.waits.len(), 1);
     assert_eq!(parked.waits[0].step_name.len(), 256);
-    assert_eq!(parked.waits[0].event_name.len(), 256);
+    assert_eq!(parked.waits[0].event_name, event);
 }
