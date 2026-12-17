@@ -16,6 +16,7 @@ fn read_manifest(app: &Path) -> Result<toml::Value, String> {
 
 fn package_bins(manifest: &toml::Value, package_dir: &Path) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
+    let mut explicit_paths = BTreeSet::new();
     for bin in manifest
         .get("bin")
         .and_then(toml::Value::as_array)
@@ -26,6 +27,9 @@ fn package_bins(manifest: &toml::Value, package_dir: &Path) -> BTreeSet<String> 
             let name = name.trim();
             if !name.is_empty() {
                 names.insert(name.to_owned());
+                if let Some(path) = bin.get("path").and_then(toml::Value::as_str) {
+                    explicit_paths.insert(package_dir.join(path));
+                }
             }
         }
     }
@@ -35,7 +39,9 @@ fn package_bins(manifest: &toml::Value, package_dir: &Path) -> BTreeSet<String> 
         .and_then(toml::Value::as_bool)
         != Some(false)
     {
-        if package_dir.join("src/main.rs").is_file()
+        // An explicit target can rename an otherwise auto-discovered source.
+        let implicit = |path: &Path| path.is_file() && !explicit_paths.contains(path);
+        if implicit(&package_dir.join("src/main.rs"))
             && let Some(name) = package
                 .and_then(|package| package.get("name"))
                 .and_then(toml::Value::as_str)
@@ -45,11 +51,11 @@ fn package_bins(manifest: &toml::Value, package_dir: &Path) -> BTreeSet<String> 
         if let Ok(entries) = fs::read_dir(package_dir.join("src/bin")) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().is_some_and(|ext| ext == "rs") {
+                if path.extension().is_some_and(|ext| ext == "rs") && implicit(&path) {
                     if let Some(stem) = path.file_stem() {
                         names.insert(stem.to_string_lossy().into_owned());
                     }
-                } else if path.is_dir() && path.join("main.rs").is_file() {
+                } else if path.is_dir() && implicit(&path.join("main.rs")) {
                     names.insert(entry.file_name().to_string_lossy().into_owned());
                 }
             }

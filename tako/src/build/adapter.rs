@@ -460,6 +460,30 @@ mod tests {
     }
 
     #[test]
+    fn rust_explicit_bins_can_rename_discovered_sources() {
+        for source in ["src/main.rs", "src/bin/api.rs", "src/bin/api/main.rs"] {
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join(source);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "fn main() {}\n").unwrap();
+            std::fs::write(
+                temp.path().join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"users\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"server\"\npath = \"./{source}\"\n"
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                BuildAdapter::Rust
+                    .infer_main_entrypoint(temp.path())
+                    .as_deref(),
+                Some("server"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn rust_prefers_default_run_and_leaves_ambiguous_targets_unset() {
         let temp = TempDir::new().unwrap();
         std::fs::create_dir_all(temp.path().join("src/bin")).unwrap();
