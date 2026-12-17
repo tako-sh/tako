@@ -248,9 +248,12 @@ impl Replication {
                     }
                     cache.digest = Some(digest);
                 }
-                Ok(ReplicaReply::Denied { revocations }) => {
+                Ok(ReplicaReply::Denied {
+                    revocations,
+                    members,
+                }) => {
                     cache.lease = None;
-                    if let Err(error) = runtime.merge_replica_denials(revocations) {
+                    if let Err(error) = runtime.merge_replica_denials(revocations, members) {
                         if error.journal_needs_reopen() {
                             return Err(error.into());
                         }

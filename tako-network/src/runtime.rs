@@ -161,14 +161,32 @@ impl ServerRuntime<RedbStore> {
         self.store.merge_replica_shared(&incoming.shared)
     }
 
-    pub fn merge_replica_denials(&mut self, revocations: Vec<Revocation>) -> RuntimeResult<()> {
+    pub fn merge_replica_denials(
+        &mut self,
+        revocations: Vec<Revocation>,
+        members: Vec<Member>,
+    ) -> RuntimeResult<()> {
         let local = self.store.snapshot()?;
+        let mut merged_members = local.members;
+        for member in members {
+            if let Some(existing) = merged_members
+                .iter()
+                .find(|existing| existing.device_id == member.device_id)
+            {
+                if existing != &member {
+                    return Err(RuntimeError::Conflict("member"));
+                }
+            } else {
+                merged_members.push(member);
+            }
+        }
         let incoming = RegistrySnapshot {
             network: self.config.network.clone(),
-            members: local.members,
-            revocations,
+            members: merged_members,
+            revocations: revocations.clone(),
             acks: Vec::new(),
         };
+        incoming.validate()?;
         let member = incoming
             .members
             .iter()
@@ -182,7 +200,15 @@ impl ServerRuntime<RedbStore> {
         self.merge_replica(ReplicaSnapshot {
             registry: incoming,
             shared: crate::shared::SharedSnapshot::empty(self.config.network.id.clone()),
-        })
+        })?;
+        let applied = self.store.snapshot()?;
+        if !revocations
+            .iter()
+            .all(|revocation| applied.revocations.contains(revocation))
+        {
+            return Err(RuntimeError::Invalid("peer denial not applied"));
+        }
+        Ok(())
     }
 }
 
@@ -388,7 +414,11 @@ impl<S: RegistryStore> ServerRuntime<S> {
             let revocations = snapshot.approval_denials(member, now)?;
             if !revocations.is_empty() {
                 self.consume_nonce(&signed, now)?;
-                return Ok(RpcResponse::Replica(ReplicaReply::Denied { revocations }));
+                let members = denial_members(&snapshot, &revocations);
+                return Ok(RpcResponse::Replica(ReplicaReply::Denied {
+                    revocations,
+                    members,
+                }));
             }
         }
         let defer_nonce = matches!(&signed.request, RpcRequest::ClaimInvitation(_));
@@ -1202,6 +1232,39 @@ impl<S: RegistryStore> ServerRuntime<S> {
     }
 }
 
+fn denial_members(snapshot: &RegistrySnapshot, revocations: &[Revocation]) -> Vec<Member> {
+    let by_id: BTreeMap<DeviceId, &Member> = snapshot
+        .members
+        .iter()
+        .map(|member| (member.device_id.clone(), member))
+        .collect();
+    let mut needed = std::collections::BTreeSet::new();
+    let mut pending: Vec<&DeviceId> = revocations
+        .iter()
+        .flat_map(|revocation| [&revocation.signed_by, &revocation.by])
+        .collect();
+    while let Some(id) = pending.pop() {
+        if !needed.insert(id.clone()) {
+            continue;
+        }
+        let Some(member) = by_id.get(id) else {
+            continue;
+        };
+        if &member.signed_by != id {
+            pending.push(&member.signed_by);
+        }
+        if let Some(approver) = &member.approved_by {
+            pending.push(approver);
+        }
+    }
+    snapshot
+        .members
+        .iter()
+        .filter(|member| needed.contains(&member.device_id))
+        .cloned()
+        .collect()
+}
+
 fn observe_records(
     txn: &redb::WriteTransaction,
     incoming: RegistrySnapshot,
@@ -1841,13 +1904,17 @@ mod tests {
             request,
         )
         .unwrap();
-        let RpcResponse::Replica(ReplicaReply::Denied { revocations }) =
-            source.handle(signed, "POST", path, 14).unwrap()
+        let RpcResponse::Replica(ReplicaReply::Denied {
+            revocations,
+            members,
+        }) = source.handle(signed, "POST", path, 14).unwrap()
         else {
             panic!("expected only the returning server's denial");
         };
         assert_eq!(revocations, vec![denial]);
-        returning.merge_replica_denials(revocations).unwrap();
+        returning
+            .merge_replica_denials(revocations, members)
+            .unwrap();
         drop(returning);
         let after = open(true).snapshot().unwrap();
         assert!(!after.effective_members(14).unwrap().contains_key(&peer));

@@ -264,8 +264,10 @@ impl RegistryStore for RedbStore {
                 Ok(_) => return Err(RuntimeError::Conflict("member")),
                 Err(index) => snapshot.members.insert(index, member.clone()),
             }
+            let mut without_acks = snapshot.clone();
+            without_acks.acks.clear();
             if snapshot.members.len() + snapshot.revocations.len() + 1 > MAX_ADMISSION_ROWS
-                || bounded_json_size(snapshot)? > MAX_ADMISSION_BYTES
+                || bounded_json_size(&without_acks)? > MAX_ADMISSION_BYTES
             {
                 return Err(RuntimeError::Capacity("registry admissions"));
             }
