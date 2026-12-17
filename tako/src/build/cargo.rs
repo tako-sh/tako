@@ -4,8 +4,22 @@ use std::path::{Path, PathBuf};
 
 /// Resolve the single Cargo binary target for init/deploy inference.
 pub(crate) fn inferred_binary(app: &Path) -> Option<String> {
-    let manifest = read_manifest(app).ok()?;
-    resolve_default_binary(&manifest, app).ok().flatten()
+    inferred_binary_in(app, app)
+}
+
+/// Resolve a binary from a build directory whose Cargo manifest may live in an
+/// ancestor inside `root`.
+pub(crate) fn inferred_binary_in(root: &Path, app: &Path) -> Option<String> {
+    let dir = manifest_dir(root, app)?;
+    let manifest = read_manifest(&dir).ok()?;
+    resolve_default_binary(&manifest, &dir).ok().flatten()
+}
+
+fn manifest_dir(root: &Path, app: &Path) -> Option<PathBuf> {
+    app.ancestors()
+        .take_while(|path| path.starts_with(root))
+        .find(|path| path.join("Cargo.toml").is_file())
+        .map(Path::to_path_buf)
 }
 
 fn read_manifest(app: &Path) -> Result<toml::Value, String> {
@@ -257,11 +271,13 @@ pub(crate) fn binary(context: &Path, app: &Path, main: &str) -> Result<String, S
             "Rust images require a committed Cargo.lock in the package or workspace".into(),
         );
     }
-    let manifest = read_manifest(app)?;
+    let dir = manifest_dir(context, app)
+        .ok_or_else(|| format!("Read Cargo.toml: no Cargo.toml found for {}", app.display()))?;
+    let manifest = read_manifest(&dir)?;
     let name = if !main.is_empty() {
         main.to_owned()
     } else {
-        resolve_default_binary(&manifest, app)?.ok_or_else(|| {
+        resolve_default_binary(&manifest, &dir)?.ok_or_else(|| {
             "Set main to the Cargo binary name for this workspace or multi-binary package"
                 .to_string()
         })?

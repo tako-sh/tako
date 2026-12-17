@@ -78,6 +78,18 @@ impl BuildAdapter {
         let def = self.runtime_def()?;
         infer_main_entrypoint_from_def(&def, project_dir)
     }
+
+    pub fn infer_main_entrypoint_for(
+        self,
+        project_dir: &Path,
+        config: &crate::config::TakoToml,
+    ) -> Option<String> {
+        if self == BuildAdapter::Rust {
+            let app = crate::build::schemas::native_root(project_dir, config);
+            return crate::build::cargo::inferred_binary_in(project_dir, &app);
+        }
+        self.infer_main_entrypoint(project_dir)
+    }
 }
 
 /// Infer the main entrypoint for a project using the runtime definition.
@@ -573,6 +585,27 @@ mod tests {
         .unwrap();
         assert_eq!(
             BuildAdapter::Rust.infer_main_entrypoint(selected.path()),
+            Some("api".to_string())
+        );
+    }
+
+    #[test]
+    fn rust_infers_from_configured_build_cwd() {
+        let temp = TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join("services/api/src")).unwrap();
+        std::fs::write(
+            temp.path().join("services/api/Cargo.toml"),
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("services/api/src/main.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        let config = crate::config::TakoToml::parse("[build]\ncwd = 'services/api'").unwrap();
+        assert_eq!(
+            BuildAdapter::Rust.infer_main_entrypoint_for(temp.path(), &config),
             Some("api".to_string())
         );
     }

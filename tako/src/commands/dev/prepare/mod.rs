@@ -108,7 +108,7 @@ pub(super) async fn prepare(
             // The image's fallback name ("app") is not a Cargo target. Let
             // Cargo handle discovery when we cannot infer a single binary.
             runtime_adapter
-                .infer_main_entrypoint(&eff_app_dir)
+                .infer_main_entrypoint_for(&eff_app_dir, &cfg)
                 .unwrap_or_default()
         } else {
             crate::commands::deploy::resolve_deploy_main(

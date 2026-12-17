@@ -74,6 +74,7 @@ pub(super) fn prompt_interactive_config(
         .unwrap_or_default();
 
     let mut is_custom = selected_preset.is_none();
+    let detection_config = existing.clone().unwrap_or_default();
 
     if existing.is_some() {
         if !app_name.is_empty() {
@@ -168,6 +169,9 @@ pub(super) fn prompt_interactive_config(
                     default_index,
                 ) {
                     Ok(a) => {
+                        if a != adapter {
+                            main_entry = None;
+                        }
                         adapter = a;
                         let js_runtime = adapter.preset_group() == PresetGroup::Js;
                         wizard.set_visible("App root", js_runtime);
@@ -294,7 +298,7 @@ pub(super) fn prompt_interactive_config(
                 {
                     None
                 } else {
-                    adapter.infer_main_entrypoint(project_dir)
+                    adapter.infer_main_entrypoint_for(project_dir, &detection_config)
                 };
                 let same_runtime = existing
                     .as_ref()
@@ -337,10 +341,19 @@ pub(super) fn prompt_interactive_config(
                 }
             }
             4 => {
+                let same_runtime = existing
+                    .as_ref()
+                    .and_then(|config| config.runtime.as_deref())
+                    .and_then(BuildAdapter::from_id)
+                    == Some(adapter);
                 let default_main = main_entry
                     .clone()
-                    .or_else(|| existing.as_ref().and_then(|c| c.main.clone()))
-                    .or_else(|| adapter.infer_main_entrypoint(project_dir))
+                    .or_else(|| {
+                        same_runtime
+                            .then(|| existing.as_ref().and_then(|c| c.main.clone()))
+                            .flatten()
+                    })
+                    .or_else(|| adapter.infer_main_entrypoint_for(project_dir, &detection_config))
                     .or_else(|| {
                         (adapter != BuildAdapter::Rust)
                             .then(|| infer_default_main_entrypoint(project_dir, adapter))

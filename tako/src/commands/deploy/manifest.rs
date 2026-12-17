@@ -173,7 +173,7 @@ pub(crate) fn resolve_deploy_main(
     }
 
     // Try runtime entrypoint inference (candidate files like index.ts)
-    if let Some(inferred) = runtime_adapter.infer_main_entrypoint(project_dir) {
+    if let Some(inferred) = runtime_adapter.infer_main_entrypoint_for(project_dir, tako_config) {
         return Ok(inferred);
     }
 

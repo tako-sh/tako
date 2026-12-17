@@ -21,8 +21,10 @@ pub(super) fn run_non_interactive(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let nextjs = adapter == BuildAdapter::Node && super::has_next_config(project_dir);
     let preset_dm = preset_default_main(adapter.default_preset(), adapter, &[]);
+    let default_config = TakoToml::default();
+    let inference_config = existing.unwrap_or(&default_config);
 
-    let inferred_main = adapter.infer_main_entrypoint(project_dir);
+    let inferred_main = adapter.infer_main_entrypoint_for(project_dir, inference_config);
     let main = if adapter == BuildAdapter::Unknown || nextjs {
         None
     } else if adapter == BuildAdapter::Rust {
@@ -35,7 +37,7 @@ pub(super) fn run_non_interactive(
             Some(inferred)
         } else {
             return Err(
-                "Cannot infer a single Cargo binary target. Set main in tako.toml to the Cargo binary name (or add default-run) and rerun tako init."
+                "Cannot infer a single Cargo binary target. Set main = \"<cargo-binary>\" in tako.toml (create it if needed) or add default-run to Cargo.toml."
                     .into(),
             );
         }
