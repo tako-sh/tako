@@ -414,6 +414,11 @@ fn detect_js_app_root_recognizes_store_only_projects() {
 }
 
 #[test]
+fn rust_preset_default_main_is_not_a_resolved_entrypoint() {
+    assert_eq!(preset_default_main("rust", BuildAdapter::Rust, &[]), None);
+}
+
+#[test]
 fn embedded_bun_preset_default_main_is_set() {
     assert_eq!(
         preset_default_main("bun", BuildAdapter::Bun, &[]),

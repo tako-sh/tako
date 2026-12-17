@@ -77,6 +77,9 @@ pub(super) fn preset_default_main(
     group_presets: &[PresetDefinition],
 ) -> Option<String> {
     if preset_ref == adapter.default_preset() {
+        if adapter == BuildAdapter::Rust {
+            return None;
+        }
         return adapter.runtime_def().and_then(|def| def.preset.main);
     }
     group_presets

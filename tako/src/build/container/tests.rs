@@ -58,6 +58,28 @@ fn cargo_recipe_uses_the_single_binary_target_when_main_is_omitted() {
 }
 
 #[test]
+fn cargo_recipe_uses_build_cwd_for_manifest_and_lockfile() {
+    let root = TempDir::new().unwrap();
+    let app = root.path();
+    fs::write(app.join("Cargo.lock"), "").unwrap();
+    fs::create_dir_all(app.join("services/api/src")).unwrap();
+    fs::write(
+        app.join("services/api/Cargo.toml"),
+        "[package]\nname = 'api'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    fs::write(app.join("services/api/src/main.rs"), "fn main() {}\n").unwrap();
+    let config = TakoToml::parse("[build]\ncwd = 'services/api'").unwrap();
+    let dockerfile = recipe(BuildAdapter::Rust, "")
+        .render(app, Path::new(""), &config)
+        .unwrap();
+    let build = dockerfile.find(r#""--bin","api""#).unwrap();
+    let cwd = dockerfile.find("WORKDIR /app/services/api").unwrap();
+    assert!(cwd < build);
+    assert!(dockerfile[build..].contains("WORKDIR /app\n"));
+}
+
+#[test]
 fn go_builds_http_and_worker_in_linux_and_copies_assets_and_selected_files() {
     let root = TempDir::new().unwrap();
     fs::create_dir_all(root.path().join("cmd/worker")).unwrap();

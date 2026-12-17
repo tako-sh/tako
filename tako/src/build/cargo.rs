@@ -95,6 +95,15 @@ fn workspace_member_dirs(root: &Path, manifest: &toml::Value) -> Result<Vec<Path
         .filter(|values| !values.is_empty());
     let patterns =
         default_members.or_else(|| workspace.get("members").and_then(toml::Value::as_array));
+    let excludes: Vec<&str> = workspace
+        .get("exclude")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+        .collect();
     let mut dirs = Vec::new();
     for pattern in patterns.into_iter().flatten() {
         let Some(pattern) = pattern.as_str() else {
@@ -104,7 +113,13 @@ fn workspace_member_dirs(root: &Path, manifest: &toml::Value) -> Result<Vec<Path
             continue;
         }
         for dir in expand_member_pattern(root, pattern.trim()) {
-            if dir.join("Cargo.toml").is_file() && !dirs.contains(&dir) {
+            let relative = dir.strip_prefix(root).unwrap_or(&dir);
+            if dir.join("Cargo.toml").is_file()
+                && !dirs.contains(&dir)
+                && !excludes
+                    .iter()
+                    .any(|pattern| path_matches_pattern(relative, pattern))
+            {
                 dirs.push(dir);
             }
         }
@@ -135,11 +150,18 @@ fn resolve_workspace_binary(root: &Path, manifest: &toml::Value) -> Result<Optio
 }
 
 fn resolve_default_binary(manifest: &toml::Value, app: &Path) -> Result<Option<String>, String> {
+    let workspace_selected = manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("default-members"))
+        .and_then(toml::Value::as_array)
+        .is_some_and(|values| !values.is_empty());
+    if manifest.get("workspace").is_some()
+        && (workspace_selected || manifest.get("package").is_none())
+    {
+        return resolve_workspace_binary(app, manifest);
+    }
     if manifest.get("package").is_some() {
         return resolve_package_binary(manifest, app);
-    }
-    if manifest.get("workspace").is_some() {
-        return resolve_workspace_binary(app, manifest);
     }
     Ok(None)
 }
@@ -185,6 +207,37 @@ fn wildcard_match(pattern: &str, value: &str) -> bool {
         }
     }
     go(pattern.as_bytes(), value.as_bytes())
+}
+
+fn path_matches_pattern(relative: &Path, pattern: &str) -> bool {
+    fn go(pattern: &[&str], relative: &[&str]) -> bool {
+        if pattern.is_empty() {
+            return relative.is_empty();
+        }
+        if pattern[0] == "**" {
+            return go(&pattern[1..], relative)
+                || (!relative.is_empty() && go(pattern, &relative[1..]));
+        }
+        !relative.is_empty()
+            && wildcard_match(pattern[0], relative[0])
+            && go(&pattern[1..], &relative[1..])
+    }
+    let relative: Vec<&str> = relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect();
+    let pattern = pattern
+        .strip_prefix("./")
+        .unwrap_or(pattern)
+        .trim_end_matches('/');
+    let pattern: Vec<&str> = pattern
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    go(&pattern, &relative)
 }
 
 /// Resolve the Cargo binary target used by generated images.

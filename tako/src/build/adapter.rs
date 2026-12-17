@@ -504,6 +504,56 @@ mod tests {
     }
 
     #[test]
+    fn rust_workspace_honors_exclude_and_default_members() {
+        let temp = TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join("crates/api/src")).unwrap();
+        std::fs::create_dir_all(temp.path().join("crates/legacy/src")).unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/legacy\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        for name in ["api", "legacy"] {
+            std::fs::write(
+                temp.path().join("crates").join(name).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                temp.path().join("crates").join(name).join("src/main.rs"),
+                "fn main() {}\n",
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            BuildAdapter::Rust.infer_main_entrypoint(temp.path()),
+            Some("api".to_string())
+        );
+
+        let selected = TempDir::new().unwrap();
+        std::fs::create_dir_all(selected.path().join("apps/api/src")).unwrap();
+        std::fs::write(
+            selected.path().join("Cargo.toml"),
+            "[package]\nname = \"root-lib\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"apps/*\"]\ndefault-members = [\"apps/api\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            selected.path().join("apps/api/Cargo.toml"),
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            selected.path().join("apps/api/src/main.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            BuildAdapter::Rust.infer_main_entrypoint(selected.path()),
+            Some("api".to_string())
+        );
+    }
+
+    #[test]
     fn detect_build_adapter_uses_go_mod_for_go() {
         let temp = TempDir::new().unwrap();
         std::fs::write(temp.path().join("go.mod"), "module example.com/app").unwrap();

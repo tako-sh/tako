@@ -296,6 +296,11 @@ pub(super) fn prompt_interactive_config(
                 } else {
                     adapter.infer_main_entrypoint(project_dir)
                 };
+                let same_runtime = existing
+                    .as_ref()
+                    .and_then(|config| config.runtime.as_deref())
+                    .and_then(BuildAdapter::from_id)
+                    == Some(adapter);
 
                 push_history_if_interactive(&mut step_history, 3, prompted_for_preset);
 
@@ -305,17 +310,21 @@ pub(super) fn prompt_interactive_config(
                     wizard.set_visible("Exclude", true);
                     step = 4;
                 } else if let Some(ref inferred) = inferred_main {
-                    main_entry = if preset_dm.as_deref() == Some(inferred.as_str()) {
-                        None
-                    } else {
-                        Some(inferred.clone())
-                    };
+                    if !(same_runtime && main_entry.is_some()) {
+                        main_entry = if preset_dm.as_deref() == Some(inferred.as_str()) {
+                            None
+                        } else {
+                            Some(inferred.clone())
+                        };
+                    }
                     wizard.set_visible("Entrypoint", false);
                     wizard.set_visible("Assets", false);
                     wizard.set_visible("Exclude", false);
                     step = 7;
                 } else if preset_dm.is_some() {
-                    main_entry = None;
+                    if !same_runtime || main_entry.is_none() {
+                        main_entry = None;
+                    }
                     wizard.set_visible("Entrypoint", false);
                     wizard.set_visible("Assets", false);
                     wizard.set_visible("Exclude", false);
@@ -332,8 +341,16 @@ pub(super) fn prompt_interactive_config(
                     .clone()
                     .or_else(|| existing.as_ref().and_then(|c| c.main.clone()))
                     .or_else(|| adapter.infer_main_entrypoint(project_dir))
-                    .unwrap_or_else(|| infer_default_main_entrypoint(project_dir, adapter));
-                match wizard.input("Entrypoint", Some(&default_main), None) {
+                    .or_else(|| {
+                        (adapter != BuildAdapter::Rust)
+                            .then(|| infer_default_main_entrypoint(project_dir, adapter))
+                    });
+                let info = if adapter == BuildAdapter::Rust && default_main.is_none() {
+                    Some("Cargo binary name from Cargo.toml (required for multi-binary projects)")
+                } else {
+                    None
+                };
+                match wizard.input("Entrypoint", default_main.as_deref(), info) {
                     Ok(v) => {
                         main_entry = Some(v);
                         step_history.push(4);

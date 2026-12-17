@@ -53,6 +53,52 @@ fn init_uses_the_canonical_rust_exporter_resolution_for_mixed_projects() {
 }
 
 #[test]
+fn init_rejects_ambiguous_rust_targets_without_existing_main() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    std::fs::create_dir_all(root.join("src/bin")).unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(root.join("src/bin/admin.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"users\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let adapter = init_adapter(root, None).unwrap();
+    let error = run_non_interactive(root, &root.join("tako.toml"), adapter, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Cannot infer a single Cargo binary target"),
+        "{error}"
+    );
+    assert!(!root.join("tako.toml").exists());
+}
+
+#[test]
+fn init_preserves_existing_rust_main_for_ambiguous_targets() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    std::fs::create_dir_all(root.join("src/bin")).unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(root.join("src/bin/admin.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"users\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let existing = TakoToml {
+        runtime: Some("rust".to_string()),
+        main: Some("admin".to_string()),
+        ..Default::default()
+    };
+    let config_path = root.join("tako.toml");
+    run_non_interactive(root, &config_path, BuildAdapter::Rust, Some(&existing)).unwrap();
+    let config = TakoToml::load_from_file(&config_path).unwrap();
+    assert_eq!(config.main.as_deref(), Some("admin"));
+}
+
+#[test]
 fn init_defaults_empty_project_to_bun() {
     let project = tempfile::tempdir().unwrap();
     assert_eq!(
