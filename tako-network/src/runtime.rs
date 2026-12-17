@@ -27,7 +27,8 @@ use crate::{
     },
     registry_store::{
         MAX_RECORD_BYTES, MAX_REGISTRY_BYTES, MAX_REGISTRY_ROWS, RedbStore, RegistryStore,
-        ReplicaSnapshot, bound_projection, bounded_json_size,
+        ReplicaSnapshot, bound_projection, bounded_json_size, extend_registry,
+        normalize_registry_order,
     },
 };
 
@@ -1215,7 +1216,6 @@ fn observe_records(
         acks: incoming_acks,
         ..
     } = incoming;
-    let mut changed = false;
     let mut observed = txn.open_table(OBSERVED_RECORDS)?;
     let mut members = Vec::new();
     let mut revocations = Vec::new();
@@ -1256,155 +1256,52 @@ fn observe_records(
         acks: Vec::new(),
     };
     if validate_snapshot(&accepted, network).is_err() {
-        accepted = sanitize_snapshot(accepted, network);
-        bytes = bounded_json_size(&accepted)?;
-        count = accepted.members.len() + accepted.revocations.len();
+        let members = std::mem::take(&mut accepted.members);
+        let revocations = std::mem::take(&mut accepted.revocations);
+        extend_registry(&mut accepted, members, revocations)?;
     }
+
+    // The first durable payload owns its ID, even if it had to be quarantined.
     let mut pending_members = Vec::new();
     for member in incoming_members {
-        let id = member.device_id.to_string();
-        let payload = serde_json::to_string(&member)?;
-        match observed.get(("member", id.as_str()))? {
-            Some(previous) if previous.value() == payload => continue,
-            // Keep the first durable record; quarantine the conflicting delivery.
-            Some(_) => continue,
-            None => pending_members.push((id, payload, member)),
+        if observed
+            .get(("member", member.device_id.to_string().as_str()))?
+            .is_none()
+        {
+            pending_members.push(member);
         }
     }
     let mut pending_revocations = Vec::new();
     for revocation in incoming_revocations {
-        let id = revocation.id.to_string();
-        let payload = serde_json::to_string(&revocation)?;
-        match observed.get(("revocation", id.as_str()))? {
-            Some(previous) if previous.value() == payload => continue,
-            Some(_) => continue,
-            None => pending_revocations.push((id, payload, revocation)),
+        if observed
+            .get(("revocation", revocation.id.to_string().as_str()))?
+            .is_none()
+        {
+            pending_revocations.push(revocation);
         }
     }
-    loop {
-        let mut progress = false;
-        let mut retry_members = Vec::new();
-        for (id, payload, member) in pending_members {
-            if count >= MAX_REGISTRY_ROWS
-                || bytes
-                    .checked_add(payload.len())
-                    .is_none_or(|next| next > MAX_REGISTRY_BYTES)
-            {
-                continue;
-            }
-            let mut candidate = accepted.clone();
-            candidate.members.push(member.clone());
-            if validate_snapshot(&candidate, network).is_err() {
-                retry_members.push((id, payload, member));
-                continue;
-            }
-            observed.insert(("member", id.as_str()), payload.as_str())?;
-            accepted = candidate;
-            bytes += payload.len();
-            count += 1;
-            changed = true;
-            progress = true;
-        }
-        pending_members = retry_members;
-        let mut retry_revocations = Vec::new();
-        for (id, payload, revocation) in pending_revocations {
-            if count >= MAX_REGISTRY_ROWS
-                || bytes
-                    .checked_add(payload.len())
-                    .is_none_or(|next| next > MAX_REGISTRY_BYTES)
-            {
-                continue;
-            }
-            let mut candidate = accepted.clone();
-            candidate.revocations.push(revocation.clone());
-            if validate_snapshot(&candidate, network).is_err() {
-                retry_revocations.push((id, payload, revocation));
-                continue;
-            }
-            observed.insert(("revocation", id.as_str()), payload.as_str())?;
-            accepted = candidate;
-            bytes += payload.len();
-            count += 1;
-            changed = true;
-            progress = true;
-        }
-        pending_revocations = retry_revocations;
-        if !progress {
-            break;
-        }
+    let old_members = accepted.members.len();
+    let old_revocations = accepted.revocations.len();
+    extend_registry(&mut accepted, pending_members, pending_revocations)?;
+    let changed =
+        old_members != accepted.members.len() || old_revocations != accepted.revocations.len();
+    for member in &accepted.members[old_members..] {
+        let id = member.device_id.to_string();
+        observed.insert(
+            ("member", id.as_str()),
+            serde_json::to_string(member)?.as_str(),
+        )?;
+    }
+    for revocation in &accepted.revocations[old_revocations..] {
+        let id = revocation.id.to_string();
+        observed.insert(
+            ("revocation", id.as_str()),
+            serde_json::to_string(revocation)?.as_str(),
+        )?;
     }
     accepted.acks = incoming_acks;
-    accepted
-        .members
-        .sort_by(|left, right| left.device_id.cmp(&right.device_id));
-    accepted
-        .revocations
-        .sort_by(|left, right| left.id.cmp(&right.id));
-    accepted.acks.sort_by(|left, right| {
-        (&left.revocation, &left.server).cmp(&(&right.revocation, &right.server))
-    });
+    normalize_registry_order(&mut accepted);
     Ok((changed, accepted))
-}
-
-fn sanitize_snapshot(snapshot: RegistrySnapshot, network: &NetworkDescriptor) -> RegistrySnapshot {
-    let RegistrySnapshot {
-        members,
-        revocations,
-        ..
-    } = snapshot;
-    let mut accepted = RegistrySnapshot {
-        network: network.clone(),
-        members: Vec::new(),
-        revocations: Vec::new(),
-        acks: Vec::new(),
-    };
-    let mut pending_members = members;
-    let mut pending_revocations = revocations;
-    loop {
-        let mut progress = false;
-        let mut retry_members = Vec::new();
-        for member in pending_members {
-            if accepted
-                .members
-                .iter()
-                .any(|existing| existing.device_id == member.device_id)
-            {
-                continue;
-            }
-            let mut candidate = accepted.clone();
-            candidate.members.push(member.clone());
-            if validate_snapshot(&candidate, network).is_ok() {
-                accepted = candidate;
-                progress = true;
-            } else {
-                retry_members.push(member);
-            }
-        }
-        pending_members = retry_members;
-        let mut retry_revocations = Vec::new();
-        for revocation in pending_revocations {
-            if accepted
-                .revocations
-                .iter()
-                .any(|existing| existing.id == revocation.id)
-            {
-                continue;
-            }
-            let mut candidate = accepted.clone();
-            candidate.revocations.push(revocation.clone());
-            if validate_snapshot(&candidate, network).is_ok() {
-                accepted = candidate;
-                progress = true;
-            } else {
-                retry_revocations.push(revocation);
-            }
-        }
-        pending_revocations = retry_revocations;
-        if !progress {
-            break;
-        }
-    }
-    accepted
 }
 
 /// Bound persisted times before comparing them with signed request deadlines.

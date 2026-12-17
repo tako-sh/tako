@@ -12,6 +12,11 @@ use std::{
 pub const MEMBER_RECORD_NAMESPACE: &str = "tako-network-member-record-v0";
 pub const REVOCATION_RECORD_NAMESPACE: &str = "tako-network-revocation-record-v0";
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RECORD_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkDescriptor {
@@ -233,6 +238,33 @@ impl Member {
         )
     }
 
+    pub(crate) fn validate_record(
+        &self,
+        network: &NetworkDescriptor,
+        signer: &EnrollmentRequest,
+    ) -> Result<()> {
+        #[cfg(test)]
+        RECORD_CHECKS.set(RECORD_CHECKS.get() + 1);
+        if self.network_id != network.id {
+            return Err(invalid("member network", "different network"));
+        }
+        if self.sequence == 0 {
+            return Err(invalid("member", "missing monotonic sequence"));
+        }
+        if self.signed_by == self.device_id
+            && !(self.device_id == network.initial_admin
+                && self.approved_by.is_none()
+                && !self.independent_root)
+        {
+            return Err(invalid(
+                "member signature",
+                "non-root records require another admitted signer",
+            ));
+        }
+        self.validate_fields()?;
+        self.verify_signature(signer)
+    }
+
     pub fn allowed_ip(&self) -> String {
         format!(
             "{}/128",
@@ -406,6 +438,15 @@ impl Revocation {
         Ok(())
     }
 
+    pub(crate) fn validate_record(&self, signer: &EnrollmentRequest) -> Result<()> {
+        #[cfg(test)]
+        RECORD_CHECKS.set(RECORD_CHECKS.get() + 1);
+        if self.sequence == 0 {
+            return Err(invalid("revocation", "missing monotonic sequence"));
+        }
+        self.verify_signature(signer)
+    }
+
     pub fn verify_signature(&self, signer: &EnrollmentRequest) -> Result<()> {
         if self.signature.is_empty() {
             return Err(invalid("revocation signature", "missing"));
@@ -440,6 +481,51 @@ pub struct RegistrySnapshot {
 pub struct RevocationProgress {
     pub applied_servers: BTreeSet<DeviceId>,
     pub pending_servers: BTreeSet<DeviceId>,
+}
+
+/// Bindings of verified, non-revoked members. A rejected record must leave
+/// all three indexes unchanged so it cannot block a later valid record.
+#[derive(Default)]
+pub(crate) struct MemberBindings {
+    wg_keys: BTreeMap<crate::WgPublicKey, DeviceId>,
+    ssh_keys: BTreeMap<SshPublicKey, DeviceId>,
+    addresses: BTreeMap<std::net::Ipv6Addr, DeviceId>,
+}
+
+impl MemberBindings {
+    pub(crate) fn from_registry(registry: &RegistrySnapshot) -> Result<Self> {
+        let mut bindings = Self::default();
+        for member in &registry.members {
+            bindings.insert(registry, member)?;
+        }
+        Ok(bindings)
+    }
+
+    pub(crate) fn insert(&mut self, registry: &RegistrySnapshot, member: &Member) -> Result<()> {
+        if !member.wg_verified || registry.denied(member)? {
+            return Ok(());
+        }
+        let id = &member.device_id;
+        let wg = &member.request.wg_public_key;
+        let ssh = &member.request.ssh_public_key;
+        if self.wg_keys.get(wg).is_some_and(|bound| bound != id)
+            || self.ssh_keys.get(ssh).is_some_and(|bound| bound != id)
+        {
+            return Err(Error::Conflict("public key binding"));
+        }
+        let address = registry.network.id.address(wg);
+        if self
+            .addresses
+            .get(&address)
+            .is_some_and(|bound| bound != id)
+        {
+            return Err(Error::Conflict("IPv6 address"));
+        }
+        self.wg_keys.insert(wg.clone(), id.clone());
+        self.ssh_keys.insert(ssh.clone(), id.clone());
+        self.addresses.insert(address, id.clone());
+        Ok(())
+    }
 }
 
 impl RegistrySnapshot {
@@ -480,13 +566,6 @@ impl RegistrySnapshot {
         }
         let mut all_members = BTreeMap::new();
         for member in &self.members {
-            member.validate_fields()?;
-            if member.network_id != self.network.id {
-                return Err(invalid("member network", "different network"));
-            }
-            if member.sequence == 0 {
-                return Err(invalid("member", "missing monotonic sequence"));
-            }
             if all_members
                 .insert(&member.device_id, member)
                 .is_some_and(|previous| previous != member)
@@ -495,30 +574,17 @@ impl RegistrySnapshot {
             }
         }
         for member in &self.members {
-            if member.signed_by == member.device_id
-                && !(member.device_id == self.network.initial_admin
-                    && member.approved_by.is_none()
-                    && !member.independent_root)
-            {
-                return Err(invalid(
-                    "member signature",
-                    "non-root records require another admitted signer",
-                ));
-            }
             let signer = all_members
                 .get(&member.signed_by)
                 .ok_or_else(|| invalid("member signature", "unknown signer"))?;
-            member.verify_signature(&signer.request)?;
+            member.validate_record(&self.network, &signer.request)?;
         }
         let mut revocations = BTreeMap::new();
         for revocation in &self.revocations {
-            if revocation.sequence == 0 {
-                return Err(invalid("revocation", "missing monotonic sequence"));
-            }
             let signer = all_members
                 .get(&revocation.signed_by)
                 .ok_or_else(|| invalid("revocation signature", "unknown signer"))?;
-            revocation.verify_signature(&signer.request)?;
+            revocation.validate_record(&signer.request)?;
             if revocations
                 .insert(&revocation.id, revocation)
                 .is_some_and(|previous| previous != revocation)
@@ -526,40 +592,7 @@ impl RegistrySnapshot {
                 return Err(Error::Conflict("revocation"));
             }
         }
-        let mut members = BTreeMap::new();
-        let mut wg_keys = BTreeMap::new();
-        let mut ssh_keys = BTreeMap::new();
-        let mut addresses = BTreeMap::new();
-        for member in &self.members {
-            if !member.wg_verified {
-                continue;
-            }
-            if members
-                .insert(&member.device_id, member)
-                .is_some_and(|previous| previous != member)
-            {
-                return Err(Error::Conflict("member"));
-            }
-            if self.denied(member)? {
-                continue;
-            }
-            if wg_keys
-                .insert(&member.request.wg_public_key, &member.device_id)
-                .is_some_and(|id| id != &member.device_id)
-                || ssh_keys
-                    .insert(&member.request.ssh_public_key, &member.device_id)
-                    .is_some_and(|id| id != &member.device_id)
-            {
-                return Err(Error::Conflict("public key binding"));
-            }
-            let address = self.network.id.address(&member.request.wg_public_key);
-            if addresses
-                .insert(address, &member.device_id)
-                .is_some_and(|id| id != &member.device_id)
-            {
-                return Err(Error::Conflict("IPv6 address"));
-            }
-        }
+        MemberBindings::from_registry(self)?;
         Ok(())
     }
 

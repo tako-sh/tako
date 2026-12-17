@@ -1,5 +1,9 @@
 //! Durable network records in the network agent's runtime journal.
-use std::{io::Write, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io::Write,
+    sync::Arc,
+};
 
 use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
@@ -7,8 +11,9 @@ use redb::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    Ack, Member, MemberKind, NetworkDescriptor, RegistrySnapshot, Revocation,
+    Ack, DeviceId, Member, MemberKind, NetworkDescriptor, RegistrySnapshot, Revocation,
     api::{RuntimeError, RuntimeResult},
+    registry::MemberBindings,
     shared::{MAX_SHARED_BYTES, SharedRecord, SharedSnapshot},
 };
 
@@ -424,66 +429,15 @@ fn read_value<T: DeserializeOwned>(
 
 fn merge_registry(
     local: &RegistrySnapshot,
-    mut incoming: RegistrySnapshot,
+    incoming: RegistrySnapshot,
 ) -> RuntimeResult<RegistrySnapshot> {
-    // Only this server's completed enforcement may create a local ACK.
-    incoming.acks.clear();
     if incoming.network != local.network {
         return Err(RuntimeError::Conflict("network descriptor"));
     }
-    let acks = local.acks.clone();
+    // Only this server's completed enforcement may create a local ACK.
     let mut registry = local.clone();
-    registry.acks.clear();
-    // Quarantine individual invalid or conflicting replicated records instead
-    // of rejecting the whole delivery or latching unrelated operations. Retry
-    // rejected records so a valid signer later in the delivery still admits
-    // its dependents.
-    let mut pending_members = incoming.members;
-    let mut pending_revocations = incoming.revocations;
-    loop {
-        let mut progress = false;
-        let mut retry_members = Vec::new();
-        for member in pending_members {
-            if registry
-                .members
-                .iter()
-                .any(|existing| existing.device_id == member.device_id)
-            {
-                continue;
-            }
-            let mut candidate = registry.clone();
-            candidate.members.push(member.clone());
-            if validate_registry(&candidate, &registry.network).is_ok() {
-                registry = candidate;
-                progress = true;
-            } else {
-                retry_members.push(member);
-            }
-        }
-        pending_members = retry_members;
-        let mut retry_revocations = Vec::new();
-        for revocation in pending_revocations {
-            if registry
-                .revocations
-                .iter()
-                .any(|existing| existing.id == revocation.id)
-            {
-                continue;
-            }
-            let mut candidate = registry.clone();
-            candidate.revocations.push(revocation.clone());
-            if validate_registry(&candidate, &registry.network).is_ok() {
-                registry = candidate;
-                progress = true;
-            } else {
-                retry_revocations.push(revocation);
-            }
-        }
-        pending_revocations = retry_revocations;
-        if !progress {
-            break;
-        }
-    }
+    let acks = std::mem::take(&mut registry.acks);
+    extend_registry(&mut registry, incoming.members, incoming.revocations)?;
     registry.acks = acks;
     normalize_registry_order(&mut registry);
     bound_projection(&mut registry)?;
@@ -491,7 +445,117 @@ fn merge_registry(
     Ok(registry)
 }
 
-fn normalize_registry_order(registry: &mut RegistrySnapshot) {
+/// Append individually valid records to an already validated, ACK-free projection.
+/// A signer must have been admitted before its dependents. Keep missing-signer
+/// records off the work queue until that happens, including for reversed chains.
+pub(crate) fn extend_registry(
+    registry: &mut RegistrySnapshot,
+    members: Vec<Member>,
+    mut revocations: Vec<Revocation>,
+) -> RuntimeResult<()> {
+    if members.is_empty() && revocations.is_empty() {
+        return Ok(());
+    }
+    let mut bytes = bounded_json_size(registry)?;
+    let mut rows = registry.members.len() + registry.revocations.len() + 1;
+    let mut signers: BTreeMap<_, _> = registry
+        .members
+        .iter()
+        .enumerate()
+        .map(|(i, member)| (member.device_id.clone(), i))
+        .collect();
+    let mut seen: BTreeSet<_> = registry.revocations.iter().map(|r| r.id.clone()).collect();
+    let mut waiting = BTreeMap::<DeviceId, Vec<Member>>::new();
+    let mut pending: VecDeque<_> = members.into_iter().map(|member| (member, None)).collect();
+    loop {
+        let mut bindings = MemberBindings::from_registry(registry)?;
+        let mut conflicts = VecDeque::new();
+        while let Some((member, verified_size)) = pending.pop_front() {
+            if rows >= MAX_REGISTRY_ROWS {
+                return Ok(());
+            }
+            if signers.contains_key(&member.device_id) {
+                continue;
+            }
+            let size = if let Some(size) = verified_size {
+                size
+            } else {
+                let signer = if member.signed_by == member.device_id {
+                    &member.request
+                } else if let Some(&index) = signers.get(&member.signed_by) {
+                    &registry.members[index].request
+                } else {
+                    waiting
+                        .entry(member.signed_by.clone())
+                        .or_default()
+                        .push(member);
+                    continue;
+                };
+                let size = serde_json::to_vec(&member)?.len();
+                if size > MAX_RECORD_BYTES
+                    || member.validate_record(&registry.network, signer).is_err()
+                {
+                    continue;
+                }
+                size
+            };
+            // Appending to a nonempty JSON array also adds a comma.
+            let next = bytes + size + usize::from(!registry.members.is_empty());
+            if next > MAX_REGISTRY_BYTES {
+                continue;
+            }
+            if bindings.insert(registry, &member).is_err() {
+                // A denial may release a binding. The immutable record and its
+                // signer will not change, so retain its verified size for retry.
+                conflicts.push_back((member, Some(size)));
+                continue;
+            }
+            if let Some(dependents) = waiting.remove(&member.device_id) {
+                pending.extend(dependents.into_iter().map(|m| (m, None)));
+            }
+            signers.insert(member.device_id.clone(), registry.members.len());
+            registry.members.push(member);
+            rows += 1;
+            bytes = next;
+        }
+        let mut retry = Vec::new();
+        let before = registry.revocations.len();
+        for revocation in revocations {
+            if rows >= MAX_REGISTRY_ROWS {
+                return Ok(());
+            }
+            if seen.contains(&revocation.id) {
+                continue;
+            }
+            let Some(&index) = signers.get(&revocation.signed_by) else {
+                retry.push(revocation);
+                continue;
+            };
+            let size = serde_json::to_vec(&revocation)?.len();
+            let next = bytes + size + usize::from(!registry.revocations.is_empty());
+            if size > MAX_REVOCATION_BYTES
+                || next > MAX_REGISTRY_BYTES
+                || revocation
+                    .validate_record(&registry.members[index].request)
+                    .is_err()
+            {
+                continue;
+            }
+            seen.insert(revocation.id.clone());
+            registry.revocations.push(revocation);
+            rows += 1;
+            bytes = next;
+        }
+        if conflicts.is_empty() || before == registry.revocations.len() {
+            break;
+        }
+        pending = conflicts;
+        revocations = retry;
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_registry_order(registry: &mut RegistrySnapshot) {
     // Store searches and ACK validation rely on these vectors staying ordered.
     registry
         .members
@@ -884,6 +948,40 @@ mod tests {
         expected.sort_by(|left, right| left.device_id.cmp(&right.device_id));
         assert_eq!(merged.members, expected);
         assert_eq!(merged.revocations, vec![revocation]);
+    }
+
+    #[test]
+    fn catch_up_checks_each_candidate_once_even_with_invalid_and_reordered_records() {
+        use crate::registry::RECORD_CHECKS;
+        let (snapshot, admin) = bootstrap();
+        let mut accepted = RegistrySnapshot {
+            network: snapshot.network.clone(),
+            members: Vec::new(),
+            revocations: Vec::new(),
+            acks: Vec::new(),
+        };
+        let mut members = snapshot.members.clone();
+        members.reverse();
+        let mut invalid = members[0].clone();
+        invalid.signature.clear();
+        members.insert(0, invalid);
+        let mut revocations: Vec<_> = (0..12).map(|_| revoke_server(&snapshot, &admin)).collect();
+        let mut invalid = revocations[0].clone();
+        invalid.signature.clear();
+        revocations.insert(0, invalid);
+        let candidates = members.len() + revocations.len();
+        RECORD_CHECKS.set(0);
+        extend_registry(&mut accepted, members, revocations).unwrap();
+        assert_eq!(RECORD_CHECKS.get(), candidates);
+        assert_eq!(accepted.members, snapshot.members);
+        assert_eq!(accepted.revocations.len(), 12);
+        accepted.validate().unwrap();
+
+        // Replaying the same snapshot should only look up already accepted IDs.
+        let repeated = accepted.clone();
+        RECORD_CHECKS.set(0);
+        extend_registry(&mut accepted, repeated.members, repeated.revocations).unwrap();
+        assert_eq!(RECORD_CHECKS.get(), 0);
     }
 
     #[test]
