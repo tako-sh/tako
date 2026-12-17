@@ -7,7 +7,7 @@ test "$#" = 0
 # and a current service placement. The normal web healthcheck uses localhost.
 runtime="/run/user/$(id -u tako)"
 runuser -u tako -- env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" sh -eu <<'CHECK_RELAY'
-web=$(/usr/local/bin/tako-server runtime-ctl list | /usr/local/bin/bun -e '
+web=$(/usr/local/bin/tako-server runtime-ctl list | /usr/local/bun/bin/bun -e '
 const items = await new Response(Bun.stdin).json();
 const web = items.find((item) => item.running && item.labels?.["sh.tako.compose.service"] === "web");
 if (!web) process.exit(1);
@@ -44,7 +44,7 @@ if [ -z "$record" ]; then
   exit 1
 fi
 test "$(stat -c %U:%a "$record")" = tako:600
-source=$(/usr/local/bin/bun -e '
+source=$(/usr/local/bun/bin/bun -e '
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 const manifest = process.argv[1];

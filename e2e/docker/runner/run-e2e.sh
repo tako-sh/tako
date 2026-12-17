@@ -795,7 +795,7 @@ verify_image_release_layout() {
   archive="${release_root%/releases/*}/archives/${release_root##*/}"
   # Release directories carry control data and an optional static cache.
   # All test projects build at least one local image, including Compose stacks.
-  ssh_exec "$host" "/usr/local/bin/bun - '$archive' '$release_root'" <<'TYPESCRIPT' || return
+  ssh_exec "$host" "/usr/local/bun/bin/bun - '$archive' '$release_root'" <<'TYPESCRIPT' || return
 import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 

@@ -79,7 +79,7 @@ jobs:
             docker rm --force --volumes "$fixture" >/dev/null
           }
           trap cleanup EXIT
-          docker exec "$fixture" /usr/local/bin/bun /opt/e2e/verify-native-helper.ts
+          docker exec "$fixture" /usr/local/bun/bin/bun /opt/e2e/verify-native-helper.ts
           # This stage contains a dummy proxy. Check the actual runtime
           # executables, ID mappings and delegated scopes before compiling Rust.
           docker exec "$fixture" sh -eu -c '

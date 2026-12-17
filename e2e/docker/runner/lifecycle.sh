@@ -4,7 +4,7 @@ lifecycle_host() {
   local host=$1
   shift
   # Explicit `run` keeps actions such as "upgrade" out of Bun's own CLI.
-  timeout 180 ssh "${SSH_OPTS[@]}" "tako@$host" timeout 170 /usr/local/bin/bun run - "$@" \
+  timeout 180 ssh "${SSH_OPTS[@]}" "tako@$host" timeout 170 /usr/local/bun/bin/bun run - "$@" \
     < "$WORKSPACE/e2e/docker/server/lifecycle.ts"
 }
 

@@ -45,15 +45,14 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
   done
 
 
-# Bun runs the disposable fixture control scripts and proxy wrapper.
+# Keep the fixture interpreter off PATH so compiled app tests run without a host Bun command.
 RUN --mount=type=bind,source=scripts/install-bun.sh,target=/tmp/install-bun.sh \
     --mount=type=secret,id=proxy_ca,mode=0444 \
   if [ -s /run/secrets/proxy_ca ]; then \
     export SSL_CERT_FILE=/run/secrets/proxy_ca CURL_CA_BUNDLE=/run/secrets/proxy_ca NODE_EXTRA_CA_CERTS=/run/secrets/proxy_ca; \
   fi; \
   BUN_INSTALL=/usr/local/bun bash /tmp/install-bun.sh bun-v1.4.4; \
-  ln -sf /usr/local/bun/bin/bun /usr/local/bin/bun; \
-  chmod -R a+rX /usr/local/bun
+  chmod -R a+rX /usr/local/bun && test -x /usr/local/bun/bin/bun && ! command -v bun
 
 # Start Ubuntu with no Tako binaries, units, or enrollment state.
 COPY e2e/docker/server/entrypoint.sh /usr/local/bin/tako-e2e-entrypoint.sh
