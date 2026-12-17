@@ -219,9 +219,10 @@ compiler or untested architectures.
 
 The [installed comparator](installed.sh) runs only on a disposable Actions
 VM with release builds of the supervisor and runtime. It repeats five rounds
-of four blocks in crun, tako-run, tako-run, crun order, with 100 measurements
-and a fresh supervisor per block. It excludes image import, four warmups
-per block, deliberate restart and teardown from the startup measurements.
+of two tako-run blocks, with 100 measurements and a fresh supervisor per block.
+Historical recorded comparisons also contain a crun engine; the current
+harness records only tako-run. It excludes image import, four warmups per block,
+deliberate restart and teardown from the startup measurements.
 Each measured sample creates a new task. Prepare includes image resolution,
 network setup, overlay, plan and port lookup. Launch covers the start RPC.
 Ready ends after a valid authenticated response from PID 1. HTTP additionally
