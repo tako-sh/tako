@@ -635,3 +635,29 @@ async fn copy_from_follows_final_symlinks() {
     assert_eq!(copied_dir_file.5.as_deref(), Some("hi"));
     assert!(!entries.iter().any(|entry| entry.0 == "out/realdir"));
 }
+
+#[tokio::test]
+async fn named_context_dockerignore_filters_resolved_symlink_logical_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let extra = dir.path().join("extra");
+    let store = dir.path().join("store");
+    fs::create_dir_all(context.join("project")).unwrap();
+    fs::create_dir_all(extra.join("realdir")).unwrap();
+    fs::write(context.join("marker"), b"ok").unwrap();
+    fs::write(extra.join("realdir/file"), b"secret").unwrap();
+    unix_fs::symlink("realdir/file", extra.join("linkfile")).unwrap();
+    fs::write(extra.join(".dockerignore"), b"linkfile\n").unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY --from=extra /linkfile /out/\n",
+    )
+    .unwrap();
+    let mut opts = options(&context, &store);
+    opts.named_contexts.insert("extra".into(), extra);
+    let error = build(opts).await.unwrap_err().to_string();
+    assert!(
+        error.contains("no source files were copied") || error.contains("matched no files"),
+        "{error}"
+    );
+}

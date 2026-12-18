@@ -25,6 +25,8 @@ pub struct CopyMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpandedSource {
     pub path: String,
+    /// Logical source path for ignore-rule matching and destination naming.
+    pub logical: String,
     /// Logical filename of the source when final symlinks are resolved.
     pub name: Option<String>,
 }
@@ -50,12 +52,13 @@ pub fn expand_sources_for(
     for raw in patterns {
         let mut expanded = expand_one_pattern(root, raw)?;
         expanded.sort();
-        for path in expanded {
+        expanded.dedup();
+        for (path, logical) in expanded {
             if !seen.insert(path.clone()) {
                 continue;
             }
-            let name = if follow_final && !path.is_empty() {
-                Some(filename_of(&path)?.to_string())
+            let name = if follow_final && !logical.is_empty() {
+                Some(filename_of(&logical)?.to_string())
             } else {
                 None
             };
@@ -64,13 +67,25 @@ pub fn expand_sources_for(
             } else {
                 path
             };
-            sources.push(ExpandedSource { path, name });
+            sources.push(ExpandedSource {
+                path,
+                logical,
+                name,
+            });
         }
     }
     if sources.is_empty() {
         return Err(BuildError::new("COPY has no matching source files"));
     }
     Ok(sources)
+}
+
+fn logical_child(parent: &str, child: &str) -> String {
+    if parent.is_empty() {
+        child.to_string()
+    } else {
+        format!("{parent}/{child}")
+    }
 }
 
 /// Resolve symlinks in a path relative to an image/context root. Symlink
@@ -162,7 +177,7 @@ pub fn resolve_path_below(
     Ok(Some(resolved.join("/")))
 }
 
-fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<String>> {
+fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<(String, String)>> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err(BuildError::new("COPY source cannot be empty"));
@@ -178,9 +193,9 @@ fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<String>> {
         .filter(|p| !p.is_empty() && *p != ".")
         .collect();
     if parts.is_empty() {
-        return Ok(vec![String::new()]);
+        return Ok(vec![(String::new(), String::new())]);
     }
-    let mut current = vec![String::new()];
+    let mut current = vec![(String::new(), String::new())];
     for (index, part) in parts.iter().enumerate() {
         let last = index + 1 == parts.len();
         if *part == ".." {
@@ -188,13 +203,30 @@ fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<String>> {
         }
         let mut next = Vec::new();
         if *part == "**" {
-            if last {
-                for dir in &current {
-                    collect_all(root, dir, &mut next, 0)?;
+            for (dir, dir_logical) in &current {
+                let mut found = Vec::new();
+                if last {
+                    collect_all(root, dir, &mut found, 0)?;
+                } else {
+                    collect_dirs_including_root(root, dir, &mut found, 0)?;
                 }
-            } else {
-                for dir in &current {
-                    collect_dirs_including_root(root, dir, &mut next, 0)?;
+                for found_path in found {
+                    let suffix = if dir.is_empty() {
+                        found_path.clone()
+                    } else {
+                        found_path
+                            .strip_prefix(&format!("{dir}/"))
+                            .unwrap_or(&found_path)
+                            .to_string()
+                    };
+                    let logical = if dir_logical.is_empty() {
+                        suffix.clone()
+                    } else if suffix.is_empty() {
+                        dir_logical.clone()
+                    } else {
+                        format!("{dir_logical}/{suffix}")
+                    };
+                    next.push((found_path, logical));
                 }
             }
             next.sort();
@@ -203,7 +235,7 @@ fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<String>> {
             continue;
         }
         let wildcard = part.bytes().any(|b| matches!(b, b'*' | b'?' | b'['));
-        for dir in &current {
+        for (dir, dir_logical) in &current {
             let dir_path = if dir.is_empty() {
                 root.to_path_buf()
             } else {
@@ -237,10 +269,11 @@ fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<String>> {
                         continue;
                     }
                     let child = if dir.is_empty() {
-                        name
+                        name.clone()
                     } else {
                         format!("{dir}/{name}")
                     };
+                    let child_logical = logical_child(dir_logical, &name);
                     if !last {
                         let Some(resolved) = resolve_path_below(root, &child, true, false)? else {
                             continue;
@@ -248,9 +281,9 @@ fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<String>> {
                         if !root.join(&resolved).is_dir() {
                             continue;
                         }
-                        next.push(resolved);
+                        next.push((resolved, child_logical));
                     } else {
-                        next.push(child);
+                        next.push((child, child_logical));
                     }
                 }
             } else {
@@ -259,11 +292,12 @@ fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<String>> {
                 } else {
                     format!("{dir}/{part}")
                 };
+                let child_logical = logical_child(dir_logical, part);
                 if let Some(resolved) = resolve_path_below(root, &child, !last, false)? {
                     if !last && !root.join(&resolved).is_dir() {
                         continue;
                     }
-                    next.push(resolved);
+                    next.push((resolved, child_logical));
                 }
             }
         }
@@ -367,6 +401,7 @@ pub fn emit_source(
     links: &mut LinkTracker,
     root: &Path,
     rel: &str,
+    logical_rel: &str,
     dest: &str,
     mode: &CopyMode,
     ids: IdMap2,
@@ -382,10 +417,15 @@ pub fn emit_source(
     } else {
         root.join(rel)
     };
+    let ignore_rel = if logical_rel.is_empty() {
+        rel
+    } else {
+        logical_rel
+    };
     if mode.context
         && !rel.is_empty()
         && let Some(ignore) = &mode.ignore
-        && ignore.excluded(Path::new(rel))
+        && ignore.excluded(Path::new(ignore_rel))
     {
         let is_dir = fs::symlink_metadata(&source).is_ok_and(|m| m.is_dir());
         if is_dir && ignore.has_includes() {
@@ -404,11 +444,13 @@ pub fn emit_source(
                     format!("{rel}/{name}")
                 };
                 let child_dest = join_dest(dest, &name)?;
+                let child_logical = logical_child(ignore_rel, &name);
                 emit_source(
                     writer,
                     links,
                     root,
                     &child_rel,
+                    &child_logical,
                     &child_dest,
                     mode,
                     ids,
@@ -484,11 +526,13 @@ pub fn emit_source(
                 format!("{rel}/{name}")
             };
             let child_dest = join_dest(dest, &name)?;
+            let child_logical = logical_child(ignore_rel, &name);
             emit_source(
                 writer,
                 links,
                 root,
                 &child_rel,
+                &child_logical,
                 &child_dest,
                 mode,
                 ids,

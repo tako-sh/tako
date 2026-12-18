@@ -1479,7 +1479,7 @@ impl<'a> Engine<'a> {
         };
         let modes = flags.chmod;
         let mut heredoc_temp: Option<tempfile::TempDir> = None;
-        let mut copy_sources: Vec<(PathBuf, String, bool, Option<String>)> = Vec::new();
+        let mut copy_sources: Vec<(PathBuf, String, bool, Option<String>, String)> = Vec::new();
         let mut plain_sources = Vec::new();
         let mut used_heredocs = vec![false; instruction.heredocs.len()];
         for source in sources {
@@ -1513,7 +1513,7 @@ impl<'a> Engine<'a> {
                 let path = dir.path().join(&name);
                 fs::write(&path, content)?;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-                copy_sources.push((dir.path().to_path_buf(), name, true, None));
+                copy_sources.push((dir.path().to_path_buf(), name.clone(), true, None, name));
             } else {
                 plain_sources.push(source.clone());
             }
@@ -1522,7 +1522,13 @@ impl<'a> Engine<'a> {
             for expanded in
                 copy::expand_sources_for(&source_root, &plain_sources, flags.from.is_some())?
             {
-                copy_sources.push((source_root.clone(), expanded.path, false, expanded.name));
+                copy_sources.push((
+                    source_root.clone(),
+                    expanded.path,
+                    false,
+                    expanded.name,
+                    expanded.logical,
+                ));
             }
         }
         if copy_sources.len() > 1 && !as_dir {
@@ -1569,6 +1575,7 @@ impl<'a> Engine<'a> {
                 &mut links,
                 extract_dir.path(),
                 "",
+                "",
                 &base_rel,
                 &mode,
                 self.ids,
@@ -1577,7 +1584,7 @@ impl<'a> Engine<'a> {
                 0,
             )?;
         }
-        for (item_root, rel, is_heredoc, source_name) in file_sources.iter().rev() {
+        for (item_root, rel, is_heredoc, source_name, logical_rel) in file_sources.iter().rev() {
             let source_path = if rel.is_empty() {
                 item_root.clone()
             } else {
@@ -1623,6 +1630,7 @@ impl<'a> Engine<'a> {
                 &mut links,
                 item_root,
                 rel,
+                logical_rel,
                 &dest_rel,
                 &mode,
                 self.ids,
