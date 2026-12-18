@@ -1391,6 +1391,13 @@ mod tests {
         if !subtree.contains("memory") || !subtree.contains("pids") {
             return;
         }
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open("/sys/fs/cgroup/cgroup.subtree_control")
+            .is_err()
+        {
+            return;
+        }
         let cgroup = imp::create_run_cgroup_with(64 * 1024 * 1024, 123, Some(1.5))
             .expect("root cgroup subtree is writable but creating a builder cgroup failed");
         assert_eq!(

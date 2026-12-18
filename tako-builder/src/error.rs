@@ -36,3 +36,61 @@ impl From<&str> for BuildError {
 }
 
 pub type Result<T> = std::result::Result<T, BuildError>;
+
+/// Whether a build failed because the Dockerfile uses a feature this builder
+/// does not implement, rather than because the build itself failed.
+pub fn is_unsupported_feature_error(message: &str) -> bool {
+    if [
+        "RUN exited with status",
+        "RUN timed out",
+        "RUN was killed by signal",
+        "RUN wait failed",
+        "RUN execute command failed",
+        "RUN user namespace setup failed",
+        "RUN switch RUN user",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker))
+    {
+        return false;
+    }
+    [
+        "unsupported Dockerfile instruction",
+        "unsupported COPY",
+        "unsupported RUN",
+        "unsupported FROM",
+        "unsupported HEALTHCHECK",
+        "unsupported variable expansion",
+        "is not supported",
+        "are not supported",
+        "is not allowed",
+        "heredocs are only supported",
+        "cannot contain heredocs",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_unsupported_feature_error;
+
+    #[test]
+    fn classifies_unsupported_syntax_without_matching_run_failures() {
+        assert!(is_unsupported_feature_error(
+            "Dockerfile line 3: COPY: COPY flag --link is not supported"
+        ));
+        assert!(is_unsupported_feature_error(
+            "Dockerfile line 2: RUN: unsupported RUN flag '--security'"
+        ));
+        assert!(is_unsupported_feature_error(
+            "remote ADD sources are not supported"
+        ));
+        assert!(!is_unsupported_feature_error(
+            "Dockerfile line 4: RUN: RUN exited with status 1\n--- RUN output ---\nfeature not supported"
+        ));
+        assert!(!is_unsupported_feature_error(
+            "Dockerfile line 4: RUN: RUN timed out after 10s"
+        ));
+    }
+}

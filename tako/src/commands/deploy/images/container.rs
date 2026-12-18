@@ -56,6 +56,16 @@ async fn build_native_image(
     Ok(id)
 }
 
+async fn build_dockerfile_image(
+    context: &Path,
+    file: &str,
+    platform: &str,
+    staging: &Path,
+) -> Result<String, String> {
+    tako_compose::image_bundle::check_export_support().await?;
+    tako_compose::image_bundle::build_dockerfile(context, file, platform, staging).await
+}
+
 pub(super) fn prepare_context(
     project: &Path,
     source_root: &Path,
@@ -131,20 +141,28 @@ pub(super) async fn build_images(
                     .map_err(|e| e.to_string())?;
                 compose_digest = Some(hex::encode(Sha256::digest(runtime)));
             } else if let Some(file) = &file {
-                target.container_image_id = Some(
-                    if tako_compose::native_builder_supports_platform(platform) {
-                        build_native_image(&context, file, platform, stage.path()).await?
-                    } else {
-                        tako_compose::image_bundle::check_export_support().await?;
-                        tako_compose::image_bundle::build_dockerfile(
-                            &context,
-                            file,
-                            platform,
-                            stage.path(),
-                        )
-                        .await?
-                    },
-                );
+                let native = tako_compose::native_builder_supports_platform(platform);
+                let image = if native {
+                    match build_native_image(&context, file, platform, stage.path()).await {
+                        Ok(id) => Ok(id),
+                        Err(error) if tako_builder::is_unsupported_feature_error(&error) => {
+                            output::warning(&format!(
+                                "Native image builder does not support this Dockerfile; falling back to Docker: {error}"
+                            ));
+                            build_dockerfile_image(&context, file, platform, stage.path())
+                                .await
+                                .map_err(|docker_error| {
+                                    format!(
+                                        "{error}; Docker fallback failed: {docker_error}"
+                                    )
+                                })
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    build_dockerfile_image(&context, file, platform, stage.path()).await
+                };
+                target.container_image_id = Some(image?);
             }
             // Hash image identities and effective launch configuration, never tar metadata.
             let mut identity =

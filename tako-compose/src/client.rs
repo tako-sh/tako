@@ -160,8 +160,10 @@ pub async fn package_compose_images_with_overrides(
         if let Some(key) = vars.keys().find(|key| crate::reserved_client_variable(key)) {
             return Err(format!("'{key}' is reserved for the Compose client"));
         }
-        if crate::native_builder_supports_platform(platform) {
-            native::package_native_compose(
+        let native_supported = crate::native_builder_supports_platform(platform);
+        let mut native_error = None;
+        if native_supported {
+            match native::package_native_compose(
                 project_dir,
                 source_root,
                 &attempt,
@@ -172,62 +174,88 @@ pub async fn package_compose_images_with_overrides(
                 vars,
                 staging,
             )
-            .await?;
-        } else {
-            let project = inputs::stage(
-                &build,
-                project_dir,
-                source_root,
-                &attempt.path().join("workspace"),
-            )?;
-            let client = BuildClient {
-                project_dir: &project,
-                platform,
-                vars,
-            };
-            // Resolve only build inputs. A required variable in an app command or
-            // environment belongs to the server, which may be its sole recipient.
-            let normalized = client
-                .compose(&build, &["config", "--format", "json"])
-                .await?;
-            let mut build: Value = serde_json::from_slice(&normalized)
-                .map_err(|_| "Docker Compose returned an invalid build model")?;
-            select_platform(&mut build, &tags, platform)?;
-            let groups = shared_builds(&mut build)?;
-            image_bundle::check_export_support().await?;
-            let result = async {
-                client.compose(&build, &["build"]).await?;
-                let mut exported = BTreeMap::new();
-                for (builder, services) in &groups {
-                    let engine_id = image_bundle::local_image_id(&tags[builder]).await?;
-                    let image = match exported.entry(engine_id) {
-                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            let id =
-                                image_bundle::export_image_by_id(entry.key(), platform, staging)
-                                    .await?;
-                            let hash = image_bundle::validate_image_id(&id)?;
-                            entry.insert(json!(format!("tako-bundle/{hash}:release")))
-                        }
-                    };
-                    for service in services {
-                        runtime["services"][service]["image"] = image.clone();
-                        if runtime["services"][service].get("platform").is_some() {
-                            runtime["services"][service]["platform"] = json!(platform);
+            .await
+            {
+                Ok(()) => {}
+                Err(error) if tako_builder::is_unsupported_feature_error(&error) => {
+                    eprintln!(
+                        "warning: native Compose builder does not support this stack; falling back to Docker: {error}"
+                    );
+                    let _ = std::fs::remove_dir_all(staging.join("images"));
+                    let _ = std::fs::remove_dir_all(attempt.path().join("workspace"));
+                    native_error = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !native_supported || native_error.is_some() {
+            let docker_result: Result<(), String> = async {
+                let project = inputs::stage(
+                    &build,
+                    project_dir,
+                    source_root,
+                    &attempt.path().join("workspace"),
+                )?;
+                let client = BuildClient {
+                    project_dir: &project,
+                    platform,
+                    vars,
+                };
+                // Resolve only build inputs. A required variable in an app command or
+                // environment belongs to the server, which may be its sole recipient.
+                let normalized = client
+                    .compose(&build, &["config", "--format", "json"])
+                    .await?;
+                let mut build: Value = serde_json::from_slice(&normalized)
+                    .map_err(|_| "Docker Compose returned an invalid build model")?;
+                select_platform(&mut build, &tags, platform)?;
+                let groups = shared_builds(&mut build)?;
+                image_bundle::check_export_support().await?;
+                let result = async {
+                    client.compose(&build, &["build"]).await?;
+                    let mut exported = BTreeMap::new();
+                    for (builder, services) in &groups {
+                        let engine_id = image_bundle::local_image_id(&tags[builder]).await?;
+                        let image = match exported.entry(engine_id) {
+                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                let id = image_bundle::export_image_by_id(
+                                    entry.key(),
+                                    platform,
+                                    staging,
+                                )
+                                .await?;
+                                let hash = image_bundle::validate_image_id(&id)?;
+                                entry.insert(json!(format!("tako-bundle/{hash}:release")))
+                            }
+                        };
+                        for service in services {
+                            runtime["services"][service]["image"] = image.clone();
+                            if runtime["services"][service].get("platform").is_some() {
+                                runtime["services"][service]["platform"] = json!(platform);
+                            }
                         }
                     }
+                    Ok::<(), String>(())
                 }
-                Ok::<(), String>(())
+                .await;
+                // A failed build can still have tagged services. Clean this attempt
+                // on both success and failure without touching the user's image tags.
+                let mut remove = docker_command();
+                remove
+                    .args(["image", "rm"])
+                    .args(groups.keys().map(|name| &tags[name]));
+                let _ = crate::engine_output(remove, Duration::from_secs(60)).await;
+                result?;
+                Ok(())
             }
             .await;
-            // A failed build can still have tagged services. Clean this attempt
-            // on both success and failure without touching the user's image tags.
-            let mut remove = docker_command();
-            remove
-                .args(["image", "rm"])
-                .args(groups.keys().map(|name| &tags[name]));
-            let _ = crate::engine_output(remove, Duration::from_secs(60)).await;
-            result?;
+            if let Err(error) = docker_result {
+                return Err(match native_error {
+                    Some(native) => format!("{native}; Docker fallback failed: {error}"),
+                    None => error,
+                });
+            }
         }
     }
     let path = app.join(&config.file);

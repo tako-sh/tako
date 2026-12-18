@@ -30,7 +30,7 @@ pub async fn push_compose_images(
         .iter()
         .all(|platform| crate::native_builder_supports_platform(platform))
     {
-        return native::push_native_compose(
+        match native::push_native_compose(
             project_dir,
             source_root,
             &build,
@@ -39,7 +39,16 @@ pub async fn push_compose_images(
             platforms,
             repository,
         )
-        .await;
+        .await
+        {
+            Ok(images) => return Ok(images),
+            Err(error) if tako_builder::is_unsupported_feature_error(&error) => {
+                eprintln!(
+                    "warning: native Compose builder does not support this stack; falling back to Buildx: {error}"
+                );
+            }
+            Err(error) => return Err(error),
+        }
     }
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let project = inputs::stage(
