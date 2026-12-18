@@ -1,11 +1,13 @@
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 #[cfg(test)]
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::io::FromRawFd;
+use std::path::Path;
 
 use sha2::Digest;
 
@@ -241,11 +243,12 @@ impl PaxOverrides {
 }
 
 struct DirMeta {
-    path: PathBuf,
+    relative: String,
     mode: u32,
     uid: u64,
     gid: u64,
     mtime: i64,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     xattrs: Vec<(String, Vec<u8>)>,
 }
 
@@ -262,6 +265,7 @@ fn extract_tar<R: Read>(
     let mut pending = PaxOverrides::default();
     let mut global = PaxOverrides::default();
     let mut dirs: Vec<DirMeta> = Vec::new();
+    let mut created: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut last_parent: Option<String> = None;
     let mut buffer = [0u8; BLOCK];
     loop {
@@ -346,10 +350,11 @@ fn extract_tar<R: Read>(
                 skip_data(&mut source, header_size, &mut hash, &mut processed)?;
             }
             if validate_existing_parents(root, &parent)? {
-                apply_whiteout(root, &parent, &leaf)?;
+                apply_whiteout(root, &parent, &leaf, &created)?;
             }
             continue;
         }
+        created.insert(normalized.clone());
         if last_parent.as_deref() != Some(parent.as_str()) {
             ensure_parent_dirs(root, &parent)?;
             last_parent = Some(parent.clone());
@@ -371,7 +376,7 @@ fn extract_tar<R: Read>(
                         fs::set_permissions(&destination, fs::Permissions::from_mode(mode | 0o700));
                 }
                 dirs.push(DirMeta {
-                    path: destination,
+                    relative: normalized.clone(),
                     mode,
                     uid,
                     gid,
@@ -520,10 +525,8 @@ fn extract_tar<R: Read>(
         }
     }
     for dir in dirs.into_iter().rev() {
-        if fs::symlink_metadata(&dir.path).is_ok() {
-            let _ = fs::set_permissions(&dir.path, fs::Permissions::from_mode(dir.mode & 0o7777));
-            apply_chown_xattrs(&dir.path, dir.uid, dir.gid, &dir.xattrs, ids);
-            apply_mtime(&dir.path, dir.mtime, false);
+        if let Some(file) = open_dir_beneath(root, &dir.relative)? {
+            apply_dir_metadata_fd(&file, &dir, ids);
         }
     }
     if let Some(expected) = expected_diff {
@@ -914,7 +917,12 @@ fn remove_for_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn apply_whiteout(root: &Path, parent: &str, leaf: &str) -> Result<()> {
+fn apply_whiteout(
+    root: &Path,
+    parent: &str,
+    leaf: &str,
+    created: &std::collections::HashSet<String>,
+) -> Result<()> {
     let dir = if parent.is_empty() {
         root.to_path_buf()
     } else {
@@ -926,13 +934,10 @@ fn apply_whiteout(root: &Path, parent: &str, leaf: &str) -> Result<()> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        if !meta.is_dir() {
+        if !meta.is_dir() || meta.file_type().is_symlink() {
             return Err(BuildError::new("opaque whiteout marker is not a directory"));
         }
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            remove_path(&entry.path())?;
-        }
+        remove_opaque_children(&dir, parent, created)?;
         return Ok(());
     }
     let target = leaf
@@ -941,7 +946,59 @@ fn apply_whiteout(root: &Path, parent: &str, leaf: &str) -> Result<()> {
     if target.is_empty() || target.contains('/') || target == "." || target == ".." {
         return Err(BuildError::new("invalid whiteout target"));
     }
-    remove_path(&dir.join(target))?;
+    let relative = if parent.is_empty() {
+        target.to_string()
+    } else {
+        format!("{parent}/{target}")
+    };
+    let path = dir.join(target);
+    if !created_under(created, &relative) {
+        remove_path(&path)?;
+    } else if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        remove_opaque_children(&path, &relative, created)?;
+    }
+    Ok(())
+}
+
+fn created_under(created: &std::collections::HashSet<String>, relative: &str) -> bool {
+    created.contains(relative)
+        || created.iter().any(|path| {
+            path.len() > relative.len()
+                && path.starts_with(relative)
+                && path.as_bytes()[relative.len()] == b'/'
+        })
+}
+
+fn remove_opaque_children(
+    dir: &Path,
+    relative: &str,
+    created: &std::collections::HashSet<String>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| BuildError::new("opaque whiteout entry is not UTF-8"))?;
+        let child_relative = if relative.is_empty() {
+            name
+        } else {
+            format!("{relative}/{name}")
+        };
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            remove_opaque_children(&path, &child_relative, created)?;
+            if !created_under(created, &child_relative) {
+                let _ = fs::remove_dir(&path);
+            }
+        } else if !created_under(created, &child_relative) {
+            remove_path(&path)?;
+        }
+    }
     Ok(())
 }
 
@@ -960,19 +1017,97 @@ fn apply_metadata(
     if !symlink {
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777));
     }
-    if uid != 0 || gid != 0 || !xattrs.is_empty() {
-        apply_chown_xattrs(path, uid, gid, xattrs, ids);
-    }
+    apply_chown_xattrs(path, uid, gid, xattrs, ids);
     apply_mtime(path, mtime, symlink);
     Ok(())
 }
 
-fn apply_chown_xattrs(path: &Path, uid: u64, gid: u64, xattrs: &[(String, Vec<u8>)], ids: IdMap2) {
-    if (uid != 0 || gid != 0) && uid < ids.uids && gid < ids.gids {
-        if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
-            unsafe {
-                libc::lchown(cpath.as_ptr(), uid as libc::uid_t, gid as libc::gid_t);
+fn open_dir_beneath(root: &Path, relative: &str) -> Result<Option<File>> {
+    let root_c = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| BuildError::new("extraction root contains NUL"))?;
+    let mut fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(BuildError::new(format!(
+            "open extraction root {}: {}",
+            root.display(),
+            io::Error::last_os_error()
+        )));
+    }
+    for part in relative.split('/').filter(|part| !part.is_empty()) {
+        let part_c = CString::new(part.as_bytes())
+            .map_err(|_| BuildError::new("directory metadata path contains NUL"))?;
+        let next = unsafe {
+            libc::openat(
+                fd,
+                part_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::close(fd);
+        }
+        if next < 0 {
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
             }
+            return Err(BuildError::new(format!(
+                "refuse directory metadata for /{relative}: path traverses a symlink or non-directory ({err})"
+            )));
+        }
+        fd = next;
+    }
+    Ok(Some(unsafe { File::from_raw_fd(fd) }))
+}
+
+fn apply_dir_metadata_fd(file: &File, dir: &DirMeta, ids: IdMap2) {
+    let fd = file.as_raw_fd();
+    unsafe {
+        libc::fchmod(fd, (dir.mode & 0o7777) as libc::mode_t);
+    }
+    if dir.uid < ids.uids && dir.gid < ids.gids {
+        unsafe {
+            libc::fchown(fd, dir.uid as libc::uid_t, dir.gid as libc::gid_t);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    for (name, value) in &dir.xattrs {
+        if !name.starts_with("user.") {
+            continue;
+        }
+        if let Ok(cname) = CString::new(name.as_bytes()) {
+            unsafe {
+                libc::fsetxattr(fd, cname.as_ptr(), value.as_ptr().cast(), value.len(), 0);
+            }
+        }
+    }
+    let times = [
+        libc::timespec {
+            tv_sec: dir.mtime,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: dir.mtime,
+            tv_nsec: 0,
+        },
+    ];
+    unsafe {
+        libc::futimens(fd, times.as_ptr());
+    }
+}
+
+fn apply_chown_xattrs(path: &Path, uid: u64, gid: u64, xattrs: &[(String, Vec<u8>)], ids: IdMap2) {
+    if uid < ids.uids
+        && gid < ids.gids
+        && let Ok(cpath) = CString::new(path.as_os_str().as_bytes())
+    {
+        unsafe {
+            libc::lchown(cpath.as_ptr(), uid as libc::uid_t, gid as libc::gid_t);
         }
     }
     #[cfg(target_os = "linux")]
@@ -1178,6 +1313,93 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(names, vec!["new"]);
+    }
+
+    #[test]
+    fn preserves_same_layer_additions_before_opaque_whiteout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("store")).unwrap();
+        let root = dir.path().join("root");
+        let layer1 = make_layer(&store, |writer| {
+            writer
+                .write_file(
+                    &Entry {
+                        path: "app/old".into(),
+                        mode: 0o644,
+                        size: 3,
+                        ..Default::default()
+                    },
+                    &b"old"[..],
+                )
+                .unwrap();
+        });
+        unpack_blob(&store, &layer1, &root, IdMap2::detect(), true).unwrap();
+        let layer2 = make_layer(&store, |writer| {
+            writer
+                .write_file(
+                    &Entry {
+                        path: "app/new".into(),
+                        mode: 0o644,
+                        size: 3,
+                        ..Default::default()
+                    },
+                    &b"new"[..],
+                )
+                .unwrap();
+            writer
+                .write_file(
+                    &Entry {
+                        path: "app/.wh..wh..opq".into(),
+                        mode: 0o644,
+                        size: 0,
+                        ..Default::default()
+                    },
+                    &[][..],
+                )
+                .unwrap();
+        });
+        unpack_blob(&store, &layer2, &root, IdMap2::detect(), true).unwrap();
+        assert_eq!(fs::read(root.join("app/new")).unwrap(), b"new");
+        assert!(!root.join("app/old").exists());
+    }
+
+    #[test]
+    fn refuses_directory_metadata_through_same_layer_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("store")).unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        fs::write(&outside, b"keep").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        let (path, file) = store.scratch_file("pivot").unwrap();
+        let mut writer = TarWriter::new(file);
+        writer
+            .add_empty(&Entry {
+                path: "pivot".into(),
+                kind: EntryKind::Directory,
+                mode: 0o4777,
+                ..Default::default()
+            })
+            .unwrap();
+        writer
+            .add_empty(&Entry {
+                path: "pivot".into(),
+                kind: EntryKind::Symlink,
+                link: outside.to_string_lossy().into_owned(),
+                mode: 0o777,
+                ..Default::default()
+            })
+            .unwrap();
+        writer.finish().unwrap();
+        let result = unpack_raw_tar(&path, &root, IdMap2::detect());
+        assert!(
+            result.is_err(),
+            "symlinked directory metadata must be rejected"
+        );
+        assert_eq!(
+            fs::metadata(&outside).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
     }
 
     #[test]

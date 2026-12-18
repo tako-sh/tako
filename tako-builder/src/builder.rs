@@ -36,6 +36,12 @@ impl Default for NetworkMode {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NamedBaseImage {
+    pub config: Value,
+    pub layers: Vec<Layer>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BuildOptions {
     pub context: PathBuf,
     /// Dockerfile path. Relative paths resolve against the build context.
@@ -55,6 +61,9 @@ pub struct BuildOptions {
     /// Named local build contexts for COPY --from=<name> and RUN mounts.
     #[serde(default)]
     pub named_contexts: BTreeMap<String, PathBuf>,
+    /// Image metadata for named contexts that refer to a built service image.
+    #[serde(default)]
+    pub named_context_bases: BTreeMap<String, NamedBaseImage>,
     /// Build secrets available to RUN --mount=type=secret,id=<id>.
     /// Values are host paths (not secret bytes) so helper requests stay clean.
     #[serde(default)]
@@ -86,6 +95,7 @@ impl BuildOptions {
             store: None,
             labels: BTreeMap::new(),
             named_contexts: BTreeMap::new(),
+            named_context_bases: BTreeMap::new(),
             secrets: BTreeMap::new(),
             capture_output: false,
             run_timeout_secs: default_run_timeout_secs(),
@@ -312,8 +322,21 @@ async fn build_core(mut opts: BuildOptions) -> Result<BuiltImage> {
     .await
     .map_err(|e| BuildError::new(format!("image builder task failed: {e}")))?;
     drop(build_lock);
-    maintenance_store.maybe_maintenance();
-    join
+    match join {
+        Ok(image) => {
+            let protected: std::collections::HashSet<String> = image
+                .layers
+                .iter()
+                .filter_map(|layer| layer.digest.strip_prefix("sha256:").map(str::to_string))
+                .collect();
+            maintenance_store.maybe_maintenance_protected(&protected);
+            Ok(image)
+        }
+        Err(error) => {
+            maintenance_store.maybe_maintenance();
+            Err(error)
+        }
+    }
 }
 
 fn trace_enabled() -> bool {
@@ -480,8 +503,24 @@ fn run_build(
         bases,
         named_contexts,
     };
+    let required = plan.required_stages()?;
     let mut stages: Vec<StageState> = Vec::new();
     for plan_stage in plan.stages.iter().take(plan.target + 1) {
+        if !required.contains(&plan_stage.index) {
+            stages.push(StageState {
+                index: plan_stage.index,
+                base_count: 0,
+                layers: Vec::new(),
+                config: Map::new(),
+                history: Vec::new(),
+                args: BTreeMap::new(),
+                cmd_set: false,
+                onbuild: Vec::new(),
+                tree: None,
+                applied_layers: 0,
+            });
+            continue;
+        }
         let mut stage = engine.initial_stage(plan_stage, &stages)?;
         let mut instructions = stage.onbuild.clone();
         instructions.extend(plan_stage.instructions.iter().cloned());
@@ -515,8 +554,20 @@ fn run_build(
         stages.push(stage);
     }
     let target = stages
-        .last()
+        .last_mut()
         .ok_or_else(|| BuildError::new("Dockerfile has no build stages"))?;
+    if !opts.labels.is_empty() {
+        let mut labels = target
+            .config
+            .get("Labels")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for (key, value) in &opts.labels {
+            labels.insert(key.clone(), Value::String(value.clone()));
+        }
+        target.config.insert("Labels".into(), Value::Object(labels));
+    }
     let diff_ids: Vec<String> = target.layers.iter().map(|l| l.diff_id.clone()).collect();
     let config = build_image_config(&opts.platform, &target.config, &target.history, &diff_ids)?;
     let config_bytes = serde_json::to_vec(&config).map_err(|e| BuildError::new(e.to_string()))?;
@@ -725,18 +776,44 @@ impl<'a> Engine<'a> {
                 state.config = config;
                 state.history = history;
             }
-        }
-        if !self.opts.labels.is_empty() {
-            let mut labels = state
-                .config
-                .get("Labels")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            for (key, value) in &self.opts.labels {
-                labels.insert(key.clone(), Value::String(value.clone()));
+            BaseSpec::NamedContext(name) => {
+                let base = self.opts.named_context_bases.get(name).ok_or_else(|| {
+                    BuildError::new(format!(
+                        "unsupported FROM named build context '{name}': image metadata is unavailable"
+                    ))
+                })?;
+                let mut config = base
+                    .config
+                    .get("config")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                for legacy in [
+                    "Image",
+                    "Hostname",
+                    "Domainname",
+                    "AttachStdin",
+                    "AttachStdout",
+                    "AttachStderr",
+                    "Tty",
+                    "OpenStdin",
+                    "StdinOnce",
+                ] {
+                    config.remove(legacy);
+                }
+                config.retain(|_, value| !value.is_null());
+                state.onbuild = take_onbuild(&mut config)?;
+                let history = base
+                    .config
+                    .get("history")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                state.layers = base.layers.clone();
+                state.base_count = state.layers.len();
+                state.config = config;
+                state.history = history;
             }
-            state.config.insert("Labels".into(), Value::Object(labels));
         }
         Ok(state)
     }
@@ -786,7 +863,24 @@ impl<'a> Engine<'a> {
             .to_string()
     }
 
-    fn env_for_run(&self, stage: &StageState) -> Vec<String> {
+    fn env_for_run(
+        &self,
+        stage: &StageState,
+        run_user: Option<&exec::RunUser>,
+        resolved: bool,
+    ) -> Vec<String> {
+        const PROXY_BUILD_ARGS: &[&str] = &[
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "FTP_PROXY",
+            "NO_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "ftp_proxy",
+            "no_proxy",
+            "all_proxy",
+        ];
         let mut env = self.env_vec(stage);
         let mut present: BTreeSet<String> = env
             .iter()
@@ -797,26 +891,53 @@ impl<'a> Engine<'a> {
                 env.push(format!("{key}={value}"));
             }
         }
+        for key in PROXY_BUILD_ARGS {
+            if present.contains(*key) {
+                continue;
+            }
+            if let Some(value) = self.opts.build_args.get(*key) {
+                present.insert((*key).to_string());
+                env.push(format!("{key}={value}"));
+            }
+        }
         if !present.contains("PATH") {
             env.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
         }
         if !present.contains("HOME") {
-            let user = stage
-                .config
-                .get("User")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim();
-            let root = user.is_empty()
-                || matches!(
-                    user,
-                    "0" | "0:0" | "root" | "root:root" | "0:root" | "root:0"
-                );
-            if root {
-                env.push("HOME=/root".into());
+            let home = if resolved {
+                match run_user {
+                    Some(user) => user
+                        .home
+                        .clone()
+                        .or_else(|| (user.uid == 0).then(|| "/root".to_string()))
+                        .unwrap_or_else(|| "/".to_string()),
+                    None => "/root".to_string(),
+                }
             } else {
-                env.push("HOME=/".into());
-            }
+                // Cache keys are computed before materializing the stage. The
+                // passwd-derived home is covered by the layer ancestry in the
+                // key, so a stable placeholder is sufficient here.
+                let raw = stage
+                    .config
+                    .get("User")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                let user_part = raw.split_once(':').map_or(raw, |(user, _)| user);
+                let root = raw.is_empty()
+                    || matches!(
+                        raw,
+                        "0" | "0:0" | "root" | "root:root" | "0:root" | "root:0"
+                    )
+                    || user_part == "root"
+                    || user_part.parse::<u64>().ok() == Some(0);
+                if root {
+                    "/root".to_string()
+                } else {
+                    "__passwd_home__".to_string()
+                }
+            };
+            env.push(format!("HOME={home}"));
         }
         env
     }
@@ -1175,42 +1296,69 @@ impl<'a> Engine<'a> {
         let mut produced = false;
         self.materialize_stage(stage)?;
         let root = stage.tree.as_ref().expect("materialized").root.clone();
+        let user_setting = stage
+            .config
+            .get("User")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let workdir_user = self.resolve_run_user_unmapped(stage, &user_setting)?;
+        let (workdir_uid, workdir_gid) = workdir_user
+            .as_ref()
+            .map(|user| (u64::from(user.uid), u64::from(user.gid)))
+            .unwrap_or((0, 0));
         let rel = path.trim_start_matches('/');
-        let target = if rel.is_empty() {
-            root.clone()
-        } else {
-            root.join(rel)
-        };
-        match fs::symlink_metadata(&target) {
-            Ok(meta) => {
-                if !meta.is_dir() {
-                    return Err(BuildError::new(format!("{path} is not a directory")));
+        let mut current = root.clone();
+        let mut missing = false;
+        let mut missing_rels = Vec::new();
+        if !rel.is_empty() {
+            for part in rel.split('/').filter(|part| !part.is_empty()) {
+                current.push(part);
+                let rel_so_far = current
+                    .strip_prefix(&root)
+                    .unwrap_or(&current)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if missing {
+                    missing_rels.push(rel_so_far);
+                    continue;
+                }
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                    Ok(_) => {
+                        return Err(BuildError::new(format!("{path} is not a directory")));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        missing = true;
+                        missing_rels.push(rel_so_far);
+                    }
+                    Err(e) => {
+                        return Err(BuildError::new(format!("inspect WORKDIR {path}: {e}")));
+                    }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if !rel.is_empty() {
-                    let temp = NamedTempFile::new_in(&self.workspace_path)?;
-                    let tar_path = temp.path().to_path_buf();
-                    let mut builder = TarBuilder::new(&tar_path)?;
-                    builder.writer().add_empty(&crate::tarwrite::Entry {
-                        path: rel.to_string(),
-                        kind: crate::tarwrite::EntryKind::Directory,
-                        mode: 0o755,
-                        uid: 0,
-                        gid: 0,
-                        mtime: 0,
-                        ..Default::default()
-                    })?;
-                    let diff_id = builder.finish()?;
-                    let layer = self.store.store_layer_from_tar(&tar_path, &diff_id)?;
-                    self.append_layer(stage, layer, false, Some(&tar_path))?;
-                    drop(temp);
-                    produced = true;
-                }
+        }
+        if !missing_rels.is_empty() {
+            let temp = NamedTempFile::new_in(&self.workspace_path)?;
+            let tar_path = temp.path().to_path_buf();
+            let mut builder = TarBuilder::new(&tar_path)?;
+            for rel_entry in &missing_rels {
+                builder.writer().add_empty(&crate::tarwrite::Entry {
+                    path: rel_entry.clone(),
+                    kind: crate::tarwrite::EntryKind::Directory,
+                    mode: 0o755,
+                    uid: workdir_uid,
+                    gid: workdir_gid,
+                    mtime: 0,
+                    ..Default::default()
+                })?;
             }
-            Err(e) => {
-                return Err(BuildError::new(format!("inspect WORKDIR {path}: {e}")));
-            }
+            let diff_id = builder.finish()?;
+            let layer = self.store.store_layer_from_tar(&tar_path, &diff_id)?;
+            self.append_layer(stage, layer, false, Some(&tar_path))?;
+            drop(temp);
+            produced = true;
         }
         stage.config.insert("WorkingDir".into(), json!(path));
         self.record_history(stage, "workdir", produced);
@@ -1229,6 +1377,9 @@ impl<'a> Engine<'a> {
         let (flags, rest) = parse_copy_flags(&instruction.args, &vars, !is_add)?;
         let args = if rest.trim_start().starts_with('[') {
             dockerfile::parse_json_strings(rest.trim(), instruction.line)?
+                .into_iter()
+                .map(|arg| dockerfile::expand_heredoc(&arg, &vars))
+                .collect::<Result<Vec<_>>>()?
         } else {
             dockerfile::expand_words(&rest, &vars)?
         };
@@ -1250,26 +1401,25 @@ impl<'a> Engine<'a> {
         }
         let cwd = self.workdir(stage);
         let joined = exec::join_image_path(&cwd, dest_raw)?;
-        let base_rel = joined.trim_start_matches('/').to_string();
         let mut as_dir = dest_raw.ends_with('/')
             || dest_raw == "."
             || dest_raw == "./"
             || joined == cwd
             || joined == "/";
-        if !as_dir {
-            self.materialize_stage(stage)?;
-            let root = &stage.tree.as_ref().expect("materialized").root;
-            let target = if base_rel.is_empty() {
-                root.clone()
-            } else {
-                root.join(&base_rel)
-            };
-            match fs::symlink_metadata(&target) {
-                Ok(meta) if meta.is_dir() => as_dir = true,
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
+        self.materialize_stage(stage)?;
+        let root = stage.tree.as_ref().expect("materialized").root.clone();
+        let base_rel = copy::resolve_path_below(&root, joined.trim_start_matches('/'), true, true)?
+            .unwrap_or_default();
+        let target = if base_rel.is_empty() {
+            root
+        } else {
+            root.join(&base_rel)
+        };
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if !as_dir && meta.is_dir() => as_dir = true,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         let (source_root, preserve_owner, context_mode, source_ignore): (
             PathBuf,
@@ -1396,7 +1546,7 @@ impl<'a> Engine<'a> {
         let mut links = LinkTracker::new();
         let mut emitted = 0usize;
         let mut seen = BTreeSet::new();
-        for (item_root, rel) in &archive_sources {
+        for (item_root, rel) in archive_sources.iter().rev() {
             let extract_dir = tempfile::tempdir_in(&self.workspace_path)?;
             fs::set_permissions(extract_dir.path(), fs::Permissions::from_mode(0o755))?;
             unpack::extract_archive(&item_root.join(rel), extract_dir.path(), self.ids)?;
@@ -1420,7 +1570,7 @@ impl<'a> Engine<'a> {
                 0,
             )?;
         }
-        for (item_root, rel, is_heredoc) in &file_sources {
+        for (item_root, rel, is_heredoc) in file_sources.iter().rev() {
             let source_path = if rel.is_empty() {
                 item_root.clone()
             } else {
@@ -1499,17 +1649,25 @@ impl<'a> Engine<'a> {
         };
         let user_id = numeric(user);
         let group_id = group.and_then(numeric);
+        if group == Some("") {
+            return Err(BuildError::new("empty group in --chown"));
+        }
         if let Some(uid) = user_id {
             let gid = match group {
-                Some(group) => group_id.ok_or_else(|| {
-                    BuildError::new(format!("unknown group '{group}' in --chown"))
-                })?,
+                Some(group) => match group_id {
+                    Some(gid) => gid,
+                    None if group == "root" => 0,
+                    None => {
+                        self.materialize_stage(stage)?;
+                        let root = stage.tree.as_ref().expect("materialized").root.clone();
+                        lookup_group(&root, group)?.ok_or_else(|| {
+                            BuildError::new(format!("unknown group '{group}' in --chown"))
+                        })?
+                    }
+                },
                 None => uid,
             };
             return Ok((uid, gid));
-        }
-        if group == Some("") {
-            return Err(BuildError::new("empty group in --chown"));
         }
         self.materialize_stage(stage)?;
         let root = stage.tree.as_ref().expect("materialized").root.clone();
@@ -1630,7 +1788,7 @@ impl<'a> Engine<'a> {
             }
             let lower_key = {
                 let mut parts: Vec<String> = vec![
-                    "lower-v1".into(),
+                    "lower-v0".into(),
                     self.ids.uids.to_string(),
                     self.ids.gids.to_string(),
                 ];
@@ -1797,7 +1955,6 @@ impl<'a> Engine<'a> {
             command.push(body.to_string());
             command
         };
-        let env = self.env_for_run(stage);
         let cwd = self.workdir(stage);
         let user_setting = stage
             .config
@@ -1855,16 +2012,17 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        let cache_env = self.env_for_run(stage, None, false);
         let cache_key = cacheable.then(|| {
             let ancestry: Vec<&str> = stage.layers.iter().map(|l| l.diff_id.as_str()).collect();
             let input = json!([
-                "run-v3",
+                "run-v0",
                 plan.platform.to_string(),
                 self.ids.uids,
                 self.ids.gids,
                 ancestry,
                 argv,
-                env,
+                cache_env,
                 cwd,
                 offline,
                 user_setting,
@@ -1893,8 +2051,9 @@ impl<'a> Engine<'a> {
         }
 
         self.materialize_stage(stage)?;
-        let tree_root = stage.tree.as_ref().expect("materialized").root.clone();
         let run_user = self.resolve_run_user(stage, &user_setting)?;
+        let env = self.env_for_run(stage, run_user.as_ref(), true);
+        let tree_root = stage.tree.as_ref().expect("materialized").root.clone();
         let (mount_specs, keeps) = self.build_run_mounts(&mounts, stages, &self.workspace_path)?;
         let capture = if self.opts.capture_output {
             Some(tempfile::NamedTempFile::new_in(&self.workspace_path)?)
@@ -1907,7 +2066,7 @@ impl<'a> Engine<'a> {
         let run_started = std::time::Instant::now();
         let timeout = (self.opts.run_timeout_secs != 0)
             .then(|| std::time::Duration::from_secs(self.opts.run_timeout_secs));
-        let result = exec::run_isolated(
+        let result = exec::run_isolated_as(
             &tree_root,
             &cwd,
             &argv,
@@ -1970,7 +2129,24 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    fn resolve_run_user(&self, stage: &StageState, raw: &str) -> Result<Option<(u32, u32)>> {
+    fn resolve_run_user(&self, stage: &StageState, raw: &str) -> Result<Option<exec::RunUser>> {
+        self.resolve_run_user_inner(stage, raw, true)
+    }
+
+    fn resolve_run_user_unmapped(
+        &self,
+        stage: &StageState,
+        raw: &str,
+    ) -> Result<Option<exec::RunUser>> {
+        self.resolve_run_user_inner(stage, raw, false)
+    }
+
+    fn resolve_run_user_inner(
+        &self,
+        stage: &StageState,
+        raw: &str,
+        require_mapping: bool,
+    ) -> Result<Option<exec::RunUser>> {
         let raw = raw.trim();
         if raw.is_empty()
             || matches!(
@@ -1999,12 +2175,38 @@ impl<'a> Engine<'a> {
             .as_ref()
             .expect("materialized before user resolution")
             .root;
+        let passwd = read_image_text(root, "etc/passwd").unwrap_or_default();
+        let mut passwd_name: Option<String> = None;
+        let mut passwd_home: Option<String> = None;
         let (uid, default_gid) = if let Some(uid) = numeric(user) {
-            (uid, 0)
+            let mut gid = 0u64;
+            for line in passwd.lines() {
+                let cols: Vec<&str> = line.split(':').collect();
+                if cols.len() >= 4 && cols[2].parse::<u64>().ok() == Some(uid) {
+                    if let Ok(found) = cols[3].parse::<u64>() {
+                        gid = found;
+                    }
+                    passwd_name = Some(cols[0].to_string());
+                    if let Some(home) = cols.get(5).filter(|home| home.starts_with('/')) {
+                        passwd_home = Some((*home).to_string());
+                    }
+                    break;
+                }
+            }
+            (uid, gid)
         } else if user == "root" {
+            passwd_name = Some("root".to_string());
+            for line in passwd.lines() {
+                let cols: Vec<&str> = line.split(':').collect();
+                if cols.len() >= 4 && cols[0] == "root" {
+                    if let Some(home) = cols.get(5).filter(|home| home.starts_with('/')) {
+                        passwd_home = Some((*home).to_string());
+                    }
+                    break;
+                }
+            }
             (0, 0)
         } else {
-            let passwd = read_image_text(root, "etc/passwd").unwrap_or_default();
             let mut found = None;
             for line in passwd.lines() {
                 let cols: Vec<&str> = line.split(':').collect();
@@ -2015,6 +2217,10 @@ impl<'a> Engine<'a> {
                     let gid: u64 = cols[3]
                         .parse()
                         .map_err(|_| BuildError::new("invalid gid in /etc/passwd"))?;
+                    passwd_name = Some(user.to_string());
+                    if let Some(home) = cols.get(5).filter(|home| home.starts_with('/')) {
+                        passwd_home = Some((*home).to_string());
+                    }
                     found = Some((uid, gid));
                     break;
                 }
@@ -2037,12 +2243,47 @@ impl<'a> Engine<'a> {
                 }
             }
         };
-        if uid >= self.ids.uids || gid >= self.ids.gids {
+        if uid > 4_294_967_294 || gid > 4_294_967_294 {
+            return Err(BuildError::new(format!("invalid RUN user IDs in '{raw}'")));
+        }
+        if require_mapping && (uid >= self.ids.uids || gid >= self.ids.gids) {
             return Err(BuildError::new(format!(
                 "RUN as '{raw}' needs mapped IDs (uid {uid}, gid {gid}) in the build user namespace; configure subordinate UID/GID ranges"
             )));
         }
-        Ok(Some((uid as u32, gid as u32)))
+        let mut supplementary_gids = Vec::new();
+        if group.is_none()
+            && let Some(username) = &passwd_name
+            && let Some(groups) = read_image_text(root, "etc/group")
+        {
+            for line in groups.lines() {
+                let cols: Vec<&str> = line.split(':').collect();
+                if cols.len() >= 4
+                    && let Ok(group_id) = cols[2].parse::<u64>()
+                    && group_id != gid
+                    && cols[3].split(',').any(|member| member == username)
+                {
+                    if group_id > 4_294_967_294 {
+                        continue;
+                    }
+                    if require_mapping && group_id >= self.ids.gids {
+                        return Err(BuildError::new(format!(
+                            "RUN as '{raw}' supplementary group {group_id} is outside the mapped GID range; configure subordinate GID ranges"
+                        )));
+                    }
+                    let gid = group_id as u32;
+                    if !supplementary_gids.contains(&gid) {
+                        supplementary_gids.push(gid);
+                    }
+                }
+            }
+        }
+        Ok(Some(exec::RunUser {
+            uid: uid as u32,
+            gid: gid as u32,
+            supplementary_gids,
+            home: passwd_home,
+        }))
     }
 
     fn parse_run_mounts(
@@ -2172,6 +2413,20 @@ impl<'a> Engine<'a> {
                         Some(value) => parse_octal_mode(value)?,
                         None => 0o755,
                     };
+                    let parse_id = |key: &str| -> Result<Option<u64>> {
+                        let Some(raw) = options.get(key) else {
+                            return Ok(None);
+                        };
+                        let value: u64 = raw.parse().map_err(|_| {
+                            BuildError::new(format!("invalid cache mount {key} '{raw}'"))
+                        })?;
+                        if value > 4_294_967_295 {
+                            return Err(BuildError::new(format!("cache mount {key} out of range")));
+                        }
+                        Ok(Some(value))
+                    };
+                    let uid = parse_id("uid")?;
+                    let gid = parse_id("gid")?;
                     RunMount {
                         target,
                         kind: RunMountKind::Cache {
@@ -2179,6 +2434,8 @@ impl<'a> Engine<'a> {
                             sharing,
                             read_only,
                             mode,
+                            uid,
+                            gid,
                         },
                     }
                 }
@@ -2270,6 +2527,34 @@ impl<'a> Engine<'a> {
         Ok(out)
     }
 
+    fn prepare_bind_mount(
+        &self,
+        root: &Path,
+        source: &str,
+        read_only: bool,
+        filter: Option<&IgnoreRules>,
+        keeps: &mut RunKeeps,
+    ) -> Result<(PathBuf, bool)> {
+        let filter_active = filter.is_some_and(|rules| !rules.is_empty());
+        if !filter_active && read_only {
+            return resolve_bind_source(root, source);
+        }
+        let temp = tempfile::tempdir_in(&self.workspace_path)?;
+        if filter_active {
+            let dest = temp.path().join("context");
+            copy_filtered_context(root, &dest, filter.expect("active filter"))?;
+            let resolved = resolve_bind_source(&dest, source)?;
+            keeps.temps.push(temp);
+            Ok(resolved)
+        } else {
+            let (source_path, is_file) = resolve_bind_source(root, source)?;
+            let dest = temp.path().join("source");
+            copy_mount_entry(&source_path, &dest, 0)?;
+            keeps.temps.push(temp);
+            Ok((dest, is_file))
+        }
+    }
+
     fn build_run_mounts(
         &self,
         mounts: &[RunMount],
@@ -2285,19 +2570,40 @@ impl<'a> Engine<'a> {
                     sharing,
                     read_only,
                     mode,
+                    uid,
+                    gid,
                 } => {
+                    let apply_owner = |path: &Path| -> Result<()> {
+                        fs::set_permissions(path, fs::Permissions::from_mode(*mode))?;
+                        if uid.is_some() || gid.is_some() {
+                            std::os::unix::fs::chown(
+                                path,
+                                uid.map(|v| v as u32),
+                                gid.map(|v| v as u32),
+                            )
+                            .map_err(|e| BuildError::new(format!("chown cache mount: {e}")))?;
+                        }
+                        Ok(())
+                    };
                     let dir = if *sharing == Sharing::Private {
                         let temp = tempfile::tempdir_in(workspace)?;
                         let path = temp.path().to_path_buf();
                         keeps.temps.push(temp);
-                        fs::set_permissions(&path, fs::Permissions::from_mode(*mode))?;
+                        apply_owner(&path)?;
                         path
                     } else {
-                        let key = crate::store::sha256_hex(format!("cache-v1\n{id}").as_bytes());
+                        let key = crate::store::sha256_hex(
+                            format!(
+                                "cache-v0\n{id}\n{mode}\n{}\n{}",
+                                uid.map_or_else(|| "default".to_string(), |v| v.to_string()),
+                                gid.map_or_else(|| "default".to_string(), |v| v.to_string())
+                            )
+                            .as_bytes(),
+                        );
                         let path = self.store.cache_mount_path(&key);
                         if !path.is_dir() {
                             fs::create_dir_all(&path)?;
-                            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(*mode));
+                            let _ = apply_owner(&path);
                         }
                         self.store.touch_cache_usage(&key);
                         let lock_path = self.store.lock_path(&key);
@@ -2342,12 +2648,27 @@ impl<'a> Engine<'a> {
                         .expect("materialized")
                         .root
                         .clone();
-                    let host = resolve_dir_below(&root, source)?;
-                    specs.push(MountSpec::bind(host, mount.target.clone(), *read_only));
+                    let (host, is_file) =
+                        self.prepare_bind_mount(&root, source, *read_only, None, &mut keeps)?;
+                    specs.push(if is_file {
+                        MountSpec::bind_file(host, mount.target.clone(), *read_only)
+                    } else {
+                        MountSpec::bind(host, mount.target.clone(), *read_only)
+                    });
                 }
                 RunMountKind::BindContext { source, read_only } => {
-                    let host = resolve_dir_below(&self.context, source)?;
-                    specs.push(MountSpec::bind(host, mount.target.clone(), *read_only));
+                    let (host, is_file) = self.prepare_bind_mount(
+                        &self.context,
+                        source,
+                        *read_only,
+                        Some(&self.ignore),
+                        &mut keeps,
+                    )?;
+                    specs.push(if is_file {
+                        MountSpec::bind_file(host, mount.target.clone(), *read_only)
+                    } else {
+                        MountSpec::bind(host, mount.target.clone(), *read_only)
+                    });
                 }
                 RunMountKind::BindNamedContext {
                     name,
@@ -2357,8 +2678,25 @@ impl<'a> Engine<'a> {
                     let root = self.named_contexts.get(name).ok_or_else(|| {
                         BuildError::new(format!("named context '{name}' is not available"))
                     })?;
-                    let host = resolve_dir_below(root, source)?;
-                    specs.push(MountSpec::bind(host, mount.target.clone(), *read_only));
+                    let filter = if self.opts.named_context_bases.contains_key(name) {
+                        None
+                    } else if root.join(".dockerignore").is_file() {
+                        Some(load_context_ignore(root)?)
+                    } else {
+                        None
+                    };
+                    let (host, is_file) = self.prepare_bind_mount(
+                        root,
+                        source,
+                        *read_only,
+                        filter.as_ref(),
+                        &mut keeps,
+                    )?;
+                    specs.push(if is_file {
+                        MountSpec::bind_file(host, mount.target.clone(), *read_only)
+                    } else {
+                        MountSpec::bind(host, mount.target.clone(), *read_only)
+                    });
                 }
                 RunMountKind::Secret { id, mode, .. } => {
                     let Some(path) = self.opts.secrets.get(id) else {
@@ -2425,6 +2763,8 @@ enum RunMountKind {
         sharing: Sharing,
         read_only: bool,
         mode: u32,
+        uid: Option<u64>,
+        gid: Option<u64>,
     },
     BindStage {
         stage: usize,
@@ -2456,13 +2796,17 @@ impl RunMount {
                 sharing,
                 read_only,
                 mode,
+                uid,
+                gid,
             } => json!([
                 "cache",
                 self.target,
                 read_only,
                 id,
                 format!("{sharing:?}"),
-                mode
+                mode,
+                uid,
+                gid
             ]),
             RunMountKind::BindStage {
                 stage,
@@ -2625,6 +2969,11 @@ fn parse_copy_flags(
         let body = token
             .strip_prefix("--")
             .ok_or_else(|| BuildError::new("invalid COPY flag"))?;
+        if matches!(body, "link" | "parents" | "exclude" | "keep-git-dir") {
+            return Err(BuildError::new(format!(
+                "COPY flag --{body} is not supported"
+            )));
+        }
         let (name, value) = body
             .split_once('=')
             .ok_or_else(|| BuildError::new(format!("COPY flag '{token}' requires a value")))?;
@@ -2766,7 +3115,7 @@ fn strip_leading_slash(value: &str) -> String {
     value.trim_start_matches('/').to_string()
 }
 
-fn resolve_dir_below(root: &Path, relative: &str) -> Result<PathBuf> {
+fn resolve_bind_source(root: &Path, relative: &str) -> Result<(PathBuf, bool)> {
     let mut parts: Vec<&str> = Vec::new();
     for part in relative.split('/') {
         match part {
@@ -2784,8 +3133,11 @@ fn resolve_dir_below(root: &Path, relative: &str) -> Result<PathBuf> {
             }
         }
     }
+    if parts.is_empty() {
+        return Ok((root.to_path_buf(), false));
+    }
     let mut current = root.to_path_buf();
-    for part in &parts {
+    for (index, part) in parts.iter().enumerate() {
         current.push(part);
         let meta = fs::symlink_metadata(&current)
             .map_err(|e| BuildError::new(format!("resolve mount source /{relative}: {e}")))?;
@@ -2794,23 +3146,156 @@ fn resolve_dir_below(root: &Path, relative: &str) -> Result<PathBuf> {
                 "mount source '{relative}' traverses a symlink"
             )));
         }
-        if !meta.is_dir() {
-            if part == parts.last().unwrap() {
+        if index + 1 < parts.len() {
+            if !meta.is_dir() {
                 return Err(BuildError::new(format!(
-                    "mount source '{relative}' is not a directory"
+                    "mount source '{relative}' traverses a non-directory"
                 )));
             }
-            return Err(BuildError::new(format!(
-                "mount source '{relative}' traverses a non-directory"
-            )));
+            continue;
         }
-    }
-    if !current.is_dir() {
+        if meta.is_dir() {
+            return Ok((current, false));
+        }
+        if meta.is_file() {
+            return Ok((current, true));
+        }
         return Err(BuildError::new(format!(
-            "mount source '{relative}' is not a directory"
+            "mount source '{relative}' is not a regular file or directory"
         )));
     }
-    Ok(current)
+    unreachable!()
+}
+
+fn copy_mount_entry(source: &Path, dest: &Path, depth: u32) -> Result<()> {
+    if depth > 256 {
+        return Err(BuildError::new("bind mount source tree is too deep"));
+    }
+    let meta = fs::symlink_metadata(source)
+        .map_err(|e| BuildError::new(format!("inspect mount source {}: {e}", source.display())))?;
+    if meta.file_type().is_symlink() {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let target = fs::read_link(source)?;
+        std::os::unix::fs::symlink(target, dest)?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dest)?;
+        let mut names = Vec::new();
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            if let Some(name) = entry.file_name().to_str().map(str::to_string) {
+                names.push(name);
+            }
+        }
+        names.sort();
+        for name in names {
+            copy_mount_entry(&source.join(&name), &dest.join(&name), depth + 1)?;
+        }
+        fs::set_permissions(dest, meta.permissions())?;
+        return Ok(());
+    }
+    if meta.is_file() {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(source, dest)?;
+        fs::set_permissions(dest, meta.permissions())?;
+        return Ok(());
+    }
+    Err(BuildError::new(format!(
+        "bind mount source {} is a special file",
+        source.display()
+    )))
+}
+
+fn copy_filtered_context(root: &Path, dest: &Path, rules: &IgnoreRules) -> Result<()> {
+    copy_filtered_context_entry(root, "", dest, rules, 0)?;
+    Ok(())
+}
+
+fn copy_filtered_context_entry(
+    root: &Path,
+    relative: &str,
+    dest: &Path,
+    rules: &IgnoreRules,
+    depth: u32,
+) -> Result<bool> {
+    if depth > 256 {
+        return Err(BuildError::new("build context tree is too deep"));
+    }
+    let source = if relative.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(relative)
+    };
+    let meta = fs::symlink_metadata(&source)
+        .map_err(|e| BuildError::new(format!("inspect build context /{relative}: {e}")))?;
+    if !relative.is_empty() && rules.excluded(Path::new(relative)) {
+        if meta.is_dir() && !meta.file_type().is_symlink() && rules.has_includes() {
+            let mut names = Vec::new();
+            for entry in fs::read_dir(&source)? {
+                let entry = entry?;
+                if let Some(name) = entry.file_name().to_str().map(str::to_string) {
+                    names.push(name);
+                }
+            }
+            names.sort();
+            let mut any = false;
+            for name in names {
+                let child = format!("{relative}/{name}");
+                if copy_filtered_context_entry(root, &child, &dest.join(&name), rules, depth + 1)? {
+                    any = true;
+                }
+            }
+            if any {
+                fs::create_dir_all(dest)?;
+                fs::set_permissions(dest, meta.permissions())?;
+            }
+            return Ok(any);
+        }
+        return Ok(false);
+    }
+    if meta.file_type().is_symlink() {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let target = fs::read_link(&source)?;
+        std::os::unix::fs::symlink(target, dest)?;
+        return Ok(true);
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dest)?;
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&source)? {
+            let entry = entry?;
+            if let Some(name) = entry.file_name().to_str().map(str::to_string) {
+                names.push(name);
+            }
+        }
+        names.sort();
+        for name in names {
+            let child = if relative.is_empty() {
+                name.clone()
+            } else {
+                format!("{relative}/{name}")
+            };
+            copy_filtered_context_entry(root, &child, &dest.join(&name), rules, depth + 1)?;
+        }
+        fs::set_permissions(dest, meta.permissions())?;
+        return Ok(true);
+    }
+    if meta.is_file() {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&source, dest)?;
+        fs::set_permissions(dest, meta.permissions())?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn read_image_text(root: &Path, relative: &str) -> Option<String> {

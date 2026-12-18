@@ -237,7 +237,7 @@ impl RegistryClient {
     ) -> Result<BaseImage> {
         let canonical = reference.canonical_name();
         let cache_key = Store::json_cache_key(&serde_json::json!({
-            "kind": "manifest-v1",
+            "kind": "manifest-v0",
             "reference": canonical,
             "platform": platform.to_string(),
         }));

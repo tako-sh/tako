@@ -29,7 +29,8 @@ pub fn expand_sources(root: &Path, patterns: &[String]) -> Result<Vec<String>> {
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
     for raw in patterns {
-        let expanded = expand_one_pattern(root, raw)?;
+        let mut expanded = expand_one_pattern(root, raw)?;
+        expanded.sort();
         for path in expanded {
             if seen.insert(path.clone()) {
                 paths.push(path);
@@ -39,8 +40,96 @@ pub fn expand_sources(root: &Path, patterns: &[String]) -> Result<Vec<String>> {
     if paths.is_empty() {
         return Err(BuildError::new("COPY has no matching source files"));
     }
-    paths.sort();
     Ok(paths)
+}
+
+/// Resolve symlinks in a path relative to an image/context root. Symlink
+/// targets are interpreted inside that root; absolute targets restart at the
+/// root and parent components never escape above it.
+pub fn resolve_path_below(
+    root: &Path,
+    relative: &str,
+    follow_final: bool,
+    allow_missing: bool,
+) -> Result<Option<String>> {
+    use std::collections::VecDeque;
+    let mut resolved: Vec<String> = Vec::new();
+    let mut queue: VecDeque<String> = relative
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut links = 0usize;
+    while let Some(part) = queue.pop_front() {
+        match part.as_str() {
+            "" | "." => continue,
+            ".." => {
+                resolved.pop();
+                continue;
+            }
+            _ => {}
+        }
+        if part.contains('\0') {
+            return Err(BuildError::new("path contains NUL"));
+        }
+        let is_final = queue.is_empty();
+        let mut candidate_parts = resolved.clone();
+        candidate_parts.push(part.clone());
+        let candidate = candidate_parts.join("/");
+        let full = root.join(&candidate);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_symlink() && (!is_final || follow_final) => {
+                links += 1;
+                if links > 40 {
+                    return Err(BuildError::new(format!(
+                        "too many symlinks resolving /{relative}"
+                    )));
+                }
+                let target = fs::read_link(&full)
+                    .map_err(|e| BuildError::new(format!("read link /{candidate}: {e}")))?;
+                let target = target.to_str().ok_or_else(|| {
+                    BuildError::new(format!("symlink /{candidate} target is not UTF-8"))
+                })?;
+                if target.starts_with('/') {
+                    resolved.clear();
+                }
+                let target_parts: Vec<String> = target
+                    .split('/')
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                for target_part in target_parts.into_iter().rev() {
+                    queue.push_front(target_part);
+                }
+            }
+            Ok(meta) => {
+                resolved.push(part);
+                if !is_final && !meta.is_dir() {
+                    return Err(BuildError::new(format!(
+                        "path /{relative} traverses non-directory /{candidate}"
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !allow_missing {
+                    return Ok(None);
+                }
+                resolved.push(part);
+                while let Some(remaining) = queue.pop_front() {
+                    match remaining.as_str() {
+                        "" | "." => {}
+                        ".." => {
+                            resolved.pop();
+                        }
+                        _ => resolved.push(remaining),
+                    }
+                }
+                return Ok(Some(resolved.join("/")));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Some(resolved.join("/")))
 }
 
 fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<String>> {
@@ -123,12 +212,16 @@ fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<String>> {
                         format!("{dir}/{name}")
                     };
                     if !last {
-                        let meta = fs::symlink_metadata(root.join(&child))?;
-                        if !meta.is_dir() {
+                        let Some(resolved) = resolve_path_below(root, &child, true, false)? else {
+                            continue;
+                        };
+                        if !root.join(&resolved).is_dir() {
                             continue;
                         }
+                        next.push(resolved);
+                    } else {
+                        next.push(child);
                     }
-                    next.push(child);
                 }
             } else {
                 let child = if dir.is_empty() {
@@ -136,21 +229,11 @@ fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<String>> {
                 } else {
                     format!("{dir}/{part}")
                 };
-                let path = root.join(&child);
-                match fs::symlink_metadata(&path) {
-                    Ok(meta) => {
-                        if !last && !meta.is_dir() {
-                            continue;
-                        }
-                        next.push(child);
+                if let Some(resolved) = resolve_path_below(root, &child, !last, false)? {
+                    if !last && !root.join(&resolved).is_dir() {
+                        continue;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => {
-                        return Err(BuildError::new(format!(
-                            "inspect '{}': {e}",
-                            path.display()
-                        )));
-                    }
+                    next.push(resolved);
                 }
             }
         }

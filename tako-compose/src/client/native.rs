@@ -276,10 +276,12 @@ pub(super) async fn package_native_compose(
         return Ok(());
     }
     let mut service_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut service_bases: BTreeMap<String, tako_builder::NamedBaseImage> = BTreeMap::new();
     for index in plan.order {
         let (spec, names) = &plan.groups[index];
         let representative = names.first().cloned().unwrap_or_default();
         let mut named_contexts = spec.named_contexts.clone();
+        let mut named_bases = BTreeMap::new();
         for (context_name, target_service) in &spec.service_contexts {
             let root = service_roots.get(target_service).ok_or_else(|| {
                 format!(
@@ -287,8 +289,12 @@ pub(super) async fn package_native_compose(
                 )
             })?;
             named_contexts.insert(context_name.clone(), root.clone());
+            if let Some(base) = service_bases.get(target_service) {
+                named_bases.insert(context_name.clone(), base.clone());
+            }
         }
         let mut options = build_group_options(spec, &target_platform, named_contexts);
+        options.named_context_bases = named_bases;
         options.dockerfile = write_inline_dockerfile(attempt.path(), &index.to_string(), spec)
             .map_err(|e| format!("Compose service '{representative}': {e}"))?;
         let image = tako_builder::build(options)
@@ -308,8 +314,13 @@ pub(super) async fn package_native_compose(
             image.materialize_rootfs(&dest).map_err(|e| {
                 format!("Materialize Compose service '{representative}' build context: {e}")
             })?;
+            let base = tako_builder::NamedBaseImage {
+                config: image.config.clone(),
+                layers: image.layers.clone(),
+            };
             for name in names {
                 service_roots.insert(name.clone(), dest.clone());
+                service_bases.insert(name.clone(), base.clone());
             }
         }
         let reference = format!("tako-bundle/{hex}:release");
@@ -358,10 +369,12 @@ pub(super) async fn push_native_compose(
         let platform_dir = attempt.path().join(format!("platform-{platform_index}"));
         std::fs::create_dir_all(&platform_dir).map_err(|e| e.to_string())?;
         let mut service_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut service_bases: BTreeMap<String, tako_builder::NamedBaseImage> = BTreeMap::new();
         for index in plan.order.clone() {
             let (spec, names) = &plan.groups[index];
             let representative = names.first().cloned().unwrap_or_default();
             let mut named_contexts = spec.named_contexts.clone();
+            let mut named_bases = BTreeMap::new();
             for (context_name, target_service) in &spec.service_contexts {
                 let root = service_roots.get(target_service).ok_or_else(|| {
                     format!(
@@ -369,8 +382,12 @@ pub(super) async fn push_native_compose(
                     )
                 })?;
                 named_contexts.insert(context_name.clone(), root.clone());
+                if let Some(base) = service_bases.get(target_service) {
+                    named_bases.insert(context_name.clone(), base.clone());
+                }
             }
             let mut options = build_group_options(spec, &target_platform, named_contexts);
+            options.named_context_bases = named_bases;
             options.dockerfile = write_inline_dockerfile(&platform_dir, &index.to_string(), spec)
                 .map_err(|e| format!("Compose service '{representative}': {e}"))?;
             let image = tako_builder::build(options)
@@ -384,8 +401,13 @@ pub(super) async fn push_native_compose(
                 image.materialize_rootfs(&dest).map_err(|e| {
                     format!("Materialize Compose service '{representative}' build context: {e}")
                 })?;
+                let base = tako_builder::NamedBaseImage {
+                    config: image.config.clone(),
+                    layers: image.layers.clone(),
+                };
                 for name in names {
                     service_roots.insert(name.clone(), dest.clone());
+                    service_bases.insert(name.clone(), base.clone());
                 }
             }
             for name in names {
@@ -742,15 +764,17 @@ fn parse_build_secrets(
         .as_array()
         .ok_or_else(|| format!("Compose service '{service}' build.secrets must be a list"))?;
     for item in items {
-        let raw_name = match item {
-            Value::String(name) => name.clone(),
-            Value::Object(map) => map
-                .get("source")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| {
-                    format!("Compose service '{service}' build.secrets entries need a source")
-                })?,
+        let (raw_name, raw_target) = match item {
+            Value::String(name) => (name.clone(), None),
+            Value::Object(map) => (
+                map.get("source")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        format!("Compose service '{service}' build.secrets entries need a source")
+                    })?,
+                map.get("target").and_then(Value::as_str),
+            ),
             _ => {
                 return Err(format!(
                     "Compose service '{service}' build.secrets entries must be names or mappings"
@@ -758,6 +782,9 @@ fn parse_build_secrets(
             }
         };
         let name = interpolate(&raw_name, vars)?;
+        let target = raw_target
+            .map(|value| interpolate(value, vars))
+            .transpose()?;
         let definition = build
             .get("secrets")
             .and_then(|secrets| secrets.get(&name))
@@ -780,7 +807,13 @@ fn parse_build_secrets(
                 path.display()
             ));
         }
-        out.insert(name, path);
+        let id = target.unwrap_or_else(|| name.clone());
+        if id.is_empty() || id.contains('/') || id.contains('\0') {
+            return Err(format!(
+                "Compose build secret '{name}' has an invalid target id"
+            ));
+        }
+        out.insert(id, path);
     }
     Ok(out)
 }

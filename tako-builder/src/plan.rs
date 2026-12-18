@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use crate::builder::BuildOptions;
+use crate::builder::{BuildOptions, NamedBaseImage};
 use crate::dockerfile::{self, Instruction};
 use crate::platform::Platform;
 use crate::reference::ImageRef;
@@ -11,6 +11,7 @@ pub enum BaseSpec {
     Scratch,
     Stage(usize),
     Registry(ImageRef),
+    NamedContext(String),
 }
 
 #[derive(Clone, Debug)]
@@ -49,8 +50,14 @@ impl Plan {
                             instructions: body,
                         });
                     }
-                    let (base, name) =
-                        parse_from(&instruction.args, &global, opts.platform.clone(), &stages)?;
+                    let (base, name) = parse_from(
+                        &instruction.args,
+                        &global,
+                        opts.platform.clone(),
+                        &stages,
+                        &opts.named_contexts,
+                        &opts.named_context_bases,
+                    )?;
                     if let Some(name) = &name {
                         if stages.iter().any(|s| {
                             s.name
@@ -136,10 +143,52 @@ impl Plan {
         })
     }
 
+    pub fn required_stages(&self) -> Result<HashSet<usize>> {
+        fn visit(plan: &Plan, index: usize, required: &mut HashSet<usize>) -> Result<()> {
+            let Some(stage) = plan.stages.get(index) else {
+                return Err(BuildError::new(format!("unknown stage '{index}'")));
+            };
+            if !required.insert(index) {
+                return Ok(());
+            }
+            if let BaseSpec::Stage(dependency) = &stage.base {
+                visit(plan, *dependency, required)?;
+            }
+            let mut visit_ref = |raw: &str| -> Result<()> {
+                if let Ok(stage_index) = plan.find_stage(raw) {
+                    visit(plan, stage_index, required)?;
+                }
+                Ok(())
+            };
+            for instruction in &stage.instructions {
+                if matches!(instruction.keyword.as_str(), "copy" | "add")
+                    && let Some(from) = copy_from_flag(&instruction.args)
+                {
+                    visit_ref(&from)?;
+                }
+                if instruction.keyword == "run" {
+                    for from in run_mount_froms(&instruction.args) {
+                        visit_ref(&from)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        let mut required = HashSet::new();
+        visit(self, self.target, &mut required)?;
+        Ok(required)
+    }
+
     pub fn registry_bases(&self) -> Vec<ImageRef> {
+        let Ok(required) = self.required_stages() else {
+            return Vec::new();
+        };
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for stage in &self.stages[..=self.target] {
+        for stage in &self.stages {
+            if !required.contains(&stage.index) {
+                continue;
+            }
             if let BaseSpec::Registry(reference) = &stage.base {
                 let key = reference.canonical_name();
                 if seen.insert(key) {
@@ -157,7 +206,13 @@ impl Plan {
     ) -> Vec<ImageRef> {
         let mut out = self.registry_bases();
         let mut seen: HashSet<String> = out.iter().map(|r| r.canonical_name()).collect();
-        for stage in &self.stages[..=self.target] {
+        let Ok(required) = self.required_stages() else {
+            return out;
+        };
+        for stage in &self.stages {
+            if !required.contains(&stage.index) {
+                continue;
+            }
             for instruction in &stage.instructions {
                 if !matches!(instruction.keyword.as_str(), "copy" | "add") {
                     continue;
@@ -236,6 +291,8 @@ fn parse_from(
     global: &BTreeMap<String, String>,
     platform: Platform,
     stages: &[StagePlan],
+    named_contexts: &BTreeMap<String, std::path::PathBuf>,
+    named_bases: &BTreeMap<String, NamedBaseImage>,
 ) -> Result<(BaseSpec, Option<String>)> {
     let words = dockerfile::expand_words(args, global)?;
     if words.is_empty() {
@@ -250,7 +307,7 @@ fn parse_from(
             })?;
             if requested.os != platform.os || requested.arch != platform.arch {
                 return Err(BuildError::new(format!(
-                    "FROM --platform={value} does not match the requested target platform {platform}"
+                    "unsupported FROM --platform={value}: does not match the requested target platform {platform}"
                 )));
             }
         } else {
@@ -293,6 +350,14 @@ fn parse_from(
             .is_some_and(|stage_name| stage_name.eq_ignore_ascii_case(&source))
     }) {
         BaseSpec::Stage(stage.index)
+    } else if named_contexts.contains_key(&source) {
+        if named_bases.contains_key(&source) {
+            BaseSpec::NamedContext(source.clone())
+        } else {
+            return Err(BuildError::new(format!(
+                "unsupported FROM named build context '{source}': image configuration is unavailable"
+            )));
+        }
     } else {
         BaseSpec::Registry(ImageRef::parse(&source)?)
     };
@@ -333,6 +398,53 @@ pub fn parse_arg(
         return Ok(Some((name, Some(value.clone()))));
     }
     Ok(Some((name, None)))
+}
+
+fn run_mount_froms(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = args.trim_start();
+    while rest.starts_with("--") {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..end];
+        if token == "--" {
+            break;
+        }
+        let (name, inline) = match token.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (token, None),
+        };
+        let next = rest[end..].trim_start();
+        if name == "--mount" {
+            let (value, consumed) = match inline {
+                Some(value) => (value.to_string(), 0),
+                None => {
+                    let next_end = next.find(char::is_whitespace).unwrap_or(next.len());
+                    (next[..next_end].to_string(), next_end)
+                }
+            };
+            for part in value.split(',') {
+                if let Some(from) = part.trim().strip_prefix("from=") {
+                    let from = from.trim_matches(['"', '\\']).to_string();
+                    if !from.is_empty() && !from.contains('$') && !out.contains(&from) {
+                        out.push(from);
+                    }
+                }
+            }
+            rest = if consumed == 0 {
+                next
+            } else {
+                next[consumed..].trim_start()
+            };
+            continue;
+        }
+        if matches!(name, "--network" | "--security") && inline.is_none() {
+            let next_end = next.find(char::is_whitespace).unwrap_or(next.len());
+            rest = next[next_end..].trim_start();
+        } else {
+            rest = next;
+        }
+    }
+    out
 }
 
 /// Read a literal --from flag from raw COPY/ADD arguments, before expansion.
@@ -386,6 +498,39 @@ COPY --from=build /out /out
         assert_eq!(plan.find_stage("2").unwrap(), 2);
         assert!(matches!(plan.stages[1].base, BaseSpec::Stage(0)));
         assert!(matches!(plan.stages[2].base, BaseSpec::Registry(_)));
+    }
+
+    #[test]
+    fn resolves_named_image_contexts_and_classifies_stage_platform_limits() {
+        let mut opts = options("");
+        opts.named_contexts
+            .insert("base".into(), std::env::temp_dir());
+        opts.named_context_bases.insert(
+            "base".into(),
+            NamedBaseImage {
+                config: serde_json::json!({
+                    "config": {"Env": ["APP=base"]},
+                    "history": [],
+                }),
+                layers: Vec::new(),
+            },
+        );
+        let plan = Plan::parse(
+            dockerfile::parse("FROM base AS runtime\nCOPY --from=base /a /b\n").unwrap(),
+            &opts,
+        )
+        .unwrap();
+        assert!(matches!(plan.stages[0].base, BaseSpec::NamedContext(ref name) if name == "base"));
+        assert!(plan.registry_bases().is_empty());
+        assert!(plan.all_registry_bases(&opts.named_contexts).is_empty());
+
+        let err = Plan::parse(
+            dockerfile::parse("FROM --platform=linux/amd64 alpine AS build\n").unwrap(),
+            &options(""),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(crate::is_unsupported_feature_error(&err), "{err}");
     }
 
     #[test]

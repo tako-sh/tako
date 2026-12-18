@@ -1,10 +1,17 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
-#[cfg(not(target_os = "linux"))]
 use std::time::Duration;
 
 use crate::{BuildError, Result};
+
+#[derive(Clone, Debug)]
+pub(crate) struct RunUser {
+    pub uid: u32,
+    pub gid: u32,
+    pub supplementary_gids: Vec<u32>,
+    pub home: Option<String>,
+}
 
 #[derive(Clone, Debug)]
 pub struct MountSpec {
@@ -426,14 +433,14 @@ mod imp {
         recursive: bool,
     }
 
-    pub fn run_isolated(
+    pub(crate) fn run_isolated_as(
         root: &Path,
         cwd: &str,
         argv: &[String],
         env: &[String],
         offline: bool,
         mounts: &[MountSpec],
-        user: Option<(u32, u32)>,
+        user: Option<super::RunUser>,
         capture_path: Option<&Path>,
         timeout: Option<Duration>,
     ) -> Result<()> {
@@ -468,7 +475,7 @@ mod imp {
         argv: &[String],
         env: &[String],
         offline: bool,
-        user: Option<(u32, u32)>,
+        user: Option<super::RunUser>,
         capture_fd: i32,
         timeout: Option<Duration>,
         prepared: &PreparedRoot,
@@ -539,6 +546,19 @@ mod imp {
                 recursive: mount.recursive,
             });
         }
+
+        let user_ids = user.as_ref().map(|user| (user.uid, user.gid));
+        let supplementary: Vec<libc::gid_t> = user
+            .as_ref()
+            .map(|user| {
+                user.supplementary_gids
+                    .iter()
+                    .map(|&gid| gid as libc::gid_t)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let supplementary_ptr = supplementary.as_ptr();
+        let supplementary_len = supplementary.len();
 
         let dev_names: Vec<CString> = ["null", "zero", "random", "urandom", "full"]
             .iter()
@@ -616,7 +636,9 @@ mod imp {
                     devices_ptr,
                     devices_len,
                     offline,
-                    user,
+                    user_ids,
+                    supplementary_ptr,
+                    supplementary_len,
                     capture_fd,
                 );
                 libc::_exit(code);
@@ -836,6 +858,8 @@ mod imp {
         devices_len: usize,
         offline: bool,
         user: Option<(u32, u32)>,
+        supplementary_gids: *const libc::gid_t,
+        supplementary_len: usize,
         capture_fd: i32,
     ) -> i32 {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -898,7 +922,12 @@ mod imp {
             }
         }
         if let Some((uid, gid)) = user {
-            if libc::setgroups(0, std::ptr::null()) != 0 {
+            let groups = if supplementary_len == 0 {
+                std::ptr::null()
+            } else {
+                supplementary_gids
+            };
+            if libc::setgroups(supplementary_len, groups) != 0 {
                 return child_fail(status_write, 6, errno());
             }
             if libc::setgid(gid) != 0 {
@@ -993,7 +1022,7 @@ mod imp {
                 (libc::BPF_RET | libc::BPF_K) as u16,
                 0,
                 0,
-                SECCOMP_RET_ALLOW,
+                SECCOMP_RET_ERRNO | (libc::EPERM as u32),
             );
             at += 1;
             filter[at] = insn((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, 0, 0, 0);
@@ -1107,6 +1136,22 @@ mod imp {
             c"tmpfs".as_ptr(),
             libc::MS_NOSUID,
             c"mode=755,size=16m".as_ptr().cast(),
+        ) != 0
+        {
+            return Err(ChildError(4, errno()));
+        }
+        if libc::mkdir(c"dev/shm".as_ptr(), 0o1777) != 0 {
+            return Err(ChildError(4, errno()));
+        }
+        if libc::chmod(c"dev/shm".as_ptr(), 0o1777) != 0 {
+            return Err(ChildError(4, errno()));
+        }
+        if libc::mount(
+            c"tmpfs".as_ptr(),
+            c"dev/shm".as_ptr(),
+            c"tmpfs".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            c"mode=1777,size=64m".as_ptr().cast(),
         ) != 0
         {
             return Err(ChildError(4, errno()));
@@ -1284,17 +1329,47 @@ mod imp {
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::run_isolated;
+pub(crate) use imp::run_isolated_as;
+
+#[allow(dead_code)]
+pub fn run_isolated(
+    root: &Path,
+    cwd: &str,
+    argv: &[String],
+    env: &[String],
+    offline: bool,
+    mounts: &[MountSpec],
+    user: Option<(u32, u32)>,
+    capture_path: Option<&Path>,
+    timeout: Option<Duration>,
+) -> Result<()> {
+    run_isolated_as(
+        root,
+        cwd,
+        argv,
+        env,
+        offline,
+        mounts,
+        user.map(|(uid, gid)| RunUser {
+            uid,
+            gid,
+            supplementary_gids: Vec::new(),
+            home: None,
+        }),
+        capture_path,
+        timeout,
+    )
+}
 
 #[cfg(not(target_os = "linux"))]
-pub fn run_isolated(
+pub(crate) fn run_isolated_as(
     _root: &Path,
     _cwd: &str,
     _argv: &[String],
     _env: &[String],
     _offline: bool,
     _mounts: &[MountSpec],
-    _user: Option<(u32, u32)>,
+    _user: Option<RunUser>,
     _capture_path: Option<&Path>,
     _timeout: Option<Duration>,
 ) -> Result<()> {

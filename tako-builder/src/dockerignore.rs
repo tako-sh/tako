@@ -77,6 +77,10 @@ impl DockerIgnore {
         self.has_includes
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
     pub fn excluded(&self, relative: &Path) -> bool {
         if self.rules.is_empty() {
             return false;

@@ -101,12 +101,7 @@ fn scan_heredoc_markers(line: &str) -> Vec<(String, String, bool, bool)> {
                     continue;
                 }
                 let raw_token = line[start..i].to_string();
-                markers.push((
-                    raw_token,
-                    marker,
-                    delimiter_quote != Some(b'\''),
-                    strip_tabs,
-                ));
+                markers.push((raw_token, marker, delimiter_quote.is_none(), strip_tabs));
             }
             _ => i += 1,
         }
@@ -148,7 +143,7 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
         if trimmed.is_empty() && pending.is_empty() {
             continue;
         }
-        if trimmed.starts_with('#') && pending.is_empty() {
+        if trimmed.starts_with('#') {
             continue;
         }
         if pending.is_empty() {
@@ -609,6 +604,20 @@ mod tests {
         assert_eq!(parsed[2].heredocs[0].content, "one\ntwo\n");
         assert!(!parsed[2].heredocs[0].expand);
         assert!(parsed[2].heredocs[0].strip_tabs);
+    }
+
+    #[test]
+    fn skips_comment_lines_inside_continued_instructions_and_quoted_double_heredocs() {
+        let parsed = parse(
+            "FROM alpine\nRUN echo one \\\n# ignored comment\n  && echo two\nCOPY <<\"EOF\" /template\n${TEMPLATE}\nEOF\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[1].keyword, "run");
+        assert_eq!(parsed[1].args, "echo one && echo two");
+        assert_eq!(parsed[2].keyword, "copy");
+        assert_eq!(parsed[2].heredocs[0].content, "${TEMPLATE}\n");
+        assert!(!parsed[2].heredocs[0].expand);
     }
 
     #[test]

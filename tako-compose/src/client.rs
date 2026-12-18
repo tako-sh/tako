@@ -875,6 +875,82 @@ services:
     }
     #[tokio::test]
     #[ignore = "requires the native builder"]
+    async fn native_compose_builds_from_service_context_image() {
+        let project = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::create_dir_all(root.join("base")).unwrap();
+        std::fs::write(root.join("base/marker"), "base-content\n").unwrap();
+        std::fs::write(
+            root.join("base/Dockerfile"),
+            "FROM scratch\nENV BASE=yes\nCOPY marker /marker\nCMD [\"/marker\"]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::write(root.join("web/web-marker"), "web-content\n").unwrap();
+        std::fs::write(
+            root.join("web/Dockerfile"),
+            "FROM base\nCOPY web-marker /web-marker\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("compose.yaml"),
+            r#"
+services:
+  base:
+    build: ./base
+  web:
+    build:
+      context: ./web
+      additional_contexts:
+        base: service:base
+    x-tako: {http: true}
+"#,
+        )
+        .unwrap();
+        let config = config::load_config(root, "compose.yaml").unwrap();
+        let platform = if cfg!(target_arch = "aarch64") {
+            "linux/arm64"
+        } else {
+            "linux/amd64"
+        };
+        package_compose_images(
+            root,
+            root,
+            &config,
+            platform,
+            &BTreeMap::new(),
+            staging.path(),
+        )
+        .await
+        .unwrap();
+        let app = staging.path().join("app");
+        let model = config::load_source(&app, "compose.yaml").unwrap();
+        let web_image = model["services"]["web"]["image"].as_str().unwrap();
+        let hash = web_image
+            .strip_prefix("tako-bundle/")
+            .unwrap()
+            .strip_suffix(":release")
+            .unwrap();
+        let archive =
+            fs::File::open(staging.path().join("images").join(format!("{hash}.tar"))).unwrap();
+        let mut tar = tar::Archive::new(archive);
+        let config_entry = tar
+            .entries()
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.path().unwrap().as_ref() == Path::new("config.json"))
+            .unwrap();
+        let image_config: Value = serde_json::from_reader(config_entry).unwrap();
+        assert_eq!(
+            image_config["config"]["Cmd"],
+            serde_json::json!(["/marker"])
+        );
+        let env = image_config["config"]["Env"].as_array().unwrap();
+        assert!(env.iter().any(|value| value == "BASE=yes"));
+    }
+    #[tokio::test]
+    #[ignore = "requires the native builder"]
     async fn native_compose_builds_independent_services_concurrently() {
         let project = tempfile::tempdir().unwrap();
         let staging = tempfile::tempdir().unwrap();

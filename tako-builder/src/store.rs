@@ -411,6 +411,12 @@ impl Store {
 
     /// Run cache maintenance at most once per hour when a build completes.
     pub fn maybe_maintenance(&self) {
+        self.maybe_maintenance_protected(&std::collections::HashSet::new());
+    }
+
+    /// Run cache maintenance while retaining blobs for the listed digest hex
+    /// values (for example layers of an image about to be exported).
+    pub fn maybe_maintenance_protected(&self, protected: &std::collections::HashSet<String>) {
         let stamp = self.root.join(".maintenance");
         if let Ok(meta) = fs::metadata(&stamp)
             && let Ok(modified) = meta.modified()
@@ -427,7 +433,7 @@ impl Store {
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(10 * 1024 * 1024 * 1024);
-        let _ = self.maintenance(limit);
+        let _ = self.maintenance_protected(limit, protected);
         let _ = fs::write(&stamp, b"");
     }
 
@@ -435,7 +441,15 @@ impl Store {
     /// then evict the least-recently-used base trees and mount caches until
     /// total cache size fits `max_bytes`.
     pub fn maintenance(&self, max_bytes: u64) -> Result<()> {
-        use std::collections::{HashMap, HashSet};
+        self.maintenance_protected(max_bytes, &std::collections::HashSet::new())
+    }
+
+    fn maintenance_protected(
+        &self,
+        max_bytes: u64,
+        protected: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        use std::collections::HashMap;
         use std::time::SystemTime;
         let now = SystemTime::now();
         let age = |path: &Path| -> u64 {
@@ -469,9 +483,11 @@ impl Store {
             }
         }
 
-        // Collect blobs referenced by registry refs and live run receipts.
-        let mut referenced: HashSet<String> = HashSet::new();
-        let add_digest = |set: &mut HashSet<String>, digest: &str| {
+        // Collect blobs referenced by registry refs, live run receipts and
+        // protected in-flight outputs. Protected digests stay alive even when
+        // their old run receipts are expired below.
+        let mut referenced: std::collections::HashSet<String> = protected.clone();
+        let add_digest = |set: &mut std::collections::HashSet<String>, digest: &str| {
             if let Some(hex) = digest.strip_prefix("sha256:")
                 && hex.len() == 64
             {
@@ -619,7 +635,7 @@ impl Store {
                 *run_counts.entry(hex.clone()).or_default() += 1;
             }
             run_blobs.sort_by_key(|(_, age, _)| std::cmp::Reverse(*age));
-            for (receipt, _, hex) in run_blobs {
+            for (receipt, _age, hex) in run_blobs {
                 if total <= target {
                     break;
                 }
@@ -763,6 +779,36 @@ mod tests {
         assert!(!lower_a.exists(), "oldest lower tree should be evicted");
         assert!(lower_b.exists(), "recent lower tree should stay");
         assert!(store.root_size() < 100_000);
+    }
+
+    #[test]
+    fn maintenance_protected_retains_returned_run_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("layer.tar");
+        fs::write(&raw, b"payload".repeat(100)).unwrap();
+        let diff_id = format!("sha256:{}", sha256_hex(&fs::read(&raw).unwrap()));
+        let make = |name: &str| {
+            let store = Store::new(dir.path().join(name)).unwrap();
+            let layer = store.store_layer_from_tar(&raw, &diff_id).unwrap();
+            store.write_run("run-key", Some(&layer)).unwrap();
+            (store, layer)
+        };
+        let (store, layer) = make("protected");
+        let hex = layer.digest.strip_prefix("sha256:").unwrap().to_string();
+        let mut protected = std::collections::HashSet::new();
+        protected.insert(hex);
+        store.maintenance_protected(1, &protected).unwrap();
+        assert!(
+            store.blob_exists(&layer),
+            "protected layer blob was evicted"
+        );
+
+        let (store, layer) = make("unprotected");
+        store.maintenance(1).unwrap();
+        assert!(
+            !store.blob_exists(&layer),
+            "unprotected layer blob should be evicted"
+        );
     }
 
     #[test]

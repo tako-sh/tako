@@ -343,3 +343,198 @@ async fn add_extracts_local_tar_archives_into_the_destination_directory() {
     assert_eq!(entry.1 & 0o7777, 0o640);
     assert_eq!(entry.5.as_deref(), Some("hello-archive\n"));
 }
+
+#[tokio::test]
+async fn json_copy_expands_environment_and_multisource_order_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(context.join("zdir")).unwrap();
+    fs::create_dir_all(context.join("adir")).unwrap();
+    fs::write(context.join("zdir/config.json"), b"first").unwrap();
+    fs::write(context.join("adir/config.json"), b"later").unwrap();
+    fs::write(context.join("marker"), b"json-content").unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\n\
+         ENV DEST=/json\n\
+         COPY zdir/ adir/ /app/\n\
+         COPY [\"marker\", \"${DEST}/renamed\"]\n",
+    )
+    .unwrap();
+    let image = build(options(&context, &store)).await.unwrap();
+    let staging = dir.path().join("staging");
+    let bundle = export_tako_bundle(&image, &staging).unwrap();
+    let (_, _, entries) = read_bundle(&bundle);
+    let config = entries
+        .iter()
+        .find(|entry| entry.0 == "app/config.json")
+        .unwrap();
+    assert_eq!(config.5.as_deref(), Some("later"));
+    let renamed = entries
+        .iter()
+        .find(|entry| entry.0 == "json/renamed")
+        .unwrap();
+    assert_eq!(renamed.5.as_deref(), Some("json-content"));
+}
+
+#[tokio::test]
+async fn copy_resolves_source_and_destination_symlinks_within_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(context.join("rootfs/usr/bin")).unwrap();
+    fs::write(context.join("rootfs/usr/bin/tool"), b"tool-via-symlink").unwrap();
+    unix_fs::symlink("usr/bin", context.join("rootfs/bin")).unwrap();
+    fs::write(context.join("app"), b"dest-via-symlink").unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch AS tools\n\
+         COPY rootfs/ /\n\
+         FROM scratch AS final\n\
+         COPY --from=tools /bin/tool /tool\n\
+         COPY --from=tools /bin /bin\n\
+         COPY app /bin/app\n\
+         CMD [\"/tool\"]\n",
+    )
+    .unwrap();
+    let image = build(options(&context, &store)).await.unwrap();
+    let staging = dir.path().join("staging");
+    let bundle = export_tako_bundle(&image, &staging).unwrap();
+    let (_, _, entries) = read_bundle(&bundle);
+    let tool = entries.iter().find(|entry| entry.0 == "tool").unwrap();
+    assert_eq!(tool.5.as_deref(), Some("tool-via-symlink"));
+    let bin = entries.iter().find(|entry| entry.0 == "bin").unwrap();
+    assert_eq!(bin.4, "usr/bin");
+    let dest = entries
+        .iter()
+        .find(|entry| entry.0 == "usr/bin/app")
+        .unwrap();
+    assert_eq!(dest.5.as_deref(), Some("dest-via-symlink"));
+}
+
+#[tokio::test]
+async fn copy_chown_named_group_with_numeric_uid_and_workdir_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(&context).unwrap();
+    fs::write(context.join("group"), b"app:x:1001:\n").unwrap();
+    fs::write(context.join("marker"), b"owned").unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\n\
+         COPY group /etc/group\n\
+         COPY --chown=1000:app marker /owned\n\
+         USER 123:456\n\
+         WORKDIR /new/nested\n\
+         CMD [\"true\"]\n",
+    )
+    .unwrap();
+    let image = build(options(&context, &store)).await.unwrap();
+    let staging = dir.path().join("staging");
+    let bundle = export_tako_bundle(&image, &staging).unwrap();
+    let (_, _, entries) = read_bundle(&bundle);
+    let marker = entries.iter().find(|entry| entry.0 == "owned").unwrap();
+    assert_eq!((marker.2, marker.3), (1000, 1001));
+    let workdir = entries
+        .iter()
+        .find(|entry| entry.0 == "new/nested")
+        .unwrap();
+    assert_eq!((workdir.2, workdir.3), (123, 456));
+    let parent = entries.iter().find(|entry| entry.0 == "new").unwrap();
+    assert_eq!((parent.2, parent.3), (123, 456));
+}
+
+#[tokio::test]
+async fn quoted_double_heredoc_copy_stays_literal() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(&context).unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\n\
+         ENV TEMPLATE=expanded\n\
+         COPY <<\"EOF\" /literal\n\
+         ${TEMPLATE}\n\
+         EOF\n",
+    )
+    .unwrap();
+    let image = build(options(&context, &store)).await.unwrap();
+    let staging = dir.path().join("staging");
+    let bundle = export_tako_bundle(&image, &staging).unwrap();
+    let (_, _, entries) = read_bundle(&bundle);
+    let literal = entries.iter().find(|entry| entry.0 == "literal").unwrap();
+    assert_eq!(literal.5.as_deref(), Some("${TEMPLATE}\n"));
+}
+
+#[tokio::test]
+async fn from_named_service_context_preserves_base_image_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_context = dir.path().join("base");
+    let web_context = dir.path().join("web");
+    let store = dir.path().join("store");
+    fs::create_dir_all(&base_context).unwrap();
+    fs::create_dir_all(&web_context).unwrap();
+    fs::write(base_context.join("base-marker"), b"base").unwrap();
+    fs::write(
+        base_context.join("Dockerfile"),
+        "FROM scratch\n\
+         ENV BASE=yes\n\
+         COPY base-marker /base-marker\n\
+         CMD [\"/base-marker\"]\n",
+    )
+    .unwrap();
+    let base = build(options(&base_context, &store)).await.unwrap();
+    fs::write(web_context.join("web-marker"), b"web").unwrap();
+    fs::write(
+        web_context.join("Dockerfile"),
+        "FROM base\nCOPY web-marker /web-marker\n",
+    )
+    .unwrap();
+    let mut opts = options(&web_context, &store);
+    opts.named_contexts
+        .insert("base".into(), base_context.clone());
+    opts.named_context_bases.insert(
+        "base".into(),
+        tako_builder::NamedBaseImage {
+            config: base.config.clone(),
+            layers: base.layers.clone(),
+        },
+    );
+    let image = build(opts).await.unwrap();
+    assert_eq!(
+        image.config["config"]["Cmd"],
+        serde_json::json!(["/base-marker"])
+    );
+    let env = image.config["config"]["Env"].as_array().unwrap();
+    assert!(env.iter().any(|value| value == "BASE=yes"));
+    assert_eq!(image.layers.len(), base.layers.len() + 1);
+    let staging = dir.path().join("staging");
+    let bundle = export_tako_bundle(&image, &staging).unwrap();
+    let (_, _, entries) = read_bundle(&bundle);
+    assert!(entries.iter().any(|entry| entry.0 == "base-marker"));
+    assert!(entries.iter().any(|entry| entry.0 == "web-marker"));
+}
+
+#[tokio::test]
+async fn frontend_labels_override_dockerfile_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(&context).unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nLABEL source=dockerfile only=docker\n",
+    )
+    .unwrap();
+    let mut opts = options(&context, &store);
+    opts.labels.insert("source".into(), "frontend".into());
+    opts.labels.insert("extra".into(), "compose".into());
+    let image = build(opts).await.unwrap();
+    let labels = &image.config["config"]["Labels"];
+    assert_eq!(labels["source"], "frontend");
+    assert_eq!(labels["only"], "docker");
+    assert_eq!(labels["extra"], "compose");
+}
