@@ -1,0 +1,465 @@
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+use crate::dockerignore::{DockerIgnore, component_match};
+use crate::layer::{self, LinkTracker};
+use crate::tarwrite::{HashingWriter, TarWriter};
+use crate::unpack::IdMap2;
+use crate::{BuildError, Result};
+
+pub struct CopyMode {
+    /// Force an owner for every copied entry (--chown).
+    pub owner: Option<(u64, u64)>,
+    /// Force a file mode for every copied entry (--chmod).
+    pub mode: Option<u32>,
+    /// Preserve source ownership for COPY --from when IDs can be mapped.
+    pub preserve_owner: bool,
+    /// Context-relative ignore rules (None for COPY --from).
+    pub ignore: Option<DockerIgnore>,
+    /// Whether this is a COPY from the build context (ignore + default root).
+    pub context: bool,
+}
+
+pub fn expand_sources(root: &Path, patterns: &[String]) -> Result<Vec<String>> {
+    if patterns.is_empty() {
+        return Err(BuildError::new("COPY requires at least one source"));
+    }
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in patterns {
+        let expanded = expand_one_pattern(root, raw)?;
+        for path in expanded {
+            if seen.insert(path.clone()) {
+                paths.push(path);
+            }
+        }
+    }
+    if paths.is_empty() {
+        return Err(BuildError::new("COPY has no matching source files"));
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<String>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(BuildError::new("COPY source cannot be empty"));
+    }
+    let cleaned = raw.trim_start_matches('/');
+    if cleaned.split('/').any(|p| p == "..") {
+        return Err(BuildError::new(format!(
+            "COPY source '{raw}' cannot contain '..'"
+        )));
+    }
+    let parts: Vec<&str> = cleaned
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    if parts.is_empty() {
+        return Ok(vec![String::new()]);
+    }
+    let mut current = vec![String::new()];
+    for (index, part) in parts.iter().enumerate() {
+        let last = index + 1 == parts.len();
+        if *part == ".." {
+            return Err(BuildError::new(format!("invalid COPY source '{raw}'")));
+        }
+        let mut next = Vec::new();
+        if *part == "**" {
+            if last {
+                for dir in &current {
+                    collect_all(root, dir, &mut next, 0)?;
+                }
+            } else {
+                for dir in &current {
+                    collect_dirs_including_root(root, dir, &mut next, 0)?;
+                }
+            }
+            next.sort();
+            next.dedup();
+            current = next;
+            continue;
+        }
+        let wildcard = part.bytes().any(|b| matches!(b, b'*' | b'?' | b'['));
+        for dir in &current {
+            let dir_path = if dir.is_empty() {
+                root.to_path_buf()
+            } else {
+                root.join(dir)
+            };
+            if wildcard {
+                let meta = match fs::symlink_metadata(&dir_path) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(BuildError::new(format!(
+                            "inspect '{}': {e}",
+                            dir_path.display()
+                        )));
+                    }
+                };
+                if !meta.is_dir() {
+                    continue;
+                }
+                let mut names = Vec::new();
+                for entry in fs::read_dir(&dir_path)? {
+                    let entry = entry?;
+                    let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    names.push(name);
+                }
+                names.sort();
+                for name in names {
+                    if !component_match(part, &name) {
+                        continue;
+                    }
+                    let child = if dir.is_empty() {
+                        name
+                    } else {
+                        format!("{dir}/{name}")
+                    };
+                    if !last {
+                        let meta = fs::symlink_metadata(root.join(&child))?;
+                        if !meta.is_dir() {
+                            continue;
+                        }
+                    }
+                    next.push(child);
+                }
+            } else {
+                let child = if dir.is_empty() {
+                    (*part).to_string()
+                } else {
+                    format!("{dir}/{part}")
+                };
+                let path = root.join(&child);
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) => {
+                        if !last && !meta.is_dir() {
+                            continue;
+                        }
+                        next.push(child);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(BuildError::new(format!(
+                            "inspect '{}': {e}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+        }
+        next.sort();
+        next.dedup();
+        current = next;
+        if current.is_empty() {
+            break;
+        }
+    }
+    if current.is_empty() {
+        return Err(BuildError::new(format!(
+            "COPY source '{raw}' matched no files"
+        )));
+    }
+    Ok(current)
+}
+
+fn collect_all(root: &Path, rel: &str, out: &mut Vec<String>, depth: u32) -> Result<()> {
+    if depth > 64 {
+        return Err(BuildError::new("COPY source tree is too deep"));
+    }
+    let dir = if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    let meta = fs::symlink_metadata(&dir)?;
+    if !meta.is_dir() {
+        out.push(rel.to_string());
+        return Ok(());
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str().map(str::to_string) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    for name in names {
+        let child = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        let meta = fs::symlink_metadata(root.join(&child))?;
+        out.push(child.clone());
+        if meta.is_dir() {
+            collect_all(root, &child, out, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_dirs_including_root(
+    root: &Path,
+    rel: &str,
+    out: &mut Vec<String>,
+    depth: u32,
+) -> Result<()> {
+    if depth > 64 {
+        return Err(BuildError::new("COPY source tree is too deep"));
+    }
+    let dir = if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => out.push(rel.to_string()),
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str().map(str::to_string) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    for name in names {
+        let child = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        let meta = fs::symlink_metadata(root.join(&child))?;
+        if meta.is_dir() {
+            collect_dirs_including_root(root, &child, out, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_source(
+    writer: &mut TarWriter<HashingWriter<std::fs::File>>,
+    links: &mut LinkTracker,
+    root: &Path,
+    rel: &str,
+    dest: &str,
+    mode: &CopyMode,
+    ids: IdMap2,
+    emitted: &mut usize,
+    seen: &mut BTreeSet<String>,
+    depth: u32,
+) -> Result<()> {
+    if depth > 256 {
+        return Err(BuildError::new("COPY source tree is too deep"));
+    }
+    let source = if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    if mode.context
+        && !rel.is_empty()
+        && let Some(ignore) = &mode.ignore
+        && ignore.excluded(Path::new(rel))
+    {
+        let is_dir = fs::symlink_metadata(&source).is_ok_and(|m| m.is_dir());
+        if is_dir && ignore.has_includes() {
+            let mut names = Vec::new();
+            for entry in fs::read_dir(&source)? {
+                let entry = entry?;
+                if let Some(name) = entry.file_name().to_str().map(str::to_string) {
+                    names.push(name);
+                }
+            }
+            names.sort();
+            for name in names {
+                let child_rel = if rel.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{rel}/{name}")
+                };
+                let child_dest = join_dest(dest, &name)?;
+                emit_source(
+                    writer,
+                    links,
+                    root,
+                    &child_rel,
+                    &child_dest,
+                    mode,
+                    ids,
+                    emitted,
+                    seen,
+                    depth + 1,
+                )?;
+            }
+        }
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(&source)
+        .map_err(|e| BuildError::new(format!("inspect COPY source /{rel}: {e}")))?;
+    let owner = match mode.owner {
+        Some(owner) => owner,
+        None if mode.preserve_owner && ids.uids > 1 && ids.gids > 1 => {
+            (u64::from(meta.uid()), u64::from(meta.gid()))
+        }
+        None => (0, 0),
+    };
+    if dest.is_empty() && !meta.is_dir() {
+        return Err(BuildError::new(
+            "a file cannot be copied to the image root directly",
+        ));
+    }
+    if !dest.is_empty() && seen.insert(dest.to_string()) {
+        let final_mode = mode.mode;
+        if meta.is_dir() {
+            // For a directory copied into an existing destination directory,
+            // preserve its metadata while merging its contents.
+            layer::append_fs_entry(
+                writer,
+                &source,
+                dest,
+                owner,
+                mode.mode.or(Some(meta.mode() & 0o7777)),
+                links,
+                ids,
+            )?;
+        } else {
+            layer::append_fs_entry(writer, &source, dest, owner, final_mode, links, ids)?;
+        }
+        *emitted += 1;
+    }
+    if meta.is_dir() {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&source)? {
+            let entry = entry?;
+            if let Some(name) = entry.file_name().to_str().map(str::to_string) {
+                names.push(name);
+            }
+        }
+        names.sort();
+        for name in names {
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            let child_dest = join_dest(dest, &name)?;
+            emit_source(
+                writer,
+                links,
+                root,
+                &child_rel,
+                &child_dest,
+                mode,
+                ids,
+                emitted,
+                seen,
+                depth + 1,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn join_dest(parent: &str, child: &str) -> Result<String> {
+    let parent = parent.trim_start_matches('/').trim_end_matches('/');
+    let child = child.trim_start_matches('/');
+    if child.is_empty()
+        || child
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        return Err(BuildError::new(format!(
+            "invalid image destination path '{child}'"
+        )));
+    }
+    if parent.is_empty() {
+        Ok(child.to_string())
+    } else {
+        Ok(format!("{parent}/{child}"))
+    }
+}
+
+pub fn filename_of(rel: &str) -> Result<&str> {
+    if rel.is_empty() {
+        return Err(BuildError::new("COPY root directory has no filename"));
+    }
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(BuildError::new(format!("invalid COPY source path '{rel}'")));
+    }
+    Ok(name)
+}
+
+pub fn validate_image_dest(dest: &str) -> Result<String> {
+    let mut out = Vec::new();
+    for part in dest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if out.pop().is_none() {
+                    return Err(BuildError::new(format!(
+                        "destination path '{dest}' escapes the image root"
+                    )));
+                }
+            }
+            other => {
+                if other.starts_with(".wh.") {
+                    return Err(BuildError::new(format!(
+                        "destination path component '{other}' is reserved"
+                    )));
+                }
+                out.push(other);
+            }
+        }
+    }
+    Ok(out.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_globs_in_stable_order_and_rejects_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src/nested")).unwrap();
+        fs::write(dir.path().join("src/a.rs"), b"a").unwrap();
+        fs::write(dir.path().join("src/nested/b.rs"), b"b").unwrap();
+        fs::write(dir.path().join("other.txt"), b"c").unwrap();
+        assert_eq!(
+            expand_sources(dir.path(), &["src/*.rs".into()]).unwrap(),
+            vec!["src/a.rs"]
+        );
+        assert_eq!(
+            expand_sources(dir.path(), &["**/*.rs".into()]).unwrap(),
+            vec!["src/a.rs", "src/nested/b.rs"]
+        );
+        assert!(expand_sources(dir.path(), &["../escape".into()]).is_err());
+        assert!(expand_sources(dir.path(), &["missing".into()]).is_err());
+        assert_eq!(
+            expand_sources(dir.path(), &[".".into()]).unwrap(),
+            vec![String::new()]
+        );
+    }
+
+    #[test]
+    fn validates_destination_paths() {
+        assert_eq!(validate_image_dest("app/../etc/./x").unwrap(), "etc/x");
+        assert!(validate_image_dest("../../escape").is_err());
+        assert!(validate_image_dest("app/.wh.evil").is_err());
+        assert_eq!(join_dest("app", "index.js").unwrap(), "app/index.js");
+    }
+}

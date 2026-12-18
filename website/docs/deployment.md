@@ -77,12 +77,12 @@ With `TAKO_CLIENT_IDENTITY` set, the command acts as that client and keeps its k
 
 ## Build images
 
-Run `tako deploy --env production` on your build machine or CI runner. To build from source, install the Docker CLI, Buildx and an engine that supports platform-specific image export (client and server API 1.48 or newer). Compose builds also need the Docker Compose plugin.
+Run `tako deploy --env production` on your build machine or CI runner. On Linux, Tako builds source images with its native daemonless builder when it can create user and mount namespaces (as root or through rootless `unshare`); no Docker Engine is needed for source builds. On unsupported hosts, or when `TAKO_BUILDER=docker` is set, install the Docker CLI, Buildx and an engine that supports platform-specific image export (client and server API 1.48 or newer). Fallback Compose builds also need the Docker Compose plugin.
 
-- **Apple Silicon, macOS 15 or later** — Install [Lighter](https://github.com/fieldwork-ai/lighter#install) and the Docker CLI plugins. Run `lighter start`, then check that `docker context show` prints `lighter`. Tako uses that context for builds and local previews. Run `lighter doctor` to check Rosetta if you target x86-64.
-- **Linux** — Docker Engine runs directly on Linux. No VM is required. To keep the engine off your workstation, build in CI or deploy a prebuilt registry image.
+- **Apple Silicon, macOS 15 or later** — The native builder does not yet run on macOS, so Tako uses the Docker fallback. Install [Lighter](https://github.com/fieldwork-ai/lighter#install) and the Docker CLI plugins. Run `lighter start`, then check that `docker context show` prints `lighter`. Tako uses that context for builds and local previews. Run `lighter doctor` to check Rosetta if you target x86-64.
+- **Linux** — The native builder is the default and needs no VM or Docker daemon. On hosts without user namespaces, Docker Engine is the fallback. To avoid local builds, deploy a prebuilt registry image.
 
-Check both API versions with `docker version` and the available target platforms with `docker buildx inspect --bootstrap`. Cross-platform builds need a native builder or emulation for the target architecture. For Compose, also check `docker compose version`.
+For the Docker fallback, check both API versions with `docker version` and the available target platforms with `docker buildx inspect --bootstrap`. Cross-platform builds need a native builder or emulation for the target architecture, including QEMU binfmt for native builds of a foreign architecture; without it Tako uses the Docker fallback for that platform. For fallback Compose builds, also check `docker compose version`.
 
 | Project                                     | How Tako builds the release                                                                                                |
 | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
@@ -168,7 +168,7 @@ For a fresh host, plan a maintenance window for stateful services.
 
 ### Deploy an image built in CI
 
-A build job can publish images without access to production servers. Configure registry credentials and a Buildx builder with registry output support. `tako build --push` uses Buildx to publish OCI images with Zstandard-compressed layers at level 3. Check that your registry supports this format. For a standalone app, capture the reference in the CI job output. For Compose, capture the `images` map instead.
+A build job can publish images without access to production servers. `tako build --push` uses the native builder on capable Linux hosts and the Docker Buildx fallback elsewhere, and publishes OCI images with Zstandard-compressed layers. Configure destination registry credentials and, for the Docker fallback, a Buildx builder with registry output support. Check that your registry supports this format. For a standalone app, capture the reference in the CI job output. For Compose, capture the `images` map instead.
 
 ```bash
 tako build --env production --push "ghcr.io/org/app:$GIT_SHA" --json

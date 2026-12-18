@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use tako_core::compose::ComposeConfig;
 
 mod inputs;
+mod native;
 mod publish;
 pub use publish::push_compose_images;
 
@@ -149,7 +150,7 @@ pub async fn package_compose_images_with_overrides(
     // Concurrent deploys must never build to, export, or remove each other's tags.
     let attempt = tempfile::tempdir().map_err(|e| e.to_string())?;
     let tag_prefix = format!("tako-build-{}", digest(&attempt.path().to_string_lossy()));
-    let (build, tags) = split_models(&mut runtime, &tag_prefix)?;
+    let (mut build, tags) = split_models(&mut runtime, &tag_prefix)?;
     let app = staging.join("app");
     std::fs::create_dir_all(&app).map_err(|e| e.to_string())?;
     validation::validate_source(&runtime, &app, None)?;
@@ -159,59 +160,75 @@ pub async fn package_compose_images_with_overrides(
         if let Some(key) = vars.keys().find(|key| crate::reserved_client_variable(key)) {
             return Err(format!("'{key}' is reserved for the Compose client"));
         }
-        let project = inputs::stage(
-            &build,
-            project_dir,
-            source_root,
-            &attempt.path().join("workspace"),
-        )?;
-        let client = BuildClient {
-            project_dir: &project,
-            platform,
-            vars,
-        };
-        // Resolve only build inputs. A required variable in an app command or
-        // environment belongs to the server, which may be its sole recipient.
-        let normalized = client
-            .compose(&build, &["config", "--format", "json"])
+        if crate::native_builder_supports_platform(platform) {
+            native::package_native_compose(
+                project_dir,
+                source_root,
+                &attempt,
+                &mut build,
+                &mut runtime,
+                &tags,
+                platform,
+                vars,
+                staging,
+            )
             .await?;
-        let mut build: Value = serde_json::from_slice(&normalized)
-            .map_err(|_| "Docker Compose returned an invalid build model")?;
-        select_platform(&mut build, &tags, platform)?;
-        let groups = shared_builds(&mut build)?;
-        image_bundle::check_export_support().await?;
-        let result = async {
-            client.compose(&build, &["build"]).await?;
-            let mut exported = BTreeMap::new();
-            for (builder, services) in &groups {
-                let engine_id = image_bundle::local_image_id(&tags[builder]).await?;
-                let image = match exported.entry(engine_id) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        let id = image_bundle::export_image_by_id(entry.key(), platform, staging)
-                            .await?;
-                        let hash = image_bundle::validate_image_id(&id)?;
-                        entry.insert(json!(format!("tako-bundle/{hash}:release")))
-                    }
-                };
-                for service in services {
-                    runtime["services"][service]["image"] = image.clone();
-                    if runtime["services"][service].get("platform").is_some() {
-                        runtime["services"][service]["platform"] = json!(platform);
+        } else {
+            let project = inputs::stage(
+                &build,
+                project_dir,
+                source_root,
+                &attempt.path().join("workspace"),
+            )?;
+            let client = BuildClient {
+                project_dir: &project,
+                platform,
+                vars,
+            };
+            // Resolve only build inputs. A required variable in an app command or
+            // environment belongs to the server, which may be its sole recipient.
+            let normalized = client
+                .compose(&build, &["config", "--format", "json"])
+                .await?;
+            let mut build: Value = serde_json::from_slice(&normalized)
+                .map_err(|_| "Docker Compose returned an invalid build model")?;
+            select_platform(&mut build, &tags, platform)?;
+            let groups = shared_builds(&mut build)?;
+            image_bundle::check_export_support().await?;
+            let result = async {
+                client.compose(&build, &["build"]).await?;
+                let mut exported = BTreeMap::new();
+                for (builder, services) in &groups {
+                    let engine_id = image_bundle::local_image_id(&tags[builder]).await?;
+                    let image = match exported.entry(engine_id) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let id =
+                                image_bundle::export_image_by_id(entry.key(), platform, staging)
+                                    .await?;
+                            let hash = image_bundle::validate_image_id(&id)?;
+                            entry.insert(json!(format!("tako-bundle/{hash}:release")))
+                        }
+                    };
+                    for service in services {
+                        runtime["services"][service]["image"] = image.clone();
+                        if runtime["services"][service].get("platform").is_some() {
+                            runtime["services"][service]["platform"] = json!(platform);
+                        }
                     }
                 }
+                Ok::<(), String>(())
             }
-            Ok::<(), String>(())
+            .await;
+            // A failed build can still have tagged services. Clean this attempt
+            // on both success and failure without touching the user's image tags.
+            let mut remove = docker_command();
+            remove
+                .args(["image", "rm"])
+                .args(groups.keys().map(|name| &tags[name]));
+            let _ = crate::engine_output(remove, Duration::from_secs(60)).await;
+            result?;
         }
-        .await;
-        // A failed build can still have tagged services. Clean this attempt
-        // on both success and failure without touching the user's image tags.
-        let mut remove = docker_command();
-        remove
-            .args(["image", "rm"])
-            .args(groups.keys().map(|name| &tags[name]));
-        let _ = crate::engine_output(remove, Duration::from_secs(60)).await;
-        result?;
     }
     let path = app.join(&config.file);
     let parent = path.parent().ok_or("Invalid Compose file path")?;
@@ -694,5 +711,138 @@ services:
         let rebuilt =
             config::load_source(&second_release.path().join("app"), "compose.yaml").unwrap();
         assert_eq!(rebuilt["services"]["web"]["image"], image);
+    }
+    #[tokio::test]
+    #[ignore = "requires native builder on Linux with registry access"]
+    async fn native_compose_builds_named_context_and_build_secret() {
+        let project = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::create_dir_all(root.join("extra")).unwrap();
+        std::fs::write(root.join("extra/marker"), "safe-context\n").unwrap();
+        std::fs::write(root.join("build-token"), "safe-build-token\n").unwrap();
+        std::fs::write(
+            root.join("Dockerfile"),
+            "FROM docker.io/library/busybox:1.37\n\
+             COPY --from=extra marker /marker\n\
+             COPY --from=busybox:1.37 /bin/busybox /copied-busybox\n\
+             COPY <<EOF /heredoc-file\n\
+             heredoc-content\n\
+             EOF\n\
+             RUN --mount=type=secret,id=build_token,required=true sh -ec 'test \"$(cat /run/secrets/build_token)\" = safe-build-token && cp /marker /built'\n\
+             RUN <<EOF\n\
+             grep -q heredoc-content /heredoc-file\n\
+             EOF\n\
+             CMD [\"true\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("compose.yaml"),
+            r#"
+services:
+  web:
+    build:
+      context: .
+      additional_contexts:
+        extra: ./extra
+      secrets: [build_token]
+    x-tako: {http: true}
+secrets:
+  build_token:
+    file: ./build-token
+"#,
+        )
+        .unwrap();
+        let config = config::load_config(root, "compose.yaml").unwrap();
+        let platform = if cfg!(target_arch = "aarch64") {
+            "linux/arm64"
+        } else {
+            "linux/amd64"
+        };
+        package_compose_images(
+            root,
+            root,
+            &config,
+            platform,
+            &BTreeMap::new(),
+            staging.path(),
+        )
+        .await
+        .unwrap();
+        let app = staging.path().join("app");
+        let model = config::load_source(&app, "compose.yaml").unwrap();
+        let image = model["services"]["web"]["image"].as_str().unwrap();
+        assert!(image.starts_with("tako-bundle/"), "{image}");
+        assert_eq!(
+            std::fs::read_dir(staging.path().join("images"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert!(!app.join("Dockerfile").exists());
+        assert!(!app.join("extra").exists());
+        assert!(!app.join("build-token").exists());
+    }
+    #[tokio::test]
+    #[ignore = "requires the native builder"]
+    async fn native_compose_builds_service_build_contexts() {
+        let project = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::create_dir_all(root.join("base")).unwrap();
+        std::fs::write(root.join("base/marker"), "from-service-context\n").unwrap();
+        std::fs::write(
+            root.join("base/Dockerfile"),
+            "FROM scratch\nCOPY marker /marker\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::write(
+            root.join("web/Dockerfile"),
+            "FROM scratch\nCOPY --from=basefiles /marker /marker\nCMD [\"/marker\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("compose.yaml"),
+            r#"
+services:
+  base:
+    build: ./base
+  web:
+    build:
+      context: ./web
+      additional_contexts:
+        basefiles: service:base
+    x-tako: {http: true}
+"#,
+        )
+        .unwrap();
+        let config = config::load_config(root, "compose.yaml").unwrap();
+        package_compose_images(
+            root,
+            root,
+            &config,
+            "linux/arm64",
+            &BTreeMap::new(),
+            staging.path(),
+        )
+        .await
+        .unwrap();
+        let app = staging.path().join("app");
+        let model = config::load_source(&app, "compose.yaml").unwrap();
+        assert!(
+            model["services"]["base"]["image"]
+                .as_str()
+                .unwrap()
+                .starts_with("tako-bundle/")
+        );
+        let web_image = model["services"]["web"]["image"].as_str().unwrap();
+        assert_ne!(web_image, model["services"]["base"]["image"]);
+        assert_eq!(
+            std::fs::read_dir(staging.path().join("images"))
+                .unwrap()
+                .count(),
+            2
+        );
     }
 }

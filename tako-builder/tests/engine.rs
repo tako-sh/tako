@@ -1,0 +1,345 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::fs as unix_fs;
+use std::path::Path;
+
+use serde_json::Value;
+use tako_builder::{
+    BuildOptions, Platform, build, export_docker_archive, export_oci_layout, export_tako_bundle,
+};
+
+fn options(context: &Path, store: &Path) -> BuildOptions {
+    let mut opts = BuildOptions::new(context);
+    opts.platform = Platform::parse("linux/arm64").unwrap();
+    opts.store = Some(store.to_path_buf());
+    opts
+}
+
+fn read_bundle(
+    path: &Path,
+) -> (
+    Value,
+    BTreeMap<String, Vec<u8>>,
+    Vec<(String, u32, u64, u64, String, Option<String>)>,
+) {
+    let mut archive = tar::Archive::new(File::open(path).unwrap());
+    let mut files = BTreeMap::new();
+    let mut contents = BTreeMap::new();
+    let mut layer_entries = Vec::new();
+    let mut manifest = None;
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let name = entry.path().unwrap().to_string_lossy().into_owned();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        if name == "manifest.json" {
+            manifest = Some(serde_json::from_slice::<Value>(&bytes).unwrap());
+        }
+        if name == "config.json" {
+            files.insert(name.clone(), bytes.clone());
+        }
+        if name.starts_with("layers/") {
+            files.insert(name.clone(), bytes.clone());
+            let decoder = zstd::stream::read::Decoder::new(&bytes[..]).unwrap();
+            let mut layer = tar::Archive::new(decoder);
+            for item in layer.entries().unwrap() {
+                let item = item.unwrap();
+                let path = item.path().unwrap().to_string_lossy().into_owned();
+                let header = item.header().clone();
+                let mut data = Vec::new();
+                if item.size() > 0 {
+                    item.take(1024 * 1024).read_to_end(&mut data).unwrap();
+                }
+                let link = header
+                    .link_name()
+                    .ok()
+                    .flatten()
+                    .map(|l| l.to_string_lossy().into_owned());
+                layer_entries.push((
+                    path.clone(),
+                    header.mode().unwrap_or(0),
+                    header.uid().unwrap_or(0),
+                    header.gid().unwrap_or(0),
+                    link.unwrap_or_default(),
+                    Some(String::from_utf8_lossy(&data).into_owned()),
+                ));
+                contents.insert(path, data);
+            }
+        }
+    }
+    let manifest = manifest.expect("manifest.json in bundle");
+    assert!(manifest.is_array());
+    assert_eq!(manifest[0]["Config"], "config.json");
+    assert_eq!(manifest[0]["RepoTags"], serde_json::json!([]));
+    (manifest, files, layer_entries)
+}
+
+#[tokio::test]
+async fn scratch_multistage_copy_semantics_and_bundle_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(context.join("dir")).unwrap();
+    fs::write(context.join("a.txt"), b"alpha").unwrap();
+    fs::write(context.join("dir/b.txt"), b"beta").unwrap();
+    fs::write(context.join("ignored.txt"), b"secret").unwrap();
+    fs::write(context.join(".dockerignore"), b"ignored.txt\n").unwrap();
+    unix_fs::symlink("a.txt", context.join("link")).unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        r#"FROM scratch AS build
+ENV A=1
+ARG WHO=world
+WORKDIR /work
+COPY --chmod=0755 a.txt ./dir/ ./
+COPY --chown=1234:5678 link /links/
+LABEL who=$WHO
+FROM build AS final
+COPY --from=build --chown=42:43 /work/ /app/
+WORKDIR /app
+ENV B="$A-two"
+EXPOSE 8080
+VOLUME /data
+CMD ["/app/a.txt"]
+"#,
+    )
+    .unwrap();
+    let mut opts = options(&context, &store);
+    opts.build_args.insert("WHO".into(), "tako".into());
+    let image = build(opts).await.unwrap();
+    let config: Value = serde_json::from_slice(&image.config_bytes).unwrap();
+    assert_eq!(config["architecture"], "arm64");
+    assert_eq!(config["os"], "linux");
+    assert_eq!(config["config"]["WorkingDir"], "/app");
+    assert_eq!(config["config"]["Labels"]["who"], "tako");
+    assert_eq!(config["config"]["Cmd"], serde_json::json!(["/app/a.txt"]));
+    assert_eq!(config["config"]["Volume"], Value::Null);
+    assert_eq!(config["config"]["Volumes"]["/data"], serde_json::json!({}));
+    assert_eq!(
+        config["config"]["ExposedPorts"]["8080/tcp"],
+        serde_json::json!({})
+    );
+    let env = config["config"]["Env"].as_array().unwrap();
+    assert!(env.iter().any(|v| v == "A=1"));
+    assert!(env.iter().any(|v| v == "B=1-two"));
+    let diff_ids = config["rootfs"]["diff_ids"].as_array().unwrap();
+    assert_eq!(diff_ids.len(), image.layers.len());
+    assert_eq!(diff_ids.len(), 4);
+    assert_eq!(image.layers.len(), 4);
+    // Ownership and mode overrides survive COPY --chown/--chmod.
+    let bundle_dir = dir.path().join("staging");
+    let bundle = export_tako_bundle(&image, &bundle_dir).unwrap();
+    let (_, files, entries) = read_bundle(&bundle);
+    assert!(files.contains_key("config.json"));
+    assert!(files.contains_key("layers/0.tar"));
+    assert_eq!(files["config.json"], image.config_bytes);
+    let app_file = entries.iter().find(|e| e.0 == "app/a.txt").unwrap();
+    assert_eq!(app_file.1 & 0o777, 0o755);
+    assert_eq!((app_file.2, app_file.3), (42, 43));
+    assert_eq!(app_file.5.as_deref(), Some("alpha"));
+    let link = entries.iter().find(|e| e.0 == "links/link").unwrap();
+    assert_eq!(link.4, "a.txt");
+    assert_eq!((link.2, link.3), (1234, 5678));
+    assert!(!entries.iter().any(|e| e.0.contains("ignored")));
+    let beta = entries.iter().find(|e| e.0 == "app/b.txt").unwrap();
+    assert_eq!(beta.5.as_deref(), Some("beta"));
+
+    // The same bundle digits verify by config ID.
+    assert!(
+        bundle
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(&format!(
+                "{}.tar",
+                image.config_id.strip_prefix("sha256:").unwrap()
+            ))
+    );
+
+    let oci = dir.path().join("oci");
+    export_oci_layout(&image, &oci, "example/test:1").unwrap();
+    let index: Value = serde_json::from_slice(&fs::read(oci.join("index.json")).unwrap()).unwrap();
+    assert_eq!(
+        index["manifests"][0]["annotations"]["org.opencontainers.image.ref.name"],
+        "example/test:1"
+    );
+    let docker = dir.path().join("image.tar");
+    export_docker_archive(&image, &docker, &["example/test:1".into()]).unwrap();
+    assert!(docker.is_file());
+
+    // Determinism: a fresh store builds byte-identical layers/config IDs.
+    let store2 = dir.path().join("store2");
+    let mut opts2 = options(&context, &store2);
+    opts2.build_args.insert("WHO".into(), "tako".into());
+    let image2 = build(opts2).await.unwrap();
+    assert_eq!(image.config_id, image2.config_id);
+    assert_eq!(
+        image.layers.iter().map(|l| &l.diff_id).collect::<Vec<_>>(),
+        image2.layers.iter().map(|l| &l.diff_id).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn dockerignore_explicit_source_is_rejected_and_context_ignores_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(context.join("sub")).unwrap();
+    fs::write(context.join("keep.txt"), b"keep").unwrap();
+    fs::write(context.join("sub/secret.txt"), b"secret").unwrap();
+    fs::write(
+        context.join(".dockerignore"),
+        b"*.txt\n!keep.txt\nsub/secret.txt\n",
+    )
+    .unwrap();
+    fs::write(context.join("Dockerfile"), "FROM scratch\nCOPY . /root/\n").unwrap();
+    let image = build(options(&context, &store)).await.unwrap();
+    let staging = dir.path().join("staging");
+    let bundle = export_tako_bundle(&image, &staging).unwrap();
+    let (_, _, entries) = read_bundle(&bundle);
+    assert!(entries.iter().any(|e| e.0 == "root/keep.txt"));
+    assert!(!entries.iter().any(|e| e.0.contains("secret.txt")));
+
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY secret.txt /secret\n",
+    )
+    .unwrap();
+    // The ignore pattern matches `secret.txt` only at the root; sub/secret.txt
+    // still matches no explicit source here, so use the ignored root file.
+    fs::write(context.join("secret.txt"), b"no").unwrap();
+    let mut opts = options(&context, &dir.path().join("store2"));
+    opts.dockerfile = Some(Path::new("Dockerfile").into());
+    let error = build(opts).await.unwrap_err().to_string();
+    assert!(
+        error.contains("no source files were copied") || error.contains("matched no files"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn named_chown_uses_the_stage_passwd_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(&context).unwrap();
+    fs::write(
+        context.join("passwd"),
+        "root:x:0:0:root:/root:/bin/sh\nbun:x:1000:1001:bun:/home/bun:/bin/sh\n",
+    )
+    .unwrap();
+    fs::write(context.join("marker"), b"owned").unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch AS base\n\
+         COPY passwd /etc/passwd\n\
+         FROM base\n\
+         COPY --chown=bun marker /owned/marker\n",
+    )
+    .unwrap();
+    let image = build(options(&context, &store)).await.unwrap();
+    let staging = dir.path().join("staging");
+    let bundle = export_tako_bundle(&image, &staging).unwrap();
+    let (_, _, entries) = read_bundle(&bundle);
+    let marker = entries.iter().find(|e| e.0 == "owned/marker").unwrap();
+    assert_eq!((marker.2, marker.3), (1000, 1001));
+    assert_eq!(marker.5.as_deref(), Some("owned"));
+}
+
+#[tokio::test]
+async fn onbuild_triggers_and_healthcheck_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(&context).unwrap();
+    fs::write(context.join("marker"), b"triggered-content").unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch AS base\n\
+         ONBUILD COPY marker /triggered\n\
+         HEALTHCHECK --interval=5s --timeout=2s --retries=3 CMD [\"true\"]\n\
+         FROM base\n\
+         COPY marker /regular\n",
+    )
+    .unwrap();
+    let image = build(options(&context, &store)).await.unwrap();
+    let config = &image.config["config"];
+    assert_eq!(
+        config["Healthcheck"]["Test"],
+        serde_json::json!(["CMD", "true"])
+    );
+    assert_eq!(config["Healthcheck"]["Interval"], 5_000_000_000u64);
+    assert_eq!(config["Healthcheck"]["Timeout"], 2_000_000_000u64);
+    assert_eq!(config["Healthcheck"]["Retries"], 3);
+    assert!(config.get("OnBuild").is_none());
+    let staging = dir.path().join("staging");
+    let bundle = export_tako_bundle(&image, &staging).unwrap();
+    let (_, _, entries) = read_bundle(&bundle);
+    assert!(entries.iter().any(|e| e.0 == "triggered"));
+    assert!(entries.iter().any(|e| e.0 == "regular"));
+}
+
+#[tokio::test]
+async fn copy_heredocs_expand_and_write_files_without_a_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(&context).unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\n\
+         ENV WHO=world\n\
+         COPY <<EOF /expanded.txt\n\
+         hello ${WHO}\n\
+         EOF\n\
+         COPY <<'EOF' /literal.txt\n\
+         hello $WHO\n\
+         EOF\n",
+    )
+    .unwrap();
+    let image = build(options(&context, &store)).await.unwrap();
+    let staging = dir.path().join("staging");
+    let bundle = export_tako_bundle(&image, &staging).unwrap();
+    let (_, _, entries) = read_bundle(&bundle);
+    let expanded = entries.iter().find(|e| e.0 == "expanded.txt").unwrap();
+    let literal = entries.iter().find(|e| e.0 == "literal.txt").unwrap();
+    assert_eq!(expanded.5.as_deref(), Some("hello world\n"));
+    assert_eq!(literal.5.as_deref(), Some("hello $WHO\n"));
+}
+
+#[tokio::test]
+async fn add_extracts_local_tar_archives_into_the_destination_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(&context).unwrap();
+    let archive_path = context.join("root.tar");
+    let mut builder = tar::Builder::new(File::create(&archive_path).unwrap());
+    let data = b"hello-archive\n";
+    let mut header = tar::Header::new_gnu();
+    header.set_path("app/hello.txt").unwrap();
+    header.set_size(data.len() as u64);
+    header.set_mode(0o640);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    header.set_cksum();
+    builder.append(&header, &data[..]).unwrap();
+    builder.finish().unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nADD root.tar /opt/\n",
+    )
+    .unwrap();
+    let image = build(options(&context, &store)).await.unwrap();
+    let staging = dir.path().join("staging");
+    let bundle = export_tako_bundle(&image, &staging).unwrap();
+    let (_, _, entries) = read_bundle(&bundle);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.0 == "opt/app/hello.txt")
+        .unwrap();
+    assert_eq!(entry.1 & 0o7777, 0o640);
+    assert_eq!(entry.5.as_deref(), Some("hello-archive\n"));
+}

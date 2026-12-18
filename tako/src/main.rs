@@ -30,6 +30,9 @@ use tracing_subscriber::prelude::*;
 use cli::Cli;
 
 fn main() {
+    if std::env::var_os("TAKO_BUILDER_HELPER_REQUEST").is_some() {
+        tako_builder::helper_main();
+    }
     // SAFETY: nothing else runs yet, so no other thread reads the environment.
     unsafe { network::identity::take_from_env() };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -45,6 +48,8 @@ fn main() {
         network::ssh_tunnel::proxy_main();
     }
     // Parse CLI arguments early so we can configure logging/output.
+    // SAFETY: the CLI has not started worker threads yet.
+    unsafe { std::env::set_var("TAKO_BUILDER_HELPER_READY", "1") };
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
 

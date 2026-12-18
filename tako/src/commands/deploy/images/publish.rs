@@ -1,5 +1,6 @@
-//! CI publication. Buildx publishes the index directly and reports its
-//! immutable registry digest. No server discovery or deployment credentials.
+//! CI publication. The selected builder (native by default on capable Linux
+//! hosts, otherwise Buildx) publishes directly and reports the immutable
+//! registry digest. No server discovery or deployment credentials.
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -85,6 +86,31 @@ impl BuildOptions {
             file,
             ..
         } = super::stage_image(project, config, &self.env).await?;
+        if self
+            .platforms
+            .iter()
+            .all(|platform| tako_compose::native_builder_supports_platform(platform))
+        {
+            let reference = tako_builder::ImageRef::parse(&self.push)
+                .map_err(|e| format!("Publish {}: {e}", self.push))?;
+            let mut images = Vec::with_capacity(self.platforms.len());
+            for platform in &self.platforms {
+                let mut options = tako_builder::BuildOptions::new(&context);
+                options.dockerfile = Some(Path::new(&file).to_path_buf());
+                options.capture_output = true;
+                options.platform = tako_builder::Platform::parse(platform)
+                    .map_err(|e| format!("Publish {} for {platform}: {e}", self.push))?;
+                let image = tako_builder::build(options)
+                    .await
+                    .map_err(|e| format!("Publish {} for {platform}: {e}", self.push))?;
+                images.push(image);
+            }
+            let digest = tako_builder::push_images(&images, &reference)
+                .await
+                .map_err(|e| format!("Publish {}: {e}", self.push))?;
+            let image = published_digest_reference(&self.push, &digest)?;
+            return Ok(Published::Image { image });
+        }
         // Keep metadata outside the source tree and the Dockerfile's COPY context.
         let metadata = workspace.path().join("metadata.json");
         tako_compose::buildx(
@@ -149,6 +175,10 @@ fn published_reference(tagged: &str, metadata: &[u8]) -> Result<String, String> 
     let digest = result["containerimage.digest"]
         .as_str()
         .ok_or("Buildx did not report a registry image digest")?;
+    published_digest_reference(tagged, digest)
+}
+
+fn published_digest_reference(tagged: &str, digest: &str) -> Result<String, String> {
     tako_compose::image_bundle::validate_image_id(digest)?;
     let (name, _) = tagged.rsplit_once(':').ok_or("Expected a tagged image")?;
     Ok(format!("{name}@{digest}"))

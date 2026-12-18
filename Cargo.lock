@@ -7238,6 +7238,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "tako-builder"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "clap",
+ "flate2",
+ "futures-util",
+ "hex",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "zstd 0.14.0",
+]
+
+[[package]]
 name = "tako-cache"
 version = "0.0.0"
 dependencies = [
@@ -7333,6 +7355,7 @@ dependencies = [
  "smoltcp",
  "ssh-key",
  "sysinfo",
+ "tako-builder",
  "tako-cache",
  "tako-channels",
  "tako-compose",
@@ -7378,6 +7401,7 @@ dependencies = [
  "sha2 0.11.0",
  "shlex 2.0.1",
  "socket2 0.6.5",
+ "tako-builder",
  "tako-core",
  "tako-oci",
  "tar",

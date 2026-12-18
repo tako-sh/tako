@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 tako-oci = { path = "../tako-oci" }
+tako-builder = { path = "../tako-builder" }
 flate2.workspace = true
 tar.workspace = true
 zstd.workspace = true

@@ -5,7 +5,7 @@ description: "Deploy Dockerfile-based applications with Tako's routing, TLS, sec
 
 For multiple services, see [Docker Compose](/docker-compose/).
 
-Set `container = "Dockerfile"` to deploy an app as an image. The deploy client uses Docker Buildx to build one Linux image per target architecture and uploads it directly to the servers that use it. The machine running `tako deploy` needs Docker Buildx and Docker API 1.48 or newer on both the client and engine for platform-specific image export.
+Set `container = "Dockerfile"` to deploy an app as an image. The deploy client uses the native daemonless builder on capable Linux hosts, with Docker Buildx as the fallback, to build one Linux image per target architecture and upload it directly to the servers that use it. On the Docker fallback, the machine running `tako deploy` needs Docker Buildx and Docker API 1.48 or newer on both the client and engine for platform-specific image export. `TAKO_BUILDER=docker` forces the fallback and `TAKO_BUILDER=native` forces the native path.
 
 A standalone image is one service on a native network. Other apps in the same environment can reach it at `http://<app>.internal`. The image can also [connect to Postgres and Redis in a Compose project](/docker-compose/#connect-bun-to-postgres-and-redis) on another server.
 

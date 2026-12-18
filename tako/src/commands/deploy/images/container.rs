@@ -36,6 +36,26 @@ fn stage() -> Result<TempDir, String> {
         .map_err(|e| e.to_string())
 }
 
+async fn build_native_image(
+    context: &Path,
+    file: &str,
+    platform: &str,
+    staging: &Path,
+) -> Result<String, String> {
+    let mut options = tako_builder::BuildOptions::new(context);
+    options.dockerfile = Some(PathBuf::from(file));
+    options.capture_output = true;
+    options.platform = tako_builder::Platform::parse(platform)
+        .map_err(|e| format!("Build image for {platform}: {e}"))?;
+    let image = tako_builder::build(options)
+        .await
+        .map_err(|e| format!("Build image for {platform}: {e}"))?;
+    let id = image.config_id.clone();
+    tako_builder::export_tako_bundle(&image, staging)
+        .map_err(|e| format!("Stage image for {platform}: {e}"))?;
+    Ok(id)
+}
+
 pub(super) fn prepare_context(
     project: &Path,
     source_root: &Path,
@@ -79,9 +99,6 @@ pub(super) async fn build_images(
     let inputs = staging_workspace(source_root)?;
     let context = inputs.path().join("context");
     let file = prepare_context(project, source_root, &context, config, &plan)?;
-    if file.is_some() {
-        tako_compose::image_bundle::check_export_support().await?;
-    }
     let mut staged = Vec::new();
     let mut identities = BTreeMap::new();
     for group in groups {
@@ -115,13 +132,18 @@ pub(super) async fn build_images(
                 compose_digest = Some(hex::encode(Sha256::digest(runtime)));
             } else if let Some(file) = &file {
                 target.container_image_id = Some(
-                    tako_compose::image_bundle::build_dockerfile(
-                        &context,
-                        file,
-                        platform,
-                        stage.path(),
-                    )
-                    .await?,
+                    if tako_compose::native_builder_supports_platform(platform) {
+                        build_native_image(&context, file, platform, stage.path()).await?
+                    } else {
+                        tako_compose::image_bundle::check_export_support().await?;
+                        tako_compose::image_bundle::build_dockerfile(
+                            &context,
+                            file,
+                            platform,
+                            stage.path(),
+                        )
+                        .await?
+                    },
                 );
             }
             // Hash image identities and effective launch configuration, never tar metadata.

@@ -24,6 +24,7 @@ tako-core = { path = "../tako-core" }
 tako-cache = { path = "../tako-cache" }
 tako-network = { path = "../tako-network" }
 tako-compose = { path = "../tako-compose" }
+tako-builder = { path = "../tako-builder" }
 tako-images = { path = "../tako-images" }
 tako-runtime = { path = "../tako-runtime" }
 tako-socket = { path = "../tako-socket" }

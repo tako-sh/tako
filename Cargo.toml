@@ -19,6 +19,7 @@ members = [
   "tako-workflows",
   "tako-images",
   "tako-db",
+  "tako-builder",
   "sdk/rust",
   "sdk/rust/macros",
 ]

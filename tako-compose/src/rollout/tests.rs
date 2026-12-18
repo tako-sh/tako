@@ -40,7 +40,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let env = HashMap::from([
             (
                 crate::TAKO_APP_DATA_DIR_ENV.into(),

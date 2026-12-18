@@ -214,7 +214,7 @@ tako deploy [--image <repository@sha256:digest> | --service-image <service=repos
 tako deploy --env production --dry-run --json
 ```
 
-`tako build` publishes both Linux platforms by default. Repeat `--platform` to select platforms. The command needs access to a Docker builder and the destination registry. It can run in CI without a Tako network identity. Save the digest references returned by `--json` for promotion. See [Build images](/deployment/#build-images).
+`tako build` publishes both Linux platforms by default. Repeat `--platform` to select platforms. On capable Linux hosts the command uses the native builder; other hosts use Docker Buildx. Both paths need access to the destination registry. It can run in CI without a Tako network identity. Save the digest references returned by `--json` for promotion. See [Build images](/deployment/#build-images).
 
 `tako deploy` uses the environment's [network](#choosing-a-network) and records its ID in `[envs.<env>].network` in the selected TOML config; in an interactive terminal it offers to add a server when that network has none yet. Builds images on the client, transfers them over signed HTTPS, prepares every mapped server, runs the optional release command on the leader, rolls instances, and finalizes the release. Before a release command, Tako requests a backup of each bound [database](/databases/) and [KV store](/kv/) with backup storage configured. `--env` defaults to `production`. `development` is reserved for `tako dev`. Deploy requires the CLI, server, and release manifest to use the same protocol version; a mismatch fails before release commands, workflows, or app processes start. `--yes` skips confirmation.
 
