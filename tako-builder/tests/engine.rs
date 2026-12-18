@@ -386,6 +386,7 @@ async fn copy_resolves_source_and_destination_symlinks_within_roots() {
     fs::create_dir_all(context.join("rootfs/usr/bin")).unwrap();
     fs::write(context.join("rootfs/usr/bin/tool"), b"tool-via-symlink").unwrap();
     unix_fs::symlink("usr/bin", context.join("rootfs/bin")).unwrap();
+    unix_fs::symlink("usr/bin", context.join("bin")).unwrap();
     fs::write(context.join("app"), b"dest-via-symlink").unwrap();
     fs::write(
         context.join("Dockerfile"),
@@ -393,7 +394,7 @@ async fn copy_resolves_source_and_destination_symlinks_within_roots() {
          COPY rootfs/ /\n\
          FROM scratch AS final\n\
          COPY --from=tools /bin/tool /tool\n\
-         COPY --from=tools /bin /bin\n\
+         COPY bin /bin\n\
          COPY app /bin/app\n\
          CMD [\"/tool\"]\n",
     )
@@ -537,4 +538,100 @@ async fn frontend_labels_override_dockerfile_labels() {
     assert_eq!(labels["source"], "frontend");
     assert_eq!(labels["only"], "docker");
     assert_eq!(labels["extra"], "compose");
+}
+
+#[tokio::test]
+async fn copy_later_file_replaces_earlier_directory_subtree() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(context.join("zdir/config")).unwrap();
+    fs::create_dir_all(context.join("adir")).unwrap();
+    fs::write(context.join("zdir/config/child"), b"old").unwrap();
+    fs::write(context.join("adir/config"), b"later").unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY zdir/ adir/ /app/\n",
+    )
+    .unwrap();
+    let image = build(options(&context, &store)).await.unwrap();
+    let staging = dir.path().join("staging");
+    let bundle = export_tako_bundle(&image, &staging).unwrap();
+    let (_, _, entries) = read_bundle(&bundle);
+    let config = entries
+        .iter()
+        .find(|entry| entry.0 == "app/config")
+        .expect("later file should win");
+    assert_eq!(config.5.as_deref(), Some("later"));
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry.0.starts_with("app/config/"))
+    );
+}
+
+#[tokio::test]
+async fn workdir_follows_existing_directory_symlinks_with_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(context.join("fs/usr/bin")).unwrap();
+    unix_fs::symlink("usr/bin", context.join("fs/bin")).unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\n\
+         COPY fs/ /\n\
+         USER 123:456\n\
+         WORKDIR /bin/work\n\
+         CMD [\"true\"]\n",
+    )
+    .unwrap();
+    let image = build(options(&context, &store)).await.unwrap();
+    assert_eq!(image.config["config"]["WorkingDir"], "/bin/work");
+    let staging = dir.path().join("staging");
+    let bundle = export_tako_bundle(&image, &staging).unwrap();
+    let (_, _, entries) = read_bundle(&bundle);
+    let work = entries
+        .iter()
+        .find(|entry| entry.0 == "usr/bin/work")
+        .expect("resolved working directory should be created");
+    assert_eq!((work.2, work.3), (123, 456));
+    assert!(!entries.iter().any(|entry| entry.0 == "bin/work"));
+}
+
+#[tokio::test]
+async fn copy_from_follows_final_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(context.join("fs/realdir")).unwrap();
+    fs::write(context.join("fs/realdir/file"), b"hi").unwrap();
+    unix_fs::symlink("realdir", context.join("fs/linkdir")).unwrap();
+    unix_fs::symlink("realdir/file", context.join("fs/linkfile")).unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch AS tools\n\
+         COPY fs/ /\n\
+         FROM scratch AS final\n\
+         COPY --from=tools /linkfile /out/\n\
+         COPY --from=tools /linkdir /dir/\n\
+         CMD [\"x\"]\n",
+    )
+    .unwrap();
+    let image = build(options(&context, &store)).await.unwrap();
+    let staging = dir.path().join("staging");
+    let bundle = export_tako_bundle(&image, &staging).unwrap();
+    let (_, _, entries) = read_bundle(&bundle);
+    let copied_file = entries
+        .iter()
+        .find(|entry| entry.0 == "out/linkfile")
+        .expect("symlinked file should be copied under its logical name");
+    assert_eq!(copied_file.4, "");
+    assert_eq!(copied_file.5.as_deref(), Some("hi"));
+    let copied_dir_file = entries
+        .iter()
+        .find(|entry| entry.0 == "dir/file")
+        .expect("symlinked directory contents should be copied");
+    assert_eq!(copied_dir_file.5.as_deref(), Some("hi"));
+    assert!(!entries.iter().any(|entry| entry.0 == "out/realdir"));
 }

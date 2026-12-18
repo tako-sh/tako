@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -22,25 +22,55 @@ pub struct CopyMode {
     pub context: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpandedSource {
+    pub path: String,
+    /// Logical filename of the source when final symlinks are resolved.
+    pub name: Option<String>,
+}
+
+#[cfg(test)]
 pub fn expand_sources(root: &Path, patterns: &[String]) -> Result<Vec<String>> {
+    Ok(expand_sources_for(root, patterns, false)?
+        .into_iter()
+        .map(|source| source.path)
+        .collect())
+}
+
+pub fn expand_sources_for(
+    root: &Path,
+    patterns: &[String],
+    follow_final: bool,
+) -> Result<Vec<ExpandedSource>> {
     if patterns.is_empty() {
         return Err(BuildError::new("COPY requires at least one source"));
     }
-    let mut paths = Vec::new();
+    let mut sources = Vec::new();
     let mut seen = HashSet::new();
     for raw in patterns {
         let mut expanded = expand_one_pattern(root, raw)?;
         expanded.sort();
         for path in expanded {
-            if seen.insert(path.clone()) {
-                paths.push(path);
+            if !seen.insert(path.clone()) {
+                continue;
             }
+            let name = if follow_final && !path.is_empty() {
+                Some(filename_of(&path)?.to_string())
+            } else {
+                None
+            };
+            let path = if follow_final {
+                resolve_path_below(root, &path, true, false)?.unwrap_or(path)
+            } else {
+                path
+            };
+            sources.push(ExpandedSource { path, name });
         }
     }
-    if paths.is_empty() {
+    if sources.is_empty() {
         return Err(BuildError::new("COPY has no matching source files"));
     }
-    Ok(paths)
+    Ok(sources)
 }
 
 /// Resolve symlinks in a path relative to an image/context root. Symlink
@@ -341,7 +371,7 @@ pub fn emit_source(
     mode: &CopyMode,
     ids: IdMap2,
     emitted: &mut usize,
-    seen: &mut BTreeSet<String>,
+    seen: &mut BTreeMap<String, bool>,
     depth: u32,
 ) -> Result<()> {
     if depth > 256 {
@@ -404,24 +434,39 @@ pub fn emit_source(
             "a file cannot be copied to the image root directly",
         ));
     }
-    if !dest.is_empty() && seen.insert(dest.to_string()) {
-        let final_mode = mode.mode;
-        if meta.is_dir() {
-            // For a directory copied into an existing destination directory,
-            // preserve its metadata while merging its contents.
-            layer::append_fs_entry(
-                writer,
-                &source,
-                dest,
-                owner,
-                mode.mode.or(Some(meta.mode() & 0o7777)),
-                links,
-                ids,
-            )?;
-        } else {
-            layer::append_fs_entry(writer, &source, dest, owner, final_mode, links, ids)?;
+    let is_dir = meta.is_dir();
+    if !dest.is_empty() {
+        match seen.get(dest).copied() {
+            Some(false) => {
+                // A later source owns this path with a non-directory. Do not
+                // emit this entry or descend into an overwritten directory.
+                return Ok(());
+            }
+            Some(true) => {
+                // A later directory already owns the metadata for this path;
+                // keep merging files from this earlier directory below it.
+            }
+            None => {
+                let final_mode = mode.mode;
+                if is_dir {
+                    // For a directory copied into an existing destination directory,
+                    // preserve its metadata while merging its contents.
+                    layer::append_fs_entry(
+                        writer,
+                        &source,
+                        dest,
+                        owner,
+                        mode.mode.or(Some(meta.mode() & 0o7777)),
+                        links,
+                        ids,
+                    )?;
+                } else {
+                    layer::append_fs_entry(writer, &source, dest, owner, final_mode, links, ids)?;
+                }
+                *emitted += 1;
+                seen.insert(dest.to_string(), is_dir);
+            }
         }
-        *emitted += 1;
     }
     if meta.is_dir() {
         let mut names = Vec::new();

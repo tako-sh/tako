@@ -1309,11 +1309,16 @@ impl<'a> Engine<'a> {
             .map(|user| (u64::from(user.uid), u64::from(user.gid)))
             .unwrap_or((0, 0));
         let rel = path.trim_start_matches('/');
+        let resolved_rel = if rel.is_empty() {
+            String::new()
+        } else {
+            copy::resolve_path_below(&root, rel, true, true)?.unwrap_or_default()
+        };
         let mut current = root.clone();
         let mut missing = false;
         let mut missing_rels = Vec::new();
-        if !rel.is_empty() {
-            for part in rel.split('/').filter(|part| !part.is_empty()) {
+        if !resolved_rel.is_empty() {
+            for part in resolved_rel.split('/').filter(|part| !part.is_empty()) {
                 current.push(part);
                 let rel_so_far = current
                     .strip_prefix(&root)
@@ -1474,7 +1479,7 @@ impl<'a> Engine<'a> {
         };
         let modes = flags.chmod;
         let mut heredoc_temp: Option<tempfile::TempDir> = None;
-        let mut copy_sources: Vec<(PathBuf, String, bool)> = Vec::new();
+        let mut copy_sources: Vec<(PathBuf, String, bool, Option<String>)> = Vec::new();
         let mut plain_sources = Vec::new();
         let mut used_heredocs = vec![false; instruction.heredocs.len()];
         for source in sources {
@@ -1508,14 +1513,16 @@ impl<'a> Engine<'a> {
                 let path = dir.path().join(&name);
                 fs::write(&path, content)?;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-                copy_sources.push((dir.path().to_path_buf(), name, true));
+                copy_sources.push((dir.path().to_path_buf(), name, true, None));
             } else {
                 plain_sources.push(source.clone());
             }
         }
         if !plain_sources.is_empty() {
-            for rel in copy::expand_sources(&source_root, &plain_sources)? {
-                copy_sources.push((source_root.clone(), rel, false));
+            for expanded in
+                copy::expand_sources_for(&source_root, &plain_sources, flags.from.is_some())?
+            {
+                copy_sources.push((source_root.clone(), expanded.path, false, expanded.name));
             }
         }
         if copy_sources.len() > 1 && !as_dir {
@@ -1545,7 +1552,7 @@ impl<'a> Engine<'a> {
         let mut builder = TarBuilder::new(&tar_path)?;
         let mut links = LinkTracker::new();
         let mut emitted = 0usize;
-        let mut seen = BTreeSet::new();
+        let mut seen = BTreeMap::new();
         for (item_root, rel) in archive_sources.iter().rev() {
             let extract_dir = tempfile::tempdir_in(&self.workspace_path)?;
             fs::set_permissions(extract_dir.path(), fs::Permissions::from_mode(0o755))?;
@@ -1570,7 +1577,7 @@ impl<'a> Engine<'a> {
                 0,
             )?;
         }
-        for (item_root, rel, is_heredoc) in file_sources.iter().rev() {
+        for (item_root, rel, is_heredoc, source_name) in file_sources.iter().rev() {
             let source_path = if rel.is_empty() {
                 item_root.clone()
             } else {
@@ -1582,8 +1589,11 @@ impl<'a> Engine<'a> {
             let dest_rel = if is_dir || rel.is_empty() {
                 base_rel.clone()
             } else if as_dir {
-                let name = copy::filename_of(rel)?;
-                copy::join_dest(&base_rel, name)?
+                let name = match source_name {
+                    Some(name) => name.clone(),
+                    None => copy::filename_of(rel)?.to_string(),
+                };
+                copy::join_dest(&base_rel, &name)?
             } else {
                 if base_rel.is_empty() {
                     return Err(BuildError::new(
