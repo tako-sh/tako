@@ -5,13 +5,6 @@
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 
-fn truthy(value: &str) -> bool {
-    !matches!(
-        value.to_ascii_lowercase().as_str(),
-        "" | "0" | "false" | "no" | "off"
-    )
-}
-
 fn forced() -> Option<bool> {
     if let Ok(value) = std::env::var("TAKO_BUILDER") {
         match value.to_ascii_lowercase().as_str() {
@@ -19,12 +12,6 @@ fn forced() -> Option<bool> {
             "native" | "1" | "true" | "on" => return Some(true),
             _ => {}
         }
-    }
-    if let Ok(value) = std::env::var("TAKO_NATIVE_BUILDER") {
-        if truthy(&value) {
-            return Some(true);
-        }
-        return Some(false);
     }
     None
 }
@@ -141,20 +128,5 @@ mod tests {
     fn probes_user_namespaces_differently_for_root_and_rootless() {
         assert!(unshare_probe_args(true).contains(&"--user"));
         assert!(unshare_probe_args(false).contains(&"--map-auto"));
-    }
-
-    #[test]
-    fn recognizes_truthy_falsey_and_overrides() {
-        assert!(truthy("1"));
-        assert!(truthy("true"));
-        assert!(truthy("native"));
-        assert!(!truthy(""));
-        assert!(!truthy("0"));
-        assert!(!truthy("false"));
-        assert!(!truthy("off"));
-        let _ = Command::new("unshare")
-            .arg("--help")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
     }
 }

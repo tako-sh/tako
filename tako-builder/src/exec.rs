@@ -318,13 +318,6 @@ mod imp {
         }
     }
 
-    fn env_limit(name: &str, default: u64) -> u64 {
-        match std::env::var(name) {
-            Ok(value) => value.trim().parse().unwrap_or(default),
-            Err(_) => default,
-        }
-    }
-
     fn host_memory_limit() -> u64 {
         let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
             return 0;
@@ -345,16 +338,7 @@ mod imp {
     }
 
     fn create_run_cgroup() -> Option<RunCgroup> {
-        let memory = match std::env::var("TAKO_BUILDER_RUN_MEMORY_BYTES") {
-            Ok(value) => value.trim().parse::<u64>().ok()?,
-            Err(_) => host_memory_limit(),
-        };
-        let pids = env_limit("TAKO_BUILDER_RUN_PIDS", 4096);
-        let cpus = std::env::var("TAKO_BUILDER_RUN_CPUS")
-            .ok()
-            .and_then(|value| value.trim().parse::<f64>().ok())
-            .filter(|value| value.is_finite() && *value > 0.0);
-        create_run_cgroup_with(memory, pids, cpus)
+        create_run_cgroup_with(host_memory_limit(), 4096, None)
     }
 
     pub(super) fn create_run_cgroup_with(

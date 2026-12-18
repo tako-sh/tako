@@ -93,11 +93,10 @@ struct BuildArgs {
 }
 
 fn main() {
-    if std::env::var_os("TAKO_BUILDER_HELPER_REQUEST").is_some() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__tako-builder-helper"))
+    {
         tako_builder::helper_main();
     }
-    // SAFETY: set before any threads are started.
-    unsafe { std::env::set_var("TAKO_BUILDER_HELPER_READY", "1") };
     if let Err(error) = run() {
         eprintln!("error: {error}");
         std::process::exit(1);

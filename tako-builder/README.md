@@ -50,16 +50,13 @@ daemon, Docker, containerd, or BuildKit.
 - RUN safety: per-RUN timeout (default 1800 s, `--run-timeout 0` disables),
   child process-tree death signals, cached-layer digest verification, a
   seccomp syscall deny-list, and optional RUN output capture with failure tails.
-- Resource limits: best-effort cgroup v2 memory (default 75% of host RAM),
-  PID count (default 4096), and optional CPU quota for RUN steps on hosts with
-  writable cgroup controllers. Env overrides: `TAKO_BUILDER_RUN_MEMORY_BYTES`,
-  `TAKO_BUILDER_RUN_PIDS`, and `TAKO_BUILDER_RUN_CPUS` (`0` disables).
+- Resource limits: best-effort cgroup v2 memory (75% of host RAM) and PID
+  count (4096) for RUN steps on hosts with writable cgroup controllers.
 - Cache maintenance: stale workspaces and unreferenced blobs are pruned, and
   base lower trees/cache mounts are evicted least-recently-used under a size
   budget (`TAKO_BUILDER_CACHE_MAX_BYTES`, default 10 GiB).
 - Disk guard: builds fail clearly when free space on the builder store or RUN
-  workspace drops below `TAKO_BUILDER_MIN_FREE_BYTES` (default 512 MiB; `0`
-  disables).
+  workspace drops below 512 MiB.
 - Default selection: a Linux host whose user/mount namespace probe succeeds
   (root or rootless `unshare`) uses the native builder when the target
   architecture matches the host or binfmt emulation is registered; otherwise
@@ -76,8 +73,8 @@ daemon, Docker, containerd, or BuildKit.
 - `tako dev` Compose still uses Docker Compose.
 - Dockerfile gaps: remote `ADD` and uncommon BuildKit flags such as
   `COPY --link/--parents/--exclude` or advanced mount options.
-- Parallelism across independent Compose services/stages and full e2e
-  matrix coverage remain.
+- Parallelism across independent Compose services is supported; parallel
+  stages/platforms and full e2e matrix coverage remain.
 
 ## Usage
 
@@ -100,7 +97,6 @@ TAKO_BUILDER=docker tako deploy
 Library entry point: `tako_builder::{BuildOptions, build}` and
 `export_tako_bundle`. Relevant store env: `TAKO_BUILDER_STORE` (default
 `$XDG_CACHE_HOME/tako/builder`). Diagnostic trace: `TAKO_BUILDER_TRACE=1`.
-Legacy `TAKO_NATIVE_BUILDER=1` still forces the native path for tests.
 
 ## Layout
 

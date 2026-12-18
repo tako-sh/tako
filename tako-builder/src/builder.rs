@@ -137,11 +137,7 @@ pub async fn build(opts: BuildOptions) -> Result<BuiltImage> {
 }
 
 fn should_wrap_in_unshare() -> bool {
-    cfg!(target_os = "linux")
-        && std::env::var_os("TAKO_BUILDER_HELPER_READY").is_some()
-        && std::env::var_os("TAKO_BUILDER_IN_NAMESPACE").is_none()
-        && std::env::var_os("TAKO_BUILDER_HELPER_REQUEST").is_none()
-        && unsafe { libc::geteuid() } != 0
+    cfg!(target_os = "linux") && unsafe { libc::geteuid() } != 0
 }
 
 #[derive(Serialize, Deserialize)]
@@ -171,9 +167,9 @@ async fn build_via_unshare_helper(opts: &BuildOptions) -> Option<Result<BuiltIma
             "private",
         ])
         .arg(&exe)
-        .env("TAKO_BUILDER_IN_NAMESPACE", "1")
-        .env("TAKO_BUILDER_HELPER_REQUEST", &request_path)
-        .env("TAKO_BUILDER_HELPER_RESPONSE", &response_path);
+        .arg("__tako-builder-helper")
+        .arg(&request_path)
+        .arg(&response_path);
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
@@ -208,9 +204,16 @@ async fn build_via_unshare_helper(opts: &BuildOptions) -> Option<Result<BuiltIma
 /// Entry point for an internal helper process re-executed inside a user
 /// namespace. The CLI mains call this before initializing their own runtime.
 pub fn helper_main() -> ! {
-    let response_path = std::env::var_os("TAKO_BUILDER_HELPER_RESPONSE").map(PathBuf::from);
-    let request_path = match std::env::var_os("TAKO_BUILDER_HELPER_REQUEST") {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("__tako-builder-helper")) {
+        std::process::exit(2);
+    }
+    let request_path = match args.next() {
         Some(path) => PathBuf::from(path),
+        None => std::process::exit(2),
+    };
+    let response_path = match args.next() {
+        Some(path) => Some(PathBuf::from(path)),
         None => std::process::exit(2),
     };
     let response = (|| -> std::result::Result<BuiltImage, String> {

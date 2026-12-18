@@ -14,10 +14,7 @@ use crate::{BuildError, Result};
 const DEFAULT_MIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
 
 pub(crate) fn min_free_bytes() -> u64 {
-    std::env::var("TAKO_BUILDER_MIN_FREE_BYTES")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_MIN_FREE_BYTES)
+    DEFAULT_MIN_FREE_BYTES
 }
 
 pub(crate) fn free_disk_bytes(path: &Path) -> Option<u64> {
@@ -53,7 +50,7 @@ pub(crate) fn ensure_free_space(path: &Path, what: &str) -> Result<()> {
         && free < required
     {
         return Err(BuildError::new(format!(
-            "{what}: {free} bytes free on {}; at least {required} bytes required (set TAKO_BUILDER_MIN_FREE_BYTES to lower or disable this check)",
+            "{what}: {free} bytes free on {}; at least {required} bytes required",
             path.display()
         )));
     }
@@ -414,11 +411,6 @@ impl Store {
 
     /// Run cache maintenance at most once per hour when a build completes.
     pub fn maybe_maintenance(&self) {
-        if std::env::var_os("TAKO_BUILDER_GC")
-            .is_some_and(|value| matches!(value.to_string_lossy().as_ref(), "0" | "false" | "off"))
-        {
-            return;
-        }
         let stamp = self.root.join(".maintenance");
         if let Ok(meta) = fs::metadata(&stamp)
             && let Ok(modified) = meta.modified()
