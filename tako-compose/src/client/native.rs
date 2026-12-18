@@ -211,6 +211,70 @@ pub(super) async fn package_native_compose(
     let plan = prepare_native_plan(project_dir, source_root, attempt, build, &platforms, vars)?;
     let target_platform =
         tako_builder::Platform::parse(platform).map_err(|e| format!("Build platform: {e}"))?;
+    let parallel = plan.order.len() > 1
+        && plan
+            .groups
+            .iter()
+            .all(|(spec, _)| spec.service_contexts.is_empty());
+    if parallel {
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in plan.order.clone() {
+            let (spec, names) = &plan.groups[index];
+            let representative = names.first().cloned().unwrap_or_default();
+            let mut options =
+                build_group_options(spec, &target_platform, spec.named_contexts.clone());
+            options.dockerfile = write_inline_dockerfile(attempt.path(), &index.to_string(), spec)
+                .map_err(|e| format!("Compose service '{representative}': {e}"))?;
+            tasks.spawn(async move {
+                let image = tako_builder::build(options)
+                    .await
+                    .map_err(|e| format!("Build Compose service '{representative}': {e}"))?;
+                Ok::<_, String>((index, image))
+            });
+        }
+        let mut built = Vec::new();
+        let mut first_error = None;
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(Ok(result)) => built.push(result),
+                Ok(Err(error)) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(format!("Build Compose services: {error}"));
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        let mut by_index: BTreeMap<usize, tako_builder::BuiltImage> = built.into_iter().collect();
+        for index in plan.order.clone() {
+            let image = by_index
+                .remove(&index)
+                .ok_or_else(|| "Missing Compose service build output".to_string())?;
+            let (_, names) = &plan.groups[index];
+            let representative = names.first().cloned().unwrap_or_default();
+            let hex = image
+                .config_hex()
+                .map_err(|e| format!("Build Compose service '{representative}': {e}"))?
+                .to_string();
+            tako_builder::export_tako_bundle(&image, staging)
+                .map_err(|e| format!("Package Compose service '{representative}': {e}"))?;
+            let reference = format!("tako-bundle/{hex}:release");
+            for service in names {
+                runtime["services"][service]["image"] = Value::String(reference.clone());
+                if runtime["services"][service].get("platform").is_some() {
+                    runtime["services"][service]["platform"] = Value::String(platform.to_string());
+                }
+            }
+        }
+        return Ok(());
+    }
     let mut service_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
     for index in plan.order {
         let (spec, names) = &plan.groups[index];

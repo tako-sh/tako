@@ -873,4 +873,69 @@ services:
             2
         );
     }
+    #[tokio::test]
+    #[ignore = "requires the native builder"]
+    async fn native_compose_builds_independent_services_concurrently() {
+        let project = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::write(root.join("marker"), "independent").unwrap();
+        std::fs::write(
+            root.join("compose.yaml"),
+            r#"
+services:
+  web:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM scratch
+        COPY marker /web
+    x-tako: {http: true}
+  api:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM scratch
+        COPY marker /api
+    x-tako: {http: true}
+"#,
+        )
+        .unwrap();
+        let config = config::load_config(root, "compose.yaml").unwrap();
+        let platform = if cfg!(target_arch = "aarch64") {
+            "linux/arm64"
+        } else {
+            "linux/amd64"
+        };
+        package_compose_images(
+            root,
+            root,
+            &config,
+            platform,
+            &BTreeMap::new(),
+            staging.path(),
+        )
+        .await
+        .unwrap();
+        let app = staging.path().join("app");
+        let model = config::load_source(&app, "compose.yaml").unwrap();
+        assert!(
+            model["services"]["web"]["image"]
+                .as_str()
+                .unwrap()
+                .starts_with("tako-bundle/")
+        );
+        assert!(
+            model["services"]["api"]["image"]
+                .as_str()
+                .unwrap()
+                .starts_with("tako-bundle/")
+        );
+        assert_eq!(
+            std::fs::read_dir(staging.path().join("images"))
+                .unwrap()
+                .count(),
+            2
+        );
+    }
 }
