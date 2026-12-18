@@ -57,6 +57,9 @@ daemon, Docker, containerd, or BuildKit.
 - Cache maintenance: stale workspaces and unreferenced blobs are pruned, and
   base lower trees/cache mounts are evicted least-recently-used under a size
   budget (`TAKO_BUILDER_CACHE_MAX_BYTES`, default 10 GiB).
+- Disk guard: builds fail clearly when free space on the builder store or RUN
+  workspace drops below `TAKO_BUILDER_MIN_FREE_BYTES` (default 512 MiB; `0`
+  disables).
 - Default selection: a Linux host whose user/mount namespace probe succeeds
   (root or rootless `unshare`) uses the native builder when the target
   architecture matches the host or binfmt emulation is registered; otherwise

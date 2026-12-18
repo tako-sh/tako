@@ -692,6 +692,8 @@ mod imp {
         }
         let mut status = 0i32;
         let mut wait_failed = false;
+        let min_free_bytes = crate::store::min_free_bytes();
+        let mut last_disk_check = Instant::now();
         loop {
             let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
             if waited == pid {
@@ -722,6 +724,27 @@ mod imp {
                     "RUN timed out after {}s",
                     limit.as_secs()
                 )));
+            }
+            if min_free_bytes > 0 && last_disk_check.elapsed() >= Duration::from_millis(250) {
+                last_disk_check = Instant::now();
+                if let Some(free) = crate::store::free_disk_bytes(&root)
+                    && free < min_free_bytes
+                {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                    loop {
+                        let reaped = unsafe { libc::waitpid(pid, &mut status, 0) };
+                        if reaped >= 0
+                            || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                        {
+                            break;
+                        }
+                    }
+                    return Err(BuildError::new(format!(
+                        "RUN stopped: disk free space is {free} bytes, below required {min_free_bytes} bytes"
+                    )));
+                }
             }
             std::thread::sleep(Duration::from_millis(5));
         }

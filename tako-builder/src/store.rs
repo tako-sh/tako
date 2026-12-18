@@ -11,6 +11,55 @@ use tempfile::NamedTempFile;
 use crate::tarwrite::HashingWriter;
 use crate::{BuildError, Result};
 
+const DEFAULT_MIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(crate) fn min_free_bytes() -> u64 {
+    std::env::var("TAKO_BUILDER_MIN_FREE_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MIN_FREE_BYTES)
+}
+
+pub(crate) fn free_disk_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) } != 0 {
+            return None;
+        }
+        let block_size = if stat.f_frsize > 0 {
+            stat.f_frsize as u64
+        } else {
+            stat.f_bsize as u64
+        };
+        Some((stat.f_bavail as u64).saturating_mul(block_size))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub(crate) fn ensure_free_space(path: &Path, what: &str) -> Result<()> {
+    let required = min_free_bytes();
+    if required == 0 {
+        return Ok(());
+    }
+    if let Some(free) = free_disk_bytes(path)
+        && free < required
+    {
+        return Err(BuildError::new(format!(
+            "{what}: {free} bytes free on {}; at least {required} bytes required (set TAKO_BUILDER_MIN_FREE_BYTES to lower or disable this check)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 pub const MEDIA_TAR: &str = "application/vnd.oci.image.layer.v1.tar";
 pub const MEDIA_TAR_GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
 pub const MEDIA_TAR_ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
@@ -653,6 +702,12 @@ fn tree_size(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_free_disk_space_for_a_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(free_disk_bytes(dir.path()).unwrap() > 0);
+    }
 
     #[test]
     fn layers_roundtrip_and_blob_verification_catches_tampering() {

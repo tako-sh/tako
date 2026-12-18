@@ -273,6 +273,7 @@ async fn build_core(mut opts: BuildOptions) -> Result<BuiltImage> {
         Some(root) => Store::new(root.clone())?,
         None => Store::from_env()?,
     };
+    crate::store::ensure_free_space(store.root(), "image builder cache")?;
     let build_lock = store.lock_build()?;
     let maintenance_store = store.clone();
     let mut bases: HashMap<String, BaseImage> = HashMap::new();
