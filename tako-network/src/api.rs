@@ -3,9 +3,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    AppEnv, DeviceId, DeviceKind, EnrollmentRequest, LocalDeviceKeys, MemberKind, NetworkId,
-    NetworkPublicProfile, PendingApprovalProfile, Permissions, RegistrySnapshot, RequestId,
-    Revocation, RevocationId, WgChallenge, WgProof, registry_store::ReplicaSnapshot,
+    AppEnv, DeviceId, DeviceKind, EnrollmentRequest, LocalDeviceKeys, Member, MemberKind,
+    NetworkId, NetworkPublicProfile, PendingApprovalProfile, Permissions, RegistrySnapshot,
+    RequestId, Revocation, RevocationId, WgChallenge, WgProof, registry_store::ReplicaSnapshot,
     services::ServiceLease,
 };
 
@@ -336,6 +336,7 @@ pub enum ReplicaReply {
     },
     Denied {
         revocations: Vec<Revocation>,
+        members: Vec<Member>,
     },
 }
 

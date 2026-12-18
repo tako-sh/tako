@@ -80,6 +80,27 @@ fn cargo_recipe_uses_build_cwd_for_manifest_and_lockfile() {
 }
 
 #[test]
+fn cargo_recipe_finds_the_manifest_in_an_ancestor_of_build_cwd() {
+    let root = TempDir::new().unwrap();
+    let app = root.path();
+    fs::write(app.join("Cargo.lock"), "").unwrap();
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::create_dir_all(app.join("subdir")).unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = 'api'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let config = TakoToml::parse("[build]\ncwd = 'subdir'").unwrap();
+    let dockerfile = recipe(BuildAdapter::Rust, "")
+        .render(app, Path::new(""), &config)
+        .unwrap();
+    assert!(dockerfile.contains(r#""--bin","api""#));
+    assert!(dockerfile.contains("WORKDIR /app/subdir"));
+}
+
+#[test]
 fn go_builds_http_and_worker_in_linux_and_copies_assets_and_selected_files() {
     let root = TempDir::new().unwrap();
     fs::create_dir_all(root.path().join("cmd/worker")).unwrap();
