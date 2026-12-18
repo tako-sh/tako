@@ -65,7 +65,7 @@ Existing configurations must move their routes from `[envs.*]` into the selected
 
 Tako translates the supported Compose settings into one OCI task per replica. The rootless runtime launches each task with tako-run and manages dependencies, health checks and restart policies. The server needs no Docker Engine, Podman or Compose provider. Local development and preview use Docker Compose.
 
-For services with a `build` section, the deploy machine needs Docker Engine with platform-specific image export (API 1.48 or newer) and the Compose plugin. The CLI builds for the target server and ships each distinct built image once. Services with a registry `image` are pulled on the server. A registry-only stack can be packaged without a local Docker daemon.
+For services with a `build` section, the deploy machine uses the native builder on capable Linux hosts; otherwise it needs Docker Engine with platform-specific image export (API 1.48 or newer) and the Compose plugin. The CLI builds for the target server and ships each distinct built image once. Services with a registry `image` are pulled on the server. A registry-only stack can be packaged without a local Docker daemon.
 
 ```bash
 tako secret set DATABASE_PASSWORD --env production
@@ -76,7 +76,7 @@ tako logs --env production --days 1 --json
 
 Reference variables and secrets in service `environment` values, for example `SERVICE_TOKEN: ${SERVICE_TOKEN:?Set SERVICE_TOKEN}`. Production resolves `$NAME`, `${NAME}`, default values, alternatives and required-value expressions using Tako variables and secrets. Interpolation also works in inline config and secret `content`. Nested substitutions are unsupported. Use literal image references, command arguments and health checks. To let a shell inside the container expand a variable, escape the dollar sign as `$$`.
 
-Client controls are reserved: `DOCKER_*`, `COMPOSE_*`, `BUILDX_*`, `BUILDKIT_*`, `EXPERIMENTAL_BUILDKIT_SOURCE_POLICY`, loader variables, `PATH`, `HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and their lowercase forms). The deploy client uses its own Docker builder and credentials. For private registry images, configure credentials readable by Skopeo under the server's service account. To configure a container's proxy or CA settings, use explicit service `environment` entries, optionally referencing app variables with different names.
+Client controls are reserved: `DOCKER_*`, `COMPOSE_*`, `BUILDX_*`, `BUILDKIT_*`, `EXPERIMENTAL_BUILDKIT_SOURCE_POLICY`, loader variables, `PATH`, `HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and their lowercase forms). The deploy client uses its own builder cache and credentials. For private registry images, configure credentials readable by Skopeo under the server's service account. To configure a container's proxy or CA settings, use explicit service `environment` entries, optionally referencing app variables with different names.
 
 Production skips implicit `.env` files. Declare runtime variables in `environment` and use Tako variables and secrets for interpolation.
 

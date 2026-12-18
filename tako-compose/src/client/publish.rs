@@ -26,6 +26,30 @@ pub async fn push_compose_images(
     if let Some(key) = vars.keys().find(|key| crate::reserved_client_variable(key)) {
         return Err(format!("'{key}' is reserved for the Compose client"));
     }
+    if platforms
+        .iter()
+        .all(|platform| crate::native_builder_supports_platform(platform))
+    {
+        match native::push_native_compose(
+            project_dir,
+            source_root,
+            &build,
+            &tags,
+            vars,
+            platforms,
+            repository,
+        )
+        .await
+        {
+            Ok(images) => return Ok(images),
+            Err(error) if tako_builder::is_unsupported_feature_error(&error) => {
+                eprintln!(
+                    "warning: native Compose builder does not support this stack; falling back to Buildx: {error}"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let project = inputs::stage(
         &build,
@@ -130,6 +154,7 @@ fn publication_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn publication_replaces_all_outputs_preserves_dependencies_and_detects_collisions() {
@@ -164,5 +189,150 @@ mod tests {
         assert_eq!(plan["target"]["web"]["platforms"], json!(platforms));
         plan["target"].as_object_mut().unwrap().remove("web");
         assert!(publication_targets(&mut plan, &services, repo, &platforms).is_err());
+    }
+    fn spawn_push_registry() -> (
+        u16,
+        std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stored: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let state = stored.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let mut header_end = None;
+                    let mut content_length = 0usize;
+                    loop {
+                        let n = match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            for line in headers.lines() {
+                                if let Some(value) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_length = value.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && buf.len() >= end + content_length
+                        {
+                            break;
+                        }
+                    }
+                    let Some(end) = header_end else { return };
+                    let headers = String::from_utf8_lossy(&buf[..end - 4]).to_string();
+                    let body = buf[end..end + content_length].to_vec();
+                    let mut lines = headers.lines();
+                    let request_line = lines.next().unwrap_or_default();
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or_default();
+                    let target = parts.next().unwrap_or_default();
+                    let path = target.split('?').next().unwrap_or(target);
+                    let (status, extra_headers) = if method == "HEAD" && path.contains("/blobs/") {
+                        let digest = path.rsplit('/').next().unwrap_or_default();
+                        if state
+                            .lock()
+                            .unwrap()
+                            .contains_key(&format!("blob:{digest}"))
+                        {
+                            ("200 OK", String::new())
+                        } else {
+                            ("404 Not Found", String::new())
+                        }
+                    } else if method == "POST" && path.ends_with("/blobs/uploads/") {
+                        ("202 Accepted", format!("Location: {path}upload-1\r\n"))
+                    } else if method == "PUT" && path.contains("/blobs/uploads/") {
+                        let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+                        let digest = query
+                            .split('&')
+                            .find_map(|p| p.strip_prefix("digest="))
+                            .unwrap_or("unknown")
+                            .replace("%3A", ":")
+                            .replace("%3a", ":");
+                        state.lock().unwrap().insert(format!("blob:{digest}"), body);
+                        ("201 Created", String::new())
+                    } else if method == "PUT" && path.contains("/manifests/") {
+                        state
+                            .lock()
+                            .unwrap()
+                            .insert(format!("manifest:{path}"), body);
+                        ("201 Created", String::new())
+                    } else {
+                        ("404 Not Found", String::new())
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n{extra_headers}\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                });
+            }
+        });
+        (port, stored)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a capable Linux native builder host"]
+    async fn native_compose_push_publishes_each_service_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("marker"), b"payload").unwrap();
+        let build = json!({"services": {
+            "web": {"image": "unused", "build": {
+                "context": ".",
+                "dockerfile_inline": "FROM scratch\nCOPY marker /web-marker\n"
+            }},
+            "api": {"image": "unused", "build": {
+                "context": ".",
+                "dockerfile_inline": "FROM scratch\nCOPY marker /api-marker\n"
+            }}
+        }});
+        let services = BTreeMap::from([
+            ("web".to_string(), "unused".to_string()),
+            ("api".to_string(), "unused".to_string()),
+        ]);
+        let vars = BTreeMap::new();
+        let platform = if cfg!(target_arch = "aarch64") {
+            "linux/arm64"
+        } else {
+            "linux/amd64"
+        };
+        let (port, stored) = spawn_push_registry();
+        let repository = format!("localhost:{port}/org/app:ci");
+        let published = super::native::push_native_compose(
+            &root,
+            &root,
+            &build,
+            &services,
+            &vars,
+            &[platform.to_string()],
+            &repository,
+        )
+        .await
+        .unwrap();
+        assert_eq!(published.len(), 2);
+        for (service, reference) in &published {
+            assert!(reference.starts_with(&format!("localhost:{port}/org/app-{service}@sha256:")));
+            assert!(reference.len() > format!("localhost:{port}/org/app-{service}@sha256:").len());
+        }
+        let stored = stored.lock().unwrap();
+        assert!(stored.contains_key("manifest:/v2/org/app-web/manifests/ci"));
+        assert!(stored.contains_key("manifest:/v2/org/app-api/manifests/ci"));
     }
 }

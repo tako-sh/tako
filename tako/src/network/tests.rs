@@ -265,7 +265,7 @@ pub(crate) struct TestHome {
 impl TestHome {
     pub fn new() -> Self {
         let lock = crate::paths::test_tako_home_env_lock();
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let previous = std::env::var_os("TAKO_HOME");
         unsafe {
             std::env::set_var("TAKO_HOME", directory.path());

@@ -15,7 +15,9 @@ pub const SDK_SOCKET_MOUNT: &str = "/run/tako";
 /// The group's app data directory inside `sdk: true` services.
 pub const SDK_DATA_MOUNT: &str = "/tako/data";
 pub mod build_context;
+mod builder_choice;
 mod client;
+pub use builder_choice::{native_builder_selected, native_builder_supports_platform};
 pub use client::{
     package_compose_images, package_compose_images_with_overrides, preview_model,
     push_compose_images,
