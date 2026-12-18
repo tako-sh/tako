@@ -214,6 +214,7 @@ jobs:
           sudo sh scripts/ci-apt.sh libseccomp-dev
           cargo build --manifest-path tako-run/Cargo.toml --locked --release
           cargo build --locked -p tako-server --bin tako-server
+          cargo build --locked -p tako-builder --bin tako-builder
           export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"
           export TAKO_DATA_DIR="$TAKO_TEST_RUNTIME_DATA"
           mkdir -m 700 "$TAKO_DATA_DIR"

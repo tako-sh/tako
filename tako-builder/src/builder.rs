@@ -156,9 +156,42 @@ struct HelperResponse {
     error: Option<String>,
 }
 
+fn helper_executable_candidates() -> Vec<PathBuf> {
+    let current = std::env::current_exe().ok();
+    let mut candidates = Vec::new();
+    let mut add = |path: PathBuf| {
+        if path.is_file() && !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+    if let Some(current) = &current {
+        let mut dir = current.parent();
+        while let Some(parent) = dir {
+            for name in ["tako-builder", "tako"] {
+                add(parent.join(name));
+            }
+            dir = parent.parent();
+        }
+    }
+    if let Some(current) = current {
+        add(current);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for name in ["tako-builder", "tako"] {
+                add(dir.join(name));
+            }
+        }
+    }
+    candidates
+}
+
 async fn build_via_unshare_helper(opts: &BuildOptions) -> Option<Result<BuiltImage>> {
     use std::process::Command;
-    let exe = std::env::current_exe().ok()?;
+    let candidates = helper_executable_candidates();
+    if candidates.is_empty() {
+        return None;
+    }
     let dir = tempfile::Builder::new()
         .prefix("tako-builder-helper-")
         .tempdir()
@@ -167,48 +200,49 @@ async fn build_via_unshare_helper(opts: &BuildOptions) -> Option<Result<BuiltIma
     let response_path = dir.path().join("response.json");
     let bytes = serde_json::to_vec(opts).ok()?;
     std::fs::write(&request_path, bytes).ok()?;
-    let mut command = Command::new("unshare");
-    command
-        .args([
-            "--map-auto",
-            "--map-root-user",
-            "--mount",
-            "--propagation",
-            "private",
-        ])
-        .arg(&exe)
-        .arg("__tako-builder-helper")
-        .arg(&request_path)
-        .arg(&response_path);
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: pre_exec only performs an async-signal-safe prctl syscall.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+    for executable in candidates {
+        let _ = std::fs::remove_file(&response_path);
+        let mut command = Command::new("unshare");
+        command
+            .args([
+                "--map-auto",
+                "--map-root-user",
+                "--mount",
+                "--propagation",
+                "private",
+            ])
+            .arg(&executable)
+            .arg("__tako-builder-helper")
+            .arg(&request_path)
+            .arg(&response_path);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: pre_exec only performs an async-signal-safe prctl syscall.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
         }
+        let _ = command.status();
+        if !response_path.is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&response_path).ok()?;
+        let response: HelperResponse = serde_json::from_slice(&bytes).ok()?;
+        if let Some(error) = response.error {
+            return Some(Err(BuildError::new(error)));
+        }
+        return response
+            .image
+            .map(Ok)
+            .or_else(|| Some(Err(BuildError::new("image build helper returned no image"))));
     }
-    let status = command.status().ok()?;
-    if !response_path.is_file() {
-        // Wrapper (or helper) failed before the build engine could report a
-        // structured result; fall back to the in-process engine.
-        let _ = status;
-        return None;
-    }
-    let bytes = std::fs::read(&response_path).ok()?;
-    let response: HelperResponse = serde_json::from_slice(&bytes).ok()?;
-    if let Some(error) = response.error {
-        return Some(Err(BuildError::new(error)));
-    }
-    response
-        .image
-        .map(Ok)
-        .or_else(|| Some(Err(BuildError::new("image build helper returned no image"))))
+    None
 }
 
 /// Entry point for an internal helper process re-executed inside a user
